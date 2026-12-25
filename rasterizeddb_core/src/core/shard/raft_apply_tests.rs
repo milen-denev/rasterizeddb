@@ -264,6 +264,64 @@ async fn an_accepted_commit_waits_for_room_in_the_log() {
     }
 }
 
+/// A new leader's commit waits for its backlog for as long as the apply moves,
+/// and is refused only when that stands still.
+///
+/// Mutation: `moved` is not set again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waits_for_a_backlog_that_is_being_applied() {
+    use super::super::raft_group::{Group, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Takes as many milliseconds for an entry as it says.
+    struct Slow;
+    impl StateMachine for Slow {
+        fn apply(&mut self, _: Index, command: &[u8]) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from_le_bytes(command.try_into().unwrap())));
+            Ok(())
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            (0, Vec::new())
+        }
+        fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+        fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group =
+        Group::start(1, store, restored, alone, Default::default(), Box::new(Slow), std::sync::Arc::new(Nobody), Options::default());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let backlog = async |each: std::time::Duration, entries: u64| {
+        let committed = group.status().committed + entries;
+        for _ in 0..entries {
+            let group = group.clone();
+            let command = (each.as_millis() as u64).to_le_bytes().to_vec();
+            tokio::spawn(async move { group.propose(command).await });
+        }
+        while group.status().committed < committed {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // As at the start of a term. No other test in this process waits.
+        CAUGHT_UP.store(0, std::sync::atomic::Ordering::Release);
+        let started = std::time::Instant::now();
+        (just_elected(&group).await, started.elapsed())
+    };
+    let (waited, took) = backlog(APPLY_STALL / 2, 3).await;
+    waited.unwrap();
+    assert!(took > APPLY_STALL, "nothing was shown: {took:?}");
+    let refused = backlog(APPLY_STALL * 2, 1).await.0.unwrap_err();
+    assert!(refused.starts_with("57P03") && refused.contains("nothing was committed"), "{refused}");
+}
+
 #[test]
 fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
     for sql in ["COMMIT", "rollback;", "END", "SHOW shard_map", "SET x = 1", "ROLLBACK TO SAVEPOINT s", ""] {

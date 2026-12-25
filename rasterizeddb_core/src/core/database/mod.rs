@@ -2649,6 +2649,10 @@ impl Database {
         tx: crate::core::mvcc::TxId,
     ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            crate::core::shard::raft_apply::before_commit(self, tx)?;
+        }
         self.sync_other_locations()?;
         // Kept until the commit is visible: one that found no slot before it
         // was proposed is in no stream, and a slot made while the group is

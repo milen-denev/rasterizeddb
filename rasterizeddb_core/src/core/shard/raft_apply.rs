@@ -207,35 +207,76 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// committed ([`just_elected`]).
 static CAUGHT_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How long [`just_elected`] waits for an apply that does not move. What it
+/// is at may wait for a lock of the very transaction that waits here.
+#[cfg(not(test))]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Waits while this node leads and still applies what earlier leaders
-/// committed: once for each term it leads in.
+/// committed: once for each term it leads in, and for as long as that takes. A
+/// member that restarts with a long log leads, and takes sessions, well
+/// before it is through.
 async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    const TURN: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut applied = group.status().applied;
+    let mut moved = tokio::time::Instant::now();
     loop {
         let s = group.status();
         // Not the leader: the proposal says so.
         if !s.serves || CAUGHT_UP.load(Ordering::Acquire) == s.term {
             return Ok(());
         }
-        // A read point is behind everything committed before this term.
-        let late = match tokio::time::timeout_at(deadline, group.read_index()).await {
-            Ok(Ok(_)) => {
-                if group.status().term == s.term {
-                    CAUGHT_UP.store(s.term, Ordering::Release);
+        // A read point is behind everything committed before this term. One,
+        // for as long as the term lasts: each asks the other members.
+        let mut read = std::pin::pin!(group.read_index());
+        loop {
+            let refused = match tokio::time::timeout(TURN, read.as_mut()).await {
+                Ok(Ok(_)) => {
+                    if group.status().term == s.term {
+                        CAUGHT_UP.store(s.term, Ordering::Release);
+                    }
+                    break;
                 }
-                false
+                Ok(Err(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    true
+                }
+                Err(_) => false,
+            };
+            let now = group.status();
+            if now.applied != applied {
+                applied = now.applied;
+                moved = tokio::time::Instant::now();
+            } else if moved.elapsed() >= APPLY_STALL {
+                return Err(format!(
+                    "57P03: this shard replica was just elected and still applies its log, which has stood at entry {applied} for \
+                     {} s; nothing was committed; retry",
+                    APPLY_STALL.as_secs()
+                ));
             }
-            Ok(Err(_)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                tokio::time::Instant::now() >= deadline
+            if refused || now.term != s.term || !now.serves {
+                break;
             }
-            Err(_) => true,
-        };
-        if late {
-            return Err("57P03: this shard replica was just elected and still applies its log; nothing was committed; retry".to_string());
         }
     }
+}
+
+/// Before anything of the commit of `tx`: the wait of [`propose_commit`],
+/// which may be long, while the commit holds nothing yet.
+pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    if super::certified::enabled() {
+        return Ok(());
+    }
+    let members: Vec<(TxId, bool)> = database.transactions.family_of(tx).into_iter().map(|id| (id, true)).collect();
+    // (An apply's transaction has nothing captured, and must not wait.)
+    if !capture::holds_any(database.id, &members) {
+        return Ok(());
+    }
+    run_block(just_elected(group)).map_err(std::io::Error::other)
 }
 
 /// `Ok` once this node leads its group and has applied everything earlier
