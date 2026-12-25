@@ -862,6 +862,19 @@ where
 /// the catalogue guard keeps clients off its catalogues before this
 /// ([`not_asked`]).
 pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    check_run(database, state, stmt, true).await
+}
+
+/// [`check`] of the query of a view being made, which is not run: what the
+/// functions of the views it reads need is asked of whoever reads it, when
+/// they do.
+pub(super) async fn check_of_a_view(database: &Arc<Database>, state: &SessionState, query: &str) -> Option<(&'static str, String)> {
+    check_run(database, state, query, false).await
+}
+
+/// [`check`]; `run`: the statement is run now, and so are the functions the
+/// views in it call.
+async fn check_run(database: &Arc<Database>, state: &SessionState, stmt: &str, run: bool) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {
         return None;
     }
@@ -875,7 +888,9 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
     let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights() };
-    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
+    let answered = Answered::default();
+    let walk = Walk { run, ..Walk::new(&answered) };
+    Box::pin(check_reading_within(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks, walk)).await
 }
 
 /// [`declared_reads_refusal`] of a declaration as the client wrote it: of its
@@ -3042,11 +3057,14 @@ struct Walk<'a> {
     answered: &'a Answered,
     views: usize,
     calls: usize,
+    /// Whether the functions of the views are followed: not for a query that
+    /// is only stored.
+    run: bool,
 }
 
 impl<'a> Walk<'a> {
     fn new(answered: &'a Answered) -> Self {
-        Walk { answered, views: 0, calls: 0 }
+        Walk { answered, views: 0, calls: 0, run: true }
     }
 
     /// The answer to `key` when there is one; else it is being asked now.
@@ -3139,6 +3157,9 @@ fn view_owner_refusal<'a>(
                     return walk.settle(key, refusal);
                 }
             }
+        }
+        if !walk.run {
+            return walk.settle(key, None);
         }
         // Its functions: called by who reads it. One that keeps its rows
         // called them when they were stored, and a continuous one has them

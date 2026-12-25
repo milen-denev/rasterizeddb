@@ -355,7 +355,11 @@ where
     // The creator must hold SELECT on what the view reads, as PostgreSQL
     // asks: the view's readers read it with its owner's rights, so a view
     // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
+    let refusal = match kind {
+        ViewKind::View => privilege_statements::check_of_a_view(database, state, &query).await,
+        _ => privilege_statements::check(database, state, &query).await,
+    };
+    if let Some((code, message)) = refusal {
         return fail_statement(state, stream, code, &message).await;
     }
     // One that keeps its rows keeps what the functions it calls read too.

@@ -2792,3 +2792,42 @@ async fn the_function_a_view_calls_is_told_by_its_arguments() {
         }
     }
 }
+
+/// A view over a view is made without EXECUTE on what that one calls, which
+/// is asked of who reads it; one that keeps its rows is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_is_made_over_one_whose_functions_its_owner_may_not_run() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, viewer",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY)",
+        "CREATE FUNCTION price(a int) RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = a'",
+        "CREATE VIEW under_v AS SELECT price(1) AS q",
+        "CREATE VIEW kept_v AS SELECT id FROM kept_t",
+        "REVOKE EXECUTE ON FUNCTION price(int) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION price TO viewer",
+        "GRANT SELECT ON under_v TO maker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE VIEW over_v AS SELECT * FROM under_v").await;
+    ok(&db, &mut s, "GRANT SELECT ON over_v TO viewer").await;
+    for sql in [
+        "SELECT q FROM over_v",
+        "CREATE MATERIALIZED VIEW stored_v AS SELECT * FROM under_v",
+        "CREATE TABLE stored_t AS SELECT * FROM under_v",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for function price"), "{sql}: {e}");
+    }
+    // What it reads is asked for as before.
+    refused(&db, &mut s, "CREATE VIEW more_v AS SELECT * FROM kept_v").await;
+    act_as(&mut s, Some("viewer"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT q FROM over_v").await.as_deref(), Some("o"));
+}
