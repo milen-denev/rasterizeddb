@@ -133,6 +133,67 @@ async fn a_function_of_a_check_is_called_by_who_writes_the_row() {
     .await;
 }
 
+/// The same of any index over an expression or a part of the rows; an `UPDATE`
+/// asks for one's when it assigns a column of it, and for none where it finds
+/// no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_an_index_is_called_by_who_changes_its_columns() {
+    agree(&[
+        ("create function pos(a int) returns boolean language sql immutable as 'select a > 0'", &[]),
+        ("create function twice(a int) returns int language sql immutable as 'select a * 2'", &[]),
+        ("create function plpos(a int) returns boolean language plpgsql immutable as 'begin return a > 0; end'", &[]),
+        ("revoke execute on function pos(int), twice(int), plpos(int) from public", &[]),
+        ("create table c1(id int check (pos(id)), o int)", &[]),
+        ("create table c3(id int, b int generated always as (twice(id)) stored, o int)", &[]),
+        ("create table c5(id int, o int)", &[]),
+        ("create index on c5((twice(id)))", &[]),
+        ("create table c6(id int, o int)", &[]),
+        ("create index on c6(id) where pos(id)", &[]),
+        ("create table c7(id int, o int)", &[]),
+        ("create unique index on c7((twice(id)))", &[]),
+        ("create table c9(id int, o int)", &[]),
+        ("create index on c9((plpos(id)))", &[]),
+        ("create role ro5", &[]),
+        ("grant all on c1, c3, c5, c6, c7, c9 to ro5", &[]),
+        ("set role ro5", &[]),
+        ("update c1 set id = 2", &[]),
+        ("update c3 set id = 2", &[]),
+        ("update c5 set id = 2", &[]),
+        ("insert into c5 values (1)", &["!42501"]),
+        ("insert into c6 values (1)", &["!42501"]),
+        ("insert into c7 values (1)", &["!42501"]),
+        ("insert into c9 values (1)", &["!42501"]),
+        ("reset role", &[]),
+        ("insert into c1 values (1, 1)", &[]),
+        ("insert into c3(id, o) values (1, 1)", &[]),
+        ("insert into c5 values (1, 1)", &[]),
+        ("insert into c6 values (1, 1)", &[]),
+        ("insert into c7 values (1, 1)", &[]),
+        ("set role ro5", &[]),
+        ("update c1 set o = 2", &["!42501"]),
+        ("update c1 set o = 2 where id = 77", &[]),
+        ("update c1 as x set o = 2 where x.id = 77 returning x.o", &[]),
+        ("update c3 set id = 2", &["!42501"]),
+        ("update c3 set o = 2", &[]),
+        ("update c3 set id = 3 where id = 77", &[]),
+        ("update c5 set id = 2", &["!42501"]),
+        ("update c5 set o = 2", &[]),
+        ("update c6 set id = 2", &["!42501"]),
+        ("update c6 set o = 2", &[]),
+        ("update c7 set id = 2", &["!42501"]),
+        ("update c7 set o = 2", &[]),
+        ("merge into c5 using (values (99)) v(a) on c5.id = v.a when not matched then insert values (99)", &["!42501"]),
+        ("delete from c5", &[]),
+        ("reset role", &[]),
+        ("select c1.id, c1.o, c3.o, c6.o, c7.o from c1, c3, c6, c7", &["1,1,2,2,2"]),
+        ("grant execute on function twice(int) to ro5", &[]),
+        ("set role ro5", &[]),
+        ("insert into c5 values (4)", &[]),
+        ("reset role", &[]),
+    ])
+    .await;
+}
+
 /// A function of `anyelement` and the like was refused where it was called: no type
 /// was found for what its parameters stand for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -173,6 +234,12 @@ async fn a_polymorphic_function_is_of_the_types_it_is_given() {
         ("create function dflt(x anyelement default 3) returns anyelement language sql as 'select x'", &[]),
         ("select dflt(), dflt('a'::text)", &["3,a"]),
         ("select same(id) from (select id + 1 as id from t) q order by 1", &["2", "3"]),
+        ("select same(q.id) from (select id + 1 as id from t) q where same(id) = 2", &["2"]),
+        ("with c as (select id * 2 as x from t) select same(x + 1) from c where x > 2", &["5"]),
+        ("select (select same(x)) from (select id + 1 as x from t) q order by 1", &["2", "3"]),
+        ("select x from (select same(x) as x from (select id - 1 as x from t) r) q order by 1", &["0", "1"]),
+        ("select a.id from t a join (select id + 1 as x from t) b on same(b.x) = a.id", &["2"]),
+        ("select same(x) from (values (1+1),(2+3)) v(x) order by 1", &["2", "5"]),
         ("create view v as select same(s) as s, same(id) from t", &[]),
         ("select * from v order by 1", &["a,1", "b,2"]),
     ])
@@ -239,6 +306,7 @@ async fn functions_of_one_name_have_rights_of_their_own() {
         ("grant execute on function f(integer) to n1_a", &[]),
         ("revoke execute on function f(date) from public", &["!42883"]),
         ("select has_function_privilege('n1_a', 'f(int)', 'execute'), has_function_privilege('n1_b', 'f(int)', 'execute'), has_function_privilege('n1_b', 'f(text)', 'execute')", &["t,f,t"]),
+        ("select has_function_privilege('n1_b', 'f(text)', 'execute'), has_function_privilege('n1_a', 'f(text)', 'execute')", &["t,t"]),
         ("select oid::regprocedure::text, prosecdef, proacl is null from pg_proc where proname = 'f' order by 1", &["f(integer),f,f", "f(text),t,t"]),
         ("set role n1_b", &[]),
         ("select f(1)", &["!42501"]),
@@ -280,6 +348,19 @@ async fn what_create_function_refuses() {
         ("create function f4() returns text language sql as $$select 5$$", &[]),
         ("create function f5() returns varchar language sql as $$select 'x'$$", &[]),
         ("create function f6() returns int[] language sql as $$select '{1}'$$", &["!42P13"]),
+        ("create function f6a() returns int[] language sql as $$select null$$", &["!42P13"]),
+        ("create function f6b() returns text[] language sql as $$select '{a}'::text$$", &["!42P13"]),
+        ("create function f6c() returns int[] language sql as $$select 5$$", &["!42P13"]),
+        ("create function f6d() returns int language sql as $$select '{1}'::int[]$$", &["!42P13"]),
+        ("create function f6e() returns setof int[] language sql as $$select '{1}'$$", &["!42P13"]),
+        ("create function f6f() returns table(a int[], b int) language sql as $$select '{1}', 2$$", &["!42P13"]),
+        ("create function f6g(out a int[]) language sql as $$select '{1}'$$", &["!42P13"]),
+        ("create function f6h() returns int[] language sql as $$select '{1}'::int[], 3$$", &["!42P13"]),
+        ("create function f6i() returns int[] language sql as $$select '{1}'::int[]$$", &[]),
+        ("create function f6j(x int[]) returns int[] language sql as $$select x || 1$$", &[]),
+        ("create function f6k() returns text[] language sql as $$select string_to_array('a,b', ',')$$", &[]),
+        ("create function f6l() returns int[] language sql as $$select coalesce(null, '{}'::int[])$$", &[]),
+        ("select f6i(), f6j(array[7]), f6k(), f6l()", &["{1},{7,1},{a,b},{}"]),
         ("create function f7() returns nosuch language sql as $$select 1$$", &["!42704"]),
         ("create function f8() returns nosuch[] language sql as $$select 1$$", &["!42704"]),
         ("create function f9() returns setof nosuch language plpgsql as $$begin end$$", &["!42704"]),
@@ -420,6 +501,14 @@ async fn an_error_tells_the_expression_or_the_statement_it_was_in() {
         ("select ctx('select q2(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q2(integer) line 3 at WHILE\nSQL statement \"select q2(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
         ("create function q3(x int) returns int language plpgsql as $$ declare n int;\n begin\n  for i in 1..1/0 loop n := 1; end loop;\n  return 1; end $$", &[]),
         ("select ctx('select q3(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q3(integer) line 3 at FOR with integer loop variable\nSQL statement \"select q3(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q3b(x int) returns int language plpgsql as $$ declare n int; begin\n  for i in 1..5 by 1/0 loop n := 1; end loop;\n  return 1; end $$", &[]),
+        ("select ctx('select q3b(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q3b(integer) line 2 at FOR with integer loop variable\nSQL statement \"select q3b(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q3c(x int) returns int language plpgsql as $$ begin\n  if 1 = 2 then return 1; elsif 1/0 = 1 then return 2; end if;\n  return 1; end $$", &[]),
+        ("select ctx('select q3c(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q3c(integer) line 2 at IF\nSQL statement \"select q3c(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q3d(x int) returns int language plpgsql as $$ begin\n  raise notice '% %', 1, 1/0; return 1; end $$", &[]),
+        ("select ctx('select q3d(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q3d(integer) line 2 at RAISE\nSQL statement \"select q3d(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q3e(x int) returns int language plpgsql as $$ begin\n  assert 1/0 = 1; return 1; end $$", &[]),
+        ("select ctx('select q3e(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q3e(integer) line 2 at ASSERT\nSQL statement \"select q3e(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
         ("create function q12(x int) returns int language plpgsql as $$ declare n int; begin\n  if x = 2 then n := 1; elsif 1/0 = 1 then n := 2; end if;\n  return 1; end $$", &[]),
         ("select ctx('select q12(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q12(integer) line 2 at IF\nSQL statement \"select q12(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
         ("create function s1() returns int language sql as 'insert into t values (1,1); select 1/0'", &[]),
@@ -599,6 +688,8 @@ async fn a_function_of_pg_temp_is_its_sessions_own() {
         ("select max(a) from pg_temp.p2", &["9"]),
         ("discard temp", &[]),
         ("select pg_temp.f()", &["!42883"]),
+        ("select * from pg_temp.f()", &["!42883"]),
+        ("select 1 where pg_temp.f() = 7", &["!42883"]),
         ("select f()", &["1"]),
         ("drop function f()", &[]),
     ])
@@ -634,6 +725,25 @@ async fn a_function_is_told_by_an_enum_and_by_its_schema() {
     .await;
 }
 
+/// A column that a query computes tells the function as one of a table does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_a_computed_column() {
+    agree(&[
+        ("create table t(id int, s text)", &[]),
+        ("insert into t values (1, 'a'), (2, 'b')", &[]),
+        ("create function fo(int) returns text language sql as $$select 'int'$$", &[]),
+        ("create function fo(text) returns text language sql as $$select 'text'$$", &[]),
+        ("create function fo(numeric) returns text language sql as $$select 'numeric'$$", &[]),
+        ("select fo(x) from (select id + 1.5 as x from t) q", &["numeric", "numeric"]),
+        ("select fo(x), fo(y) from (select id + 1 as x, lower(s) as y from t) q", &["int,text", "int,text"]),
+        ("select fo(x) from (select length(s) as x from t union all select 3) q", &["int", "int", "int"]),
+        ("select fo(sum(x)) from (select id + 1 as x from t) q", &["numeric"]),
+        ("select fo(null) from (select id + 1 as x from t) q", &["text", "text"]),
+        ("select count(*) from (select id + 1 as x from t) q where fo(x) = 'int'", &["2"]),
+    ])
+    .await;
+}
+
 /// A counter of a temporary table that steps its own way begins again with a
 /// `TRUNCATE … RESTART IDENTITY`, and commits in a database that has no other
 /// sequence and so no rows of any.
@@ -658,6 +768,14 @@ async fn a_temporary_tables_counter_begins_again_with_no_other_sequence_there() 
         ("alter table ic alter column id restart with 40", &[]),
         ("insert into ic(x) values (8)", &[]),
         ("select id, x from ic order by id", &["1,3", "6,4", "11,5", "16,7", "40,8"]),
+        ("create temp table ic2(id int generated always as identity (start with 10), x int)", &[]),
+        ("insert into ic2(x) values (1),(2)", &[]),
+        ("truncate ic2", &[]),
+        ("insert into ic2(x) values (3)", &[]),
+        ("truncate ic, ic2 restart identity", &[]),
+        ("insert into ic2(x) values (4),(5)", &[]),
+        ("insert into ic(x) values (6)", &[]),
+        ("select id, x from ic2 union all select id, x from ic order by 1", &["1,6", "10,4", "11,5"]),
     ])
     .await;
 }

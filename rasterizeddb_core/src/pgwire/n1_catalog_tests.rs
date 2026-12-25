@@ -49,6 +49,29 @@ async fn a_constraint_that_is_not_enforced_is_listed_and_holds_no_row() {
     .await;
 }
 
+/// A column that is not dropped keeps what is over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_that_is_not_enforced_goes_with_its_column() {
+    let names = "select conname from pg_constraint where conrelid = 'gc'::regclass and contype <> 'n' order by 1";
+    agree(&[
+        ("create table gp(id int primary key)", &[]),
+        ("create table gc(id int primary key, c int references gp not enforced, d int, check (c > 0) not enforced, check (d > 0) not enforced)", &[]),
+        ("create view gv as select c from gc", &[]),
+        ("alter table gc drop column c", &["!2BP01"]),
+        (names, &["gc_c_check", "gc_c_fkey", "gc_d_check", "gc_pkey"]),
+        ("drop view gv", &[]),
+        ("begin", &[]),
+        ("alter table gc drop column c, add column e int", &[]),
+        (names, &["gc_d_check", "gc_pkey"]),
+        ("rollback", &[]),
+        (names, &["gc_c_check", "gc_c_fkey", "gc_d_check", "gc_pkey"]),
+        ("alter table gc drop column c", &[]),
+        (names, &["gc_d_check", "gc_pkey"]),
+        ("insert into gc values (1, -1)", &[]),
+    ])
+    .await;
+}
+
 /// A table that a key `NOT ENFORCED` refers to goes with `CASCADE` alone, and
 /// the key with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -68,6 +91,23 @@ async fn a_key_that_is_not_enforced_depends_on_its_table() {
         ("create table rp(id int primary key)", &[]),
         ("create table rc(a int references rp not enforced)", &[]),
         ("drop table rp, rc", &[]),
+    ])
+    .await;
+}
+
+/// The one parameter of a routine has its place where it has no name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routine_may_have_one_parameter_without_a_name() {
+    agree(&[
+        ("create function un(int) returns int language sql as 'select $1'", &[]),
+        ("select un(x => 1)", &["!42883"]),
+        ("select un(2)", &["2"]),
+        ("create procedure up(out int) language plpgsql as 'begin $1 := 5; end'", &[]),
+        ("call up(null)", &["5"]),
+        ("create procedure up2(inout int) language plpgsql as 'begin $1 := $1 + 2; end'", &[]),
+        ("call up2(3)", &["5"]),
+        ("select pg_get_function_arguments('un'::regproc), pg_get_function_arguments('up2'::regproc)", &["integer,INOUT integer"]),
+        ("select proname from pg_proc where proname in ('un', 'up', 'up2') and proargnames is null order by 1", &["un", "up", "up2"]),
     ])
     .await;
 }
@@ -195,6 +235,8 @@ async fn functions_are_described_by_what_they_give() {
     assert_eq!(columns.unwrap(), [("vf".to_string(), 2278)]);
     let (parameters, _) = described(&db, &mut s, "select fi($1) > $2").await.unwrap();
     assert_eq!(parameters, [23, 23]);
+    let (_, columns) = described(&db, &mut s, "select * from vf(1)").await.unwrap();
+    assert_eq!(columns.unwrap(), [("vf".to_string(), 2278)]);
     for sql in ["select nofn(1)", "select * from nofn(1)"] {
         let refused = described(&db, &mut s, sql).await.unwrap_err();
         assert_eq!(refused, "42883 function nofn(integer) does not exist", "{sql}");
