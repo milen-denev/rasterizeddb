@@ -4539,24 +4539,64 @@ async fn work_out_once(
     };
     let with = with.as_str();
     let queries = queries_within(write);
-    // With the row's columns that a query names bare told from its own.
-    let qualified = crate::core::rql::outer_columns::qualify_in(database, write);
-    let read = qualified.as_deref().unwrap_or(write);
+    // With the row's columns that a query names bare told from its own, which
+    // may be those of an item of the `WITH`.
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, &first);
+    let read = match &qualified {
+        Some(text) if start == 0 || after_with(text) > 0 => &text[after_with(text)..],
+        _ => write,
+    };
     let read_queries = queries_within(read);
     if read_queries.len() != queries.len() {
         return Ok(Ok(()));
     }
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // The rows that `SET (a, b) = (SELECT …)` takes its columns from, each by
+    // its query, which every column has whole.
+    let mut given: Vec<(String, super::trigger_exec::Rows)> = Vec::new();
+    // Where the last query ends that reads the row.
+    let mut for_each_row = 0usize;
     for (query, as_read) in queries.iter().zip(&read_queries) {
         if edits.last().is_some_and(|(done, _)| query.start < done.end) {
             continue;
         }
         let body = &write[query.clone()];
-        if !answers_anew(database, body) || crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+        if !answers_anew(database, body) {
             continue;
         }
-        let sql = if with.is_empty() { body.trim().to_string() } else { format!("{with} SELECT * FROM ({body}) AS __q") };
-        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+        if crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+            for_each_row = for_each_row.max(query.end);
+            continue;
+        }
+        // What a query that is run for each row reads its rows from is run
+        // each time too.
+        let before = write[..query.start - 1].trim_end();
+        let word = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        if query.start < for_each_row && ["FROM", "JOIN", "LATERAL"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        let alone = |body: &str| match with.is_empty() {
+            true => body.trim().to_string(),
+            false => format!("{with} SELECT * FROM ({body}) AS __q"),
+        };
+        if let Some((column, row)) = crate::core::sql_scan::row_value_at(body) {
+            let at = match given.iter().position(|(asked, _)| *asked == row) {
+                Some(at) => at,
+                None => match Box::pin(rows_of(database, state, &alone(&row))).await? {
+                    Ok(rows) => {
+                        given.push((row, rows));
+                        given.len() - 1
+                    }
+                    Err(e) => return Ok(Err(e)),
+                },
+            };
+            match kept_query(database, state.current_tx(), &column_of(&given[at].1, column - 1), temps).await {
+                Ok(kept) => edits.push((query.clone(), kept)),
+                Err(e) => return Ok(Err(e)),
+            }
+            continue;
+        }
+        match Box::pin(rows_once(database, state, &alone(body), temps)).await? {
             Ok(kept) => edits.push((query.clone(), kept)),
             Err(e) => return Ok(Err(e)),
         }
@@ -4589,11 +4629,34 @@ async fn rows_once(
     sql: &str,
     temps: &mut Vec<String>,
 ) -> io::Result<Result<String, Failure>> {
+    Ok(match rows_of(database, state, sql).await? {
+        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Err(e) => Err(e),
+    })
+}
+
+/// The column of `rows` at the place `at`.
+fn column_of(rows: &super::trigger_exec::Rows, at: usize) -> super::trigger_exec::Rows {
+    super::trigger_exec::Rows {
+        names: rows.names.get(at).cloned().into_iter().collect(),
+        types: rows.types.get(at).copied().into_iter().collect(),
+        rows: rows.rows.iter().map(|row| row.get(at).cloned().into_iter().collect()).collect(),
+        description: None,
+        data: Vec::new(),
+    }
+}
+
+/// The rows of `sql`, a part of a fanned-out write.
+async fn rows_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+) -> io::Result<Result<super::trigger_exec::Rows, Failure>> {
     let was = std::mem::replace(&mut state.partition_internal, true);
     let ran = query_as_caller(database, state, sql, &[]).await;
     state.partition_internal = was;
     Ok(match ran? {
-        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Ok(rows) => Ok(rows),
         Err(message) => Err(match state.statement_sqlstate.clone() {
             Some(code) if code != "XX000" && state.statement_failed => (code, message),
             _ => engine(message),

@@ -1046,6 +1046,43 @@ async fn a_correlated_write_without_a_key() {
     assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3", "4,4", "4,4"]);
 }
 
+/// The partitions of a table are written as its one table is: a row query is
+/// run once for all of them, or for each row it reads, and a `STABLE` function
+/// sees none of them written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_of_a_write_over_partitions_is_run_as_over_one_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    let rows = "SELECT id, g, v FROM p ORDER BY id";
+    all_answer(&db, &mut s, &[
+        ("CREATE SEQUENCE sq", None),
+        ("CREATE FUNCTION nx() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN nextval(''sq''); END'", None),
+        ("CREATE TABLE p (id INT, g INT, v INT) PARTITION BY RANGE (id)", None),
+        ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (3)", None),
+        ("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (3) TO (100)", None),
+        ("CREATE TABLE u (k INT, c INT)", None),
+        ("INSERT INTO u VALUES (1, 5), (2, 6), (3, 7)", None),
+        ("INSERT INTO p VALUES (1, 1, 0), (2, 1, 0), (3, 2, 0), (4, 3, 0)", None),
+        ("UPDATE p SET (v, g) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s)", None),
+        (rows, Some(&["1,1,1", "2,1,1", "3,1,1", "4,1,1"])),
+        ("UPDATE p SET (v, g) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s WHERE p.id > 0)", None),
+        (rows, Some(&["1,2,2", "2,3,3", "3,4,4", "4,5,5"])),
+        ("UPDATE p SET v = (SELECT s.n FROM (SELECT nx() AS n) s WHERE p.id > 0), g = 2", None),
+        (rows, Some(&["1,2,6", "2,2,7", "3,2,8", "4,2,9"])),
+        ("WITH a AS (SELECT k, c FROM u) UPDATE p SET v = (SELECT c + (random() * 0)::int FROM a WHERE k = g)", None),
+        (rows, Some(&["1,2,6", "2,2,6", "3,2,6", "4,2,6"])),
+        ("UPDATE p SET (v, g) = (SELECT nx(), c FROM u WHERE false)", None),
+        (rows, Some(&["1,NULL,NULL", "2,NULL,NULL", "3,NULL,NULL", "4,NULL,NULL"])),
+        ("CREATE FUNCTION sst() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT sum(id) FROM p'", None),
+        ("DELETE FROM p WHERE id < sst() - 6", None),
+        ("SELECT id FROM p", Some(&["4"])),
+        ("INSERT INTO p VALUES (1), (2), (3)", None),
+        ("UPDATE p SET v = sst(), id = id + 10 RETURNING v", Some(&["10", "10", "10", "10"])),
+    ])
+    .await;
+    assert_eq!(refused(&db, &mut s, "UPDATE p SET (v, g) = (SELECT nx(), c FROM u)").await.0, "21000");
+}
+
 /// So has each row where the query moves a sequence or stands in a condition
 /// or an expression, whatever the row's columns are called by there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
