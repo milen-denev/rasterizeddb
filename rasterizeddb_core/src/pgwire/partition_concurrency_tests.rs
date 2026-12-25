@@ -240,6 +240,54 @@ async fn two_blocks_that_make_one_partition_share_it() {
     assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM tw").await[0][0].as_deref(), Some("3"));
 }
 
+/// A row whose partition another block drops: 40001, and by then the parent
+/// has no place for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_whose_partition_is_dropped_meanwhile_may_be_run_again() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE gi (a INT) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut x, "CREATE TABLE gi1 PARTITION OF gi FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE gi1").await;
+    let stored = spawn(&db, session(&db), "INSERT INTO gi VALUES (1)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!stored.is_finished(), "the INSERT did not wait");
+    ok(&db, &mut x, "COMMIT").await;
+    let (mut y, out) = within("the INSERT", stored).await.unwrap();
+    assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{out:?}");
+    let again = send(&db, &mut y, "INSERT INTO gi VALUES (1)").await.unwrap_err();
+    assert!(again.contains("23514"), "{again}");
+}
+
+/// `DROP TABLE IF EXISTS t; CREATE TEMP TABLE t` in blocks beside each other:
+/// a name no table has is not kept locked, written in a function too. One
+/// the block renamed a table from is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_keeps_no_lock_on_a_name_it_found_no_table_under() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE was (a INT)").await;
+    ok(&db, &mut x, "CREATE FUNCTION gone() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN DROP TABLE IF EXISTS nn; RETURN 1; END $$").await;
+    for dropped in ["DROP TABLE IF EXISTS nn", "SELECT gone()"] {
+        ok(&db, &mut x, "BEGIN").await;
+        ok(&db, &mut x, dropped).await;
+        let (_, out) = within("a DROP beside it", spawn(&db, session(&db), "DROP TABLE IF EXISTS nn")).await.unwrap();
+        out.unwrap();
+        ok(&db, &mut x, "COMMIT").await;
+    }
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "ALTER TABLE was RENAME TO now_is").await;
+    ok(&db, &mut x, "DROP TABLE IF EXISTS was").await;
+    let made = spawn(&db, session(&db), "CREATE TABLE was (b INT)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!made.is_finished(), "the CREATE did not wait for the rename");
+    ok(&db, &mut x, "ROLLBACK").await;
+    let (_, out) = within("the CREATE", made).await.unwrap();
+    assert!(out.is_err_and(|e| e.contains("42P07")));
+    ok(&db, &mut x, "SELECT a FROM was").await;
+}
+
 /// The statements that are the first to need a catalogue's table, at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_objects_of_a_kind_are_made_beside_each_other() {
