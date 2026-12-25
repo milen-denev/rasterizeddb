@@ -2640,8 +2640,10 @@ source) all run now and are no longer gaps. What is still missing:
   ON` or `FOR UPDATE`.
   Parameters may have a `DEFAULT`, be named in a call (`f(a => 1)`), and be
   `OUT`, `INOUT` or `VARIADIC`; a `LANGUAGE javascript` function has no `OUT`
-  or `VARIADIC` ones. Functions of one name are told apart by their number of
-  arguments, not by the types (42723).
+  or `VARIADIC` ones. Functions of one name are told apart by the number
+  and the types of their arguments. A domain counts as its base type, and
+  versions before 1.2.10 do not open a database that has two functions of one
+  name with as many arguments.
   A function that cannot be written into the query (a loop, a write, an
   exception handler, a call of itself) and whose argument reads a column is
   run beforehand. One that writes, or calls `random()` or the like, is run
