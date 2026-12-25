@@ -197,7 +197,12 @@ fn column_of(definition: &str) -> Option<Column> {
     }
     let (rest, generated) = super::generated::split_clause(definition);
     let (rest, default) = super::column_default::split_clause(&rest);
+    let kept = default.is_none();
     let expression = default.or(generated)?;
+    // PostgreSQL asks first whether a generation expression is immutable.
+    if kept && super::generated::is_volatile(&expression) {
+        return None;
+    }
     let (name, end) = leading_identifier(&rest)?;
     // Its type ends at the first of the constraints behind it.
     const NEXT: &[&str] = &[
@@ -245,7 +250,7 @@ mod tests {
         is("n numeric(10, 2) DEFAULT 1", "n", "numeric(10, 2)", "1");
         is("w timestamp with time zone DEFAULT now() NOT NULL", "w", "timestamp with time zone", "now()");
         is("g int GENERATED ALWAYS AS (a > 1) STORED", "g", "int", "a > 1");
-        for none in ["a int", "CHECK (a > 0)", "PRIMARY KEY (a)", "LIKE s INCLUDING DEFAULTS"] {
+        for none in ["a int", "CHECK (a > 0)", "PRIMARY KEY (a)", "LIKE s INCLUDING DEFAULTS", "g int GENERATED ALWAYS AS (current_date) STORED"] {
             assert_eq!(read(none), None, "{none}");
         }
     }
