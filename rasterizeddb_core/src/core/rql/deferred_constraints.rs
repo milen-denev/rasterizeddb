@@ -25,6 +25,9 @@
 //! `foreign_keys.deferral` switch ([`set_enabled`]) turns it off: every key
 //! is then checked at once, as before.
 //!
+//! A peer's transaction that is applied ([`begin_applied`]) waits so under
+//! every deferrable key.
+//!
 //! # `DEFERRABLE` keys: UNIQUE and PRIMARY KEY
 //!
 //! One is checked as the statement ends, or at COMMIT where it is deferred.
@@ -186,9 +189,9 @@ struct Block {
     named: HashMap<String, bool>,
     /// Keys noted for COMMIT, each once.
     pending: PutOff,
-    /// It is a transaction of another node that is applied: that node has
-    /// checked its references, and its DEFERRABLE keys are looked at as it
-    /// ends, whenever they were there.
+    /// It is a transaction of another node that is applied: what it wrote
+    /// under a DEFERRABLE key, or a foreign key that is one, is looked at as
+    /// it ends, whenever that was there.
     applied: bool,
 }
 
@@ -206,19 +209,24 @@ pub fn begin_block(database: &Database, tx: TxId) {
 
 /// `tx` applies a transaction of another node.
 pub(crate) fn begin_applied(database: &Database, tx: TxId) {
-    if any_key() {
-        BLOCKS.lock().insert(key(database, tx), Block { applied: true, ..Default::default() });
-    }
+    BLOCKS.lock().insert(key(database, tx), Block { applied: true, ..Default::default() });
 }
 
 /// Every statement of the transaction `tx` applies was run.
 pub(crate) async fn applied(database: &Arc<Database>, tx: TxId) -> Result<(), String> {
-    if !any_key() {
-        return Ok(());
-    }
     let put_off = take_pending(database, tx);
     end_block(database, tx);
-    check_keys(database, tx, put_off.keys.iter()).await
+    if put_off.is_empty() {
+        return Ok(());
+    }
+    // (By its owner, as its statements were: a parent is locked for it.)
+    crate::core::mvcc::owner::under(
+        &database.transactions,
+        tx,
+        crate::core::mvcc::owner::OwnerKind::Replication,
+        validate_all(database, tx, &put_off),
+    )
+    .await
 }
 
 /// The block ended, committed or not: what it noted is forgotten.
@@ -239,7 +247,9 @@ pub fn forget(database_id: u64, tx: TxId) {
 
 /// Whether `fk` waits for COMMIT in `tx` now.
 fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
-    !block.applied && deferred_in(block, &fk.name, fk.deferral)
+    // (Whether that transaction moved the key is not told: a child written
+    // before its parent stopped the stream.)
+    block.applied && fk.deferral.deferrable() || deferred_in(block, &fk.name, fk.deferral)
 }
 
 fn deferred_in(block: &Block, name: &str, deferral: Deferral) -> bool {
@@ -349,6 +359,22 @@ pub(crate) fn has_pending_key(database: &Database, tx: TxId, table: &str) -> boo
         && BLOCKS.lock().get(&key(database, tx)).is_some_and(|b| b.pending.keys.iter().any(|k| k.table.eq_ignore_ascii_case(table)))
 }
 
+/// The values of `table` that `tx`, which applies a transaction of another
+/// node, was to look up as it ends, looked up now: that node had none left as
+/// it came to change the table, or it would have refused to.
+pub(crate) async fn settle_applied(database: &Arc<Database>, tx: TxId, table: &str) -> Result<(), String> {
+    let now: HashSet<KeyValue> = match BLOCKS.lock().get_mut(&key(database, tx)) {
+        Some(block) if block.applied => {
+            let all = std::mem::take(&mut block.pending.keys);
+            let (now, later): (HashSet<_>, HashSet<_>) = all.into_iter().partition(|k| k.table.eq_ignore_ascii_case(table));
+            block.pending.keys = later;
+            now
+        }
+        _ => return Ok(()),
+    };
+    check_keys(database, tx, now.iter()).await
+}
+
 /// Refuses each of `keys` that two rows have, as `tx` sees them. A row of a
 /// transaction that has not ended is waited for, as an insert waits for it.
 pub(crate) async fn check_keys<'a>(database: &Arc<Database>, tx: TxId, keys: impl Iterator<Item = &'a KeyValue>) -> Result<(), String> {
@@ -455,27 +481,26 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
     };
     let all_set = fk.columns.iter().map(|c| format!("c.{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
 
-    if let Some((column, parent_column)) = fk.single() {
-        // The parents found, key-share locked to COMMIT as an immediate check
-        // locks them, against the distinct keys the children hold.
-        let (c, p) = (ident(column), ident(parent_column));
-        let mut locked = Ok(0);
-        for holder in &holders {
-            let held = ident(holder);
-            let found = count(format!(
-                "SELECT {p} FROM {held} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
-            ))
-            .await;
-            locked = locked.and_then(|before| found.map(|found| before + found));
-        }
-        let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {c} IS NOT NULL")).await;
-        match (locked, wanted) {
-            (Ok(locked), Ok(wanted)) if locked >= wanted => return Ok(()),
-            // Short: the query below names the key.
-            (Ok(_), Ok(_)) => {}
-            (Err(e), _) | (_, Err(e)) => {
-                log::warn!("deferred foreign key \"{}\" checked without locking its parents: {}", fk.name, e);
-            }
+    // The parents found, key-share locked to COMMIT as an immediate check
+    // locks them, against the distinct keys the children hold.
+    let listed = |columns: &[String]| columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+    let (c, p) = (listed(&fk.columns), listed(&fk.parent_columns));
+    let set = fk.columns.iter().map(|c| format!("{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
+    let of = if fk.is_composite() { format!("({p})") } else { p.clone() };
+    let mut locked = Ok(0);
+    for holder in &holders {
+        let held = ident(holder);
+        let found = count(format!("SELECT {p} FROM {held} WHERE {of} IN (SELECT {c} FROM {child} WHERE {set}) FOR KEY SHARE")).await;
+        locked = locked.and_then(|before| found.map(|found| before + found));
+    }
+    let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {set}")).await;
+    match (locked, wanted) {
+        // (What MATCH FULL asks of a key partly NULL is asked below.)
+        (Ok(locked), Ok(wanted)) if locked >= wanted && !(fk.match_full && fk.is_composite()) => return Ok(()),
+        // Short: the query below names the key.
+        (Ok(_), Ok(_)) => {}
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("deferred foreign key \"{}\" checked without locking its parents: {}", fk.name, e);
         }
     }
 

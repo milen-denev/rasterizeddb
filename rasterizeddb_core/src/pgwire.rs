@@ -341,6 +341,8 @@ mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
 #[cfg(test)]
+mod replicated_numbers_tests;
+#[cfg(test)]
 mod exclusion_tests;
 mod fixed_rows;
 mod native_session;

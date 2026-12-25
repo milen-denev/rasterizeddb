@@ -5521,6 +5521,9 @@ pub(crate) struct DeferredSelfReferences {
     /// Keys onto other tables wait too: another part of the statement may
     /// write the parent ([`one_of_several_writes`]).
     of_any_table: bool,
+    /// The statement, by a number of its own, once a peer was told of it
+    /// ([`checks_put_off`]); 0 before.
+    statement: u64,
 }
 
 impl DeferredSelfReferences {
@@ -6512,8 +6515,7 @@ async fn putting_off<F: std::future::Future>(
     let mut children = std::mem::take(&mut checks.children);
     children.of_any_table = table.is_none();
     if checks.statement == 0 {
-        static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        checks.statement = STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        checks.statement = next_statement();
     }
     let (out, put_off, children) = ROW_BY_ROW
         .scope(
@@ -6612,13 +6614,36 @@ impl ChecksLeft {
     }
 }
 
+/// A number for a client's statement whose checks wait for its end.
+fn next_statement() -> u64 {
+    static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The number of the client's statement the one running has put checks off
-/// to the end of, or 0 (`triggers::marked`).
+/// to the end of, or 0 (`triggers::marked`). The rows of a plain `INSERT` are
+/// sent as a statement each, too: one that references a later row of it was
+/// refused at the peer.
 pub(crate) fn checks_put_off() -> u64 {
-    ROW_BY_ROW
+    let of_several = ROW_BY_ROW
         .try_with(|(_, statement, held, _)| {
             let any = !held.lock().is_empty() || deferred_mark().is_some_and(|checks| checks > 0);
             if any { *statement } else { 0 }
+        })
+        .unwrap_or(0);
+    if of_several != 0 {
+        return of_several;
+    }
+    DEFERRED_SELF_REFERENCES
+        .try_with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            if deferred.checks.is_empty() {
+                return 0;
+            }
+            if deferred.statement == 0 {
+                deferred.statement = next_statement();
+            }
+            deferred.statement
         })
         .unwrap_or(0)
 }
@@ -21158,10 +21183,14 @@ pub(crate) fn insert_arity_refusal(
 /// - `OVERRIDING USER VALUE` drops what was written for every identity
 ///   column, so each takes the next value of its sequence.
 ///
+/// `repeated`: the row was written at a peer, which refused what it had to. A
+/// 1.2.9 one leaves the clause out of what it sends.
+///
 /// Per tuple, after a multi-row `VALUES` is split, with its column list.
 fn identity_insert_rewrite(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     schema: Option<&crate::core::row::schema::TableSchema>,
+    repeated: bool,
 ) -> Option<Result<crate::core::rql::lexer_s1::InsertRowData, String>> {
     use crate::core::rql::column_default::{identity_of, IdentityKind};
     let (text, overriding) = match crate::core::rql::lexer_ir::split_overriding(&row_data.query) {
@@ -21186,7 +21215,7 @@ fn identity_insert_rewrite(
             match overriding {
                 Some(crate::core::rql::lexer_ir::Overriding::User) => ignored.push(name.clone()),
                 Some(crate::core::rql::lexer_ir::Overriding::System) => {}
-                None if kind == IdentityKind::Always => {
+                None if kind == IdentityKind::Always && !repeated => {
                     return Some(Err(format!(
                         "cannot insert a non-DEFAULT value into column \"{}\": it is an identity column \
                          defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)",
@@ -21679,6 +21708,13 @@ async fn declare_calls(
         let table = &create_table.table_name;
         for key in &create_table.unique_keys {
             repeated::peers_have_the_key(database, table, key, tx)?;
+        }
+        let keyed = create_table.primary_key.is_some()
+            || !create_table.unique_columns.is_empty()
+            || !create_table.unique_keys.is_empty()
+            || !create_table.foreign_keys.is_empty();
+        if keyed && create_table.special.is_column_only() {
+            repeated::peers_key_columns(database, table, tx)?;
         }
         let calls = create_table.checks.iter().map(|c| &c.written).chain(create_table.generated.iter().map(|g| &g.written));
         for written in calls {
@@ -22882,7 +22918,7 @@ async fn row_to_store(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Option<()> {
-    let identity = match identity_insert_rewrite(row_data, Some(schema)) {
+    let identity = match identity_insert_rewrite(row_data, Some(schema), database.replication.is_applying(tx)) {
         Some(rewritten) => Some(rewritten.ok()?),
         None => None,
     };
@@ -23673,6 +23709,22 @@ fn no_table_notice(name: &str) {
         "00000",
         format!("table \"{name}\" does not exist, skipping"),
     );
+}
+
+/// Drops `name` when it is a temporary table that a peer's transaction made
+/// here and left as it was given up: the same transaction is tried again, and
+/// no other makes a table of that name.
+fn drop_left_behind<'a>(
+    database: &'a Arc<Database>,
+    name: &'a str,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) && database.has_table(name) {
+            let name = crate::core::rql::views::quote_ident(name);
+            crate::core::rql::cte::drop_temps(database, &[name], tx).await;
+        }
+    })
 }
 
 /// `CREATE TABLE … AS` (`rql::ctas`). The name is checked first, as
@@ -30293,6 +30345,11 @@ async fn set_access_method(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
                 ));
             }
+            if (has_any_key(&schema) || schema.foreign_keys.iter().any(|k| !k.is_deleted))
+                && let Err(e) = repeated::peers_key_columns(database, table_name, tx)
+            {
+                return ddl_error(&e);
+            }
             #[cfg(feature = "sharding_raft")]
             if has_any_key(&schema)
                 && let Err(e) = crate::core::shard::members::may_have_keys(table_name)
@@ -30583,6 +30640,11 @@ async fn alter_table_action(
     use crate::core::rql::nullable;
 
     // The values a block looks up at its COMMIT are kept as they are stored.
+    if database.replication.is_applying(tx)
+        && let Err(e) = Box::pin(crate::core::rql::deferred_constraints::settle_applied(database, tx, &plan.table_name)).await
+    {
+        return ddl_error(&e);
+    }
     if crate::core::rql::deferred_constraints::has_pending_key(database, tx, &plan.table_name) {
         return ddl_error(&format!(
             "55006: cannot ALTER TABLE \"{}\" because it has pending trigger events",
@@ -30667,6 +30729,11 @@ async fn alter_table_action(
     if let Err(e) = crate::core::ledger_hooks::admit(&schema, crate::core::ledger_hooks::WriteKind::Alter(clause)) {
         return ddl_error(&e);
     }
+    if schema.special.is_column_only()
+        && let Err(e) = repeated::peers_alter_columns(database, &plan.table_name, &plan.action, tx)
+    {
+        return ddl_error(&e);
+    }
 
     // The rest of the action's complete lock set (§7 step 1, finding L11):
     // the RENAME target, the FK children whose sidecars it rewrites, the
@@ -30745,6 +30812,9 @@ async fn alter_table_action(
             };
         }
         AlterAction::ReplicaIdentity { to } => {
+            if let Err(e) = repeated::peers_know(database, &plan.table_name, "ALTER TABLE … REPLICA IDENTITY", tx) {
+                return ddl_error(&e);
+            }
             let records = match Box::pin(crate::core::rql::replica_identity::records(database, &plan.table_name, &schema, &to, tx)).await {
                 Ok(records) => records,
                 Err(e) => return ddl_error(&e),
@@ -36465,7 +36535,10 @@ pub(crate) async fn insert_loaded_row(
         bound.hold(&insert_row.columns_writing_data).ok()?;
     }
     table.insert_row_in_txn(insert_row, tx).await.ok()?;
-    note_write(database, tx, 0, sql, Some(table_name));
+    let text = std::borrow::Cow::Borrowed(sql);
+    let is_sent = crate::core::rql::replicated_values::drawn::is_sent(database, tx, 0);
+    let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
+    note_write(database, tx, 0, &text, Some(table_name));
     Some(())
 }
 
@@ -36694,7 +36767,11 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
         return;
     }
     if depth == 0 {
-        database.replication.note_statement(tx, sql, table);
+        let sent = match crate::core::rql::replicated_values::drawn::is_sent(database, tx, depth) {
+            true => crate::core::rql::replicated_values::drawn::without_answer(sql),
+            false => sql,
+        };
+        database.replication.note_statement(tx, sent, table);
         // A shard's Raft group carries schema changes as statements, in
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]
@@ -36784,6 +36861,9 @@ fn is_retryable_conflict(response: &[u8]) -> bool {
 /// same world and conflicts again; the bounded attempts then surface the
 /// error, which is what that level is supposed to do.
 pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
+    if database.replication.is_applying(tx) && is_of_a_peers_temporary(&database, &query) {
+        return ddl_ok(0);
+    }
     // Under the scope already in place (a statement's sub-execution joins its
     // owner); otherwise under the transaction's root, which is a block's owner
     // and is released by whoever ends the block.
@@ -36795,6 +36875,35 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
         execute_in_txn_inner(query, database, tx),
     )
     .await
+}
+
+/// Whether `query`, a statement of a peer's, writes only temporary tables of a
+/// session there that are not here any more: they are in memory, and this node
+/// has been started since they were made. Nobody reads them here but that
+/// session's later writes, which are refused for the want of them.
+fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
+    use crate::core::rql::cte::SESSION_TABLE_PREFIX;
+    let gone = |name: &str| name.starts_with(SESSION_TABLE_PREFIX) && !database.has_table(name);
+    let sql = match query {
+        QueryPurpose::InsertRow(data) => return gone(&data.table_name),
+        QueryPurpose::UpdateRow(sql)
+        | QueryPurpose::DeleteRow(sql)
+        | QueryPurpose::Truncate(sql)
+        | QueryPurpose::DropTable(sql)
+        | QueryPurpose::CreateIndex(sql)
+        | QueryPurpose::AddColumn(sql)
+        | QueryPurpose::DropColumn(sql)
+        | QueryPurpose::RenameColumn(sql) => sql,
+        _ => return false,
+    };
+    if !sql.contains(SESSION_TABLE_PREFIX) {
+        return false;
+    }
+    let mut written = crate::core::rql::lock_set::statement_lock_set(sql)
+        .into_iter()
+        .filter(|(_, mode)| *mode != TableMode::AccessShare)
+        .peekable();
+    written.peek().is_some() && written.all(|(name, _)| gone(&name))
 }
 
 /// A statement run again with its subqueries replaced. One inside another
@@ -37301,12 +37410,26 @@ async fn insert_row_resolved(
     // still reported success.
     // `OVERRIDING { SYSTEM | USER } VALUE` and identity columns, before
     // anything reads the column list: see `identity_insert_rewrite`.
-    let identity_rewrite = match identity_insert_rewrite(row_data, target.as_ref().map(|t| t.schema())) {
+    let identity_rewrite = match identity_insert_rewrite(row_data, target.as_ref().map(|t| t.schema()), database.replication.is_applying(tx)) {
         Some(Ok(data)) => Some(QueryPurpose::InsertRow(data)),
         Some(Err(e)) => return ddl_error(&e),
         None => None,
     };
     let (row_data, query) = match &identity_rewrite {
+        Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
+        _ => (row_data, query),
+    };
+    // On a node that sends its statements to peers, the numbers the row takes
+    // of sequences: a peer would count on by itself.
+    let is_sent = crate::core::rql::replicated_values::drawn::is_sent(database, tx, depth);
+    let drawn_rewrite = match target.as_ref().map(|t| t.schema()).filter(|_| is_sent) {
+        Some(schema) => match crate::core::rql::replicated_values::drawn::of_insert(database.id, row_data, schema) {
+            Ok(data) => data.map(|data| Box::new(QueryPurpose::InsertRow(data))),
+            Err(e) => return ddl_error(&e),
+        },
+        None => None,
+    };
+    let (row_data, query) = match drawn_rewrite.as_deref() {
         Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
         _ => (row_data, query),
     };
@@ -37415,6 +37538,13 @@ async fn insert_row_resolved(
     };
 
     let schema = &table.schema;
+    if is_sent
+        && schema.special.is_column_only()
+        && (row_data.on_conflict_do_nothing || row_data.on_conflict_update.is_some())
+        && let Err(e) = repeated::no_older_peer(&database, table_name, "INSERT … ON CONFLICT into column-only table", tx)
+    {
+        return ddl_error(&e);
+    }
 
     // A RETURNING clause turns the write into a statement that also
     // produces rows. Resolving it before the insert means a bad column
@@ -37473,6 +37603,13 @@ async fn insert_row_resolved(
         }
     };
     if let Some(sql) = statement {
+        // (Read again, it is held to what a client may write, and the clause
+        // that allowed it was taken out.)
+        let sql = if identity_rewrite.is_some() || drawn_rewrite.is_some() {
+            crate::core::rql::replicated_values::drawn::told(schema, sql.into()).into_owned()
+        } else {
+            sql
+        };
         let Some(rewritten) = recognize_query_purpose(&sql) else {
             return ddl_error("could not parse the statement after JSON mapping");
         };
@@ -37656,7 +37793,9 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            note_write(&database, tx, depth, &row_data.statement_text_ref(), Some(table_name));
+            let text = row_data.statement_text_ref();
+            let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
+            note_write(&database, tx, depth, &text, Some(table_name));
             if let Some(row) = returned_row {
                 // JSON columns still hold the reference the rewrite put
                 // there; the builder hydrates them into documents.
@@ -38367,6 +38506,9 @@ async fn execute_with_need_inner(
                 if let Some(reason) = crate::core::rql::cte::reserved_name_refusal(&create_table.table_name) {
                     return ddl_error(&reason);
                 }
+                if database.replication.is_applying(tx) {
+                    drop_left_behind(&database, &create_table.table_name, tx).await;
+                }
                 // ACCESS EXCLUSIVE on the new name and SHARE on each parent it
                 // references, before anything is checked or written (§7; see
                 // `lock_create_target`).
@@ -38875,6 +39017,20 @@ async fn execute_with_need_inner(
                 }
             }
 
+            // The peers are sent the numbers it takes of sequences.
+            if let QueryPurpose::UpdateRow(sql) = &query
+                && crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth)
+            {
+                match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse UPDATE query") };
+                        return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                    }
+                    Err(e) => return ddl_error(&e),
+                }
+            }
+
             let schema_fields;
 
             // Parse UPDATE ... using schema
@@ -38959,6 +39115,26 @@ async fn execute_with_need_inner(
                 _ => Vec::new(),
             };
             let default_rewrite = default_update_statement(&query, &table.schema, database.id, &read_defaults);
+            // (`SET c = DEFAULT` of a column that takes a sequence's next.)
+            if let Some(QueryPurpose::UpdateRow(sql)) = &default_rewrite
+                && crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth)
+            {
+                match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse UPDATE query") };
+                        // The peers would refuse the number for such a column.
+                        if identity_update_refusal(&again, &table.schema).is_some() {
+                            return ddl_error(
+                                "0A000: SET … = DEFAULT of a GENERATED ALWAYS identity column is not supported on a node that \
+                                 sends its statements to others: each would give the row a number of its own",
+                            );
+                        }
+                        return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                    }
+                    Err(e) => return ddl_error(&e),
+                }
+            }
             let query = default_rewrite.as_ref().unwrap_or(&query);
             let generated_rewrite = match generated_update_statement(query, &table.schema, database.replication.is_applying(tx)) {
                 Ok(rewrite) => rewrite,
@@ -39089,6 +39265,9 @@ async fn execute_with_need_inner(
             }
             let by_column = table.schema.special.is_column_only();
             if by_column && let Err(e) = Box::pin(refuse_settled(&database, &table_name, tx)).await {
+                return ddl_error(&e);
+            }
+            if by_column && let Err(e) = repeated::no_older_peer(&database, &table_name, "UPDATE of column-only table", tx) {
                 return ddl_error(&e);
             }
 
@@ -39590,6 +39769,17 @@ async fn execute_with_need_inner(
             if let QueryPurpose::DeleteRow(sql) = &query {
                 if crate::core::rql::join::find_keyword(sql, "USING", 0).is_some() {
                     return Box::pin(execute_delete_using(sql, &database, depth, tx)).await;
+                }
+                // As the UPDATE arm does.
+                if crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth) {
+                    match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                        Ok(None) => {}
+                        Ok(Some(text)) => {
+                            let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse DELETE query") };
+                            return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                        }
+                        Err(e) => return ddl_error(&e),
+                    }
                 }
             }
             // Parse DELETE ... using schema

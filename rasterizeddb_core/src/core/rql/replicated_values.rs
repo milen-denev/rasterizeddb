@@ -19,12 +19,15 @@
 //!   literal can stand for, and the statement is refused (0A000) rather than
 //!   left to diverge.
 //!
+//! The numbers of sequences are written in row by row ([`drawn`]).
+//!
 //! The statement then runs as rewritten, so the origin stores exactly what
 //! the peers will. A `RETURNING` list is left alone: it changes no row. A
 //! read is never rewritten, and a node that is not replicating runs every
 //! statement as written.
 
 mod by_place;
+pub(crate) mod drawn;
 mod schema_text;
 
 /// What [`fold`] made of a statement.
@@ -92,7 +95,9 @@ pub fn calls_volatile(text: &str) -> bool {
 /// [`fold_defaults`], then [`fold`] on what it made: a replicating node's
 /// write, with every value a peer would compute anew written into it.
 pub async fn fold_write(sql: &str, database: &rclite::Arc<crate::core::database::Database>) -> Fold {
-    if super::kept_rows::asks(sql) {
+    // (A read is sent to nobody: what its functions write is, each statement
+    // by itself.)
+    if super::kept_rows::asks(sql) && (write_kind(sql).is_some() || !is_read(sql)) {
         return Fold::Refused(
             "a write that calls a function run for each row would find no values on the nodes replicating it: replication \
              sends the statement, not the rows. Write the values in an INSERT … VALUES, or in a loop of a function"
@@ -248,6 +253,12 @@ fn fold_calls(sql: &str) -> Fold {
     }
     out.push_str(&sql[copied..]);
     Fold::Rewritten(out)
+}
+
+/// Whether `sql`, no write by [`write_kind`], begins as a query does.
+fn is_read(sql: &str) -> bool {
+    first_word(sql).is_some_and(|w| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|read| w.eq_ignore_ascii_case(read)))
+        && crate::core::sql_scan::select_into(sql).is_none()
 }
 
 /// The statement's verb when it writes, `None` for anything else. A `WITH`

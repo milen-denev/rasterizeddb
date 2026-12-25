@@ -772,6 +772,14 @@ pub(crate) fn with_insert_values(sql: &str, supplied: &[(String, String)]) -> Op
     Some(out)
 }
 
+/// The `INSERT … VALUES` `sql`, which names its columns, with `OVERRIDING
+/// SYSTEM VALUE`; `None` where it does not read so.
+pub(crate) fn overriding_system_value(sql: &str) -> Option<String> {
+    let columns_close = matching_paren(sql, sql.find('(')?)?;
+    let values_at = find_word(sql, "VALUES", columns_close)?;
+    Some(format!("{} OVERRIDING SYSTEM VALUE {}", sql[..values_at].trim_end(), &sql[values_at..]))
+}
+
 /// The names of a column list, each as written and trimmed. A comma in
 /// quotes is part of a name (`"sel,ect"`): split at it, the name was two
 /// columns the table does not have.

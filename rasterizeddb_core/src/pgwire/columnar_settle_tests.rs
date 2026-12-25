@@ -1178,3 +1178,25 @@ async fn a_dropped_column_of_a_column_only_table_takes_its_views() {
     assert_eq!(column(&db, &mut s, "SELECT b FROM of_b ORDER BY id").await, ["100", "200", "300"]);
     assert_eq!(column(&db, &mut s, "SELECT sum(b) FROM cv").await, ["600"]);
 }
+
+/// Breaks when a peer asks of the settled rows' table what a client is told:
+/// that its columns are changed by an `ALTER` of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alter_of_a_settling_table_reaches_a_replica() {
+    let (first, second) = two_nodes().await;
+    let (mut s, mut t) = (session(&first), session(&second));
+    for sql in [
+        "CREATE SETTLING TABLE ca (id INT PRIMARY KEY, done BOOLEAN, v INT) SETTLE WHEN (done)",
+        "ALTER TABLE ca ADD COLUMN note TEXT DEFAULT 'n'",
+        "ALTER TABLE ca ALTER COLUMN v TYPE BIGINT USING v * 2",
+        "ALTER TABLE ca RENAME COLUMN note TO said",
+        "ALTER TABLE ca DROP COLUMN v",
+    ] {
+        ok(&first, &mut s, sql).await;
+    }
+    let columns = "SELECT string_agg(table_name || '.' || column_name || ' ' || data_type, ',' ORDER BY table_name, ordinal_position) \
+                   FROM information_schema.columns WHERE table_name IN ('ca', 'ca_settled')";
+    let here = one(&first, &mut s, columns).await;
+    assert_eq!(here.matches(".said text").count(), 2, "{here}");
+    until(&second, &mut t, columns, &here).await;
+}
