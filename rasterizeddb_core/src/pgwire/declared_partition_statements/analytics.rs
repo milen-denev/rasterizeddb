@@ -954,6 +954,38 @@ pub(crate) async fn rows_of(
             }
         }
     }
+    // How many NULLs a column holds, and how its values are stored, are told
+    // to who may read the column, and to nobody policies hold on the table,
+    // as PostgreSQL's `pg_stats` tells them.
+    if view == "pg_rdb_columnar_columns"
+        && !out.is_empty()
+        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+    {
+        use crate::core::rql::{policies, privileges};
+        let rights = privileges::load_shared(database, tx).await?;
+        let above = policies::all_parents(database, tx).await?;
+        // Of the partition last seen, whose columns stand together: its
+        // name, whether all of it may be read, and the columns that may.
+        let mut last: Option<(String, bool, Vec<String>)> = None;
+        for row in &mut out {
+            let [V::T(table), V::T(partition), V::T(column), encodings, nulls, _] = row.as_mut_slice() else { continue };
+            if last.as_ref().is_none_or(|(name, ..)| *name != *partition) {
+                let held = policies::holds(&rights, &above, &who.user, partition) || policies::holds(&rights, &above, &who.user, table);
+                let names = [table.as_str(), partition.as_str()];
+                let whole = !held && names.iter().any(|name| privileges::allows(&rights, &who.user, name, "SELECT"));
+                let some = match held || whole {
+                    true => Vec::new(),
+                    false => names.iter().flat_map(|name| privileges::granted_columns(&rights, &who.user, name, "SELECT")).collect(),
+                };
+                last = Some((partition.clone(), whole, some));
+            }
+            let readable = last.as_ref().is_some_and(|(_, whole, some)| *whole || some.iter().any(|c| c.eq_ignore_ascii_case(column)));
+            if !readable {
+                *encodings = V::N;
+                *nulls = V::N;
+            }
+        }
+    }
     Ok(out)
 }
 

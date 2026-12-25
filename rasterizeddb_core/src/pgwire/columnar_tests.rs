@@ -2246,3 +2246,35 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     assert!(e.contains("42P16") && e.contains("USING columnar"), "{e}");
     assert!(!db.has_table("nt"));
 }
+
+/// How many NULLs a column holds is told to who may read the column.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_columns_view_counts_nulls_for_who_may_read_them() {
+    use super::roles_tests::{act_as, roles};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["none", "some", "whole"]).await;
+    fill(&db, &mut s, "cnr", 8_000, 3).await;
+    copy_of(&db, &mut s, "cno", "cnr", "column_only").await;
+    ok(&db, &mut s, "GRANT SELECT (note) ON cno TO some").await;
+    ok(&db, &mut s, "GRANT SELECT ON cno TO whole").await;
+    let ask = "SELECT column_name, nulls, encodings FROM pg_rdb_columnar_columns WHERE table_name = 'cno' ORDER BY column_name";
+    let all = pg_rows(&db, &mut s, ask).await;
+    assert!(all.len() > 2 && all.iter().all(|r| r[1].is_some()), "{all:?}");
+    let blank = |but: &str| -> Rows {
+        all.iter().map(|r| if r[0].as_deref() == Some(but) { r.clone() } else { vec![r[0].clone(), None, None] }).collect()
+    };
+    for policies in [false, true] {
+        for (role, told) in [("none", blank("")), ("some", blank("note")), ("whole", all.clone())] {
+            let told = if policies { blank("") } else { told };
+            act_as(&mut s, Some(role));
+            let viewer = crate::core::cancel::Viewer { user: role.to_string(), superuser: false };
+            let shown = crate::core::cancel::VIEWER.scope(viewer, pg_rows(&db, &mut s, ask)).await;
+            assert_eq!(shown, told, "{role}, policies: {policies}");
+        }
+        act_as(&mut s, None);
+        ok(&db, &mut s, "ALTER TABLE cno ENABLE ROW LEVEL SECURITY").await;
+    }
+    let viewer = crate::core::cancel::Viewer { user: "rasterized".to_string(), superuser: true };
+    assert_eq!(crate::core::cancel::VIEWER.scope(viewer, pg_rows(&db, &mut s, ask)).await, all);
+}

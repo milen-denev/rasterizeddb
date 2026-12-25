@@ -222,7 +222,7 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
 | View | What it shows |
 |---|---|
 | `pg_rdb_columnar_partitions` | One row for each partition of a partitioned table and for each columnar or column-only table: its time range, `storage`, `row_groups`, `rows_in_columns`, `rows_outside`, `columnar_bytes`, `total_bytes`. |
-| `pg_rdb_columnar_columns` | The stored columns. |
+| `pg_rdb_columnar_columns` | The stored columns. `encodings` and `nulls` are NULL for a column you may not `SELECT`, and for a table whose row-level security applies to you. |
 | `pg_rdb_analytics_tables` | The analytics tables and their settings. |
 | `pg_rdb_analytics_jobs` | The background jobs, with `last_run`, `last_error` and `next_run`. |
 
