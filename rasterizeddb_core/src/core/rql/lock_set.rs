@@ -1712,7 +1712,9 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
                 let outer = depth!().list;
                 depths.push(Depth { arguments, ..Depth::opened(call) });
                 i += 1;
-                if item_paren.take() == Some(i - 1) && !call {
+                // (After a name, quoted too, they are its arguments or its
+                // columns, not a list.)
+                if item_paren.take() == Some(i - 1) && !arguments {
                     let mode = outer.unwrap_or(TableMode::AccessShare);
                     // `FROM (a JOIN b ON …)`: a parenthesised join is a
                     // relation list of its own; `((…))` nests one.
@@ -2288,6 +2290,9 @@ mod tests {
             "SELECT f(ARRAY[SELECT v FROM t])",
             "SELECT g(f(1, SELECT v FROM t))",
             "SELECT * FROM f(1, SELECT v FROM t) x",
+            "SELECT * FROM \"f\"(1, SELECT v FROM t) x",
+            "SELECT * FROM f((SELECT v FROM t)) x",
+            "SELECT f(ARRAY[1, TABLE t])",
         ] {
             assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
         }
@@ -2563,6 +2568,7 @@ mod tests {
             "SELECT * FROM \"t\"WHERE\"t\".\"a\"=1",
             "SELECT * FROM\"a\".\"t\"x JOIN\"u\"ON true",
             "SELECT * FROM t/* a */,u-- b",
+            "SELECT * FROM \"f\"('x', $1), \"a\".\"f\"('x') AS \"g\"(a, b)",
             "SELECT * FROM generate_series(1, 3)g, unnest(ARRAY[1, 2]) WITH ORDINALITY AS x(a, b), LATERAL (SELECT 1) y",
             "SELECT * FROM ONLY t, ONLY (u), LATERAL f(t.a) AS g(a int, b text)",
             "SELECT * FROM pg_catalog.pg_class c JOIN information_schema.tables ON c.relname = table_name",
