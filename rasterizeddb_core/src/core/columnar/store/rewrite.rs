@@ -767,14 +767,13 @@ pub struct NotWhole {
 /// without them, and one a column was added to since with that column, the groups are moved together and the manifest is written
 /// anew. An older server reads the table after it, unless rows are left that
 /// some transaction may still see.
-pub async fn make_whole<S: StorageIO>(table: &Table<S>) -> io::Result<NotWhole> {
+///
+/// Under the caller's leave to compact, which a snapshot's copy waits for.
+pub async fn make_whole<S: StorageIO>(table: &Table<S>, _leave: &crate::core::vacuum::CompactionPermit) -> io::Result<NotWhole> {
     if !table.schema.special.is_column_only() {
         return Ok(NotWhole::default());
     }
     let _mover = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
-    // (Waited for, as the compaction of the row files does.)
-    #[cfg(feature = "s3_backup")]
-    let _permit = crate::core::backup::compaction_permit().await;
     forget_gone(table).await?;
     let marked: Vec<u64> = {
         let mut state = table.columnar_changes.state.lock().await;

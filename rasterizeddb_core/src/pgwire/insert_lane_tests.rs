@@ -277,7 +277,8 @@ async fn what_a_table_declares_holds_for_every_row() {
 async fn the_rows_of_a_values_are_stored_together_alike() {
     let _g = SWITCH.lock().await;
     let _on = OnAgain;
-    let db = crate::replication::test_support::in_memory_database().await;
+    // (On disk: a database in memory has no partitions.)
+    let db = super::feature_round_tests::db_for("PARTITION BY HASH").await;
     let mut s = session(&db);
     source(&db, &mut s).await;
     for sql in [

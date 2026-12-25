@@ -428,10 +428,21 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
         }
     }
     let empty = crate::core::row::row::Row::default();
-    let Ok(Value::Data { bytes, db_type }) = expr::parse(unquoted, &[])
-        .and_then(|e| expr::eval(&e, &empty, &[]))
-        .and_then(|v| expr::from_engine_scale(v, field))
-    else {
+    let Ok(value) = expr::parse(unquoted, &[]).and_then(|e| expr::eval(&e, &empty, &[])) else {
+        return literal.to_string();
+    };
+    // A float is stored as its fifteen digits (`float8_numeric`): read as the
+    // float, `h` made of `r * 2` was not the stored `r` times two.
+    if field.db_type == DbType::DECIMAL
+        && let Some(number) = super::pg_numeric::of_float(&value)
+    {
+        let number = number.to_text();
+        return match field.scale.and_then(|scale| Some((crate::core::value_codec::parse_decimal_rounded(&number, scale)?, scale))) {
+            Some((stored, scale)) => crate::core::value_codec::format_decimal_scaled(stored, scale),
+            None => number,
+        };
+    }
+    let Ok(Value::Data { bytes, db_type }) = expr::from_engine_scale(value, field) else {
         return literal.to_string();
     };
     match db_type {

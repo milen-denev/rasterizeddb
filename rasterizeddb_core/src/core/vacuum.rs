@@ -1301,7 +1301,7 @@ pub const FILES_BEING_COPIED: &str = "a snapshot or a branch copy is reading the
 /// in between, let the lock go and start again.
 pub struct CompactionPermit {
     #[cfg(feature = "s3_backup")]
-    _gate: tokio::sync::RwLockReadGuard<'static, ()>,
+    _gate: crate::core::backup::SharedGate,
 }
 
 impl CompactionPermit {

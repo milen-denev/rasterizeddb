@@ -25,12 +25,15 @@
 - **`COPY` reads its data as PostgreSQL 18 does**, through a gateway too: in text format a line feed behind a backslash belongs to the value, and `\.` that is not alone on its line is refused (`22P04`). In CSV a line of `\.` is a value unless it is the last line, and without `ESCAPE` the escape is the quote: load a file that 1.2.9 wrote with a `QUOTE` of your own with `ESCAPE '"'`.
 - **`NOT NULL` constraints have names and stand in `pg_constraint`**, as in PostgreSQL 18. A tool that lists constraints will show them.
 - **`CREATE INDEX` refuses words behind its columns that are none of its clauses** (`42601`), such as `DEFERRABLE`, and a PL/pgSQL function with a wrong cursor argument, option or `ALIAS` is refused when it is created. `SET check_function_bodies = off` keeps such a function.
+- **`CREATE FUNCTION` refuses what PostgreSQL refuses**: a type that does not exist, an option given twice, and a body whose last query gives other columns than are declared (`42P13`). Identity columns and column constraints are held to PostgreSQL's rules too, such as `NULL` beside `PRIMARY KEY`. Try your migrations on a copy first.
 - **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
 - **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
 
 **Statements and transactions**
 
 - **All parts of a `WITH` read what was there when the statement began**, as in PostgreSQL. Hand rows from one part to the next with `RETURNING` ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#writes-in-a-with)).
+- **`INSERT … ON CONFLICT` under `REPEATABLE READ` or `SERIALIZABLE` fails with `40001`** where it meets a row that its snapshot does not show, as in PostgreSQL, with `DO NOTHING` too. Run the transaction again.
+- **An `UPDATE … FROM` or `DELETE … USING` outside a transaction waits for a row that another session holds**, as other writes do. Set a `lock_timeout` where it should not.
 - **`AFTER … FOR EACH ROW` triggers and foreign key actions run once all rows of the statement are written**, and the actions fire the triggers of the tables they write. Check triggers that count or log; `RESTRICT` answers `23001`.
 - **`SET` of a parameter that does not exist is refused** (`42704`), and so is one that only the server's start sets (`55P02`). Look at start scripts and connection strings; names with a dot, such as `myapp.x`, work as before.
 - **`CREATE`, `DROP` and `REINDEX … CONCURRENTLY` are refused in a transaction block** (`25001`), and in a request of several statements. Run each on its own, or leave the word out.
@@ -71,6 +74,8 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Temporary and recursive views**: `CREATE TEMP VIEW` makes a view for its session, as does a `CREATE VIEW` over a temporary table. `CREATE RECURSIVE VIEW` works too. So do `CREATE TEMP SEQUENCE`, and `GRANT`, policies and triggers on temporary tables.
 - **SQL cursors**: `DECLARE`, `FETCH` and `MOVE` in every direction, `WITH HOLD`, and `UPDATE` or `DELETE … WHERE CURRENT OF`. `pg_dump --inserts` works through them ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#cursors)).
 - **`RETURNING old.x, new.x`** gives a row as it was and as it is, also from `MERGE`. `MERGE` works on tables without a key, into views, in a `WITH` and with a join as its source.
+- **`RETURNING` takes subqueries**, in every kind of write. They read the tables as they were when the statement began, also where triggers, policies or `INSTEAD OF` triggers take part.
+- **`CHECK` and `FOREIGN KEY` constraints may be `NOT ENFORCED`**, as in PostgreSQL 18: they are listed and dumped, and no row is held to them.
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
 - **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
 - **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
@@ -83,11 +88,16 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, the options of an identity column (`INCREMENT`, `START`, `CYCLE` and the rest), `REPLICA IDENTITY` in all its forms, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
 - **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from 1.2.9 that calls a `LANGUAGE sql` function again, so that it follows the function.
 - **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
+- **`pg_dump` keeps more**: privileges, also those of columns and the default ones, `INCLUDE` columns, `COLLATE "C"`, and `COST`, `ROWS` and `PARALLEL` of functions. Defaults are shown with their type, as PostgreSQL prints them.
 
 ### Functions and triggers
 
 - **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body. An error in a body names the function, the line and the statement (`CONTEXT`).
 - **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. A 1.2.9 server reads such a function's row, but does not run it.
+- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature. A 1.2.9 server refuses to run such functions.
+- **Notices of a function reach the client from every run**, also where it is called for each row. A function that raises them is run for each different set of arguments, which is slower than before; take a `RAISE NOTICE` for debugging out of functions that are called for many rows.
+- **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
+- **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
 - **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, at most 100000. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
@@ -100,6 +110,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A large result is sent while it is read**, over the PostgreSQL, MySQL and SQL Server protocols, so the first rows come sooner. An error may follow rows already sent, as in PostgreSQL; `RDB_RESULT_STREAMING=0` turns it off ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#large-results-are-sent-while-they-are-read)).
 - **A large `COPY … FROM STDIN` into a table without triggers, foreign keys, policies or generated columns is loaded on every core.** `RDB_COPY_LANE=0` turns it off.
 - **A large `INSERT … SELECT` or `CREATE TABLE … AS` into such a table stores its rows many at a time** too (`RDB_INSERT_LANE=0` turns it off), and a large `UPDATE` or `DELETE` writes its rows many at a time (`RDB_WRITE_RUNS=0`).
+- **The rows of `INSERT … SELECT` and of an `INSERT` of many rows are also stored together** in partitioned tables, beside foreign keys and generated columns, and with `RETURNING` or `ON CONFLICT DO NOTHING`. `UPDATE … FROM` and `MERGE` write their rows in batches.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
@@ -133,6 +144,8 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Changes in what a gateway answers**: an address refused by a firewall rule gets the answer of a wrong password, not `28000`, and the operator's role needs `operator_logins = on` to log in to customers' databases with `user_routing = require`. After a restart of its shard, a session that had a temporary table, a session advisory lock or a `WITH HOLD` cursor is ended with `57P01`; `session_state_lost = keep` lets it go on without them, as before.
 - **Transactions of any size can be committed beside a durable replication slot.** Creating a slot waits for the transactions that have written, and a consumer that stops reading is disconnected after 60 seconds.
 - **`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` work in any `FROM`**, with `WHERE`, `LIMIT`, joins and `INSERT … SELECT`, and `upto_lsn` is honoured. The changes are consumed once the statement has succeeded ([docs/logical-replication.md](docs/logical-replication.md)).
+- **Nodes that replicate send the numbers of `SERIAL` and identity columns and of `nextval` with the row.** An `UPDATE` that calls `nextval` or `setval` is refused there unless it names one row by its primary key.
+- **While a peer runs 1.2.9, `UPDATE`, `INSERT … ON CONFLICT` and most forms of `ALTER TABLE` are refused for column-only tables**, and so are keys and `REPLICA IDENTITY` until every peer has said that it runs 1.2.10.
 - **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
 - **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.2.10.
 

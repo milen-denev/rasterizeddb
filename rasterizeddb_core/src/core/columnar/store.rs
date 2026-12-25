@@ -1324,7 +1324,7 @@ fn wasted(state: &State) -> bool {
 /// while a snapshot backup copies files, each to the length it had when it
 /// was listed.
 #[cfg(feature = "s3_backup")]
-fn cut_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+fn cut_permit() -> Option<crate::core::backup::SharedGate> {
     crate::core::backup::try_compaction_permit()
 }
 

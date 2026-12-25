@@ -2742,6 +2742,8 @@ pub(crate) struct RunByValue {
     pub(crate) routine: Routine,
     /// The body as it was declared.
     pub(crate) body: String,
+    /// Whether it is run only for what it tells the client.
+    pub(crate) may_be_put_in: bool,
 }
 
 /// The functions that `sql` calls for a value and that cannot be put in it: a
@@ -2779,17 +2781,17 @@ pub(crate) async fn runs_by_value(
             continue;
         }
         let run = match Box::pin(super::run_form::for_rows(database, &routine, tx)).await? {
-            None if by_column => super::run_form::of_a_with(database, &routine, false)?,
+            None if by_column => super::run_form::of_a_with(database, &routine, false)?.map(|run| (run, false)),
             run => run,
         };
-        let Some(run) = run else { continue };
+        let Some((run, may_be_put_in)) = run else { continue };
         if let Some(role) = role {
             let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
             if !crate::core::rql::privileges::may_execute(acl.as_slice(), role, &super::routine_rights::key(&routine)) {
                 return Err(("42501", format!("permission denied for function {}", routine.name)));
             }
         }
-        out.push(RunByValue { routine: run, body: routine.body });
+        out.push(RunByValue { routine: run, body: routine.body, may_be_put_in });
     }
     Ok(out)
 }
@@ -3281,7 +3283,9 @@ async fn describes(database: &Arc<Database>, routine: &Routine, list: &Definitio
 /// none. Left as written, `SELECT save('x')` was described as having no
 /// columns, and a client that prepares its statements failed on the row.
 pub async fn described_calls(database: &Arc<Database>, sql: &str) -> Option<String> {
-    let runs = Box::pin(runs_by_value(database, sql, None, None)).await.unwrap_or_default();
+    let mut runs = Box::pin(runs_by_value(database, sql, None, None)).await.unwrap_or_default();
+    // (Put in, it is described as it always was.)
+    runs.retain(|run| !run.may_be_put_in);
     let values = match runs.is_empty() {
         true => None,
         false => with_values_of(sql, &runs, &mut |_, _, _| "NULL".to_string()).ok().map(|(text, _)| text).filter(|text| text != sql),

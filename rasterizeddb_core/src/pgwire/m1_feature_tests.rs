@@ -43,6 +43,14 @@ async fn a_generated_column_is_made_of_the_value_stored() {
         ("create sequence sk start 1000", &[]),
         ("update y5 set q = nextval('sk') returning k", &["1000"]),
         ("insert into y3(id, q) values (9, nextval('sq')) on conflict do nothing returning g - q", &["1"]),
+        // A float is stored as its fifteen digits, and read so.
+        ("create table y6(id int, r numeric, h numeric generated always as (r * 2) stored, p numeric(20, 17) default 0.12345678901234567::float8, k numeric generated always as (p * 2) stored)", &[]),
+        ("insert into y6(id, r) values (1, 0.12345678901234567::float8)", &[]),
+        ("insert into y6(id, r) select g, 0.12345678901234567::float8 from generate_series(2, 3) g", &[]),
+        ("insert into y6(id, r) values (4, 1)", &[]),
+        ("update y6 set r = 0.12345678901234567::float8 where id = 4", &[]),
+        ("select r, h, p, k, count(*) from y6 group by r, h, p, k", &["0.123456789012346,0.246913578024692,0.12345678901234600,0.24691357802469200,4"]),
+        ("insert into y6(id, r) values (5, random()) returning h = r * 2, r = r::float8::numeric", &["t,t"]),
     ])
     .await;
 }
@@ -60,6 +68,8 @@ async fn what_a_function_raises_is_told_for_each_run() {
         "create function says(i int) returns int language plpgsql as $$ begin raise notice 's%', i; return i; end $$",
         "create function writes(i int) returns int language plpgsql as $$ begin raise notice 'w%', i; insert into lg values (i); return i; end $$",
         "create function gives(i int) returns setof int language plpgsql as $$ begin raise notice 'g%', i; return next i; end $$",
+        "create function around(i int) returns int language sql as $$ select says(i) + 1 $$",
+        "create function outer_one(i int) returns int language plpgsql as $$ begin return says(i) + 1; end $$",
     ] {
         q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -68,6 +78,8 @@ async fn what_a_function_raises_is_told_for_each_run() {
         ("select says(1) + says(2)", ["s1", "s2"]),
         ("select says(id) from t", ["s1", "s2"]),
         ("select id from t where says(id) > 0", ["s1", "s2"]),
+        ("select around(id) from t", ["s1", "s2"]),
+        ("select outer_one(id) from t", ["s1", "s2"]),
         ("select writes(1), writes(2)", ["w1", "w2"]),
         ("select id, writes(id) from t order by id", ["w1", "w2"]),
         ("select t.id, g from t, gives(t.id) g", ["g1", "g2"]),
@@ -77,6 +89,9 @@ async fn what_a_function_raises_is_told_for_each_run() {
         assert_eq!(got.len(), told.len(), "{sql}: {got:?}");
         assert!(got.iter().zip(told).all(|(got, told)| got.ends_with(told)), "{sql}: {got:?}");
     }
+    // For more rows than a function is run for, it is put in as before.
+    let rows = q(&db, &mut s, "select count(says(g)), sum(says(g)) from generate_series(1, 100002) g").await.unwrap();
+    assert_eq!(rows, [[Some("100002".to_string()), Some("5000250003".to_string())]]);
 }
 
 /// An error tells the line of the body as it was written, the first after
