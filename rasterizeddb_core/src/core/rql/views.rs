@@ -974,7 +974,7 @@ pub async fn expand(
                             .map_err(|e| refusal("XX000", e))?,
                         false => query,
                     };
-                    brought.extend(crate::core::rql::call_scope::relations_of(&query).into_iter().map(|name| name.to_lowercase()));
+                    brought.extend(crate::core::rql::call_scope::relation_names(&query));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

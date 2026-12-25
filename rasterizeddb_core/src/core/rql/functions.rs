@@ -2037,7 +2037,7 @@ async fn inline_marked(
                 _ => routine,
             };
             if as_another && let Some(body) = query_put_in(routine) {
-                brought.extend(call_scope::relations_of(&body).into_iter().map(|name| name.to_lowercase()));
+                brought.extend(call_scope::relation_names(&body));
             }
             let bound = match as_another {
                 true => Box::pin(bound_arguments(database, &text, &mut scope, &mut views, call, routine, writers, &named, tx)).await?,

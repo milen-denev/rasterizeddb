@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::catalog_views;
 use super::functions::Refusal;
@@ -76,7 +77,16 @@ impl Outputs {
     fn may_have(&self, word: &str) -> bool {
         self.maybe.iter().any(|c| c == word)
     }
+
+    fn len(&self) -> usize {
+        self.names.len() + self.maybe.len()
+    }
 }
+
+/// How many names of columns the relations of one text may have together. A
+/// `WITH` item of a thousand columns read a thousand times has as many, in a
+/// text of a few kilobytes.
+const MOST_NAMES: usize = 1_000_000;
 
 /// A relation of a query: an item of its `FROM` list, or what it writes.
 struct Item {
@@ -106,6 +116,8 @@ struct Text<'a> {
     /// The one each token is in, plus one; 0 for none.
     within: Vec<usize>,
     ctes: Vec<CteItem>,
+    /// The names of columns read of its relations so far ([`MOST_NAMES`]).
+    named: AtomicUsize,
 }
 
 /// A text with the relations of each of its queries.
@@ -114,6 +126,8 @@ pub(crate) struct Scope<'a> {
     items: Vec<Item>,
     /// Tokens that name a relation, an alias or a list of columns: no value.
     names: Vec<bool>,
+    /// The items that have a column of a name, and those that may, in order.
+    has: HashMap<String, (Vec<usize>, Vec<usize>)>,
 }
 
 /// How a word is read.
@@ -215,7 +229,51 @@ impl<'a> Text<'a> {
             }
         }
         let ctes = cte_items(&toks);
-        Text { sql, toks, spans, close, within, ctes }
+        Text { sql, toks, spans, close, within, ctes, named: AtomicUsize::new(0) }
+    }
+
+    /// Counts `n` more names of columns, before they are kept: whether there
+    /// may be as many.
+    fn may_name(&self, n: usize) -> bool {
+        self.named.fetch_add(n, Ordering::Relaxed).saturating_add(n) <= MOST_NAMES
+    }
+
+    /// Whether it was too much to read ([`Text::may_name`]).
+    fn is_overfull(&self) -> bool {
+        self.named.load(Ordering::Relaxed) > MOST_NAMES
+    }
+
+    /// Where the query of a `WITH` item opens, and the list of its columns.
+    fn opens_item(&self, item: &CteItem) -> (Option<usize>, Option<usize>) {
+        let mut at = item.name_at + 1;
+        let mut list = None;
+        if self.punct(at, '(') {
+            list = Some(at);
+            at = self.past(at);
+        }
+        while self.any(at, &["AS", "NOT", "MATERIALIZED"]) {
+            at += 1;
+        }
+        (self.punct(at, '(').then_some(at), list)
+    }
+
+    /// Whether a name with a dot begins at `i` (and not `SELECT .5`).
+    fn dotted(&self, i: usize) -> bool {
+        self.punct(i + 1, '.') && matches!(self.toks.get(i + 2), Some(Tok::Word { .. }))
+    }
+
+    /// Whether the word at `i`, in the text or the parentheses that begin at
+    /// `lo`, may begin a write: only the text itself, in parentheses or a
+    /// COPY's too, and a `WITH` item are one. Anywhere else it is a name
+    /// (`trim(BOTH delete.x FROM a)`).
+    fn may_write(&self, i: usize, lo: usize) -> bool {
+        if self.dotted(i) || self.punct(i + 1, '(') {
+            return false;
+        }
+        lo == 0
+            || (lo == 1 && self.close[0] + 1 == self.toks.len())
+            || (lo == 2 && self.any(0, &["COPY"]))
+            || (self.before(lo, 2, &["AS", "MATERIALIZED"]) && self.ctes.iter().any(|item| self.opens_item(item).0 == Some(lo - 1)))
     }
 
     fn punct(&self, i: usize, c: char) -> bool {
@@ -492,6 +550,9 @@ impl Reader<'_, '_> {
             .iter()
             .filter(|item| item.visible.contains(&at) && label.is_none_or(|label| item.label.eq_ignore_ascii_case(label)))
             .collect();
+        if !self.text.may_name(of.iter().map(|item| item.outputs.len()).sum()) {
+            return Outputs::unknown();
+        }
         let mut out = Outputs { more: of.len() != 1, ..Outputs::default() };
         for item in of {
             out.names.extend(item.outputs.names.iter().cloned());
@@ -533,27 +594,30 @@ impl Reader<'_, '_> {
                         }
                         all.append(&mut own);
                         (branch, begun, list) = (i, false, false);
-                    } else if text.any(i, &["SELECT"]) {
+                    } else if text.any(i, &["SELECT"]) && !text.dotted(i) {
                         // (What its `WITH` holds does not read its items.)
                         if !text.before(i, 1, &["AS"]) {
                             branch = i;
                         }
                         (begun, list) = (true, false);
-                    } else if text.any(i, &["DELETE", "MERGE"]) {
-                        if !begun {
-                            branch = i;
-                        }
-                        (begun, writes) = (true, true);
+                    } else if text.any(i, &["DELETE", "MERGE"]) && !begun && text.may_write(i, lo) {
+                        (branch, begun, writes) = (i, true, true);
                     } else if text.any(i, &["TABLE"]) && !begun && (i == lo || text.before(i, 1, &["UNION", "INTERSECT", "EXCEPT", "ALL"])) {
                         if let Some((_, start, next, _)) = name_at(&text.toks, i + 1) {
                             self.mark(start..next);
                         }
-                    } else if text.any(i, &["UPDATE"]) && !begun && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) && text.updates(i, hi) {
+                    } else if text.any(i, &["UPDATE"])
+                        && !begun
+                        && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"])
+                        && text.may_write(i, lo)
+                        && text.updates(i, hi)
+                    {
                         (branch, begun) = (i, true);
                         i = self.item(i + 1, hi, &mut own);
                         continue;
                     } else if text.any(i, &["INTO"])
                         && text.before(i, 1, &["INSERT", "MERGE"])
+                        && text.may_write(i - 1, lo)
                         && matches!(text.toks.get(i + 1), Some(Tok::Word { .. }))
                     {
                         begun = true;
@@ -745,6 +809,20 @@ impl Reader<'_, '_> {
     /// `next`, and whether it may have others that nothing tells of.
     fn relation(&self, name: &str, start: usize, next: usize) -> (Outputs, bool) {
         let text = self.text;
+        // (Such a text is refused: `Scope::bind`.)
+        if text.is_overfull() {
+            return (Outputs::unknown(), true);
+        }
+        let (outputs, opaque) = self.columns_of(name, start, next);
+        match text.may_name(outputs.len()) {
+            true => (outputs, opaque),
+            false => (Outputs::unknown(), true),
+        }
+    }
+
+    /// [`Reader::relation`], however many they are.
+    fn columns_of(&self, name: &str, start: usize, next: usize) -> (Outputs, bool) {
+        let text = self.text;
         let cte = (next == start + 1)
             .then(|| match &text.toks[start] {
                 Tok::Word { text: word, quoted } => cte_at(&text.ctes, &column_key(word, *quoted), start),
@@ -769,20 +847,12 @@ impl Reader<'_, '_> {
     /// The columns of a `WITH` item.
     fn of_item(&self, item: &CteItem) -> Outputs {
         let text = self.text;
-        let mut at = item.name_at + 1;
-        let mut listed = Vec::new();
-        if text.punct(at, '(') {
-            listed = text.listed(at);
-            at = text.past(at);
-        }
-        while text.any(at, &["AS", "NOT", "MATERIALIZED"]) {
-            at += 1;
-        }
-        let mut outputs = match text.punct(at, '(') {
-            true => text.outputs(at + 1, text.close[at], &|at, label| self.star(at, label)),
-            false => Outputs::unknown(),
+        let (opens, list) = text.opens_item(item);
+        let mut outputs = match opens {
+            Some(at) => text.outputs(at + 1, text.close[at], &|at, label| self.star(at, label)),
+            None => Outputs::unknown(),
         };
-        outputs.listed(listed);
+        outputs.listed(list.map(|at| text.listed(at)).unwrap_or_default());
         outputs
     }
 
@@ -842,7 +912,19 @@ impl<'a> Scope<'a> {
                 names[item.name_at + 1..end].fill(true);
             }
         }
-        Scope { text, items, names }
+        let mut has: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for (n, item) in items.iter().enumerate() {
+            for (names, may) in [(&item.outputs.names, false), (&item.outputs.maybe, true)] {
+                for name in names.iter().filter(|name| !name.is_empty()) {
+                    let (surely, maybe) = has.entry(name.clone()).or_default();
+                    let of = if may { maybe } else { surely };
+                    if of.last() != Some(&n) {
+                        of.push(n);
+                    }
+                }
+            }
+        }
+        Scope { text, items, names, has }
     }
 
     /// Whether any query of it reads a relation.
@@ -878,8 +960,9 @@ impl<'a> Scope<'a> {
 
     /// The relation the column `word` is of where it is written.
     fn column(&self, word: &str, i: usize) -> Read {
+        let (surely, maybe) = self.has.get(word).map_or((&[][..], &[][..]), |(surely, maybe)| (surely.as_slice(), maybe.as_slice()));
         for group in self.around(i) {
-            let has: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.has(word)).collect();
+            let has: Vec<usize> = group.iter().copied().filter(|n| surely.binary_search(n).is_ok()).collect();
             match has.as_slice() {
                 [n] => return Read::Of(*n, true),
                 [] => {}
@@ -890,7 +973,7 @@ impl<'a> Scope<'a> {
             {
                 return Read::Of(*n, false);
             }
-            let named: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.may_have(word)).collect();
+            let named: Vec<usize> = group.iter().copied().filter(|n| maybe.binary_search(n).is_ok()).collect();
             let may = match named.is_empty() {
                 true => group.iter().copied().filter(|&n| self.items[n].outputs.more).collect(),
                 false => named,
@@ -949,7 +1032,8 @@ impl<'a> Scope<'a> {
     /// Whether it is known to have a column or a relation called `word`.
     fn knows(&self, word: &str) -> bool {
         SYSTEM.contains(&word)
-            || self.items.iter().any(|item| item.label.eq_ignore_ascii_case(word) || item.outputs.has(word) || item.outputs.may_have(word))
+            || self.has.contains_key(word)
+            || self.items.iter().any(|item| item.label.eq_ignore_ascii_case(word))
     }
 
     /// Whether a relation in it goes by `label`, or is named so.
@@ -970,13 +1054,19 @@ impl<'a> Scope<'a> {
         at < i && t.any(at, &["FOR"]) && begins_clause(&t.toks, at) && (within..at).any(|s| t.within[s] == within && t.any(s, &["SELECT"]))
     }
 
+    /// Whether the name at `i`, in an argument that begins at `first`, is the
+    /// type after `::` or in a CAST, a label or a collation.
+    fn names_a_type(&self, i: usize, first: usize) -> bool {
+        let t = &self.text;
+        i > first && (t.before(i, 1, &["AS", "COLLATE"]) || (i > first + 1 && t.punct(i - 1, ':') && t.punct(i - 2, ':')))
+    }
+
     /// Whether the word at `i`, in an argument that begins at `first`, is one
     /// of the language there, or names no value: told by what is beside it.
     fn no_column(&self, i: usize, first: usize) -> bool {
         let t = &self.text;
         let due = self.text.value_due(i, first);
-        // The type after `::` or in a CAST, a label, a collation.
-        if i > first && (t.before(i, 1, &["AS", "COLLATE"]) || (i > first + 1 && t.punct(i - 1, ':') && t.punct(i - 2, ':'))) {
+        if self.names_a_type(i, first) {
             return true;
         }
         let Tok::Word { quoted: false, .. } = &t.toks[i] else { return false };
@@ -1155,6 +1245,12 @@ impl<'a> Scope<'a> {
         as_kept: bool,
     ) -> Result<Option<Bound>, Refusal> {
         let t = &self.text;
+        if t.is_overfull() || body.text.is_overfull() {
+            return Err((
+                "54000",
+                format!("function {function}: the relations of the statement have more than {MOST_NAMES} columns together, each counted where it is read"),
+            ));
+        }
         let mut taken: Vec<String> = Vec::new();
         let mut bound = Bound::default();
         let mut needed = false;
@@ -1224,7 +1320,16 @@ impl<'a> Scope<'a> {
                             take(n);
                         }
                         None if t.before(written, 2, &["OPERATOR"]) => {}
-                        None if body.goes_by(&label) => {
+                        // `RETURNING old.a`.
+                        None if t.any(of, &["OLD", "NEW"]) && !body.goes_by(&label) => {}
+                        // (Of any other name too: one that is taken off later
+                        // would leave the column alone, and the body's.)
+                        None if body.goes_by(&label)
+                            || (!star
+                                && !self.names_a_type(written, first)
+                                && !t.string(last + 1)
+                                && t.word(last).is_some_and(|word| body.answers(&word))) =>
+                        {
                             return Err(("42P01", format!("missing FROM-clause entry for table \"{label}\"")));
                         }
                         None => {}
@@ -1241,6 +1346,15 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 let read = if session { Read::None } else { self.column(&word, written) };
+                // A guess, of a word that no value is due at or that is one of
+                // the language: `SELECT * FROM`, `RETURNING jsonb`.
+                if !*quoted
+                    && !matches!(read, Read::Of(_, true) | Read::Several)
+                    && !body.knows(&word)
+                    && (t.any(written, RESERVED) || !t.value_due(written, first))
+                {
+                    continue;
+                }
                 if !session && self.is_label(written, first, matches!(read, Read::Of(_, true))) {
                     continue;
                 }
@@ -1381,9 +1495,12 @@ pub(crate) fn views_of(text: &str) -> HashSet<String> {
     read.filter(|r| !catalog_views::is_the_catalogues(&text[r.span.clone()])).map(|r| r.name).collect()
 }
 
-/// The names of the relations `text` reads, once each.
-pub(crate) fn relations_of(text: &str) -> HashSet<String> {
-    super::lock_set::relation_references(text).into_iter().map(|r| r.name).collect()
+/// The names of the relations `text` reads and those they go by in it,
+/// lowercased: what an item of a `WITH` around it may be read in the place of.
+pub(crate) fn relation_names(text: &str) -> HashSet<String> {
+    let read = super::lock_set::relation_references(text).into_iter().map(|r| r.name.to_lowercase());
+    let labels = Scope::read(text, &|_| None).items.into_iter().map(|item| item.label.to_lowercase());
+    read.chain(labels).filter(|name| !name.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -1500,6 +1617,80 @@ mod tests {
         ] {
             assert_eq!(bound(sql, BODY).err().map(|e| e.0), Some(code), "{sql}");
         }
+    }
+
+    /// A word that begins a write begins one only where one can stand, and a
+    /// name before a dot is that of a relation.
+    #[test]
+    fn a_name_is_no_statement_and_a_qualifier_is_a_relations() {
+        for (arg, code) in [
+            ("trim(BOTH delete.x FROM secret)", "42703"),
+            ("trim(BOTH merge.x FROM secret)", "42703"),
+            ("trim(delete.x FROM secret)", "42703"),
+            ("(SELECT trim(BOTH delete.x FROM secret) FROM (SELECT 1 AS x) delete)", "42703"),
+            ("\"pg_catalog\".secret", "42P01"),
+            ("pg_catalog.secret", "42P01"),
+            ("nowhere.secret", "42P01"),
+            ("(SELECT max(\"pg_catalog\".secret) FROM mine)", "42P01"),
+        ] {
+            assert_eq!(bound(&format!("SELECT f({arg})"), BODY).err().map(|e| e.0), Some(code), "{arg}");
+        }
+        // A type, a collation and what a write returns are no relation's.
+        for sql in [
+            "SELECT f('a'::public.word)",
+            "SELECT f(CAST('a' AS public.word))",
+            "SELECT f('a' COLLATE pg_catalog.\"default\")",
+            "UPDATE mine SET v = 'a' RETURNING f(old.v)",
+            "SELECT f((SELECT .5 FROM mine))",
+        ] {
+            assert!(bound(sql, UNTOLD).is_ok(), "{sql}");
+        }
+        // A write in a WITH item, in parentheses, and one that is copied.
+        for sql in [
+            "WITH w AS (DELETE FROM mine WHERE f(id) = 'a' RETURNING id) SELECT id FROM w",
+            "WITH w AS MATERIALIZED (DELETE FROM mine WHERE f(id) = 'a' RETURNING id) SELECT id FROM w",
+            "WITH w AS (UPDATE mine SET v = f(id) RETURNING id) SELECT id FROM w",
+            "(DELETE FROM mine WHERE f(id) = 'a')",
+            "COPY (DELETE FROM mine RETURNING f(id)) TO STDOUT",
+        ] {
+            written(sql, BODY, "\"mine\".id", &["mine"]);
+        }
+    }
+
+    /// A word of the language beside a relation whose columns are not known.
+    #[test]
+    fn a_word_of_the_language_is_no_column_that_may_be() {
+        for arg in [
+            "(SELECT CASE WHEN q.v = 'a' THEN 1 ELSE 2 END FROM (SELECT * FROM a) q)",
+            "(SELECT max(o.v) FROM (SELECT * FROM a) q, (SELECT * FROM b) o)",
+            "(SELECT trim(both from q.v) FROM (SELECT * FROM a) q)",
+            "(SELECT max(q.v) FROM (SELECT * FROM a) q WHERE q.v IS NFC NORMALIZED)",
+            "(SELECT json_value(q.v, '$.a' RETURNING int) FROM (SELECT * FROM a) q)",
+        ] {
+            let got = bound(&format!("SELECT f({arg})"), UNTOLD).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+            assert_eq!(got.args, [arg]);
+        }
+        assert_eq!(bound("SELECT f((SELECT nowhere))", UNTOLD).err().map(|e| e.0), Some("42703"));
+        assert_eq!(bound("SELECT f(order)", BODY).err().map(|e| e.0), Some("42703"));
+    }
+
+    /// A short text may name very many columns; one of more than are read is
+    /// refused, whichever side it is on.
+    #[test]
+    fn a_text_of_too_many_columns_is_refused() {
+        let columns: Vec<String> = (0..2000).map(|n| format!("c{n}")).collect();
+        let items: Vec<String> = (0..501).map(|n| format!("w t{n}")).collect();
+        let query = |n: usize| format!("WITH w({}) AS (SELECT 1) SELECT count(*) FROM {}", columns.join(", "), items[..n].join(", "));
+        assert_eq!(bound(&format!("SELECT f(({}))", query(501)), BODY).err().map(|e| e.0), Some("54000"));
+        assert_eq!(bound("SELECT f(1)", &query(501)).err().map(|e| e.0), Some("54000"));
+        assert!(bound(&format!("SELECT f(({}))", query(20)), BODY).is_ok());
+    }
+
+    #[test]
+    fn a_text_reads_by_the_names_it_gives_too() {
+        let mut names: Vec<String> = relation_names("SELECT s.id FROM Sal s JOIN other ON true WHERE EXISTS (SELECT 1 FROM mine AS \"M\")").into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["m", "mine", "other", "s", "sal"]);
     }
 
     fn written(sql: &str, body: &str, arg: &str, taken: &[&str]) {

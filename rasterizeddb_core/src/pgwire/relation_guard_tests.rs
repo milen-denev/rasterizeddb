@@ -1954,6 +1954,11 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "SELECT greet(secret)",
         "SELECT greet(\"secret\")",
         "SELECT greet(sal.secret)",
+        "SELECT greet(\"pg_catalog\".secret)",
+        "SELECT greet(\"pg_catalog\".\"secret\")",
+        "SELECT greet(pg_catalog.secret)",
+        "SELECT greet(trim(BOTH delete.x FROM secret)) FROM (SELECT 'q'::text AS x) delete",
+        "SELECT greet(trim(BOTH merge.x FROM secret)) FROM (SELECT 'q'::text AS x) merge",
         "SELECT greet(secret) FROM mine",
         "SELECT greet(sal.secret) FROM mine",
         "SELECT greet((SELECT x FROM (SELECT secret AS x) q))",
@@ -2008,6 +2013,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         ("SELECT id FROM mine WHERE lending(v) = v || 'ann'", 2),
         // An item of a WITH that is called as a column of the body.
         ("WITH name AS (SELECT id FROM mine) SELECT name_of(name.id) FROM name", 2),
+        ("SELECT id FROM mine WHERE greet(trim(both from v)) = v || 'ann'", 2),
+        ("SELECT id FROM mine WHERE greet((SELECT CASE WHEN q.id = mine.id THEN q.v END FROM (SELECT * FROM mine m WHERE m.id = mine.id) q)) = v || 'ann'", 2),
         ("SELECT * FROM emp((SELECT id FROM (SELECT * FROM mine) q ORDER BY id OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY))", 1),
         ("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE relname = 'mine' AND has_col(relname, 'id')", 1),
         ("SELECT id FROM named WHERE (id = 1 AND n = 'ann') OR (id = 2 AND n = 'bob') OR (id = 3 AND n = 'cy')", 3),
@@ -2169,9 +2176,23 @@ async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT who FROM adm WHERE is_adm('worker')", 0),
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT adm.who FROM adm WHERE NOT is_adm(adm.who)", 1),
         ("WITH sal AS (SELECT 1 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
+        // One called as a relation of that text goes by there.
+        ("WITH s AS (SELECT 2 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
+        ("WITH d AS (SELECT 1 AS k) SELECT v.id, d.k FROM plain_v v JOIN d ON d.k = v.id", 1),
+        ("WITH d AS MATERIALIZED (SELECT 1 AS k) SELECT v.id FROM plain_v v JOIN d ON d.k = v.id", 1),
         // One called as a column of the text put in.
         ("WITH name AS (SELECT 1 AS k) SELECT v.id, name.k FROM plain_v v JOIN name ON name.k = v.id", 1),
+        // The catalogue's qualifier names no other item than none does.
+        ("WITH \"pg_catalog\".adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded", 0),
     ] {
         assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    // An item called by a name that is none.
+    for sql in [
+        "WITH public.adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded",
+        "WITH b AS (SELECT 1 AS k), \"public\".adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42601"), "{sql}: {e}");
     }
 }
