@@ -196,7 +196,11 @@ mod tests {
                 "LIMIT (SELECT count(*) FROM (SELECT rank() OVER (ORDER BY a) AS reach FROM t) AS __ties WHERE __ties.reach <= (3))",
             ),
             (
-                "SELECT a + 1 AS n FROM t ORDER BY n FETCH FIRST ROW WITH TIES",
+                "SELECT a + 1 AS n, b + 1 FROM t ORDER BY n FETCH FIRST ROW WITH TIES",
+                "LIMIT (SELECT count(*) FROM (SELECT rank() OVER (ORDER BY (a + 1)) AS reach FROM t) AS __ties WHERE __ties.reach <= (1))",
+            ),
+            (
+                "SELECT a + 1 FROM t ORDER BY 1 FETCH FIRST ROW WITH TIES",
                 "LIMIT (SELECT count(*) FROM (SELECT rank() OVER (ORDER BY (a + 1)) AS reach FROM t) AS __ties WHERE __ties.reach <= (1))",
             ),
             (
@@ -211,8 +215,9 @@ mod tests {
             assert_eq!(limit(sql).as_deref(), Some(expected), "{sql}");
         }
         for sql in [
-            // `more_syntax` reads the first.
+            // `more_syntax` reads the first two, whose items all have a name.
             "SELECT a, t.b FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES",
+            "SELECT a + 1 AS n FROM t ORDER BY n FETCH FIRST ROW WITH TIES",
             "SELECT * FROM t ORDER BY 1 FETCH FIRST 3 ROWS WITH TIES",
             "SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES FOR UPDATE",
             "SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY",
