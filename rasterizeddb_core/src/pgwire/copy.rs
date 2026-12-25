@@ -280,11 +280,20 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         i = 1;
         if toks.get(i).map(String::as_str) == Some("(") {
             i += 1;
-            while i < toks.len() && toks[i] != ")" {
-                if toks[i] != "," {
-                    copy.columns.push(name_of(&toks[i]));
+            // `(id s)` is no list of two.
+            loop {
+                match toks.get(i).map(String::as_str) {
+                    Some(word @ ("," | ")")) => return Err(refuse("42601", format!("syntax error at or near \"{word}\""))),
+                    Some(column) => copy.columns.push(name_of(column)),
+                    None => return Err(refuse("42601", "syntax error at end of input")),
                 }
                 i += 1;
+                match toks.get(i).map(String::as_str) {
+                    Some(",") => i += 1,
+                    Some(")") => break,
+                    Some(word) => return Err(refuse("42601", format!("syntax error at or near \"{word}\""))),
+                    None => return Err(refuse("42601", "syntax error at end of input")),
+                }
             }
             i += 1;
         }
@@ -2744,6 +2753,16 @@ mod tests {
 
     fn p(sql: &str) -> Copy {
         parse_copy(sql).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_column_list_has_a_comma_between_its_names() {
+        assert_eq!(p("COPY t (id, \"S x\" ,v) FROM STDIN").columns, ["id", "S x", "v"]);
+        assert!(p("COPY t TO STDOUT").columns.is_empty());
+        for (list, word) in [("(id s)", "s"), ("(id,,s)", ","), ("(id,)", ")"), ("(,id)", ","), ("()", ")")] {
+            let refused = parse_copy(&format!("COPY t {list} FROM STDIN")).unwrap().err();
+            assert_eq!(refused, Some(("42601", format!("syntax error at or near \"{word}\""))), "{list}");
+        }
     }
 
     /// Taken and not followed: the fields were read as without them.
