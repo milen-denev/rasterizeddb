@@ -406,3 +406,21 @@ async fn a_nested_recursion_may_have_the_name_of_the_one_around_it() {
     .await;
 }
 
+/// A derived table in an EXISTS or IN reads the outer row of the table it reads itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_reads_itself_inside_a_derived_table() {
+    agree(&[
+        ("create table st (id int primary key, a int)", &[]),
+        ("insert into st values (1,1),(2,2),(3,1)", &[]),
+        ("select id from st where exists (select * from (select 1 from st s2 where s2.id = st.id + 1) w) order by 1", &["1", "2"]),
+        ("select id from st where not exists (select * from (select 1 from st as s2 where s2.id = st.id + 1) w) order by 1", &["3"]),
+        ("select id from st where a in (select a from (select a from st s2 where s2.id = st.id + 1) w) order by 1", &[]),
+        ("select id, exists (select * from (select 1 from only st s2 where s2.id = st.id + 1) w) from st order by 1", &["1,t", "2,t", "3,f"]),
+        ("select id from st where a = any (select a from (select a from st s2 where s2.id = st.id) w) order by 1", &["1", "2", "3"]),
+        ("select id from st where exists (with w as (select 1 from st s2 where s2.id = st.id + 1) select * from w) order by 1", &["1", "2"]),
+        ("select id from st where exists (select * from (select 1 from st z, st s2 where s2.id = st.id + 1 and z.id = 1) w) order by 1", &["1", "2"]),
+        ("delete from st where exists (select * from (select 1 from st s2 where s2.id = st.id + 1) w) returning id", &["1", "2"]),
+    ])
+    .await;
+}
+

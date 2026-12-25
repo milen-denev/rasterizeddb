@@ -851,7 +851,7 @@ fn refuse_outer_read(sql: &str, item: &Item) -> Result<(), String> {
 
 /// Whether `body` may bind `name` as a relation's name or alias somewhere in
 /// itself: any bare use of the word but one, a relation in a `FROM` or a
-/// `JOIN` that is given another alias (`FROM name x`, `JOIN name AS x`),
+/// `JOIN` that is given another alias (`FROM name x`, `FROM a, ONLY name AS x`),
 /// which leaves `name` unbound there. Anything it cannot place counts as a
 /// binding.
 pub(super) fn binds_name(body: &str, name: &str) -> bool {
@@ -877,6 +877,8 @@ pub(super) fn binds_name(body: &str, name: &str) -> bool {
         Some((&body[start..at], at))
     };
     let mut previous: Option<&str> = None;
+    // Whether a comma parts relations, at each depth.
+    let mut lists = vec![false];
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -891,8 +893,20 @@ pub(super) fn binds_name(body: &str, name: &str) -> bool {
                 }
                 let word = &body[start..i];
                 let qualified = (start > 0 && bytes[start - 1] == b'.') || bytes.get(i) == Some(&b'.');
+                let after = |w: &str| previous.is_some_and(|p| p.eq_ignore_ascii_case(w));
+                if let Some(list) = lists.last_mut() {
+                    if word.eq_ignore_ascii_case("FROM") {
+                        *list = !after("DISTINCT");
+                    } else if CLAUSE_ENDS[7..].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                        *list = false;
+                    }
+                    if word.eq_ignore_ascii_case("ONLY") && *list {
+                        previous = Some("FROM");
+                        continue;
+                    }
+                }
                 if !qualified && word.eq_ignore_ascii_case(name) {
-                    let a_relation = previous.is_some_and(|p| p.eq_ignore_ascii_case("FROM") || p.eq_ignore_ascii_case("JOIN"));
+                    let a_relation = after("FROM") || after("JOIN");
                     let own_alias = match word_at(i) {
                         Some((w, end)) if w.eq_ignore_ascii_case("AS") => word_at(end).map(|(alias, _)| alias),
                         Some((w, _)) if !AFTER_A_RELATION.iter().any(|k| w.eq_ignore_ascii_case(k)) => Some(w),
@@ -905,8 +919,13 @@ pub(super) fn binds_name(body: &str, name: &str) -> bool {
                 previous = Some(word);
             }
             b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                previous = None;
+            b => {
+                match b {
+                    b'(' => lists.push(false),
+                    b')' if lists.len() > 1 => drop(lists.pop()),
+                    _ => {}
+                }
+                previous = (b == b',' && lists.last() == Some(&true)).then_some("FROM");
                 i += 1;
             }
         }
@@ -5004,6 +5023,8 @@ mod binds_name_tests {
             "SELECT count(*) FROM u7 x JOIN u7 y ON y.id = x.id WHERE x.g = u7.g",
             "SELECT 1 FROM other o WHERE o.g = u7.g",
             "SELECT 'u7' FROM other o WHERE o.g = u7.g",
+            "SELECT 1 FROM other o, u7 x WHERE x.g = u7.g",
+            "SELECT 1 FROM other o, ONLY u7 AS x WHERE x.g = u7.g",
         ] {
             assert!(!binds_name(body, "u7"), "{body}");
         }
@@ -5017,8 +5038,10 @@ mod binds_name_tests {
             "SELECT 1 FROM other AS u7",
             "SELECT (SELECT c.n FROM v u7 WHERE u7.n = 1) FROM other o",
             "SELECT 1 FROM u7 u7",
-            // Not placed: after a comma, or anywhere else.
-            "SELECT 1 FROM other o, u7 x WHERE x.g = u7.g",
+            "SELECT 1 FROM other o, u7 WHERE o.g = u7.g",
+            // Not placed: after another comma, or anywhere else.
+            "SELECT o.g, u7 x FROM other o",
+            "SELECT 1 FROM f(o, u7 x) o",
             "SELECT u7 FROM other o",
         ] {
             assert!(binds_name(body, "u7"), "{body}");
