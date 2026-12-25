@@ -4484,6 +4484,8 @@ struct SessionState {
     /// This session's temporary tables (`temp_tables`), and its temporary
     /// views as [`temp_views::sync`] last listed them.
     temp_tables: Vec<temp_tables::TempTable>,
+    /// Those the open block has dropped (`temp_tables::settle`).
+    temp_dropped: Vec<temp_tables::TempTable>,
     /// Keeps the session's temporary views while it lasts; `None` until it
     /// makes one.
     temp_views: Option<StdArc<crate::core::rql::temp_views::Hold>>,
@@ -5184,6 +5186,7 @@ impl SessionState {
             triggers_suppressed: Vec::new(),
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
+            temp_dropped: Vec::new(),
             temp_views: None,
             temp_views_seen: None,
             temp_hidden: Vec::new(),
@@ -15252,6 +15255,7 @@ where
     let resolved = std::mem::take(&mut state.names_resolved);
     temp_views::say(state);
     temp_views::sync(database, state);
+    temp_tables::settle(database, state);
     // (A statement of a function's body, or of a `DO`, is read here first.)
     let meant_text;
     let stmt = if resolved || !state.role_rights() {

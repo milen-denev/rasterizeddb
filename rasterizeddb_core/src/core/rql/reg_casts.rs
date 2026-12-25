@@ -2110,8 +2110,14 @@ pub(crate) async fn resolve(
                 sql_literal(&model.relation_name(number).map_or_else(|| number.to_string(), |name| regclass_text(&name)))
             }
         } else {
+            // (`public.t` is no temporary table.)
+            let qualified = split_name(text.trim()).is_some_and(|parts| parts.len() > 1);
+            let own = if qualified { None } else { crate::core::rql::own_temporaries::all() };
             let found = match (relation_name(&text), temporary_name(&text)) {
-                (Some(name), _) => relation_oid(database, &name, tx, &mut indexes).await.map(|oid| (oid, name)),
+                (Some(name), _) => match own.and_then(|own| temporary_oid(database, &own, &database.stored_name_of(&crate::core::sql_scan::shown_spaces(&name)))) {
+                    Some(oid) => Some((oid, name)),
+                    None => relation_oid(database, &name, tx, &mut indexes).await.map(|oid| (oid, name)),
+                },
                 (None, Some(name)) => {
                     let own = crate::core::rql::own_temporaries::all();
                     let stored = database.stored_name_of(&crate::core::sql_scan::shown_spaces(&name));
@@ -2121,6 +2127,10 @@ pub(crate) async fn resolve(
             };
             match (call, found) {
                 (OID_OF | OID_OR_NULL, Some((oid, _))) => oid.to_string(),
+                // (With its schema where a temporary one is before it.)
+                (TEXT_OF | TEXT_OR_NULL, Some((_, name))) if qualified && temporary_name(&text).is_none() && crate::core::rql::own_temporaries::holds(&name) => {
+                    sql_literal(&format!("public.{}", regclass_text(&name)))
+                }
                 (TEXT_OF | TEXT_OR_NULL, Some((_, name))) => sql_literal(&regclass_text(&name)),
                 (OID_OR_NULL | TEXT_OR_NULL, None) => "NULL".to_string(),
                 _ => return Err(("42P01", format!("relation \"{}\" does not exist", text.trim().replace('"', "")))),
@@ -2145,7 +2155,8 @@ async fn type_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> 
         || !Box::pin(crate::core::rql::domains::load(database, Some(&names), tx)).await?.is_empty())
 }
 
-/// The oid `pg_class` lists `name` under; `None` for a name no relation has.
+/// The oid `pg_class` lists `name`, no temporary table of the session's,
+/// under; `None` for a name no relation has.
 async fn relation_oid(
     database: &Arc<Database>,
     name: &str,
@@ -2158,11 +2169,7 @@ async fn relation_oid(
     }
     let stored = database.stored_name_of(&crate::core::sql_scan::shown_spaces(name));
     let name = stored.as_str();
-    // The session's own temporary table, which shadows any other.
     let own = own_temporaries::all();
-    if let Some(oid) = own.as_deref().and_then(|own| temporary_oid(database, own, name)) {
-        return Some(oid);
-    }
     let named = database.schema_view(name).is_some()
         || database.is_partitioned(name)
         || matches!(Box::pin(views::lookup(database, name, tx)).await, Ok(Some(_)))
@@ -2197,6 +2204,10 @@ fn temporary_oid(database: &Database, own: &[(String, String)], name: &str) -> O
         return Some(catalog_model::oid_of(real));
     }
     own.iter().find_map(|(n, real)| {
+        let counters = crate::core::rql::sequence_catalog::temporary_counters(database, real);
+        if let Some((counter, _)) = counters.iter().find(|(c, _)| crate::core::rql::temp_views::shown_name(c) == Some(name)) {
+            return Some(catalog_model::oid_of(counter));
+        }
         let (_, indexes, _) = catalog_model::table_parts(database, real)?;
         indexes.iter().find(|i| own_temporaries::as_written(&i.name, n, real) == name).map(|i| i.oid)
     })

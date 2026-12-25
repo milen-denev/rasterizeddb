@@ -499,3 +499,38 @@ async fn a_columns_counter_is_a_sequence() {
     ])
     .await;
 }
+
+/// A temporary table that its block has dropped, and one beside a permanent
+/// table of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_table_hides_a_permanent_one_while_it_is_there() {
+    in_order(&[""], &[
+        ("A create table p (a int)", ""),
+        ("A insert into p values (7)", ""),
+        ("A comment on table p is 'kept'", ""),
+        ("A create temp table p (b int)", ""),
+        ("A comment on table p is 'own'", ""),
+        ("A select obj_description('public.p'::regclass, 'pg_class'), obj_description('p'::regclass, 'pg_class')", "kept|own"),
+        ("A select 'public.p'::regclass::oid = 'p'::regclass::oid", "f"),
+        ("A select 'public.p'::regclass, 'p'::regclass, to_regclass('public.p')", "public.p|p|public.p"),
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A select a from p", "7"),
+        ("A savepoint s", ""),
+        ("A create temp view p as select 1 as c", ""),
+        ("A select c from p", "1"),
+        ("A rollback to s", ""),
+        ("A create temp table p (d int)", ""),
+        ("A select count(d) from p", "0"),
+        ("A rollback", ""),
+        ("A select count(b) from p", "0"),
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A drop table p", ""),
+        ("A select * from p", "!42P01 relation \"p\" does not exist"),
+        ("A rollback", ""),
+        ("A drop table p", ""),
+        ("A select a from p", "7"),
+    ])
+    .await;
+}

@@ -982,14 +982,36 @@ pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState)
         state.temp_views_seen = None;
         state.temp_tables.retain(|t| !t.view);
     }
+    state.temp_tables.append(&mut state.temp_dropped);
     if !state.temp_tables.is_empty() {
         drop_where(database, state, |_| true).await;
     }
 }
 
+/// Sets aside the temporary tables the open block has dropped, for the
+/// permanent ones of their names to be found; one is back when the block has
+/// taken its drop back.
+pub(super) fn settle(database: &Database, state: &mut SessionState) {
+    if state.temp_tables.is_empty() && state.temp_dropped.is_empty() {
+        return;
+    }
+    let pending = state.transaction.as_ref().map_or_else(Vec::new, |t| database.block_drops_pending(t.id));
+    if pending.is_empty() && state.temp_dropped.is_empty() {
+        return;
+    }
+    let mut all = std::mem::take(&mut state.temp_tables);
+    for table in std::mem::take(&mut state.temp_dropped) {
+        if !all.iter().any(|t| t.real == table.real) {
+            all.push(table);
+        }
+    }
+    (state.temp_dropped, state.temp_tables) = all.into_iter().partition(|t| !t.view && pending.contains(&t.real));
+}
+
 /// After a statement, with no transaction left open: `ON COMMIT DROP`
 /// tables dropped, `ON COMMIT DELETE ROWS` ones emptied.
 pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut SessionState) {
+    settle(database, state);
     if state.temp_tables.is_empty() || state.transaction.is_some() {
         return;
     }
