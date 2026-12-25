@@ -275,6 +275,7 @@ async fn a_varying_text_beside_a_padded_one() {
         "INSERT INTO va VALUES (1,'ab','ab','ab',1), (2,'ab  ','ab','ab  ',2), (3,'q','zz','z',NULL)",
         "CREATE TABLE vb (id INT PRIMARY KEY, c CHAR(5), v VARCHAR(8), u INT)",
         "INSERT INTO vb VALUES (1,'ab','ab ',1), (2,'ab','zz',2)",
+        "CREATE VIEW vw AS SELECT c, v FROM vb",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -295,8 +296,22 @@ async fn a_varying_text_beside_a_padded_one() {
         ("v NOT IN (SELECT b.c FROM vb b WHERE b.u = a.id)", &["3"]),
         ("v <= ANY (SELECT c FROM vb WHERE id = 1)", &["1", "2"]),
         ("EXISTS (SELECT 1 FROM vb b WHERE b.id = a.id AND b.c = a.v)", &["1", "2"]),
+        // Out of a join, a view, a derived table or a `WITH` query.
+        ("v IN (SELECT x.c FROM vb y JOIN vb x ON true)", &["1", "2"]),
+        ("v IN (SELECT c FROM vw)", &["1", "2"]),
+        ("v IN (SELECT x.c FROM (SELECT c FROM vb) x)", &["1", "2"]),
+        ("v NOT IN (SELECT x.c FROM (SELECT c FROM vb) x)", &["3"]),
+        ("v IN (WITH x AS (SELECT c FROM vb) SELECT c FROM x)", &["1", "2"]),
+        ("c IN (SELECT x.v FROM (SELECT v FROM vb) x)", &["1", "2", "3"]),
+        ("(v, id) IN (SELECT x.c, 2 FROM (SELECT c FROM vb) x)", &["2"]),
+        ("v = ANY (SELECT x.c FROM (SELECT c FROM vb) x)", &["1", "2"]),
+        ("v = (SELECT x.c FROM (SELECT c FROM vb WHERE id = 1) x)", &["1", "2"]),
+        ("c = (SELECT x.v FROM (SELECT v FROM vb WHERE id = 1) x)", &["1", "2"]),
+        ("EXISTS (SELECT 1 FROM vw WHERE vw.c = a.v)", &["1", "2"]),
+        ("EXISTS (SELECT 1 FROM (SELECT c, u FROM vb) x WHERE x.c = a.v AND x.u <= a.id)", &["1", "2"]),
         // A text's count.
         ("a.s IN (SELECT c FROM vb)", &["1"]),
+        ("a.s IN (SELECT x.c FROM (SELECT c FROM vb) x)", &["1"]),
         ("s IS NOT DISTINCT FROM c", &["1"]),
     ] {
         let sql = format!("SELECT id FROM va a WHERE {condition} ORDER BY id");
@@ -329,6 +344,13 @@ async fn a_table_made_of_object_identifiers() {
         "CREATE TABLE t3 AS SELECT attrelid::regclass, atttypid::regtype FROM pg_attribute WHERE attrelid = 'rr'::regclass AND attname = 'w'",
         "CREATE TABLE t4 AS SELECT o::regtype AS t, count(*) FROM rr GROUP BY o::regtype",
         "CREATE TABLE t5 AS SELECT 5::oid, 'x'::name",
+        // A column's own name and an alias stand.
+        "CREATE TABLE t6 (text NAME, int8 OID)",
+        "CREATE TABLE t7 AS SELECT *, relname AS varchar FROM t6, t2",
+        "CREATE TABLE t8 AS SELECT text, 5::oid AS int8 FROM t6",
+        // With no row, and with no value.
+        "CREATE TABLE t9 AS SELECT c, w FROM rr WHERE id > 9",
+        "CREATE TABLE tn AS SELECT c, w FROM rr WHERE id = 2",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -337,6 +359,7 @@ async fn a_table_made_of_object_identifiers() {
         &mut s,
         &[
             ("SELECT * FROM t1", &["rr"]),
+            ("SELECT * FROM tn", &["NULL,text"]),
             ("SELECT * FROM t2", &["rr,rr"]),
             ("SELECT * FROM t3", &["rr,text"]),
             ("SELECT * FROM t4 ORDER BY t", &["integer,1", "text,1"]),
@@ -354,6 +377,23 @@ async fn a_table_made_of_object_identifiers() {
                     "t4,count,bigint",
                     "t5,oid,oid",
                     "t5,name,name",
+                ],
+            ),
+            (
+                "SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attrelid IN ('t7'::regclass, 't8'::regclass, 't9'::regclass, 'tn'::regclass) AND attnum > 0 ORDER BY attrelid::regclass::text, attnum",
+                &[
+                    "t7,text,name",
+                    "t7,int8,oid",
+                    "t7,c,regclass",
+                    "t7,relname,name",
+                    "t7,varchar,name",
+                    "t8,text,name",
+                    "t8,int8,oid",
+                    "t9,c,regclass",
+                    "t9,w,text",
+                    "tn,c,regclass",
+                    "tn,w,text",
                 ],
             ),
             ("SELECT oid::regclass::oid = 'rr'::regclass::oid FROM pg_class WHERE relname = 'rr'", &["t"]),

@@ -4700,9 +4700,18 @@ async fn build_table_as(
             return Err(format!("column \"{name}\" has pseudo-type record{rest}"));
         }
     }
+    // (A name is a text to the engine, so a column of `regclass` with no value
+    // in it was made one of texts. One with values has the oids.)
+    let valueless: Vec<bool> =
+        (0..labels.len()).map(|k| !telling.iter().any(|row| row.columns.get(k).is_some_and(|c| c.column_type != DbType::NULL))).collect();
     drop(telling);
-    for (column, length) in columns.iter_mut().zip(lengths) {
-        if let Some(sql_type) = length.and_then(|length| crate::core::rql::wire_types::with_length(&column.sql_type, length)) {
+    for ((column, length), valueless) in columns.iter_mut().zip(lengths).zip(valueless) {
+        let named = |oid: i32| u32::try_from(oid).is_ok_and(|oid| crate::core::rql::type_modifier::reg_name(oid).is_some());
+        let told = length.and_then(|length| {
+            let numbers = valueless && column.sql_type == "TEXT" && named(length.0);
+            crate::core::rql::wire_types::with_length(if numbers { "BIGINT" } else { column.sql_type.as_str() }, length)
+        });
+        if let Some(sql_type) = told {
             column.sql_type = sql_type;
         }
     }
