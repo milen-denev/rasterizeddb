@@ -7516,9 +7516,14 @@ fn build_aggregate_stage(
         // position. It was refused over a grouped join.
         let position = term.token.trim().parse::<usize>().ok();
         let label = match position {
+            // By its place where another item has its label: the label finds
+            // the first of them.
             Some(n) => fold_items
                 .get(n.wrapping_sub(1))
-                .map(|item| item.label().to_string())
+                .map(|item| match fold_items.iter().filter(|i| i.label() == item.label()).count() {
+                    1 => item.label().to_string(),
+                    _ => crate::core::rql::aggregate::output_position_key(n - 1),
+                })
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
             None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items)
                 .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
