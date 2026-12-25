@@ -176,6 +176,10 @@ async fn added_beside_other_changes() {
         ("ALTER TABLE m1 ADD CONSTRAINT u UNIQUE (a) NOT ENFORCED", "!0A000 UNIQUE constraints cannot be marked NOT ENFORCED"),
         ("ALTER TABLE m1 ADD PRIMARY KEY (a) NOT VALID", "!0A000 PRIMARY KEY constraints cannot be marked NOT VALID"),
         ("ALTER TABLE m1 ADD COLUMN zz int UNIQUE NOT ENFORCED", "!42601 misplaced NOT ENFORCED clause"),
+        // (Of a foreign key, which PostgreSQL takes and the engine does not.)
+        ("ALTER TABLE m1 ALTER CONSTRAINT nope NOT ENFORCED", "!0A000 NOT ENFORCED constraints are not supported"),
+        ("CREATE TABLE ne AS SELECT q.enforced FROM (SELECT false AS enforced) q WHERE NOT enforced", ""),
+        ("SELECT count(*) FROM ne", "1"),
         ("CREATE TABLE m2 (a int, EXCLUDE (a WITH =) NO INHERIT)", "!0A000 EXCLUDE constraints cannot be marked NO INHERIT"),
     ])
     .await;

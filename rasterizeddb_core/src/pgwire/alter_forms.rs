@@ -103,7 +103,8 @@ fn unmarkable(text: &str) -> Option<Failure> {
             && kw(i - 1, "NOT")
             && match &toks[i - 2] {
                 Tok::Punct(p) => *p == ')',
-                before => !["AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IS", "CASE", "IN", "LIKE"].iter().any(|w| lock_set::is_kw(before, w)),
+                // (`CREATE TABLE … AS SELECT … WHERE NOT valid` among them.)
+                before => !["AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IS", "CASE", "IN", "LIKE", "WHERE", "SELECT", "ALL", "DISTINCT", "ON", "HAVING", "BY"].iter().any(|w| lock_set::is_kw(before, w)),
             };
         if !marks {
             return None;
@@ -140,7 +141,10 @@ fn unmarkable(text: &str) -> Option<Failure> {
         if kw(first, "CONSTRAINT") {
             first += 2;
         }
+        // (`ALTER CONSTRAINT c NOT ENFORCED`: of a foreign key.)
+        let altered = i >= 4 && kw(i - 3, "CONSTRAINT") && kw(i - 4, "ALTER");
         match kind {
+            _ if altered => enforced.then(|| ("0A000", "NOT ENFORCED constraints are not supported".to_string())),
             Some((_, "CHECK" | "REFERENCES")) => enforced.then(|| ("0A000", "NOT ENFORCED constraints are not supported".to_string())),
             Some((at, "NOT NULL")) if !enforced && at == first => None,
             Some((at, kind)) if at == first => {
