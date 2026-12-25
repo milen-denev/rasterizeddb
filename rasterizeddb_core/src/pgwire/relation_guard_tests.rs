@@ -1491,3 +1491,64 @@ async fn a_relation_list_goes_on_past_what_ends_none() {
     ok(&db, &mut s, "INSERT INTO mine (SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), shown s)").await;
     assert_eq!(ok(&db, &mut s, "SELECT v FROM mine WHERE v IN ('s1', 's2')").await, 2);
 }
+
+/// An argument of a function means what it means where the call is written:
+/// never a column of a table that the function's body reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT)",
+        "INSERT INTO sal VALUES (1, 'ann', 's1'), (2, 'bob', 's2'), (3, 'cy', 's3')",
+        "CREATE FUNCTION greet(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT k || name FROM sal WHERE id = 1'",
+        "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
+        "CREATE FUNCTION name_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT name FROM sal WHERE id = k'",
+        "CREATE FUNCTION nested(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT greet(k)'",
+        "CREATE FUNCTION pl(k text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT k || name FROM sal WHERE id = 1); END $$",
+        "GRANT CREATE ON SCHEMA public TO worker",
+        // The calling row's own column, not the body's of the same table.
+        "CREATE VIEW named AS SELECT id, name_of(id) AS n FROM sal",
+        "GRANT SELECT ON named TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO mine VALUES (1, 'm1'), (2, 'm2')").await;
+    for sql in [
+        "SELECT greet(secret)",
+        "SELECT greet(\"secret\")",
+        "SELECT greet(sal.secret)",
+        "SELECT greet(secret) FROM mine",
+        "SELECT greet(sal.secret) FROM mine",
+        "SELECT greet((SELECT x FROM (SELECT secret AS x) q))",
+        "SELECT nested(secret)",
+        "SELECT pl(max(secret))",
+        "SELECT * FROM emp(id)",
+        "SELECT * FROM emp(s.id)",
+        "SELECT * FROM emp(CASE WHEN secret LIKE 's1%' THEN id END)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42703") || e.contains("42P01"), "{sql}: {e}");
+    }
+    // An alias of the caller's that is the name of a table of the body.
+    let e = refused(&db, &mut s, "SELECT greet(sal.secret) FROM mine sal").await;
+    assert!(!e.contains("s1"), "{e}");
+    for (sql, rows) in [
+        ("SELECT greet('a')", 1),
+        ("SELECT id FROM mine WHERE greet(v) = v || 'ann'", 2),
+        ("SELECT id FROM mine WHERE nested(v) = v || 'ann'", 2),
+        ("SELECT id FROM mine sal WHERE name_of(sal.id) IN ('ann', 'bob')", 2),
+        ("SELECT id FROM mine s WHERE name_of(id) = 'bob'", 1),
+        ("SELECT m.v, e.name FROM mine m, emp(m.id) e", 2),
+        ("SELECT m.v, e.name FROM mine m, emp(id) e", 2),
+        ("SELECT m.v, e.name FROM mine m JOIN LATERAL emp(m.id) e ON true", 2),
+        ("SELECT * FROM emp((SELECT max(id) FROM mine))", 1),
+        ("WITH q AS (SELECT id AS a FROM mine) SELECT a FROM q WHERE name_of(q.a) = 'ann'", 1),
+        ("SELECT id FROM named WHERE (id = 1 AND n = 'ann') OR (id = 2 AND n = 'bob') OR (id = 3 AND n = 'cy')", 3),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}
