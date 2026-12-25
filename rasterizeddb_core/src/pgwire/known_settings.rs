@@ -201,7 +201,7 @@ const FIXED: &[(&str, &str)] = &[
          bonjour_name cluster_name commit_timestamp_buffers config_file data_directory data_sync_retry debug_io_direct \
          dynamic_shared_memory_type event_source external_pid_file hba_file hot_standby huge_page_size huge_pages ident_file \
          ignore_invalid_pages io_max_combine_limit io_max_concurrency io_method jit_provider listen_addresses \
-         logging_collector max_active_replication_origins max_files_per_process max_locks_per_transaction \
+         logging_collector max_active_replication_origins max_connections max_files_per_process max_locks_per_transaction \
          max_logical_replication_workers max_notify_queue_pages max_pred_locks_per_transaction max_prepared_transactions \
          max_replication_slots max_wal_senders max_worker_processes min_dynamic_shared_memory multixact_member_buffers \
          multixact_offset_buffers notify_buffers port recovery_target recovery_target_action recovery_target_inclusive \
@@ -247,6 +247,21 @@ const FIXED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Those a superuser alone sets.
+const SUPERUSERS: &str = "allow_in_place_tablespaces allow_system_table_mods backtrace_functions commit_delay composite_type_mismatch \
+    compute_query_id deadlock_timeout debug_discard_caches dynamic_library_path event_triggers extension_control_path \
+    ignore_checksum_failure jit_dump_bitcode lc_messages lo_compat_privileges log_duration log_error_verbosity log_executor_stats \
+    log_lock_failures log_lock_waits log_min_duration_sample log_min_duration_statement log_min_error_statement log_min_messages \
+    log_parameter_max_length log_parser_stats log_planner_stats log_replication_commands log_statement log_statement_sample_rate \
+    log_statement_stats log_temp_files log_transaction_sample_rate max_stack_depth output_plugin_libraries session_preload_libraries \
+    session_replication_role temp_file_limit track_activities track_cost_delay_timing track_counts track_functions track_io_timing \
+    track_wal_io_timing update_process_title wal_compression wal_consistency_checking wal_init_zero wal_recycle zero_damaged_pages";
+
+/// Whether a superuser alone sets `name`.
+pub(super) fn is_superusers(name: &str) -> bool {
+    SUPERUSERS.split(' ').any(|n| n == name)
+}
+
 /// The value `name`, in lower case, has until it is set.
 pub(super) fn value(name: &str) -> Option<&'static str> {
     SETTINGS.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|at| SETTINGS[at].1)
@@ -277,6 +292,7 @@ mod tests {
         assert_eq!(value("no_such"), None);
         let told = |name: &str| refused(name).map(|(code, message)| format!("{code} {message}"));
         assert_eq!(told("work_mem"), None);
+        assert!(SUPERUSERS.split(' ').all(|n| value(n).is_some()));
         assert_eq!(told("no_such").as_deref(), Some("42704 unrecognized configuration parameter \"no_such\""));
         assert_eq!(told("fsync").as_deref(), Some("55P02 parameter \"fsync\" cannot be changed now"));
         assert_eq!(told("wal_buffers").as_deref(), Some("55P02 parameter \"wal_buffers\" cannot be changed without restarting the server"));

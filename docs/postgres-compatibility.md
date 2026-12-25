@@ -515,7 +515,9 @@ The settings PostgreSQL has for its planner, logging and the like (`work_mem`,
 nothing here; `jit` reads `off`.
 A `SET` or `RESET` of a name PostgreSQL has no parameter for is refused (42704),
 and so is one of a parameter that only the server's start sets (55P02: `fsync`,
-`shared_buffers`). `SET seed` is refused (0A000): use `setseed()`.
+`shared_buffers`), one of a superuser's by another role (42501:
+`log_statement`), and a `SET` without a value or without `=` or `TO` (42601).
+`SET seed` is refused (0A000): use `setseed()`.
 `search_path` is reported, not followed: an unqualified name still resolves
 as it always does. A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,

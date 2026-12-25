@@ -24056,7 +24056,6 @@ fn unknown_setting(state: &SessionState, stmt: &str, key: &str) -> Option<(&'sta
     use crate::core::rql::assignment::{IMPLICIT_ASSIGNMENT, IMPLICIT_PARAMETER};
     if key.contains('.')
         || key == "all"
-        || !setting_values::is_plain(stmt, key)
         || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
         || state.settings.get(IMPLICIT_PARAMETER).is_some_and(|v| v == "on")
         || recognize_query_purpose(stmt).is_some()
@@ -24064,8 +24063,17 @@ fn unknown_setting(state: &SessionState, stmt: &str, key: &str) -> Option<(&'sta
     {
         return None;
     }
+    if let Some(refusal) = setting_values::malformed(stmt, key) {
+        return Some(refusal);
+    }
+    if !setting_values::is_plain(stmt, key) {
+        return None;
+    }
     if key == "seed" {
         return Some(("0A000", "SET seed is not supported: use setseed()".to_string()));
+    }
+    if known_settings::is_superusers(key) && !state.principal.may_administer() && state.role_rights() {
+        return Some(("42501", format!("permission denied to set parameter \"{key}\"")));
     }
     known_settings::refused(key).filter(|(code, _)| *code == "55P02" || show_parameter(state, key).is_none())
 }

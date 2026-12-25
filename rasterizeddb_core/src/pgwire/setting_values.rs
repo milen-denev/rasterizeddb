@@ -48,6 +48,48 @@ pub(super) fn is_plain(stmt: &str, key: &str) -> bool {
     if set { rest.starts_with('=') || word(rest).0.eq_ignore_ascii_case("TO") } else { rest.trim().is_empty() }
 }
 
+/// The refusal of a `SET` of a parameter without a value, or without `=` and
+/// `TO`: acknowledged, `SET statement_timeout '5s'` set nothing.
+pub(super) fn malformed(stmt: &str, key: &str) -> Option<Refusal> {
+    // Statements of their own words, PostgreSQL's and the engine's.
+    const OTHER_FORMS: &[&str] = &[
+        "names", "role", "session_authorization", "timezone", "transaction", "constraints", "characteristics", "xml", "schema", "config",
+        "filter",
+    ];
+    if OTHER_FORMS.contains(&key) {
+        return None;
+    }
+    let (verb, mut rest) = word(stmt.trim().trim_end_matches(';').trim_end());
+    if !verb.eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    if key == "catalog" {
+        return Some(("0A000", "current database cannot be changed".to_string()));
+    }
+    loop {
+        let (name, after) = word(rest);
+        rest = after;
+        if name.eq_ignore_ascii_case(key) {
+            break;
+        }
+        if !name.eq_ignore_ascii_case("LOCAL") && !name.eq_ignore_ascii_case("SESSION") {
+            return None;
+        }
+    }
+    let value = match rest.strip_prefix('=') {
+        Some(value) => value,
+        None => match word(rest) {
+            (to, value) if to.eq_ignore_ascii_case("TO") => value,
+            _ if rest.is_empty() => rest,
+            _ => {
+                let near = rest.split_whitespace().next().unwrap_or(rest);
+                return Some(("42601", format!("syntax error at or near \"{near}\"")));
+            }
+        },
+    };
+    value.trim().is_empty().then(|| ("42601", "syntax error at end of input".to_string()))
+}
+
 /// The items a `SET` gives its parameter, without their quotes; `None` for
 /// a `RESET`, `DEFAULT` or no value.
 fn values(stmt: &str, key: &str) -> Option<Vec<String>> {

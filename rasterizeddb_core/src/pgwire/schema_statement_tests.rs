@@ -597,6 +597,10 @@ async fn an_unknown_setting_is_refused() {
         ("A reset server_version", "!55P02"),
         ("A set max_connections = 5", "!55P02"),
         ("A set seed = 0.5", "!0A000"),
+        ("A set work_mem", "!42601 syntax error at end of input"),
+        ("A set local work_mem to", "!42601 syntax error at end of input"),
+        ("A set statement_timeout '5s'", "!42601 syntax error at or near \"'5s'\""),
+        ("A set catalog 'x'", "!0A000 current database cannot be changed"),
         ("A set work_mem = '8MB'", ""),
         ("A show work_mem", "8MB"),
         ("A reset work_mem", ""),
@@ -605,6 +609,50 @@ async fn an_unknown_setting_is_refused() {
         ("A set app.nope = '1'", ""),
         ("A show app.nope", "1"),
         ("A reset all", ""),
+        ("A create role sa", ""),
+        ("A set log_statement = 'none'", ""),
+        ("A set role sa", ""),
+        ("A set log_statement = 'all'", "!42501 permission denied to set parameter \"log_statement\""),
+        ("A set enable_seqscan = off", ""),
+        ("A reset role", ""),
+    ])
+    .await;
+}
+
+/// What is read of an expression is told from the words around it, and an
+/// index of a parent takes its partitions' along whatever its case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_names_columns_and_not_syntax() {
+    let left = "A select indexname from pg_indexes where tablename in ('Par', 'par1') order by 1";
+    in_order(&[""], &[
+        ("A create table tc (a timestamptz, v text)", ""),
+        ("A create index on tc ((a at time zone 'utc'))", ""),
+        ("A create index on tc ((v collate \"C\"))", ""),
+        ("A create index on tc ((overlay(v placing 'x' from 1)))", ""),
+        ("A create index on tc ((nosuch at time zone 'utc'))", "!42703 column \"nosuch\" does not exist"),
+        ("A create index on tc ((nosuch || 'x'))", "!42703 column \"nosuch\" does not exist"),
+        ("A create table \"Par\" (id int, b int) partition by range (id)", ""),
+        ("A create table par1 partition of \"Par\" for values from (0) to (10)", ""),
+        ("A create index \"MyIdx\" on \"Par\" (id)", ""),
+        ("A create index on \"Par\" (b)", ""),
+        ("A select count(*) from pg_indexes where tablename = 'par1'", "2"),
+        ("A drop index \"MyIdx\"", ""),
+        (left, "Par_b_idx / par1_b_idx"),
+        ("A drop index \"Par_b_idx\"", ""),
+        (left, ""),
+    ])
+    .await;
+}
+
+/// A comment on a temporary table's constraint was looked for on the
+/// permanent table of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comment_on_a_temporary_tables_constraint_is_refused() {
+    in_order(&[""], &[
+        ("A create table t (a int constraint c check (a > 0))", ""),
+        ("A create temp table t (a int constraint c check (a > 0))", ""),
+        ("A comment on constraint c on t is 'x'", "!0A000"),
+        ("A comment on constraint c on public.t is 'x'", ""),
     ])
     .await;
 }
