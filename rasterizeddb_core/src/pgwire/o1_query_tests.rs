@@ -438,3 +438,23 @@ async fn a_cast_may_be_written_as_a_call() {
     .await;
 }
 
+/// A row of values beside the row a subquery gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_is_compared_with_a_subquerys() {
+    agree(&[
+        ("create table t (id int primary key, a int)", &[]),
+        ("insert into t values (1,1),(2,2),(3,null)", &[]),
+        ("select id from t where (id, a) = (select 1, 1)", &["1"]),
+        ("select id from t where (id, a) = (select o.id, o.a from t o where o.id = t.id) order by 1", &["1", "2"]),
+        ("select id from t where not (id, a) = (select 1, 1) order by 1", &["2", "3"]),
+        ("select id, (id, a) <> (select 3, 1) from t order by 1", &["1,t", "2,t", "3,NULL"]),
+        ("select id from t where (id, a) >= (select 2, 2) order by 1", &["2", "3"]),
+        ("select id from t where (id, a) = (select id, a from t)", &["!21000"]),
+        ("select id from t where (id, a) = (select 1, 1 where false)", &[]),
+        ("select id from t where (id, a) = (select 1)", &["!42601"]),
+        ("select (1, 2) = (select 1, 2)", &["t"]),
+        ("update t set a = 9 where row(id, a) = (select 2, 2) returning id", &["2"]),
+    ])
+    .await;
+}
+

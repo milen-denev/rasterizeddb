@@ -94,6 +94,7 @@ pub mod derived_pushdown;
 pub(crate) mod lateral;
 mod asked_together;
 pub(crate) mod with_ties;
+pub(crate) mod row_values;
 pub(crate) mod correlated;
 mod body_names;
 pub(crate) mod boolean_constants;
