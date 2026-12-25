@@ -42,7 +42,7 @@
 - **An export that drains a table does not replace a file** (Rust, C# and JavaScript clients). Give each file a new name, or set `replace`.
 - **`statement_memory` counts more**: what joins hold, the rows of large writes and of `COPY TO`. If you set this limit, look at it again; past it a statement ends with `53200`.
 - **`BROKER PUBLISH` and `BROKER SEND` in a transaction send at its commit**, and not at all without one. `SET broker.publish_in_transaction = 'immediate'` sends at the statement.
-- **Settling tables (preview) on nodes that replicate need `SET CONFIG analytics.settle_here = on`, on one node.** Rows settle there only ([docs/settling-tables.md](docs/settling-tables.md)).
+- **Settling tables (preview) on nodes that replicate need `SET CONFIG analytics.settle_here = on`, on one node.** Rows settle there only; a Raft group needs no setting ([docs/settling-tables.md](docs/settling-tables.md)).
 - **systemd units of your own need `OOMPolicy=continue` if you use JavaScript functions**, and an application that embeds the server must call `rasterizeddb_embedded::js_worker()` first in `main`. The units we ship have it.
 
 ### Servers shared by several customers
@@ -69,7 +69,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
 - **Dates take `infinity`, `'today'`, zone names and `AM`/`PM`.** `date_trunc` takes a time zone, and `AT LOCAL` works.
 - **`CREATE COLLATION` gives the case-insensitive collations names of your own**, and `COLLATE` works in conditions, sorting, grouping, joins and views ([docs/collations.md](docs/collations.md)).
-- **Columns may be `oid`, `name`, `regclass`, `regtype` and the other `reg` types**, except arrays of them. The `reg` types show the object's name and follow its rename.
+- **Columns may be `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole` or `regnamespace`.** The `reg` types show the object's name and follow its rename. Arrays may be of `oid` and `name`.
 - **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
 - **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from 1.2.9 that calls a `LANGUAGE sql` function again, so that it follows the function.
 - **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
@@ -81,7 +81,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
 - **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, as in PostgreSQL, which can be much slower.
-- **JavaScript functions (preview) run in worker processes**, so that a crash or an endless loop ends one statement and not the server. `js.workers` sets how many there may be ([docs/javascript-functions.md](docs/javascript-functions.md#worker-processes)).
+- **JavaScript functions (preview) run in worker processes** beside the server. `js.workers` sets how many there may be ([docs/javascript-functions.md](docs/javascript-functions.md#worker-processes)).
 
 ### Faster, with less memory
 
@@ -127,13 +127,12 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 - **Studio has pages for analytics, sessions, functions and search**, and a new query screen with tabs, completion and plans. It asks before a `DROP`, a `TRUNCATE` or an `UPDATE` without `WHERE`.
 - **A search for `c++`, `c#` or `.net` finds those words** ([docs/search.md](docs/search.md)), and `SELECT … FROM broker_read('topic')` reads a topic of the message broker.
-- **`KILL` and `SHOW PROCESSLIST` work across all protocols**, MySQL's `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
+- **MySQL's `SHOW PROCESSLIST` and `KILL` reach the sessions of every protocol**, `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
 - **Ledger (enterprise)**: `VERIFY LEDGER` runs beside writers and checks the history of versioned tables, and a new branch has the chain of its parent.
 
 ### Known limits
 
-- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one.
-- `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
+- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one; `OUT` and `INOUT` parameters of functions (procedures have them). `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
 - `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
 - A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
 
@@ -143,7 +142,8 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Update gateways and shards one kind after the other**, in either order; with clients that use pipelines, the shards first. Go back in the opposite order, and take new settings out of the gateway's file and stored settings first: a 1.2.9 gateway does not start with them ([docs/gateway.md](docs/gateway.md#gateways-and-shards-of-different-versions)).
 - **Update every member of a replicated group before you use what is new or run migrations.** Until then a Raft group refuses many new statements (`0A000`), and with replication by statements the stream of a 1.2.9 node can stop at one ([docs/replication.md](docs/replication.md#97-nodes-of-different-releases)).
 - **1.2.9 does not open a data directory that has had** an `EXCLUDE` constraint, `UNIQUE NULLS NOT DISTINCT`, a key on a column-only table, a `time_unit`, a continuous view with `DISTINCT` aggregates, or a partition key of a new type. Nor does a member of a Raft group go back after the first `UPDATE` or `DELETE` of a column-only table.
-- **Before you go back to 1.2.9**, drop defaults whose function reads a table. For column-only tables with changed rows run `SET CONFIG analytics.delete_marks = off` and then `VACUUM FULL` of each ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
+- **Before you go back to 1.2.9**, ask with `rasterizeddb --data-dir-oldest DIR` which version opens the directory ([docs/zero-downtime.md](docs/zero-downtime.md#going-back-to-an-older-version)). Drop defaults whose function reads a table, and take the settings off functions with `ALTER FUNCTION f(int) RESET ALL`. 1.2.9 fires a trigger that is switched off, and checks a `DEFERRABLE` key at once.
+- **Column-only tables, before you go back**: run `SET CONFIG analytics.delete_marks = off` in the `postgres` database, and then `VACUUM FULL` of each that has changed or deleted rows or was given a column with a `DEFAULT` ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
 
 ## 1.2.9 (2026-12-22)
 
