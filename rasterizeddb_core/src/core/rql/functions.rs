@@ -637,9 +637,6 @@ struct Call {
     args: Vec<String>,
 }
 
-/// Every `name(…)` in `sql` outside literals, quoted identifiers and
-/// comments, whose name is one of `names` and which is not qualified by
-/// another relation (`t.f(…)` is no call here).
 /// The names of the routines of `database` that `sql` calls.
 pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     let known = |n: &str| database.functions.names.contains_key(n);
@@ -649,6 +646,27 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     out
 }
 
+/// [`called_routines`], each with the number of arguments it is given: one
+/// name may be several functions ([`called_one`]).
+pub(crate) fn called_with(database: &Database, sql: &str) -> Vec<(String, usize)> {
+    let known = |n: &str| database.functions.names.contains_key(n);
+    let mut out: Vec<(String, usize)> = calls_in(sql, &known).into_iter().map(|c| (c.name, c.args.len())).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The function of `routines`, those of one name, that a call with `args`
+/// arguments is of: the one that takes as many, or the first, whose call is
+/// then refused.
+pub(crate) fn called_one(routines: &[Routine], args: usize) -> Option<&Routine> {
+    let mut functions = routines.iter().filter(|r| r.kind == RoutineKind::Function);
+    functions.clone().find(|r| r.arg_types.len() == args).or_else(|| functions.next())
+}
+
+/// Every `name(…)` in `sql` outside literals, quoted identifiers and
+/// comments, whose name is one of `names` and which is not qualified by
+/// another relation (`t.f(…)` is no call here).
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
@@ -1427,13 +1445,7 @@ pub async fn inline_calls(
                 cache.insert(call.name.clone(), found);
             }
             let routines = &cache[&call.name];
-            let Some(routine) = routines
-                .iter()
-                .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
-                .or_else(|| routines.iter().find(|r| r.kind == RoutineKind::Function))
-            else {
-                continue;
-            };
+            let Some(routine) = called_one(routines, call.args.len()) else { continue };
             if role.is_some() || invokers_only {
                 if acl.is_none() {
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);

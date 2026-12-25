@@ -2752,3 +2752,43 @@ async fn a_string_in_a_body_is_left_as_it_is() {
     assert_eq!(first_cell(&db, &mut s, "SELECT escaped()").await.as_deref(), Some("' || part() || '"));
     assert_eq!(first_cell(&db, &mut s, "SELECT noted()").await.as_deref(), Some(" part() "));
 }
+
+/// Of several functions by one name, the one a call is of is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_function_a_view_calls_is_told_by_its_arguments() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, viewer",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE FUNCTION price(a int) RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = a'",
+        "CREATE FUNCTION price(a int, b int) RETURNS text LANGUAGE sql AS 'SELECT v FROM kept_t WHERE id = a'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE VIEW one_v AS SELECT price(1) AS q",
+        "CREATE VIEW two_v AS SELECT price(1, 2) AS q",
+        "CREATE FUNCTION one_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT price(1)'",
+        "CREATE FUNCTION two_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT price(1, 2)'",
+        "GRANT SELECT ON one_v, two_v TO viewer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["maker", "viewer"] {
+        act_as(&mut s, Some(role));
+        for sql in ["SELECT q FROM one_v", "SELECT one_f()"] {
+            assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("o"), "{role}: {sql}");
+        }
+        for sql in ["SELECT q FROM two_v", "SELECT two_f()", "SELECT one_f(), two_f()"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("permission denied for table kept_t"), "{role}: {sql}: {e}");
+        }
+    }
+}

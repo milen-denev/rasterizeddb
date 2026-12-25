@@ -3177,15 +3177,13 @@ fn called_refusal<'a>(
         if !functions::may_call_a_routine(database, text).await {
             return None;
         }
-        for name in functions::called_routines(database, text) {
+        for (name, args) in functions::called_with(database, text) {
             let routines = match functions::load(database, Some(&name), tx).await {
                 Ok(routines) => routines,
                 Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
             };
-            let bodies: Vec<_> = routines.iter().filter(|r| r.kind == functions::RoutineKind::Function).collect();
-            if bodies.is_empty() {
-                continue;
-            }
+            // (Of several by the name, the one the call is of.)
+            let Some(routine) = functions::called_one(&routines, args) else { continue };
             let key = format!("@function:{name}");
             if let Some(caller) = caller
                 && !privileges::may_execute(rows, caller, &key)
@@ -3222,7 +3220,7 @@ fn called_refusal<'a>(
                 });
                 caller
             };
-            let asked = format!("function {name}\0{reader:?}\0{lent_by:?}");
+            let asked = format!("function {name}/{}\0{reader:?}\0{lent_by:?}", routine.arg_types.len());
             if let Some(known) = walk.answer(&asked) {
                 if known.is_some() {
                     return known;
@@ -3230,13 +3228,11 @@ fn called_refusal<'a>(
                 continue;
             }
             let walk = Walk { calls: walk.calls + 1, ..walk };
-            for routine in bodies {
-                // (One that cannot be put in is refused where it is called.)
-                let Some(body) = functions::query_put_in(routine) else { continue };
-                let refusal = body_refusal(database, rows, tx, &name, &body, reader, lent_by.as_deref(), walk).await;
-                if refusal.is_some() {
-                    return walk.settle(asked, refusal);
-                }
+            // (One that cannot be put in is refused where it is called.)
+            let Some(body) = functions::query_put_in(routine) else { continue };
+            let refusal = body_refusal(database, rows, tx, &name, &body, reader, lent_by.as_deref(), walk).await;
+            if refusal.is_some() {
+                return walk.settle(asked, refusal);
             }
         }
         None
