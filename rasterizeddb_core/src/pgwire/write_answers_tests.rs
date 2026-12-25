@@ -1478,3 +1478,125 @@ async fn a_value_of_another_type_is_refused_by_its_type() {
         "3,ab", "5,5", "6,NULL", "6,NULL"
     ]);
 }
+
+/// A correlated write of a table without a key finds its rows by a hash of
+/// each, not by looking through all of them for each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correlated_write_without_a_key_takes_no_square_of_its_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE cu (k INT PRIMARY KEY, c INT)",
+        "INSERT INTO cu SELECT g, g * 2 FROM generate_series(1, 4000) g",
+        "CREATE TABLE c1 (a INT, b INT, t TEXT)",
+        "INSERT INTO c1 SELECT g, NULL, 'x' || g FROM generate_series(1, 4000) g",
+        "INSERT INTO c1 VALUES (1, NULL, 'x1'), (NULL, NULL, NULL)",
+        "CREATE TABLE cn (a INT UNIQUE, b INT)",
+        "INSERT INTO cn SELECT g, 0 FROM generate_series(1, 4000) g",
+        "INSERT INTO cn VALUES (NULL, 0), (NULL, 0)",
+        // (Pair by pair it took minutes in a debug build.)
+        "SET statement_timeout = '60s'",
+        "UPDATE c1 SET b = (SELECT c FROM cu WHERE k = c1.a)",
+        "UPDATE cn SET b = (SELECT count(*) FROM cu WHERE k = cn.a)",
+        "DELETE FROM c1 WHERE (SELECT c FROM cu WHERE k = c1.a) > 4000",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT count(*), sum(b), count(b), max(a) FROM c1").await, ["2002,4002002,2001,2000"]);
+    assert_eq!(cells(&db, &mut s, "SELECT count(*), sum(b) FROM cn").await, ["4002,4000"]);
+}
+
+/// Relations met by an equality of two expressions give the pairs that
+/// comparing each with each does, a row for a NULL or for no partner with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relations_are_joined_by_expressions() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ja (a INT, t TEXT)",
+        "CREATE TABLE jb (b INT, u TEXT)",
+        "INSERT INTO ja SELECT g, 'x' || (g % 20) FROM generate_series(1, 60) g",
+        "INSERT INTO jb SELECT g, 'X' || (g % 30) FROM generate_series(1, 60) g",
+        "INSERT INTO ja VALUES (NULL, NULL), (100, 'none')",
+        "INSERT INTO jb VALUES (NULL, NULL), (200, 'NONE ')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        ("SELECT count(*), sum(a), sum(b) FROM ja, jb WHERE upper(t) = u", "120,3660,3120"),
+        ("SELECT count(*), sum(a), sum(b) FROM ja JOIN jb ON upper(t) = u AND a < b", "41,840,1670"),
+        ("SELECT count(*), sum(a), sum(b) FROM ja LEFT JOIN jb ON upper(t) = u", "122,3760,3120"),
+        ("SELECT count(*), sum(a), sum(b) FROM ja FULL JOIN jb ON upper(t) = u", "144,3760,4110"),
+        ("SELECT count(*), sum(a), sum(b) FROM ja, jb WHERE a + 1 = b * 2", "30,900,465"),
+        ("SELECT count(*) FROM ja, jb WHERE coalesce(t, 'q') || 'z' = coalesce(u, 'q') || 'z'", "1"),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, [rows], "{sql}");
+    }
+}
+
+/// `UPDATE … FROM` gives back what the rows of a table without a key were
+/// joined to, where they take the values of one another too; and rows whose
+/// key is NULL are locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_without_a_key_give_back_what_they_were_joined_to() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE u (k INT, c INT)",
+        "INSERT INTO u VALUES (1, 2), (2, 1), (3, 7)",
+        "CREATE TABLE nk (a INT)",
+        "INSERT INTO nk VALUES (1), (1), (2)",
+        "CREATE TABLE nu (k INT UNIQUE, v INT)",
+        "INSERT INTO nu VALUES (NULL, 1), (NULL, 2), (3, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        ("UPDATE nk SET a = u.c FROM u WHERE u.k = nk.a RETURNING nk.a, u.k, u.c", &["1,2,1", "2,1,2", "2,1,2"][..]),
+        ("UPDATE nk SET a = c FROM u WHERE k = a RETURNING a, c + 1 AS more", &["1,2", "1,2", "2,3"]),
+        ("UPDATE nu SET v = u.c FROM u WHERE u.k = nu.v RETURNING nu.*, u.k", &["3,2,1", "NULL,1,2", "NULL,2,1"]),
+    ] {
+        let mut got = cells(&db, &mut s, sql).await;
+        got.sort();
+        assert_eq!(got, rows, "{sql}");
+    }
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(cells(&db, &mut s, "SELECT v FROM nu WHERE k IS NULL ORDER BY v FOR UPDATE").await, ["1", "2"]);
+    ok(&db, &mut other, "SET lock_timeout = '200ms'").await;
+    assert_eq!(refused(&db, &mut other, "SELECT * FROM nu WHERE v = 1 AND k IS NULL FOR UPDATE NOWAIT").await.0, "55P03");
+    assert_eq!(refused(&db, &mut other, "UPDATE nu SET v = 9 WHERE k IS NULL").await.0, "55P03");
+    assert_eq!(cells(&db, &mut other, "SELECT k FROM nu FOR UPDATE SKIP LOCKED").await, ["3"]);
+    ok(&db, &mut s, "UPDATE nu SET v = v + 10 WHERE k IS NULL").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(cells(&db, &mut s, "SELECT v FROM nu ORDER BY v").await, ["2", "11", "12"]);
+}
+
+/// A `MERGE` writes the rows of a text key and of one of several columns
+/// together, each with its own values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_writes_text_and_composite_keys_together() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (t, key, met) in [("mt", "PRIMARY KEY (k)", "t.k = s.k"), ("mc", "PRIMARY KEY (a, k)", "t.a = s.a AND t.k = s.k"), ("mp", "PRIMARY KEY (p)", "t.p = s.p")] {
+        for sql in [
+            format!("CREATE TABLE {t} (a INT, k VARCHAR(20), p CHAR(8), n INT, {key})"),
+            format!("INSERT INTO {t} SELECT g % 7, 'it''s ' || g, 'p' || g, g FROM generate_series(1, 400) g"),
+            format!("CREATE TABLE {t}_s (a INT, k TEXT, p CHAR(8), v INT)"),
+            format!("INSERT INTO {t}_s SELECT g % 7, 'it''s ' || g, 'p' || g, g FROM generate_series(101, 500) g"),
+            format!(
+                "MERGE INTO {t} t USING {t}_s s ON {met} WHEN MATCHED AND s.v > 300 THEN DELETE \
+                 WHEN MATCHED AND s.v > 200 THEN UPDATE SET n = 0 WHEN MATCHED THEN UPDATE SET n = t.n + s.v \
+                 WHEN NOT MATCHED THEN INSERT (a, k, p, n) VALUES (s.a, s.k, s.p, -1)"
+            ),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT count(*), sum(n), count(*) FILTER (WHERE n = 0), min(n) FROM {t}")).await,
+            ["400,35050,100,-1"],
+            "{t}"
+        );
+        assert_eq!(cells(&db, &mut s, &format!("SELECT n FROM {t} WHERE k IN ('it''s 101', 'it''s 200') ORDER BY n")).await, ["202", "400"]);
+    }
+}
