@@ -2508,6 +2508,11 @@ fn rewrite_insert(
             assignments.push(t.clone());
             k += 1;
         }
+        // From left to right here too: `a = a + 1, b = a` gives `b` the new
+        // `a`.
+        if reads_assigned(&assignments) {
+            assignments = read_as_assigned(&assignments, &table, &table, tokens.len(), cx.env)?;
+        }
         // Targets are bare names in the engine's SET: `t.a = …` → `a = …`.
         let mut parts = Vec::new();
         let mut assigned = Vec::new();
@@ -2715,12 +2720,22 @@ fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, My
         return Ok(tokens);
     }
     let Some((table, label)) = relations_of(target).into_iter().next() else { return Ok(tokens) };
-    // `a = a + a, b = a + a, c = b + b`: twice the text at each.
-    let most = crate::core::stack_limit::most_text(tokens.len() * 8);
-    let mut written = 0usize;
     let mut out = tokens[..=set_at].to_vec();
+    out.extend(read_as_assigned(&tokens[set_at + 1..end], &table, &label, tokens.len(), env)?);
+    out.extend(tokens[end..].iter().cloned());
+    Ok(out)
+}
+
+/// The SET list `assignments` of `table`, called `label`, with each column
+/// assigned before as what it was assigned ([`assigned_in_order`]); `length`
+/// is the statement's, in tokens.
+fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usize, env: &dyn Env) -> Result<Vec<Token>, MyError> {
+    // `a = a + a, b = a + a, c = b + b`: twice the text at each.
+    let most = crate::core::stack_limit::most_text(length * 8);
+    let mut written = 0usize;
+    let mut out = Vec::with_capacity(assignments.len());
     let mut earlier: HashMap<String, Vec<Token>> = HashMap::new();
-    for (n, part) in split_commas(&tokens[set_at + 1..end]).into_iter().enumerate() {
+    for (n, part) in split_commas(assignments).into_iter().enumerate() {
         if n > 0 {
             out.push(Token::op(","));
         }
@@ -2730,7 +2745,7 @@ fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, My
             out.extend(part);
             continue;
         };
-        let value = with_assigned(&part[eq + 1..], &label, &earlier, env, &mut |tokens| {
+        let value = with_assigned(&part[eq + 1..], label, &earlier, env, &mut |tokens| {
             written += tokens * 8;
             if written > most {
                 return Err(MyError::unsupported("an UPDATE whose assignments read one another so many times"));
@@ -2740,7 +2755,7 @@ fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, My
         out.extend(part[..=eq].iter().cloned());
         out.extend(value.iter().cloned());
         let default = matches!(value.as_slice(), [d] if d.is_word("DEFAULT"));
-        let held = match column_cast(env.database(), &table, &name) {
+        let held = match column_cast(env.database(), table, &name) {
             _ if default => value,
             Some(ty) => {
                 let mut cast = wrap(value);
@@ -2751,7 +2766,6 @@ fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, My
         };
         earlier.insert(name, held);
     }
-    out.extend(tokens[end..].iter().cloned());
     Ok(out)
 }
 
@@ -2879,7 +2893,8 @@ fn with_assigned(
                             "CONVERT" => o.argument == 1,
                             _ => false,
                         })))
-            || within.is_some_and(|o| o.function == "DEFAULT");
+            // `VALUES(a)` is the row proposed, not the one being written.
+            || within.is_some_and(|o| matches!(o.function.as_str(), "DEFAULT" | "VALUES"));
         let Some(held) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
             out.push(t.clone());
             j += 1;
@@ -5946,6 +5961,21 @@ mod tests {
         }
         let params = |sql: &str| translate(sql.as_bytes(), lex(sql.as_bytes(), Mode::default()).unwrap(), &e, true).unwrap().params;
         assert_eq!(params("UPDATE uni SET x = ?, k = x WHERE k = ?"), 2);
+        // ON DUPLICATE KEY UPDATE is assigned so too; the row proposed is
+        // read as it was written.
+        for (list, expected) in [
+            ("x = x + 1, k = x", "x = x + 1, k = ((x + 1)::INTEGER)"),
+            ("uni.x = VALUES(x), k = uni.x + 1", "x = excluded.x, k = ((excluded.x)::INTEGER) + 1"),
+            ("x = 7, k = VALUES(x)", "x = 7, k = excluded.x"),
+            ("k = x, x = 7", "k = x, x = 7"),
+        ] {
+            let got = tr(&e, &format!("INSERT INTO uni (id, x) VALUES (1, 5) ON DUPLICATE KEY UPDATE {list}"));
+            assert_eq!(got.split_once(" DO UPDATE SET ").unwrap().1, expected, "{list}");
+        }
+        let proposed = tr(&e, "INSERT INTO uni (id, x) VALUES (1, 5) AS new ON DUPLICATE KEY UPDATE x = 7, k = new.x");
+        assert!(proposed.ends_with(" DO UPDATE SET x = 7, k = excluded.x"), "{proposed}");
+        assert_eq!(params("INSERT INTO uni (id, x) VALUES (?, ?) ON DUPLICATE KEY UPDATE x = ?, k = x"), 3);
+        assert_eq!(err(&e, "INSERT INTO uni (id, x) VALUES (1, 5) ON DUPLICATE KEY UPDATE x = RAND(), k = x").code, 1235);
         let read = |sql: &str| {
             let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
             assigned_in_order(tokens, &e).map(|t| render(&t).unwrap())
