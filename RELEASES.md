@@ -137,7 +137,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 ### Known limits
 
-- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one; `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
+- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one. `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
 - `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
 - A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
 

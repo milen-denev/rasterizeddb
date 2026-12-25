@@ -2586,7 +2586,8 @@ source) all run now and are no longer gaps. What is still missing:
   run beforehand. One that writes, or calls `random()` or the like, is run
   once for each row, in their order, where its call is a whole item of the
   select list of a `SELECT` or an `INSERT … SELECT` without `DISTINCT`,
-  `OFFSET` or a set operation; elsewhere it is refused (0A000). Another is
+  `OFFSET` or a set operation, for at most 100000 rows of one statement
+  (54000); elsewhere it is refused (0A000). Another is
   run once for each different set of arguments, at most 100000 (54000), also
   for rows that a `LIMIT` leaves out, so an error it raises for one of those
   is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`,
