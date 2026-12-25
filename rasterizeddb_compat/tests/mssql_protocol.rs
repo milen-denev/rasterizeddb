@@ -4671,30 +4671,34 @@ async fn tiberius_batches_end_with_their_time() {
 /// server has threads leave the other sessions their turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tiberius_batches_end_with_their_client() {
-    async fn sessions(pg: &tokio_postgres::Client) -> i64 {
-        pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
+    // Of this test's own: the list has every session of the process, and so
+    // those of the tests that run beside this one.
+    async fn sessions(pg: &tokio_postgres::Client, own: &[i32]) -> usize {
+        let rows = pg.query("SELECT pid FROM pg_stat_activity", &[]).await.unwrap();
+        rows.iter().filter(|r| own.contains(&r.get::<_, i32>(0))).count()
     }
     let wait = std::time::Duration::from_secs(20);
     let s = start();
     let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
     let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
-    let before = sessions(&pg).await;
+    let mut own = Vec::new();
     let mut running = Vec::new();
     for sql in ENDLESS {
         let mut c = connect(&s).await;
+        own.push(batch(&mut c, "SELECT @@SPID").await.unwrap()[0][0].get::<i32, _>(0).unwrap());
         running.push(tokio::spawn(async move { batch(&mut c, sql).await.is_ok() }));
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let there = tokio::time::timeout(wait, sessions(&pg)).await.expect("an answer beside the loops");
-    assert!(there >= before + ENDLESS.len() as i64, "{there} sessions, {before} before");
+    let there = tokio::time::timeout(wait, sessions(&pg, &own)).await.expect("an answer beside the loops");
+    assert_eq!(there, ENDLESS.len(), "each has its session");
     // Dropped with its task: the connection closes.
     for r in &running {
         assert!(!r.is_finished(), "it runs");
         r.abort();
     }
     let since = std::time::Instant::now();
-    while sessions(&pg).await > before {
+    while sessions(&pg, &own).await > 0 {
         assert!(since.elapsed() < wait, "a batch runs on without its client");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

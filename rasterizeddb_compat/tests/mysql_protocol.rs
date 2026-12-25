@@ -2357,9 +2357,12 @@ async fn mysql_point_reads_take_the_express_lane() {
     }
 }
 
-/// How many sessions the server has, asked over PostgreSQL.
-async fn sessions(pg: &tokio_postgres::Client) -> i64 {
-    pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
+/// Whether the session with this `CONNECTION_ID()` is there, asked over
+/// PostgreSQL. By its id: the list has every session of the process, and so
+/// those of the tests that run beside.
+async fn has_session(pg: &tokio_postgres::Client, id: i64) -> bool {
+    let rows = pg.query("SELECT pid FROM pg_stat_activity", &[]).await.unwrap();
+    rows.iter().any(|r| i64::from(r.get::<_, i32>(0)) == id)
 }
 
 async fn postgres(s: &Servers) -> tokio_postgres::Client {
@@ -2418,7 +2421,6 @@ async fn mysql_call_ends_with_a_kill_and_with_its_client() {
     let mut killer = mysql(&s).await;
     endless(&mut killer).await;
     let pg = postgres(&s).await;
-    let before = sessions(&pg).await;
     for name in ["e_loop", "e_handler"] {
         let mut c = mysql(&s).await;
         let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
@@ -2436,12 +2438,13 @@ async fn mysql_call_ends_with_a_kill_and_with_its_client() {
         c.close().await.unwrap();
 
         let mut c = mysql(&s).await;
+        let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
         let call = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()")));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(500), call).await.is_err(), "it runs");
-        assert!(sessions(&pg).await > before, "its session is there");
+        assert!(has_session(&pg, id).await, "its session is there");
         drop(c);
         let since = std::time::Instant::now();
-        while sessions(&pg).await > before {
+        while has_session(&pg, id).await {
             assert!(since.elapsed() < wait, "{name} runs on without its client");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
