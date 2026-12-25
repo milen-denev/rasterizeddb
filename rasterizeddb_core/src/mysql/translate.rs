@@ -107,6 +107,10 @@ pub(crate) trait Env {
     fn user_variable(&self, name: &str) -> Value;
     fn database(&self) -> &Arc<Database>;
     fn database_name(&self) -> &str;
+    /// The server's databases, as far as this session is told.
+    fn databases(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn last_insert_id(&self) -> u64;
     fn found_rows(&self) -> u64;
     fn row_count(&self) -> i64;
@@ -2146,6 +2150,112 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
         return Some((second.to_lowercase(), i + 3));
     }
     Some((first.to_lowercase(), i + 1))
+}
+
+/// Refuses a write that names a table of another database of this server
+/// (`other.t`), as what it writes or what it reads: the qualifier is dropped
+/// ([`table_name_at`]), and this database's table of that name was written.
+/// CREATE, ALTER, RENAME and DROP TABLE too. A name that is no database's is
+/// a part of the table's name, as it was.
+pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(), MyError> {
+    let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
+    if !(1..tokens.len()).any(dot) {
+        return Ok(());
+    }
+    let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+    let head = head.as_str();
+    let target = |k: usize| kw(tokens, k, "TABLE") || kw(tokens, k, "TABLES") || kw(tokens, k, "VIEW");
+    let (writes, starts) = match head {
+        "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "TRUNCATE" => (true, true),
+        "LOAD" => (true, false),
+        "WITH" => {
+            let main = find_top(tokens, 1, &["SELECT", "UPDATE", "DELETE", "INSERT"]);
+            (main.is_some_and(|m| !tokens[m].is_word("SELECT")), false)
+        }
+        "CREATE" => (kw(tokens, 1, "TABLE") || kw(tokens, 1, "TEMPORARY"), false),
+        "DROP" => (target(1) || kw(tokens, 1, "TEMPORARY"), false),
+        "ALTER" | "RENAME" => (target(1) || target(2), false),
+        _ => (false, false),
+    };
+    if !writes {
+        return Ok(());
+    }
+    // Whether a relation's name comes next.
+    let mut next = starts;
+    // Of each open parenthesis: whether a query stands in it, whose FROM names
+    // relations (not `TRIM('x' FROM y)`), and whether a comma is followed by
+    // one.
+    let mut levels = vec![(head == "DELETE", matches!(head, "UPDATE" | "DELETE" | "DROP" | "RENAME"))];
+    let mut k = 1;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        let part = dot(k - 1);
+        k += 1;
+        let last = levels.len() - 1;
+        if t.is_op("(") {
+            levels.push((false, next));
+            continue;
+        }
+        if t.is_op(")") {
+            if last > 0 {
+                levels.pop();
+            }
+            next = false;
+            continue;
+        }
+        if t.is_op(",") {
+            next = levels[last].1;
+            continue;
+        }
+        let word = t.upper().filter(|_| !part).unwrap_or_default();
+        match word.as_str() {
+            "LOW_PRIORITY" | "QUICK" | "IGNORE" | "DELAYED" | "HIGH_PRIORITY" | "IF" | "NOT" | "EXISTS" | "LATERAL"
+                if next && !dot(k) => {}
+            "SELECT" => {
+                next = false;
+                levels[last] = (true, false);
+            }
+            "FROM" if levels[last].0 => {
+                next = true;
+                levels[last].1 = true;
+            }
+            "JOIN" => next = true,
+            // Not `SELECT STRAIGHT_JOIN a FROM`.
+            "STRAIGHT_JOIN" => next = levels[last].1,
+            // `DELETE FROM t USING other.t`; a join's `USING (…)` is columns.
+            "USING" => next = head == "DELETE" && last == 0 && !tokens.get(k).is_some_and(|p| p.is_op("(")),
+            "INTO" => next = true,
+            "TABLE" | "TABLES" | "VIEW" if last == 0 && !levels[0].0 => next = true,
+            "UPDATE" | "DELETE" if head == "WITH" && last == 0 => {
+                next = true;
+                levels[0] = (word == "DELETE", true);
+            }
+            "TO" if head == "RENAME" || head == "ALTER" && kw(tokens, k.saturating_sub(2), "RENAME") => next = true,
+            // `CREATE TABLE a LIKE b`.
+            "LIKE" if head == "CREATE" && last == 0 && !levels[0].0 => next = true,
+            "WHERE" | "SET" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "VALUES" | "VALUE" | "UNION" | "DUPLICATE" => {
+                next = false;
+                levels[last].1 = false;
+            }
+            _ if next => {
+                next = false;
+                let (Some(database), true) = (t.ident(), dot(k)) else { continue };
+                // `DELETE t.* FROM t`.
+                if tokens.get(k + 1).and_then(|n| n.ident()).is_none() || database.eq_ignore_ascii_case(env.database_name()) {
+                    continue;
+                }
+                // MySQL's own are views of this database.
+                let system = ["information_schema", "mysql", "performance_schema", "sys"].iter().any(|s| database.eq_ignore_ascii_case(s));
+                if !system && env.databases().iter().any(|d| d.eq_ignore_ascii_case(database)) {
+                    return Err(MyError::unsupported(format!(
+                        "a write that names a table of another database (`{database}`): USE {database} first"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A string literal in a VALUES row bound for a BLOB column (`bytea`) as its
@@ -5153,6 +5263,7 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = current_database_unqualified(tokens, env.database_name());
+    refuse_other_database(&tokens, env)?;
     let tokens = having_as_filter(tokens);
     let tokens = aggregate_order_dropped(tokens);
     let tokens = with_mysql_table_columns(tokens);
@@ -5415,6 +5526,9 @@ mod tests {
         fn database_name(&self) -> &str {
             "app"
         }
+        fn databases(&self) -> Vec<String> {
+            vec!["app".into(), "other".into()]
+        }
         fn last_insert_id(&self) -> u64 {
             42
         }
@@ -5432,6 +5546,58 @@ mod tests {
         }
         fn mode(&self) -> Mode {
             Mode::default()
+        }
+    }
+
+    /// Mutation: without `refuse_other_database` this database's table of the
+    /// name is written, dropped or read for the other's.
+    #[test]
+    fn a_write_names_tables_of_its_own_database() {
+        let e = env();
+        let refused = |sql: &str| refuse_other_database(&lex(sql.as_bytes(), Mode::default()).unwrap(), &e).is_err();
+        for sql in [
+            "UPDATE app.d SET v = 9",
+            "UPDATE gone.d SET v = 9",
+            // Aliases and columns, not databases.
+            "UPDATE d other SET other.v = 9 WHERE other.id = 1",
+            "UPDATE d other, n SET other.v = n.i, n.i = other.v WHERE TRIM('x' FROM other.v) = 1",
+            "DELETE other.* FROM d other JOIN n USING (id)",
+            "DELETE other FROM d other JOIN n ON other.id = n.i WHERE other.v IN (1, other.id)",
+            "INSERT INTO d (id) SELECT other.i FROM n other ORDER BY 1, other.i",
+            "INSERT INTO d (id, v) SELECT i, i FROM n other ON DUPLICATE KEY UPDATE id = 1, other.v = 2",
+            "INSERT INTO d (id) SELECT table_name FROM information_schema.tables",
+            "CREATE TABLE f (a int, b int CHECK (b LIKE other.b))",
+            // A read is as it was.
+            "SELECT i FROM other.n",
+            "WITH c AS (SELECT i FROM other.n) SELECT * FROM c",
+        ] {
+            assert!(!refused(sql), "{sql}");
+        }
+        for sql in [
+            "UPDATE other.d SET v = 9",
+            "UPDATE LOW_PRIORITY IGNORE `Other`.d SET v = 9",
+            "UPDATE d, other.n SET d.v = 9",
+            "UPDATE d JOIN (n JOIN other.m ON n.i = m.i) ON d.id = n.i SET d.v = 9",
+            "UPDATE d SET v = (SELECT MAX(i) FROM other.n)",
+            "DELETE FROM other.d",
+            "DELETE d FROM d JOIN other.n ON d.id = n.i",
+            "DELETE FROM d USING d JOIN other.n ON d.id = n.i",
+            "INSERT INTO other.d VALUES (1)",
+            "INSERT IGNORE other.d SET id = 1",
+            "INSERT INTO d SELECT i FROM n, other.n",
+            "REPLACE INTO other.d VALUES (1)",
+            "WITH c AS (SELECT i FROM n) DELETE FROM other.d WHERE id IN (SELECT i FROM c)",
+            "LOAD DATA LOCAL INFILE 'x' INTO TABLE other.d",
+            "TRUNCATE TABLE other.d",
+            "TRUNCATE other.d",
+            "DROP TABLE IF EXISTS d, other.d",
+            "ALTER TABLE other.d ADD w int",
+            "ALTER TABLE d RENAME TO other.d",
+            "RENAME TABLE d TO f, n TO other.n",
+            "CREATE TABLE IF NOT EXISTS other.f (a int)",
+            "CREATE TABLE f LIKE other.d",
+        ] {
+            assert!(refused(sql), "{sql}");
         }
     }
 

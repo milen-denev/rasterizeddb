@@ -368,6 +368,17 @@ async fn mysql_driver_end_to_end() {
         .await
         .unwrap();
     assert_eq!(db, "shop");
+    // A write that names a table of another database is refused: it wrote
+    // this one's table of that name. A name that is no database's is not.
+    c.execute("INSERT INTO shop.t VALUES (1)").await.unwrap();
+    c.execute("UPDATE nosuch.t SET a = 2").await.unwrap();
+    c.execute("CREATE DATABASE other").await.unwrap();
+    for sql in ["UPDATE other.t SET a = 3", "DELETE FROM other.t", "INSERT INTO other.t VALUES (4)", "DROP TABLE other.t"] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    let kept: Vec<i32> = sqlx::query_scalar("SELECT a FROM t").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [2]);
 
     c.close().await.unwrap();
     c2.close().await.unwrap();

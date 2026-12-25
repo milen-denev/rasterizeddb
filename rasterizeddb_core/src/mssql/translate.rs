@@ -4402,6 +4402,130 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     Some((name.to_lowercase(), j + 1))
 }
 
+/// Refuses a write that names a table of another database of this server
+/// (`db.dbo.t`, `db..t`), as what it writes or what it reads: names are cut
+/// to their last part ([`table_name_at`]), and this database's table of that
+/// name was written. CREATE, ALTER and `DROP TABLE` too. A name that is no
+/// database's is a part of the table's name, as it was. A MERGE's steps have
+/// no text (`sql`), and its SELECTs begin at 0; a cursor's, after DECLARE.
+pub(crate) fn refuse_other_database(sql: &str, tokens: &[Token], env: &dyn Env) -> Result<(), TsqlError> {
+    let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
+    // No name of three parts.
+    if !(1..tokens.len()).any(|k| dot(k) && (dot(k + 1) || dot(k + 2))) {
+        return Ok(());
+    }
+    let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
+    let drops = head == "DROP";
+    let writes = match head.as_str() {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" => true,
+        "SELECT" | "WITH" => {
+            let main = find_top(tokens, 0, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]);
+            let step = sql.is_empty() && tokens[0].span.0 == 0;
+            step || main.is_some_and(|m| !tokens[m].is_word("SELECT")) || find_top(tokens, 0, &["INTO"]).is_some()
+        }
+        "DROP" | "ALTER" => kw(tokens, 1, "TABLE") || kw(tokens, 1, "VIEW"),
+        "CREATE" => kw(tokens, 1, "TABLE"),
+        _ => false,
+    };
+    if !writes {
+        return Ok(());
+    }
+    let fold = |name: &str| super::lex::decode_dots(name).to_lowercase();
+    // The session's own: a system database's name is the default one's.
+    let current = match fold(env.database_name()) {
+        name if SYSTEM_DATABASES.iter().any(|(system, _)| *system == name) => env.default_database().map_or(name, |d| fold(&d)),
+        name => name,
+    };
+    // Whether a relation's name comes next, and is written (`true`) or read.
+    let mut next: Option<bool> = None;
+    // Of each open parenthesis: whether a query stands in it, whose FROM names
+    // relations (not `TRIM('x' FROM y)`), and whether a comma is followed by
+    // one.
+    let mut levels = vec![(true, drops)];
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        let part = k > 0 && dot(k - 1);
+        k += 1;
+        let last = levels.len() - 1;
+        if t.is_op("(") {
+            levels.push((false, false));
+            continue;
+        }
+        if t.is_op(")") {
+            if last > 0 {
+                levels.pop();
+            }
+            next = None;
+            continue;
+        }
+        if t.is_op(",") {
+            next = levels[last].1.then_some(drops);
+            continue;
+        }
+        match t.upper().filter(|_| !part).as_deref() {
+            Some("TOP") if next.is_some() => {
+                let count = tokens.get(k).is_some_and(|t| t.is_op("("));
+                k = count.then(|| matching_paren(tokens, k)).flatten().unwrap_or(k) + 1;
+                continue;
+            }
+            Some("IF" | "EXISTS" | "PERCENT" | "BULK") if next.is_some() => continue,
+            // Not `IS DISTINCT FROM`. `DELETE FROM t` writes it.
+            Some("FROM") if levels[last].0 && !(k > 1 && tokens[k - 2].is_word("DISTINCT")) => {
+                next = Some(next == Some(true));
+                levels[last].1 = true;
+                continue;
+            }
+            Some("JOIN" | "APPLY" | "USING") => {
+                next = Some(false);
+                continue;
+            }
+            Some("INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" | "TABLE" | "VIEW") => {
+                next = Some(true);
+                continue;
+            }
+            Some("SELECT") => {
+                next = None;
+                levels[last] = (true, false);
+                continue;
+            }
+            Some("WHERE" | "GROUP" | "HAVING" | "ORDER" | "VALUES" | "OUTPUT") => {
+                next = None;
+                levels[last].1 = false;
+                continue;
+            }
+            _ => {}
+        }
+        let (Some(written), Some(first)) = (next.take(), t.ident()) else { continue };
+        let mut parts = vec![first];
+        while dot(k) {
+            // Empty in `db..t`.
+            let part = tokens.get(k + 1).and_then(|t| t.ident());
+            k += 1 + usize::from(part.is_some());
+            parts.push(part.unwrap_or_default());
+        }
+        let [.., database, schema, name] = parts[..] else { continue };
+        // `t.c.nodes(…)`: a function's rows, no table's.
+        let called = tokens.get(k).is_some_and(|t| t.is_op("(")) && !old_hint(tokens, k);
+        // The catalogue's views are read of this database whatever is named,
+        // and a #table is of no database.
+        let catalogue = ["sys", "information_schema"].iter().any(|s| schema.eq_ignore_ascii_case(s))
+            || name.eq_ignore_ascii_case("sysobjects");
+        if !written && (called || catalogue) || name.starts_with('#') || name.starts_with(crate::sqlcompat::TEMP_PREFIX) {
+            continue;
+        }
+        let other = fold(database);
+        let system = SYSTEM_DATABASES.iter().any(|(system, _)| *system == other);
+        if !system && other != current && env.databases().iter().any(|d| fold(d) == other) {
+            return Err(TsqlError::unsupported(format!(
+                "a write that names a table of another database ('{0}'): USE {0} first",
+                super::lex::decode_dots(database)
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn identity_column(database: &Database, table: &str) -> Option<String> {
     let view = database.schema_view(table)?;
     view.schema()
@@ -9354,6 +9478,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             system: Vec::new(),
         });
     }
+    refuse_other_database(sql, &tokens, cx.env)?;
     let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
     // An OPENJSON is read into the statement before anything looks at its
     // FROM list (`openjson`). Not in a definition, whose body is translated
@@ -9669,6 +9794,7 @@ mod tests {
 
     struct TestEnv {
         database: Arc<Database>,
+        databases: Vec<String>,
     }
 
     impl Env for TestEnv {
@@ -9677,6 +9803,9 @@ mod tests {
         }
         fn database_name(&self) -> &str {
             "app"
+        }
+        fn databases(&self) -> Vec<String> {
+            self.databases.clone()
         }
         fn user(&self) -> &str {
             "sa"
@@ -9738,6 +9867,7 @@ mod tests {
             ))
             .unwrap();
         TestEnv {
+            databases: vec!["app".into()],
             database: catalog.get("app").unwrap(),
         }
     }
@@ -10063,6 +10193,70 @@ mod tests {
         }
         // The FROM of a comparison names no relations.
         assert_eq!(squashed("DELETE FROM d WHERE v IS DISTINCT FROM 1"), "deletefromdwhere(visdistinctfrom1)");
+    }
+
+    /// Mutation: without `refuse_other_database` this database's table of the
+    /// name is written, dropped or read for the other's.
+    #[test]
+    fn a_write_names_tables_of_its_own_database() {
+        let e = TestEnv { databases: vec!["app".into(), "Other".into()], ..env() };
+        for (sql, expected) in [
+            ("UPDATE app.dbo.d SET v = 9", "updatedsetv=9"),
+            ("DELETE FROM [App]..d WHERE id = 1", "deletefromdwhere(id=1)"),
+            ("TRUNCATE TABLE master.dbo.d", "truncatetabled"),
+            ("DROP TABLE IF EXISTS app.dbo.d", "droptableifexistsd"),
+        ] {
+            let got = tr(&e, sql).split_whitespace().collect::<String>().to_lowercase();
+            assert_eq!(got, expected, "{sql}");
+        }
+        let refused = |text: &str, sql: &str| refuse_other_database(text, &lex(sql).unwrap(), &e).err().map(|e| e.number);
+        for sql in [
+            "INSERT INTO app.dbo.d (id) SELECT i FROM app..n",
+            "DELETE FROM tempdb..#gone WHERE id = 1",
+            "INSERT INTO d (id) SELECT object_id FROM other.sys.objects",
+            "INSERT INTO d (id) SELECT x.c.value('.', 'int') FROM n CROSS APPLY n.j.nodes('/a') x(c)",
+            // Columns, not relations.
+            "UPDATE d SET v = dbo.d.id, w = TRIM('x' FROM dbo.d.w) WHERE dbo.d.v IS DISTINCT FROM dbo.d.id",
+            "INSERT INTO d (id) SELECT dbo.n.i, dbo.n.j FROM dbo.n ORDER BY i, dbo.n.j",
+            // No database's name: a part of the table's, as before.
+            "UPDATE gone.dbo.d SET v = 9",
+            "INSERT INTO gone..d (id) SELECT i FROM msdb.dbo.n",
+            "DELETE FROM srv.app.dbo.d",
+            // A read is as it was.
+            "SELECT i FROM other.dbo.n a INNER MERGE JOIN n b ON a.i = b.i",
+        ] {
+            assert_eq!(refused(sql, sql), None, "{sql}");
+        }
+        for (sql, number) in [
+            ("UPDATE other.dbo.d SET v = 9", 40000),
+            ("UPDATE TOP (1) other..d SET v = 9", 40000),
+            ("DELETE TOP (1) PERCENT FROM other..d", 40000),
+            ("UPDATE x SET v = 9 FROM n, other.dbo.d AS x WHERE x.id = n.i", 40000),
+            ("UPDATE d SET v = 9 FROM d JOIN other.dbo.n ON d.id = n.i", 40000),
+            ("UPDATE d SET v = (SELECT MAX(i) FROM other.dbo.n)", 40000),
+            ("DELETE FROM other.dbo.d", 40000),
+            ("DELETE other..d WHERE id = 1", 40000),
+            ("DELETE x FROM (other.dbo.d x JOIN n ON x.id = n.i)", 40000),
+            ("CREATE TABLE other.dbo.d (id int)", 40000),
+            ("INSERT INTO other.dbo.d (id) VALUES (1)", 40000),
+            ("INSERT d (id) SELECT i FROM n, other.dbo.n", 40000),
+            ("WITH c AS (SELECT i FROM other.dbo.n) DELETE FROM d WHERE id IN (SELECT i FROM c)", 40000),
+            ("WITH c AS (SELECT i FROM n) DELETE FROM other.dbo.d WHERE id IN (SELECT i FROM c)", 40000),
+            ("MERGE other.dbo.d USING (VALUES (1, 2, 0)) AS i (id, v, p) ON 1=0 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (i.id, i.v) OUTPUT INSERTED.id, i.p", 40000),
+            ("SELECT * INTO other.dbo.copy FROM d", 40000),
+            ("TRUNCATE TABLE other.dbo.d", 40000),
+            ("DROP TABLE d, other.dbo.d", 40000),
+            ("ALTER TABLE other.dbo.d ADD w int", 40000),
+        ] {
+            assert_eq!(translate(sql, lex(sql).unwrap(), &e).err().map(|e| e.number), Some(number), "{sql}");
+        }
+        // The rows a full MERGE inserts, as the front end asks for them.
+        let rows = "SELECT s.i FROM n AS s WHERE NOT EXISTS (SELECT 1 FROM other.dbo.d AS t WHERE (t.id = s.i))";
+        assert_eq!(refused("", rows), Some(40000));
+        assert_eq!(refused(rows, rows), None);
+        // A cursor's SELECT is a read.
+        let cursor = lex(&format!("DECLARE c CURSOR FOR {rows}")).unwrap();
+        assert!(refuse_other_database("", &cursor[4..], &e).is_ok());
     }
 
     #[test]

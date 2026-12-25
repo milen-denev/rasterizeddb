@@ -5307,6 +5307,7 @@ impl Session {
 /// load message carries the rows.
 impl Session {
     fn insert_bulk(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
+        self.translated(tokens.to_vec(), None, |t, env| translate::refuse_other_database("", &t, env))?;
         let (name, _) = routines::object_name_at(tokens, 2)
             .ok_or_else(|| TsqlError::syntax("INSERT BULK needs a table"))?;
         let name = if name.starts_with('#') {
