@@ -727,6 +727,271 @@ async fn a_role_has_a_settling_table_of_its_own() {
     }
 }
 
+/// The settling job moves rows to the settled side alone: a table another
+/// role made under its name, once it was dropped, is given none, and is not
+/// dropped with the settling table. A side whose table was given to another
+/// role is the side still.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_under_the_settled_sides_name_is_given_no_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    // Dropped by itself and in a block; the other role reads the open side,
+    // and so may make the view of both as well.
+    for (name, drop) in [("ca", &["DROP TABLE ca_settled CASCADE"][..]), ("cb", &["BEGIN", "DROP TABLE cb_settled CASCADE", "COMMIT"][..])] {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("CREATE SETTLING TABLE {name} (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name} VALUES (1, true), (2, false)")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {name} TO other")).await;
+        for sql in drop {
+            ok(&db, &mut s, sql).await;
+        }
+        ok(&db, &mut s, &format!("SETTLE TABLE {name}")).await;
+        act_as(&mut s, Some("other"));
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_settled (id INT, done BOOLEAN)")).await;
+        ok(&db, &mut s, &format!("GRANT INSERT ON {name}_settled TO maker")).await;
+        ok(&db, &mut s, &format!("CREATE VIEW {name}_all AS SELECT id FROM {name} UNION ALL SELECT id FROM {name}_settled")).await;
+        act_as(&mut s, Some("maker"));
+        let e = refused(&db, &mut s, &format!("SETTLE TABLE {name}")).await;
+        assert!(e.contains("42501"), "{e}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2, "no row went");
+        act_as(&mut s, Some("other"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_settled")).await, 0);
+        ok(&db, &mut s, &format!("DROP VIEW {name}_all")).await;
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("DROP SETTLING TABLE {name}")).await;
+        act_as(&mut s, Some("other"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_settled")).await, 0, "another's table stays");
+    }
+    // Made again by its owner, it is the side again.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE cc (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO cc VALUES (1, true)").await;
+    ok(&db, &mut s, "DROP TABLE cc_settled CASCADE").await;
+    ok(&db, &mut s, "CREATE TABLE cc_settled (id INT, done BOOLEAN)").await;
+    ok(&db, &mut s, "SETTLE TABLE cc").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM cc_settled").await, 1);
+    // Given to another role, with the settled side left to its maker.
+    ok(&db, &mut s, "CREATE SETTLING TABLE cd (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE cd OWNER TO other").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "INSERT INTO cd VALUES (1, true)").await;
+    ok(&db, &mut s, "SETTLE TABLE cd").await;
+    act_as(&mut s, Some("maker"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM cd_settled").await, 1);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "DROP SETTLING TABLE cd").await;
+    refused(&db, &mut s, "SELECT * FROM cd_settled").await;
+}
+
+/// `DROP SETTLING TABLE` takes what is the table's own: a relation another
+/// role made under a name that was free again keeps its owner, grants and
+/// policies.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_table_is_dropped_without_another_roles_relations() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other", "reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    // What maker does to the settling table `name`, and the name it frees.
+    let cases: [(&str, &str, &[&str], &str); 3] = [
+        ("ce", "cx", &["DROP TABLE ce_settled CASCADE", "ALTER TABLE ce RENAME TO cx"], "ce"),
+        ("cf", "cf", &["DROP VIEW cf_all"], "cf_all"),
+        ("cg", "cg", &["DROP TABLE cg_settled CASCADE"], "cg_settled"),
+    ];
+    for (name, now, frees, freed) in cases {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("CREATE SETTLING TABLE {name} (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)")).await;
+        for sql in frees {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, Some("other"));
+        for sql in [
+            format!("CREATE TABLE {freed} (id INT)"),
+            format!("INSERT INTO {freed} VALUES (1), (2)"),
+            format!("ALTER TABLE {freed} ENABLE ROW LEVEL SECURITY"),
+            format!("CREATE POLICY one ON {freed} FOR SELECT TO reader USING (id = 1)"),
+            format!("GRANT SELECT ON {freed} TO reader"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("DROP SETTLING TABLE {now}")).await;
+        refused(&db, &mut s, &format!("SELECT * FROM {now}")).await;
+        act_as(&mut s, Some("reader"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {freed}")).await, 1, "{freed}: its grant and its policy");
+        act_as(&mut s, Some("other"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {freed}")).await, 2, "{freed}: its owner");
+    }
+    // A view under the settled side's name.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE ch (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "DROP TABLE ch_settled CASCADE").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "CREATE VIEW ch_settled AS SELECT 1 AS id").await;
+    ok(&db, &mut s, "GRANT SELECT ON ch_settled TO reader").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DROP SETTLING TABLE ch").await;
+    act_as(&mut s, Some("reader"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM ch_settled").await, 1);
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "DROP VIEW ch_settled").await;
+}
+
+/// A settled side its owner made again, with the view of both, is kept up and
+/// dropped with the table as the first ones were. A view of another query is
+/// left as it was written.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_of_both_made_again_is_the_settling_tables() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    for (name, only, shown) in [("cq", "", 1), ("cr", " WHERE id > 1", 0)] {
+        act_as(&mut s, Some("maker"));
+        for sql in [
+            format!("CREATE SETTLING TABLE {name} (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)"),
+            format!("DROP TABLE {name}_settled CASCADE"),
+            format!("CREATE TABLE {name}_settled (id INT, done BOOLEAN)"),
+            format!("CREATE VIEW {name}_all AS SELECT id, done FROM {name} UNION ALL SELECT id, done FROM {name}_settled{only}"),
+            format!("GRANT SELECT ON {name}_all TO reader"),
+            format!("ALTER TABLE {name} ADD COLUMN n INT"),
+            format!("INSERT INTO {name} VALUES (1, true, 3)"),
+            format!("SETTLE TABLE {name}"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        assert_eq!(ok(&db, &mut s, &format!("SELECT n FROM {name}_settled WHERE n = 3")).await, 1);
+        act_as(&mut s, Some("reader"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_all")).await, shown);
+        match only {
+            "" => assert_eq!(ok(&db, &mut s, &format!("SELECT n FROM {name}_all WHERE n = 3")).await, 1),
+            _ => drop(refused(&db, &mut s, &format!("SELECT n FROM {name}_all")).await),
+        }
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("DROP SETTLING TABLE {name}")).await;
+        let e = refused(&db, &mut s, &format!("SELECT * FROM {name}_all")).await;
+        assert!(e.contains(&format!("{name}_all")), "{e}");
+        // (Free again: the view is gone, and not only what it read.)
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_all (id INT)")).await;
+    }
+}
+
+/// A settled side given another name frees its own, as a dropped one does:
+/// the table and the view another role makes under the two names get no rows.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_under_a_renamed_settled_sides_name_is_given_no_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE SETTLING TABLE ci (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)",
+        "INSERT INTO ci VALUES (1, true)",
+        "GRANT SELECT ON ci TO other",
+        "ALTER TABLE ci_settled RENAME TO ci_old",
+        "ALTER VIEW ci_all RENAME TO ci_both",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "CREATE TABLE ci_settled (id INT, done BOOLEAN)").await;
+    ok(&db, &mut s, "GRANT INSERT ON ci_settled TO maker").await;
+    ok(&db, &mut s, "CREATE VIEW ci_all AS SELECT id FROM ci UNION ALL SELECT id FROM ci_settled").await;
+    act_as(&mut s, Some("maker"));
+    let e = refused(&db, &mut s, "SETTLE TABLE ci").await;
+    assert!(e.contains("42501"), "{e}");
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM ci").await, 1, "no row went");
+    act_as(&mut s, Some("other"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM ci_settled").await, 0);
+}
+
+/// A table renamed to a name written in capitals, which is kept in small
+/// letters, keeps its owner, grants and policies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_renamed_to_a_name_in_capitals_keeps_its_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY)",
+        "INSERT INTO plain VALUES (1), (2)",
+        "ALTER TABLE plain ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY one ON plain FOR SELECT TO reader USING (id = 1)",
+        "GRANT SELECT ON plain TO reader",
+        "ALTER TABLE plain RENAME TO NewName",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM newname").await, 2);
+    act_as(&mut s, Some("reader"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM newname").await, 1);
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DROP TABLE newname").await;
+}
+
+/// A settling table with capitals in its name is dropped and renamed in the
+/// catalogue as any other: the next table of the name, another role's, has
+/// none of its rows moved.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_table_is_followed_by_the_name_it_is_kept_under() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    let ends: [&[&str]; 3] = [
+        &["DROP TABLE \"Ca\" CASCADE"],
+        &["BEGIN", "DROP TABLE \"Ca\" CASCADE", "COMMIT"],
+        &["ALTER TABLE \"Ca\" RENAME TO \"Cb\"", "SETTLE TABLE \"Cb\"", "DROP SETTLING TABLE \"Cb\""],
+    ];
+    for end in ends {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, "DROP TABLE IF EXISTS \"Ca_settled\"").await;
+        ok(&db, &mut s, "CREATE SETTLING TABLE \"Ca\" (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+        for sql in end {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, Some("other"));
+        ok(&db, &mut s, "CREATE TABLE \"Ca\" (id INT PRIMARY KEY, done BOOLEAN)").await;
+        ok(&db, &mut s, "INSERT INTO \"Ca\" VALUES (1, true)").await;
+        let e = refused(&db, &mut s, "SETTLE TABLE \"Ca\"").await;
+        assert!(e.contains("not a settling table"), "{end:?}: {e}");
+        ok(&db, &mut s, "DROP TABLE \"Ca\"").await;
+    }
+}
+
+/// A settling table dropped in a block is one no longer: the next table of
+/// its name, another role's, has none of its rows moved.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_table_dropped_in_a_block_settles_no_more() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    for sql in ["BEGIN", "DROP TABLE carts CASCADE", "ROLLBACK", "SETTLE TABLE carts", "BEGIN", "DROP TABLE carts CASCADE", "COMMIT"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "CREATE TABLE carts (id INT PRIMARY KEY, done BOOLEAN)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true)").await;
+    assert!(refused(&db, &mut s, "SETTLE TABLE carts").await.contains("not a settling table"));
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM carts").await, 1);
+}
+
 /// A `.crdb` file is taken and written with the rights the role has on the
 /// table it names, whatever kind of table that is: INSERT, SELECT, and
 /// DELETE to drain. Any but a plain column-only table was a superuser's

@@ -107,6 +107,14 @@ pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut Sessi
     ran
 }
 
+/// Has the next statement read `sql`, a query with its views written out or
+/// one a view is stored by, for tables by their own names, where a temporary
+/// table of this session has the name of one of them. (Only there: the body of
+/// a function it calls may read a temporary table.) For the caller to end.
+fn resolve_names(state: &mut SessionState, sql: &str) {
+    state.names_resolved = temp_tables::rewrite(&state.temp_tables, sql).is_some();
+}
+
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
 /// block's own DDL is (`execute_recorded`): a `DROP TABLE` deferred to the
 /// block's commit, and any other kept aside by `block_ddl_prepare`, so a
@@ -399,7 +407,16 @@ where
                 }
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
-            match run_for_view_described(database, state, &probe).await? {
+            // The query was asked for; `expanded` names what its views read.
+            // (That of a view as one that is not run.)
+            if kind != ViewKind::View || Box::pin(privilege_statements::check(database, state, &query)).await.is_none() {
+                state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+            }
+            resolve_names(state, &probe);
+            let probed = run_for_view_described(database, state, &probe).await;
+            state.names_resolved = false;
+            state.asked_rights = None;
+            match probed? {
                 Ok(columns) if !columns.is_empty() => columns,
                 Ok(_) => {
                     return fail_statement(
@@ -506,8 +523,16 @@ where
             if with_data { "" } else { " WITH NO DATA" }
         );
         // The client's query, held to its role: its rows are what the view
-        // keeps, for everyone who may read it.
-        match run_ddl_as_caller(database, state, &ctas).await? {
+        // keeps, for everyone who may read it. It was asked for above, before
+        // its views were written out.
+        state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+        // (The client's own names were read before this.)
+        resolve_names(state, &ctas);
+        let ran = run_ddl_as_caller(database, state, &ctas).await;
+        // (One that did not come to run has not taken them.)
+        state.names_resolved = false;
+        state.asked_rights = None;
+        match ran? {
             Ok(tag) => tag,
             Err(e) => return report_run_failure(state, stream, &e).await,
         }
@@ -616,7 +641,7 @@ where
         }
         if view.kind == ViewKind::Materialized {
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
@@ -712,15 +737,30 @@ where
         Ok(before) => (None, before),
         Err((_, message)) => (Some(message), None),
     };
-    if failure.is_none()
-        && with_data
-        && let Some((_, message)) = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await
-    {
-        failure = Some(message);
+    // Its query is asked for by itself, as when the view was made: under the
+    // `SELECT *` it is stored by, a right to some columns was none.
+    let around = state.begin_rights();
+    if failure.is_none() && with_data {
+        let mut refusal = Box::pin(privilege_statements::check(database, state, &view.definition)).await;
+        if refusal.is_none() {
+            refusal = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await;
+        }
+        failure = refusal.map(|(_, message)| message);
     }
+    let mut asked = state.rights.as_ref().map(|rights| {
+        rights.note(&name, crate::core::rights::INSERT);
+        rights.asked()
+    });
+    state.rights = around;
     let mut ran = Ok(Ok(String::new()));
-    for sql in statements.iter().filter(|_| failure.is_none()) {
+    for (n, sql) in statements.iter().enumerate().filter(|_| failure.is_none()) {
+        if n > 0 {
+            state.asked_rights = asked.take();
+        }
+        resolve_names(state, sql);
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
+        state.asked_rights = None;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }
@@ -787,7 +827,7 @@ where
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
             return report_run_failure(state, stream, &e).await;
         }
     }

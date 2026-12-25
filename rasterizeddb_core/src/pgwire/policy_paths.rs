@@ -158,8 +158,13 @@ fn of_own_temporaries(state: &SessionState, sql: &str) -> bool {
 /// body, `CALL`, `EXPLAIN ANALYZE`) when it is DDL the role may not run: the
 /// statement path asks this of a client's own statement only.
 pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Option<Refusal> {
-    let sql = crate::core::sql_scan::after_leading_comments(sql);
-    if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
+    if !held_role(state) {
+        return None;
+    }
+    // (`SELECT … INTO t` is the `CREATE TABLE t AS` it is run as.)
+    let into = privilege_statements::select_into(sql);
+    let sql = crate::core::sql_scan::after_leading_comments(into.as_deref().unwrap_or(sql));
+    if !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
         return None;
     }
     let plain = super::uncommented_ddl(sql);

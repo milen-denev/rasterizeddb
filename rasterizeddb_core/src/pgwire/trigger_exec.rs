@@ -1338,11 +1338,15 @@ async fn run_function_body(
 
 /// `stmt` with each call of a PL/pgSQL function whose body is more than
 /// one `RETURN` and whose arguments are constants replaced by the value it
-/// returns, the function run here first; `None` when it calls none.
+/// returns, the function run here first; `None` when it calls none. With
+/// `resolved` the names of `stmt` are the tables' own; `versions` is what
+/// `rql::row_version` added to it.
 pub(super) async fn run_plpgsql_calls(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
+    resolved: bool,
+    versions: &[String],
 ) -> io::Result<Result<Option<String>, Failure>> {
     use crate::core::rql::functions;
     let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
@@ -1351,9 +1355,39 @@ pub(super) async fn run_plpgsql_calls(
         Ok(calls) => calls,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    // Replaced from the last, so the earlier spans stay where they are.
+    let written = |values: Vec<Option<String>>| {
+        let mut text = stmt.to_string();
+        for (call, value) in calls.iter().zip(values).rev() {
+            let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
+                "NULL".to_string()
+            } else {
+                format!("CAST({} AS {})", literal(&value, None), call.routine.return_type)
+            };
+            let replacement = if call.bare {
+                format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name))
+            } else {
+                replacement
+            };
+            text.replace_range(call.span.clone(), &replacement);
+        }
+        text
+    };
+    // The statement is asked for before they run, with NULLs for what they
+    // return: what one writes stayed when the statement was refused.
+    if role.is_some()
+        && !state.partition_internal
+        && !state.rights.as_ref().is_some_and(|rights| rights.is_asked())
+        && crate::core::rql::views::table_ddl(stmt).is_none()
+    {
+        let text = written(vec![None; calls.len()]);
+        let text = crate::core::rql::row_version::without_added(&text, versions);
+        if let Some((code, message)) = Box::pin(refusal_before_calls(database, state, &text, resolved)).await {
+            return Ok(Err((code.to_string(), message)));
+        }
+    }
     // Run in the order they are written, as PostgreSQL evaluates a select
-    // list left to right; replaced from the last, so the earlier spans stay
-    // where they are.
+    // list left to right.
     let mut values = Vec::with_capacity(calls.len());
     for call in &calls {
         match Box::pin(run_function(database, state, &call.routine, &call.args)).await? {
@@ -1361,21 +1395,30 @@ pub(super) async fn run_plpgsql_calls(
             Err(e) => return Ok(Err(e)),
         }
     }
-    let mut text = stmt.to_string();
-    for (call, value) in calls.into_iter().zip(values).rev() {
-        let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
-            "NULL".to_string()
-        } else {
-            format!("CAST({} AS {})", literal(&value, None), call.routine.return_type)
-        };
-        let replacement = if call.bare {
-            format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name))
-        } else {
-            replacement
-        };
-        text.replace_range(call.span, &replacement);
+    Ok(Ok(Some(written(values))))
+}
+
+/// The refusal the statement path will give `text` once the bodies of the
+/// functions it calls are put in it, as that path puts them
+/// (`privilege_statements::check`). What cannot be read here is left to it.
+async fn refusal_before_calls(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    resolved: bool,
+) -> Option<(&'static str, String)> {
+    use super::privilege_statements::check;
+    let role = Some(state.principal.name.as_str());
+    match crate::core::rql::functions::inline_calls(database, text, state.current_tx(), role, true).await {
+        Ok(None) => check(database, state, text).await,
+        Ok(Some(inlined)) => {
+            let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &inlined) };
+            let inlined = super::rewrite_statement_text(database, named.as_deref().unwrap_or(&inlined)).ok()?;
+            check(database, state, &inlined).await
+        }
+        Err(refusal) if refusal.0 == "42501" => Some(refusal),
+        Err(_) => None,
     }
-    Ok(Ok(Some(text)))
 }
 
 /// Runs `trigger`'s function over a row: the `NEW` it returns (`None` to

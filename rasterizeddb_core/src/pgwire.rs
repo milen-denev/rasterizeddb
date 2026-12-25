@@ -3878,6 +3878,10 @@ struct SessionState {
     /// with it, being asked before it is set up to run.
     rights: Option<StdArc<crate::core::rights::Rights>>,
     learned_rights: Option<StdArc<crate::core::rights::Rights>>,
+    /// What was allowed of the query the next statement is made of, by the
+    /// one that makes it (`Rights::asked`: a materialized view's rows). Taken
+    /// by that statement, and by no other.
+    asked_rights: Option<StdArc<crate::core::rights::Rights>>,
     /// Set while a prepared write is watched: what the statement path hands
     /// the executor (`learned_write::Capture`).
     write_capture: Option<learned_write::Capture>,
@@ -4386,6 +4390,7 @@ impl SessionState {
             learned_write: None,
             rights: None,
             learned_rights: None,
+            asked_rights: None,
             write_capture: None,
             startup_settings: (None, None, None, None),
             native_capture: false,
@@ -4407,11 +4412,13 @@ impl SessionState {
     fn begin_rights(&mut self) -> Option<StdArc<crate::core::rights::Rights>> {
         use crate::core::rights::{Rights, shadowing};
         let step = !self.role_rights() || self.partition_internal;
+        // (Taken whoever this one is of: it is the next statement's alone.)
+        let asked = self.asked_rights.take();
         let begun = if self.principal.may_administer() && !shadowing() {
             None
         } else {
-            match &self.rights {
-                Some(around) if step && around.is_of(&self.principal.name) => Some(around.clone()),
+            match asked.as_ref().or(self.rights.as_ref().filter(|_| step)) {
+                Some(around) if around.is_of(&self.principal.name) => Some(around.clone()),
                 _ => Some(Rights::of(&self.principal.name, self.temp_session)),
             }
         };
@@ -12730,6 +12737,14 @@ where
         && !state.statement_failed
         && let Some(ddl) = ddl
     {
+        // (A new name is kept in small letters where it was written without
+        // quotes: known now that the table has it.)
+        let ddl = match ddl {
+            crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } => {
+                crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(database.resolve_key(&to).unwrap_or(to)) }
+            }
+            other => other,
+        };
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // (Before the grants on a renamed column take its new name.)
@@ -13551,7 +13566,8 @@ where
     // constant arguments: run first, its value in the call's place.
     let without_bodies = stmt;
     let plpgsql_ran;
-    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
+    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt, resolved, versions_set).await? {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -13638,14 +13654,31 @@ where
     }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
-    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
-    if crate::core::rql::views::table_ddl(stmt).is_none()
+    // (But for one made of a query that was asked for as the client wrote
+    // it: its views are written out.)
+    let asked = state.role_rights() && state.rights.as_ref().is_some_and(|rights| rights.is_asked());
+    if !asked
+        && crate::core::rql::views::table_ddl(stmt).is_none()
         && !state.partition_internal
         && let Some((code, message)) =
             privilege_statements::check(database, state, &crate::core::rql::row_version::without_added(stmt, versions_set)).await
     {
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
+    }
+    // The query of a `CREATE TABLE … AS` another statement runs for the
+    // client (a temporary table's, a routine's body, `EXPLAIN ANALYZE`): it
+    // was asked for with that statement, and what it opens is held to the
+    // notes of this one. (Not the CREATE, which that statement asked for by
+    // the name the client gave. A client's own is `catalog_guards`'.)
+    if !asked
+        && state.view_internal
+        && sequence_role.is_some()
+        && !state.partition_internal
+        && let Some(made) = crate::core::rql::ctas::parse(stmt)
+        && let Some((code, message)) = Box::pin(privilege_statements::check(database, state, &made.query)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     let checked = stmt;
     // Only whether there is one from here on: what is below takes the
@@ -17682,11 +17715,17 @@ where
             return Ok(Deferral::Answered);
         }
     };
+    let names = drops.iter().map(|(table, _)| table.clone()).collect();
     let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, drops)).await;
     if let Err(e) = deferred {
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(Deferral::Answered);
     }
+    // What the statement path does after it, in the block's transaction: a
+    // settling table dropped here was one still, and so was the next table
+    // of its name.
+    let ddl = crate::core::rql::views::TableDdl::Drop { names, if_exists: false, cascade: false };
+    Box::pin(declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl)).await;
     Ok(Deferral::Deferred)
 }
 

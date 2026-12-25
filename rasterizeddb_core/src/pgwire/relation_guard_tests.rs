@@ -1592,3 +1592,237 @@ async fn a_refusal_names_what_the_statement_wrote() {
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {P} WHERE n > 0")).await, 2);
 }
+
+/// `worker`, who may make tables, reads `base` through the view `bv` alone,
+/// and `cg`, `pr` (partitioned) by two of their three columns.
+async fn with_narrow_reads() -> (Arc<Database>, Session) {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO worker",
+        "CREATE TABLE base (id INT PRIMARY KEY, a INT, b TEXT)",
+        "INSERT INTO base VALUES (1, 1, 'x'), (2, 2, 'y')",
+        "CREATE VIEW bv AS SELECT id, a FROM base",
+        "GRANT SELECT ON bv TO worker",
+        "CREATE TABLE cg (id INT PRIMARY KEY, a INT, secret TEXT)",
+        "INSERT INTO cg VALUES (1, 1, 's'), (2, 2, 't')",
+        "GRANT SELECT (id, a) ON cg TO worker",
+        "CREATE TABLE pr (id INT, a INT, secret TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE pr1 PARTITION OF pr FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO pr VALUES (1, 1, 's'), (2, 2, 't')",
+        "GRANT SELECT (id, a) ON pr TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    (db, s)
+}
+
+/// A table made from a query by a statement that another one runs reads what
+/// the role may read through a view or by some of the columns, and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_from_a_query_inside_another_statement_reads_what_the_role_may() {
+    let (db, mut s) = with_narrow_reads().await;
+    for (n, query) in ["SELECT * FROM bv", "SELECT id, a FROM cg", "SELECT id, a FROM pr"].iter().enumerate() {
+        for (made, sql) in [
+            (format!("t{n}"), format!("CREATE TEMP TABLE t{n} AS {query}")),
+            (format!("d{n}"), format!("DO $$ BEGIN CREATE TABLE d{n} AS {query}; END $$")),
+            (format!("dt{n}"), format!("DO $$ BEGIN CREATE TEMP TABLE dt{n} AS {query}; END $$")),
+            (format!("e{n}"), format!("EXPLAIN ANALYZE CREATE TABLE e{n} AS {query}")),
+        ] {
+            ok(&db, &mut s, &sql).await;
+            assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {made}")).await, 2, "{sql}");
+        }
+    }
+    ok(&db, &mut s, "SELECT id, a INTO TEMP it FROM cg").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM it").await, 2);
+    ok(&db, &mut s, "CREATE FUNCTION mk() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE TEMP TABLE w AS SELECT * FROM bv; END $$").await;
+    ok(&db, &mut s, "SELECT mk()").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM w").await, 2);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE xx ON COMMIT DROP AS SELECT * FROM bv").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM xx").await, 2);
+    ok(&db, &mut s, "COMMIT").await;
+    for query in ["SELECT * FROM base", "SELECT id, secret FROM cg", "SELECT * FROM cg", "SELECT secret FROM pr"] {
+        for sql in [
+            format!("CREATE TEMP TABLE no AS {query}"),
+            format!("DO $$ BEGIN CREATE TABLE no AS {query}; END $$"),
+            format!("EXPLAIN ANALYZE CREATE TABLE no AS {query}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+}
+
+/// `SELECT … INTO` that another statement runs makes a table as `CREATE TABLE
+/// … AS` does: of what the role may read, its own, and where it may make one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_select_into_inside_another_statement_is_a_create_table_as() {
+    let (db, mut s) = with_narrow_reads().await;
+    for (n, query) in ["SELECT * INTO {t} FROM bv", "SELECT id, a INTO {t} FROM cg"].iter().enumerate() {
+        for (made, sql) in [
+            (format!("e{n}"), format!("EXPLAIN ANALYZE {query}")),
+            (format!("d{n}"), format!("DO $$ BEGIN EXECUTE '{query}'; END $$")),
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &made)).await;
+            assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {made}")).await, 2, "{sql}");
+            ok(&db, &mut s, &format!("DROP TABLE {made}")).await;
+        }
+    }
+    let run = |query: &str| [format!("EXPLAIN ANALYZE {query}"), format!("DO $$ BEGIN EXECUTE '{query}'; END $$")];
+    for sql in run("SELECT * INTO no FROM base").into_iter().chain(run("SELECT secret INTO no FROM cg")) {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC, worker").await;
+    act_as(&mut s, Some("worker"));
+    for sql in run("SELECT * INTO no FROM bv") {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("permission denied for schema public"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    refused(&db, &mut s, "SELECT * FROM no").await;
+}
+
+/// A materialized view holds the rows of the tables under its query, for
+/// everyone who reads it, and not those of a temporary table that has the
+/// name of one of them in the session that makes or refreshes it. Nor is that
+/// one renamed or dropped with the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_keeps_no_rows_of_a_temporary_table_beside() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON base TO worker").await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW direct AS SELECT id, a FROM base").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE base AS SELECT 99 AS id, 98 AS a").await;
+    for (n, query) in ["SELECT * FROM bv", "SELECT v.id, v.a FROM bv v", "WITH q AS (SELECT * FROM bv) SELECT * FROM q"].iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW t{n} AS {query}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM t{n} WHERE id < 3")).await, 2, "{query}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM t{n}")).await, 2, "{query}");
+    }
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW tb AS SELECT * FROM bv").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM tb WHERE id < 3").await, 2);
+    for name in ["direct", "t0"] {
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name} WHERE id < 3")).await, 2, "{name}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2, "{name}");
+    }
+    // A temporary table of the view's own name.
+    for name in ["t0", "t1", "tb"] {
+        ok(&db, &mut s, &format!("CREATE TEMP TABLE {name} (z INT)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name} VALUES (7)")).await;
+    }
+    ok(&db, &mut s, "ALTER MATERIALIZED VIEW t0 RENAME TO t0_new").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW t1").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW tb").await;
+    ok(&db, &mut s, "COMMIT").await;
+    for name in ["t0", "t1", "tb"] {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT z FROM {name}")).await, 1, "{name}");
+        assert!(!db.has_table(name), "{name}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id, a FROM t0_new").await, 2);
+}
+
+/// A materialized view is made and refreshed by a role that reads through a
+/// view or by some of the columns, and a view is made of one. What its views
+/// read is lent to that query, and to nothing the role runs next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_is_made_and_refreshed_of_what_the_role_may_read() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE VIEW top AS SELECT id, (SELECT max(a) FROM base) AS m FROM base").await;
+    ok(&db, &mut s, "GRANT SELECT ON top TO worker").await;
+    act_as(&mut s, Some("worker"));
+    let queries = [
+        "SELECT * FROM bv",
+        "SELECT id, a FROM cg",
+        "SELECT id, a FROM pr",
+        "SELECT id AS x, a + 1 AS y FROM cg",
+        "SELECT v.id, c.a FROM bv v JOIN cg c ON c.id = v.id",
+        "WITH q AS (SELECT * FROM bv) SELECT * FROM q",
+        "SELECT * FROM top",
+    ];
+    for (n, query) in queries.iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW m{n} AS {query}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM m{n}")).await, 2, "{query}");
+        refused(&db, &mut s, "SELECT * FROM base").await;
+        // (An INSERT does not read a WITH of its derived table: anyone's
+        // REFRESH of such a view fails.)
+        if query.starts_with("WITH") {
+            continue;
+        }
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW m{n}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM m{n}")).await, 2, "{query}");
+    }
+    ok(&db, &mut s, "CREATE VIEW over AS SELECT * FROM top").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM over").await, 2);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW mb (p, q) AS SELECT * FROM bv").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW mb").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(ok(&db, &mut s, "SELECT p, q FROM mb").await, 2);
+    for query in ["SELECT * FROM base", "SELECT v.id FROM bv v JOIN base b ON b.id = v.id", "SELECT secret FROM cg", "SELECT * FROM pr"] {
+        let e = refused(&db, &mut s, &format!("CREATE MATERIALIZED VIEW no AS {query}")).await;
+        assert!(e.contains("42501"), "{query}: {e}");
+    }
+    // The view's rows stay as they were once its owner may read them no more.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON bv FROM worker").await;
+    ok(&db, &mut s, "REVOKE SELECT (a) ON cg FROM worker").await;
+    act_as(&mut s, Some("worker"));
+    for name in ["m0", "m1"] {
+        let e = refused(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+        assert!(e.contains("42501"), "{name}: {e}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2);
+    }
+}
+
+/// A PL/pgSQL function called with constants is run before the statement it
+/// stands in, and not for one the role is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_not_run_for_a_statement_that_is_refused() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE noted (t TEXT)",
+        "GRANT SELECT, INSERT ON noted TO worker",
+        "CREATE FUNCTION secret(x TEXT) RETURNS text LANGUAGE plpgsql AS $$ BEGIN INSERT INTO noted VALUES (x); RETURN x; END $$",
+        "CREATE FUNCTION all_base() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM base'",
+        "CREATE FUNCTION all_top() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM bv'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for sql in [
+        "SELECT secret('no'), b FROM base",
+        "SELECT secret('no'), c.secret FROM cg c",
+        "INSERT INTO base VALUES (3, 3, secret('no'))",
+        "UPDATE cg SET secret = secret('no')",
+        "SELECT secret('no'), all_base()",
+        "DO $$ DECLARE v TEXT; BEGIN SELECT secret('no') INTO v FROM base; END $$",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 0);
+    // What the role may read runs it, a table of the session's own too, and
+    // where the function has the name of a column the role may not read.
+    ok(&db, &mut s, "CREATE TEMP TABLE base AS SELECT id FROM bv").await;
+    for sql in [
+        "SELECT secret('a'), id FROM cg",
+        "SELECT secret('b'), * FROM bv",
+        "SELECT secret('c'), all_top()",
+        "SELECT secret('d'), id FROM base",
+        "INSERT INTO noted VALUES (secret('e'))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 6);
+}

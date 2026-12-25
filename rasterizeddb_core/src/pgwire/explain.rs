@@ -544,7 +544,8 @@ where
     if explain.analyze {
         let started = std::time::Instant::now();
         // The client's own statement: with its rights and row security.
-        let outcome = if is_select {
+        // (`SELECT … INTO` makes a table, its role's as any it makes is.)
+        let outcome = if is_select && super::privilege_statements::select_into(&explain.statement).is_none() {
             query_as_caller(database, state, &explain.statement, &[])
                 .await?
                 .map(|rows| format!("{} rows", rows.rows.len()))
