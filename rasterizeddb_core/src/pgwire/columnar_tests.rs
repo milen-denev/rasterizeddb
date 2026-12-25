@@ -1785,8 +1785,8 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
     let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, d DATE";
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ivc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
     ok(&db, &mut s, &format!("CREATE TABLE ivr ({columns})")).await;
-    ok(&db, &mut s, &format!("CREATE TABLE ivo ({columns}) USING column_only")).await;
-    for t in ["ivc", "ivr", "ivo"] {
+    ok(&db, &mut s, &format!("CREATE TABLE ivo_alone ({columns}) USING column_only")).await;
+    for t in ["ivc", "ivr", "ivo_alone"] {
         ok(&db, &mut s, &format!(
             "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval + (i % 9 || ' microseconds')::interval, \
              't' || (i % 2), i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
@@ -1804,8 +1804,8 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
         "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' < (SELECT max(ts) - min(ts) FROM {t} WHERE n < 200)",
     ];
     // Of ivo, the engine answers or the statement fails.
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo".into());
-    alike(&db, &mut s, "ivr", &["ivc", "ivo"], &queries).await;
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo_alone".into());
+    alike(&db, &mut s, "ivr", &["ivc", "ivo_alone"], &queries).await;
     // (The row executor's HAVING compares aggregates themselves, not
     // expressions of them.)
     let having = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 \
@@ -1816,7 +1816,7 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
     // A sum of intervals adds days and times apart: left to the row executor.
     let sum = "SELECT tenant_id, sum(ts - TIMESTAMPTZ '2026-12-12 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1";
     alike(&db, &mut s, "ivr", &["ivc"], &[sum]).await;
-    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo")).await;
+    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo_alone")).await;
     assert!(e.contains("does not run it"), "{e}");
 }
 
@@ -1828,8 +1828,8 @@ async fn a_digest_is_computed_by_the_engine() {
     let mut s = session(&db);
     let columns = "tenant_id TEXT NOT NULL, n INT, message TEXT";
     ok(&db, &mut s, &format!("CREATE TABLE dgr ({columns})")).await;
-    ok(&db, &mut s, &format!("CREATE TABLE dgo ({columns}) USING column_only")).await;
-    for t in ["dgr", "dgo"] {
+    ok(&db, &mut s, &format!("CREATE TABLE dgo_alone ({columns}) USING column_only")).await;
+    for t in ["dgr", "dgo_alone"] {
         ok(&db, &mut s, &format!(
             "INSERT INTO {t} SELECT 't' || (i % 3), i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 4 = 0 THEN ' \\\\x41' ELSE ' ok' END END \
              FROM generate_series(1, 600) i")).await;
@@ -1846,10 +1846,10 @@ async fn a_digest_is_computed_by_the_engine() {
         "SELECT json_build_object('o', json_build_object('k', n), 'a', json_build_array(n, n * 2)) FROM {t} WHERE n < 3 ORDER BY n",
         "SELECT json_build_object('half', round(n / 2.0, 2), 'p', n * 1.50, 'h', sha256(tenant_id::bytea)) FROM {t} WHERE n < 4 ORDER BY n",
     ];
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo".into());
-    alike(&db, &mut s, "dgr", &["dgo"], &queries).await;
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo_alone".into());
+    alike(&db, &mut s, "dgr", &["dgo_alone"], &queries).await;
     // Text that is no bytea: PostgreSQL's error.
-    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo WHERE ('\\q' || message)::bytea IS NOT NULL").await;
+    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo_alone WHERE ('\\q' || message)::bytea IS NOT NULL").await;
     assert!(e.contains("22P02") && e.contains("bytea"), "{e}");
 }
 
@@ -1889,7 +1889,7 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
     let mut s = session(&db);
     fill(&db, &mut s, "sr", 8_000, 3).await;
     copy_of(&db, &mut s, "sc", "sr", "columnar").await;
-    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    copy_of(&db, &mut s, "so_alone", "sr", "column_only").await;
     let queries = [
         "SELECT id FROM {t} ORDER BY price DESC, note, id",
         "SELECT id, left(note, 6), right(name, 2) FROM {t} ORDER BY note NULLS FIRST, id DESC",
@@ -1898,15 +1898,15 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
         "SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id), sum(qty) OVER (PARTITION BY grp ORDER BY id) FROM {t} ORDER BY id",
         "SELECT id, rank() OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC), lag(price) OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC, id) FROM {t} ORDER BY id",
     ];
-    for t in ["sc", "so"] {
+    for t in ["sc", "so_alone"] {
         crate::core::columnar::exec::room::forced_for_tests().lock().unwrap().insert(t.to_string());
     }
     // A column-only table's statement the engine declined would fail.
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so".to_string());
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so_alone".to_string());
     for q in queries {
         let want: Rows = pg_rows(&db, &mut s, &q.replace("{t}", "sr")).await;
         assert_eq!(want.len() > 1000, true, "{q}");
-        for t in ["sc", "so"] {
+        for t in ["sc", "so_alone"] {
             let before = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
             let got = pg_rows(&db, &mut s, &q.replace("{t}", t)).await;
             assert_eq!(got, want, "{t}: {q}");
@@ -2321,16 +2321,16 @@ async fn joins_with_many_pairs_answer_as_a_row_table() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE pr (id INT NOT NULL, a INT, v TEXT)").await;
     ok(&db, &mut s, "INSERT INTO pr SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 2 END, 'v' || g % 5 FROM generate_series(1, 600) g").await;
-    for (t, using) in [("pc", "columnar"), ("po", "column_only")] {
+    for (t, using) in [("pc", "columnar"), ("po_alone", "column_only")] {
         ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, a INT, v TEXT) USING {using}")).await;
         ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM pr ORDER BY id")).await;
     }
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("po".into());
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("po_alone".into());
     alike(
         &db,
         &mut s,
         "pr",
-        &["pc", "po"],
+        &["pc", "po_alone"],
         &[
             "SELECT count(*), sum(x.id), sum(y.id) FROM {t} x JOIN {t} y ON x.a = y.a",
             "SELECT count(*), sum(x.id + y.id) FROM {t} x JOIN {t} y ON x.a = y.a AND x.id < y.id",
@@ -2349,7 +2349,7 @@ async fn joins_with_many_pairs_answer_as_a_row_table() {
     )
     .await;
     // As many as asked for, of many more.
-    for t in ["pc", "po"] {
+    for t in ["pc", "po_alone"] {
         assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x, {t} y LIMIT 7 OFFSET 70000")).await.len(), 7);
         assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x JOIN {t} y ON x.a = y.a LIMIT 5")).await.len(), 5);
         assert_eq!(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} LIMIT 10 OFFSET 595")).await.len(), 5);
@@ -2394,11 +2394,11 @@ async fn moving_window_frames_answer_as_a_row_table() {
         })
         .collect();
     ok(&db, &mut s, &format!("INSERT INTO wr VALUES {}", rows.join(", "))).await;
-    for (t, using) in [("wc", "columnar"), ("wo", "column_only")] {
+    for (t, using) in [("wc", "columnar"), ("wo_alone", "column_only")] {
         ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}) USING {using}")).await;
         ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM wr ORDER BY id")).await;
     }
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("wo".into());
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("wo_alone".into());
     for frame in [
         "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
         "ROWS BETWEEN 5 PRECEDING AND CURRENT ROW",
@@ -2414,7 +2414,7 @@ async fn moving_window_frames_answer_as_a_row_table() {
                  min(n) {w}, sum(f) {w}, avg(f) {w}, min(t) {w}, max(t) {w} FROM {{t}} ORDER BY id"
             );
             let avg = format!("SELECT id, avg(a) {w}, avg(p) {w}, avg(n) {w}, first_value(a) {w}, last_value(a) {w} FROM {{t}} ORDER BY id");
-            alike(&db, &mut s, "wr", &["wc", "wo"], &[q.as_str(), avg.as_str()]).await;
+            alike(&db, &mut s, "wr", &["wc", "wo_alone"], &[q.as_str(), avg.as_str()]).await;
         }
     }
 }

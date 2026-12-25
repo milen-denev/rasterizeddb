@@ -260,9 +260,9 @@ async fn an_insert_whose_partition_is_dropped_meanwhile_may_be_run_again() {
     assert!(again.contains("23514"), "{again}");
 }
 
-/// The same through a MERGE, whose errors reach the client as text.
+/// A MERGE looks for the partition once it has waited, and finds none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_whose_partition_is_dropped_meanwhile_may_be_run_again() {
+async fn a_merge_whose_partition_is_dropped_meanwhile_finds_no_place() {
     let db = db().await;
     let mut x = session(&db);
     ok(&db, &mut x, "CREATE TABLE gm (a INT) PARTITION BY RANGE (a)").await;
@@ -275,7 +275,7 @@ async fn a_merge_whose_partition_is_dropped_meanwhile_may_be_run_again() {
     assert!(!stored.is_finished(), "the MERGE did not wait");
     ok(&db, &mut x, "COMMIT").await;
     let (_, out) = within("the MERGE", stored).await.unwrap();
-    assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{out:?}");
+    assert!(out.as_ref().is_err_and(|e| e.contains("23514")), "{out:?}");
 }
 
 /// A partitioned table made in a block over a name another block drops waits

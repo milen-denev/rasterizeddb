@@ -20360,6 +20360,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("40001: the replication group has no leader") {
         return "40001";
     }
+    // A row no partition takes, as MERGE and a function pass it on.
+    if has("no partition of relation \"") {
+        return "23514";
+    }
     // Partitions another transaction dropped or made meanwhile
     // (`declared_partition_statements`), as MERGE and a function pass them on.
     if has("was dropped while a row was written to it; run it again")
