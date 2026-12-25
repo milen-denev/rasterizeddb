@@ -1594,3 +1594,59 @@ async fn a_refused_read_of_xmin_leaves_the_table_as_it_is() {
     assert_eq!(ok(&db, &mut s, sql).await, 1);
     assert!(unversioned().is_empty());
 }
+
+/// What the expressions of a declaration read, and the functions they call,
+/// is read with the rights of the role that declares it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_reads_with_the_rights_of_its_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "owner_role"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker, owner_role",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO closed_t (id, v) VALUES (1, 'c')",
+        "GRANT SELECT ON open_t TO maker",
+        "GRANT SELECT ON closed_t TO owner_role",
+        "CREATE FUNCTION open_f() RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = 1'",
+        "CREATE FUNCTION closed_f() RETURNS text LANGUAGE sql AS 'SELECT v FROM closed_t WHERE id = 1'",
+        "CREATE DOMAIN given AS text DEFAULT (SELECT v FROM closed_t WHERE id = 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("owner_role"));
+    ok(&db, &mut s, "CREATE FUNCTION lent_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM closed_t WHERE id = 1'").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY, a TEXT)").await;
+    for (n, sql) in [
+        "CREATE TABLE n{} (id INT PRIMARY KEY, a TEXT DEFAULT (SELECT v FROM {t} WHERE id = 1))",
+        "CREATE TABLE n{} (id INT PRIMARY KEY, a TEXT DEFAULT {f}())",
+        "CREATE TEMP TABLE n{} (id INT PRIMARY KEY, a TEXT DEFAULT {f}())",
+        "CREATE TABLE n{} AS SELECT {f}() AS a",
+        "CREATE MATERIALIZED VIEW n{} AS SELECT {f}() AS a",
+        "ALTER TABLE base ADD COLUMN n{} TEXT DEFAULT (SELECT v FROM {t} WHERE id = 1)",
+        "ALTER TABLE base ALTER COLUMN a SET DEFAULT {f}()",
+        "CREATE DOMAIN n{} AS text DEFAULT (SELECT v FROM {t} WHERE id = 1)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sql = sql.replace("{}", &n.to_string());
+        let e = refused(&db, &mut s, &sql.replace("{t}", "closed_t").replace("{f}", "closed_f")).await;
+        assert!(e.contains("permission denied"), "{sql}: {e}");
+        ok(&db, &mut s, &sql.replace("{t}", "open_t").replace("{f}", "open_f")).await;
+    }
+    let e = refused(&db, &mut s, "CREATE TABLE c (id INT, a TEXT CHECK (a IN (SELECT v FROM closed_t)))").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "INSERT INTO n0 (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT a FROM n0").await.as_deref(), Some("o"));
+    // A function lent by its owner, and a domain a superuser made.
+    ok(&db, &mut s, "CREATE TABLE lent (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given)").await;
+    ok(&db, &mut s, "INSERT INTO lent (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT a FROM lent").await.as_deref(), Some("c"));
+    // A superuser's own declarations are as they were.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;
+}

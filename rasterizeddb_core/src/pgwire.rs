@@ -12557,6 +12557,17 @@ where
             return fail_statement(state, stream, &code, message).await;
         }
     }
+    // What a DEFAULT, a CHECK or an index's expression reads is read as the
+    // statement runs, and its answer kept in what it declares: with the
+    // rights of the role that declares it.
+    if state.role_rights()
+        && !state.principal.may_administer()
+        && crate::core::rql::lock_set::is_declaration(stmt)
+        && let Some((code, message)) =
+            Box::pin(privilege_statements::declaration_refusal(database, state, resolved, &as_kept(stmt))).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A prepared keyed write whose text for the executor is learned
     // (`learned_write`): handed over from here, past everything below.
     // Only for the statement it was learned for: one the engine runs on
@@ -13229,10 +13240,23 @@ where
     // A call of a `CREATE FUNCTION` function, as its body
     // (`rql::functions`), before views are expanded: a body may read one.
     let inlined_calls;
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), sequence_role, sequence_role.is_some()).await {
+    // A declaration the engine wrote out for the role (a partition's table, a
+    // temporary one's) calls them with the role's rights all the same.
+    let calls_as = sequence_role.or_else(|| {
+        (!state.principal.may_administer() && crate::core::rql::lock_set::is_declaration(stmt)).then_some(state.principal.name.as_str())
+    });
+    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, calls_as.is_some()).await {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
+            // The check below is not made of table DDL, which was asked
+            // before its calls were bodies.
+            if calls_as.is_some()
+                && let Some((code, message)) =
+                    Box::pin(privilege_statements::declared_reads_refusal(database, state, resolved, Some(stmt), &text)).await
+            {
+                return fail_statement(state, stream, code, &message).await;
+            }
             // A body may read a temporary table: its names are resolved as
             // the statement's were. (Before the views are written out, whose
             // names are the permanent tables'.)
@@ -13267,6 +13291,7 @@ where
     }
     // Only whether there is one from here on: what is below takes the
     // session whole.
+    let calls_as = calls_as.map(|_| ());
     let sequence_role = sequence_role.map(|_| ());
     // The rows of a query into a columnar table, written as a COPY's are.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
@@ -13279,7 +13304,7 @@ where
     // SECURITY DEFINER functions, left as calls above: checked as their
     // owners, then put in (R2).
     let inlined_definers;
-    let stmt = if sequence_role.is_some() {
+    let stmt = if calls_as.is_some() {
         if let Some((code, message)) = privilege_statements::definer_refusal(database, state, stmt).await {
             fail_statement(state, stream, code, &message).await?;
             return Ok(());

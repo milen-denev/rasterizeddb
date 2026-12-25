@@ -21,7 +21,17 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     if !held_role(state) {
         return None;
     }
-    let tx = state.current_tx();
+    held_refusal_of(database, &state.principal.name, state.current_tx(), reads, message).await
+}
+
+/// [`held_refusal`] for `role`, no superuser.
+pub(super) async fn held_refusal_of(
+    database: &Arc<Database>,
+    role: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    reads: &[String],
+    message: &str,
+) -> Option<Refusal> {
     let rows = match privileges::load_settled(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
@@ -29,7 +39,7 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return None;
     }
-    let actor = policies::Actor { role: &state.principal.name, superuser: false };
+    let actor = policies::Actor { role, superuser: false };
     for read in reads {
         let mut text = read.clone();
         // A body that cannot be put in is run instead, and held as it runs.

@@ -358,6 +358,12 @@ where
     if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
         return fail_statement(state, stream, code, &message).await;
     }
+    // One that keeps its rows keeps what the functions it calls read too.
+    if kind != ViewKind::View
+        && let Some((code, message)) = Box::pin(privilege_statements::called_reads_refusal(database, state, &query)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
 
     // The columns, as the query describes them.
     let expanded = match views::expand(database, &query, tx, Default::default()).await {
@@ -699,6 +705,12 @@ where
         Ok(before) => (None, before),
         Err((_, message)) => (Some(message), None),
     };
+    if failure.is_none()
+        && with_data
+        && let Some((_, message)) = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await
+    {
+        failure = Some(message);
+    }
     let mut ran = Ok(Ok(String::new()));
     for sql in statements.iter().filter(|_| failure.is_none()) {
         ran = run_as_caller(database, state, sql).await;
