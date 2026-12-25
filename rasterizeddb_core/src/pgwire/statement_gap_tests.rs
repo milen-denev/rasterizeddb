@@ -181,3 +181,29 @@ async fn an_error_names_the_temporary_table_it_is_about() {
         assert_eq!((field('s'), field('t'), field('n')), ("pg_temp_3".to_string(), "tq".to_string(), constraint.to_string()), "{sql}");
     }
 }
+
+/// Breaks when a text a collation compares by its key is compared with a
+/// number, or the refusal names the key's function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collated_text_is_not_compared_with_a_number() {
+    let none = "!42883 operator does not exist: text = integer";
+    in_order(&[
+        ("CREATE TABLE ci (t text COLLATE rdb_ci, n int)", ""),
+        ("INSERT INTO ci VALUES ('5', 5), ('A', 1)", ""),
+        ("SELECT n FROM ci WHERE t = 5", none),
+        ("SELECT n FROM ci WHERE t IN (1, 2)", none),
+        ("SELECT n FROM ci WHERE t LIKE 5", "!42883 operator does not exist: text ~~ integer"),
+        ("SELECT n FROM ci WHERE t BETWEEN 1 AND 2", "!42883 operator does not exist: text >= integer"),
+        ("SELECT ci.n FROM ci JOIN ci c2 ON ci.t = c2.n", none),
+        ("SELECT n FROM ci WHERE t IS DISTINCT FROM 5", none),
+        ("UPDATE ci SET n = 1 WHERE t = 5", none),
+        ("DELETE FROM ci WHERE t = 5 AND true", none),
+        ("SELECT n FROM ci WHERE t = '5'", "5"),
+        ("SELECT n FROM ci WHERE t = 'a' AND n = 1", "1"),
+        ("SELECT n FROM ci WHERE t LIKE 'a%'", "1"),
+        ("SELECT n FROM ci WHERE t = n::text", "5"),
+        ("SELECT t || 1 FROM ci WHERE n = 1", "A1"),
+        ("SELECT count(*) FROM ci WHERE length(t) = 1", "2"),
+    ])
+    .await;
+}
