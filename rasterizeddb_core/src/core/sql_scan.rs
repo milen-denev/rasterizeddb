@@ -1992,13 +1992,17 @@ pub(crate) fn may_answer_anew(text: &str) -> bool {
     text.contains("\"(")
         || replicated_values::calls_volatile(text)
         || generated::moves_a_sequence(text)
-        || !correlated::same_answer(text)
-            && generated::words_of(text).iter().filter(|(_, called)| *called).any(|(word, _)| {
+        || !correlated::same_answer(text) && {
+            let words = generated::words_of(text);
+            // (`AS u(x)` names a relation's columns.)
+            let alias = |at: usize| at > 0 && words[at - 1].0.eq_ignore_ascii_case("as");
+            words.iter().enumerate().filter(|(at, (_, called))| *called && !alias(*at)).any(|(_, (word, _))| {
                 !correlated::same_answer(&format!("{word}()"))
                     && !expr::is_function(word)
                     && !contains_aggregate_call(&format!("{word}()"))
                     && !CLAUSES.iter().any(|c| c.eq_ignore_ascii_case(word))
             })
+        }
 }
 
 /// A select item's `DISTINCT`, `DISTINCT ON (…)` or `ALL`, which the first
@@ -10979,6 +10983,8 @@ mod row_assignment_tests {
             ("SELECT upper(a), count(*), 'nx()' FROM e WHERE a IN (1, 2) AND b = cast(c AS numeric(5, 2))", false),
             ("SELECT to_char(a, 'YY'), string_agg(b, ',') FROM e", false),
             ("SELECT count(*) FROM generate_series(1, 3) g WHERE g < 2", false),
+            ("SELECT x FROM unnest(e.a) AS u(x)", false),
+            ("SELECT nx() AS u FROM unnest(e.a) AS u(x)", true),
         ] {
             assert_eq!(super::may_answer_anew(query), anew, "{query}");
         }
