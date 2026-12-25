@@ -5711,7 +5711,8 @@ async fn description_with(
                 let query = temp_rewritten.as_deref().unwrap_or(query);
                 let unread = privilege_statements::unread_versions(database, session, query).await;
                 let block = session.transaction.as_ref().map(|t| t.id);
-                describe_versioned(database, query, &unread, block).await
+                let runs = Box::pin(privilege_statements::described_for(database, session, query)).await;
+                describe_versioned(database, query, &unread, block, runs).await
             });
             match until_stopped(own, fresh).await? {
                 Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
@@ -6466,12 +6467,14 @@ fn dml_ctes_as_reads(query: &str) -> Option<String> {
 /// column it is read from. `unread` are those the role may not read
 /// (`privilege_statements::unread_versions`): those are left as they are, and
 /// where no table has an `xmin` then nothing is described. `block` is the
-/// block the connection is in, whose locks are its own to pass.
+/// block the connection is in, whose locks are its own to pass. `runs` is
+/// what the tables it opens are held to (`privilege_statements::described_as`).
 async fn describe_versioned(
     database: &Arc<Database>,
     query: &str,
     unread: &[String],
     block: Option<TxId>,
+    runs: crate::core::rights::Runs,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     use crate::core::rql::row_version;
     // (One that fails is the statement's to report.)
@@ -6496,7 +6499,7 @@ async fn describe_versioned(
     if !unread.is_empty() && !row_version::readable(database, query) {
         return Ok(None);
     }
-    describe_for_wire(database, query).await
+    crate::core::rights::held(runs, describe_for_wire(database, query)).await
 }
 
 /// Describes `query` the way a `Describe` message must: with its unbound
@@ -8624,11 +8627,14 @@ async fn describe_resolved(
             // and the subquery answered. It was described as nothing, and
             // the row that followed had no description.
             if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
-                && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
-                    stmt,
-                    database,
-                    crate::core::mvcc::transaction::FROZEN_TX,
-                    None,
+                && let Ok(Some(built)) = crate::core::rights::engine_step(
+                    crate::core::rights::Step::Catalogue,
+                    crate::core::rql::catalog_views::materialize(
+                        stmt,
+                        database,
+                        crate::core::mvcc::transaction::FROZEN_TX,
+                        None,
+                    ),
                 )
                 .await
             {
@@ -8683,11 +8689,14 @@ async fn describe_resolved(
     // `NoData`, and the rows that followed broke the connection ("Received
     // unexpected backend message DataRow").
     if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
-        && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
-            stmt,
-            database,
-            crate::core::mvcc::transaction::FROZEN_TX,
-            None,
+        && let Ok(Some(built)) = crate::core::rights::engine_step(
+            crate::core::rights::Step::Catalogue,
+            crate::core::rql::catalog_views::materialize(
+                stmt,
+                database,
+                crate::core::mvcc::transaction::FROZEN_TX,
+                None,
+            ),
         )
         .await
     {

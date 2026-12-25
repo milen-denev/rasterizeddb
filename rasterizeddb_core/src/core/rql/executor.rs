@@ -748,10 +748,13 @@ pub(crate) async fn item_subqueries_as_values(
         let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned.unwrap_or(false))?;
         let cell = rows.first().and_then(|r| r.columns.first());
         // No row, or a NULL: the type the subquery's item is declared with.
-        let ty = cell
+        let mut ty = cell
             .map(|c| c.column_type.clone())
             .filter(|t| *t != DbType::NULL && literal != "NULL")
             .or_else(|| cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten());
+        if ty.is_none() && crate::core::rights::left_unread() {
+            ty = described_type(&found.inner_sql, database).await;
+        }
         if ty == Some(DbType::BOOL) && literal != "NULL" {
             literal = if matches!(literal.as_str(), "0" | "false") { "false" } else { "true" }.to_string();
         }
@@ -911,7 +914,25 @@ async fn run_subquery_for(
         SubqueryNeed::Membership => Box::pin(values_by_groups(sql, database)).await,
         _ => None,
     };
-    run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await.map(|(rows, _)| rows)
+    match run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await {
+        // A statement described for a role that may not read this: the type
+        // is its text's, and the refusal the statement's own.
+        Err(_) if crate::core::rights::left_unread() => Ok(Vec::new()),
+        ran => ran.map(|(rows, _)| rows),
+    }
+}
+
+/// The type of the one column of `query`, a subquery a describe left unread
+/// (`rights::left_unread`), by its text. Boxed as a `dyn`: the describe is
+/// what runs this.
+fn described_type<'a>(
+    query: &'a str,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::core::db_type::DbType>> + Send + 'a>> {
+    Box::pin(async move {
+        let (mut fields, _) = crate::pgwire::describe_query(database, query).await.ok()??;
+        if fields.len() == 1 { fields.pop().map(|(_, ty)| ty) } else { None }
+    })
 }
 
 /// `SELECT c FROM t WHERE …`, asked only which values `c` has, as the same
@@ -3349,12 +3370,11 @@ pub async fn substitute_in_subqueries(
         // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
         let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
-            crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
-                .first()
-                .cloned()
-                .flatten()
-                .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
-                .map_or(literal, |name| format!("CAST(NULL AS {name})"))
+            let mut ty = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten();
+            if ty.is_none() && crate::core::rights::left_unread() {
+                ty = described_type(&found.inner_sql, database).await;
+            }
+            ty.and_then(|t| crate::core::rql::cte::sql_type_name(&t)).map_or(literal, |name| format!("CAST(NULL AS {name})"))
         } else {
             literal
         };

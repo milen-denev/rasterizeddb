@@ -3142,6 +3142,59 @@ fn view_owner_refusal<'a>(
     })
 }
 
+/// What `query` is held to as it is described for the role `me`: the notes
+/// of the checks its run would make. A describe answers some subqueries to
+/// learn their types; those the role may not read, or that policies hold it
+/// on, are typed unread. `own` are the tables its session made.
+pub(super) async fn described_as(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<TxId>,
+    own: &[&str],
+    temp_session: u64,
+    query: &str,
+) -> crate::core::rights::Runs {
+    use crate::core::rights::{CHANGE, Opens, Rights, Runs};
+    use crate::core::rql::{functions, policies, views};
+    let begun = || {
+        let rights = Rights::of(me, temp_session);
+        own.iter().for_each(|name| rights.note(name, CHANGE));
+        rights
+    };
+    let mut rights = begun();
+    let folded = crate::core::sql_scan::fold_core_statement(query);
+    let text = crate::core::sql_scan::statement_shorthands(&folded);
+    // (Nothing is opened for a statement with no subquery in it.)
+    if text.contains('(') || views::may_name_a_view(database, &text).await {
+        let asks = Asks { asked: &std::collections::HashSet::new(), own, engines: false, notes: Some(&rights) };
+        let refused = check_reading(database, me, tx, &text, &asks).await.is_some()
+            || definer_refusal_of(database, me, tx, &text).await.is_some();
+        if refused {
+            rights = begun();
+        } else {
+            if functions::may_call_a_routine(database, &text).await {
+                rights.lend(&text);
+            }
+            let actor = policies::Actor { role: me, superuser: false };
+            let _ = policies::context_noted(database, &text, &actor, tx, Some(&rights)).await;
+        }
+    }
+    Runs::Asked(Opens::new(rights, database, tx, false, true, &text)).describing()
+}
+
+/// [`described_as`] for the role of `state`'s session.
+pub(super) async fn described_for(database: &Arc<Database>, state: &SessionState, query: &str) -> crate::core::rights::Runs {
+    use crate::core::rights::{Runs, Step};
+    if state.principal.may_administer() {
+        return Runs::Unasked(Step::Administrator);
+    }
+    if state.system_catalog || state.system_statement {
+        return Runs::Unasked(Step::FrontEnd);
+    }
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    described_as(database, &state.principal.name, state.current_tx(), &own, state.temp_session, query).await
+}
+
 /// The refusal for the `SECURITY DEFINER` functions `stmt` calls, which
 /// run with their owners' privileges (R2): the caller needs EXECUTE; each
 /// body, its own calls put in as the owner may make them, is read with the

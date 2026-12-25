@@ -665,3 +665,68 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
         ok(&db, &mut s, &sql).await;
     }
 }
+
+/// A statement is described by its text and by what its role may read: the
+/// same whatever rows a table it may not read holds, or policies keep from
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_description_tells_nothing_of_rows_the_role_may_not_read() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reader", "ruled_r", "other"]).await;
+    for sql in [
+        "CREATE TABLE dsc (id INT PRIMARY KEY, n INT, name TEXT)",
+        "CREATE VIEW dsc_v AS SELECT id FROM dsc WHERE n = (SELECT max(n) FROM dsc)",
+        "GRANT SELECT ON dsc TO reader, ruled_r",
+        "GRANT SELECT ON dsc_v TO other",
+        "ALTER TABLE dsc ENABLE ROW LEVEL SECURITY",
+        "ALTER ROLE reader BYPASSRLS",
+        "CREATE POLICY few ON dsc USING (id < 0)",
+        "CREATE TABLE dsc_o (id INT PRIMARY KEY)",
+        "INSERT INTO dsc_o VALUES (1), (10)",
+        "GRANT SELECT ON dsc_o TO reader, ruled_r, other",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let statements = [
+        "SELECT (SELECT n FROM dsc WHERE id = 1) AS x",
+        "SELECT (SELECT count(*) FROM dsc) AS x, (SELECT name FROM dsc WHERE id = 1) AS y",
+        "SELECT (SELECT CASE WHEN n > 5 THEN 7 END FROM dsc WHERE id = 1) AS x",
+        "SELECT o.id FROM dsc_o o WHERE EXISTS (SELECT 1 FROM dsc) AND o.id IN (SELECT n FROM dsc)",
+        "SELECT id FROM dsc_v",
+    ];
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for rows in ["INSERT INTO dsc VALUES (1, 10, 'a')", "UPDATE dsc SET n = 1", "UPDATE dsc SET n = NULL, name = NULL", "DELETE FROM dsc"] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, rows).await;
+        for (at, role) in ["ruled_r", "other"].into_iter().enumerate() {
+            act_as(&mut s, Some(role));
+            let mut described = Vec::new();
+            for sql in statements {
+                let runs = privilege_statements::described_for(&db, &s.state, sql).await;
+                let (fields, rows) = describe_versioned(&db, sql, &[], None, runs).await.unwrap().expect(sql);
+                assert!(rows, "{sql}");
+                described.push(format!("{fields:?}"));
+            }
+            match seen.get(at) {
+                Some(before) => assert_eq!(*before, described, "{role} after {rows}"),
+                None => seen.push(described),
+            }
+        }
+    }
+    // As a role that reads the table is told.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "INSERT INTO dsc VALUES (1, 10, 'a')").await;
+    act_as(&mut s, Some("reader"));
+    for (sql, unread) in statements.iter().zip(&seen[0]).take(2) {
+        let runs = privilege_statements::described_for(&db, &s.state, sql).await;
+        let (fields, _) = describe_versioned(&db, sql, &[], None, runs).await.unwrap().expect(sql);
+        assert_eq!(format!("{fields:?}"), *unread, "{sql}");
+    }
+    // The statement itself is refused, or answers by the policies.
+    act_as(&mut s, Some("other"));
+    let e = refused(&db, &mut s, statements[0]).await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("ruled_r"));
+    assert_eq!(ok(&db, &mut s, statements[3]).await, 0);
+}

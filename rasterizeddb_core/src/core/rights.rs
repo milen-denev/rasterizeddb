@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use rclite::Arc;
 use smallvec::SmallVec;
@@ -251,6 +251,9 @@ pub(crate) enum Step {
     JsonShadow,
     /// The engine's reads and writes of its own catalogues.
     Catalogue,
+    /// A table opened for its columns' types alone.
+    #[cfg(feature = "columnar")]
+    Shape,
     /// Rows a columnar table takes in as it is read.
     #[cfg(feature = "columnar")]
     ColumnarUpkeep,
@@ -271,6 +274,9 @@ pub(crate) struct Opens {
     /// The text, when a role is held to it and the name of a catalogue of
     /// the engine's may be in it.
     may_name_catalogues: Option<StdArc<str>>,
+    /// The statement is described and not run ([`Runs::describing`]); set
+    /// once an open was refused.
+    describing: Option<StdArc<AtomicBool>>,
     #[cfg(any(test, feature = "test_tokens"))]
     statement: StdArc<str>,
 }
@@ -304,6 +310,7 @@ impl Opens {
             asks_policies,
             finding: None,
             may_name_catalogues,
+            describing: None,
             #[cfg(any(test, feature = "test_tokens"))]
             statement: statement.into(),
         }
@@ -346,6 +353,18 @@ pub(crate) enum Runs {
     Unasked(Step),
 }
 
+impl Runs {
+    /// For a statement that is described and not run. What it may not open
+    /// it leaves unread, for the statement itself to be refused
+    /// ([`left_unread`]).
+    pub(crate) fn describing(self) -> Runs {
+        match self {
+            Runs::Asked(opens) => Runs::Asked(Opens { describing: Some(StdArc::default()), ..opens }),
+            unasked => unasked,
+        }
+    }
+}
+
 tokio::task_local! {
     /// What the statement running here is held to; none where nothing is.
     /// A spawned task has none: only the engine's own work is spawned, and
@@ -355,6 +374,14 @@ tokio::task_local! {
 
 fn armed() -> bool {
     OPENS.try_with(Option::is_some).unwrap_or(false)
+}
+
+/// Whether a table of the statement described here was refused: a query of
+/// it that failed is taken to have no rows, and is typed by its text.
+pub(crate) fn left_unread() -> bool {
+    OPENS
+        .try_with(|opens| opens.as_ref().and_then(|o| o.describing.as_ref()).is_some_and(|unread| unread.load(Ordering::Relaxed)))
+        .unwrap_or(false)
 }
 
 /// Runs `fut` as `runs` says. Not an `async fn`, so `fut` is stored once
@@ -514,6 +541,12 @@ impl Opens {
             Ok(Some(why)) => Ok(why),
             Err(e) => Err(e),
         };
+        if let Some(unread) = &self.describing
+            && mode() != Mode::Log
+        {
+            unread.store(true, Ordering::Relaxed);
+            return Err(refusal(name, refused));
+        }
         log::warn!(
             "relation guard: role \"{}\" opened \"{name}\" ({need:?}), which its statement was not allowed ({refused:?})",
             self.rights.role

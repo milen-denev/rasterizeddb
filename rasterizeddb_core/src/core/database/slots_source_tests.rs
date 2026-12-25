@@ -736,6 +736,10 @@ const ENGINE_STEPS: &[(&str, &str, usize)] = &[
     ("core/rql/views.rs", "run", 1),
     // Rows moved into row groups as a columnar table is read.
     ("core/columnar/exec/mod.rs", "answer_taken", 1),
+    // The types of a columnar table's columns; no row is read.
+    ("core/columnar/exec/mod.rs", "describe", 1),
+    // The catalogue views a described statement names, built for it.
+    ("pgwire.rs", "describe_query", 2),
 ];
 
 /// Every caller of `relation_for_check`, which asks for no right: what it
@@ -772,7 +776,8 @@ const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("materialize_derived", "pgwire.rs", "execute_single_statement_unscoped", 1),
     ("substitute_in_subqueries", "pgwire.rs", "execute_single_statement_inner", 1),
     ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
-    // Describes a statement, and sends none of its rows.
+    // Describes a statement (`describe_versioned` holds it), and sends none
+    // of its rows.
     ("substitute_in_subqueries", "pgwire.rs", "describe_query", 1),
     // A block's drops, asked about when they were issued (`block_drop_defer`).
     ("execute_in_txn", "pgwire.rs", "run_deferred_drops", 1),

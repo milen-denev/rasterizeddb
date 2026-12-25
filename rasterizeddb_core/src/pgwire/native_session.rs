@@ -1414,11 +1414,15 @@ impl NativeSession {
                 _ => (None, None, Vec::new()),
             };
             let own: Vec<&str> = own.iter().map(String::as_str).collect();
-            let unread = match self.resolve_admin().await {
-                true => Vec::new(),
-                false => super::privilege_statements::unread_versions_of(&self.database, &self.user, tx, &own, query).await,
+            use super::privilege_statements::{described_as, unread_versions_of};
+            let (unread, runs) = match self.resolve_admin().await {
+                true => (Vec::new(), crate::core::rights::Runs::Unasked(crate::core::rights::Step::Administrator)),
+                false => (
+                    unread_versions_of(&self.database, &self.user, tx, &own, query).await,
+                    Box::pin(described_as(&self.database, &self.user, tx, &own, self.temp_session, query)).await,
+                ),
             };
-            super::describe_versioned(&self.database, query, &unread, block).await
+            super::describe_versioned(&self.database, query, &unread, block, runs).await
         }));
         let described = {
             use futures::FutureExt;

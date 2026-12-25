@@ -391,7 +391,8 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
     let mut catalog = Catalog::new();
     for name in names {
         let mode = crate::core::mvcc::table_locks::TableMode::AccessShare;
-        let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
+        let opened = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode);
+        let relation = crate::core::rights::engine_step(crate::core::rights::Step::Shape, opened).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
         let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref(), false)?;
