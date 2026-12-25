@@ -9,6 +9,9 @@ pub(super) async fn handle_routine_statement<S>(
     state: &mut SessionState,
     stream: &mut S,
     parsed: Result<RoutineStatement, functions::Refusal>,
+    // What a CREATE makes, for its owner to be recorded; none left when it
+    // replaces one ([`privilege_statements::made_meanwhile`]).
+    made: &mut Option<privilege_statements::Object>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -25,10 +28,12 @@ where
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
             }
-            let existing = match functions::load(database, Some(&routine.name), tx).await {
-                Ok(found) => found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len()),
+            let found = match functions::load(database, Some(&routine.name), tx).await {
+                Ok(found) => found,
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await,
             };
+            let named = !found.is_empty();
+            let existing = found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len());
             if let Some(existing) = &existing {
                 if !or_replace {
                     return fail_statement(
@@ -51,6 +56,12 @@ where
                 if existing.return_type != routine.return_type {
                     return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await;
                 }
+            }
+            if named
+                && made.is_some()
+                && let Some((code, message)) = Box::pin(privilege_statements::made_meanwhile(database, state, made)).await
+            {
+                return fail_statement(state, stream, code, &message).await;
             }
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
             // is its creator's, and the client is told what it is using.

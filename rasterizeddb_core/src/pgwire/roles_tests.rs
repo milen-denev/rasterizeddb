@@ -972,6 +972,49 @@ async fn a_new_object_is_its_makers_and_an_index_name_of_two_tables_both_owners(
     }
 }
 
+/// Two sessions make an object of one name at once: the second waits, fails,
+/// and the object stays the first one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_made_by_two_sessions_at_once_is_the_firsts() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    roles(&db, &mut a, &["alice", "bob"]).await;
+    ok(&db, &mut a, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut a, Some("alice"));
+    act_as(&mut b, Some("bob"));
+    // The catalogues are made by the first of each kind.
+    for sql in [
+        "CREATE FUNCTION f0() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE ty0 AS ENUM ('a')",
+        "CREATE DOMAIN dm0 AS int",
+    ] {
+        ok(&db, &mut a, sql).await;
+    }
+    for (key, create, change) in [
+        ("@function:f", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION f()"),
+        ("@type:ty", "CREATE TYPE ty AS ENUM ('a')", "DROP TYPE ty"),
+        ("@domain:dm", "CREATE DOMAIN dm AS int", "DROP DOMAIN dm"),
+    ] {
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, create).await;
+        let first = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ok(&db, &mut a, "COMMIT").await;
+        };
+        let (second, ()) = tokio::join!(send(&db, &mut b, create), first);
+        assert!(second.is_err(), "{create}");
+        let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+        let owners: Vec<&str> =
+            rows.iter().filter(|r| r.relation == key && r.privilege == "OWNER").map(|r| r.grantee.as_str()).collect();
+        assert_eq!(owners, ["alice"], "{key}");
+        let e = refused(&db, &mut b, change).await;
+        assert!(e.contains("42501"), "{change}: {e}");
+    }
+    let e = refused(&db, &mut b, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut a, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 4'").await;
+}
+
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
 /// owner or a role that may MAINTAIN it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

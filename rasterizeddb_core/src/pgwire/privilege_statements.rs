@@ -2195,14 +2195,42 @@ pub(super) async fn object_ddl_gate(
     let Some(name) = names.into_iter().next() else {
         return Ok(None);
     };
-    let new = !Box::pin(object_exists(database, kind, &name, tx)).await;
-    Ok(new.then_some(Object { kind, name }))
+    if Box::pin(object_exists(database, kind, &name, tx)).await {
+        return Ok(None);
+    }
+    let key = format!("@{kind}:{name}");
+    let left = rows.iter().filter(|r| r.relation == key && r.privilege == "OWNER").map(|r| r.grantee.clone()).collect();
+    Ok(Some(Object { kind, name, left }))
 }
 
-/// A function, procedure, type or domain.
+/// A function, procedure, type or domain that was not there when its CREATE
+/// was checked.
 pub(super) struct Object {
     kind: &'static str,
     name: String,
+    /// The owners the catalogue had for the name all the same, of one that
+    /// is gone.
+    left: Vec<String>,
+}
+
+/// Asked by the CREATE of a routine that finds one of the name it was to make
+/// (`made`), committed by another session since [`object_ddl_gate`] looked: it
+/// is changed, not made, which takes its owner.
+pub(super) async fn made_meanwhile(
+    database: &Arc<Database>,
+    state: &SessionState,
+    made: &mut Option<Object>,
+) -> Option<(&'static str, String)> {
+    let Object { kind, name, .. } = made.take()?;
+    if state.principal.may_administer() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let owned = privileges::owns(&rows, &state.principal.name, &format!("@{kind}:{name}"));
+    (!owned).then(|| ("42501", format!("must be owner of {kind} {name}")))
 }
 
 /// The functions, procedures, types or domains a statement makes or changes.
@@ -2418,9 +2446,11 @@ async fn object_ddl_refusal(
 
 /// After a `CREATE` that `object_ddl_gate` let run: what it made is its
 /// creator's. A function or procedure takes its creator's default privileges
-/// for functions too (R2), PUBLIC's EXECUTE marker among them.
+/// for functions too (R2), PUBLIC's EXECUTE marker among them. For a CREATE
+/// that succeeded only: after one that failed, an object of the name is
+/// another session's.
 pub(super) async fn record_object_owner(database: &Arc<Database>, state: &SessionState, made: Option<Object>) {
-    let Some(Object { kind, name }) = made else {
+    let Some(Object { kind, name, left: gone }) = made else {
         return;
     };
     let tx = state.current_tx();
@@ -2429,6 +2459,28 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
     }
     let me = state.principal.name.as_str();
     let relation = format!("@{kind}:{name}");
+    // Another session made a routine of the name beside this one (with other
+    // arguments): the name has its owner already, who keeps it, and this one
+    // is not run with that role's rights.
+    let rows = match privileges::load(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("the owner of {kind} \"{name}\" could not be recorded: {e}");
+            return;
+        }
+    };
+    if rows.iter().any(|r| r.relation == relation && r.privilege == "OWNER" && r.grantee != me && !gone.contains(&r.grantee)) {
+        let mine = format!(
+            "relation = {} AND privilege = {} AND grantor = {}",
+            crate::auth::quote(&relation),
+            crate::auth::quote(privileges::DEFINER),
+            crate::auth::quote(me)
+        );
+        if let Err(e) = privileges::delete_where(database, &mine, tx).await {
+            log::warn!("{kind} \"{name}\", made by two sessions at once, may still be SECURITY DEFINER: {e}");
+        }
+        return;
+    }
     let owner = AclRow {
         relation: relation.clone(),
         grantee: me.to_string(),

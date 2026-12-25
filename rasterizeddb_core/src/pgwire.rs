@@ -13068,7 +13068,7 @@ where
     }
     // Functions, procedures, types, domains and triggers: their owners'
     // (R1), checked here because they are answered before `check`.
-    let made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
+    let mut made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
         Ok(made) => made,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -13078,17 +13078,23 @@ where
         // them (14 to 24 KB) set the size of every text statement's future,
         // which is allocated and copied whole several times a statement.
         let ran = Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
         let ran = Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed, &mut made).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
