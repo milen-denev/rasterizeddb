@@ -521,8 +521,7 @@ async fn drop_grants(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(
     if !database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         return Ok(());
     }
-    let filter = format!("relation = {}", crate::auth::quote(name));
-    crate::core::rql::privileges::delete_where(database, &filter, Some(tx)).await.map(|_| ())
+    crate::core::rql::privileges::forget_relation(database, name, Some(tx)).await
 }
 
 /// After a table's DDL: the sequences its columns own (`OWNED BY`, a serial

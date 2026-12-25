@@ -15294,8 +15294,7 @@ where
             .flat_map(|name| crate::core::rql::sequence_catalog::of_table(database, name))
             .collect();
         for name in names.iter().chain(&sequences) {
-            let filter = format!("relation = {}", crate::auth::quote(name));
-            if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
+            if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(true);
             }
@@ -15665,11 +15664,22 @@ where
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
     // A relation this statement creates is owned by its creator.
-    let creating = if state.view_internal {
+    let mut creating = if state.view_internal {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, stmt, name)).await {
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
+            Err(e) => {
+                state.names_resolved = false;
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+        }
+    }
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => Vec::new(),
@@ -15740,11 +15750,12 @@ where
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
-    if let Some(name) = creating
-        && ran.is_ok()
-        && !state.statement_failed
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() && !state.statement_failed {
+            privilege_statements::record_owner(database, state, &name).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     if ran.is_ok()
         && !state.statement_failed
@@ -15820,8 +15831,7 @@ async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: 
     match scope.scope(unasked(), Box::pin(view_statements::run_internal_ddl(database, state, &drop))).await? {
         Ok(_) => {
             if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
-                let filter = format!("relation = {}", crate::auth::quote(name));
-                let forget = Box::pin(crate::core::rql::privileges::delete_where(database, &filter, None));
+                let forget = Box::pin(crate::core::rql::privileges::forget_relation(database, name, None));
                 if let Err(e) = scope.scope(unasked(), forget).await {
                     log::warn!("the owner of \"{name}\", which was not made, stays recorded: {e}");
                 }
@@ -17321,6 +17331,20 @@ where
             return Ok(());
         }
     };
+    if sequence_role.is_some()
+        && let Some(share) = Box::pin(privilege_statements::vacuum_share(database, state, stmt)).await
+    {
+        for sql in &share.run {
+            if let Err(message) = Box::pin(view_statements::run_internal(database, state, sql)).await? {
+                return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+            }
+        }
+        // (After those, each of which sends off the notices before it.)
+        for table in &share.skipped {
+            crate::core::notice::push("WARNING", "01000", format!("permission denied to vacuum \"{table}\", skipping it"));
+        }
+        return send_command_complete(stream, "VACUUM").await;
+    }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     let asks_rights = crate::core::rql::views::table_ddl(stmt).is_none() && !state.partition_internal;
@@ -20991,7 +21015,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `reserved_name`: a table created under, or renamed to, the statement
     // temporaries' prefix (`cte::reserved_name_refusal`). Early: the message
     // quotes the name, and the name is the client's.
-    if has("is reserved for the temporary tables a statement materialises") {
+    if has("is reserved for the temporary tables a statement materialises")
+        // (`privilege_statements::key_name_refusal`.)
+        || has("is reserved for the privilege catalogue")
+    {
         return "42939";
     }
     // Collations (`core::rql::collation`), in PostgreSQL's words and codes.
