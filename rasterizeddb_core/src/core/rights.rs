@@ -562,6 +562,15 @@ impl Opens {
         }
         let (database, tx) = (&self.database, self.tx);
         let lent = self.rights.noted.lock().lent.clone();
+        // What a client's own text names is the role's right to have: a
+        // relation it names that its check did not read is lent by nothing.
+        for text in lent.iter().filter(|l| !l.itself) {
+            if lock_set::stands_as_a_relation(&text.sql, wanted)
+                && !references(&text.sql).iter().any(|r| wanted.iter().any(|w| r.name.eq_ignore_ascii_case(w)))
+            {
+                return Ok(0);
+            }
+        }
         let mut walk: Vec<Text> = lent
             .into_iter()
             .map(|l| Text { sql: l.sql.to_string(), bits: 0, itself: l.itself, whole: l.whole, depth: 0 })
@@ -572,7 +581,15 @@ impl Opens {
             if text.depth > DEPTH {
                 continue;
             }
-            let mut named: Vec<(String, u8)> = lock_set::relation_references(&text.sql)
+            let read = match text.itself {
+                true => lock_set::relation_references(&text.sql),
+                false => references(&text.sql),
+            };
+            let columns = match text.whole {
+                true => self.columns_of(&read),
+                false => HashSet::new(),
+            };
+            let mut named: Vec<(String, u8)> = read
                 .into_iter()
                 .map(|r| {
                     let used = match (r.is_written(), r.locking) {
@@ -584,7 +601,13 @@ impl Opens {
                 })
                 .collect();
             if text.whole {
-                named.extend(lock_set::named_words(&text.sql).into_iter().map(|w| (w.name, text.bits | READ | LOCK)));
+                // (Not a word that is a column's, or a name the query gives.)
+                named.extend(
+                    lock_set::named_words(&text.sql)
+                        .into_iter()
+                        .filter(|w| !w.alias && !w.qualifier && !columns.contains(&w.name.to_ascii_lowercase()))
+                        .map(|w| (w.name, text.bits | READ | LOCK)),
+                );
             }
             if text.itself {
                 out |= named
@@ -633,12 +656,32 @@ impl Opens {
         Ok(out)
     }
 
+    /// The columns of the tables among `read`, in lower case.
+    fn columns_of(&self, read: &[crate::core::rql::lock_set::RelationRef]) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for r in read {
+            if let Some(view) = self.database.schema_view(&r.name) {
+                out.extend(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.to_ascii_lowercase()));
+            }
+        }
+        out
+    }
+
     async fn is_superusers(&self, acl: &[AclRow], key: &str) -> bool {
         match privileges::owner_of(acl, key) {
             Some(owner) => crate::auth::lookup_role_in(&self.database, owner, self.tx).await.is_some_and(|r| r.is_superuser),
             None => false,
         }
     }
+}
+
+/// The relations a client's text names, as its check read them.
+fn references(sql: &str) -> Vec<crate::core::rql::lock_set::RelationRef> {
+    #[allow(unused_mut)]
+    let mut read = crate::core::rql::lock_set::relation_references(sql);
+    #[cfg(any(test, feature = "test_tokens"))]
+    read.retain(|r| !test_hooks::passed_over(&r.name));
+    read
 }
 
 /// The parents above partition `name` in `parents`, nearest first.

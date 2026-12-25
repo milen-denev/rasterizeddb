@@ -539,3 +539,58 @@ async fn a_functions_own_statements_lend_nothing() {
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE id = 2")).await, 1);
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE id = 1")).await, 0);
 }
+
+/// What a view or a function lends is read by them alone: the table they
+/// read, named in the statement beside them, is the role's own to be asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_lent_is_not_lent_to_the_statements_own_text() {
+    const K: &str = "guard_kept_g";
+    let (db, mut s) = with_kept(K).await;
+    for sql in [
+        format!("CREATE VIEW kept_v AS SELECT id FROM {K}"),
+        format!("CREATE FUNCTION kept_f() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM {K}'"),
+        "GRANT SELECT ON kept_v TO worker".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for (sql, rows) in [
+        ("SELECT * FROM kept_v", 2),
+        ("SELECT m.id, kept_f() FROM mine m JOIN kept_v v ON v.id = m.id", 2),
+        ("WITH d AS (SELECT id FROM kept_v) SELECT * FROM d", 2),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    for sql in [
+        format!("SELECT k.n FROM kept_v v JOIN {K} k ON k.id = v.id"),
+        format!("SELECT v.id, (SELECT max(n) FROM {K}) FROM kept_v v"),
+        format!("SELECT kept_f(), n FROM {K}"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, &format!("GRANT SELECT ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    assert_eq!(ok(&db, &mut s, &format!("SELECT k.n FROM kept_v v JOIN {K} k ON k.id = v.id")).await, 2);
+}
+
+/// A word of a superuser's view that is a column's is not a table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_named_as_a_table_lends_no_table() {
+    const K: &str = "guard_kept_h";
+    let (db, mut s) = with_kept(K).await;
+    for sql in [
+        format!("CREATE TABLE holder (id INT PRIMARY KEY, {K} INT)"),
+        "INSERT INTO holder VALUES (1, 5)".to_string(),
+        format!("CREATE VIEW holder_v AS SELECT id, {K} FROM holder"),
+        "GRANT SELECT ON holder_v TO worker".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    assert_eq!(ok(&db, &mut s, &format!("SELECT {K} FROM holder_v")).await, 1);
+    ok(&db, &mut s, "INSERT INTO mine SELECT id + 10, n FROM mine").await;
+    let e = refused(&db, &mut s, &format!("INSERT INTO mine SELECT v.id + 20, 1 FROM holder_v v JOIN {K} ON true")).await;
+    assert!(e.contains("42501"), "{e}");
+}

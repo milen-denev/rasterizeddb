@@ -1449,6 +1449,80 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
     out
 }
 
+/// Whether one of `wanted` is written in `sql` where a relation stands, and
+/// not as a `WITH` item's name: after `FROM`, `JOIN`, `INTO`, `UPDATE`,
+/// `TABLE` or `USING`, or behind a comma of such a list. Told by the words
+/// before it alone, apart from [`relation_references`], to be held against
+/// what that one read.
+pub(crate) fn stands_as_a_relation(sql: &str, wanted: &[String]) -> bool {
+    const ENDS: &[&str] = &[
+        "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "SET", "SELECT", "VALUES", "RETURNING",
+        "UNION", "INTERSECT", "EXCEPT", "WITH",
+    ];
+    let toks = tokens(sql);
+    let items = cte_items(&toks);
+    // Of each open parenthesis: whether it holds a call's arguments, and
+    // whether a comma in it is a relation list's.
+    let mut depths: Vec<(bool, bool)> = vec![(false, false)];
+    // A relation may stand here.
+    let mut next = false;
+    let mut i = 0;
+    while i < toks.len() {
+        let (call, list) = depths.last().copied().unwrap_or_default();
+        match &toks[i] {
+            Tok::Punct('(') => {
+                let call = !next
+                    && !opens_a_query(toks.get(i + 1))
+                    && i > 0
+                    && matches!(&toks[i - 1], Tok::Word { .. })
+                    && !NOT_A_CALL.iter().any(|kw| is_kw(&toks[i - 1], kw));
+                // `FROM (a JOIN b ON …)`: `next` still holds inside it.
+                depths.push((call, next));
+            }
+            Tok::Punct(')') => {
+                depths.pop();
+                next = false;
+            }
+            Tok::Punct(',') => next = list,
+            Tok::Word { text, quoted } => {
+                let ends = is_any(&toks, i, ENDS);
+                if next && !ends && !is_any(&toks, i, &["ONLY", "LATERAL"]) {
+                    let (mut at, mut name) = (i, word_text(text, *quoted));
+                    while let (Some(Tok::Punct('.')), Some(Tok::Word { text, quoted })) = (toks.get(at + 1), toks.get(at + 2)) {
+                        at += 2;
+                        name = word_text(text, *quoted);
+                    }
+                    if wanted.iter().any(|w| w.eq_ignore_ascii_case(&name))
+                        && (at != i || cte_at(&items, &column_key(text, *quoted), i).is_none())
+                    {
+                        return true;
+                    }
+                    next = false;
+                    i = at;
+                } else if !next || ends {
+                    let before = |words: &[&str]| i > 0 && is_any(&toks, i - 1, words);
+                    let opens = !call
+                        && !after_dot(&toks, i)
+                        && (is_any(&toks, i, &["INTO", "JOIN", "TABLE"])
+                            || (is_any(&toks, i, &["FROM"]) && !before(&["DISTINCT"]))
+                            || (is_any(&toks, i, &["USING"]) && toks.get(i + 1) != Some(&Tok::Punct('(')))
+                            || (is_any(&toks, i, &["UPDATE"]) && !before(&["FOR", "KEY", "DO"])));
+                    let opens_list = opens && is_any(&toks, i, &["FROM", "USING"]);
+                    next = opens;
+                    if let Some(depth) = depths.last_mut()
+                        && (ends || opens_list)
+                    {
+                        depth.1 = opens_list;
+                    }
+                }
+            }
+            _ => next = false,
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The relations the tokens of a statement that is not DDL name; see
 /// [`statement_lock_set`].
 fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
@@ -1943,6 +2017,42 @@ fn queries_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_where_a_relation_stands_is_told_from_any_other() {
+        let wanted = ["t".to_string()];
+        for sql in [
+            "SELECT 1 FROM t",
+            "SELECT 1 FROM a, t",
+            "SELECT 1 FROM a x JOIN public.t y ON true",
+            "SELECT 1 FROM (a CROSS JOIN t)",
+            "SELECT 1 FROM (SELECT 1 FROM f(1), t) d",
+            "SELECT (SELECT 1 FROM ONLY t)",
+            "SELECT 1 FROM a WHERE EXISTS (TABLE t)",
+            "INSERT INTO a SELECT 1 FROM \"t\"",
+            "UPDATE t SET a = 1",
+            "DELETE FROM a USING t",
+            "MERGE INTO a USING t ON true WHEN MATCHED THEN DELETE",
+            "WITH t AS (SELECT 1 FROM t) SELECT 1 FROM t",
+        ] {
+            assert!(stands_as_a_relation(sql, &wanted), "{sql}");
+        }
+        for sql in [
+            "SELECT t FROM a",
+            "SELECT 1 AS t FROM a AS t",
+            "SELECT extract(year FROM t), trim(both FROM t) FROM a",
+            "SELECT 1 FROM a WHERE b IS DISTINCT FROM t",
+            "SELECT 1 FROM a JOIN b USING (c, t)",
+            "SELECT 1 FROM a, b WHERE f(a, t) GROUP BY a, t ORDER BY b, t",
+            "SELECT 1 FROM f(t) FOR UPDATE",
+            "INSERT INTO a (b, t) VALUES (1, 2) ON CONFLICT (t) DO UPDATE SET t = 1",
+            "UPDATE a SET b = 1, t = 2",
+            "WITH t AS (SELECT 1 FROM a) SELECT 1 FROM t",
+            "SELECT 't' FROM a -- t",
+        ] {
+            assert!(!stands_as_a_relation(sql, &wanted), "{sql}");
+        }
+    }
 
     #[test]
     fn row_locks_ctes_and_whole_text_are_read() {
