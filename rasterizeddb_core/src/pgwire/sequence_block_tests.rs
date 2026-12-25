@@ -179,6 +179,7 @@ async fn all_ids_of_a_statement_are_reserved_before_it_commits() {
         for (sql, takes) in [
             (format!("INSERT INTO t (k) VALUES {}", rows(100)), 100),
             ("UPDATE t SET id = nextval('s')".to_string(), 100),
+            ("UPDATE t SET id = DEFAULT".to_string(), 100),
             (format!("INSERT INTO t (k) VALUES {}", rows(60)), 60),
         ] {
             sequence_catalog::record_exact(&db, tokio::time::Instant::now() + SOON).await;
@@ -187,14 +188,119 @@ async fn all_ids_of_a_statement_are_reserved_before_it_commits() {
             let row = sequence_catalog::load(&db, Some(&["s".to_string()]), None).await.unwrap().remove(0);
             assert!(row.is_called && row.last_value >= given, "{} is reserved, {given} given", row.last_value);
         }
-        assert_eq!(one(&db, &mut a, "SELECT max(id) FROM t").await, "260");
+        assert_eq!(one(&db, &mut a, "SELECT max(id) FROM t").await, "360");
         ok(&db, &mut a, "DELETE FROM t").await;
         // No clean stop.
     }
     let db = on_disk(dir.path(), "seq_cover_all").await;
     let mut a = session(&db);
     let next: i64 = one(&db, &mut a, "INSERT INTO t (k) VALUES (1) RETURNING id").await.parse().unwrap();
-    assert!(next > 260, "{next} was given before the crash");
+    assert!(next > 360, "{next} was given before the crash");
+}
+
+/// A sequence that one block changes twice with a value taken between, makes
+/// and drops, or holds under another table's name: the block commits, and so
+/// does what other sessions write meanwhile.
+///
+/// Mutation: `to_cover` that leaves what the block itself changed (57P03).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_takes_values_of_what_it_changes_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_block_twice").await;
+        let (mut a, mut b) = (session(&db), session(&db));
+        table(&db, &mut a, "g").await;
+        table(&db, &mut a, "r").await;
+        ok(&db, &mut a, "CREATE TABLE other (k int)").await;
+        ok(&db, &mut a, "CREATE SEQUENCE s").await;
+        let many = "INSERT INTO g (k) SELECT x FROM generate_series(1, 100) x";
+        let blocks: [&[&str]; 6] = [
+            &["ALTER SEQUENCE s RESTART WITH 100", "SELECT nextval('s')", "ALTER SEQUENCE s INCREMENT 5"],
+            &["CREATE SEQUENCE gone", "SELECT nextval('gone')", "DROP SEQUENCE gone"],
+            &["CREATE SEQUENCE made", "SELECT setval('made', 50)", "ALTER SEQUENCE made INCREMENT 2"],
+            &["SAVEPOINT p", "ALTER SEQUENCE s INCREMENT 1", "SELECT nextval('s')", "ROLLBACK TO p"],
+            &["TRUNCATE g RESTART IDENTITY", many, "TRUNCATE g RESTART IDENTITY", many],
+            &["ALTER TABLE r RENAME TO r2", "INSERT INTO r2 (k) SELECT x FROM generate_series(1, 100) x"],
+        ];
+        for block in blocks {
+            ok(&db, &mut a, "BEGIN").await;
+            for sql in block {
+                ok(&db, &mut a, sql).await;
+                tokio::time::timeout(SOON, ok(&db, &mut b, "INSERT INTO other VALUES (1)")).await.expect(sql);
+            }
+            tokio::time::timeout(SOON, ok(&db, &mut a, "COMMIT")).await.expect("the block waited for itself");
+        }
+        assert_eq!(one(&db, &mut b, "SELECT nextval('s')").await, "105");
+        assert_eq!(one(&db, &mut b, "SELECT nextval('made')").await, "52");
+        assert_eq!(one(&db, &mut b, "SELECT max(n) FROM g").await, "100");
+        assert_eq!(one(&db, &mut b, "SELECT max(n) FROM r2").await, "140");
+        ok(&db, &mut a, "DELETE FROM g").await;
+        ok(&db, &mut a, "DELETE FROM r2").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_block_twice").await;
+    let mut a = session(&db);
+    for (name, given) in [("s", 105i64), ("made", 52), ("g_n_seq", 100), ("r_n_seq", 140)] {
+        let next: i64 = one(&db, &mut a, &format!("SELECT nextval('{name}')")).await.parse().unwrap();
+        assert!(next > given, "{name}: {next} was given before the crash");
+    }
+}
+
+/// A commit that wrote the row of a sequence it only held, and failed after:
+/// the row is as it was, and the counter knows.
+///
+/// Mutation: `reserve_with` that counts such a row as written (ids up to 140
+/// come again).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_commit_leaves_no_reservation_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_block_failed").await;
+        let mut a = session(&db);
+        table(&db, &mut a, "g").await;
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "ALTER TABLE g RENAME TO g2").await;
+        ok(&db, &mut a, "INSERT INTO g2 (k) SELECT x FROM generate_series(1, 100) x").await;
+        let block = a.state.current_tx().unwrap();
+        crate::core::rql::sequence_catalog::reserve_with(&db, block).await.unwrap();
+        ok(&db, &mut a, "ROLLBACK").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_block_failed").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "SELECT nextval('g_n_seq')").await.parse().unwrap();
+    assert!(next > 140, "{next} was given before the crash");
+}
+
+/// The values of a second round are reserved before they commit, as those of
+/// the first: the row goes back with the counter.
+///
+/// Mutations: `next_explicit` that leaves the reservation, or `record_ahead`
+/// that writes such a row only further on (1 after the crash).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sequence_that_came_round_goes_on_after_a_crash() {
+    use crate::core::rql::sequence_catalog;
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |n: usize| (1..=n).map(|k| format!("({k})")).collect::<Vec<_>>().join(", ");
+    {
+        let db = on_disk(dir.path(), "seq_round").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE SEQUENCE c MAXVALUE 100 CYCLE").await;
+        ok(&db, &mut a, "CREATE TABLE t (id bigint DEFAULT nextval('c'), k int)").await;
+        for (n, last) in [(100, 100), (60, 60)] {
+            let insert = format!("INSERT INTO t (k) VALUES {}", rows(n));
+            tokio::time::timeout(SOON, alone(&db, &insert)).await.expect("it waited for its own write");
+            let row = sequence_catalog::load(&db, Some(&["c".to_string()]), None).await.unwrap().remove(0);
+            assert!(row.is_called && row.last_value >= last, "{} is reserved, {last} given", row.last_value);
+        }
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_round").await;
+    let mut a = session(&db);
+    // Not above the ids of the round before, either: that is its end.
+    let next: i64 = one(&db, &mut a, "INSERT INTO t (k) VALUES (1) RETURNING id").await.parse().unwrap();
+    assert!((61..=100).contains(&next), "{next} after 60 of the second round");
 }
 
 /// A row left behind the ids, as 1.2.9 left one at a crash: the first insert

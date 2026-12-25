@@ -921,11 +921,16 @@ A `CREATE SEQUENCE` sequence, and a column's that has a row of its own, reserves
 32 values ahead. A clean stop, a handover to a new process, a branch of the
 present state and `PROMOTE` write where it is, so that the next value follows
 the last one; a crash skips the rest of what was reserved. All values a
-transaction took are reserved before it commits. The first insert of a table
-after a start of the server raises the sequence its column reads by
+transaction took are reserved before it commits; if they cannot be, that
+transaction fails with `57P03`, and no other. A sequence that comes round
+(`CYCLE`) reserves anew in each round, but not in certified mode or with
+statement replication: a crash there begins its round again.
+
+The first insert of a table after a start of the server raises the sequence its column reads by
 `DEFAULT nextval('s')` above the ids the table holds, also those written
 explicitly, where PostgreSQL's would run into them. Not after a `setval` or a
-`RESTART` in the same run of the server: the sequence goes on from there.
+`RESTART` in the same run of the server: the sequence goes on from there. Nor
+one with `CYCLE`, or for an id above its `MAXVALUE`.
 
 Statements accepted without acting, each for a stated reason rather than
 silently: extensions, schemas,

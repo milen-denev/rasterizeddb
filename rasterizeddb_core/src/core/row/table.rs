@@ -4553,6 +4553,14 @@ impl<S: StorageIO> Table<S> {
             return false;
         }
 
+        // Nor for a statement that has taken a sequence's value which the
+        // sequence's row does not cover yet: that is written before the commit
+        // (`sequence_catalog::cover_taken`), and undoes the statement if it
+        // cannot be.
+        if crate::core::rql::sequence::took_past(&self.cache_scope) {
+            return false;
+        }
+
         // Under versioning, overwriting bytes of a version that stays visible to
         // the same snapshots is only safe when there are no snapshots — and the
         // check has to be atomic with the write. A transaction beginning between
