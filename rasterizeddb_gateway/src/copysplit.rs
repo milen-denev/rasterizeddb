@@ -44,6 +44,9 @@ pub struct CopyIn {
     /// `HEADER MATCH`: a shard compares the first line with the columns.
     pub header_match: bool,
     pub null: Vec<u8>,
+    /// Why its rows cannot be split: a format or an option that is not read
+    /// here. A shard may take it all the same, for a table that is whole there.
+    pub refused: Option<String>,
 }
 
 fn unquote_ident(s: &str) -> String {
@@ -115,7 +118,8 @@ const MAX_COLUMNS: usize = i16::MAX as usize;
 
 /// `COPY t [(cols)] FROM STDIN [[WITH] (options) | legacy options]`; `None`
 /// for any other statement (a COPY TO, a COPY from a file or program),
-/// `Some(Err)` for one this does not split.
+/// `Some(Err)` for one that is not taken apart. One whose options do not let it
+/// be split says so in [`CopyIn::refused`].
 pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     let one = crate::split::one(sql);
     let t = one.as_deref().unwrap_or_else(|| crate::split::past(sql).trim_end());
@@ -142,81 +146,89 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     if !after.get(..5)?.eq_ignore_ascii_case("stdin") {
         return None;
     }
-    let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, header_match: false, null: b"\\N".to_vec() };
-    let mut opts = after[5..].trim();
-    if opts.len() > MAX_OPTIONS {
-        return Some(Err(format!("54000: the options of a COPY are longer than {MAX_OPTIONS} bytes")));
-    }
-    if opts.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) {
-        opts = opts[4..].trim_start();
-    }
-    let mut explicit_null = None;
-    let mut explicit_delim = None;
-    let mut explicit_escape = None;
-    if let Some(inner) = opts.strip_prefix('(') {
-        let inner = inner.strip_suffix(')').unwrap_or(inner);
-        for opt in split_options(inner) {
-            let opt = opt.trim();
-            let (name, value) = opt.split_once(char::is_whitespace).map(|(n, v)| (n, v.trim())).unwrap_or((opt, ""));
-            match name.to_ascii_uppercase().as_str() {
-                "FORMAT" => match value.trim_matches('\'').to_ascii_lowercase().as_str() {
-                    "text" => c.csv = false,
-                    "csv" => c.csv = true,
-                    "binary" => return Some(Err("0A000: a binary COPY into a sharded table is not split across shards; use text or csv".into())),
-                    other => return Some(Err(format!("22023: COPY format \"{other}\" not recognized"))),
-                },
-                "DELIMITER" => explicit_delim = Some(match single_char(value, "DELIMITER") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                "NULL" => explicit_null = Some(match quoted_text(value, "NULL") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                "HEADER" => {
-                    let asked = value.trim_matches('\'').to_ascii_lowercase();
-                    c.header = !matches!(asked.as_str(), "false" | "off" | "0");
-                    c.header_match = asked == "match";
-                }
-                "QUOTE" => c.quote = match single_char(value, "QUOTE") { Ok(v) => v, Err(e) => return Some(Err(e)) },
-                "ESCAPE" => explicit_escape = Some(match single_char(value, "ESCAPE") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                "ENCODING" if value.trim_matches('\'').eq_ignore_ascii_case("utf8") || value.trim_matches('\'').eq_ignore_ascii_case("utf-8") => {}
-                "FREEZE" => {}
-                other => return Some(Err(format!("0A000: COPY option {other} is not split across shards"))),
-            }
-        }
-    } else {
-        // The legacy spelling: CSV, HEADER, DELIMITER [AS] 'x', NULL [AS] 'x'.
-        let words: Vec<&str> = opts.split_whitespace().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i].to_ascii_uppercase();
-            let value = |i: usize| {
-                let j = if words.get(i + 1).is_some_and(|w| w.eq_ignore_ascii_case("as")) { i + 2 } else { i + 1 };
-                (words.get(j).copied().unwrap_or(""), j)
-            };
-            match w.as_str() {
-                "CSV" => c.csv = true,
-                "HEADER" => c.header = true,
-                "BINARY" => return Some(Err("0A000: a binary COPY into a sharded table is not split across shards; use text or csv".into())),
-                "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" => {
-                    let (v, j) = value(i);
-                    match w.as_str() {
-                        "DELIMITER" => explicit_delim = Some(match single_char(v, "DELIMITER") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                        "NULL" => explicit_null = Some(match quoted_text(v, "NULL") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                        "QUOTE" => c.quote = match single_char(v, "QUOTE") { Ok(v) => v, Err(e) => return Some(Err(e)) },
-                        _ => explicit_escape = Some(match single_char(v, "ESCAPE") { Ok(v) => v, Err(e) => return Some(Err(e)) }),
-                    }
-                    i = j;
-                }
-                other => return Some(Err(format!("0A000: COPY option {other} is not split across shards"))),
-            }
-            i += 1;
-        }
-    }
-    if c.csv {
-        c.delimiter = explicit_delim.unwrap_or(b',');
-        c.null = explicit_null.unwrap_or_default();
-        c.escape = explicit_escape.unwrap_or(c.quote);
-    } else {
-        c.delimiter = explicit_delim.unwrap_or(b'\t');
-        c.null = explicit_null.unwrap_or_else(|| b"\\N".to_vec());
-    }
+    let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, header_match: false, null: b"\\N".to_vec(), refused: None };
+    c.refused = c.read_options(after[5..].trim()).err();
     Some(Ok(c))
+}
+
+impl CopyIn {
+    /// Takes what is behind `STDIN`.
+    fn read_options(&mut self, mut opts: &str) -> Result<(), String> {
+        let c = self;
+        if opts.len() > MAX_OPTIONS {
+            return Err(format!("54000: the options of a COPY are longer than {MAX_OPTIONS} bytes"));
+        }
+        if opts.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) {
+            opts = opts[4..].trim_start();
+        }
+        let mut explicit_null = None;
+        let mut explicit_delim = None;
+        let mut explicit_escape = None;
+        if let Some(inner) = opts.strip_prefix('(') {
+            let inner = inner.strip_suffix(')').unwrap_or(inner);
+            for opt in split_options(inner) {
+                let opt = opt.trim();
+                let (name, value) = opt.split_once(char::is_whitespace).map(|(n, v)| (n, v.trim())).unwrap_or((opt, ""));
+                match name.to_ascii_uppercase().as_str() {
+                    "FORMAT" => match value.trim_matches('\'').to_ascii_lowercase().as_str() {
+                        "text" => c.csv = false,
+                        "csv" => c.csv = true,
+                        "binary" => return Err("0A000: a binary COPY into a sharded table is not split across shards; use text or csv".into()),
+                        other => return Err(format!("22023: COPY format \"{other}\" not recognized")),
+                    },
+                    "DELIMITER" => explicit_delim = Some(single_char(value, "DELIMITER")?),
+                    "NULL" => explicit_null = Some(quoted_text(value, "NULL")?),
+                    "HEADER" => {
+                        let asked = value.trim_matches('\'').to_ascii_lowercase();
+                        c.header = !matches!(asked.as_str(), "false" | "off" | "0");
+                        c.header_match = asked == "match";
+                    }
+                    "QUOTE" => c.quote = single_char(value, "QUOTE")?,
+                    "ESCAPE" => explicit_escape = Some(single_char(value, "ESCAPE")?),
+                    "ENCODING" if value.trim_matches('\'').eq_ignore_ascii_case("utf8") || value.trim_matches('\'').eq_ignore_ascii_case("utf-8") => {}
+                    "FREEZE" => {}
+                    other => return Err(format!("0A000: COPY option {other} is not split across shards")),
+                }
+            }
+        } else {
+            // The legacy spelling: CSV, HEADER, DELIMITER [AS] 'x', NULL [AS] 'x'.
+            let words: Vec<&str> = opts.split_whitespace().collect();
+            let mut i = 0;
+            while i < words.len() {
+                let w = words[i].to_ascii_uppercase();
+                let value = |i: usize| {
+                    let j = if words.get(i + 1).is_some_and(|w| w.eq_ignore_ascii_case("as")) { i + 2 } else { i + 1 };
+                    (words.get(j).copied().unwrap_or(""), j)
+                };
+                match w.as_str() {
+                    "CSV" => c.csv = true,
+                    "HEADER" => c.header = true,
+                    "BINARY" => return Err("0A000: a binary COPY into a sharded table is not split across shards; use text or csv".into()),
+                    "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" => {
+                        let (v, j) = value(i);
+                        match w.as_str() {
+                            "DELIMITER" => explicit_delim = Some(single_char(v, "DELIMITER")?),
+                            "NULL" => explicit_null = Some(quoted_text(v, "NULL")?),
+                            "QUOTE" => c.quote = single_char(v, "QUOTE")?,
+                            _ => explicit_escape = Some(single_char(v, "ESCAPE")?),
+                        }
+                        i = j;
+                    }
+                    other => return Err(format!("0A000: COPY option {other} is not split across shards")),
+                }
+                i += 1;
+            }
+        }
+        if c.csv {
+            c.delimiter = explicit_delim.unwrap_or(b',');
+            c.null = explicit_null.unwrap_or_default();
+            c.escape = explicit_escape.unwrap_or(c.quote);
+        } else {
+            c.delimiter = explicit_delim.unwrap_or(b'\t');
+            c.null = explicit_null.unwrap_or_else(|| b"\\N".to_vec());
+        }
+        Ok(())
+    }
 }
 
 /// Whether the byte at `at` stands behind a backslash that is not itself
@@ -530,11 +542,22 @@ mod tests {
         assert!(c.csv && c.header && c.delimiter == b'|');
         let c = parse("-- a\rCOPY/* b */\"a FROM (b\"\n(\"x,y)\", z)\nFROM\tSTDIN -- c").unwrap().unwrap();
         assert_eq!((c.table.as_str(), c.columns), ("a FROM (b", Some(vec!["x,y)".to_string(), "z".to_string()])));
-        assert!(parse("COPY t FROM STDIN; SELECT 1").unwrap().is_err());
+        // The table is read for the caller to ask what it is.
+        for (sql, code) in [
+            ("COPY t FROM STDIN; SELECT 1", "0A000: "),
+            ("COPY t\nFROM STDIN (FORMAT binary)", "0A000: "),
+            ("COPY t FROM STDIN BINARY", "0A000: "),
+            ("COPY t FROM\tSTDIN (FORMAT csv, FORCE_NULL (a))", "0A000: "),
+            ("COPY t FROM STDIN (FORMAT x)", "22023: "),
+            ("COPY t FROM STDIN (DELIMITER 'ab')", "0A000: "),
+        ] {
+            let c = parse(sql).unwrap().unwrap();
+            assert!(c.table == "t" && c.refused.is_some_and(|e| e.starts_with(code)), "{sql}");
+        }
+        assert_eq!(parse("COPY t FROM STDIN (FORMAT csv)").unwrap().unwrap().refused, None);
         assert!(parse("COPY t FROM STDIN (DELIMITER ';') ;").unwrap().unwrap().delimiter == b';');
         assert!(parse("COPY t TO STDOUT").is_none());
         assert!(parse("COPY t FROM '/etc/passwd'").is_none());
-        assert!(parse("COPY t FROM STDIN (FORMAT binary)").unwrap().is_err());
         assert!(parse("COPY t FROM STDIN (HEADER)").unwrap().unwrap().header, "in the text format too, as a shard takes it");
     }
 
@@ -545,7 +568,8 @@ mod tests {
             format!("COPY t FROM STDIN ({}freeze)", "freeze,".repeat(100_000)),
             format!("COPY t ({}a) FROM STDIN", "a,".repeat(100_000)),
         ] {
-            assert!(parse(&sql).unwrap().unwrap_err().starts_with("540"), "{}", &sql[..30]);
+            let refused = parse(&sql).unwrap().map_or_else(Some, |c| c.refused);
+            assert!(refused.unwrap().starts_with("540"), "{}", &sql[..30]);
         }
     }
 

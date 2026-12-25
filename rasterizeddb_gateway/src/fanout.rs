@@ -1643,6 +1643,12 @@ impl Session {
             self.error_ready("25P02", "current transaction is aborted, commands ignored until end of transaction block");
             return Ok(Some(Outcome::Done { error: true }));
         }
+        // (Of no matter to a table with one home, whose shard reads them.)
+        if let Some(e) = &copy.refused {
+            let (code, msg) = e.split_once(": ").unwrap_or(("0A000", e));
+            self.error_ready(code, msg);
+            return Ok(Some(Outcome::Done { error: true }));
+        }
         let atomic = self.core.shared.cfg.two_phase;
         if broadcast && !atomic {
             self.error_ready(
