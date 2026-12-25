@@ -1500,8 +1500,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     let mut s = session(&db);
     roles(&db, &mut s, &["worker"]).await;
     for sql in [
-        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT)",
-        "INSERT INTO sal VALUES (1, 'ann', 's1'), (2, 'bob', 's2'), (3, 'cy', 's3')",
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT, share INT)",
+        "INSERT INTO sal VALUES (1, 'ann', 's1', 2), (2, 'bob', 's2', 2), (3, 'cy', 's3', 2)",
         "CREATE FUNCTION greet(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT k || name FROM sal WHERE id = 1'",
         "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
         "CREATE FUNCTION name_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT name FROM sal WHERE id = k'",
@@ -1536,6 +1536,9 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "WITH q(a) AS (SELECT 1 AS secret) SELECT greet((SELECT max(secret) FROM q))",
         "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(pg_catalog.=) secret))",
         "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(=) secret))",
+        "SELECT greet((SELECT 's1' OPERATOR(=) secret)::text)",
+        "SELECT greet(substring('abcdef' FROM 1 FOR share))",
+        "SELECT nested(substring('abcdef' FROM 1 FOR share))",
         "SELECT greet((SELECT x FROM (SELECT 1 AS secret) a, (SELECT secret AS x) b))",
         "SELECT greet((SELECT max(b.x) FROM (SELECT 1 AS secret) a JOIN (SELECT secret AS x FROM mine) b ON true))",
     ] {

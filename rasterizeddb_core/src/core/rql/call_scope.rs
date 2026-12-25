@@ -187,6 +187,9 @@ const BEFORE_A_VALUE: &[&str] = &[
     "TO", "TRAILING", "VARIADIC", "WHEN", "WHERE", "ZONE",
 ];
 
+/// Operators spelled as a word that is no reserved one.
+const INFIX: &[&str] = &["DIV", "MOD", "XOR", "REGEXP", "RLIKE"];
+
 const UNITS: &[&str] = &["YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "MILLISECOND", "MICROSECOND"];
 
 impl<'a> Text<'a> {
@@ -813,11 +816,40 @@ impl<'a> Scope<'a> {
     fn value_due(&self, i: usize, first: usize) -> bool {
         i == first
             || match &self.text.toks[i - 1] {
-                Tok::Punct(')' | ']' | '.') => false,
+                // `OPERATOR(=) a`, `DISTINCT ON (b) a`.
+                Tok::Punct(')') => {
+                    let t = &self.text;
+                    t.opener(i - 1).is_some_and(|at| t.before(at, 1, &["OPERATOR"]) || (t.before(at, 1, &["ON"]) && t.before(at, 2, &["DISTINCT"])))
+                }
+                Tok::Punct(']' | '.') => false,
                 Tok::Punct(_) => true,
-                Tok::Word { .. } => self.text.any(i - 1, BEFORE_A_VALUE) && !self.text.after_dot(i - 1),
+                Tok::Word { .. } => (self.text.any(i - 1, BEFORE_A_VALUE) && !self.text.after_dot(i - 1)) || self.infix(i - 1, first),
                 Tok::Other => false,
             }
+    }
+
+    /// Whether the word at `i` is an operator: it stands after a value.
+    fn infix(&self, i: usize, first: usize) -> bool {
+        let t = &self.text;
+        t.any(i, INFIX)
+            && i > first
+            && match &t.toks[i - 1] {
+                Tok::Punct(c) => matches!(c, ')' | ']'),
+                Tok::Word { .. } => !t.any(i - 1, BEFORE_A_VALUE) || t.after_dot(i - 1),
+                Tok::Other => true,
+            }
+    }
+
+    /// Whether the word at `i` is of the `FOR [NO KEY] UPDATE` or `FOR [KEY]
+    /// SHARE` of a query, and not the length in `substring(a FROM 1 FOR key)`.
+    fn locks(&self, i: usize, first: usize) -> bool {
+        let t = &self.text;
+        let mut at = i;
+        while at > first && !t.any(at, &["FOR"]) && t.any(at, &["NO", "KEY", "UPDATE", "SHARE"]) {
+            at -= 1;
+        }
+        let within = t.within[i];
+        at < i && t.any(at, &["FOR"]) && begins_clause(&t.toks, at) && (within..at).any(|s| t.within[s] == within && t.any(s, &["SELECT"]))
     }
 
     /// Whether the word at `i`, in an argument that begins at `first`, is one
@@ -849,9 +881,14 @@ impl<'a> Scope<'a> {
         }
         let next = |words: &[&str]| t.any(i + 1, words);
         let prev = |words: &[&str]| i > first && t.any(i - 1, words);
-        (t.any(i, &["DOUBLE"]) && next(&["PRECISION"]))
+        // (Where a value is due such a word is one of the language only when
+        // what is after it makes it so: `double precision` is a column and
+        // its label, too.)
+        let framed = i > first && t.any(i - 1, &["ROWS", "RANGE", "GROUPS", "BETWEEN", "AND", "EXCLUDE"]);
+        self.locks(i, first)
+            || (t.any(i, &["DOUBLE"]) && next(&["PRECISION"]) && t.string(i + 2))
             || (t.any(i, &["PRECISION"]) && prev(&["DOUBLE"]))
-            || (t.any(i, &["CHARACTER", "CHAR", "BIT"]) && next(&["VARYING"]))
+            || (t.any(i, &["CHARACTER", "CHAR", "BIT"]) && next(&["VARYING"]) && (t.string(i + 2) || t.punct(i + 2, '(')))
             || (t.any(i, &["VARYING"]) && prev(&["CHARACTER", "CHAR", "BIT"]))
             || (t.any(i, &["TIMESTAMP", "TIME"]) && next(&["WITH", "WITHOUT"]) && t.any(i + 2, &["TIME"]))
             || (t.any(i, &["WITHOUT"]) && next(&["TIME"]))
@@ -862,26 +899,29 @@ impl<'a> Scope<'a> {
             || (t.any(i, UNITS) && ((i > first && t.string(i - 1)) || (prev(&["TO"]) && i > first + 1 && t.any(i - 2, UNITS))))
             || (next(&["FROM"]) && i > first + 1 && t.punct(i - 1, '(') && t.any(i - 2, &["EXTRACT"]))
             || (t.any(i, &["ESCAPE", "DIV", "MOD", "XOR", "REGEXP", "RLIKE", "UESCAPE"]) && !due)
-            || (t.any(i, &["NULLS"]) && next(&["FIRST", "LAST"]))
+            || (t.any(i, &["NULLS"]) && !due && next(&["FIRST", "LAST"]))
             || (t.any(i, &["FIRST", "LAST"]) && prev(&["NULLS"]))
             || (t.any(i, &["FIRST", "NEXT"]) && prev(&["FETCH"]))
             || (t.any(i, &["ROW", "ROWS"]) && !due && next(&["ONLY", "WITH"]))
             || (t.any(i, &["TIES"]) && prev(&["WITH", "EXCLUDE"]))
-            || (t.any(i, &["PARTITION"]) && next(&["BY"]))
+            || (t.any(i, &["PARTITION"]) && next(&["BY"]) && (!due || (i > first && t.punct(i - 1, '('))))
             || (t.any(i, &["BY"]) && prev(&["PARTITION", "ORDER", "GROUP"]))
             || (t.any(i, &["ROWS", "RANGE", "GROUPS"]) && !due && (next(&["BETWEEN", "UNBOUNDED", "CURRENT"]) || t.toks.get(i + 1) == Some(&Tok::Other)))
-            || (t.any(i, &["UNBOUNDED"]) && next(&["PRECEDING", "FOLLOWING"]))
+            || (t.any(i, &["UNBOUNDED"]) && framed && next(&["PRECEDING", "FOLLOWING"]))
             || (t.any(i, &["PRECEDING", "FOLLOWING"]) && !due)
-            || (t.any(i, &["CURRENT"]) && next(&["ROW"]))
+            || (t.any(i, &["CURRENT"]) && framed && next(&["ROW"]))
             || (t.any(i, &["ROW"]) && prev(&["CURRENT"]))
-            || (t.any(i, &["EXCLUDE"]) && next(&["NO", "CURRENT", "GROUP", "TIES"]))
-            || (t.any(i, &["NO"]) && prev(&["EXCLUDE", "FOR"]))
+            || (t.any(i, &["EXCLUDE"]) && !due && next(&["NO", "CURRENT", "GROUP", "TIES"]))
+            || (t.any(i, &["NO"]) && prev(&["EXCLUDE"]))
             || (t.any(i, &["OTHERS"]) && prev(&["NO"]))
             || (t.any(i, &["WITHIN"]) && next(&["GROUP"]))
             || (t.any(i, &["RECURSIVE", "ORDINALITY"]) && prev(&["WITH"]))
             || (t.any(i, &["UNKNOWN", "JSON", "DOCUMENT", "NORMALIZED"]) && (prev(&["IS"]) || (prev(&["NOT"]) && i > first + 1 && t.any(i - 2, &["IS"]))))
             || (t.any(i, &["VALUE", "SCALAR", "OBJECT"]) && prev(&["JSON"]))
-            || (t.any(i, &["KEY", "UPDATE", "SHARE"]) && prev(&["NO", "FOR", "KEY"]))
+            // `FOR UPDATE OF m`, `OVER w`, `WINDOW w AS (…)`: a name.
+            || (prev(&["OF"]) && i > first + 1 && self.locks(i - 2, first))
+            || (prev(&["OVER"]) && i > first + 1 && t.punct(i - 2, ')'))
+            || (prev(&["WINDOW"]) && next(&["AS"]))
             || (t.any(i, &["SKIP", "NOWAIT"]) && !due)
             || (t.any(i, &["LOCKED"]) && prev(&["SKIP"]))
     }
@@ -1173,7 +1213,31 @@ mod tests {
             "other" => columns(&["id", "w"]),
             "seen" => columns(&["id", "shown"]),
             "cfg" => columns(&["key", "value", "n"]),
+            "words" => columns(&["id", "name", "key", "share", "update", "no", "double", "nulls", "current", "unbounded"]),
             _ => None,
+        }
+    }
+
+    /// A word of the language is a column's name too, where a value is due.
+    #[test]
+    fn a_column_called_as_a_word_of_the_language_is_a_column() {
+        let body = "SELECT name FROM words WHERE id = NULL";
+        for arg in [
+            "substring('abc' FROM 1 FOR key)",
+            "substring('abc' FROM 1 FOR share)",
+            "substring('abc' FROM 1 FOR update)",
+            "substring('abc' FROM 1 FOR no)",
+            "(SELECT substring(v FROM 1 FOR key) FROM mine)",
+            "(SELECT double precision)",
+            "(SELECT nulls first)",
+            "(SELECT current row)",
+            "(SELECT unbounded preceding)",
+            "(SELECT v DIV key FROM mine)",
+            "(SELECT 1 OPERATOR(+) key)",
+            "(SELECT DISTINCT ON (v) key FROM mine)",
+        ] {
+            let got = bound(&format!("SELECT f({arg})"), body);
+            assert_eq!(got.err().map(|e| e.0), Some("42703"), "{arg}");
         }
     }
 
@@ -1338,6 +1402,11 @@ mod tests {
             "DATE '2024-01-01' + INTERVAL '1' DAY",
             "timestamp with time zone '2024-01-01'",
             "extract(year FROM now())",
+            "double precision '1' + character varying '2'",
+            "(SELECT v FROM mine FOR NO KEY UPDATE SKIP LOCKED)",
+            "(SELECT v FROM mine FOR KEY SHARE)",
+            "(SELECT v FROM mine FOR UPDATE NOWAIT)",
+            "(SELECT sum(1) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) FROM mine)",
             "substring('abc' FROM 1 FOR 2)",
             "trim(BOTH ' ' FROM 'a')",
             "1 IS NOT DISTINCT FROM 2",
