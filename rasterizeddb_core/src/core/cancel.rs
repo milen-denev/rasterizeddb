@@ -108,6 +108,9 @@ pub struct StatementCancel {
     /// the statement makes; `0`, the default, is no bound (PostgreSQL's
     /// meaning, never "fail at once").
     lock_timeout_ms: u64,
+    /// The levels a recursive CTE of the statement may fill
+    /// (`cte::RECURSION_PARAMETER`); `None` is no limit of the session's.
+    recursion_levels: Option<u32>,
     /// Set for an autocommit statement of a session that may hold advisory
     /// locks: told the statement's owner when it begins ([`note_owner`]).
     owner_cell: Option<OwnerCell>,
@@ -286,6 +289,7 @@ impl StatementCancel {
             when_left: WhenLeft::Ends,
             left_at: AtomicU64::new(0),
             lock_timeout_ms: 0,
+            recursion_levels: None,
             owner_cell: None,
             acts_for: AtomicU64::new(crate::core::mvcc::transaction::NO_TX),
             held_reply: None,
@@ -485,6 +489,12 @@ impl StatementCancel {
     /// (milliseconds; `0` is no bound).
     pub fn with_lock_timeout(mut self, ms: u64) -> Self {
         self.lock_timeout_ms = ms;
+        self
+    }
+
+    /// Bounds this statement's recursive CTEs, those of a view it reads too.
+    pub(crate) fn with_recursion_levels(mut self, levels: Option<u32>) -> Self {
+        self.recursion_levels = levels;
         self
     }
 
@@ -1413,6 +1423,12 @@ pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
         .unwrap_or(crate::core::mvcc::table_locks::LockTimeout::Unbounded)
 }
 
+/// The levels a recursive CTE of the current statement may fill; `None` for
+/// no limit of its session's.
+pub(crate) fn recursion_levels() -> Option<u32> {
+    STATEMENT_CANCEL.try_with(|c| c.recursion_levels).ok().flatten()
+}
+
 // ------------------------------------------------------------ CancelRequest
 
 /// One connection's cancellation target: the secret key it was handed in
@@ -1482,9 +1498,10 @@ pub struct SessionCancel {
     /// The session's zone, and whether it is a MySQL or SQL Server client's
     /// (`statement_clock::front_end`), and may sum a boolean
     /// (`aggregate::booleans_are_numbers`): what its statements' parts on the
-    /// other shards are read by.
+    /// other shards are read by. And how deep they may recurse
+    /// (`cte::RECURSION_PARAMETER`).
     #[cfg(feature = "sharding")]
-    pub read_by: std::sync::Mutex<(crate::core::session_zone::SessionZone, bool, bool)>,
+    pub read_by: std::sync::Mutex<(crate::core::session_zone::SessionZone, bool, bool, Option<u32>)>,
     /// What the session has to tell its gateway, sent with its next answer
     /// (`pgwire::gateway_report`); `None` for one whose gateway did not ask.
     #[cfg(feature = "sharding")]

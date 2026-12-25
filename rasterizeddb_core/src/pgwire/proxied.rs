@@ -337,6 +337,18 @@ pub(crate) fn peer_watch_of(fd: std::os::fd::BorrowedFd<'_>) -> Option<StdArc<Pe
         .map(|copy| StdArc::new(PeerWatch::new(copy)))
 }
 
+/// `cte::RECURSION_PARAMETER` of the sessions of a front end's `port`, until
+/// one asks for another: SQL Server's `MAXRECURSION` of 100, which counts
+/// from 0, and MySQL's `cte_max_recursion_depth` of 1000, which counts from
+/// 1. None for a PostgreSQL client's.
+pub(crate) fn recursion_default(port: Option<&str>) -> Option<u32> {
+    match port {
+        Some("tds") => Some(101),
+        Some("mysql") => Some(1000),
+        _ => None,
+    }
+}
+
 /// Runs the session on the server end of the pipe until the client end is
 /// closed or the session ends itself (an idle timeout, shutdown).
 #[allow(clippy::too_many_arguments)]
@@ -404,13 +416,15 @@ where
     // end reads the same sequence, so the bridge's startup has one shape.
     send_auth_ok(&mut conn).await?;
     let parameters = with_role_settings(&database, &login.user, &parameters).await.into_owned();
+    let mut login_settings = startup_login_settings(&parameters);
+    login_settings.recursion_levels = recursion_default(port).or(login_settings.recursion_levels);
     let startup = (
         startup_statement_timeout(&parameters),
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
-        startup_login_settings(&parameters),
+        login_settings,
     );
     // A gateway that knows of them asks for the session's reports.
     #[cfg(feature = "sharding")]
@@ -710,6 +724,10 @@ pub(crate) struct PgBridge {
     doing: Option<String>,
     /// On a front-end node: held for the life of the bridge.
     remote: Option<Remote>,
+    /// The `cte::RECURSION_PARAMETER` the session is known to have; `None`
+    /// when that is not known ([`Self::limit_recursion`]).
+    #[cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire")), allow(dead_code))]
+    recursion_levels: Option<u32>,
 }
 
 /// Writes `bytes` to a front end's client. With `limit`, one that reads
@@ -843,6 +861,7 @@ impl PgBridge {
             end: end.clone(),
             doing: None,
             remote: None,
+            recursion_levels: recursion_default(port),
         };
         loop {
             let frame = bridge.next().await.map_err(OpenRefused::Io)?;
@@ -1403,6 +1422,7 @@ impl PgBridge {
             end: None,
             doing: None,
             remote: None,
+            recursion_levels: None,
         };
         // StartupMessage: protocol 3.0, user, database.
         let mut startup = 196608i32.to_be_bytes().to_vec();
@@ -1478,8 +1498,9 @@ impl PgBridge {
 
     /// On a front-end node: tells the session on the cluster, which no
     /// task-local of this node reaches, that it is a MySQL or SQL Server
-    /// client's, and of a MySQL client's that it may sum a boolean
-    /// ([`BridgeOptions::lenient_booleans`]).
+    /// client's, of a MySQL client's that it may sum a boolean
+    /// ([`BridgeOptions::lenient_booleans`]), and how deep its statements
+    /// may recurse ([`recursion_default`]).
     /// Again after a `RESET ALL`, which takes it back. A cluster of
     /// an older release keeps a parameter it does not know, and reads it
     /// nowhere. Nothing for a session of this server's own.
@@ -1488,12 +1509,61 @@ impl PgBridge {
             return Ok(());
         };
         let booleans = (remote.port == Some("mysql")).then_some(crate::core::statement_clock::BOOLEANS_PARAMETER);
+        let levels = recursion_default(remote.port);
         let both = [crate::core::rql::assignment::IMPLICIT_PARAMETER, crate::core::statement_clock::FRONT_END_PARAMETER];
         for parameter in both.into_iter().chain(booleans) {
             self.query(&format!("SET {parameter} = on"));
             while self.next().await?.tag != b'Z' {}
         }
+        if let Some(levels) = levels {
+            self.tell_recursion(levels).await?;
+        }
         Ok(())
+    }
+
+    /// Gives the session `levels` as its `cte::RECURSION_PARAMETER`. The
+    /// error when it was not taken, which leaves it not known.
+    async fn tell_recursion(&mut self, levels: u32) -> io::Result<Option<PgNotice>> {
+        self.recursion_levels = None;
+        self.query(&format!("SET {} = {levels}", crate::core::rql::cte::RECURSION_PARAMETER));
+        let mut refused = None;
+        loop {
+            let frame = self.next().await?;
+            match frame.tag {
+                b'E' if refused.is_none() => refused = Some(PgNotice::parse(frame.body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if refused.is_none() {
+            self.recursion_levels = Some(levels);
+        }
+        Ok(refused)
+    }
+
+    /// Before a statement of the client's: its recursive CTEs, and those of
+    /// the views it reads, may fill `levels` levels. Says nothing to a
+    /// session that has it so: one statement's own number is undone by the
+    /// next that has none, and most sessions never hear of it. An older
+    /// cluster takes it and stops nothing.
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) async fn limit_recursion(&mut self, levels: u32) -> Result<(), PgNotice> {
+        if self.recursion_levels == Some(levels) {
+            return Ok(());
+        }
+        match Box::pin(self.tell_recursion(levels)).await {
+            Ok(None) => Ok(()),
+            Ok(Some(refused)) => Err(refused),
+            Err(e) => Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() }),
+        }
+    }
+
+    /// The front end ran a `RESET ALL`, which `done` says went through: a
+    /// session of this server's own is as it started again. Before
+    /// [`Self::tell_the_cluster`].
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) fn settings_reset(&mut self, done: bool, port: &str) {
+        self.recursion_levels = recursion_default(Some(port)).filter(|_| done && self.remote.is_none());
     }
 
     /// Whether a transaction block is open (or failed and not yet closed).
@@ -1767,6 +1837,8 @@ mod reading_tests {
         cell(&mut bridge, "CREATE TABLE lb (id INT, active BOOLEAN)").await.unwrap();
         cell(&mut bridge, "INSERT INTO lb VALUES (1, true), (2, true), (3, false)").await.unwrap();
         const ACTIVE: &str = "SELECT sum(active) FROM lb";
+        const LEVELS: &str = "SHOW rdb.recursion_levels";
+        assert_eq!(cell(&mut bridge, LEVELS).await.as_deref(), Ok("1000"));
         assert_eq!(cell(&mut bridge, ACTIVE).await.as_deref(), Ok("2"));
         #[cfg(feature = "sharding")]
         {
@@ -1778,6 +1850,7 @@ mod reading_tests {
         assert_eq!(cell(&mut bridge, COMPACT).await.as_deref(), Ok("10:00:00"));
         assert!(cell(&mut bridge, ACTIVE).await.is_err());
         bridge.tell_the_cluster().await.unwrap();
+        assert_eq!(cell(&mut bridge, LEVELS).await.as_deref(), Ok("1000"));
         assert_eq!(cell(&mut bridge, ACTIVE).await.as_deref(), Ok("2"));
         assert!(cell(&mut bridge, COMPACT).await.is_err(), "and again after a reset");
         assert_eq!(cell(&mut bridge, "SHOW rdb.implicit_assignment").await.as_deref(), Ok("on"));
@@ -1786,6 +1859,19 @@ mod reading_tests {
         let mut bridge = PgBridge::open_remote(&gateway, schema, "app", root(), Some("tds")).await.unwrap();
         assert!(cell(&mut bridge, COMPACT).await.is_err());
         assert!(cell(&mut bridge, ACTIVE).await.is_err());
+        // How deep it may recurse is told there too: SQL Server's default,
+        // then a statement's own, which the next one's takes back.
+        let deep = |last: u32| format!("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {last}) SELECT count(*) FROM c");
+        assert_eq!(cell(&mut bridge, &deep(101)).await.as_deref(), Ok("101"));
+        let stopped = cell(&mut bridge, &deep(102)).await.unwrap_err();
+        assert_eq!(crate::core::rql::cte::recursion_stopped_after(&stopped), Some(101), "{stopped}");
+        #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+        {
+            bridge.limit_recursion(150).await.unwrap();
+            assert_eq!(cell(&mut bridge, &deep(102)).await.as_deref(), Ok("102"));
+            bridge.limit_recursion(101).await.unwrap();
+            assert!(cell(&mut bridge, &deep(102)).await.is_err());
+        }
         bridge.terminate().await;
     }
 

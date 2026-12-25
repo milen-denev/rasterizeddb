@@ -5661,9 +5661,141 @@ async fn tiberius_insert_select_over_computed_rows() {
     let got: i32 = pg.query_one("SELECT a FROM gs_row", &[]).await.unwrap().get(0);
     assert_eq!(got, 7);
     let e = batch(&mut c, &format!("{own} INSERT INTO gs_row SELECT i FROM n OPTION (MAXRECURSION 2)")).await.unwrap_err();
-    assert_eq!(number(&e), Some(40000), "{e}");
+    assert_eq!(number(&e), Some(530), "{e}");
     let e = batch(&mut c, "INSERT INTO gs_row SELECT nosuch FROM GENERATE_SERIES(1, 3)").await.unwrap_err();
     assert_eq!(number(&e), Some(207), "{e}");
+}
+
+/// A recursive CTE ends after 100 levels past its anchor, or after its
+/// statement's MAXRECURSION, with 530; the next statement has its own limit
+/// again, and a PostgreSQL client none. Mutations: the option kept for the
+/// session, the view's recursion not counted, the anchor counted as a level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_recursion_stops_at_its_limit() {
+    let s = start();
+    let pg = postgres(&s).await;
+    pg.batch_execute("CREATE TABLE rec_row (a INT); CREATE TABLE rec_col (a INT) USING column_only").await.unwrap();
+    let mut c = connect(&s).await;
+    // A series to `n` is `n - 1` levels past its anchor.
+    let to = |n: u32| format!("WITH c AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {n})");
+    for (n, option, stops) in [
+        (101, "", None),
+        (102, "", Some(100)),
+        (4, " OPTION (MAXRECURSION 3)", None),
+        (5, " OPTION (MAXRECURSION 3)", Some(3)),
+        // Nothing of the last one's is left.
+        (101, "", None),
+        (300, " OPTION (MAXDOP 1, MAXRECURSION 299)", None),
+        (102, "", Some(100)),
+        (300, " OPTION (MAXRECURSION 0)", None),
+        (102, " OPTION (MAXDOP 1)", Some(100)),
+    ] {
+        let sql = format!("{} SELECT COUNT(*) FROM c{option}", to(n));
+        match (batch(&mut c, &sql).await, stops) {
+            (Ok(rows), None) => assert_eq!(int(&rows[0]), [n as i32], "{sql}"),
+            (Err(e), Some(max)) => {
+                assert_eq!(number(&e), Some(530), "{sql}: {e}");
+                let said = format!("The maximum recursion {max} has been exhausted before statement completion.");
+                assert!(e.to_string().contains(&said), "{sql}: {e}");
+            }
+            (got, _) => panic!("{sql}: {:?}", got.map(|r| r.len())),
+        }
+    }
+    let e = batch(&mut c, "SELECT 1 OPTION (MAXRECURSION 32768)").await.unwrap_err();
+    assert_eq!(number(&e), Some(310), "{e}");
+
+    // The limit of a view's recursion is that of the statement reading it.
+    batch(&mut c, &format!("CREATE VIEW rec_view AS {} SELECT i FROM c", to(150))).await.unwrap();
+    let e = batch(&mut c, &format!("CREATE VIEW rec_no AS {} SELECT i FROM c OPTION (MAXRECURSION 0)", to(150))).await.unwrap_err();
+    assert_eq!(number(&e), Some(156), "{e}");
+    let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+    let rows = batch(&mut c, "SELECT COUNT(*) FROM rec_view OPTION (MAXRECURSION 149)").await.unwrap();
+    assert_eq!(int(&rows[0]), [150]);
+
+    // A write that is stopped writes nothing, in a transaction or not.
+    for table in ["rec_row", "rec_col"] {
+        batch(&mut c, &format!("INSERT INTO {table} VALUES (1), (2)")).await.unwrap();
+        for sql in [
+            format!("{} INSERT INTO {table} SELECT i FROM c", to(102)),
+            format!("INSERT INTO {table} SELECT i FROM rec_view OPTION (MAXRECURSION 20)"),
+            format!("UPDATE {table} SET a = a + 10 WHERE a IN (SELECT i FROM rec_view)"),
+            format!("DELETE FROM {table} WHERE a IN (SELECT i FROM rec_view)"),
+        ] {
+            let e = batch(&mut c, &sql).await.unwrap_err();
+            assert_eq!(number(&e), Some(530), "{sql}: {e}");
+            let e = batch(&mut c, &format!("BEGIN TRAN; {sql}")).await.unwrap_err();
+            assert_eq!(number(&e), Some(530), "{sql}: {e}");
+            batch(&mut c, "IF @@TRANCOUNT > 0 ROLLBACK").await.unwrap();
+            let got = pg.query_one(&format!("SELECT count(*), sum(a) FROM {table}"), &[]).await.unwrap();
+            assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (2, 3), "{sql}");
+        }
+        // The rollback of a transaction does not bring its option back.
+        batch(&mut c, "BEGIN TRAN; SELECT COUNT(*) FROM rec_view OPTION (MAXRECURSION 0); ROLLBACK").await.unwrap();
+        let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
+        assert_eq!(number(&e), Some(530), "{e}");
+    }
+    let merge = "MERGE INTO rec_row AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
+                 WHEN MATCHED THEN UPDATE SET a = t.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.i)";
+    let e = batch(&mut c, &format!("{merge};")).await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+    let count = "SELECT count(*) FROM rec_row";
+    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 2);
+    batch(&mut c, &format!("{merge} OPTION (MAXRECURSION 149);")).await.unwrap();
+    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 150);
+    let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+
+    let own = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 1200) SELECT count(*) FROM c";
+    assert_eq!(pg.query_one(own, &[]).await.unwrap().get::<_, i64>(0), 1200);
+}
+
+/// A query's columns are told however deep it recurses, as SQL Server runs
+/// nothing for them. Mutations: a view's columns read under the last
+/// statement's limit were listed as nvarchar; described, the query was 530;
+/// the limit left off for the statement after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_recursions_columns_are_told_past_its_limit() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let view = |name: &str, n: u32| {
+        format!("CREATE VIEW {name} AS WITH c AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {n}) SELECT i FROM c")
+    };
+    batch(&mut c, &view("rec_deep", 150)).await.unwrap();
+    batch(&mut c, &view("rec_low", 5)).await.unwrap();
+    let listed = [
+        "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ('rec_deep', 'rec_low')",
+        "SELECT TYPE_NAME(c.system_type_id) FROM sys.columns c \
+         WHERE c.object_id IN (OBJECT_ID('dbo.rec_deep'), OBJECT_ID('dbo.rec_low'))",
+    ];
+    let int = || Some("int".to_string());
+    for sql in listed {
+        for before in ["SELECT 1", "SELECT 1 OPTION (MAXRECURSION 3)"] {
+            batch(&mut c, before).await.unwrap();
+            let r = batch(&mut c, sql).await.unwrap();
+            assert_eq!(texts(&r[0]), [int(), int()], "{before}; {sql}");
+            // In a transaction each read has a savepoint of its own.
+            let r = batch(&mut c, &format!("BEGIN TRAN; {before}; {sql}; COMMIT")).await.unwrap();
+            assert_eq!(texts(r.iter().rfind(|rows| !rows.is_empty()).unwrap()), [int(), int()], "{before}; {sql}");
+            let e = batch(&mut c, "SELECT COUNT(*) FROM rec_deep").await.unwrap_err();
+            assert_eq!(number(&e), Some(530), "{e}");
+        }
+    }
+    // Read again within a batch, before the statement that recurses.
+    let sql = format!("CREATE TABLE rec_after (a INT); {}; SELECT COUNT(*) FROM rec_deep", listed[0]);
+    let e = batch(&mut c, &sql).await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+
+    let r = batch(&mut c, "EXEC sp_describe_first_result_set N'SELECT i FROM rec_deep'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>("name"), Some("i"));
+    assert_eq!(r[0][0].get::<&str, _>("system_type_name"), Some("int"));
+    let r = batch(&mut c, "SET FMTONLY ON; SELECT i FROM rec_deep; SET FMTONLY OFF").await.unwrap();
+    assert_eq!(r.iter().map(|rows| rows.len()).sum::<usize>(), 0);
+    let e = batch(&mut c, "SELECT COUNT(*) FROM rec_deep").await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+    // An option that is none is refused there too.
+    let e = batch(&mut c, "EXEC sp_describe_first_result_set N'SELECT i FROM rec_deep OPTION (MAXRECURSION 32768)'").await.unwrap_err();
+    assert_eq!(number(&e), Some(310), "{e}");
 }
 
 /// What drivers and tools SET at connect is taken; a name that is no option

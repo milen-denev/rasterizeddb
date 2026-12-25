@@ -224,6 +224,14 @@ recursive CTE, and the engine's own `generate_series(1, 3) g` and `unnest(…)`.
 `'x' || g` is `OR` unless `sql_mode` has `PIPES_AS_CONCAT`; a string there is
 error 1064, which names `CONCAT`.
 
+**Recursion.** A recursive CTE that goes past `cte_max_recursion_depth`
+iterations (1000 until it is set, the non-recursive part being the first) is
+error 3636 and its statement writes nothing. `SET [SESSION]
+cte_max_recursion_depth = n` changes that for the session, in the views it reads
+too. The engine's own end of 10,000 iterations stays above it. A recursive CTE
+is made whole before the query reads it, so an outer `LIMIT` does not stop one
+early. The hint `/*+ SET_VAR(cte_max_recursion_depth = n) */` is not read.
+
 **Deferred constraints.** MySQL checks every key in its own statement and has
 no `DEFERRABLE` or `INITIALLY DEFERRED`: on a `PRIMARY KEY`, `UNIQUE` or index
 of `CREATE TABLE`, `ALTER TABLE` or `CREATE INDEX` they are error 1064, and so
@@ -336,10 +344,30 @@ on a `PRIMARY KEY`, `UNIQUE` or index is error 102. After a foreign key's
 `INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's
 spelling, works where it is the query's only relation; `ORDER BY g` reads
 an output column named `g` before the relation's. A CTE that reads itself is recursive
-without a word for it. SQL Server's default stop after 100 levels (error 530) is
-not applied: a recursion runs to its end, and one past 10,000 levels is an
-error. `OPTION (MAXRECURSION n)` is accepted at 0 and from 100 on, where it
-does not change that limit, and refused from 1 to 99 (error 40000).
+without a word for it.
+
+**Recursion.** As in SQL Server, a recursive CTE that goes past 100 levels,
+its anchor being level 0, is error 530 and its statement writes nothing.
+`OPTION (MAXRECURSION n)` sets another number for its statement alone, from 1
+to 32767, and 0 for none; above that is error 310. The number is the
+statement's: it holds for the views it reads, and in the view itself `OPTION`
+is error 156. What only asks for a query's columns (`SET FMTONLY ON`,
+`sp_describe_first_result_set`, a view's in `sys.columns` and
+`INFORMATION_SCHEMA.COLUMNS`) is not held to it. Four things differ:
+
+- the engine ends every recursion past 10,000 levels with an error, also under
+  `MAXRECURSION 0` or a number above it;
+- a recursive CTE is made whole before the query reads it, so a `TOP` does not
+  stop one that goes on past the limit;
+- it is made whole to tell a query's columns too, where SQL Server runs
+  nothing: that takes its time, and one past the engine's 10,000 levels has no
+  description, and its view's columns are listed as `nvarchar`;
+- a front-end node in front of a cluster of 1.2.9 or older has no such limit
+  there, only the engine's: upgrade the shards first.
+
+The limit reaches the engine as the session parameter `rdb.recursion_levels`
+(levels with the anchor's, so 101 for `MAXRECURSION 100`). A PostgreSQL or
+native client has none unless it sets that.
 
 **Limits and plans.** `SET ROWCOUNT n` (JDBC's `setMaxRows`) ends every
 result set after `n` rows until `SET ROWCOUNT 0` or the pooled connection's

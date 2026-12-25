@@ -3020,3 +3020,36 @@ async fn mysql_deferred_keys_are_refused() {
     }
     assert!(!s.catalog.get("postgres").unwrap().table_names().iter().any(|t| t == "dk2"));
 }
+
+/// A recursive CTE ends after `cte_max_recursion_depth` iterations with
+/// 3636, 1000 until the session sets it; a PostgreSQL client's does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_recursion_stops_at_its_depth() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    let pg = postgres(&s).await;
+    let to = |n: u32| format!("WITH RECURSIVE c (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < {n}) SELECT i FROM c");
+    c.execute("CREATE TABLE rec_row (a INT)").await.unwrap();
+    let depth: i64 = sqlx::query_scalar("SELECT @@cte_max_recursion_depth").fetch_one(&mut c).await.unwrap();
+    assert_eq!(depth, 1000);
+    for (set, most) in [
+        (None, 1000),
+        (Some("SET SESSION cte_max_recursion_depth = 20"), 20),
+        (Some("SET cte_max_recursion_depth = 1100"), 1100),
+        (Some("SET cte_max_recursion_depth = DEFAULT"), 1000),
+    ] {
+        if let Some(set) = set {
+            c.execute(set).await.unwrap_or_else(|e| panic!("{set}: {e}"));
+        }
+        let rows = c.fetch_all(sqlx::AssertSqlSafe(to(most))).await.unwrap_or_else(|e| panic!("{set:?}: {e}"));
+        assert_eq!(rows.len(), most as usize, "{set:?}");
+        let e = c.execute(sqlx::AssertSqlSafe(format!("INSERT INTO rec_row {}", to(most + 1)))).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(3636), "{set:?}: {e}");
+        assert!(e.to_string().contains(&format!("aborted after {} iterations", most + 1)), "{e}");
+    }
+    let e = c.execute("SET cte_max_recursion_depth = 'deep'").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1231), "{e}");
+    let n: i64 = pg.query_one("SELECT count(*) FROM rec_row", &[]).await.unwrap().get(0);
+    assert_eq!(n, 0, "a statement that was stopped wrote nothing");
+    assert_eq!(pg.query(&to(1200), &[]).await.unwrap().len(), 1200);
+}

@@ -1613,7 +1613,8 @@ impl NativeSession {
             || has("default_table_access_method")
             || has("hnsw.ef_search")
             || has(crate::core::rql::assignment::IMPLICIT_PARAMETER)
-            || has(crate::core::statement_clock::FRONT_END_PARAMETER);
+            || has(crate::core::statement_clock::FRONT_END_PARAMETER)
+            || has(crate::core::rql::cte::RECURSION_PARAMETER);
         if held {
             return Lasts::Held;
         }

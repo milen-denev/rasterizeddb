@@ -562,6 +562,15 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
     {
         return error;
     }
+    // ER_CTE_MAX_RECURSION_DEPTH: MySQL counts the iteration it stops.
+    if let Some(depth) = crate::core::rql::cte::recursion_stopped_after(&notice.message) {
+        let message = format!(
+            "Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value. (SQLSTATE {})",
+            u64::from(depth) + 1,
+            notice.code
+        );
+        return MyError::new(3636, "HY000", message);
+    }
     let (code, state): (u16, &'static str) = match notice.code.as_str() {
         "23505" => (1062, "23000"),
         "23502" => (1048, "23000"),
@@ -635,6 +644,19 @@ mod tests {
             assert_eq!(of(full.message()), (1461, "42000"), "{full:?}");
         }
         assert_eq!(of("another limit is reached").0, 1105);
+    }
+
+    /// MySQL's 3636 counts the iteration it stops, one past the depth.
+    #[test]
+    fn a_recursion_past_its_depth_is_3636() {
+        let notice = PgNotice {
+            code: "54000".into(),
+            message: "recursion stopped by rdb.recursion_levels after 1000 levels: the WITH clause 'c' has rows past them".into(),
+            ..PgNotice::default()
+        };
+        let e = error_from_engine(&notice);
+        assert_eq!((e.code, e.state), (3636, "HY000"));
+        assert!(e.message.starts_with("Recursive query aborted after 1001 iterations. "), "{}", e.message);
     }
 
     #[test]

@@ -3388,6 +3388,26 @@ const RECURSIVE_ROW_LIMIT: usize = 10_000_000;
 /// loudly rather than running until the statement timeout.
 const RECURSIVE_ITERATION_LIMIT: usize = 10_000;
 
+/// The session parameter that says how many levels a recursive CTE may fill
+/// with rows, its non-recursive term's the first of them. Unset it is
+/// [`RECURSIVE_ITERATION_LIMIT`] alone that ends one, and past that it still
+/// does. The SQL Server front end sets it (`MAXRECURSION n` is n + 1 levels)
+/// and the MySQL one (`cte_max_recursion_depth`, as many): a setting, for
+/// their sessions may run behind a gateway (`proxied::PgBridge`).
+pub(crate) const RECURSION_PARAMETER: &str = "rdb.recursion_levels";
+
+/// What the error of a recursion that went past [`RECURSION_PARAMETER`]
+/// says before the number: `sqlstate_for` and the front ends know it by this.
+pub(crate) const RECURSION_STOPPED: &str = "recursion stopped by rdb.recursion_levels after ";
+
+/// The levels after which the error `message` says a recursion was stopped;
+/// `None` for any other error.
+#[cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire")), allow(dead_code))]
+pub(crate) fn recursion_stopped_after(message: &str) -> Option<u32> {
+    let rest = &message[message.find(RECURSION_STOPPED)? + RECURSION_STOPPED.len()..];
+    rest[..rest.bytes().take_while(u8::is_ascii_digit).count()].parse().ok()
+}
+
 /// A recursive definition, `non_recursive UNION [ALL] recursive`, as
 /// PostgreSQL evaluates it: the non-recursive term once into the result,
 /// then the recursive term over a working table holding the rows the last
@@ -3475,6 +3495,15 @@ async fn materialize_recursive(
     create_temporary(&create(&result), database, tx).await.map_err(|e| crate::core::notice::within(&format!("could not materialise {subject}"), &e))?;
     temps.push(result.clone());
     let mut working = keep(anchor_rows)?;
+    // Asked once `filled` levels have rows.
+    let allowed = crate::core::cancel::recursion_levels();
+    let stopped = |filled: usize| match allowed {
+        Some(levels) if filled > levels as usize => Err(format!("{RECURSION_STOPPED}{levels} levels: {subject} has rows past them")),
+        _ => Ok(()),
+    };
+    if !working.is_empty() {
+        stopped(1)?;
+    }
     let mut total = working.len();
     // The rows of the step, their literals and the statement made of them,
     // and without ALL every earlier row's literals too.
@@ -3531,6 +3560,7 @@ async fn materialize_recursive(
         if working.is_empty() {
             break;
         }
+        stopped(iteration + 1)?;
         total += working.len();
         let step = step_bytes(&working);
         seen_bytes += if all { 0 } else { step };
@@ -4908,6 +4938,46 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("{temps:?} were left");
+    }
+
+    /// The levels counted are those with rows, the first the non-recursive
+    /// term's. Mutation: counted from the iteration that found none, a series
+    /// that just fits was stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recursion_fills_the_levels_it_may_and_no_more() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let tx = crate::core::mvcc::transaction::FROZEN_TX;
+        // A series to `last` has as many levels.
+        for (last, levels, stops) in [
+            (5, None, false),
+            (5, Some(5), false),
+            (6, Some(5), true),
+            (1, Some(1), false),
+            (2, Some(1), true),
+            (1, Some(0), true),
+            (5, Some(u32::MAX), false),
+        ] {
+            let sql = format!("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {last}) SELECT n FROM c");
+            let statement = std::sync::Arc::new(StatementCancel::new(None).with_recursion_levels(levels));
+            let error = STATEMENT_CANCEL
+                .scope(statement, async {
+                    match Box::pin(materialize(&sql, &db, tx)).await {
+                        Ok(made) => {
+                            drop_temps(&db, &made.expect("a CTE").temps, tx).await;
+                            None
+                        }
+                        Err(e) => Some(e),
+                    }
+                })
+                .await;
+            assert_eq!(error.is_some(), stops, "{last} in {levels:?}: {error:?}");
+            if let Some(e) = error {
+                assert_eq!(recursion_stopped_after(&e), levels, "{e}");
+                assert_eq!(crate::pgwire::sqlstate_for(&e), "54000", "{e}");
+            }
+        }
+        assert_eq!(recursion_stopped_after("the WITH clause 'c' recursed more than 10000 times"), None);
     }
 
     /// An alias without `AS` names the item; an expression's last keyword
