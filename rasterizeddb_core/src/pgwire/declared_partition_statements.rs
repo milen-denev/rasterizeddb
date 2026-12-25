@@ -1498,6 +1498,16 @@ where
     let refusal = refusal.or_else(|| {
         matches!(ddl, ParentDdl::Truncate { only: true, .. }).then(|| refuse("42809", "cannot truncate only a partitioned table"))
     });
+    // And a column dropped is dropped of all of them.
+    let refusal = refusal.or_else(|| {
+        (matches!(ddl, ParentDdl::Alter { .. })
+            && !state.partition_internal
+            && !loaded.parent.partitions.is_empty()
+            && crate::core::rql::ddl_words::dropped_of_only(stmt)
+                .iter()
+                .any(|dropped| loaded.fields.iter().any(|field| field.name.eq_ignore_ascii_case(dropped))))
+        .then(|| refuse("42P16", "cannot drop column from only the partitioned table when partitions exist"))
+    });
     if let Some((code, message)) = refusal {
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);

@@ -132,6 +132,8 @@ mod table_lock_tests;
 mod ddl_lock_tests;
 #[cfg(test)]
 mod ddl_rewrite_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod ddl_words_tests;
 #[cfg(test)]
 mod temp_relation_tests;
 #[cfg(test)]
@@ -12117,6 +12119,12 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         }
     };
+    // Before any pass takes away the part of it that it reads.
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && let Some(message) = crate::core::rql::ddl_words::refusal(stmt)
+    {
+        return fail_statement(state, stream, "42601", &message).await;
+    }
     // Before any pass puts a function's body, or a query's value, in it.
     if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
         && let Some(refused) = crate::core::rql::declared_text::refusal(database, stmt)
@@ -24146,6 +24154,9 @@ where
             };
             if let Some(made) = state.sql_prepared.get_mut(&name).and_then(|prepared| prepared.made.as_mut()) {
                 made.runs += 1;
+            }
+            if let Some(message) = crate::core::rql::ddl_words::refusal(&text) {
+                return fail_statement(state, stream, "42601", &message).await;
             }
             // A gateway sees the `EXECUTE` alone, and takes it to its home shard.
             #[cfg(feature = "sharding")]

@@ -9212,6 +9212,10 @@ async fn process_native_request_plain(
         return Box::pin(native_index_checkpoint(&context.database, name)).await;
     }
 
+    if let Some(message) = crate::core::rql::ddl_words::refusal(&query) {
+        return error_response(&format!("{message} (SQLSTATE 42601)"));
+    }
+
     // What may not stand in an expression a table keeps, as on pgwire: by the
     // client's own text, before a function's body is put in it.
     let mut refused = crate::core::rql::declared_text::refusal(&context.database, &query);

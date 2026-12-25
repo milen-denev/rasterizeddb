@@ -448,6 +448,11 @@ pub(super) async fn run_client_statement(
     let sql = temporary.as_deref().unwrap_or(sql);
     // As of a statement the client sends (`execute_recorded`), by its code.
     use crate::core::rql::declared_text;
+    if let Some(message) = crate::core::rql::ddl_words::refusal(sql) {
+        state.statement_error = Some(message.clone());
+        state.statement_sqlstate = Some("42601".to_string());
+        return Ok(Err(message));
+    }
     let mut refused = declared_text::refusal(database, sql);
     if refused.is_none() && declared_text::is_index(sql) {
         refused = Box::pin(declared_text::changing_function(database, sql, state.current_tx())).await;
