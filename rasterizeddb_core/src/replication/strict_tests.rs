@@ -75,6 +75,44 @@ async fn a_strict_node_without_its_peers_refuses_writes_before_committing_them()
     assert!(super::ops_readiness_problem(&one).is_some(), "and /readyz says why");
 }
 
+/// A fresh strict node that reaches no peer makes its roles and starts; it
+/// stopped there (25006), so of a new strict cluster no node came up. Its
+/// clients' writes are refused as before, roles among them, and its first role
+/// is its own: no peer is sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_strict_node_makes_its_roles_and_still_refuses_its_clients() {
+    let one = isolated(true, SyncMode::Quorum(1)).await;
+    // Without an end to the wait for a peer, too.
+    one.replication
+        .update_config(|config| {
+            config.ack_timeout = Duration::ZERO;
+            Ok(())
+        })
+        .unwrap();
+    let auth = crate::native_auth::NativeAuthConfig {
+        method: crate::auth::AuthMethod::ScramSha256,
+        bootstrap_user: "root".to_string(),
+        bootstrap_password: Some("rootpw".to_string()),
+    };
+    let start = crate::native_auth::seed_roles(&one, &auth);
+    tokio::time::timeout(Duration::from_secs(20), start).await.expect("the start waited for a peer").expect("the roles are made");
+    assert!(crate::auth::lookup_role(&one, "root").await.is_some_and(|role| role.is_superuser));
+    let sent = one.replication.log().unwrap().read_after(1, 0, 1000, 1 << 20).unwrap().0;
+    assert!(
+        sent.iter().flat_map(|r| &r.statements).all(|s| !s.contains("SCRAM") && !s.contains(&format!("INTO {}", crate::auth::ROLE_TABLE))),
+        "a peer would be sent this node's own role: {sent:?}"
+    );
+
+    let sql = "INSERT INTO strict_t (id, v) VALUES (1, 'a')";
+    // Nor is one taken for being this node's alone.
+    let local = crate::replication::Replication::local_only(run(&one, sql)).await;
+    for response in [run(&one, sql).await, local] {
+        let message = String::from_utf8_lossy(&response[1..]).to_string();
+        assert!(response.first() == Some(&3) && message.contains("25006"), "{message}");
+    }
+    assert_eq!(count(&one).await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_strict_the_same_node_still_commits_and_counts_a_timeout() {
     let one = isolated(false, SyncMode::Quorum(1)).await;

@@ -279,6 +279,9 @@ tokio::task_local! {
     /// Set around work that is this node's own business: see
     /// [`Replication::local_only`].
     static LOCAL_ONLY: ();
+    /// Set around what the server writes for itself as it starts: see
+    /// [`Replication::at_start`].
+    static AT_START: ();
 }
 
 /// A node's replication state.
@@ -713,6 +716,10 @@ impl Replication {
     }
 
     pub fn set_active(&self, active: bool) {
+        if active {
+            // Its peers are to know of what a `setval` does.
+            crate::core::rql::sequence::others_count();
+        }
         self.active.store(active, Ordering::Relaxed);
         info!(
             "Replication {}",
@@ -1075,7 +1082,8 @@ impl Replication {
     ///
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
-    /// carries information, so it applies.
+    /// carries information, so it applies. So does one with a schema change,
+    /// which no later row stands for.
     ///
     /// The tie — two nodes committing at the same hybrid timestamp — is broken
     /// by node id, so both ends of a link reach the same verdict rather than
@@ -1093,6 +1101,9 @@ impl Replication {
                     stamp.hlc > record.commit_hlc
                         || (stamp.hlc == record.commit_hlc && stamp.node > record.origin)
                 }
+            })
+            && record.statements.iter().all(|statement| {
+                plain_row_write(statement) || crate::core::sql_scan::starts_with_keyword(statement.trim_start(), "TRUNCATE")
             })
     }
 
@@ -1112,6 +1123,22 @@ impl Replication {
     /// replication's capture skips it too.
     pub fn is_local_only() -> bool {
         LOCAL_ONLY.try_with(|_| ()).is_ok()
+    }
+
+    /// Runs `work`, the server's own writes before it serves anyone: its role
+    /// catalogue, its first role, and who owns what. No strict replication is
+    /// asked for them and no peer waited for: a fresh node has none yet, whose
+    /// own start may be waiting for this one, and it stopped at its first role
+    /// (25006). They are the same rows on every node, or its own alone
+    /// ([`Self::local_only`]). Never around what a client asks for, which is
+    /// why it is not the same as that one.
+    pub(crate) async fn at_start<F: std::future::Future>(work: F) -> F::Output {
+        AT_START.scope((), work).await
+    }
+
+    /// Whether the current task runs under [`Self::at_start`].
+    pub(crate) fn is_at_start() -> bool {
+        AT_START.try_with(|_| ()).is_ok()
     }
 
     /// A write statement succeeded inside `tx`.
@@ -1241,6 +1268,23 @@ impl Replication {
         for id in members {
             self.capture.remove(id);
         }
+    }
+
+    /// Forgets what `tx` ran after its record was made, which holds that
+    /// already.
+    pub(crate) fn forget_capture(&self, tx: TxId) {
+        if !self.nothing_captured() {
+            self.capture.remove(&tx);
+        }
+    }
+
+    /// The statements buffered under `tx` itself that are `wanted`.
+    pub(crate) fn captured(&self, tx: TxId, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.nothing_captured() {
+            return Vec::new();
+        }
+        let Some(capture) = self.capture.get(&tx) else { return Vec::new() };
+        capture.statements.iter().map(|(_, sql)| sql).filter(|sql| wanted(sql)).cloned().collect()
     }
 
     /// Turns `tx`'s buffer into a record and hands it straight to the peers:
@@ -1560,6 +1604,9 @@ impl Replication {
         let Some(seq) = self.release(root) else {
             return Ok(());
         };
+        if Self::is_at_start() {
+            return Ok(());
+        }
         self.wait_for_peers(seq).await
     }
 
@@ -1580,7 +1627,7 @@ impl Replication {
     /// driver's failover logic reads as "not a writable node".
     pub fn admit_write(&self) -> Result<(), String> {
         let config = self.config.load();
-        if !config.strict {
+        if !config.strict || Self::is_at_start() {
             return Ok(());
         }
         let peers = self.peers();
@@ -2238,6 +2285,25 @@ mod tests {
         };
 
         assert!(!replication.is_superseded(&record));
+    }
+
+    /// A block's `DROP TABLE` comes with its rows: dropped with them, the peer
+    /// kept the table.
+    #[test]
+    fn a_record_with_a_schema_change_is_never_superseded() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string()], 5_000, 1);
+        for (last, superseded) in [("DELETE FROM t", true), ("TRUNCATE t", true), ("DROP TABLE \"u\"", false)] {
+            let record = TxnRecord {
+                origin: 2,
+                seq: 1,
+                commit_hlc: 4_000,
+                flags: 0,
+                statements: vec!["UPDATE t SET x = 1".to_string(), last.to_string()],
+                tables: vec!["t".to_string()],
+            };
+            assert_eq!(replication.is_superseded(&record), superseded, "{last}");
+        }
     }
 
     #[test]

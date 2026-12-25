@@ -325,6 +325,40 @@ impl Database {
         save_in(&self.prepared_dir()?, all)
     }
 
+    /// Before block `tx` is prepared: its statements for the peers end with
+    /// what its PREPARE does to the session's temporary tables, those
+    /// (`emptied`) whose rows go with the transaction. Done here at once, that
+    /// is kept with them for the outcome, as the drops it holds are.
+    pub(crate) fn note_temporaries(&self, tx: TxId, emptied: &[String]) {
+        use crate::core::rql::views::quote_ident;
+        if !self.replication.is_active() {
+            return;
+        }
+        if !emptied.is_empty()
+            && let Some((_, written)) = self.replication.copy_capture(&self.members_of(tx))
+        {
+            for table in emptied.iter().filter(|t| written.contains(t)) {
+                self.replication.note_statement(tx, &format!("DELETE FROM {}", quote_ident(table)), Some(table));
+            }
+        }
+    }
+
+    /// The sessions' temporary tables that the statements kept for the peers
+    /// of prepared `tx` name.
+    fn temporaries_sent(&self, tx: TxId) -> Vec<String> {
+        let mut named = Vec::new();
+        let gathered = self.replication.copy_capture(&self.members_of(tx)).filter(|(statements, _)| !statements.is_empty());
+        let kept = || held::read(&self.prepared_dir().ok()?, tx).ok()??.statements;
+        if self.replication.is_active()
+            && let Some((statements, _)) = gathered.or_else(kept)
+        {
+            for sql in &statements {
+                crate::core::rql::temp_views::real_names(sql, &mut named);
+            }
+        }
+        named
+    }
+
     /// Prepares block transaction `tx` under global id `gid` (module docs).
     /// Answers the shard's clock (`shard::clock`), 0 where commits are not
     /// stamped.
@@ -704,6 +738,8 @@ impl Database {
         let mut logged = false;
         // Its record for the peers, let go once the commit is durable.
         let mut family = None;
+        // The temporary tables its peers have, or have now.
+        let mut named = self.temporaries_sent(tx);
         let running = || self.transactions.outcome(tx) == TxOutcome::InProgress;
         let committed = || in_set(&COMMITTED, |c| c.contains(&(self.id, tx)));
         if running() {
@@ -784,6 +820,12 @@ impl Database {
         // Its locks, whichever session or run took them: they are held by
         // the transaction's id. After the outcome is durable, as a block's.
         self.release_prepared(tx);
+        // Those whose session dropped them, or ended, before the outcome: the
+        // peers were told then, and had them made since, or they were told
+        // with the statements of a transaction that is rolled back.
+        named.retain(|table: &String| !self.has_table(table));
+        let gone = |t: &String| format!("DROP TABLE IF EXISTS {} CASCADE", crate::core::rql::views::quote_ident(t));
+        self.tell_peers(&named.iter().map(gone).collect::<Vec<_>>());
         // The line is taken out of the file as it is now, not as it was
         // before the syncs above: other sessions wrote it meanwhile.
         let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

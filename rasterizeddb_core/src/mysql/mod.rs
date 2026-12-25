@@ -259,12 +259,12 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         || config.socket.as_ref().and_then(|s| s.auth) == Some(MyAuth::Password)
     {
         for database in catalog.all() {
-            crate::auth::ensure_role_catalogue(
+            crate::replication::Replication::at_start(crate::auth::ensure_role_catalogue(
                 &database,
                 &config.bootstrap_user,
                 config.bootstrap_password.as_deref(),
                 crate::auth::AuthMethod::ScramSha256,
-            )
+            ))
             .await
             .map_err(io::Error::other)?;
         }

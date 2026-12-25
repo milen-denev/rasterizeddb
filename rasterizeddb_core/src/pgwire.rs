@@ -866,7 +866,7 @@ async fn prepare_socket(
     // Peer needs the role catalogue even when the TCP side runs under trust
     // and so never made one.
     for database in catalog.all() {
-        if let Err(e) = seed_roles(&database, &socket_auth).await {
+        if let Err(e) = crate::replication::Replication::at_start(seed_roles(&database, &socket_auth)).await {
             return Err(io::Error::new(io::ErrorKind::Other, e));
         }
     }
@@ -1087,7 +1087,7 @@ pub async fn seed_catalogue_roles(
             let (database, auth) = (databases.get(&name), auth.clone());
             Box::pin(async move {
                 match database {
-                    Some(database) => seed_roles(&database, &auth).await,
+                    Some(database) => crate::replication::Replication::at_start(seed_roles(&database, &auth)).await,
                     // Dropped, or closed by its customer, meanwhile.
                     None => Ok(()),
                 }
@@ -12393,7 +12393,8 @@ where
                                         if let Some((code, message)) = in_use {
                                             return fail_statement(state, stream, code, &message).await;
                                         }
-                                        if let Err(e) = database.block_drop_defer(root, drops).await {
+                                        let tx = state.current_tx().unwrap_or(root);
+                                        if let Err(e) = defer_drops(database, root, tx, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }
                                         database.release_absent(&held_before);
@@ -22345,28 +22346,57 @@ where
     }
 }
 
-/// A committed block's writes go to the other instances, and after them
-/// the drops that ran at its commit. Those run once the block's record is
-/// made, so they travel as a record of their own: left in the block's
-/// buffer, no peer ever dropped a table a block had dropped.
+/// A committed block's writes go to the other instances. `dropped`: its drops
+/// ran after its record was made, which has them ([`defer_drops`]).
 async fn publish_block(
     database: &Arc<Database>,
     family: crate::core::database::TransactionFamily,
     root: crate::core::mvcc::TxId,
     dropped: bool,
 ) -> Result<(), String> {
-    let sent = database.publish_transaction(family).await;
     if dropped {
-        let _ = database.replication.commit_record(root);
+        database.replication.forget_capture(root);
     }
-    sent
+    database.publish_transaction(family).await
+}
+
+/// Puts off the drops of a block's `DROP TABLE` to its commit
+/// (`Database::block_drop_defer`), and notes them for the peers where the
+/// statement stands. Told of after the commit, a peer still had the table when
+/// a `CREATE TABLE` of its name came, and stopped there; and a crash between
+/// the two left it with a table that this node drops at its next start. `tx`:
+/// the savepoint it runs in, whose rollback takes the note back too.
+async fn defer_drops(
+    database: &Arc<Database>,
+    root: crate::core::mvcc::TxId,
+    tx: crate::core::mvcc::TxId,
+    drops: Vec<(String, String)>,
+) -> Result<(), String> {
+    let told: Vec<String> = match database.replication.is_active() {
+        false => Vec::new(),
+        true => drops
+            .iter()
+            .map(|(table, sql)| {
+                let name = crate::core::rql::views::quote_ident(table);
+                // (A peer that was started again has a session's no more.)
+                match table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                    true => format!("DROP TABLE IF EXISTS {name} CASCADE"),
+                    false if sql.ends_with(" CASCADE") => format!("DROP TABLE {name} CASCADE"),
+                    false => format!("DROP TABLE {name}"),
+                }
+            })
+            .collect(),
+    };
+    database.block_drop_defer(root, drops).await?;
+    told.iter().for_each(|sql| database.replication.note_statement(tx, sql, None));
+    Ok(())
 }
 
 /// A committed block's deferred drops, each run under its locks. The
 /// commit is durable already, so one that fails cannot fail it: it is
 /// logged, and its intent stays for the next open to finish
 /// (`block_ddl::Recovered::DropCommitted`), as one a crash cut short is.
-async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
+pub(crate) async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
     let mut any = false;
     for drop in database.block_drops_take(root, None) {
         any = true;
@@ -22403,7 +22433,7 @@ async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::T
 ///
 /// Dropped at once, a rolled-back `DROP TABLE` destroyed the table and its
 /// rows; the only warning went to the server log.
-fn deferred_drops(
+pub(crate) fn deferred_drops(
     database: &Database,
     root: crate::core::mvcc::TxId,
     stmt: &str,
@@ -22474,7 +22504,7 @@ fn deferred_drops(
 
 /// The table a block's `CREATE TABLE` creates, when the block has a drop of
 /// that name pending.
-fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
+pub(crate) fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
     let words: Vec<&str> = stmt.split_whitespace().take(7).collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     // `CREATE TABLE`, `CREATE LEDGER TABLE`, `CREATE VAULT`: each makes a
@@ -22928,6 +22958,7 @@ where
                 .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
         };
         t.owner.settle();
+        database.note_temporaries(t.id, &temp_tables::emptied_at_the_end(state));
         let clock = match database.prepare_transaction(t.id, &gid, keep) {
             Ok(clock) => clock,
             Err(e) => {
@@ -22937,8 +22968,13 @@ where
             }
         };
         // Only temporary tables' steps are left (`block_ddl_unprepared`),
-        // which no outcome changes: they end here, their drops included.
-        Box::pin(run_deferred_drops(database, t.id)).await;
+        // which no outcome changes: they end here, their drops included. (The
+        // peers have been told of those, `note_temporaries`.)
+        let drops = Box::pin(run_deferred_drops(database, t.id));
+        match database.replication.is_active() {
+            true => crate::replication::Replication::local_only(drops).await,
+            false => drops.await,
+        };
         database.block_ddl_commit(t.id).await;
         // Its locks stay to the outcome (`Database::finish_prepared`): with
         // them gone, a parent could be deleted under a prepared child, a row

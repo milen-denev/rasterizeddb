@@ -97,6 +97,164 @@ async fn a_peer_has_the_numbers_a_row_took_here() {
     assert_eq!(there, here);
 }
 
+/// Waits until `read` answers `wanted` on `node`.
+async fn until(node: &Arc<Database>, read: &str, wanted: &str) {
+    let mut s = session(node);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let got = q(node, &mut s, read).await.ok().and_then(|rows| rows.first()?.first()?.clone()).unwrap_or_default();
+        if got == wanted {
+            return;
+        }
+        assert!(Instant::now() < end, "{read}: {got}, not {wanted}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Breaks when a `setval`, or a `RESTART` of a serial column's sequence, stays
+/// on the node it was run on: the other went on from its own count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_goes_on_where_a_sequence_was_set() {
+    let nodes = pair().await;
+    let mut t = session(&nodes[1]);
+    let next = "INSERT INTO n (a) VALUES (0) RETURNING id";
+    let one = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone().unwrap_or_default();
+    after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE SEQUENCE sq",
+            "CREATE TABLE n (id SERIAL PRIMARY KEY, a INT)",
+            "INSERT INTO n (a) VALUES (1), (2)",
+            "SELECT setval('n_id_seq', 100)",
+            "SELECT setval('sq', 500)",
+        ],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "101");
+    let far: i64 = one(ok(&nodes[1], &mut t, "SELECT nextval('sq')").await).parse().unwrap();
+    assert!(far > 500, "{far}");
+    until(&nodes[0], "SELECT count(*) FROM n WHERE id = 101", "1").await;
+
+    // Back, too.
+    after(&nodes, "m2", &["SELECT setval('n_id_seq', 50)", "SELECT setval('sq', 10)"], "SELECT 1").await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "51");
+    let back: i64 = one(ok(&nodes[1], &mut t, "SELECT nextval('sq')").await).parse().unwrap();
+    assert!(back > 10 && back < 500, "{back}");
+    until(&nodes[0], "SELECT count(*) FROM n WHERE id = 51", "1").await;
+
+    after(&nodes, "m3", &["ALTER SEQUENCE n_id_seq RESTART WITH 200"], "SELECT 1").await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "200");
+
+    // Of a table that comes with the same block, and before a value.
+    after(
+        &nodes,
+        "m4",
+        &["BEGIN", "CREATE TABLE late (id SERIAL, a INT)", "SELECT setval('late_id_seq', 40, false)", "COMMIT"],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, "INSERT INTO late (a) VALUES (0) RETURNING id").await), "40");
+    until(&nodes[0], "SELECT count(*) FROM late", "1").await;
+
+    // Before rows of the same block, which are past it.
+    after(
+        &nodes,
+        "m5",
+        &["BEGIN", "ALTER TABLE late ADD COLUMN b INT", "SELECT setval('late_id_seq', 60)", "INSERT INTO late (a) VALUES (1), (2)", "COMMIT"],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, "INSERT INTO late (a) VALUES (0) RETURNING id").await), "63");
+}
+
+/// Breaks when a peer hears of a table a block dropped after the block's other
+/// statements: it still had the table when the new one of its name came, and
+/// stopped following.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_has_the_table_a_block_made_in_the_place_of_another() {
+    let nodes = pair().await;
+    let read = "SELECT string_agg(id || b, ',' ORDER BY id) FROM t";
+    let [here, there] = after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 1)",
+            "BEGIN",
+            "DROP TABLE t",
+            "CREATE TABLE t (id INT, b TEXT)",
+            "INSERT INTO t VALUES (7, 'x')",
+            "COMMIT",
+            "BEGIN",
+            "SAVEPOINT s",
+            "DROP TABLE t",
+            "ROLLBACK TO s",
+            "INSERT INTO t VALUES (8, 'y')",
+            "COMMIT",
+        ],
+        read,
+    )
+    .await;
+    assert_eq!(here, "7x,8y");
+    assert_eq!(there, here);
+
+    // As a migration builds a table again; and all of it is one record, which
+    // a crash cannot come between.
+    let mut s = session(&nodes[0]);
+    ok(&nodes[0], &mut s, "CREATE TABLE u (id INT, b TEXT)").await;
+    ok(&nodes[0], &mut s, "INSERT INTO u VALUES (9, 'z')").await;
+    let before = nodes[0].replication.local_seq();
+    for sql in ["BEGIN", "DROP TABLE t", "ALTER TABLE u RENAME TO t", "COMMIT"] {
+        ok(&nodes[0], &mut s, sql).await;
+    }
+    assert_eq!(nodes[0].replication.local_seq(), before + 1);
+    let [here, there] = after(&nodes, "m2", &[], read).await;
+    assert_eq!(here, "9z");
+    assert_eq!(there, here);
+}
+
+/// Breaks when a number both nodes took at once ends in two different rows
+/// under one key with nothing said: an `ON CONFLICT` of the number's column
+/// updated, or kept, the other node's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_taken_on_both_nodes_is_a_unique_violation() {
+    for (one, two) in [
+        ("ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a", "ON CONFLICT (id) DO NOTHING"),
+        ("ON CONFLICT ON CONSTRAINT n_pkey DO UPDATE SET a = EXCLUDED.a", "ON CONFLICT DO NOTHING"),
+    ] {
+        taken_on_both(&format!("INSERT INTO n (a) VALUES ('one') {one}"), &format!("INSERT INTO n (a) VALUES ('two') {two}")).await;
+    }
+}
+
+async fn taken_on_both(one: &str, two: &str) {
+    let nodes = pair().await;
+    after(&nodes, "m1", &["CREATE TABLE n (id SERIAL PRIMARY KEY, a TEXT)"], "SELECT 1").await;
+    // Neither hears of the other's row before it has taken the number.
+    let hold = |held: bool| nodes.iter().for_each(|node| node.replication.peers()[0].set_paused(held));
+    hold(true);
+    for (node, sql) in [(&nodes[0], one), (&nodes[1], two)] {
+        ok(node, &mut session(node), sql).await;
+    }
+    hold(false);
+    let end = Instant::now() + Duration::from_secs(60);
+    for node in &nodes {
+        loop {
+            let said = node.replication.peers()[0].snapshot(0).last_error.unwrap_or_default();
+            if said.to_ascii_lowercase().contains("unique") || said.contains("23505") {
+                break;
+            }
+            assert!(Instant::now() < end, "the row was taken: {said:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    for (node, own) in [(&nodes[0], "one"), (&nodes[1], "two")] {
+        let rows = ok(node, &mut session(node), "SELECT string_agg(id || a, ',') FROM n").await;
+        assert_eq!(rows[0][0].as_deref(), Some(format!("1{own}").as_str()));
+    }
+}
+
 /// Breaks when the call goes as it was written: the peer has no session it is
 /// a number of, and stopped following.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -258,4 +416,48 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
     let [here, there] = after(&nodes, "m2", &[], "SELECT string_agg(id::text, ',' ORDER BY id) FROM r").await;
     assert_eq!(here, "1,14");
     assert_eq!(there, here);
+}
+
+/// Breaks when what becomes of a temporary table outside its session's
+/// statements stays on the node the session is on: the peer kept the table
+/// until it was started again, and rows whose keys the next ones met.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_lets_go_of_a_sessions_temporary_tables() {
+    let nodes = pair().await;
+    let copies = |on: usize| {
+        let session = |name: &String| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX);
+        nodes[on].table_names().into_iter().filter(session).collect::<Vec<_>>()
+    };
+    let mut s = session(&nodes[0]);
+    for sql in [
+        "CREATE TABLE r (id INT)",
+        "CREATE TEMP TABLE kept (id INT PRIMARY KEY)",
+        "CREATE TEMP TABLE below (id INT REFERENCES kept)",
+        "CREATE TEMP TABLE emptied (id INT PRIMARY KEY) ON COMMIT DELETE ROWS",
+        "BEGIN",
+        "INSERT INTO emptied VALUES (1)",
+        "INSERT INTO r SELECT id FROM emptied",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO emptied VALUES (1)",
+        "INSERT INTO r SELECT id + 1 FROM emptied",
+        "COMMIT",
+        "BEGIN",
+        "CREATE TEMP TABLE short (id INT) ON COMMIT DROP",
+        "INSERT INTO short VALUES (3)",
+        "INSERT INTO r SELECT id FROM short",
+        "COMMIT",
+    ] {
+        ok(&nodes[0], &mut s, sql).await;
+    }
+    let read = "SELECT string_agg(id::text, ',' ORDER BY id) FROM r";
+    let [here, there] = after(&nodes, "m1", &[], read).await;
+    assert_eq!(here, "1,2,3");
+    assert_eq!(there, here);
+    assert_eq!(copies(0).len(), 3, "{:?}", copies(0));
+    assert_eq!(copies(1).len(), 3, "the one dropped at its COMMIT stayed: {:?}", copies(1));
+    // As the end of the session does.
+    ok(&nodes[0], &mut s, "DISCARD TEMP").await;
+    after(&nodes, "m2", &[], read).await;
+    assert!(copies(0).is_empty() && copies(1).is_empty(), "{:?}", copies(1));
 }

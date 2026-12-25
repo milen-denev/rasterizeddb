@@ -1421,6 +1421,9 @@ struct StateFile {
     intents_logged: Option<Logged>,
     /// Origins with intents written and not yet settled into their slot.
     unsettled: std::collections::BTreeSet<NodeId>,
+    /// Per origin, the mark of a schema change that was begun, stays, and
+    /// whose record is not applied. Kept through [`Self::trim_intents`].
+    marks: BTreeMap<NodeId, Intent>,
 }
 
 impl StateFile {
@@ -1465,6 +1468,19 @@ impl StateFile {
         Ok(())
     }
 
+    /// Writes a mark that is to stand until `origin` moves on ([`Self::marks`]).
+    /// Nothing settles it, so it does not count as waiting.
+    fn write_mark(&mut self, mark: Intent) -> io::Result<()> {
+        let origin = mark.origin;
+        let waiting = self.unsettled.contains(&origin);
+        self.write_intent(mark)?;
+        if !waiting {
+            self.unsettled.remove(&origin);
+        }
+        self.marks.insert(origin, mark);
+        Ok(())
+    }
+
     /// Empties the intents file once it has grown and nothing waits on it.
     ///
     /// What it held is behind every slot by then, and stays dead if a replay
@@ -1476,8 +1492,19 @@ impl StateFile {
         if self.intents_end < at || !self.unsettled.is_empty() {
             return;
         }
-        if self.intents.set_len(0).is_ok() {
-            self.intents_end = 0;
+        // The marks that stand go to its start before the rest is cut off:
+        // with them gone, a crash later on stalled the stream of a record
+        // that had been waiting since before.
+        let end = std::mem::replace(&mut self.intents_end, 0);
+        for mark in self.marks.values().copied().collect::<Vec<_>>() {
+            if let Err(e) = self.write_mark(mark) {
+                log::warn!("Could not keep the note of a schema change in flight: {}", e);
+                self.intents_end = end;
+                return;
+            }
+        }
+        if self.intents_end < end && self.intents.set_len(self.intents_end).is_err() {
+            self.intents_end = end;
         }
     }
 }
@@ -1508,9 +1535,20 @@ impl StateFile {
 pub struct AppliedState {
     positions: Mutex<BTreeMap<NodeId, u64>>,
     file: Mutex<Option<StateFile>>,
-    /// Per origin, the schema-change record that was in flight when this
-    /// node last stopped, until it is applied.
-    in_flight: Mutex<BTreeMap<NodeId, u64>>,
+    /// Per origin, the schema-change record that was begun and not applied,
+    /// until it is.
+    in_flight: Mutex<BTreeMap<NodeId, InFlight>>,
+}
+
+/// A record whose schema changes were begun, and which is not applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InFlight {
+    seq: u64,
+    /// It was in flight when this node last stopped: how far is not known.
+    pub found: bool,
+    /// The places in it of the statements this process has made since, which
+    /// nothing undoes.
+    pub made: Vec<usize>,
 }
 
 impl std::fmt::Debug for AppliedState {
@@ -1663,6 +1701,7 @@ impl AppliedState {
             // Past every slot the file has room for, used or not.
             next_slot: found.iter().map(|(slot, _)| slot + 1).max().unwrap_or(0).max(highest_slot),
             epochs: found.iter().map(|(_, p)| (p.origin, p.epoch)).collect(),
+            marks: BTreeMap::new(),
             logged,
             intents,
             intents_end: 0,
@@ -1746,7 +1785,7 @@ impl AppliedState {
         // may be offered again any number of restarts from now.
         for (origin, (seq, position)) in &in_flight {
             let epoch = file.epoch(*origin);
-            file.write_intent(Intent {
+            file.write_mark(Intent {
                 origin: *origin,
                 epoch,
                 prev: *position,
@@ -1759,7 +1798,9 @@ impl AppliedState {
         Ok(AppliedState {
             positions: Mutex::new(positions),
             file: Mutex::new(Some(file)),
-            in_flight: Mutex::new(in_flight.into_iter().map(|(origin, (seq, _))| (origin, seq)).collect()),
+            in_flight: Mutex::new(
+                in_flight.into_iter().map(|(origin, (seq, _))| (origin, InFlight { seq, found: true, made: Vec::new() })).collect(),
+            ),
         })
     }
 
@@ -1793,6 +1834,7 @@ impl AppliedState {
             debug_assert!(!file.unsettled.contains(&origin), "a bare advance over waiting intents");
             let epoch = file.epoch(origin);
             file.write_slot(origin, seq, epoch)?;
+            file.marks.remove(&origin);
         }
         Ok(true)
     }
@@ -1842,10 +1884,10 @@ impl AppliedState {
         Ok(())
     }
 
-    /// Whether `origin`'s record `seq` is a schema change that was being
-    /// applied when this node last stopped, and has not been applied since.
-    pub fn schema_in_flight(&self, origin: NodeId, seq: u64) -> bool {
-        self.in_flight.lock().get(&origin) == Some(&seq)
+    /// What is known of `origin`'s record `seq`, if schema changes of it were
+    /// begun, before this node last stopped or since, and it is not applied.
+    pub fn schema_in_flight(&self, origin: NodeId, seq: u64) -> Option<InFlight> {
+        self.in_flight.lock().get(&origin).filter(|begun| begun.seq == seq).cloned()
     }
 
     /// The transaction [`AppliedState::begin`] named has committed.
@@ -1867,6 +1909,7 @@ impl AppliedState {
             }
             let epoch = file.epoch(origin);
             file.write_slot(origin, position, epoch)?;
+            file.marks.remove(&origin);
             file.trim_intents(INTENTS_TRIM_AT);
         }
         Ok(())
@@ -1891,6 +1934,38 @@ impl AppliedState {
         if let Some(file) = file.as_mut() {
             file.unsettled.remove(&origin);
             let epoch = file.epoch(origin) + 1;
+            file.write_slot(origin, prev, epoch)?;
+            file.marks.remove(&origin);
+            file.trim_intents(INTENTS_TRIM_AT);
+        }
+        Ok(())
+    }
+
+    /// [`AppliedState::rollback`], of a record `seq` that made schema changes
+    /// which nothing undoes, its statements `made`: when it comes again, in
+    /// this process or after a restart, it is still in flight
+    /// ([`AppliedState::schema_in_flight`]).
+    pub fn rollback_in_flight(&self, origin: NodeId, prev: u64, seq: u64, made: &[usize]) -> io::Result<()> {
+        let mut file = self.file.lock();
+        {
+            let mut positions = self.positions.lock();
+            if prev == 0 {
+                positions.remove(&origin);
+            } else {
+                positions.insert(origin, prev);
+            }
+        }
+        {
+            let mut in_flight = self.in_flight.lock();
+            let found = in_flight.get(&origin).is_some_and(|begun| begun.seq == seq && begun.found);
+            in_flight.insert(origin, InFlight { seq, found, made: made.to_vec() });
+        }
+        if let Some(file) = file.as_mut() {
+            file.unsettled.remove(&origin);
+            // The mark first, for the epoch the slot is about to have: until
+            // then the one written before the change stands.
+            let epoch = file.epoch(origin) + 1;
+            file.write_mark(Intent { origin, epoch, prev, seq, tx: SCHEMA_MARK })?;
             file.write_slot(origin, prev, epoch)?;
             file.trim_intents(INTENTS_TRIM_AT);
         }
@@ -1963,6 +2038,40 @@ mod tests {
             statements: vec![format!("INSERT INTO t (id) VALUES ({})", seq)],
             tables: vec!["t".to_string()],
         }
+    }
+
+    /// A schema change that nothing undoes was made by a record that then
+    /// failed: the record is in flight until it is applied, in this process
+    /// and after a restart, whatever the other streams do meanwhile. The mark
+    /// went with the failure, and the record was refused for its own work.
+    #[test]
+    fn a_change_that_stays_is_in_flight_until_its_record_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppliedState::open(dir.path()).unwrap();
+        state.mark_schema(2, 1).unwrap();
+        state.rollback_in_flight(2, 0, 1, &[1]).unwrap();
+        assert_eq!(state.schema_in_flight(2, 1), Some(InFlight { seq: 1, found: false, made: vec![1] }));
+        assert_eq!(state.high_water(2), 0);
+        // Another stream goes on, and the file is emptied after it.
+        for seq in 1..=3 {
+            state.begin(3, seq, 0).unwrap();
+            state.advance(3, seq);
+            state.settle(3).unwrap();
+        }
+        state.file.lock().as_mut().unwrap().trim_intents(0);
+        assert_eq!(std::fs::metadata(dir.path().join(INTENTS_FILE)).unwrap().len(), INTENT_LEN);
+        drop(state);
+
+        let state = AppliedState::open(dir.path()).unwrap();
+        assert!(state.schema_in_flight(2, 1).is_some_and(|begun| begun.found), "the mark went with the file");
+        state.begin(2, 1, 0).unwrap();
+        state.advance(2, 1);
+        state.settle(2).unwrap();
+        assert_eq!(state.schema_in_flight(2, 1), None);
+        drop(state);
+        let state = AppliedState::open(dir.path()).unwrap();
+        assert_eq!(state.schema_in_flight(2, 1), None);
+        assert_eq!(state.high_water(2), 1);
     }
 
     #[test]

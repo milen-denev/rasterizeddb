@@ -2965,7 +2965,6 @@ impl Database {
 
     /// Forgets the DDL steps of `tx`, which stays committed though its log
     /// failed: nobody undoes them, and their intents tell the next start.
-    #[cfg(feature = "sharding_raft")]
     pub(crate) fn block_ddl_left(&self, tx: crate::core::mvcc::TxId) {
         std::mem::forget(self.block_ddl.remove(&tx));
     }
@@ -3188,6 +3187,23 @@ impl Database {
             ));
         }
         self.commit_family(tx, family)
+    }
+
+    /// Sends the peers `statements`, which this node ran outside every
+    /// transaction: what a session's temporary tables came to. As a record of
+    /// its own that nobody waits for, nor strict replication refuses: it is
+    /// done here, and the session may be gone.
+    pub(crate) fn tell_peers(&self, statements: &[String]) {
+        if statements.is_empty() || !self.replication.is_active() {
+            return;
+        }
+        let tx = self.transactions.begin();
+        // (Not marked with a client's zone, which no such statement reads.)
+        crate::core::statement_clock::for_no_client(|| {
+            statements.iter().for_each(|sql| self.replication.note_statement(tx, sql, None));
+        });
+        let _ = self.replication.commit_record(tx);
+        drop(self.commit_transaction(tx));
     }
 
     /// Writes `tx`'s replication record, if it captured anything, and ties it

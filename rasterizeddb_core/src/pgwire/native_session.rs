@@ -2373,19 +2373,24 @@ impl Drop for NativeSession {
         {
             let database = self.database.clone();
             runtime.spawn(async move {
+                let mut ran = Vec::new();
                 for t in temps {
                     let sql = format!(
                         "DROP TABLE IF EXISTS {}",
                         crate::core::rql::views::quote_ident(&t.real)
                     );
-                    let _ = crate::core::rql::executor::run_statement(
+                    let dropped = crate::core::rql::executor::run_statement(
                         &sql,
                         &database,
                         crate::core::mvcc::transaction::FROZEN_TX,
                     )
                     .await;
+                    if dropped.is_ok() {
+                        ran.push(sql);
+                    }
                     crate::core::rql::own_temporaries::delete_rows(&database, &t.real).await;
                 }
+                database.tell_peers(&ran);
             });
         }
         super::temp_sequences::forget(&self.database, self.temp_session);

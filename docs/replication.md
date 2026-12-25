@@ -212,8 +212,12 @@ it: a node that comes back takes its peers' records first and is counted by them
 as soon as it does. (Before 1.2.10 such a node refused them, and restarting a
 strict cluster node by node could end with every node refusing writes.)
 
-Start a new, empty node once without `--replication-strict`: at its first start
-it writes its role catalogue, which a strict node with no peer refuses.
+What a server writes for itself as it starts, before it serves anyone (its role
+catalogue, its first role, the owners of its relations), is not asked whether
+peers are there, and waits for none: a new strict cluster comes up in any order.
+A client's writes are refused until enough peers stream. (A 1.2.9 node exits at
+its first start with `25006`: start such a node once without
+`--replication-strict`.)
 
 The price is write availability: under `sync` with one peer, losing either node
 stops writes on the other. Use `majority` to keep writing through the loss of a
@@ -492,30 +496,31 @@ start each origin's position is its last settled one, moved along its intents
 for as long as each one's transaction committed: exactly the last transaction
 whose rows are there, including when the cut fell part-way through a batch.
 
-A **schema change** is the exception to "written first": it makes itself
-durable over several syncs and is not undone by an abort, so a power cut can
-always leave it done and its position not (35 crash images of 160 in the test
-for it). What is written ahead of it instead is a mark that it was started. A
-node that stops part-way finds the mark at its next start, and when the origin
-offers the record again, a statement of it that fails because its work is
-already there (the table exists, the column exists, the table is already gone)
-is taken as done. Only for that one record, and only after a restart found it
-in flight: at any other time such a failure is a conflict.
+A **schema change** makes itself durable over several syncs, so it is undone
+with its transaction as one in a client's `BEGIN … COMMIT` is: what it replaces
+is kept aside until the record is durable, a table it makes is dropped again,
+and a `DROP TABLE` runs only once the record is. A record that fails at its
+last statement, or that a crash cuts short, therefore leaves nothing of the
+ones before it, whatever it mixes, and is applied when the origin offers it
+again. (A 1.2.9 node leaves such changes in place: the record then fails with
+"already exists", and the link reports `stalled`. Upgrading the node does not
+take back what is there already; a fresh base copy does, §9.5.)
 
-The mark covers a record made of schema changes only. A transaction block
-that **mixes schema changes with row writes** is tied to its transaction like
-any other record, and a node that stops part-way through applying one can come
-back with the schema change done and the position before it. The origin then
-offers the block again, its `CREATE` or `ALTER` fails as already done, and the
-link reports `stalled` with that error. That is the expected shape of this
-case (22 crash images of 50 in the test for it), and it is a visible stop, not
-a divergence: in no image was the position ahead of the table or its rows, and
-none applied a row twice. The stream stays stopped for as long as the
-half-applied schema change is on the stalled node; giving that node a fresh
-base copy from the origin (§9.5) clears it. Undoing the change there with a
-statement of your own is not the way out, since on a replicating node that
-statement is itself sent to the origin. Keeping schema changes in their own
-statements, outside blocks that also write rows, avoids the case altogether.
+Room for this: a change that rewrites a table's rows on a peer takes a copy of
+the table for as long as the record runs. A transaction of nothing but one
+`ADD COLUMN`, `DROP COLUMN` or named `CREATE UNIQUE INDEX` takes none.
+
+Those, `SET TABLESPACE`, an `ALTER TABLE` with the word `PARTITION` in it, the
+conversions between a plain and a partitioned table, and the drop of a table
+that this node could not open are made at once. A mark that one was started is
+written ahead of it. Until the record is applied, such a change that fails
+because its work is already there (the column exists, the table is already
+gone) is taken as done, where this node made it in a try before, or may have
+made it before it was restarted. Any other failure of the kind is a conflict,
+at every delivery.
+
+A `DROP TABLE` in a block is sent where it stands in the block, with the rest
+of it, so a block may drop a table and make another of its name.
 
 **A log sync that fails** under an applied batch is treated as a failed commit
 sync is everywhere else: the write-ahead log refuses further commits until the
@@ -773,15 +778,37 @@ Values the *engine* generates internally are not affected — see §3.1.
 
 **Sequences are counted by each node.** What a node has not received it does not
 count past, so two nodes that take a number from one sequence at the same moment
-can take the same one, and the second row to arrive meets the first (`23505` on
-the peer). Insert into such a table on one node, give each node a sequence of
-its own (`START 1 INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in
-the statement, or use `UUID` keys.
+can take the same one. Nodes that write to one table at once are not promised
+different numbers. Where the column is a key, neither node takes the other's
+row: the stream stops with `23505` on both under the `abort` policy, and under
+the others each keeps its own row. An `INSERT … ON CONFLICT` of that column that
+made a row is sent as a plain `INSERT`, so it does not write over the other
+node's. So is one that names the key by its constraint, and one that names none
+where every unique key of the table has such a column. Any other is sent as it
+was written, and a row that meets another there is kept or updated on each node
+by itself. Where the column is no key, both nodes have both rows, with one
+number. Insert into such a table on one node, give each node a sequence of its
+own (`START 1 INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in the
+statement, or use `UUID` keys.
+
+**A `setval`, and `ALTER SEQUENCE … RESTART`, reach the peers.** The sequence of
+a serial or identity column goes on there after the value that was set. One made
+with `CREATE SEQUENCE` goes on after the 32 values this node has reserved from
+there. Forward and back, and a `setval` at once, whatever becomes of its
+transaction; in one that has changed the schema, with its commit, and on a peer
+once all of that transaction is applied. Numbers that
+another node takes at the same moment are not covered, as above. With strict
+replication, a `setval` is an error (`25006`) while too few peers stream; the
+node it ran on has moved the sequence then.
 
 **A session's temporary tables** are made on the peers too, in memory, since a
 later write may read them. A peer that is restarted has lost them: statements
 that write only such a table are passed over from then on. A write of a
-permanent table that reads one is sent with the values it read.
+permanent table that reads one is sent with the values it read. The peers drop
+the table when the session does, or ends, and empty it as `ON COMMIT DELETE
+ROWS` says; in a prepared transaction, with its outcome. Where a node stops
+without ending its sessions, its peers keep their temporary tables, in memory,
+until they are started again themselves.
 
 ### 9.2 What authentication does not cover
 
@@ -895,8 +922,20 @@ These are not checked. While a 1.2.9 node is among them:
   `DEFERRABLE` foreign keys and in one `INSERT` too, and do not call sequence
   functions (`nextval`, `currval`, `setval`) in statements on the 1.2.9 node.
   The stream stops at such a statement, between two 1.2.9 nodes as well.
+- Run a `setval` on every node. A 1.2.9 node tells nobody of one. It passes over
+  what a 1.2.10 node says of a serial column's sequence, and reads that of a
+  `CREATE SEQUENCE` at its next start.
+- Do not drop a table and make another of its name in one transaction on the
+  1.2.9 node: it sends the drop after the rest, and the stream stops at the
+  `CREATE TABLE`. A 1.2.9 peer takes such a transaction from a 1.2.10 node. It
+  drops the table at once, and does not have it back if a later statement of the
+  transaction fails there.
 - Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
   takes them and does not enforce them, and a 1.2.10 peer does.
 - Row security policies are kept by a 1.2.9 node and not enforced there.
 - Close the sessions that have temporary tables before you restart a 1.2.9 node:
   it stops at the next statement about one.
+- The temporary tables of sessions on a 1.2.9 node stay on its peers until those
+  are started again: it does not say that they are gone, nor that `ON COMMIT
+  DELETE ROWS` emptied one. A 1.2.9 peer drops those of sessions on a 1.2.10
+  node.

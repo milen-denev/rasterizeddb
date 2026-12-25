@@ -1252,9 +1252,11 @@ pub(super) fn run(
     }
     // A spawned task does not inherit the caller's task-local scopes, so the
     // ones that keep a write on this node (statement replication's
-    // local-only, certified replication's uncaptured) are taken along, and
-    // whose session it is (`statement_clock::as_the_session`).
+    // local-only, certified replication's uncaptured) or say that it is the
+    // server's own at its start are taken along, and whose session it is
+    // (`statement_clock::as_the_session`).
     let local_only = crate::replication::Replication::is_local_only();
+    let at_start = crate::replication::Replication::is_at_start();
     #[cfg(feature = "sharding_raft")]
     let uncaptured = crate::core::shard::certified::is_uncaptured();
     Box::pin(async move {
@@ -1282,6 +1284,11 @@ pub(super) fn run(
                     Box::pin(crate::replication::Replication::local_only(work))
                 } else {
                     Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if at_start {
+                    Box::pin(crate::replication::Replication::at_start(work))
+                } else {
+                    work
                 };
                 tokio::spawn(crate::core::statement_clock::as_the_session(work))
                     .await
