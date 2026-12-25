@@ -38,6 +38,14 @@ impl<'a> Sent<'a> {
         self.names = Some(names);
     }
 
+    /// The refusal of a column that `FORCE_QUOTE` names and the query has not.
+    fn unnamed(&self) -> Option<Refusal> {
+        let names = self.names.as_ref()?;
+        let shown = |f: &String| crate::core::sql_scan::shown_spaces(f).into_owned();
+        let missing = self.copy.force_quote.iter().map(shown).find(|f| !names.iter().any(|n| n.eq_ignore_ascii_case(f)))?;
+        Some(("42703", format!("column \"{missing}\" does not exist")))
+    }
+
     /// Whether the query gives rows at all.
     pub(super) fn described(&self) -> bool {
         self.names.is_some()
@@ -193,7 +201,13 @@ impl<'a> Sent<'a> {
                 at = end;
                 match message[0] {
                     _ if refusal.is_some() => {}
-                    b'T' if !self.described() => self.describe(decode(message).names),
+                    b'T' if !self.described() => {
+                        self.describe(decode(message).names);
+                        // (A query that writes has written by now.)
+                        if reads {
+                            refusal = self.unnamed();
+                        }
+                    }
                     b'D' => self.row(stream, message).await?,
                     _ => {}
                 }

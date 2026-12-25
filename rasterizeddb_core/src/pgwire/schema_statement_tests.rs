@@ -203,3 +203,22 @@ async fn grants_follow_the_new_owner() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_names_a_table_and_its_columns() {
+    in_order(&[""], &[
+        ("A create table cq (a int, b text)", ""),
+        ("A create view cv as select * from cq", ""),
+        ("A create temp view ctv as select 1 as a", ""),
+        ("A create sequence cs", ""),
+        ("A copy cv to stdout", "!42809 cannot copy from view \"cv\""),
+        ("A copy ctv to stdout", "!42809 cannot copy from view \"ctv\""),
+        ("A copy cs to stdout", "!42809 cannot copy from sequence \"cs\""),
+        ("A copy cq to stdout with (format csv, force_quote (nosuch))", "!42703 column \"nosuch\" of relation \"cq\" does not exist"),
+        ("A copy cq to stdout with (format csv, force_quote (a, a))", "!42701 column \"a\" specified more than once"),
+        ("A copy cq (a) to stdout with (format csv, force_quote (b))", "!42P10 FORCE_QUOTE column \"b\" not referenced by COPY"),
+        ("A copy (select a as x from cq) to stdout with (format csv, force_quote (a))", "!42703 column \"a\" does not exist"),
+        ("A copy cq (a, a) to stdout", "!42701 column \"a\" specified more than once"),
+    ])
+    .await;
+}
