@@ -291,13 +291,16 @@ fn asks_a_query(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Cl
     clause.list.clone().any(|at| {
         let Tok::Word { text: word, quoted } = &toks[at] else { return false };
         let (word, begin) = (column_key(word, *quoted), spans[at].start - first);
-        if toks[at - 1] == Tok::Punct('.') || !text.in_a_query(begin) {
+        if !text.in_a_query(begin) {
             return false;
         }
-        match qualifies(toks, at) {
-            Some(name) => name == label && !text.has_label(&label),
-            None => own.iter().any(|c| c.eq_ignore_ascii_case(&word)) && text.is_own(begin, columns) == Some(false),
+        // (`public.t.a` too.)
+        if toks.get(at + 1) == Some(&Tok::Punct('.')) {
+            return word == label && !text.sees_label(begin, &label);
         }
+        toks[at - 1] != Tok::Punct('.')
+            && own.iter().any(|c| c.eq_ignore_ascii_case(&word))
+            && text.is_own(begin, columns) == Some(false)
     })
 }
 
@@ -471,6 +474,10 @@ mod tests {
             "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = t.a)",
             "INSERT INTO t AS n VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = n.a)",
             "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = a)",
+            // Another query's `t` is not what the first reads.
+            "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = t.a), (SELECT count(*) FROM t)",
+            "INSERT INTO t VALUES (1, 2) RETURNING (SELECT max(k) FROM (SELECT a AS k FROM t) q WHERE q.k < t.a)",
+            "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = public.t.a)",
         ] {
             assert_eq!(of(sql), [(None, "t".to_string())], "{sql}");
         }
@@ -478,6 +485,7 @@ mod tests {
             "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT count(*) FROM u)",
             "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT max(a) FROM t)",
             "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT max(t.a) FROM t)",
+            "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT max(a) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = t.a)), (SELECT 1 FROM u)",
             "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING RETURNING (SELECT count(*) FROM u)",
             "INSERT INTO t SELECT k, c FROM u RETURNING a",
             "UPDATE t SET a = (SELECT max(k) FROM u) RETURNING a, (a + 1)",

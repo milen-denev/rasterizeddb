@@ -819,7 +819,7 @@ fn substitute(
     let labels: Vec<&str> =
         vars.iter().filter(|(name, label, _)| name == plpgsql_statements::LABEL && triggers::qualified_by(text, label)).map(|(_, label, _)| label.as_str()).collect();
     let read = (!labels.is_empty()).then(|| crate::core::rql::call_scope::Text::new(text));
-    let labelled = |word: &str| labels.contains(&word) && read.as_ref().is_some_and(|read| !read.has_label(word));
+    let labelled = |word: &str, at: usize| labels.contains(&word) && read.as_ref().is_some_and(|read| !read.sees_label(at, word));
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
@@ -884,7 +884,7 @@ fn substitute(
                 continue;
             }
             // `f.a`, `block.a` and `block.r.b`.
-            if !after_dot && bytes.get(j) == Some(&b'.') && labelled(&word) && !vars.iter().any(|(name, ty, _)| *name == word && ty == RECORD) {
+            if !after_dot && bytes.get(j) == Some(&b'.') && labelled(&word, i) && !vars.iter().any(|(name, ty, _)| *name == word && ty == RECORD) {
                 let mut k = j;
                 let mut rest = String::new();
                 let mut found = None;
