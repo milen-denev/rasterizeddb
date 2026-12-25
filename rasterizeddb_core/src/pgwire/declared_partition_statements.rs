@@ -87,6 +87,14 @@ impl Loaded {
 
     /// [`Self::condition`] over `keys`, the key columns as they are written.
     fn condition_over(&self, partition: &Partition, mut keys: Vec<String>) -> String {
+        // A row is placed by its value's bytes, so the condition compares
+        // them too (as under `COLLATE "C"`): a row the two disagreed on was
+        // taken for one to be moved, and routed back to where it was.
+        for (name, key) in self.parent.keys.iter().zip(&mut keys) {
+            if !crate::core::rql::collation::of(name, &self.schema.fields).is_binary() {
+                *key = format!("(CASE WHEN TRUE THEN {key} END)");
+            }
+        }
         if let Some(n) = self.parent.buckets() {
             keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
         }
@@ -808,6 +816,14 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 // A row is placed before its generated values are computed.
                 if dp::generated_key(database, &name, std::slice::from_ref(key)).is_some() {
                     return Ok(Err(refuse("42P17", format!("cannot use generated column in partition key: \"{key}\" is a generated column"))));
+                }
+                // The bounds are compared by the values' bytes, which would
+                // part values that are equal under the collation.
+                if !crate::core::rql::collation::of(&column.name, &schema.fields).is_binary() {
+                    return Ok(Err(refuse(
+                        "0A000",
+                        format!("a partition key over column \"{key}\" is not supported with a case-insensitive collation yet"),
+                    )));
                 }
                 let Some(kind) = Kind::of(column) else {
                     return Ok(Err(refuse(
@@ -2422,6 +2438,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             // Its rows were placed without the value (a table made before
             // such a key was refused): they may be in any partition.
             if loaded.generated_key(c.column.as_str()) {
+                return None;
+            }
+            // Nor does its bytes' place say where its equals are.
+            if !crate::core::rql::collation::of(&c.column, &loaded.schema.fields).is_binary() {
                 return None;
             }
             if !(kind.ordered() || c.op == "=") {

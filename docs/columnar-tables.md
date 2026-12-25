@@ -33,7 +33,7 @@ Other ways to get one:
   A table partitioned `BY HASH` stays a row table, and a `NOTICE` says so.
 - `CREATE TABLE copy (LIKE t)` makes a normal row table, also with `INCLUDING ALL`. Add
   `USING columnar` or `USING column_only` after the brackets.
-- `CREATE TABLE … USING … AS SELECT` is a syntax error. Create the table, then `INSERT … SELECT`.
+- `CREATE TABLE copy USING columnar AS SELECT …` (or `USING column_only`) makes one from a query.
 
 ## Columnar (`USING columnar`)
 
@@ -81,6 +81,7 @@ What it refuses (SQLSTATE `0A000` unless given):
 - Indexes that are not unique: every group already records the range of each column. Unique indexes
   with a `WHERE` or over an expression.
 - `ALTER TABLE` that adds such an index.
+- `EXCLUDE` constraints, and `DEFERRABLE` keys.
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 

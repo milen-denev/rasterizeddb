@@ -2502,13 +2502,17 @@ pub(crate) fn holding<'a>(
         }
         let Some(parent) = parent_now(database, name, tx).await? else { return Ok(None) };
         // Where each key column is in a tuple, with its kind; nowhere for one
-        // whose rows were placed without its value.
+        // whose rows were placed without its value, or by the bytes of a
+        // value that others are equal to.
         let generated = generated_key(database, name, &parent.keys).is_some();
         let mut at: Vec<(usize, usize, Kind)> = Vec::new();
         if !generated && let Some(view) = database.schema_view(name) {
             for (level, key) in parent.keys.iter().enumerate() {
                 let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key));
                 let place = columns.iter().position(|c| c.eq_ignore_ascii_case(key));
+                if !crate::core::rql::collation::of(key, &view.schema().fields).is_binary() {
+                    continue;
+                }
                 if let (Some(place), Some(kind)) = (place, field.and_then(Kind::of)) {
                     at.push((level, place, kind));
                 }

@@ -200,7 +200,8 @@ table: `CREATE ANALYTICS TABLE … WITH (partition_by = '<column>', partitions =
   partitioning: it writes the parent's `PARTITION BY`, each partition as a
   table with its rows, then `ATTACH PARTITION`
   ([postgres-import.md](postgres-import.md#11-the-other-way-pg_dump)).
-- Text keys compare by bytes.
+- Text keys compare by bytes. A column with a case-insensitive collation
+  cannot be a key (`0A000`).
 - The simple and extended PostgreSQL protocols, the MySQL and SQL Server
   front ends and the native protocol (and so the embedded server) go
   through the rewrite: a native connection runs a statement naming a parent
