@@ -268,7 +268,11 @@ pub(in crate::pgwire) async fn run_by_item(
 ) -> io::Result<Result<Option<(String, Kept, bool)>, Failure>> {
     // (One whose functions have run is in the middle of its own.)
     let head = after_leading_comments(stmt).trim_start();
-    if state.plpgsql_values.is_some() || !["SELECT", "WITH", "INSERT"].iter().any(|word| starts_with_keyword(head, word)) {
+    // (Nor is there a row to run it for without a FROM: no rights are read.)
+    if state.plpgsql_values.is_some()
+        || !["SELECT", "WITH", "INSERT"].iter().any(|word| starts_with_keyword(head, word))
+        || !crate::core::sql_scan::contains_ignore_ascii_case(head, b"from")
+    {
         return Ok(Ok(None));
     }
     let role = role_of(state);
