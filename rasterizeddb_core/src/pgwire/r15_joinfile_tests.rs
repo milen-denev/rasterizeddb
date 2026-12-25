@@ -116,7 +116,8 @@ async fn a_cursor_over_a_join_gives_all_of_its_rows() {
             let (joins, parts) = (join_parts::JOINS.load(Ordering::Relaxed), join_parts::PARTS.load(Ordering::Relaxed));
             ok(&db, &mut s, "BEGIN").await;
             ok(&db, &mut s, &format!("DECLARE c SCROLL CURSOR FOR {query}")).await;
-            if query.contains("ja LEFT JOIN jb ON ja.k = jb.id") {
+            // (The columnar engine joins its tables itself.)
+            if !storage.contains("USING") && query.contains("ja LEFT JOIN jb ON ja.k = jb.id") {
                 assert!(join_parts::JOINS.load(Ordering::Relaxed) > joins, "{storage}: {query}: not read in parts");
                 assert!(join_parts::PARTS.load(Ordering::Relaxed) > parts + 1, "{storage}: {query}: read as one part");
             }
