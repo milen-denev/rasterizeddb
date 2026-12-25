@@ -6,7 +6,6 @@
 
 use super::owner_tests::{ok, session};
 use super::view_write_tests::{act_as, said};
-use super::*;
 
 /// The policies: each shows the rows of team a.
 const POLICIES: &[&str] = &[

@@ -4,7 +4,6 @@
 
 use super::owner_tests::{Session, session};
 use super::type_round_tests::{said, storages};
-use super::*;
 
 /// Runs `steps`, each by the session its first letter names, in one database
 /// for each of `storages` (`{u}` in a statement); all that differ are reported.
