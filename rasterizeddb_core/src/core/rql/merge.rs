@@ -104,7 +104,7 @@ fn relation_and_alias(text: &str) -> Result<(String, String), Refusal> {
     at += usize::from(named);
     let mut alias = name.clone();
     match toks.get(at) {
-        Some(t @ Tok::Word { .. }) if names_a_relation(t, named) => {
+        Some(t @ Tok::Word { .. }) if names_a_relation(t) => {
             alias = ident(&text[spans[at].clone()]);
             at += 1;
         }
@@ -114,9 +114,9 @@ fn relation_and_alias(text: &str) -> Result<(String, String), Refusal> {
     if at < toks.len() { Err(near(text, &spans, at)) } else { Ok((name, alias)) }
 }
 
-/// Whether the word can be an alias, after `AS` or without it.
-fn names_a_relation(word: &Tok<'_>, named: bool) -> bool {
-    !reserved(word) || is_kw(word, "CONFLICT") || (named && (is_kw(word, "SET") || is_kw(word, "VALUES")))
+/// Whether the word can be an alias.
+fn names_a_relation(word: &Tok<'_>) -> bool {
+    !reserved(word) || ["CONFLICT", "SET", "VALUES"].iter().any(|w| is_kw(word, w))
 }
 
 /// The refusal of what is written after a source's alias: `USING u AS s WHERE
@@ -146,7 +146,7 @@ fn after_source(text: &str) -> Option<Refusal> {
     at += usize::from(is(at, '*'));
     let named = toks.get(at).is_some_and(|t| is_kw(t, "AS"));
     at += usize::from(named);
-    let alias = matches!(toks.get(at), Some(t @ Tok::Word { .. }) if names_a_relation(t, named));
+    let alias = matches!(toks.get(at), Some(t @ Tok::Word { .. }) if names_a_relation(t));
     at += usize::from(alias);
     // Its columns, or a function's: `f() AS (a int)`.
     if (alias || named) && is(at, '(') {
@@ -646,6 +646,7 @@ mod tests {
             "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN /* gone */ DELETE -- all\n WHEN NOT MATCHED THEN DO NOTHING",
             "MERGE INTO t USING a JOIN b ON a.id = b.id ON t.id = a.id WHEN MATCHED THEN DELETE",
             "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE RETURNING *",
+            "MERGE INTO t set USING s values ON set.id = values.id WHEN MATCHED THEN DELETE",
             "MERGE INTO t USING (SELECT a.id FROM a JOIN b ON a.id = b.id) AS x (id) ON t.id = x.id WHEN MATCHED THEN DELETE RETURNING t.id AS limit, CASE WHEN t.v > 1 THEN 1 END",
         ] {
             assert_eq!(refusal(sql), None, "{sql}");
