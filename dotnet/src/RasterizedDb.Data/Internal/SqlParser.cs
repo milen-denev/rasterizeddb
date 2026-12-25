@@ -336,7 +336,7 @@ internal sealed class ParsedSql
 
     private static int SkipLineComment(ReadOnlySpan<byte> bytes, int start)
     {
-        var n = bytes[start..].IndexOf((byte)'\n');
+        var n = bytes[start..].IndexOfAny((byte)'\n', (byte)'\r');
         return n < 0 ? bytes.Length : start + n + 1;
     }
 

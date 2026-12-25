@@ -162,7 +162,7 @@ fn tokenize(sql: &str) -> Vec<Token> {
 
         if c == '-' && bytes.get(index + 1) == Some(&'-') {
             let mut text = String::new();
-            while index < bytes.len() && bytes[index] != '\n' {
+            while index < bytes.len() && !matches!(bytes[index], '\n' | '\r') {
                 text.push(bytes[index]);
                 index += 1;
             }

@@ -159,7 +159,7 @@ pub fn shape(sql: &str) -> Option<Shape> {
         let c = b[i];
         match c {
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
+                while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
                     i += 1;
                 }
                 word_adjacent = false;

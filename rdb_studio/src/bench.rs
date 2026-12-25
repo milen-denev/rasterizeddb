@@ -809,7 +809,7 @@ pub fn modifies_data(sql: &str) -> bool {
     let mut rest = sql.trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map(|(_, r)| r).unwrap_or("").trim_start();
+            rest = after.split_once(['\n', '\r']).map(|(_, r)| r).unwrap_or("").trim_start();
         } else if let Some(after) = rest.strip_prefix("/*") {
             rest = after.split_once("*/").map(|(_, r)| r).unwrap_or("").trim_start();
         } else {

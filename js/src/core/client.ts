@@ -918,7 +918,7 @@ export class Transaction implements Executor {
 
 /** Strings, quoted names and comments blanked out, to look for keywords in the rest. */
 function codeOf(sql: string): string {
-  return sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length));
+  return sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n\r]*|\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length));
 }
 
 async function* pages<R>(exec: Executor, st: Statement, options: StreamOptions | undefined): AsyncGenerator<R, void, undefined> {

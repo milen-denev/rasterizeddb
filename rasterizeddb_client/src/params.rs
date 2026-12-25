@@ -974,15 +974,15 @@ fn skip_quoted(bytes: &[u8], start: usize, delim: u8, backslash_escapes: bool) -
     bytes.len()
 }
 
-fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
-    match bytes[start..].iter().position(|&b| b == b'\n') {
+pub(crate) fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
+    match bytes[start..].iter().position(|&b| matches!(b, b'\n' | b'\r')) {
         Some(n) => start + n + 1,
         None => bytes.len(),
     }
 }
 
 /// Block comments nest, as PostgreSQL's do.
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut depth = 0usize;
     let mut i = start;
     while i + 1 < bytes.len() {
