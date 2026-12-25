@@ -92,6 +92,7 @@ pub(crate) mod merge_join;
 pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;
+mod asked_together;
 pub(crate) mod correlated;
 mod body_names;
 pub(crate) mod boolean_constants;

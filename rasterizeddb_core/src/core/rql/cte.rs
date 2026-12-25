@@ -1894,6 +1894,7 @@ async fn fill_keyed_relation(
         // for itself, and a grouped query or a batch that was stopped above
         // is not one to run a value at a time.
         crate::core::rql::join::cancel_reason()?;
+        let before = nested_temps.len();
         // A `WITH` inside that read the outer row (a recursion over it): its
         // value is written in now, so it is built as any other one is. The
         // recursion was read as a table ("Table not found").
@@ -1922,6 +1923,11 @@ async fn fill_keyed_relation(
                 Err(stopped) => stopped,
                 Ok(()) => crate::core::notice::within(&format!("{subject} failed"), &e),
             })?;
+        // (Its rows are its own by now. Kept to the end, the relations of a
+        // hundred thousand runs filled the memory and slowed every look-up of
+        // a name.)
+        let made = nested_temps.split_off(before);
+        drop_temps(database, &made, tx).await;
         if scales.is_none() {
             scales = got_scales;
         }

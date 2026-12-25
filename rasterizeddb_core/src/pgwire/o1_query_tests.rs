@@ -252,3 +252,52 @@ async fn a_functions_notices_come_once_for_each_run() {
     said.dedup();
     assert_eq!(said.len(), 2000);
 }
+/// A correlated subquery over a text key, several keys or a range is asked for all outer values at once (`rql::asked_together`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subqueries_over_texts_several_keys_and_ranges_are_asked_together() {
+    agree(&[
+        ("create table o (id int primary key, a int, b text, c varchar(9))", &[]),
+        ("insert into o select n, n % 7, 'k' || (n % 30), 'c' || (n % 5) from generate_series(1, 60) n", &[]),
+        ("insert into o values (61, null, null, null)", &[]),
+        ("create table u (k text, n int, v int, c varchar(9))", &[]),
+        ("insert into u select 'k' || (n % 25), n % 7, n, 'c' || (n % 5) from generate_series(1, 175) n", &[]),
+        ("create table once (k text primary key, v int)", &[]),
+        ("insert into once select 'k' || n, n * 10 from generate_series(0, 24) n", &[]),
+        ("create table band (lo int primary key, hi int, name text)", &[]),
+        ("insert into band values (0, 2, 'low'), (2, 5, 'mid'), (5, 6, 'high')", &[]),
+        ("select count(*), count(v), sum(v) from (select (select once.v from once where once.k = o.b) v from o) s", &["61,50,6000"]),
+        ("select id, (select once.v from once where once.k = o.b) from o where id in (24, 25, 26, 61) or id > 58 order by id", &["24,240", "25,NULL", "26,NULL", "59,NULL", "60,0", "61,NULL"]),
+        ("select sum(v), count(v) from (select (select u.v from u where u.k = o.b and u.n = o.a order by u.v desc limit 1) v from o) s", &["3125,50"]),
+        ("select sum(v), count(*) filter (where v = 0) from (select (select count(*) from u where u.k = o.b and u.n = o.a) v from o) s", &["50,11"]),
+        ("select sum(v), count(v) from (select (select max(u.v) + o.a from u where u.k = o.b and u.c = o.c) v from o) s", &["8300,50"]),
+        ("select sum(length(v)), count(v) from (select (select name from band where o.a >= lo and o.a < hi) v from o) s", &["164,52"]),
+        ("select sum(v), count(*) filter (where v = 0) from (select (select count(*) from band where lo < o.a) v from o) s", &["94,9"]),
+        ("select o.id, x.v from o, lateral (select u.v from u where u.k = o.b and u.c = o.c) x where o.id < 4 order by 1, 2", &["1,1", "1,26", "1,51", "1,76", "1,101", "1,126", "1,151", "2,2", "2,27", "2,52", "2,77", "2,102", "2,127", "2,152", "3,3", "3,28", "3,53", "3,78", "3,103", "3,128", "3,153"]),
+        ("select count(*), sum(x.v) from o, lateral (select u.v from u where u.k = o.b and u.n < o.a) x", &["150,13183"]),
+        ("create function of_text(x text) returns int language sql stable as $$ select once.v from once where once.k = x $$", &[]),
+        ("create function of_two(x text, y int) returns bigint language sql stable as $$ select sum(u.v) from u where u.k = x and u.n = y $$", &[]),
+        ("select sum(of_text(b)), count(of_text(b)), sum(of_two(b, a)), count(of_two(b, a)) from o", &["6000,50,3125,50"]),
+        ("select count(*) from o p, o q where p.id = q.id and (select once.v from once where once.k = p.b and once.v > q.a) is not null", &["48"]),
+    ])
+    .await;
+}
+
+/// A subquery with `random()` or `nextval()` is run for each row, however many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_item_that_answers_anew_runs_for_every_row() {
+    agree(&[
+        ("create table o (id int primary key, a int)", &[]),
+        ("insert into o select n, n % 3 from generate_series(1, 100100) n", &[]),
+        ("create table d (k int primary key, v int)", &[]),
+        ("insert into d values (0, 1), (1, 2), (2, 3)", &[]),
+        ("create sequence s", &[]),
+        ("select count(*), count(distinct x) > 100000 from (select (select d.v + random() from d where d.k = o.a) x from o) q", &["100100,t"]),
+        ("select count(distinct x), max(x) - min(x) from (select (select nextval('s') + 0 * d.v from d where d.k = o.a) x from o) q", &["100100,100099"]),
+        ("select count(distinct x) from (select (select max(d.v) + random() from d where d.k > o.a + 1) x from o) q where x is not null", &["33366"]),
+        ("select count(distinct x) > 100 from (select (select max(d.v) + random() from d where d.k > o.a) x from o where id < 200) q", &["t"]),
+        ("select count(distinct x) from (select id, (select d.v + random() from d where d.k = o.a) x from o order by id limit 7) q", &["7"]),
+        ("select count(distinct x), count(distinct y), count(distinct z) from (select (select d.v from d where d.k = o.a) z, (select d.v + random() from d where d.k = o.a) x, (select d.v + random() from d where d.k = o.a) y from o where id < 50) q", &["49,49,3"]),
+    ])
+    .await;
+}
+
