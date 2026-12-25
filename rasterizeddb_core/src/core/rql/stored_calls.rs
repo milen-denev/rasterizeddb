@@ -140,6 +140,20 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         if calls.is_empty() {
             return Ok(changed.then_some(text));
         }
+        // Each written out in full first, from the last: its defaults, and
+        // its arguments by name.
+        let mut full = false;
+        for call in calls.iter().rev() {
+            if let Some(next) = functions::completed(&text, call, &routines[&call.name]).map_err(|(_, e)| e)? {
+                crate::core::stack_limit::fits_text(most, next.len()).map_err(|(_, e)| e)?;
+                text = next;
+                full = true;
+            }
+        }
+        if full {
+            changed = true;
+            continue;
+        }
         let mut put: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let names = super::call_scope::Text::new(&text);
         let mut written = text.len();
@@ -240,7 +254,7 @@ pub(crate) struct Asking {
 impl Asking {
     /// The call with `args` in place of its own.
     pub(crate) fn with(&self, args: &[String]) -> String {
-        format!("{}({})", identifier(&self.routine.name), args.join(", "))
+        format!("{}({})", identifier(&self.routine.name), functions::argument_list(&self.routine, args))
     }
 
     /// This call of the constants `args`.
@@ -292,14 +306,20 @@ impl Functions {
         let routines = &self.0.routines;
         let mut out = Vec::new();
         for call in functions::outermost_calls(text, &|name: &str| routines.contains_key(name)) {
-            let Some(resolved) = put_in(routines, &text[call.span.clone()])? else { continue };
+            let written = &text[call.span.clone()];
+            let Some(resolved) = put_in(routines, written)? else { continue };
             if !super::table_defaults::holds_a_query(&resolved) && !super::table_defaults::asks_the_session(&resolved) {
                 continue;
             }
             let named = &routines[&call.name];
-            let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
+            // With what it leaves out, each of its arguments in its place.
+            let own = functions::Call { span: 0..written.len(), ..call.clone() };
+            let full = functions::completed(written, &own, named).map_err(|(_, e)| e)?;
+            let full = full.and_then(|full| functions::outermost_calls(&full, &|name: &str| name == call.name).into_iter().next());
+            let args = full.map_or(call.args, |full| full.args);
+            let routine = named.iter().find(|r| r.arg_types.len() == args.len()).or_else(|| named.first());
             if let Some(routine) = routine {
-                out.push(Asking { span: call.span, args: call.args, routine: routine.clone() });
+                out.push(Asking { span: call.span, args, routine: routine.clone() });
             }
         }
         Ok(out)
@@ -889,6 +909,9 @@ mod tests {
             kind: RoutineKind::Function,
             arg_names: vec![arg.to_string()],
             arg_modes: String::new(),
+            arg_defaults: Vec::new(),
+            variadic: false,
+            declared: Vec::new(),
             arg_types: vec!["int".to_string()],
             return_type: "int".to_string(),
             returns_set: false,

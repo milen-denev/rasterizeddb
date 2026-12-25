@@ -81,6 +81,8 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 ### Functions and triggers
 
 - **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body.
+- **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. A 1.2.9 server reads such a function's row, but does not run it.
+- **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, at most 100000. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
@@ -137,7 +139,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 ### Known limits
 
-- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one; `OUT` and `INOUT` parameters of functions (procedures have them). `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
+- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one. `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
 - `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
 - A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
 

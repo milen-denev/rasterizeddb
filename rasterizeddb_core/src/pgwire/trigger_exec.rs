@@ -56,10 +56,13 @@ mod returned_rows;
 mod reg_variables;
 #[path = "set_calls.rs"]
 mod set_calls;
+#[path = "value_calls.rs"]
+mod value_calls;
 #[path = "view_instead.rs"]
 pub(super) mod view_instead;
 pub(super) use plpgsql_statements::run_procedure;
 pub(super) use set_calls::{OfViews, run_by_row};
+pub(super) use value_calls::{run_by_item, run_by_value};
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -2521,8 +2524,9 @@ fn stopped(reason: crate::core::row::error::EvalError) -> Failure {
     (super::sqlstate_for(reason.as_str()).to_string(), reason.as_str().to_string())
 }
 
-/// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
-const MAX_FUNCTION_DEPTH: u32 = 64;
+/// The deepest functions call each other whatever the stack is, which may end
+/// them before (PostgreSQL stops at its stack depth alone).
+const MAX_FUNCTION_DEPTH: u32 = 400;
 /// The deepest triggers fire each other whatever the stack is. It is the
 /// stack that ends a chain, after some 350 firings on a worker's 32 MB.
 const MAX_FIRING_DEPTH: u32 = 1000;
@@ -2604,7 +2608,7 @@ pub(super) async fn run_function(
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
             vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
         }
-        vars.push((format!("${}", n + 1), ty, value));
+        vars.push((format!("${}", routine.declared_place(n) + 1), ty, value));
     }
     let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
     vars.push((plpgsql_statements::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
@@ -2621,7 +2625,10 @@ pub(super) async fn run_function(
             return refused.map(|refused| refused.map(|_| None));
         }
     };
-    vars.extend(returned.iter().flat_map(|returned| returned.variables()));
+    // (`OUT` parameters are declared with the body's own variables.)
+    if routine.declared.is_empty() {
+        vars.extend(returned.iter().flat_map(|returned| returned.variables()));
+    }
     let around = policy_paths::enter_body(state);
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
@@ -2659,6 +2666,17 @@ async fn run_function_body(
     mut vars: Vec<(String, String, Option<String>)>,
     depth: (u32, u32),
 ) -> io::Result<Result<Option<String>, Failure>> {
+    let outputs = routine.out_variables();
+    let declared: Vec<(String, String, Option<String>)> = outputs
+        .iter()
+        .filter(|(name, _)| !routine.arg_names.contains(name))
+        .map(|(name, ty)| (name.clone(), ty.clone(), None))
+        .collect();
+    if !declared.is_empty()
+        && let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &declared, (None, None), &mut vars)).await?
+    {
+        return Ok(Err(e));
+    }
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &block.declarations, (None, None), &mut vars)).await? {
         plpgsql_context::of_body(state, ctx, plpgsql_context::DECLARING);
         return Ok(Err(e));
@@ -2671,6 +2689,14 @@ async fn run_function_body(
     match ran {
         Ok(Some(Returned::Value(v))) => Ok(Ok(if void { None } else { v })),
         Ok(Some(Returned::Leave { exit, .. })) => Ok(Err(plpgsql_statements::outside_a_loop(exit))),
+        Ok(_) if !outputs.is_empty() && ctx.returned.is_some() => {
+            Ok(Box::pin(returned_rows::ended(database, state, ctx, &vars)).await?.map(|()| None))
+        }
+        // The value of its one `OUT` parameter.
+        Ok(_) if let [(name, _)] = outputs.as_slice() => {
+            let value = vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n.eq_ignore_ascii_case(name));
+            Ok(Ok(value.and_then(|v| v.2.clone())))
+        }
         // (Whether it returned a row it owes is asked by its caller.)
         Ok(_) if void || ctx.returned.is_some() => Ok(Ok(None)),
         Ok(_) => Ok(Err(("2F005".into(), "control reached end of function without RETURN".into()))),

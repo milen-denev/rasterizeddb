@@ -690,7 +690,7 @@ pub(super) async fn call(
             values[n] = "NULL".to_string();
         }
     }
-    let sql = format!("CALL {}({})", quote_ident(&routine.name), values.join(", "));
+    let sql = format!("CALL {}({})", quote_ident(&routine.name), functions::argument_list(&routine, &values));
     if let Some(refusal) = body_refusal(database, state, ctx, &sql, false, true).await {
         return Ok(Err(refusal));
     }

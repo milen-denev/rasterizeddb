@@ -332,6 +332,25 @@ pub(crate) fn set_returned(body: &[PlStmt]) -> Option<(&'static str, String)> {
     })
 }
 
+/// The refusal of a `RETURN` or a `RETURN NEXT` with a value in `body`, that
+/// of a function which answers with its `OUT` parameters.
+pub(crate) fn value_returned(body: &[PlStmt]) -> Option<(&'static str, String)> {
+    crate::core::stack_limit::must();
+    let some = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let refused = |what: &str| Some(("42804", format!("{what} cannot have a parameter in function with OUT parameters")));
+    body.iter().find_map(|stmt| match stmt {
+        PlStmt::Return(value) if some(value) => refused("RETURN"),
+        PlStmt::ReturnNext(value) if some(value) => refused("RETURN NEXT"),
+        PlStmt::Block { body, handlers } => value_returned(body).or_else(|| handlers.iter().find_map(|(_, run)| value_returned(run))),
+        PlStmt::If { branches, otherwise } | PlStmt::Case { branches, otherwise, .. } => {
+            branches.iter().find_map(|(_, run)| value_returned(run)).or_else(|| value_returned(otherwise))
+        }
+        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } | PlStmt::Named { body, .. } => value_returned(body),
+        PlStmt::Scoped { block, .. } => value_returned(std::slice::from_ref(&**block)),
+        _ => None,
+    })
+}
+
 /// What is refused of a body where it is written: [`unknown_condition`], and
 /// an `EXIT` or a `CONTINUE` with nothing to leave.
 pub(crate) fn refused_body(body: &[PlStmt]) -> Option<(&'static str, String)> {

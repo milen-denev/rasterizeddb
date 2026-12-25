@@ -1476,6 +1476,7 @@ pub(crate) fn placed(
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
+    let (args, _) = super::functions::without_variadic(args);
     // A relation a query in an argument reads is the caller's too: not the
     // body's `WITH` item of that name.
     let mut kept = None;

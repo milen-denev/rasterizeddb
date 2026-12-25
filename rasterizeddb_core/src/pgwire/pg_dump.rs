@@ -1163,20 +1163,27 @@ fn known_type(dm: &DumpModel, type_oid: i64, typmod: Option<i64>) -> Option<Stri
 
 /// A routine's parameters as `pg_get_function_arguments` writes them with an
 /// empty `search_path`: a type of the database's own is `public.mood`.
-fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
-    let mut out = Vec::with_capacity(p.arg_oids.len());
-    for (i, oid) in p.arg_oids.iter().enumerate() {
+/// Its identity without `with_defaults`.
+fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow, with_defaults: bool) -> String {
+    let procedure = p.kind == "p";
+    let given = |mode: char| mode != 'o' || procedure;
+    let first = p.declared.iter().filter(|(mode, ..)| given(*mode)).count().saturating_sub(p.defaults.len());
+    let functions = if p.defaults.is_empty() { Vec::new() } else { function_names(&dm.model) };
+    let mut out = Vec::with_capacity(p.declared.len());
+    let mut at = 0usize;
+    for (mode, name, oid) in &p.declared {
         let Some(ty) = known_type(dm, *oid, None) else {
-            return p.arguments.clone();
+            return if with_defaults { p.arguments.clone() } else { p.identity.clone() };
         };
-        let mode = match p.kind {
-            "p" => format!("{} ", catalog_model::mode_word(p.arg_modes.as_bytes().get(i).copied())),
-            _ => String::new(),
-        };
-        out.push(match p.arg_names.get(i).filter(|n| !n.is_empty()) {
-            Some(name) => format!("{mode}{} {ty}", ident(name)),
-            None => format!("{mode}{ty}"),
-        });
+        let name = if name.is_empty() { String::new() } else { format!("{} ", ident(name)) };
+        let mut one = format!("{}{name}{ty}", catalog_model::mode_word(*mode, procedure));
+        if given(*mode) {
+            if let Some(default) = at.checked_sub(first).and_then(|n| p.defaults.get(n)).filter(|_| with_defaults) {
+                one.push_str(&format!(" DEFAULT {}", qualify_routines(&pg_default(default), &functions)));
+            }
+            at += 1;
+        }
+        out.push(one);
     }
     out.join(", ")
 }
@@ -1568,7 +1575,6 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
         }
         Kind::Function(oid) => {
             if let Some(p) = dm.model.procs.iter().find(|p| p.oid == *oid) {
-                let arguments = s(routine_arguments(dm, p));
                 rows.push(vec![
                     ("proretset", flag(p.returns_set)),
                     ("prosrc", s(&p.body)),
@@ -1580,8 +1586,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("proconfig", settings_text(&p.settings)),
                     ("procost", s(100)),
                     ("prorows", s(if p.returns_set { 1000 } else { 0 })),
-                    ("funcargs", arguments.clone()),
-                    ("funciargs", arguments),
+                    ("funcargs", s(routine_arguments(dm, p, true))),
+                    ("funciargs", s(routine_arguments(dm, p, false))),
                     ("funcresult", if p.kind == "p" { None } else { s(routine_result(dm, p)) }),
                     ("proleakproof", flag(false)),
                     ("protrftypes", None),
@@ -1884,8 +1890,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 }
             }
             for p in &dm.model.procs {
-                let columns = p.table_columns.iter().map(|(_, oid)| *oid);
-                for ty in p.arg_oids.iter().copied().chain([p.result_oid]).chain(columns).filter_map(own_type) {
+                // What a parameter's default calls or reads the next value of.
+                for default in &p.defaults {
+                    for called in dm.model.procs.iter().filter(|other| other.oid != p.oid && names_call(default, &other.name)) {
+                        deps.push((PG_PROC, p.oid, PG_PROC, called.oid, "n"));
+                    }
+                    for name in crate::core::rql::sequence_catalog::named_in(default) {
+                        if let Some(seq) = dm.rel_named(&unqualified(&name)).filter(|r| r.kind == "S") {
+                            deps.push((PG_PROC, p.oid, PG_CLASS, seq.oid, "n"));
+                        }
+                    }
+                }
+                let columns = p.table_columns.iter().map(|(_, oid)| *oid).chain(p.declared.iter().map(|(.., oid)| *oid));
+                for ty in [p.result_oid].into_iter().chain(columns).filter_map(own_type) {
                     deps.push((PG_PROC, p.oid, PG_TYPE, ty, "n"));
                 }
             }

@@ -3138,6 +3138,7 @@ pub fn function_text(oid: i64, what: &str) -> Option<String> {
             }
             p.result.clone()
         }
+        "identity" => p.identity.clone(),
         _ => p.arguments.clone(),
     })
 }
@@ -3956,17 +3957,17 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 // `proargnames` holds every parameter's name, or is NULL
                 // when none has one; `RETURNS TABLE` adds its columns, mode
                 // `t`, after the parameters.
-                let names: Vec<String> =
-                    p.arg_names.iter().cloned().chain(p.table_columns.iter().map(|(name, _)| name.clone())).collect();
-                let (types, modes) = if !p.arg_modes.is_empty() {
-                    let modes = p.arg_modes.chars().map(|mode| mode.to_string()).collect();
-                    (V::A(p.arg_oids.clone()), V::TA(modes))
-                } else if p.table_columns.is_empty() {
+                let every: Vec<(char, &String, i64)> = p
+                    .declared
+                    .iter()
+                    .map(|(mode, name, oid)| (*mode, name, *oid))
+                    .chain(p.table_columns.iter().map(|(name, oid)| ('t', name, *oid)))
+                    .collect();
+                let names: Vec<String> = every.iter().map(|(_, name, _)| name.to_string()).collect();
+                let (types, modes) = if every.iter().all(|(mode, ..)| *mode == 'i') {
                     (V::N, V::N)
                 } else {
-                    let types = p.arg_oids.iter().copied().chain(p.table_columns.iter().map(|(_, oid)| *oid)).collect();
-                    let modes = p.arg_oids.iter().map(|_| "i").chain(p.table_columns.iter().map(|_| "t"));
-                    (V::A(types), V::TA(modes.map(str::to_string).collect()))
+                    (V::A(every.iter().map(|(.., oid)| *oid).collect()), V::TA(every.iter().map(|(mode, ..)| mode.to_string()).collect()))
                 };
                 let given = p.given_oids();
                 rows.push(vec![
@@ -3987,15 +3988,15 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     // PostgreSQL's defaults for a routine that names neither.
                     V::I(100),
                     V::I(if p.returns_set { 1000 } else { 0 }),
-                    V::I(0),
+                    V::I(p.variadic),
                     t("-"),
                     V::B(false),
                     t("u"),
-                    V::I(0),
+                    V::I(p.defaults.len() as i64),
                     types,
                     modes,
                     if names.iter().all(String::is_empty) { V::N } else { V::TA(names) },
-                    V::N,
+                    if p.defaults.is_empty() { V::N } else { t(p.defaults.join(", ")) },
                     V::N,
                     V::N,
                     V::N,
@@ -5030,6 +5031,10 @@ mod tests {
                 result: "TABLE(total numeric)".to_string(),
                 result_oid: 1700,
                 arguments: "x numeric".to_string(),
+                identity: "x numeric".to_string(),
+                defaults: Vec::new(),
+                variadic: 0,
+                declared: vec![('i', "x".to_string(), 1700)],
                 arg_oids: vec![1700],
                 arg_names: vec!["x".to_string()],
                 arg_modes: String::new(),

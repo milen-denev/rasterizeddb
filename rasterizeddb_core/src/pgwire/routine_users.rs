@@ -139,7 +139,7 @@ async fn drop_unused(
     routine: &Routine,
     last: bool,
 ) -> io::Result<Result<(), Failure>> {
-    let of = |args: usize| last || routine.arg_types.len() == args;
+    let of = |args: usize| last || routine.takes(args);
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
     let unused = users_of(database, &routine.name, &of, &going).into_iter().filter_map(|user| match user {
         User::Unused { table, column } => Some((table, column)),
@@ -165,7 +165,7 @@ async fn drop_unused(
 async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine, last: bool) -> Result<Found, String> {
     let tx = state.current_tx();
     let name = routine.name.as_str();
-    let of = |args: usize| last || routine.arg_types.len() == args;
+    let of = |args: usize| last || routine.takes(args);
     let calls = |text: &str| calls_function(text, name, &of);
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
     // A partition has its parent's.

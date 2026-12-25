@@ -92,6 +92,13 @@ pub fn calls_volatile(text: &str) -> bool {
 /// [`fold_defaults`], then [`fold`] on what it made: a replicating node's
 /// write, with every value a peer would compute anew written into it.
 pub async fn fold_write(sql: &str, database: &rclite::Arc<crate::core::database::Database>) -> Fold {
+    if super::kept_rows::asks(sql) {
+        return Fold::Refused(
+            "a write that calls a function run for each row would find no values on the nodes replicating it: replication \
+             sends the statement, not the rows. Write the values in an INSERT … VALUES, or in a loop of a function"
+                .to_string(),
+        );
+    }
     if let Some(message) = by_place::refuse(sql, database).await {
         return Fold::Refused(message);
     }

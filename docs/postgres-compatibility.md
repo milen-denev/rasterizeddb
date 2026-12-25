@@ -2169,10 +2169,11 @@ the native protocol, and the MySQL and SQL Server front ends.
     USING f(a)`; with constant arguments and a function declared `STABLE` or
     `IMMUTABLE` the `ALTER` works. There a PL/pgSQL body of several statements
     with constant arguments is run once for all rows, and refused (0A000) when
-    it writes or calls `random()`, `nextval()` or the like. So is a `VOLATILE`
-    one with such a body in the list, the condition or the `SET` of a query
-    over more than one row, which PostgreSQL runs for each: `(SELECT f(1))`
-    runs it once. A query or a branch of a `UNION` that gives no row, by its
+    it writes or calls `random()`, `nextval()` or the like. A `VOLATILE` one
+    with such a body is run for each row where its call is a whole item of the
+    select list (see `CREATE FUNCTION` below), and is refused in the condition
+    or the `SET` of a query over more than one row: `(SELECT f(1))` runs it
+    once. A query or a branch of a `UNION` that gives no row, by its
     condition or a `LIMIT 0`, does not run it.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
@@ -2600,6 +2601,23 @@ source) all run now and are no longer gaps. What is still missing:
   `CREATE FUNCTION` function and an argument reads a column; and
   in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
   ON` or `FOR UPDATE`.
+  Parameters may have a `DEFAULT`, be named in a call (`f(a => 1)`), and be
+  `OUT`, `INOUT` or `VARIADIC`; a `LANGUAGE javascript` function has no `OUT`
+  or `VARIADIC` ones. Functions of one name are told apart by their number of
+  arguments, not by the types (42723).
+  A function that cannot be written into the query (a loop, a write, an
+  exception handler, a call of itself) and whose argument reads a column is
+  run beforehand. One that writes, or calls `random()` or the like, is run
+  once for each row, in their order, where its call is a whole item of the
+  select list of a `SELECT` or an `INSERT … SELECT` without `DISTINCT`,
+  `OFFSET` or a set operation, for at most 100000 rows of one statement
+  (54000); elsewhere it is refused (0A000). Another is
+  run once for each different set of arguments, at most 100000 (54000), also
+  for rows that a `LIMIT` leaves out, so an error it raises for one of those
+  is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`,
+  `RETURNING`, `ON CONFLICT` and a `SET` of several columns, and one that does not write in an
+  `UPDATE`, a `DELETE` or an `INSERT … SELECT` on a node that replicates by
+  statements. Calls nest at most 400 deep (54001).
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
