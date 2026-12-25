@@ -10248,7 +10248,12 @@ async fn update_from_join(
                 projection.extend(source_refs.iter().cloned());
                 let source_types = source_refs
                     .iter()
-                    .map(|r| joined_returning_types(r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t))
+                    .map(|r| {
+                        joined_returning_types(r, source_clause, database)
+                            .and_then(|t| t.into_iter().next())
+                            .map(|(_, t)| t)
+                            .or_else(|| source_array_type(r, source_clause, database))
+                    })
                     .collect();
                 sources.push(AssignedValue::Computed {
                     text: stripped.clone(),
@@ -10450,7 +10455,7 @@ async fn update_from_join(
                         let at = source_at + offset;
                         let literal = assigned_literal(&row.columns[at], scales.as_deref(), at)
                             .ok_or_else(|| "a joined value cannot be written".to_string())?;
-                        let literal = as_the_columns_type(literal, sql_type.as_deref(), &row.columns[at].column_type);
+                        let literal = as_the_columns_type(literal, sql_type.as_deref(), &row.columns[at]);
                         bindings.push((reference.clone(), literal));
                     }
                     substitute_outer_refs(text, &bindings)
@@ -10791,7 +10796,30 @@ pub(crate) fn joined_returning_types(
     database: &Database,
 ) -> Option<Vec<(String, String)>> {
     use crate::core::db_type::DbType;
-    // Each relation of the list as `name [AS] alias`.
+    let relations = listed_relations(source_clause);
+    let aliases = source_aliases(source_clause);
+    let mut typed = Vec::new();
+    for reference in qualified_refs(returning, &aliases) {
+        let field = source_field(&reference, &relations, database)?;
+        let sql_type = match &field.db_type {
+            DbType::STRING => "TEXT".to_string(),
+            DbType::DECIMAL => "NUMERIC".to_string(),
+            other => {
+                let named = crate::core::rql::table_functions::sql_type(other, None, field.without_time_zone);
+                if named == "TEXT" {
+                    return None;
+                }
+                named
+            }
+        };
+        typed.push((reference, sql_type));
+    }
+    Some(typed)
+}
+
+/// Each relation of a source list, `name [AS] alias`, as its alias and its
+/// name.
+fn listed_relations(source_clause: &str) -> Vec<(String, String)> {
     let mut relations: Vec<(String, String)> = Vec::new();
     for item in crate::core::rql::lexer_ct::split_definitions(source_clause) {
         let words: Vec<&str> = item.split_whitespace().collect();
@@ -10808,31 +10836,42 @@ pub(crate) fn joined_returning_types(
         let name = name.strip_prefix("public.").unwrap_or(name);
         relations.push((alias.trim_matches('"').to_string(), name.to_string()));
     }
-    let aliases = source_aliases(source_clause);
-    let mut typed = Vec::new();
-    for reference in qualified_refs(returning, &aliases) {
-        let span = qualified_ref_spans(&reference).into_iter().next()?;
-        let (_, relation) = relations.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(&span.qualifier))?;
-        let table = database.schema_view(relation)?;
-        let field = table
-            .schema()
-            .fields
-            .iter()
-            .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column))?;
-        let sql_type = match &field.db_type {
-            DbType::STRING => "TEXT".to_string(),
-            DbType::DECIMAL => "NUMERIC".to_string(),
-            other => {
-                let named = crate::core::rql::table_functions::sql_type(other, None, field.without_time_zone);
-                if named == "TEXT" {
-                    return None;
-                }
-                named
-            }
-        };
-        typed.push((reference, sql_type));
+    relations
+}
+
+/// The column `reference` names in one of `relations` ([`listed_relations`]).
+fn source_field(
+    reference: &str,
+    relations: &[(String, String)],
+    database: &Database,
+) -> Option<crate::core::row::schema::SchemaField> {
+    let span = qualified_ref_spans(reference).into_iter().next()?;
+    let (_, relation) = relations.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(&span.qualifier))?;
+    let table = database.schema_view(relation)?;
+    table.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column)).cloned()
+}
+
+/// The type of the array column `reference` names in the source list, as a
+/// cast writes it. `None` for any other column.
+fn source_array_type(reference: &str, source_clause: &str, database: &Database) -> Option<String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{TextTypmod, element_db_type};
+    let field = source_field(reference, &listed_relations(source_clause), database)?;
+    if field.db_type != DbType::ARRAY {
+        return None;
     }
-    Some(typed)
+    let element = match field.text_typmod() {
+        Some(TextTypmod::Element(code)) => {
+            element_db_type(code).and_then(|t| crate::core::value_codec::element_read_type(&t))
+        }
+        _ => None,
+    };
+    let element = match element {
+        Some(element) => array_element_name(&element)?,
+        // `text`, `varchar` and `character`.
+        None => "TEXT",
+    };
+    Some(format!("{element}[]"))
 }
 
 /// Rows a joined write writes back per statement. A statement's storage
@@ -11904,7 +11943,9 @@ fn typed_float_literal(cell: &crate::core::row::row::Column) -> Option<String> {
 /// a key predicate or a recheck compares by value, which no scale changes,
 /// and a CAST there costs a point lookup its literal. Past the engine's
 /// nine places a cast is refused, so those stay bare (and the expression
-/// reads them at nine places, as before).
+/// reads them at nine places, as before). A whole number says its type too,
+/// `CAST(7 AS numeric)`: alone it is an integer, `7 / 2` is 3, and `trunc` of
+/// one past 2^53 is a float's nearest.
 fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, at: usize) -> Option<String> {
     if let Some(typed) = typed_float_literal(cell) {
         return Some(typed);
@@ -11914,17 +11955,46 @@ fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>
     let typed = cell.column_type == crate::core::db_type::DbType::DECIMAL
         && (1..=crate::core::value_codec::DECIMAL_SCALE).contains(&scale)
         && literal.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.');
-    Some(if typed { format!("CAST({literal} AS NUMERIC(38, {scale}))") } else { literal })
+    if typed {
+        return Some(format!("CAST({literal} AS NUMERIC(38, {scale}))"));
+    }
+    // Past 29 digits the engine's own `numeric` holds none.
+    let digits = literal.strip_prefix('-').unwrap_or(&literal);
+    let whole = cell.column_type == crate::core::db_type::DbType::DECIMAL
+        && (1..=29).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    Some(if whole { format!("CAST({literal} AS numeric)") } else { literal })
 }
 
-/// `literal`, a value an assigned expression reads, under the type of its
-/// column when it is written in quotes: `s.d + 1` over a date was a text plus
-/// a number. `sql_type` as the source's schema names it, else what the join
-/// `carried` it as; which kind an unnamed timestamp is that does not tell.
-fn as_the_columns_type(literal: String, sql_type: Option<&str>, carried: &crate::core::db_type::DbType) -> String {
+/// `literal`, the value `cell` an assigned expression reads, under the type
+/// of its column when it is written in quotes: `s.d + 1` over a date was a
+/// text plus a number. `sql_type` as the source's schema names it, else what
+/// the join carried it as; which kind an unnamed timestamp is that does not
+/// tell. An array is written with its elements' type, and the NULL of a
+/// number's column as that number's, which `trunc(NULL)` had no function for.
+/// So is an array's NULL, which `||` reads as no elements and not as unknown.
+fn as_the_columns_type(literal: String, sql_type: Option<&str>, cell: &crate::core::row::row::Column) -> String {
     use crate::core::db_type::DbType;
+    if literal == "NULL" {
+        const NUMBERS: &[&str] = &["SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "NUMERIC"];
+        return match sql_type.filter(|t| NUMBERS.contains(t)) {
+            Some(t) => format!("CAST(NULL AS {t})"),
+            None => match sql_type.filter(|t| t.ends_with("[]")) {
+                Some(t) => format!("(NULL::{t})"),
+                None => literal,
+            },
+        };
+    }
     if !(literal.starts_with('\'') && literal.ends_with('\'')) {
         return literal;
+    }
+    let carried = &cell.column_type;
+    if *carried == DbType::ARRAY {
+        // In parentheses, for the subscript or the `ANY (…)` it may be in.
+        return match array_type_of(cell.data.into_slice()) {
+            Some(t) => format!("({literal}::{t}[])"),
+            None => literal,
+        };
     }
     let own = match (sql_type, carried) {
         (Some(_), _) => None,
@@ -11938,6 +12008,28 @@ fn as_the_columns_type(literal: String, sql_type: Option<&str>, carried: &crate:
             format!("{literal}::{t}")
         }
         _ => literal,
+    }
+}
+
+/// The name of a stored array's element type, for a cast to the array.
+/// `None` for one that has no cast here: the array is its text, as before.
+fn array_type_of(raw: &[u8]) -> Option<&'static str> {
+    use crate::core::value_codec::{array_element_type, decode_array};
+    match array_element_type(raw) {
+        Some(element) => array_element_name(&element),
+        // `text`, `varchar` and `character`.
+        None => matches!(decode_array(raw)?.0, 25 | 1043 | 1042).then_some("TEXT"),
+    }
+}
+
+/// An array's element type as a cast to the array names it, `None` for one
+/// with no such cast here.
+fn array_element_name(element: &crate::core::db_type::DbType) -> Option<&'static str> {
+    use crate::core::db_type::DbType;
+    match element {
+        DbType::F64 => Some("DOUBLE PRECISION"),
+        DbType::BIT | DbType::VARBIT => None,
+        element => crate::core::rql::cte::sql_type_name(element),
     }
 }
 
