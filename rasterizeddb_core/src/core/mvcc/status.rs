@@ -640,14 +640,32 @@ impl StatusLog {
         &self.prepared_at_open
     }
 
-    fn record_bits(&self, tx: TxId, bits: u8) {
+    /// Records a transaction with savepoints committed: `live` (itself and
+    /// every savepoint still in it) committed, its savepoints in
+    /// `rolled_back` aborted. Under one hold of the lock: a flush by another
+    /// session in between would put the commit on disk without its
+    /// savepoints', and a crash then would leave the transaction without the
+    /// rows they wrote.
+    pub fn record_committed_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        let mut inner = self.inner.lock();
+        for tx in live {
+            self.record_locked(&mut inner, *tx, BITS_COMMITTED);
+        }
+        for tx in rolled_back {
+            self.record_locked(&mut inner, *tx, BITS_ABORTED);
+        }
+    }
 
+    fn record_bits(&self, tx: TxId, bits: u8) {
+        self.record_locked(&mut self.inner.lock(), tx, bits);
+    }
+
+    fn record_locked(&self, inner: &mut Inner, tx: TxId, bits: u8) {
         // The lock still serializes writers: four transactions share a byte, so
         // the read-modify-write below is only atomic because nobody else is in
         // it. Readers need no lock — see [`Bitmap`]. It also serializes writers
         // against a settle, which swaps the generation under the same lock, so
         // the generation loaded here is the one this write lands in.
-        let mut inner = self.inner.lock();
         let view = self.view.load();
         // Every settled id is below every running transaction — a settle never
         // moves past `oldest_active` — so its outcome is final and nothing

@@ -1777,13 +1777,30 @@ impl TransactionManager {
             self.signal_ended();
             return;
         }
-        self.status.record(tx, TxOutcome::Committed);
+        self.record_commit(tx);
         self.committed.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
         self.retire_family(tx);
         self.signal_ended();
         self.maybe_settle();
+    }
+
+    /// Records `tx` committed, and with it, as one record, the outcomes of
+    /// its savepoints: their rows carry their own ids, and what ties those to
+    /// `tx` is only in memory.
+    fn record_commit(&self, tx: TxId) {
+        let family: Option<(Vec<TxId>, Vec<TxId>)> = {
+            let inner = self.inner.read();
+            // The usual transaction opened none.
+            inner.children.get(&tx).is_some_and(|kids| !kids.is_empty()).then(|| {
+                Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
+            })
+        };
+        match family {
+            Some((live, rolled_back)) => self.status.record_committed_family(&live, &rolled_back),
+            None => self.status.record(tx, TxOutcome::Committed),
+        }
     }
 
     /// Ends `tx` without effect. Its versions stay on disk until vacuumed, but
@@ -3143,6 +3160,34 @@ mod savepoint_durability {
         m.abort(tx);
         m.commit(tx);
         assert_eq!(m.outcome(tx), TxOutcome::Aborted);
+    }
+
+    /// Another session's flush may come right after a commit is recorded, and
+    /// the server may stop right after that flush: the savepoints' outcomes
+    /// are on disk with the commit, or their rows would be missing from it.
+    #[test]
+    fn a_flush_never_writes_a_commit_without_its_savepoints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let copy = dir.path().join("copy");
+        let m = std::sync::Arc::new(TransactionManager::new(StatusLog::open(&path).expect("open")));
+        let outer = m.begin();
+        let kept = m.begin_savepoint(outer);
+        let nested = m.begin_savepoint(kept);
+        let undone = m.begin_savepoint(outer);
+        m.rollback_savepoint(undone);
+        let (at, to, flusher) = (path.clone(), copy.clone(), std::sync::Arc::downgrade(&m));
+        super::commit_test_hooks::after_record(&m, outer, move || {
+            flusher.upgrade().expect("the manager").flush().expect("flush");
+            std::fs::copy(&at, &to).expect("copy");
+        });
+        m.commit(outer);
+
+        let after = StatusLog::open(&copy).expect("reopen");
+        assert_eq!(after.outcome(outer), TxOutcome::Committed);
+        assert_eq!(after.outcome(kept), TxOutcome::Committed);
+        assert_eq!(after.outcome(nested), TxOutcome::Committed);
+        assert_ne!(after.outcome(undone), TxOutcome::Committed);
     }
 
     #[test]
