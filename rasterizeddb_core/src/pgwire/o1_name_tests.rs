@@ -237,7 +237,10 @@ async fn a_call_kept_by_its_signature_marks_the_directory() {
 /// write asks for the right to the one that is called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_right_is_that_of_the_function_meant() {
-    agree(&[
+    use crate::core::cancel::{VIEWER, Viewer};
+    // (`COMMENT ON` asks the role of a session a client opened.)
+    let login = Viewer { user: "rasterized".to_string(), superuser: true };
+    let asked = agree(&[
         ("create role o1_ru", &[]),
         ("create function r2(int) returns int language sql immutable as 'select $1'", &[]),
         ("create function r2(text) returns int language sql immutable as 'select 2'", &[]),
@@ -260,12 +263,13 @@ async fn a_right_is_that_of_the_function_meant() {
         ("grant execute on function r2(text) to o1_ru", &["!42501"]),
         ("reset role", &[]),
         ("select obj_description('r2(int)'::regprocedure)", &["mine"]),
+        ("select obj_description('r2(int)'::regprocedure, 'pg_proc'), obj_description('r2(text)'::regprocedure, 'pg_proc')", &["mine,NULL"]),
         ("drop table rt, rs", &[]),
         ("drop function r2(int)", &[]),
         ("drop function r2(text)", &[]),
         ("drop role o1_ru", &[]),
-    ])
-    .await;
+    ]);
+    VIEWER.scope(login, Box::pin(asked)).await;
 }
 
 /// A temporary table takes a `NOT ENFORCED` constraint, a partition has its
