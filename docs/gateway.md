@@ -477,6 +477,9 @@ older gateway asks for no check.
 - **BEGIN.** The gateway records `BEGIN` (and any `SET LOCAL` that follows
   it) and answers it itself. It sends them to the shard together with the
   transaction's first routed statement.
+- **`standard_conforming_strings`.** The client is told when it changes, as at
+  a shard's own port. While it is `off`, a backslash in a string without `E`
+  is refused with `0A000`, by the gateway as by the shards.
 - **One shard per transaction.** A statement that would reach another shard
   is refused with `0A000`. This is stricter than the plan's READ COMMITTED
   allowance for read-only statements on other shards.

@@ -58,6 +58,7 @@ pub mod scram;
 pub mod session;
 pub mod split;
 pub mod state;
+mod strings;
 #[cfg(test)]
 mod test_shard;
 

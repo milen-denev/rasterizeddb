@@ -97,6 +97,17 @@ fn split_options(s: &str) -> Vec<String> {
     out
 }
 
+/// The names of a column list: a quoted one may have a comma in it.
+fn names(list: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(list);
+    std::iter::from_fn(move || {
+        let list = rest?;
+        let comma = crate::split::find(list, b',');
+        rest = comma.map(|at| &list[at + 1..]);
+        Some(&list[..comma.unwrap_or(list.len())])
+    })
+}
+
 /// The longest options and the most columns that are taken apart: a statement
 /// can be as large as a message, and its words cost many times its text.
 const MAX_OPTIONS: usize = 64 << 10;
@@ -106,28 +117,28 @@ const MAX_COLUMNS: usize = i16::MAX as usize;
 /// for any other statement (a COPY TO, a COPY from a file or program),
 /// `Some(Err)` for one this does not split.
 pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
-    let t = sql.trim().trim_end_matches(';').trim();
+    let one = crate::split::one(sql);
+    let t = one.as_deref().unwrap_or_else(|| crate::split::past(sql).trim_end());
     if !t.get(..4)?.eq_ignore_ascii_case("copy") || !t.as_bytes().get(4)?.is_ascii_whitespace() {
         return None;
     }
     let rest = t[4..].trim_start();
     // The table, up to its column list or FROM.
-    let upper = rest.to_ascii_uppercase();
-    let from_at = upper.find(" FROM ")?;
+    let from_at = crate::split::words(rest).find(|(_, w)| w.eq_ignore_ascii_case("from"))?.0;
     let target = rest[..from_at].trim();
-    let (table, columns) = match target.find('(') {
+    let (table, columns) = match crate::split::find(target, b'(') {
         Some(open) => {
             let close = target.rfind(')')?;
             let list = target.get(open + 1..close)?;
-            if list.split(',').nth(MAX_COLUMNS).is_some() {
+            if names(list).nth(MAX_COLUMNS).is_some() {
                 return Some(Err(format!("54011: a COPY names at most {MAX_COLUMNS} columns")));
             }
-            let cols = list.split(',').map(unquote_ident).collect();
+            let cols = names(list).map(unquote_ident).collect();
             (unquote_ident(&target[..open]), Some(cols))
         }
         None => (unquote_ident(target), None),
     };
-    let after = rest[from_at + 6..].trim_start();
+    let after = rest[from_at + 4..].trim_start();
     if !after.get(..5)?.eq_ignore_ascii_case("stdin") {
         return None;
     }
@@ -517,6 +528,10 @@ mod tests {
         assert_eq!((c.csv, c.delimiter, c.null.as_slice()), (false, b'\t', &b"\\N"[..]));
         let c = parse("COPY t FROM STDIN CSV HEADER DELIMITER AS '|'").unwrap().unwrap();
         assert!(c.csv && c.header && c.delimiter == b'|');
+        let c = parse("-- a\rCOPY/* b */\"a FROM (b\"\n(\"x,y)\", z)\nFROM\tSTDIN -- c").unwrap().unwrap();
+        assert_eq!((c.table.as_str(), c.columns), ("a FROM (b", Some(vec!["x,y)".to_string(), "z".to_string()])));
+        assert!(parse("COPY t FROM STDIN; SELECT 1").unwrap().is_err());
+        assert!(parse("COPY t FROM STDIN (DELIMITER ';') ;").unwrap().unwrap().delimiter == b';');
         assert!(parse("COPY t TO STDOUT").is_none());
         assert!(parse("COPY t FROM '/etc/passwd'").is_none());
         assert!(parse("COPY t FROM STDIN (FORMAT binary)").unwrap().is_err());

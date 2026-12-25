@@ -39,24 +39,28 @@ fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// Where the quoted string, identifier, dollar quote or comment starting
-/// at `i` ends (the index after it), or `None` when none starts there. An
-/// unterminated one runs to the end.
-fn skip(b: &[u8], i: usize) -> Option<usize> {
+/// Where the quoted string, identifier or dollar quote starting at `i` ends
+/// (the index after it), and whether it is closed: one that is not runs to the
+/// end. `None` when none starts there.
+///
+/// This and [`comment`] end each where the shards do (`rasterizeddb_core`'s
+/// `sql_scan`): what is text to one and a string to the other is run in another
+/// way than it was judged.
+fn quoted(b: &[u8], i: usize) -> Option<(usize, bool)> {
     match b[i] {
         b'\'' => {
             // E'…' takes backslash escapes.
-            let escapes = i > 0 && matches!(b[i - 1], b'e' | b'E') && (i < 2 || !ident(b[i - 2]));
+            let escapes = escapes_at(b, i);
             let mut j = i + 1;
             while j < b.len() {
                 match b[j] {
                     b'\\' if escapes => j += 2,
                     b'\'' if b.get(j + 1) == Some(&b'\'') => j += 2,
-                    b'\'' => return Some(j + 1),
+                    b'\'' => return Some((j + 1, true)),
                     _ => j += 1,
                 }
             }
-            Some(b.len())
+            Some((b.len(), false))
         }
         b'"' => {
             let mut j = i + 1;
@@ -66,31 +70,46 @@ fn skip(b: &[u8], i: usize) -> Option<usize> {
                         j += 2;
                         continue;
                     }
-                    return Some(j + 1);
+                    return Some((j + 1, true));
                 }
                 j += 1;
             }
-            Some(b.len())
+            Some((b.len(), false))
         }
         b'$' if i == 0 || !ident(b[i - 1]) => {
             // $tag$ … $tag$; `$1` is a parameter, not a quote.
-            let mut j = i + 1;
-            if b.get(j).is_some_and(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            while j < b.len() && ident(b[j]) {
-                j += 1;
-            }
-            if b.get(j) != Some(&b'$') {
-                return None;
-            }
-            let tag = &b[i..=j];
-            let body = j + 1;
-            let end = b[body..].windows(tag.len()).position(|w| w == tag).map_or(b.len(), |p| body + p + tag.len());
-            Some(end)
+            let body = i + tag_len(b, i)?;
+            let tag = &b[i..body];
+            let end = b[body..].windows(tag.len()).position(|w| w == tag).map(|p| body + p + tag.len());
+            Some((end.unwrap_or(b.len()), end.is_some()))
         }
-        b'-' if b.get(i + 1) == Some(&b'-') => Some(b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p)),
-        b'/' if b.get(i + 1) == Some(&b'*') => {
+        _ => None,
+    }
+}
+
+/// Whether the `'` at `i` opens an `E'…'`.
+fn escapes_at(b: &[u8], i: usize) -> bool {
+    i > 0 && matches!(b[i - 1], b'e' | b'E') && (i < 2 || !(ident(b[i - 2]) || b[i - 2] == b'$'))
+}
+
+/// The length of the tag of the dollar quote the `$` at `i` opens.
+fn tag_len(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < b.len() && ident(b[j]) {
+        j += 1;
+    }
+    (b.get(j) == Some(&b'$')).then_some(j + 1 - i)
+}
+
+/// Where the comment starting at `i` ends, a `--` one before its line end
+/// (`\n` or `\r`), and whether it is closed.
+fn comment(b: &[u8], i: usize) -> Option<(usize, bool)> {
+    match (b[i], b.get(i + 1)) {
+        (b'-', Some(b'-')) => Some((b[i..].iter().position(|c| matches!(c, b'\n' | b'\r')).map_or(b.len(), |p| i + p), true)),
+        (b'/', Some(b'*')) => {
             let (mut depth, mut j) = (1, i + 2);
             while j < b.len() && depth > 0 {
                 if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
@@ -103,20 +122,207 @@ fn skip(b: &[u8], i: usize) -> Option<usize> {
                     j += 1;
                 }
             }
-            Some(j)
+            Some((j, depth == 0))
         }
         _ => None,
     }
 }
 
+/// The end of the quoted run or comment that starts at `i`.
+fn skip(b: &[u8], i: usize) -> Option<usize> {
+    quoted(b, i).or_else(|| comment(b, i)).map(|(end, _)| end)
+}
+
+/// Past the white space and the comments at `i`.
+fn gap(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if let Some((end, _)) = comment(b, i) {
+            i = end;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Where the statement that `from` is in ends: at its `;`, or with the text.
+/// `None` when another statement follows, or a quote or comment is left open.
+fn statement_end(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    let mut end = None;
+    while i < b.len() {
+        if let Some((to, closed)) = comment(b, i).or_else(|| quoted(b, i)) {
+            if !closed || (end.is_some() && comment(b, i).is_none()) {
+                return None;
+            }
+            i = to.max(i + 1);
+            continue;
+        }
+        if b[i] == b';' {
+            end.get_or_insert(i);
+        } else if end.is_some() && !b[i].is_ascii_whitespace() {
+            return None;
+        }
+        i += 1;
+    }
+    Some(end.unwrap_or(b.len()))
+}
+
+/// `text` from its first word on: past white space, comments and empty
+/// statements.
+pub fn past(text: &str) -> &str {
+    let mut t = text.trim_start();
+    loop {
+        let rest = t.strip_prefix(';').unwrap_or(t);
+        let next = rest[gap(rest.as_bytes(), 0)..].trim_start();
+        if next.len() == t.len() {
+            return t;
+        }
+        t = next;
+    }
+}
+
+/// The one statement `text` is, for a reader of its words: without the `;`
+/// behind it, and with one blank for each comment and white space between its
+/// words. `None` for several statements, and for one that leaves a quote or a
+/// comment open, which its shard refuses.
+pub fn one(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let text = past(text);
+    let text = &text[..statement_end(text.as_bytes(), 0)?];
+    let b = text.as_bytes();
+    let mut out: Option<String> = None;
+    let (mut i, mut copied) = (0usize, 0usize);
+    while i < b.len() {
+        let to = gap(b, i);
+        if to == i {
+            let end = quoted(b, i).map_or(i + 1, |(end, _)| end);
+            // A quoted name is a word of its own, with a blank or without.
+            if b[i] == b'"' {
+                for at in [i, end] {
+                    if at > 0 && b.get(at).is_some_and(|c| *c == b'"' || ident(*c)) && (b[at - 1] == b'"' || ident(b[at - 1])) {
+                        let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        o.push_str(&text[copied..at]);
+                        o.push(' ');
+                        copied = at;
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        let between = &b[i..to];
+        if between != b" " {
+            let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            o.push_str(&text[copied..i]);
+            // Two strings with a line end between them are one string.
+            let joins = i > 0 && b[i - 1] == b'\'' && between.iter().any(|c| matches!(c, b'\n' | b'\r')) && !between.windows(2).any(|w| w == b"/*");
+            o.push(if joins { '\n' } else { ' ' });
+            copied = to;
+        }
+        i = to;
+    }
+    Some(match out {
+        None => text.trim_end().into(),
+        Some(mut o) => {
+            o.push_str(&text[copied..]);
+            o.truncate(o.trim_end().len());
+            o.into()
+        }
+    })
+}
+
+/// The words of `text` outside its quotes and comments, and where each is, one
+/// at a time: a statement can be very long.
+pub fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            if let Some(end) = skip(b, i) {
+                i = end.max(i + 1);
+            } else if ident(b[i]) {
+                let from = i;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                return Some((from, &text[from..i]));
+            } else {
+                i += 1;
+            }
+        }
+        None
+    })
+}
+
+/// Where the first `byte` outside the quotes and comments of `text` is.
+pub fn find(text: &str, byte: u8) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match skip(b, i) {
+            Some(end) => i = end.max(i + 1),
+            None if b[i] == byte => return Some(i),
+            None => i += 1,
+        }
+    }
+    None
+}
+
+/// Whether `sql` has a backslash that `standard_conforming_strings = off`
+/// reads as an escape and a shard does not: one in a string without an `E`,
+/// the strings in a dollar-quoted body too. The shards ask the same
+/// (`sql_scan::backslash_in_plain_string`).
+pub fn backslash_in_plain_string(sql: &str) -> bool {
+    if !sql.contains('\\') {
+        return false;
+    }
+    // Text still to be read, and how many bodies it is inside of.
+    let mut left = vec![(sql.as_bytes(), 0usize)];
+    while let Some((b, depth)) = left.pop() {
+        let mut i = 0usize;
+        while i < b.len() {
+            if let Some((end, _)) = comment(b, i) {
+                i = end;
+                continue;
+            }
+            let Some((end, closed)) = quoted(b, i) else {
+                i += 1;
+                continue;
+            };
+            if b[i..end].contains(&b'\\') {
+                match b[i] {
+                    b'\'' if !escapes_at(b, i) => return true,
+                    b'$' if depth == 8 => return true,
+                    b'$' => {
+                        let tag = tag_len(b, i).unwrap_or(1);
+                        left.push((&b[i + tag..if closed { end - tag } else { end }], depth + 1));
+                    }
+                    _ => {}
+                }
+            }
+            i = end;
+        }
+    }
+    false
+}
+
+/// `value` as a string constant that is read the same whatever
+/// `standard_conforming_strings` is.
+pub fn literal(value: &str) -> String {
+    let quoted = value.replace('\'', "''");
+    if quoted.contains('\\') { format!("E'{}'", quoted.replace('\\', "\\\\")) } else { format!("'{quoted}'") }
+}
+
 /// The rows of `INSERT … VALUES (…), …`, or `None` for anything else (one
 /// row, `DEFAULT VALUES`, `INSERT … SELECT`, a `WITH` in front, text this
-/// does not follow).
+/// does not follow, a second statement behind it).
 pub fn split(sql: &str) -> Option<Rows<'_>> {
     let t = sql.trim_end();
     let t = t.strip_suffix(';').unwrap_or(t);
     let b = t.as_bytes();
-    let start = t.len() - t.trim_start().len();
+    let start = t.len() - past(t).len();
     if !t[start..].get(..6)?.eq_ignore_ascii_case("insert") {
         return None;
     }
@@ -151,10 +357,7 @@ pub fn split(sql: &str) -> Option<Rows<'_>> {
         }
         i += 1;
     };
-    let mut i = values_end;
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    let mut i = gap(b, values_end);
     let head = &t[..i];
     let mut rows = Vec::new();
     loop {
@@ -185,19 +388,15 @@ pub fn split(sql: &str) -> Option<Rows<'_>> {
             i += 1;
         }
         rows.push(&t[row_start..i]);
-        let mut j = i;
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
+        let j = gap(b, i);
         if b.get(j) == Some(&b',') {
-            i = j + 1;
-            while i < b.len() && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            i = gap(b, j + 1);
             continue;
         }
         break;
     }
+    // What follows goes with the rows of every shard.
+    statement_end(b, i)?;
     (rows.len() > 1).then_some(Rows { head, rows, tail: &t[i..] })
 }
 
@@ -272,6 +471,63 @@ mod tests {
         assert_eq!(r.tail, " ON CONFLICT (a) DO NOTHING");
         let r = split("INSERT INTO t VALUES ('it''s', 1),(2,3)").unwrap();
         assert_eq!(r.rows, vec!["('it''s', 1)", "(2,3)"]);
+    }
+
+    #[test]
+    fn comments_between_rows_belong_to_none() {
+        let r = split("/* rows */ INSERT INTO t VALUES -- (0)\r(1), /* ), ( */ (2) -- two\r, (3) /* a /* b */ c */ ON CONFLICT DO NOTHING; -- end").unwrap();
+        assert_eq!(r.rows, vec!["(1)", "(2)", "(3)"]);
+        assert_eq!(r.statement(&[1]), "/* rows */ INSERT INTO t VALUES -- (0)\r(2) /* a /* b */ c */ ON CONFLICT DO NOTHING; -- end");
+        // A line ends at a carriage return, also in a row.
+        assert_eq!(split("INSERT INTO t VALUES (1 -- ), (9)\r), (2)").unwrap().rows, vec!["(1 -- ), (9)\r)", "(2)"]);
+        for sql in ["INSERT INTO t VALUES (1), (2) /* open", "INSERT INTO t VALUES (1), (2); DELETE FROM t", "INSERT INTO t VALUES (1), (2) RETURNING 'a"] {
+            assert_eq!(split(sql), None, "{sql}");
+        }
+        assert_eq!(renumber("SELECT $3 -- $4\r, $5 /* /* */ $6 */").unwrap(), ("SELECT $1 -- $4\r, $2 /* /* */ $6 */".to_string(), vec![3, 5]));
+    }
+
+    #[test]
+    fn one_statement_is_read_without_its_comments() {
+        for (sql, is) in [
+            ("COMMIT", Some("COMMIT")),
+            (" ; /* a */ COMMIT/* b */ ; ; -- c", Some("COMMIT")),
+            ("-- a\rCOMMIT", Some("COMMIT")),
+            ("-- a COMMIT", Some("")),
+            ("/* /* */ COMMIT */ ROLLBACK", Some("ROLLBACK")),
+            ("DROP/* c */ROLE\n\t r", Some("DROP ROLE r")),
+            ("SET a = 'x;  --y' ;", Some("SET a = 'x;  --y'")),
+            ("SET a = E'\\';  ' -- y\r", Some("SET a = E'\\';  '")),
+            ("SELECT \"a  ;b\",  $q$ ;  $q$", Some("SELECT \"a  ;b\", $q$ ;  $q$")),
+            ("SELECT 'a' -- c\n 'b'", Some("SELECT 'a'\n'b'")),
+            ("SELECT 'é'  , é ", Some("SELECT 'é' , é")),
+            ("SET LOCAL\"a.b\"TO 1", Some("SET LOCAL \"a.b\" TO 1")),
+            ("SELECT U&'\\' ; ", Some("SELECT U&'\\'")),
+            ("BEGIN; COMMIT", None),
+            ("BEGIN; 'x'", None),
+            ("BEGIN -- a\r; COMMIT", None),
+            ("COMMIT /* open", None),
+            ("COMMIT /* /* */", None),
+            ("SET a = 'open", None),
+            ("SET a = \"open", None),
+            ("SET a = $x$ open $$", None),
+        ] {
+            assert_eq!(one(sql).as_deref(), is, "{sql:?}");
+        }
+        let read = |sql: &'static str| words(sql).map(|(_, w)| w).collect::<Vec<_>>();
+        assert_eq!(read("a 'b' \"c\" /* d */ -- e\rf $$g$$ $x$h$x$ i"), ["a", "f", "i"]);
+        assert_eq!(find("\"a(\" /* ( */ (", b'('), Some(13));
+    }
+
+    #[test]
+    fn a_backslash_that_would_be_an_escape_is_found() {
+        let found = backslash_in_plain_string;
+        for sql in ["DELETE FROM t WHERE s = 'a\\' OR true; --'", "SELECT 'a', 'b\\n'", "DO $$ BEGIN PERFORM 'a\\'; END $$", "SELECT $a$ $b$ '\\' $b$ $a$", "SELECT 1 -- c\r, '\\'"] {
+            assert!(found(sql), "{sql}");
+        }
+        assert_eq!((literal("it's"), literal("a\\'")), ("'it''s'".to_string(), "E'a\\\\'''".to_string()));
+        for sql in ["SELECT 'a'", "SELECT E'a\\n', e'\\''", "SELECT 1 -- 'a\\'\n", "SELECT 1 /* 'a\\' */", "DO $$ BEGIN PERFORM E'a\\n'; END $$", "SELECT \"a\\b\""] {
+            assert!(!found(sql), "{sql}");
+        }
     }
 
     #[test]

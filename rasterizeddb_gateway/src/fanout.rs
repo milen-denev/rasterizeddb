@@ -1598,8 +1598,8 @@ impl Session {
             Some(c) => c.clone(),
             None => {
                 let sql = format!(
-                    "SELECT column_name FROM information_schema.columns WHERE table_name = '{}' ORDER BY ordinal_position",
-                    copy.table.replace('\'', "''")
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = {} ORDER BY ordinal_position",
+                    crate::split::literal(&copy.table)
                 );
                 match self.first_column(home, &sql).await {
                     Ok(names) => names.into_iter().flatten().collect(),
@@ -1945,11 +1945,15 @@ impl Session {
     ///   on one filesystem report the same).
     pub(crate) async fn cluster_show<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
-        if !crate::session::begins_with_word(text, &["show"]) {
+        if !crate::session::begins_with_word(crate::session::past_comments(text), &["show"]) {
             return Ok(None);
         }
+        let Some(one) = crate::split::one(text) else {
+            return Ok(None);
+        };
+        let text = &*one;
         // None of them has more than four words.
-        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 5).join(" ").to_ascii_uppercase();
+        let up = crate::session::first_words(text, 5).join(" ").to_ascii_uppercase();
         let kind = match up.as_str() {
             "SHOW TABLES" => 0,
             "SHOW STORAGE LOCATIONS" | "SHOW STORAGE PLACEMENTS" | "SHOW SHARD LOAD" => 1,
@@ -1966,7 +1970,7 @@ impl Session {
         // A plain table's statistics are the home shard's (or, for a
         // reference table, any shard's): passed through as they are.
         if kind == 4 {
-            let name = text.trim().trim_end_matches(';').split_whitespace().nth(3).unwrap_or_default();
+            let name = text.split_whitespace().nth(3).unwrap_or_default();
             let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).unwrap_or(name);
             if !self.partitioned(name, home).await {
                 return Ok(None);
@@ -2156,10 +2160,13 @@ impl Session {
     /// else. Only roles named in `rebalance_roles` may run them.
     pub(crate) async fn rebalance_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
-        if !crate::session::begins_with_word(text, &["show", "rebalance"]) {
+        if !crate::session::begins_with_word(crate::session::past_comments(text), &["show", "rebalance"]) {
             return Ok(None);
         }
-        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 6).join(" ").to_ascii_uppercase();
+        let Some(one) = crate::split::one(text) else {
+            return Ok(None);
+        };
+        let up = crate::session::first_words(&one, 6).join(" ").to_ascii_uppercase();
         let words: Vec<&str> = up.split(' ').collect();
         let max_moves = match words.as_slice() {
             ["SHOW", "REBALANCE", "PLAN"] | ["SHOW", "REBALANCE", "STATUS"] | ["REBALANCE", "CLUSTER"] => None,
@@ -2280,7 +2287,8 @@ impl Session {
         let home = self.core.shared.home(&map);
         let mut order: Vec<u32> = map.shards().iter().map(|s| s.id).filter(|&s| s != home).collect();
         order.insert(0, home);
-        let statement = text.trim().trim_end_matches(';');
+        let one = crate::split::one(text);
+        let statement = one.as_deref().unwrap_or(text);
         let mut applied: Vec<u32> = Vec::new();
         let mut tag = String::new();
         for s in order {
@@ -2383,7 +2391,8 @@ fn extended_statement(msg: &[u8]) -> Option<(String, pg::BindAll)> {
 /// values, for [`gateway_top_n`]; `None` for a bound value that is not a
 /// whole number.
 fn bind_tail(text: &str, bind: &pg::BindAll) -> Option<String> {
-    let t = text.trim().trim_end_matches(';').trim_end();
+    let one = crate::split::one(text)?;
+    let t = &*one;
     let (_, words) = tail_words(t)?;
     let mut out = t.to_string();
     for w in words.windows(2).rev() {
@@ -2411,8 +2420,7 @@ fn begins_a_snapshot(opening: &[u8]) -> bool {
     let Some(text) = pg::messages(opening).next().and_then(|(_, m)| pg::query_text(m)) else {
         return false;
     };
-    let words: Vec<String> =
-        text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+    let words: Vec<String> = crate::split::words(&text).map(|(_, w)| w.to_ascii_uppercase()).collect();
     let has = |pair: [&str; 2]| words.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
     has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
 }
@@ -2454,13 +2462,19 @@ fn tail_words(t: &str) -> Option<(usize, Vec<(String, usize)>)> {
 /// none: every row, in order). The shards check the keys are output
 /// columns.
 fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
-    let t = sql.trim().trim_end_matches(';').trim_end();
-    if !t.to_ascii_uppercase().contains("ORDER BY") {
-        return None;
+    let one = crate::split::one(sql)?;
+    let t = &*one;
+    let mut order = None;
+    let mut order_at = None;
+    for (at, w) in crate::split::words(t) {
+        if w.eq_ignore_ascii_case("by") && order.is_some() {
+            order_at = order;
+        }
+        order = w.eq_ignore_ascii_case("order").then_some(at);
     }
+    let order_at = order_at?;
     // This statement's ORDER BY, not a subquery's: after the last ')'.
-    let upper = t.to_ascii_uppercase();
-    if upper.rfind("ORDER BY")? < t.rfind(')').unwrap_or(0) {
+    if order_at < t.rfind(')').unwrap_or(0) {
         return None;
     }
     let (_, words) = tail_words(t)?;
@@ -2485,8 +2499,8 @@ fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
     }
     // Nothing else after the ORDER BY: no parameter LIMIT, no FETCH, no
     // locking clause, no second LIMIT.
-    let order_at = upper.rfind("ORDER BY")?;
-    if upper[order_at..cut].split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "LIMIT" | "OFFSET" | "FETCH" | "FOR")) {
+    let rest = t.get(order_at..cut)?;
+    if crate::split::words(rest).any(|(_, w)| ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|k| w.eq_ignore_ascii_case(k))) {
         return None;
     }
     let head = t[..cut].trim_end();
@@ -2496,10 +2510,17 @@ fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
 
 /// `SELECT DISTINCT …` (not DISTINCT ON) with no ORDER BY, LIMIT or OFFSET.
 fn is_plain_distinct(sql: &str) -> bool {
-    let up = sql.trim_start().to_ascii_uppercase();
-    let Some(rest) = up.strip_prefix("SELECT") else { return false };
-    let rest = rest.trim_start();
-    rest.starts_with("DISTINCT") && !rest.starts_with("DISTINCT ON") && !up.contains(" ORDER BY ") && !up.contains(" LIMIT ") && !up.contains(" OFFSET ")
+    let mut words = crate::split::words(crate::split::past(sql)).map(|(_, w)| w).peekable();
+    let is = |w: Option<&str>, k: &str| w.is_some_and(|w| w.eq_ignore_ascii_case(k));
+    if !is(words.next(), "SELECT") || !is(words.next(), "DISTINCT") || is(words.peek().copied(), "ON") {
+        return false;
+    }
+    while let Some(w) = words.next() {
+        if is(Some(w), "LIMIT") || is(Some(w), "OFFSET") || (is(Some(w), "ORDER") && is(words.peek().copied(), "BY")) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Appends a simple Query message for `sql`.
@@ -2534,10 +2555,8 @@ pub(crate) enum RoleKind {
 /// Whether `text` is one role or privilege statement the gateway applies on
 /// every shard (`role_stmt`).
 pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
-    let t = text.trim().trim_end_matches(';').trim();
-    if t.contains(';') {
-        return None;
-    }
+    let one = crate::split::one(text)?;
+    let t = &*one;
     let up: Vec<String> = crate::session::first_words(t, 4).iter().map(|w| w.to_ascii_uppercase()).collect();
     let w = |i: usize| up.get(i).map(String::as_str).unwrap_or("");
     match (w(0), w(1)) {
@@ -2797,6 +2816,17 @@ mod tests {
         assert_eq!(g("SELECT id FROM t"), None);
         assert_eq!(g("SELECT id FROM t ORDER BY id FOR UPDATE"), None);
         assert_eq!(g("SELECT id FROM t ORDER BY id LIMIT 2 LIMIT 3"), None);
+        // What a comment or a string says is no clause.
+        assert_eq!(g("SELECT id FROM t ORDER/**/BY id -- LIMIT 5"), Some(("SELECT id FROM t ORDER BY id".into(), u64::MAX, 0)));
+        assert_eq!(g("SELECT id FROM t ORDER BY id -- a\rLIMIT 3 /* OFFSET 2 */;"), Some(("SELECT id FROM t ORDER BY id LIMIT 3".into(), 3, 0)));
+        assert_eq!(g("SELECT 'ORDER BY' FROM t LIMIT 3"), None);
+        let distinct = super::is_plain_distinct;
+        assert!(distinct("SELECT DISTINCT a FROM t") && distinct("-- a\rselect/* b */distinct ' LIMIT ' FROM t -- ORDER BY a"));
+        for not in ["SELECT DISTINCT ON (a) a FROM t", "SELECT DISTINCT/**/ON (a) a FROM t", "SELECT DISTINCT a FROM t ORDER\nBY a", "SELECT DISTINCT a FROM t\nLIMIT 2", "SELECT a FROM t"] {
+            assert!(!distinct(not), "{not}");
+        }
+        assert!(begins_a_snapshot(&query_message("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")));
+        assert!(!begins_a_snapshot(&query_message("BEGIN /* REPEATABLE READ */ READ ONLY")));
     }
 
     use super::*;

@@ -350,6 +350,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         ("IntervalStyle", "postgres"),
         ("TimeZone", pg::startup_time_zone(&all).unwrap_or("UTC")),
         ("integer_datetimes", "on"),
+        // (As a shard says at every login; a change is told by `strings`.)
         ("standard_conforming_strings", "on"),
         ("is_superuser", "off"),
         ("session_authorization", role.as_str()),
