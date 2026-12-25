@@ -2823,11 +2823,14 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
     }
 }
 
-/// Whether a function, procedure, domain or type named `name` exists.
+/// Whether a function, procedure, domain or type named `name` exists: a
+/// function and a procedure of one name are two objects, each with its owner.
 async fn object_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
     let only = [name.to_string()];
     let found = match kind {
-        "function" | "procedure" => crate::core::rql::functions::load(database, Some(name), tx).await.map(|r| !r.is_empty()),
+        "function" | "procedure" => {
+            crate::core::rql::functions::load(database, Some(name), tx).await.map(|found| found.iter().any(|r| r.kind.noun() == kind))
+        }
         "domain" => crate::core::rql::domains::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
         _ => crate::core::rql::user_types::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
     };

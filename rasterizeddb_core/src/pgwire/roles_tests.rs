@@ -1140,6 +1140,55 @@ async fn a_routine_found_when_it_is_written_is_its_owners() {
     }
 }
 
+/// A procedure and a function may have one name, made in either order, and
+/// each is its own creator's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_procedure_and_a_function_of_one_name_have_an_owner_each() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT)").await;
+    ok(&db, &mut s, "GRANT ALL ON t TO alice, bob").await;
+    let procedure = |name: &str| format!("CREATE PROCEDURE {name}(a int) LANGUAGE sql AS 'INSERT INTO t (id) VALUES (a)'");
+    let function = |name: &str| format!("CREATE FUNCTION {name}(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'");
+    act_as(&mut s, Some("alice"));
+    for sql in [procedure("p1"), function("p1"), function("p2"), procedure("p2"), procedure("p3")] {
+        ok(&db, &mut s, &sql).await;
+    }
+    for name in ["p1", "p2"] {
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT {name}(1, 2)")).await.as_deref(), Some("3"), "{name}");
+        ok(&db, &mut s, &format!("CALL {name}(1)")).await;
+    }
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, &function("p3")).await;
+    for sql in [
+        "CREATE FUNCTION p1(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE p3(a int, b int) LANGUAGE sql AS 'INSERT INTO t (id) VALUES (a)'",
+        "DROP FUNCTION p1",
+        "DROP PROCEDURE p3",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    for (key, owner) in [
+        ("@procedure:p1", "alice"),
+        ("@function:p1", "alice"),
+        ("@function:p2", "alice"),
+        ("@procedure:p2", "alice"),
+        ("@procedure:p3", "alice"),
+        ("@function:p3", "bob"),
+    ] {
+        assert_eq!(crate::core::rql::privileges::owner_of(&rows, key), Some(owner), "{key}");
+    }
+    ok(&db, &mut s, "DROP FUNCTION p3").await;
+    act_as(&mut s, Some("alice"));
+    for sql in ["DROP PROCEDURE p3", "DROP FUNCTION p1", "DROP PROCEDURE p1"] {
+        ok(&db, &mut s, sql).await;
+    }
+}
+
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
 /// owner or a role that may MAINTAIN it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

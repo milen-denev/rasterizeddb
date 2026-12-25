@@ -32,7 +32,8 @@ where
                 Ok(found) => found,
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await,
             };
-            let named = !found.is_empty();
+            // (A function and a procedure of one name have an owner each.)
+            let named = found.iter().any(|r| r.kind == routine.kind);
             let existing = found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len());
             if let Some(existing) = &existing {
                 if !or_replace {
