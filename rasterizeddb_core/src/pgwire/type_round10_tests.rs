@@ -610,11 +610,11 @@ async fn a_refused_drop_leaves_what_belongs_to_the_table() {
         "CREATE TABLE dc (a int REFERENCES dp (id))",
         "CREATE VIEW dv AS SELECT v FROM dl",
     ], &[
-        ("DROP TABLE dl", "!2BP01 cannot drop table dl because other objects depend on it: view dv depends on table dl (use DROP ... CASCADE to drop the dependent objects too)"),
+        ("DROP TABLE dl", "!2BP01 cannot drop table dl because other objects depend on it"),
         ("DROP TABLE dc, nosuch", "!42P01 table \"nosuch\" does not exist"),
         ("SELECT count(*) FROM pg_class WHERE relname = 'dc'", "1"),
         ("SELECT has_table_privilege('rd_reader', 'dl', 'select')", "t"),
-        ("DROP TABLE dp", "!2BP01 cannot drop table dp because other objects depend on it: constraint dc_a_fkey on table dc depends on table dp"),
+        ("DROP TABLE dp", "!2BP01 cannot drop table dp because other objects depend on it"),
         ("SELECT has_table_privilege('rd_reader', 'dp', 'select')", "t"),
         ("SELECT polname FROM pg_policy", "mine"),
         ("INSERT INTO dp (v) VALUES (7), (8) RETURNING id", "1 / 6"),

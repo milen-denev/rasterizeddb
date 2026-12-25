@@ -513,6 +513,11 @@ set; `SET LOCAL` lasts its block, and `RESET` and `DISCARD ALL` clear it.
 The settings PostgreSQL has for its planner, logging and the like (`work_mem`,
 `enable_seqscan`, `jit`) read as they start there until they are set, and change
 nothing here; `jit` reads `off`.
+A `SET` or `RESET` of a name PostgreSQL has no parameter for is refused (42704),
+and so is one of a parameter that only the server's start sets (55P02: `fsync`,
+`shared_buffers`), one of a superuser's by another role (42501:
+`log_statement`), and a `SET` without a value or without `=` or `TO` (42601).
+`SET seed` is refused (0A000): use `setseed()`.
 `search_path` is reported, not followed: an unqualified name still resolves
 as it always does. A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
@@ -894,10 +899,22 @@ write to the table or the clean stop, so a crash straight after one forgets it.
 
 Statements accepted without acting, each for a stated reason rather than
 silently: index DDL (the engine maintains its own indexes), extensions, schemas,
-`ANALYZE`/`VACUUM`, and table storage tuning —
-`ALTER TABLE … SET COMPRESSION`, `SET`/`RESET (reloptions)`,
-`VALIDATE CONSTRAINT`, `CLUSTER`, `OWNER TO`. `CHECK` is enforced; see
-[CHECK constraints](#check-constraints).
+`ANALYZE`/`VACUUM`, and storage tuning —
+`ALTER TABLE … SET`/`RESET (reloptions)`, `SET TABLESPACE pg_default`,
+`SET UNLOGGED` (a table here is always logged), `CLUSTER ON`, and of a column
+`SET STATISTICS`, `SET STORAGE` and its options, on an index and a materialized
+view too. What such a statement names is looked at all the same: an index, a
+tablespace, a column or an option that is not there is PostgreSQL's error.
+`CHECK` is enforced; see [CHECK constraints](#check-constraints). `NOT
+ENFORCED` constraints are refused (0A000).
+
+The sequence of a serial or identity column is a counter that starts at 1 and
+steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
+move it, as a `setval` does: a `ROLLBACK` does not take it back. Its other
+options are refused (0A000): create a sequence with them, and give it to the
+column as its default.
+Its name follows the table's and the column's when they are renamed, where
+PostgreSQL keeps the old one.
 
 `COMMENT ON` is stored and read back (`obj_description`, `col_description`,
 `psql`'s `\d+`); a comment on an object that does not exist is an error. A
@@ -1943,8 +1960,8 @@ where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
 `FORCE_NULL` and `FORCE_NOT_NULL` read the null string as PostgreSQL does; up to
-1.2.9 they were taken and not followed. `ON_ERROR`, `REJECT_LIMIT` (42601) and a
-`WHERE` (0A000) are refused.
+1.2.9 they were taken and not followed. `ON_ERROR ignore`, `DEFAULT` and a
+`WHERE` are refused (0A000).
 
 In the text format a line feed behind a backslash is one of the value, and a
 `\.` that is not alone on its line is refused (22P04). In a CSV file a line of
@@ -2446,14 +2463,16 @@ source) all run now and are no longer gaps. What is still missing:
 - **Temporary views**: `CREATE [OR REPLACE] TEMP VIEW` makes a view for its
   session alone. A `CREATE VIEW` over a temporary table or view makes one too,
   with PostgreSQL's notice. It is kept in memory only, and goes when the
-  session ends. These are refused (`0A000`): `CREATE TEMP RECURSIVE VIEW` (write
-  `WITH RECURSIVE` inside the view), a trigger on a temporary view, a
+  session ends. These are refused (`0A000`): a trigger on a temporary view, a
   materialized view over a temporary relation, and `PREPARE TRANSACTION` after
   a change to a temporary view.
   - A `SECURITY DEFINER` function does not read a temporary view of its caller
     (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
     it. Name the permanent relation with its schema in the function.
-  - A temporary table cannot be granted or commented on (`0A000`).
+  - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
+    `COMMENT ON CONSTRAINT` of one, and `CREATE TEMP SEQUENCE` are refused
+    (`0A000`). A `SERIAL` or an
+    identity column of a temporary table works.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

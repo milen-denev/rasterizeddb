@@ -103,6 +103,21 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
     if let Some((head, detail)) = message.strip_suffix(')').and_then(|m| m.split_once(ROW_FOLLOWS)) {
         return Told { message: head, detail: Some(format!("{}{detail}", &ROW_FOLLOWS[" (DETAIL: ".len()..])), hint: None };
     }
+    // What depends on something that is to go, each on a line of its own.
+    if sqlstate == "2BP01"
+        && message.starts_with("cannot drop ")
+        && let Some(it) = message.find(" because other objects depend on ").map(|at| at + " because other objects depend on ".len())
+        && let Some(colon) = message[it..].find(": ").map(|at| at + it)
+    {
+        let detail = &message[colon + 2..];
+        let (detail, hint) = match detail.strip_suffix(')') {
+            Some(d) if d.contains(" (HINT: ") => d.rsplit_once(" (HINT: ").map_or((detail, None), |(d, hint)| (d, Some(sentence(hint)))),
+            Some(d) => (d.strip_suffix(" (use DROP ... CASCADE to drop the dependent objects too").unwrap_or(detail), None),
+            None => (detail, None),
+        };
+        let hint = hint.unwrap_or_else(|| "Use DROP ... CASCADE to drop the dependent objects too.".to_string());
+        return Told { message: &message[..colon], detail: Some(detail.to_string()), hint: Some(hint) };
+    }
     if let Some((head, hint)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (HINT: ")) {
         let (head, detail) = detailed(head).map_or((head, None), |(head, detail)| (head, Some(sentence(detail))));
         return Told { message: head, detail, hint: Some(sentence(hint)) };
@@ -113,17 +128,7 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
     let plain = Told { message, detail: None, hint: None };
     let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };
     match sqlstate {
-        "2BP01" => match message.split_once(" because other objects depend on ") {
-            Some((what, rest)) if what.starts_with("cannot drop collation ") || what == "cannot drop desired object(s)" => {
-                let Some((_, detail)) = rest.split_once(": ") else { return plain };
-                Told {
-                    message: &message[..message.len() - detail.len() - 2],
-                    detail: Some(detail.to_string()),
-                    hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string()),
-                }
-            }
-            _ => plain,
-        },
+
         // A value for an identity or a generated column. (Kept in one message
         // inside the server: the other front ends send all of it.)
         "428C9" => match message.rsplit_once(": it is ") {
@@ -648,6 +653,16 @@ mod tests {
             assert_eq!(parts(code, message), (s(want.0), want.1.map(s), want.2.map(s)), "{message}");
         }
         assert_eq!(told("42883", "function f() does not exist", false).hint, None);
+        let why = "cannot drop table t because other objects depend on it";
+        for (message, detail) in [
+            ("view v depends on table t (use DROP ... CASCADE to drop the dependent objects too)", "view v depends on table t"),
+            ("constraint c on table u depends on table t (HINT: use DROP ... CASCADE to drop the dependent objects too)", "constraint c on table u depends on table t"),
+            ("function f(t) depends on table t\nview v depends on table t", "function f(t) depends on table t\nview v depends on table t"),
+        ] {
+            let message = format!("{why}: {message}");
+            let hint = Some("Use DROP ... CASCADE to drop the dependent objects too.".to_string());
+            assert_eq!(told("2BP01", &message, true), Told { message: why, detail: Some(detail.to_string()), hint });
+        }
         assert_eq!(plain_words("could not compile the query plan: operator does not exist: integer = text"), "operator does not exist: integer = text");
         assert_eq!(plain_words("could not compile the query plan: x"), "could not compile the query plan: x");
         for (message, plain) in [

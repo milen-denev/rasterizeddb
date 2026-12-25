@@ -26,6 +26,10 @@ pub(super) struct RewrittenVersions {
     /// Deleters that have not ended: the statement's own transaction, which
     /// may yet roll back and bring its rows back.
     undecided: Vec<u64>,
+    /// Columns whose new values a partial key is over, or its predicate
+    /// reads: it is asked of the rows as they are written
+    /// (`set_expression::Judged`), where the predicate can be read.
+    pub(super) judged_again: Vec<String>,
     held: u64,
     room: Growth,
 }
@@ -33,7 +37,7 @@ pub(super) struct RewrittenVersions {
 impl Default for RewrittenVersions {
     fn default() -> Self {
         // (A peer's schema change is written here too: it has no statement.)
-        Self { chunks: Vec::new(), names: Vec::new(), types: Vec::new(), undecided: Vec::new(), held: 0, room: Growth::in_engine() }
+        Self { chunks: Vec::new(), names: Vec::new(), types: Vec::new(), undecided: Vec::new(), judged_again: Vec::new(), held: 0, room: Growth::in_engine() }
     }
 }
 

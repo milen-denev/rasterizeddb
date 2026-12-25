@@ -192,7 +192,7 @@ pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: 
         }
     };
     let temporary = state.temp_tables.iter().find(|t| t.real == table).map(|t| t.name.clone());
-    Some(temporary.unwrap_or(table))
+    Some(crate::core::sql_scan::shown_spaces(&temporary.unwrap_or(table)).into_owned())
 }
 
 /// `message`, a broken check's or a refused NULL's, with the row it is about as its DETAIL, as

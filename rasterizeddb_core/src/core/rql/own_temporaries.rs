@@ -69,7 +69,9 @@ pub(crate) fn real_name(name: &str) -> Option<String> {
 /// table's indexes and constraints were given after it, and what they say.
 pub(crate) fn as_written(text: &str, name: &str, real: &str) -> String {
     use crate::core::rql::catalog_views::pg_ident;
-    text.replace(&format!("public.{}", pg_ident(real)), &format!("{SCHEMA}.{}", pg_ident(name))).replace(real, name)
+    let text = text.replace(&format!("public.{}", pg_ident(real)), &format!("{SCHEMA}.{}", pg_ident(name))).replace(real, name);
+    // (An index given a name has the session's before it.)
+    crate::core::rql::temp_views::as_shown(&text).unwrap_or(text)
 }
 
 /// A view's query with each of `own` in it as the session wrote it, for

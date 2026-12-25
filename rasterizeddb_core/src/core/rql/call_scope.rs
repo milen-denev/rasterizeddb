@@ -1101,6 +1101,21 @@ impl<'a> Text<'a> {
         self.items().filter_map(named).collect()
     }
 
+    /// Whether each of the `times` places that name `name` means an item of a
+    /// `WITH` there, and none a relation.
+    pub(crate) fn only_items(&self, name: &str, times: usize) -> bool {
+        let mut found = 0;
+        for item in self.items() {
+            if matches!(&item.source, Source::Relation(n) if n == name) {
+                if self.cte_of(item).is_none() {
+                    return false;
+                }
+                found += 1;
+            }
+        }
+        found > 0 && found == times
+    }
+
     fn reads_relations(&self) -> bool {
         self.items().next().is_some()
     }

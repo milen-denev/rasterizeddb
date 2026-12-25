@@ -1340,8 +1340,7 @@ const CALLED: [&str; 7] = [
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alter_that_numbers_a_column_asks_for_its_other_actions() {
     let (execute, read) = ("42501 permission denied for function fine", "42501 permission denied for table sec");
-    let depends = "2BP01 cannot drop column x of table mine because other objects depend on it: view mv depends on column x of table mine \
-                   (use DROP ... CASCADE to drop the dependent objects too)";
+    let depends = "2BP01 cannot drop column x of table mine because other objects depend on it";
     super::view_write_tests::check(
         &CALLED,
         &[

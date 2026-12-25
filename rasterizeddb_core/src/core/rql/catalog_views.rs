@@ -696,10 +696,11 @@ impl SystemColumns {
 /// table's (`tgparentid`, through `pg_partition_ancestors`) and which
 /// internal ones are such a clone's: no trigger here is either, so the CASE
 /// is NULL and the test adds no row. A policy's roles it reads through an
-/// `array(SELECT …)` over their oids; `polroles` holds the names.
+/// `array(SELECT …)` over their oids; `polroles` holds the names. (The CASE
+/// is in a call by now, that shows its `regclass`: `named_types`.)
 fn psql_details(sql: &str) -> Option<String> {
     let edits = [
-        (r"(?is)CASE\s+WHEN\s+t\.tgparentid\s*!=\s*0\s+THEN\s*\(.*?\)\s*END\s+AS\s+parent\b", "NULL AS parent"),
+        (r"(?is)(?:\b__regclass_name\()?\bCASE\s+WHEN\s+t\.tgparentid\s*!=\s*0\s+THEN\s*\(.*?\)\s*END\s*\)?\s+AS\s+parent\b", "NULL AS parent"),
         (
             r"(?is)\s+OR\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:pg_catalog\.)?pg_depend\s+WHERE\s+objid\s*=\s*t\.oid\s+AND\s+refclassid\s*=\s*[^()]*\)",
             "",
@@ -2327,6 +2328,14 @@ async fn build(
                 if let Some((name, _)) = own {
                     row[1] = text(crate::core::rql::own_temporaries::SCHEMA);
                     row[2] = text(name);
+                    // (A serial column's default names its counter.)
+                    for cell in row.iter_mut() {
+                        if let V::T(said) = cell
+                            && let Some(shown) = crate::core::rql::temp_views::as_shown(said)
+                        {
+                            *said = shown;
+                        }
+                    }
                 }
             }
             listed(rows)
@@ -3438,6 +3447,14 @@ mod tests {
                  FROM pg_trigger t\nWHERE t.tgrelid = '5' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\
                  ORDER BY 1"
             )
+        );
+        assert_eq!(
+            psql_details(
+                "SELECT t.tgname, __regclass_name(CASE WHEN t.tgparentid != 0 THEN (SELECT u.tgrelid::regclass FROM pg_trigger AS u) \
+                 END) AS parent FROM pg_trigger t"
+            )
+            .as_deref(),
+            Some("SELECT t.tgname, NULL AS parent FROM pg_trigger t")
         );
         assert_eq!(psql_details("SELECT tgname FROM pg_trigger"), None);
         assert!(empty_answer("SELECT array(SELECT 1) FROM pg_trigger t", &[]).is_some());

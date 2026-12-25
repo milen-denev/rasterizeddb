@@ -8,7 +8,7 @@ use super::*;
 
 /// Runs `steps`, each by the session its first letter names, in one database
 /// for each of `storages` (`{u}` in a statement); all that differ are reported.
-async fn in_order(storages: &[&str], steps: &[(&str, &str)]) {
+pub(super) async fn in_order(storages: &[&str], steps: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     for using in storages {
         let db = super::feature_round_tests::db().await;

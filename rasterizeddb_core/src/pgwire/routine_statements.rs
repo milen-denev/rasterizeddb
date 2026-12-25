@@ -200,7 +200,7 @@ where
             }
             Ok(Some(verb))
         }
-        RoutineStatement::Drop { kind, targets, if_exists } => {
+        RoutineStatement::Drop { kind, targets, if_exists, cascade } => {
             let verb = if kind == RoutineKind::Function { "DROP FUNCTION" } else { "DROP PROCEDURE" };
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await.map(|()| None);
@@ -236,43 +236,14 @@ where
                     .await
                     .map(|()| None);
                 }
-                // A table that calls it in a DEFAULT, a CHECK, a generated
-                // column or an index: by its number of arguments, which is
-                // how a call picks one of several, or as the last of the name.
-                if kind == RoutineKind::Function {
-                    let last = matching.len() == overloads;
-                    let called = |args: usize| last || matching.iter().any(|r| r.arg_types.len() == args);
-                    let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-                    let user = crate::core::rql::stored_calls::user_of(database, &name, &called, &going);
-                    if let Some(user) = user {
-                        return fail_statement(
-                            state,
-                            stream,
-                            "2BP01",
-                            &format!(
-                                "cannot drop function {name}() because other objects depend on it: {user} depends on \
-                                 function {name}()"
-                            ),
-                        )
-                        .await
-                        .map(|()| None);
-                    }
-                }
+                // By its number of arguments, which is how a call picks one of
+                // several, or as the last of the name.
+                let last = matching.len() == overloads;
                 for routine in &matching {
-                    // A trigger that runs it: PostgreSQL's dependency.
-                    if let Some(trigger) = crate::core::rql::triggers::users_of(database, &routine.name, tx).await.first() {
-                        return fail_statement(
-                            state,
-                            stream,
-                            "2BP01",
-                            &format!(
-                                "cannot drop function {}() because other objects depend on it: trigger {} on table {} \
-                                 depends on function {}()",
-                                routine.name, trigger.name, trigger.table, routine.name
-                            ),
-                        )
-                        .await
-                        .map(|()| None);
+                    if kind == RoutineKind::Function
+                        && let Err((code, message)) = super::routine_users::let_go(database, state, routine, last, cascade).await?
+                    {
+                        return fail_statement(state, stream, &code, &message).await.map(|()| None);
                     }
                     if let Err(e) = functions::remove(database, routine, tx).await {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);

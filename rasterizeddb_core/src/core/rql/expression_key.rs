@@ -182,13 +182,9 @@ pub fn is_statement(sql: &str) -> bool {
 /// and for any other statement. Unnamed, it was answered `CREATE INDEX` and
 /// enforced nothing.
 pub fn named(sql: &str) -> Option<String> {
+    let what = labels(sql)?;
     let parts = parts(sql)?;
     let on_at = crate::core::rql::join::find_keyword(parts.head, "ON", 19)?;
-    let between = parts.head[19..on_at].trim();
-    if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
-        return None;
-    }
-    let what: Vec<String> = parts.items.iter().map(|item| label(item)).collect();
     let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", parts.table, what.join("_")), "_idx");
     Some(format!(
         "{} \"{}\" {}{}{}",
@@ -198,6 +194,19 @@ pub fn named(sql: &str) -> Option<String> {
         parts.items.join(","),
         parts.tail
     ))
+}
+
+/// What a `CREATE UNIQUE INDEX` without a name is named after, a word for
+/// each of its keys; `None` for one that has a name and for any other
+/// statement.
+pub(crate) fn labels(sql: &str) -> Option<Vec<String>> {
+    let parts = parts(sql)?;
+    let on_at = crate::core::rql::join::find_keyword(parts.head, "ON", 19)?;
+    let between = parts.head[19..on_at].trim();
+    if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
+        return None;
+    }
+    Some(parts.items.iter().map(|item| label(item)).collect())
 }
 
 /// The hidden column `expression` is kept in: [`PREFIX`] and a hash of the

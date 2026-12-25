@@ -293,6 +293,61 @@ pub fn privileges_for(privs: Vec<String>, valid: &[&str]) -> Result<Vec<String>,
     }
 }
 
+/// The refusal of `p`, a privilege `what` does not take: one PostgreSQL does
+/// not know at all is no privilege type, anywhere.
+pub fn not_taken(p: &str, what: &str) -> (&'static str, String) {
+    let word = p.split('(').next().unwrap_or(p).trim();
+    let known = [TABLE_PRIVILEGES, SEQUENCE_PRIVILEGES, ROUTINE_PRIVILEGES, SCHEMA_PRIVILEGES, DATABASE_PRIVILEGES, TOPIC_PRIVILEGES, EXCHANGE_PRIVILEGES]
+        .iter()
+        .any(|k| k.contains(&word))
+        || matches!(word, "SET" | "ALTER SYSTEM" | "ALL" | "ALL PRIVILEGES");
+    if known {
+        ("0LP01", format!("invalid privilege type {word} for {what}"))
+    } else {
+        ("42601", format!("unrecognized privilege type \"{}\"", word.to_lowercase()))
+    }
+}
+
+/// Gives what was granted on `relation` to its new owner, as PostgreSQL does
+/// after `OWNER TO`: what the old one granted, the new one now has, and what
+/// either held besides is in the new owner's own.
+pub async fn follow_owner(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    relation: &str,
+    owner: &str,
+    tx: Option<TxId>,
+) -> Result<(), String> {
+    let old = owner_of(rows, relation);
+    let of_it = || rows.iter().filter(|r| r.relation == relation && r.privilege != "OWNER");
+    let is_grant = |r: &AclRow| {
+        let base = r.privilege.split(':').next().unwrap_or("");
+        [TABLE_PRIVILEGES, SEQUENCE_PRIVILEGES, ROUTINE_PRIVILEGES].iter().any(|k| k.contains(&base))
+    };
+    let holds = |who: &str, p: &str| of_it().any(|r| r.grantable && r.grantee == who && r.privilege == p);
+    for r in of_it().filter(|r| is_grant(r)) {
+        if r.grantee == owner || Some(r.grantee.as_str()) == old {
+            let filter = format!(
+                "relation = {} AND grantee = {} AND privilege = {}",
+                crate::auth::quote(relation),
+                crate::auth::quote(&r.grantee),
+                crate::auth::quote(&r.privilege)
+            );
+            delete_where(database, &filter, tx).await?;
+            // Given up by the old owner, held by the new one: it has it.
+            let marker = format!(
+                "relation = {} AND grantee = 'public' AND privilege = {}",
+                crate::auth::quote(relation),
+                crate::auth::quote(&given_up(&r.privilege))
+            );
+            delete_where(database, &marker, tx).await?;
+        } else if r.grantor != owner && (Some(r.grantor.as_str()) == old || !holds(&r.grantor, &r.privilege)) {
+            put(database, &AclRow { grantor: owner.to_string(), ..r.clone() }, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `role` may execute the routine kept under `key`
 /// (`@function:name`, `@procedure:name`): its owner may, PUBLIC may unless
 /// a [`NOEXECUTE`] marker says otherwise, and a grantee of EXECUTE may.
@@ -748,7 +803,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         let privileges = if kind != DefaultKind::Other {
             match privilege_list(&body[..on]).map(|p| privileges_for(p, kind.privileges())) {
                 Ok(Ok(p)) => p,
-                Ok(Err(p)) => return Some(Err(("0LP01", format!("invalid privilege type {p} for {}", objects.to_ascii_lowercase())))),
+                Ok(Err(p)) => return Some(Err(not_taken(&p, &objects.to_ascii_lowercase()))),
                 Err(e) => return Some(Err(e)),
             }
         } else {

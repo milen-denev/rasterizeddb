@@ -1109,7 +1109,7 @@ pub async fn remove_roles(
         if lookup_role(database, name).await.is_none() {
             continue;
         }
-        execute_role_statement(database, RoleStatement::Drop { name: name.to_string(), if_exists: true }, method).await?;
+        execute_role_statement(database, RoleStatement::Drop { names: vec![name.to_string()], if_exists: true }, method).await?;
     }
     Ok(())
 }
@@ -1451,7 +1451,7 @@ pub enum RoleStatement {
         value: Option<String>,
     },
     Drop {
-        name: String,
+        names: Vec<String>,
         if_exists: bool,
     },
 }
@@ -1807,13 +1807,18 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
         _ => {
             let if_exists = is_word(rest.first(), "IF") && is_word(rest.get(1), "EXISTS");
             let at = if if_exists { 2 } else { 0 };
-            let Some(name) = role_name(rest.get(at)) else {
-                return Some(Err("DROP ROLE names no role".to_string()));
-            };
-            if rest.len() > at + 1 {
-                return Some(Err("DROP ROLE drops one role at a time here".to_string()));
+            let mut names = Vec::new();
+            for (i, tok) in rest.iter().skip(at).enumerate() {
+                match (i % 2, role_name(Some(tok))) {
+                    (0, Some(name)) => names.push(name),
+                    (1, None) if *tok == RoleTok::Punct(',') => {}
+                    _ => return Some(Err("syntax error in DROP ROLE: a list of role names was expected".to_string())),
+                }
             }
-            Some(Ok(RoleStatement::Drop { name, if_exists }))
+            if names.is_empty() || rest.last() == Some(&RoleTok::Punct(',')) {
+                return Some(Err("DROP ROLE names no role".to_string()));
+            }
+            Some(Ok(RoleStatement::Drop { names, if_exists }))
         }
     }
 }
@@ -1943,8 +1948,15 @@ pub async fn role_statement_permitted(
         }
         RoleStatement::AlterPassword { name, .. }
         | RoleStatement::Rename { name, .. }
-        | RoleStatement::SetConfig { name, .. }
-        | RoleStatement::Drop { name, .. } => name,
+        | RoleStatement::SetConfig { name, .. } => name,
+        RoleStatement::Drop { names, .. } => {
+            for target in names {
+                if lookup_role_in(database, target, tx).await.is_some_and(|r| r.is_superuser) {
+                    return Err(format!("permission denied: only a superuser can alter or drop the superuser \"{target}\""));
+                }
+            }
+            return Ok(());
+        }
         // Its owner's, who is CREATEROLE.
         RoleStatement::DatabaseConfig { .. } => return Ok(()),
     };
@@ -2131,9 +2143,12 @@ pub async fn role_settings(database: &rclite::Arc<crate::core::database::Databas
 /// A grant names a role folded as an identifier (`GRANT … TO Alice` is to
 /// `alice`), while a role keeps the case it was created with, so the folded
 /// name is cleared too, unless another role holds that name.
+///
+/// `asked`: only the refusal, nothing is removed.
 async fn drop_role_privileges(
     database: &rclite::Arc<crate::core::database::Database>,
     name: &str,
+    asked: bool,
     tx: Option<crate::core::mvcc::TxId>,
 ) -> Result<(), String> {
     use crate::core::rql::privileges;
@@ -2170,6 +2185,9 @@ async fn drop_role_privileges(
             listed.join(", "),
             if owned.len() > listed.len() { ", …" } else { "" }
         ));
+    }
+    if asked {
+        return Ok(());
     }
     for n in &names {
         let [tables, sequences, functions] = privileges::default_relations(n);
@@ -2408,32 +2426,39 @@ pub async fn execute_role_statement_in(
             )
             .await
         }
-        RoleStatement::Drop { name, if_exists } => {
-            if lookup_role_in(database, &name, tx).await.is_none() {
-                return if if_exists {
-                    Ok(())
-                } else {
-                    Err(format!("role \"{}\" does not exist", name))
-                };
+        RoleStatement::Drop { names, if_exists } => {
+            // Every one is asked before the first goes: a list drops all or
+            // none.
+            let mut found: Vec<String> = Vec::new();
+            for name in names {
+                if lookup_role_in(database, &name, tx).await.is_none() {
+                    if !if_exists {
+                        return Err(format!("role \"{name}\" does not exist"));
+                    }
+                    crate::core::notice::push("NOTICE", "00000", format!("role \"{name}\" does not exist, skipping"));
+                    continue;
+                }
+                // A policy that names it holds it back, as in PostgreSQL: left
+                // naming nobody, it would hold whoever is given the name next.
+                if let Some(policy) = crate::core::rql::policies::naming_role(database, &name, tx).await? {
+                    return Err(format!(
+                        "role \"{name}\" cannot be dropped because some objects depend on it: target of {policy}; \
+                         DROP OWNED BY it, or DROP POLICY, first"
+                    ));
+                }
+                drop_role_privileges(database, &name, true, tx).await?;
+                if !found.contains(&name) {
+                    found.push(name);
+                }
             }
-            // A policy that names it holds it back, as in PostgreSQL: left
-            // naming nobody, it would hold whoever is given the name next.
-            if let Some(policy) = crate::core::rql::policies::naming_role(database, &name, tx).await? {
-                return Err(format!(
-                    "role \"{name}\" cannot be dropped because some objects depend on it: target of {policy}; \
-                     DROP OWNED BY it, or DROP POLICY, first"
-                ));
+            for name in found {
+                // Its rows in the ACL go with it, in the same transaction: kept,
+                // a role created later under the name was given every grant,
+                // membership and default the dropped one had.
+                drop_role_privileges(database, &name, false, tx).await?;
+                run(database, &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)), tx).await?;
             }
-            // Its rows in the ACL go with it, in the same transaction: kept,
-            // a role created later under the name was given every grant,
-            // membership and default the dropped one had.
-            drop_role_privileges(database, &name, tx).await?;
-            run(
-                database,
-                &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)),
-                tx,
-            )
-            .await
+            Ok(())
         }
     }
 }
@@ -2547,7 +2572,11 @@ mod tests {
         let parsed = parse_role_statement("CREATE ROLE esc2 PASSWORD 'a LOGIN'").unwrap().unwrap();
         assert!(matches!(parsed, RoleStatement::Create { can_login: false, is_superuser: false, .. }));
         let parsed = parse_role_statement("DROP ROLE x").unwrap().unwrap();
-        assert_eq!(parsed, RoleStatement::Drop { name: "x".to_string(), if_exists: false });
+        assert_eq!(parsed, RoleStatement::Drop { names: vec!["x".to_string()], if_exists: false });
+        let parsed = parse_role_statement("DROP ROLE x, \"Y y\", z").unwrap().unwrap();
+        assert_eq!(parsed, RoleStatement::Drop { names: vec!["x".to_string(), "Y y".to_string(), "z".to_string()], if_exists: false });
+        assert!(parse_role_statement("DROP ROLE x y").unwrap().is_err());
+        assert!(parse_role_statement("DROP ROLE x,").unwrap().is_err());
     }
 
     #[test]
@@ -2599,7 +2628,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             RoleStatement::Drop {
-                name: "alice".to_string(),
+                names: vec!["alice".to_string()],
                 if_exists: true
             }
         );

@@ -76,7 +76,10 @@ impl Copy {
     /// This copy with its `FORCE_NULL` and `FORCE_NOT_NULL` by the positions
     /// of `columns`, those it fills in `table`.
     fn placed(&self, database: &Arc<Database>, table: &str, columns: &[(String, i64)]) -> Result<Copy, Refusal> {
-        for (option, names) in [("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)] {
+        for (option, names) in [("FORCE_QUOTE", &self.force_quote), ("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)] {
+            if let Some(twice) = named_twice(names) {
+                return Err(refuse("42701", format!("column \"{twice}\" specified more than once")));
+            }
             for name in names.iter().filter(|n| *n != "*") {
                 if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)) {
                     if database.has_table(table) {
@@ -312,7 +315,8 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     if is(toks.get(i), "WITH") {
         i += 1;
     }
-    let mut format_set = false;
+    // The options given so far: each is taken once.
+    let mut given: Vec<String> = Vec::new();
     let mut null_set = false;
     let mut delimiter_set = false;
     // The options that only `FORMAT crdb` has, each with its value as it is
@@ -353,10 +357,13 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             if option != "FORMAT" && not_crdb.is_none() {
                 not_crdb = Some(option.to_ascii_lowercase());
             }
+            once(&mut given, &option)?;
             let first = value.first();
+            if first.is_none() && matches!(option.as_str(), "FORMAT" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "ENCODING" | "DEFAULT" | "ON_ERROR" | "REJECT_LIMIT") {
+                return Err(refuse("42601", format!("{} requires a parameter", option.to_ascii_lowercase())));
+            }
             match option.as_str() {
                 "FORMAT" => {
-                    format_set = true;
                     copy.format = match string_value(first)?.to_ascii_lowercase().as_str() {
                         "text" => Format::Text,
                         "csv" => Format::Csv,
@@ -403,7 +410,10 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     let encoding = string_value(first)?
                         .to_ascii_uppercase()
                         .replace(['-', '_'], "");
-                    if encoding != "UTF8" {
+                    if !ENCODINGS.contains(&encoding.as_str()) {
+                        return Err(refuse("22023", "argument to option \"encoding\" must be a valid encoding name"));
+                    }
+                    if !matches!(encoding.as_str(), "UTF8" | "UNICODE") {
                         return Err(refuse(
                             "0A000",
                             "COPY ENCODING other than UTF8 is not supported here",
@@ -411,6 +421,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     }
                 }
                 "FORCE_QUOTE" => {
+                    if !matches!(first.map(String::as_str), Some("(" | "*")) {
+                        return Err(refuse("22023", "argument to option \"force_quote\" must be a list of column names"));
+                    }
                     if value.iter().any(|v| v == "*") {
                         copy.force_quote_all = true;
                     } else {
@@ -431,7 +444,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                         false => copy.force_not_null = names,
                     }
                 }
-                "FREEZE" => {}
+                "FREEZE" => copy_freeze(copy.from, first)?,
+                // One row that does not read stops the copy, as asked.
+                "ON_ERROR" | "REJECT_LIMIT" | "LOG_VERBOSITY" | "DEFAULT" => unheld_option(copy.from, &option, &string_value(first).unwrap_or_default())?,
                 other => {
                     return Err(refuse(
                         "42601",
@@ -447,12 +462,16 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             let word = toks[i].to_ascii_uppercase();
             i += 1;
             match word.as_str() {
+                "BINARY" | "CSV" => once(&mut given, "FORMAT")?,
+                "HEADER" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "FREEZE" => once(&mut given, &word)?,
+                _ => {}
+            }
+            match word.as_str() {
+                "FREEZE" => copy_freeze(copy.from, None)?,
                 "BINARY" => {
-                    format_set = true;
                     copy.format = Format::Binary;
                 }
                 "CSV" => {
-                    format_set = true;
                     copy.format = Format::Csv;
                 }
                 "HEADER" => copy.header = true,
@@ -493,16 +512,17 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                         }
                         i += 1;
                     }
+                    once(&mut given, if quote { "FORCE_QUOTE" } else if not { "FORCE_NOT_NULL" } else { "FORCE_NULL" })?;
                     match (quote, not) {
                         (true, _) => {
                             copy.force_quote_all = names.iter().any(|n| n == "*");
-                            copy.force_quote = names;
+                            copy.force_quote = if copy.force_quote_all { Vec::new() } else { names };
                         }
                         (_, true) => copy.force_not_null = names,
                         _ => copy.force_null = names,
                     }
                 }
-                "WHERE" => return Err(refuse("0A000", "COPY FROM … WHERE is not supported here")),
+                "WHERE" => return Err(where_refused(copy.from)),
                 _ => {
                     return Err(refuse(
                         "42601",
@@ -514,14 +534,13 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     }
     if i < toks.len() && toks[i] != ";" {
         if is(toks.get(i), "WHERE") {
-            return Err(refuse("0A000", "COPY FROM … WHERE is not supported here"));
+            return Err(where_refused(copy.from));
         }
         return Err(refuse(
             "42601",
             format!("syntax error at or near \"{}\"", toks[i]),
         ));
     }
-    let _ = format_set;
     if let Some(options) = &mut copy.crdb {
         if copy.query.is_some() {
             return Err(refuse(
@@ -549,6 +568,27 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             copy.null = String::new();
         }
     }
+    if copy.format == Format::Binary {
+        if let Some(option) = ["DELIMITER", "NULL", "HEADER"].into_iter().find(|o| given.iter().any(|g| g == o) && (*o != "HEADER" || copy.header)) {
+            let code = if option == "HEADER" { "0A000" } else { "42601" };
+            return Err(refuse(code, format!("cannot specify {option} in BINARY mode")));
+        }
+    } else {
+        separators_apart(&copy)?;
+    }
+    if copy.format != Format::Csv
+        && let Some(option) = ["QUOTE", "ESCAPE"].into_iter().find(|o| given.iter().any(|g| g == o))
+    {
+        return Err(refuse("0A000", format!("COPY {option} requires CSV mode")));
+    }
+    if copy.force_quote_all || !copy.force_quote.is_empty() {
+        if copy.format != Format::Csv {
+            return Err(refuse("0A000", "COPY FORCE_QUOTE requires CSV mode"));
+        }
+        if copy.from {
+            return Err(refuse("0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM"));
+        }
+    }
     for (option, names) in [("FORCE_NOT_NULL", &copy.force_not_null), ("FORCE_NULL", &copy.force_null)] {
         if names.is_empty() {
             continue;
@@ -560,13 +600,89 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             return Err(refuse("22023", format!("COPY {option} cannot be used with COPY TO")));
         }
     }
-    if copy.format == Format::Binary && (delimiter_set || null_set || copy.header) {
-        return Err(refuse(
-            "42601",
-            "cannot specify DELIMITER, NULL or HEADER in BINARY mode",
-        ));
-    }
     Ok(copy)
+}
+
+/// The encodings PostgreSQL knows, as [`parse`] folds a name.
+const ENCODINGS: &[&str] = &[
+    "UTF8", "UNICODE", "SQLASCII", "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10",
+    "ISO88591", "ISO88592", "ISO88593", "ISO88594", "ISO88595", "ISO88596", "ISO88597", "ISO88598", "ISO88599", "ISO885910", "ISO885913",
+    "ISO885914", "ISO885915", "ISO885916", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1252", "WIN1253", "WIN1254", "WIN1255", "WIN1256",
+    "WIN1257", "WIN1258", "WIN", "ALT", "ABC", "TCVN", "TCVN5712", "VSCII", "KOI8", "KOI8R", "KOI8U", "EUCJP", "EUCCN", "EUCKR", "EUCTW",
+    "EUCJIS2004", "SJIS", "SHIFTJIS", "MSKANJI", "WIN932", "WINDOWS932", "SHIFTJIS2004", "BIG5", "WIN950", "WINDOWS950", "GBK", "WIN936",
+    "WINDOWS936", "UHC", "WIN949", "WINDOWS949", "GB18030", "JOHAB", "MULEINTERNAL", "WINDOWS866", "WINDOWS874", "WINDOWS1250", "WINDOWS1251",
+    "WINDOWS1252", "WINDOWS1253", "WINDOWS1254", "WINDOWS1255", "WINDOWS1256", "WINDOWS1257", "WINDOWS1258",
+];
+
+/// Notes that `option` is given; a second one is refused, as neither is said
+/// to be the one meant.
+fn once(given: &mut Vec<String>, option: &str) -> Result<(), Refusal> {
+    if given.iter().any(|g| g == option) {
+        return Err(refuse("42601", "conflicting or redundant options"));
+    }
+    given.push(option.to_string());
+    Ok(())
+}
+
+fn where_refused(from: bool) -> Refusal {
+    match from {
+        true => refuse("0A000", "COPY FROM … WHERE is not supported here"),
+        false => refuse("42601", "WHERE clause not allowed with COPY TO"),
+    }
+}
+
+/// `FREEZE` changes nothing that is read here; one of a COPY TO is none.
+fn copy_freeze(from: bool, value: Option<&String>) -> Result<(), Refusal> {
+    let on = match value.map(|v| v.trim_matches('\'').to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "on" | "1") => true,
+        Some("false" | "off" | "0") => false,
+        _ => return Err(refuse("42601", "freeze requires a Boolean value")),
+    };
+    if on && !from {
+        return Err(refuse("22023", "COPY FREEZE cannot be used with COPY TO"));
+    }
+    Ok(())
+}
+
+/// The options of PostgreSQL that no copy here follows: taken where they ask
+/// for what is done anyway.
+fn unheld_option(from: bool, option: &str, value: &str) -> Result<(), Refusal> {
+    let value = value.to_ascii_lowercase();
+    match (option, value.as_str()) {
+        ("LOG_VERBOSITY", "default" | "verbose" | "silent") => Ok(()),
+        ("LOG_VERBOSITY", _) => Err(refuse("22023", format!("COPY LOG_VERBOSITY \"{value}\" not recognized"))),
+        ("DEFAULT", _) if !from => Err(refuse("0A000", "COPY DEFAULT cannot be used with COPY TO")),
+        ("ON_ERROR", _) if !from => Err(refuse("22023", "COPY ON_ERROR cannot be used with COPY TO")),
+        ("ON_ERROR", "stop") => Ok(()),
+        ("ON_ERROR", "ignore") | ("DEFAULT", _) => Err(refuse("0A000", format!("COPY FROM with {option} is not supported here"))),
+        ("ON_ERROR", _) => Err(refuse("22023", format!("COPY ON_ERROR \"{value}\" not recognized"))),
+        _ => Err(refuse("22023", format!("COPY {option} requires ON_ERROR to be set to IGNORE"))),
+    }
+}
+
+/// A delimiter, a quote and a NULL that could be taken for each other, or for
+/// the data, are refused: what was written so could not be read back.
+fn separators_apart(copy: &Copy) -> Result<(), Refusal> {
+    let delimiter = copy.delimiter as char;
+    if matches!(copy.delimiter, b'\n' | b'\r') {
+        return Err(refuse("22023", "COPY delimiter cannot be newline or carriage return"));
+    }
+    if copy.null.contains(['\n', '\r']) {
+        return Err(refuse("22023", "COPY null representation cannot use newline or carriage return"));
+    }
+    if copy.format == Format::Text && "\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(delimiter) {
+        return Err(refuse("22023", format!("COPY delimiter cannot be \"{delimiter}\"")));
+    }
+    if copy.format == Format::Csv && copy.delimiter == copy.quote {
+        return Err(refuse("22023", "COPY delimiter and quote must be different"));
+    }
+    if copy.null.contains(delimiter) {
+        return Err(refuse("22023", "COPY delimiter character must not appear in the NULL specification"));
+    }
+    if copy.format == Format::Csv && copy.null.contains(copy.quote as char) {
+        return Err(refuse("22023", "CSV quote character must not appear in the NULL specification"));
+    }
+    Ok(())
 }
 
 /// Reads one option that `FORMAT crdb` has into `options`: one of `COPY … TO`
@@ -992,6 +1108,11 @@ fn binary_rows(
     }
 }
 
+/// The first name of `names` that stands before it already.
+fn named_twice(names: &[String]) -> Option<&String> {
+    names.iter().enumerate().find_map(|(at, name)| names[..at].iter().any(|n| n.eq_ignore_ascii_case(name)).then_some(name))
+}
+
 /// The table's columns COPY names, or all of them, with each one's type oid.
 fn target_columns(
     database: &Arc<Database>,
@@ -1017,7 +1138,7 @@ fn target_columns(
     if named.is_empty() {
         return Ok(fields.iter().map(|f| typed(f)).collect());
     }
-    if let Some(twice) = named.iter().enumerate().find_map(|(at, name)| named[..at].iter().any(|n| n.eq_ignore_ascii_case(name)).then_some(name)) {
+    if let Some(twice) = named_twice(named) {
         return Err(refuse("42701", format!("column \"{twice}\" specified more than once")));
     }
     named
@@ -2237,6 +2358,23 @@ fn reg_list(database: &Arc<Database>, table: &str, copy: &Copy) -> Option<String
     Some(columns.iter().map(item).collect::<Vec<_>>().join(", "))
 }
 
+/// The refusal of a `COPY name TO` for a view or a sequence, whose rows a
+/// query reads.
+async fn not_copied(database: &Arc<Database>, state: &SessionState, name: &str) -> Option<Refusal> {
+    use crate::core::rql::{sequence_catalog, views};
+    let shown = crate::core::sql_scan::shown_spaces(name);
+    let tx = state.current_tx();
+    match views::lookup(database, name, tx).await {
+        Ok(Some(view)) if view.kind == views::ViewKind::View => {
+            Some(refuse("42809", format!("cannot copy from view \"{shown}\" (HINT: Try the COPY (SELECT ...) TO variant.)")))
+        }
+        Ok(None) if !database.has_table(name) && sequence_catalog::exists(database, name, tx).await => {
+            Some(refuse("42809", format!("cannot copy from sequence \"{shown}\"")))
+        }
+        _ => None,
+    }
+}
+
 /// `COPY … TO STDOUT`.
 async fn copy_to<S>(
     database: &Arc<Database>,
@@ -2261,6 +2399,15 @@ where
             }
         }
         (None, Some(t)) => {
+            if let Some(refusal) = Box::pin(not_copied(database, state, t)).await {
+                return Ok(Err(refusal));
+            }
+            if !copy.force_quote.is_empty() && database.relation(t).is_some() {
+                let placed = target_columns(database, t, &copy.columns).and_then(|columns| copy.placed(database, t, &columns));
+                if let Err(refusal) = placed {
+                    return Ok(Err(refusal));
+                }
+            }
             let shown = match crate::core::rql::type_modifier::has_reg_columns() && database.relation(t).is_some() {
                 true => reg_list(database, t, copy),
                 false => None,
@@ -2611,6 +2758,39 @@ mod tests {
         ] {
             assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
         }
+    }
+
+    /// Each was taken, and one of the two, or none, followed.
+    #[test]
+    fn options_that_do_not_go_together_are_refused() {
+        for (sql, code, message) in [
+            ("COPY t TO STDOUT (FORMAT csv, FORMAT text)", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT (DELIMITER ',', DELIMITER ';')", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT CSV HEADER CSV", "42601", "conflicting or redundant options"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (b), FORCE_NULL (a))", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT (FORCE_QUOTE (b))", "0A000", "COPY FORCE_QUOTE requires CSV mode"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_QUOTE (b))", "0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE b)", "22023", "argument to option \"force_quote\" must be a list of column names"),
+            ("COPY t TO STDOUT (QUOTE 'a')", "0A000", "COPY QUOTE requires CSV mode"),
+            ("COPY t TO STDOUT (FORMAT binary, NULL 'a')", "42601", "cannot specify NULL in BINARY mode"),
+            ("COPY t TO STDOUT (FORMAT binary, HEADER)", "0A000", "cannot specify HEADER in BINARY mode"),
+            ("COPY t TO STDOUT (FORMAT csv, DELIMITER '\"')", "22023", "COPY delimiter and quote must be different"),
+            ("COPY t TO STDOUT (FORMAT csv, NULL 'a,b')", "22023", "COPY delimiter character must not appear in the NULL specification"),
+            ("COPY t TO STDOUT (FORMAT csv, NULL 'a\"b')", "22023", "CSV quote character must not appear in the NULL specification"),
+            ("COPY t TO STDOUT (DELIMITER 'a')", "22023", "COPY delimiter cannot be \"a\""),
+            ("COPY t TO STDOUT (DELIMITER)", "42601", "delimiter requires a parameter"),
+            ("COPY t TO STDOUT (FREEZE)", "22023", "COPY FREEZE cannot be used with COPY TO"),
+            ("COPY t TO STDOUT (FREEZE maybe)", "42601", "freeze requires a Boolean value"),
+            ("COPY t TO STDOUT (ENCODING 'nosuch')", "22023", "argument to option \"encoding\" must be a valid encoding name"),
+            ("COPY t TO STDOUT (ON_ERROR stop)", "22023", "COPY ON_ERROR cannot be used with COPY TO"),
+            ("COPY t FROM STDIN (REJECT_LIMIT 3)", "22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"),
+            ("COPY t TO STDOUT WHERE a > 5", "42601", "WHERE clause not allowed with COPY TO"),
+        ] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err(), (code, message.to_string()), "{sql}");
+        }
+        assert_eq!(p("COPY t TO STDOUT CSV FORCE QUOTE \"C d\", b").force_quote, ["C d", "b"]);
+        assert!(!p("COPY t TO STDOUT (FORMAT csv, FREEZE false, HEADER false)").header);
+        assert_eq!(p("COPY t FROM STDIN (ON_ERROR stop, LOG_VERBOSITY default)").format, Format::Text);
     }
 
     /// A schema-qualified quoted name, as `pg_dump` writes a table named by

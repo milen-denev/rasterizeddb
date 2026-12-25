@@ -468,31 +468,81 @@ pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a
     }
 }
 
-/// The first declaration of a table of `database` that calls the function
-/// `name` with a number of arguments `of` holds of, as PostgreSQL names such
-/// a dependant; `None` when none does. `going` are the tables the running
-/// block has dropped.
-pub(crate) fn user_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Option<String> {
-    let mut found: Option<String> = None;
+/// A declaration of a table that calls a function, by the names it is
+/// dropped by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum User {
+    Default { table: String, column: String },
+    Generated { table: String, column: String },
+    Check { table: String, name: String },
+    /// Over an expression, or with a predicate.
+    Index { table: String, name: String },
+}
+
+impl User {
+    /// As PostgreSQL names such a dependant.
+    pub(crate) fn told(&self) -> String {
+        use super::catalog_views::pg_ident;
+        let shown = |table: &str| {
+            let real = super::temp_views::as_shown(table);
+            pg_ident(real.as_deref().unwrap_or(table))
+        };
+        match self {
+            User::Default { table, column } => format!("default value for column {} of table {}", pg_ident(column), shown(table)),
+            User::Generated { table, column } => format!("column {} of table {}", pg_ident(column), shown(table)),
+            User::Check { table, name } => format!("constraint {} on table {}", pg_ident(name), shown(table)),
+            User::Index { name, .. } => format!("index {}", shown(name)),
+        }
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        match self {
+            User::Default { table, .. } | User::Generated { table, .. } | User::Check { table, .. } | User::Index { table, .. } => table,
+        }
+    }
+}
+
+/// The declarations of the tables of `database` that call the function `name`
+/// with a number of arguments `of` holds of. `going` are the tables the
+/// running block has dropped.
+pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Vec<User> {
+    let mut found: Vec<User> = Vec::new();
     database.each_schema(|table, schema| {
-        if found.is_some() || going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+        if going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
             return;
         }
-        let calls = |expression: &str, written: &Option<String>| {
-            let text = shown(expression, written.as_deref());
-            crate::core::sql_scan::contains_ignore_ascii_case(&text, name.as_bytes())
-                && functions::outermost_or_nested_calls(&text, &|n: &str| n == name).iter().any(|call| of(call.args.len()))
-        };
-        if let Some(d) = schema.defaults.iter().find(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
-            found = Some(format!("default value for column {} of table {table}", d.column));
-        } else if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
-            found = Some(if crate::core::rql::expression_key::is_column(&g.column) {
-                format!("an index on table {table}")
-            } else {
-                format!("column {} of table {table}", g.column)
-            });
-        } else if let Some(c) = schema.checks.iter().find(|c| !c.is_deleted && calls(&c.expression, &c.written)) {
-            found = Some(format!("constraint {} on table {table}", c.name));
+        let calls = |expression: &str, written: &Option<String>| functions::calls_function(&shown(expression, written.as_deref()), name, of);
+        let table = || table.to_string();
+        for d in schema.defaults.iter().filter(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
+            found.push(User::Default { table: table(), column: d.column.clone() });
+        }
+        let mut indexes: Vec<String> = Vec::new();
+        for g in schema.generated.iter().filter(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
+            let before = indexes.len();
+            if crate::core::rql::expression_key::is_column(&g.column) {
+                let of_it = |k: &&crate::core::rql::unique_key::UniqueKey| {
+                    !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&g.column))
+                };
+                indexes.extend(schema.unique_keys.iter().filter(of_it).map(|k| k.name.clone()));
+                if let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&g.column)) {
+                    let kept = schema.secondary_indexes.iter().filter(|i| !i.is_deleted && i.columns.iter().any(|w| u64::from(*w) == field.write_order));
+                    indexes.extend(kept.map(|i| i.name.clone()));
+                }
+            }
+            if indexes.len() == before {
+                found.push(User::Generated { table: table(), column: g.column.clone() });
+            }
+        }
+        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+            if k.predicate.as_ref().is_some_and(|p| calls(p, &None)) {
+                indexes.push(k.name.clone());
+            }
+        }
+        indexes.sort();
+        indexes.dedup();
+        found.extend(indexes.into_iter().map(|name| User::Index { table: table(), name }));
+        for c in schema.checks.iter().filter(|c| !c.is_deleted && calls(&c.expression, &c.written)) {
+            found.push(User::Check { table: table(), name: c.name.clone() });
         }
     });
     found

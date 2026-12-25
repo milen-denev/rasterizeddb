@@ -43,9 +43,12 @@ mod column_origins;
 mod type_resolver;
 mod error_position;
 mod told_keys;
+mod index_statements;
+mod alter_forms;
 mod undefined_names;
 mod type_statements;
 mod routine_statements;
+mod routine_users;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
@@ -311,6 +314,8 @@ mod r13_forms_tests;
 mod r14_names_tests;
 #[cfg(test)]
 mod r15_tempview_tests;
+#[cfg(test)]
+mod schema_statement_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
@@ -4481,6 +4486,8 @@ struct SessionState {
     /// This session's temporary tables (`temp_tables`), and its temporary
     /// views as [`temp_views::sync`] last listed them.
     temp_tables: Vec<temp_tables::TempTable>,
+    /// Those the open block has dropped (`temp_tables::settle`).
+    temp_dropped: Vec<temp_tables::TempTable>,
     /// Keeps the session's temporary views while it lasts; `None` until it
     /// makes one.
     temp_views: Option<StdArc<crate::core::rql::temp_views::Hold>>,
@@ -5181,6 +5188,7 @@ impl SessionState {
             triggers_suppressed: Vec::new(),
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
+            temp_dropped: Vec::new(),
             temp_views: None,
             temp_views_seen: None,
             temp_hidden: Vec::new(),
@@ -14926,6 +14934,10 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    if let Some((code, message)) = Box::pin(another_kind(database, state, stmt, &ddl)).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     if let Some((code, message)) = drop_table_refusal(database, state, &ddl) {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
@@ -14934,6 +14946,22 @@ where
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
         return Ok(true);
+    }
+    if let crate::core::rql::views::TableDdl::Drop { names, cascade: true, .. } = &ddl {
+        for (child, key) in keys_going_with(database, state, names) {
+            let shown = crate::core::rql::catalog_views::pg_ident;
+            crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {}", shown(&key), shown(&child)));
+            // In a block the tables go at its commit, and the keys would ask
+            // for their rows until then. (Else they go with the tables.)
+            if state.current_tx().is_some() {
+                let quoted = crate::core::rql::views::quote_ident;
+                let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quoted(&child), quoted(&key));
+                if let Err(e) = Box::pin(view_statements::run_resolved_ddl(database, state, &sql)).await? {
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                    return Ok(true);
+                }
+            }
+        }
     }
     // A parent's locks before anything of it goes: outside a block each
     // delete below commits by itself, and the DROP that then waited for a
@@ -15000,6 +15028,57 @@ where
         }
     }
     Ok(false)
+}
+
+/// The foreign keys other tables have on `names`, which are being dropped,
+/// each its table and its name. (Not a partition's or a parent's:
+/// `declared_partition_statements` has those.)
+fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) -> Vec<(String, String)> {
+    let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let mut keys = Vec::new();
+    for table in names.iter().filter(|n| database.has_table(n) && !gone.contains(n)) {
+        for (child, key) in database.referencing_keys(table) {
+            let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
+            let partitioned = [table, &child]
+                .iter()
+                .any(|t| database.declared_partitions.contains(t) || crate::core::rql::declared_partitions::noted_parent(database, t).is_some());
+            if !key.is_deleted && !going && !partitioned && !keys.contains(&(child.clone(), key.name.clone())) {
+                keys.push((child, key.name));
+            }
+        }
+    }
+    keys
+}
+
+/// The refusal of a `DROP TABLE` or `ALTER TABLE` of a relation that is no
+/// table. (An `ALTER` of a view is told of where views are.)
+async fn another_kind(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::views::TableDdl;
+    let tx = state.current_tx();
+    match ddl {
+        TableDdl::Drop { names, .. } => {
+            for name in names.iter().filter(|n| !database.has_table(n)) {
+                if let Some(refusal) = index_statements::wrong_kind(database, name, "table", tx).await {
+                    return Some(refusal);
+                }
+            }
+            None
+        }
+        TableDdl::Alter { name, rename_to: None } if !database.has_table(name) && !database.views.contains(name) => {
+            let kind = match crate::core::rql::sequence_catalog::exists(database, name, tx).await {
+                true => "sequence",
+                false if database.index_owner(name).is_some() => "index",
+                false => return None,
+            };
+            alter_forms::not_on_a(kind, name, stmt)
+        }
+        _ => None,
+    }
 }
 
 /// Why the `DROP TABLE` `ddl` of a statement of its own is refused, asked before
@@ -15214,6 +15293,7 @@ where
     let resolved = std::mem::take(&mut state.names_resolved);
     temp_views::say(state);
     temp_views::sync(database, state);
+    temp_tables::settle(database, state);
     // (A statement of a function's body, or of a `DO`, is read here first.)
     let meant_text;
     let stmt = if resolved || !state.role_rights() {
@@ -15665,8 +15745,16 @@ where
             Ok(parts) => parts,
             Err(message) => return fail_statement(state, stream, "42601", &message).await,
         };
+        let (from, to, temporary) = match Box::pin(index_statements::renamed(database, state, from, to)).await {
+            Ok(names) => names,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        };
         let mut table: Option<String> = None;
         database.each_schema(|name, schema| {
+            // (One of a name the session gives its own tables' too is theirs.)
+            if name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) != temporary {
+                return;
+            }
             // A declared index, a key's, the primary key's, or the one a
             // UNIQUE column carries under its table's and its own name.
             let holds = schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(&from))
@@ -15828,32 +15916,59 @@ where
         // the statement before any of its actions is applied.
         let mut statements: Vec<String> = others.into_iter().collect();
         for (name, kind, index) in &constraints {
-            let columns = database.schema_view(&table).and_then(|view| {
+            let found = database.schema_view(&table).and_then(|view| {
                 view.schema()
                     .unique_keys
                     .iter()
                     .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(index))
                     .map(|k| {
-                        k.columns
+                        let columns = k
+                            .columns
                             .iter()
                             .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (columns, k.predicate.is_some(), k.nulls_equal)
                     })
             });
-            let Some(columns) = columns else {
-                return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+            let shown = crate::core::sql_scan::shown_spaces(index).into_owned();
+            let unfit = "(DETAIL: Cannot create a primary key or unique constraint using such an index.)";
+            let (columns, nulls) = match found {
+                Some((_, true, _)) => return fail_statement(state, stream, "42809", &format!("\"{shown}\" is a partial index {unfit}")).await,
+                Some((columns, false, nulls)) => (columns, if nulls && *kind == "UNIQUE" { " NULLS NOT DISTINCT" } else { "" }),
+                None if index_statements::is_there(database, state, index).await => {
+                    return fail_statement(state, stream, "42809", &format!("\"{shown}\" is not a unique index {unfit}")).await;
+                }
+                None => return fail_statement(state, stream, "42704", &format!("index \"{shown}\" does not exist")).await,
             };
             let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            if name != index {
+                let to = crate::core::sql_scan::shown_spaces(name);
+                let told = format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{shown}\" to \"{to}\"");
+                crate::core::notice::push("NOTICE", "00000", told);
+            }
             statements.push(format!("DROP INDEX {}", quote(index)));
-            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(name)));
+            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind}{nulls} ({cols})", quote(&table), quote(name)));
         }
+        // The index is there again where its constraint cannot be made.
+        let own_block = state.transaction.is_none();
+        if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
+        let mut ran = Ok(());
         for sql in &statements {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
-                let code = sqlstate_for(&message);
-                return fail_statement(state, stream, code, &message).await;
+                ran = Err((sqlstate_for(&message), message));
+                break;
             }
         }
-        return send_command_complete(stream, "ALTER TABLE").await;
+        if own_block {
+            let ended = end_own_block(database, state, ran.is_ok()).await;
+            ran = ran.and(ended);
+        }
+        return match ran {
+            Ok(()) => send_command_complete(stream, "ALTER TABLE").await,
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
     }
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
@@ -16303,6 +16418,10 @@ where
     if let Some(parsed) = alter_objects::parse(stmt) {
         return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
     }
+    // What was taken with no look at it, or is run as other statements.
+    if let Some(meant) = Box::pin(alter_forms::read(database, state, stmt)).await {
+        return Box::pin(alter_forms::run(database, state, stream, meant)).await;
+    }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
@@ -16424,6 +16543,21 @@ where
     {
         return Ok(());
     }
+    // The name an index written without one gets, and what takes no index:
+    // before a parent's is carried to its partitions.
+    let index_named;
+    let stmt = if index_statements::is_create(stmt) {
+        match Box::pin(index_statements::as_meant(database, state, stmt)).await {
+            Ok(Some(text)) => {
+                index_named = text;
+                index_named.as_str()
+            }
+            Ok(None) => stmt,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        stmt
+    };
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
@@ -16462,8 +16596,21 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some(parsed) = crate::core::rql::views::parse_view_statement(stmt) {
+        let parsed = match parsed {
+            Err(refusal) => Err(Box::pin(alter_forms::told_of_a_view(database, state, stmt, refusal)).await),
+            Ok(statement) => Ok(statement),
+        };
         return view_statements::handle_view_statement(database, state, stream, parsed).await;
     }
+    let counted;
+    let stmt = match temp_tables::with_counters(database, &state.temp_tables, stmt) {
+        Some(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            counted = text;
+            counted.as_str()
+        }
+        None => stmt,
+    };
     if let Some(parsed) = crate::core::rql::sequence_catalog::parse_sequence_statement(stmt) {
         return sequence_statements::handle_sequence_statement(database, state, stream, parsed).await;
     }
@@ -20032,6 +20179,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot and inet values of different sizes")
         || has("cannot or inet values of different sizes")
         || has("unrecognized parameter ")
+        || has("invalid compression method ")
     {
         return "22023";
     }
@@ -23927,6 +24075,35 @@ where
     }
 }
 
+/// The refusal of a `SET` of a parameter that is none, or that only the
+/// server's start sets: acknowledged, a misspelt name set nothing and nobody
+/// was told. MySQL's and SQL Server's variables are their front ends' own.
+fn unknown_setting(state: &SessionState, stmt: &str, key: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::assignment::{IMPLICIT_ASSIGNMENT, IMPLICIT_PARAMETER};
+    if key.contains('.')
+        || key == "all"
+        || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
+        || state.settings.get(IMPLICIT_PARAMETER).is_some_and(|v| v == "on")
+        || recognize_query_purpose(stmt).is_some()
+        || parse_database_statement(stmt).is_some()
+    {
+        return None;
+    }
+    if let Some(refusal) = setting_values::malformed(stmt, key) {
+        return Some(refusal);
+    }
+    if !setting_values::is_plain(stmt, key) {
+        return None;
+    }
+    if key == "seed" {
+        return Some(("0A000", "SET seed is not supported: use setseed()".to_string()));
+    }
+    if known_settings::is_superusers(key) && !state.principal.may_administer() && state.role_rights() {
+        return Some(("42501", format!("permission denied to set parameter \"{key}\"")));
+    }
+    known_settings::refused(key).filter(|(code, _)| *code == "55P02" || show_parameter(state, key).is_none())
+}
+
 /// A `SET`, `RESET` or `DISCARD ALL` of `key`, with what the settings were
 /// kept first, so that the end of the block (or of the statement, outside
 /// one) can put back what it undoes (`set_config::SettingsUndo`).
@@ -23949,7 +24126,7 @@ where
         fail_statement(state, stream, "42501", &message).await?;
         return Ok(true);
     }
-    let refused = setting_values::refused(stmt, key);
+    let refused = setting_values::refused(stmt, key).or_else(|| unknown_setting(state, stmt, key));
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {
@@ -24575,8 +24752,32 @@ where
             }
         };
         if let Some(database) = state.catalog.get(&state.database_name) {
+            use crate::core::rql::comments;
+            if let Some((code, message)) = Box::pin(comments::of_another_kind(&database, s, &comment, state.current_tx())).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+            if let comments::Target::Constraint { table, .. } = &comment.target
+                && state.temp_tables.iter().any(|t| !t.view && t.real == *table)
+            {
+                fail_statement(state, stream, "0A000", "COMMENT ON CONSTRAINT of a temporary table is not supported").await?;
+                return Ok(true);
+            }
+            let named = match &comment.target {
+                comments::Target::Relation(name) | comments::Target::Column { table: name, .. } => Some(name),
+                _ => None,
+            };
+            if named.is_some_and(|name| state.temp_tables.iter().any(|t| !t.view && t.real == *name)) {
+                temp_views::make_room(&database, state);
+                if let Err((code, message)) = comments::of_a_temporary_table(&database, &comment, state.current_tx()) {
+                    fail_statement(state, stream, code, &message).await?;
+                    return Ok(true);
+                }
+                send_command_complete(stream, "COMMENT").await?;
+                return Ok(true);
+            }
             let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-            let store = Box::pin(crate::core::rql::comments::store(&database, &comment, state.current_tx()));
+            let store = Box::pin(comments::store(&database, &comment, state.current_tx()));
             if let Err((code, message)) = crate::core::cancel::reading_as(reader, store).await {
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);

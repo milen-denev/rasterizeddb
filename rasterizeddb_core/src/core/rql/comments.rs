@@ -75,6 +75,8 @@ pub struct Comment {
 pub struct Stored {
     pub target: Target,
     pub body: String,
+    /// Where a column of a view is, from 1: a table's says so itself.
+    pub at: Option<i64>,
 }
 
 impl Target {
@@ -469,6 +471,8 @@ struct Objects {
     /// Every table and view but those dropped, as a set and in order: a
     /// stored name is found in the set, one a client wrote may differ by case.
     relations: Option<(std::collections::HashSet<String>, Vec<String>)>,
+    /// The columns of each view, once `relations` is read.
+    views: std::collections::HashMap<String, Vec<String>>,
     indexes: Option<Vec<(String, String)>>,
     sequences: Option<Vec<String>>,
     /// Each routine's name and argument types.
@@ -517,9 +521,9 @@ impl Objects {
             .clone()
     }
 
-    /// The stored name of a table or view `name` spells, and its columns
-    /// (`None` for a view, whose columns are not checked). The views are read
-    /// from their catalogue: the names a process keeps are read late.
+    /// The stored name of a table or view `name` spells, and its columns.
+    /// The views are read from their catalogue: the names a process keeps are
+    /// read late.
     async fn relation(
         &mut self,
         database: &Arc<Database>,
@@ -537,7 +541,10 @@ impl Objects {
             let mut names: Vec<String> =
                 database.relation_names().into_iter().filter(|t| !gone.iter().any(|g| g.eq_ignore_ascii_case(t))).collect();
             let views = Box::pin(crate::core::rql::views::load(database, None, tx)).await.map_err(unread)?;
-            names.extend(views.into_iter().map(|v| v.name));
+            for view in views {
+                names.push(view.name.clone());
+                self.views.insert(view.name, view.columns);
+            }
             self.relations = Some((names.iter().cloned().collect(), names));
         }
         let found = self
@@ -555,6 +562,7 @@ impl Objects {
                 .map(|f| f.name.clone())
                 .collect()
         });
+        let columns = columns.or_else(|| self.views.get(&found).cloned());
         Ok((found, columns))
     }
 
@@ -814,6 +822,52 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     }
 }
 
+/// The refusal of `sql`, a `COMMENT ON` the relation `name` (as `comment` has
+/// it), that calls it another kind of relation than it is.
+pub(crate) async fn of_another_kind(database: &Arc<Database>, sql: &str, comment: &Comment, tx: Option<TxId>) -> Option<(&'static str, String)> {
+    use crate::core::rql::{sequence_catalog, views};
+    let Target::Relation(name) = &comment.target else { return None };
+    let mut words = Words { text: sql.trim_start(), at: 0 };
+    if !words.keywords(&["COMMENT", "ON"]) {
+        return None;
+    }
+    let kinds: [(&[&str], &str); 4] =
+        [(&["TABLE"], "table"), (&["VIEW"], "view"), (&["MATERIALIZED", "VIEW"], "materialized view"), (&["FOREIGN", "TABLE"], "foreign table")];
+    let (_, said) = kinds.into_iter().find(|(kind, _)| words.keywords(kind))?;
+    let is = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) if view.kind == views::ViewKind::View => "view",
+        Ok(Some(_)) => "materialized view",
+        _ if database.has_table(name) => "table",
+        _ if sequence_catalog::exists(database, name, tx).await => "sequence",
+        _ => return None,
+    };
+    (said != is).then(|| ("42809", format!("\"{}\" is not a {said}", crate::core::sql_scan::shown_spaces(name))))
+}
+
+/// Puts `comment` on the session's temporary table it names, by its real
+/// name: in memory, as a temporary view's is.
+pub(crate) fn of_a_temporary_table(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
+    use crate::core::sql_scan::shown_spaces;
+    let (table, column) = match &comment.target {
+        Target::Relation(name) => (name, None),
+        Target::Column { table, column } => (table, Some(column)),
+        _ => return Ok(()),
+    };
+    let missing = || ("42P01", format!("relation \"{}\" does not exist", shown_spaces(table)));
+    let schema = database.schema_view(table).ok_or_else(missing)?;
+    let column = match column {
+        None => None,
+        Some(column) => {
+            let fields = crate::core::rql::nullable::visible_fields(&schema.schema().fields);
+            let names: Vec<String> = fields.into_iter().map(|f| f.name).collect();
+            Some(pick(&names, column).ok_or_else(|| {
+                ("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown_spaces(column), shown_spaces(table)))
+            })?)
+        }
+    };
+    database.views.temporary.comment_table(database, table, column.as_deref(), comment.body.as_deref(), tx).map_err(|e| ("40001", e))
+}
+
 /// Stores `comment` (or deletes it, for `IS NULL`). `Err` carries a SQLSTATE
 /// and a message: 42P01 for a relation that is not there, 42703 for a
 /// column, 42704 for a constraint, trigger, policy, type or role, 42883 for
@@ -891,7 +945,7 @@ async fn try_all(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Store
                     (c.column_type != crate::core::db_type::DbType::NULL).then(|| String::from_utf8_lossy(c.data.into_slice()).into_owned())
                 })
             };
-            Some(Stored { target: Target::from_key(text(0)?, text(1))?, body: text(2)? })
+            Some(Stored { target: Target::from_key(text(0)?, text(1))?, body: text(2)?, at: None })
         })
         .collect();
     Ok(stored)
@@ -963,12 +1017,15 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
     Box::pin(async move {
         let mut objects = Objects::default();
         let mut out = Vec::new();
-        for stored in all(database, tx).await {
+        for mut stored in all(database, tx).await {
             if matches!(stored.target, Target::Collated { .. }) {
                 continue;
             }
             // Its own name still, not another's that differs by case.
             if objects.resolve(database, &stored.target, tx).await.is_ok_and(|found| found == stored.target) {
+                if let Target::Column { table, column } = &stored.target {
+                    stored.at = objects.views.get(table).and_then(|c| c.iter().position(|c| c == column)).map(|at| at as i64 + 1);
+                }
                 out.push(stored);
             }
         }
@@ -980,7 +1037,7 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
                     Some(column) => Target::Column { table: real.clone(), column },
                     None => Target::Relation(real.clone()),
                 };
-                out.push(Stored { target, body });
+                out.push(Stored { target, body, at: None });
             }
         }
         out
@@ -1093,7 +1150,7 @@ pub(crate) fn rename_column<'a>(
     to: &str,
     tx: Option<TxId>,
 ) -> Boxed<'a, Result<(), String>> {
-    if database.views.temporary.holds(table) {
+    if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
         let done = database.views.temporary.rename_commented(database, table, from, to, tx);
         return Box::pin(async move { done });
     }
@@ -1130,7 +1187,7 @@ fn follow<'a>(
 
 /// A column's `attnum`, as `pg_attribute` numbers it.
 fn attnum(database: &Arc<Database>, table: &str, column: &str) -> Option<i64> {
-    if database.views.temporary.holds(table) {
+    if database.views.temporary.holds(table) && !database.has_table(table) {
         return database.views.temporary.column_at(table, column);
     }
     let view = database.schema_view(table)?;
@@ -1153,7 +1210,7 @@ pub fn description_rows(database: &Arc<Database>, comments: &[Stored]) -> Vec<(i
         .filter(|c| !c.target.shared())
         .filter_map(|c| {
             let sub = match &c.target {
-                Target::Column { table, column } => attnum(database, table, column)? as i32,
+                Target::Column { table, column } => c.at.or_else(|| attnum(database, table, column))? as i32,
                 _ => 0,
             };
             let (oid, class) = c.target.oids();

@@ -2267,7 +2267,9 @@ impl NativeSession {
             }
         }
         super::temp_views::sync(&self.database, state);
-        *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.clone();
+        // (With those its block has dropped, which the next statement sets
+        // aside again.)
+        *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.iter().chain(&state.temp_dropped).cloned().collect();
     }
 }
 

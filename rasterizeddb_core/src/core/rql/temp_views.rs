@@ -109,11 +109,20 @@ impl Slot {
 #[derive(Default)]
 struct Session {
     views: BTreeMap<String, Slot>,
+    /// The comments on its temporary tables, each as if on a view of the
+    /// table's name: kept no longer than the table is.
+    tables: BTreeMap<String, Slot>,
     /// Moved by each change of `views` ([`Hold::changed`]).
     changed: StdArc<AtomicU64>,
     /// How many [`Hold`]s keep it: requests that share a connection may each
     /// make its first view.
     holders: usize,
+}
+
+impl Session {
+    fn is_empty(&self) -> bool {
+        self.views.is_empty() && self.tables.is_empty()
+    }
 }
 
 /// The permission rows with those of the temporary views, for one reader.
@@ -170,9 +179,10 @@ impl Hold {
     pub(crate) fn clear(&self) {
         let mut sessions = self.of.sessions.write();
         if let Some(session) = sessions.get_mut(&self.session)
-            && !session.views.is_empty()
+            && !session.is_empty()
         {
             session.views.clear();
+            session.tables.clear();
             session.changed.fetch_add(1, Ordering::AcqRel);
             self.of.counted(&sessions);
         }
@@ -187,7 +197,7 @@ impl Drop for Hold {
         if held.holders > 0 {
             return;
         }
-        if sessions.remove(&self.session).is_some_and(|session| !session.views.is_empty()) {
+        if sessions.remove(&self.session).is_some_and(|session| !session.is_empty()) {
             self.of.counted(&sessions);
         }
     }
@@ -274,7 +284,7 @@ impl TemporaryViews {
 
     /// Called with what was just changed still locked.
     fn counted(&self, sessions: &BTreeMap<u64, Session>) {
-        self.count.store(sessions.values().map(|s| s.views.len()).sum(), Ordering::Release);
+        self.count.store(sessions.values().map(|s| s.views.len() + s.tables.len()).sum(), Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.merged.lock().clear();
     }
@@ -378,12 +388,13 @@ impl TemporaryViews {
         let mut touched = false;
         for session in sessions.values_mut() {
             let mut own = false;
-            for slot in session.views.values_mut().filter(|slot| slot.root == Some(root)) {
+            for slot in session.views.values_mut().chain(session.tables.values_mut()).filter(|slot| slot.root == Some(root)) {
                 each(slot);
                 own = true;
             }
             if own {
                 session.views.retain(|_, slot| !slot.is_empty());
+                session.tables.retain(|_, slot| !slot.is_empty());
                 session.changed.fetch_add(1, Ordering::AcqRel);
                 touched = true;
             }
@@ -476,13 +487,83 @@ impl TemporaryViews {
         })
     }
 
-    /// The comments on `name` and its columns.
+    /// The comments on `name`, a view or a table, and its columns.
     pub(crate) fn comments(&self, database: &Database, name: &str, tx: Option<TxId>) -> Vec<(Option<String>, String)> {
-        self.seen(database, name, tx).map(|held| held.comments.clone()).unwrap_or_default()
+        let held = self.seen(database, name, tx).or_else(|| self.of_table(database, name, tx));
+        held.map(|held| held.comments.clone()).unwrap_or_default()
+    }
+
+    fn of_table(&self, database: &Database, name: &str, tx: Option<TxId>) -> Option<StdArc<Held>> {
+        let (session, _) = parts(name)?;
+        let root = root_of(database, tx);
+        self.sessions.read().get(&session)?.tables.get(name)?.seen(root).cloned()
+    }
+
+    /// [`Self::comment`], on the temporary table `name`: its session holds
+    /// room for it ([`Self::open`]).
+    pub(crate) fn comment_table(&self, database: &Database, name: &str, column: Option<&str>, body: Option<&str>, tx: Option<TxId>) -> Result<(), String> {
+        let mut comments = self.of_table(database, name, tx).map(|held| held.comments.clone()).unwrap_or_default();
+        comments.retain(|(on, _)| on.as_deref() != column);
+        comments.extend(body.map(|body| (column.map(str::to_string), body.to_string())));
+        self.keep_table(database, name, comments, tx)
+    }
+
+    fn keep_table(&self, database: &Database, name: &str, comments: Vec<(Option<String>, String)>, tx: Option<TxId>) -> Result<(), String> {
+        let gone = || "the session of this temporary table has ended".to_string();
+        let (number, _) = parts(name).ok_or_else(gone)?;
+        let root = root_of(database, tx);
+        let mut sessions = self.sessions.write();
+        let Some(session) = sessions.get_mut(&number) else { return if comments.is_empty() { Ok(()) } else { Err(gone()) } };
+        let held = (!comments.is_empty()).then(|| {
+            let def = ViewDef {
+                name: name.to_string(),
+                kind: crate::core::rql::views::ViewKind::View,
+                definition: String::new(),
+                columns: Vec::new(),
+                deps: Vec::new(),
+                rollup: None,
+                invoker: false,
+                settings: Default::default(),
+            };
+            StdArc::new(Held { def, rights: Vec::new(), comments })
+        });
+        let slot = session.tables.entry(name.to_string()).or_default();
+        match (root, tx) {
+            (Some(root), Some(tx)) => {
+                slot.root = Some(root);
+                slot.changes.push((tx, held));
+            }
+            _ => slot.kept = held,
+        }
+        if slot.is_empty() {
+            session.tables.remove(name);
+        }
+        self.counted(&sessions);
+        Ok(())
+    }
+
+    /// Nothing is said of the temporary table `name` from now on.
+    pub(crate) fn forget_table(&self, database: &Database, name: &str, tx: Option<TxId>) {
+        if self.of_table(database, name, tx).is_some() {
+            let _ = self.keep_table(database, name, Vec::new(), tx);
+        }
+    }
+
+    /// The temporary table `from` is called `to`.
+    pub(crate) fn rename_table(&self, database: &Database, from: &str, to: &str, tx: Option<TxId>) {
+        if let Some(held) = self.of_table(database, from, tx) {
+            let _ = self.keep_table(database, to, held.comments.clone(), tx);
+            let _ = self.keep_table(database, from, Vec::new(), tx);
+        }
     }
 
     /// The comment on column `from` of `name`, once that is called `to`.
     pub(crate) fn rename_commented(&self, database: &Database, name: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+        if let Some(held) = self.of_table(database, name, tx) {
+            let named = |on: &Option<String>| if on.as_deref() == Some(from) { Some(to.to_string()) } else { on.clone() };
+            let comments = held.comments.iter().map(|(on, body)| (named(on), body.clone())).collect();
+            return self.keep_table(database, name, comments, tx);
+        }
         self.update(database, name, tx, |held| {
             for (on, _) in held.comments.iter_mut().filter(|(on, _)| on.as_deref() == Some(from)) {
                 *on = Some(to.to_string());

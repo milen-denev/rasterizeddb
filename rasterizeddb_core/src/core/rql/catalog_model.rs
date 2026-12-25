@@ -807,6 +807,10 @@ fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<Gra
         if !all.contains(&a.privilege.as_str()) {
             continue;
         }
+        // The owner's are listed above.
+        if privileges::owner_of(acl, &a.relation) == Some(a.grantee.as_str()) {
+            continue;
+        }
         out.push(GrantRow {
             grantor: a.grantor.clone(),
             grantee: if a.grantee == "public" { "PUBLIC".to_string() } else { a.grantee.clone() },
@@ -1036,9 +1040,14 @@ impl Model {
         for (name, real) in own {
             let Some(relation) = database.relation(real) else { continue };
             let schema = relation.schema();
-            let columns = typed_columns(&schema, &self.types);
+            let mut columns = typed_columns(&schema, &self.types);
             let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
             let (mut indexes, mut constraints) = table_indexes(real, &schema, &columns, shared, true);
+            for default in columns.iter_mut().filter_map(|c| c.default.as_mut()) {
+                if let Some(shown) = crate::core::rql::temp_views::as_shown(default) {
+                    *default = shown;
+                }
+            }
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
             for index in &mut indexes {
@@ -1050,6 +1059,49 @@ impl Model {
                 written(&mut constraint.definition);
             }
             let (bytes, tuples, index_bytes) = sizes.get(real).copied().unwrap_or((0, -1, 0));
+            for (counter, column) in crate::core::rql::sequence_catalog::temporary_counters(database, real) {
+                let Some(shown) = crate::core::rql::temp_views::shown_name(&counter) else { continue };
+                let Some(of) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column)) else { continue };
+                let (data_type, max) = match of.type_oid {
+                    21 => ("smallint", i16::MAX as i64),
+                    23 => ("integer", i32::MAX as i64),
+                    _ => ("bigint", i64::MAX),
+                };
+                let oid = oid_of(&counter);
+                self.owned_sequences.push((oid, oid_of(real), of.attnum, !of.identity.is_empty()));
+                self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
+                    name: counter.clone(),
+                    data_type: data_type.to_string(),
+                    start: 1,
+                    min: 1,
+                    max,
+                    increment: 1,
+                    cycle: false,
+                    cache: 1,
+                    last: None,
+                    table: Some(real.clone()),
+                });
+                self.temporaries.push(Rel {
+                    oid,
+                    name: shown.to_string(),
+                    kind: "S",
+                    owner,
+                    columns: Vec::new(),
+                    indexes: Vec::new(),
+                    constraints: Vec::new(),
+                    bytes: 0,
+                    index_bytes: 0,
+                    tuples: 1,
+                    partition_key: Vec::new(),
+                    options: Vec::new(),
+                    acl: Vec::new(),
+                    rls: (false, false),
+                    search: Vec::new(),
+                    columnar: false,
+                    column_only: false,
+                });
+                self.real_names.push((oid, counter));
+            }
             self.real_names.push((oid_of(real), real.clone()));
             self.temporaries.push(Rel {
                 oid: oid_of(real),
@@ -2336,7 +2388,7 @@ pub(crate) async fn build_model(
     }
     for rel in &mut rels {
         if let Some(rows) = by_relation.get(rel.name.as_str()) {
-            rel.acl = aclitems(rows, &rel.name);
+            rel.acl = aclitems(rows, &rel.name, if rel.kind == "S" { "rwU" } else { "arwdDxtm" });
             rel.rls = crate::core::rql::policies::rls_state(rows, &rel.name);
         }
     }
@@ -2480,16 +2532,28 @@ fn acl_letter(privilege: &str) -> Option<char> {
 /// (`grantee=privs/grantor`, `*` after a privilege held with its grant
 /// option, an empty grantee for PUBLIC), the owner's own item first. Empty
 /// while no one but the owner holds anything, which is NULL there too.
-pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str) -> Vec<String> {
-    let grants: Vec<&crate::core::rql::privileges::AclRow> =
-        acl.iter().filter(|a| a.relation == key && acl_letter(&a.privilege).is_some()).collect();
+/// `all`: the letters of what the object's kind takes.
+pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str, all: &str) -> Vec<String> {
+    let owner = crate::core::rql::privileges::owner_of(acl, key).unwrap_or("postgres");
+    // What the owner was granted besides is in its own item already.
+    let mut grants: Vec<&crate::core::rql::privileges::AclRow> =
+        acl.iter().filter(|a| a.relation == key && a.grantee != owner && acl_letter(&a.privilege).is_some()).collect();
+    // The letters of an item stand in PostgreSQL's order, not the grants'.
+    let place = |a: &crate::core::rql::privileges::AclRow| acl_letter(&a.privilege).and_then(|c| "arwdDxtXUCcTm".find(c));
+    let mut whom: Vec<(&str, &str)> = Vec::new();
+    for g in &grants {
+        let who = (g.grantee.as_str(), g.grantor.as_str());
+        if !whom.contains(&who) {
+            whom.push(who);
+        }
+    }
+    grants.sort_by_key(|a| (whom.iter().position(|w| *w == (a.grantee.as_str(), a.grantor.as_str())), place(a)));
     let given_up: Vec<char> =
         acl.iter().filter(|a| a.relation == key).filter_map(|a| acl_letter(crate::core::rql::privileges::gives_up(a)?)).collect();
     if grants.is_empty() && given_up.is_empty() {
         return Vec::new();
     }
-    let owner = crate::core::rql::privileges::owner_of(acl, key).unwrap_or("postgres");
-    let kept: String = "arwdDxtm".chars().filter(|c| !given_up.contains(c)).collect();
+    let kept: String = all.chars().filter(|c| !given_up.contains(c)).collect();
     let mut out = Vec::new();
     // (None at all is written where it stands alone: no item is the default.)
     if !kept.is_empty() || grants.is_empty() {
@@ -2706,7 +2770,9 @@ pub(crate) fn publish(database: u64, model: StdArc<Model>) {
         true => model,
         false => {
             crate::core::rql::own_temporaries::keep_model(model.clone());
-            StdArc::new(Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) })
+            let mut shared = Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) };
+            shared.sequences.retain(|s| !s.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+            StdArc::new(shared)
         }
     };
     let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5002,7 +5068,7 @@ mod r2r3_acl_tests {
     #[test]
     fn r2r3_aclitems_print_as_postgresql_prints_them() {
         let only_owner = vec![row("t", "own", "OWNER", "own", false)];
-        assert!(super::aclitems(&only_owner, "t").is_empty(), "the owner's defaults alone are NULL");
+        assert!(super::aclitems(&only_owner, "t", "arwdDxtm").is_empty(), "the owner's defaults alone are NULL");
         let acl = vec![
             row("t", "own", "OWNER", "own", false),
             row("t", "alice", "SELECT", "own", true),
@@ -5014,7 +5080,7 @@ mod r2r3_acl_tests {
             row("t", "-", "RLS", "own", false),
         ];
         assert_eq!(
-            super::aclitems(&acl, "t"),
+            super::aclitems(&acl, "t", "arwdDxtm"),
             vec![
                 "own=arwdDxtm/own".to_string(),
                 "alice=r*w/own".to_string(),
@@ -5023,6 +5089,8 @@ mod r2r3_acl_tests {
             ]
         );
         let given_up = vec![row("t", "own", "OWNER", "own", false), row("t", "public", "NOSELECT", "own", false)];
-        assert_eq!(super::aclitems(&given_up, "t"), vec!["own=awdDxtm/own".to_string()]);
+        assert_eq!(super::aclitems(&given_up, "t", "arwdDxtm"), vec!["own=awdDxtm/own".to_string()]);
+        let sequence = vec![row("s", "own", "OWNER", "own", false), row("s", "own", "SELECT", "own", false), row("s", "al", "USAGE", "own", false)];
+        assert_eq!(super::aclitems(&sequence, "s", "rwU"), vec!["own=rwU/own".to_string(), "al=U/own".to_string()]);
     }
 }

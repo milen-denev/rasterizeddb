@@ -141,6 +141,42 @@ async fn in_a_block(
     }
 }
 
+/// `ALTER SEQUENCE` of a serial or identity column's, which is a counter with
+/// no row of its own: it starts at 1 and steps by 1, and only where it stands
+/// can be changed. As a `setval`, that is not taken back by a `ROLLBACK`.
+async fn alter_counter(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    table: &str,
+    column: &str,
+    options: &sequence_catalog::SequenceOptions,
+    renamed: bool,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let shown = crate::core::sql_scan::shown_spaces(name).into_owned();
+    if let Some((code, _)) = Box::pin(owner_refusal(database, state, &[table.to_string()])).await {
+        return Ok(Err((code, format!("must be owner of sequence {shown}"))));
+    }
+    let rest = sequence_catalog::SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    let owned = options.owned_by.as_ref().is_none_or(|by| by.replace('"', "").eq_ignore_ascii_case(&format!("{table}.{column}")));
+    if renamed || !owned || rest != sequence_catalog::SequenceOptions::default() {
+        let message = format!(
+            "sequence \"{shown}\" is the counter of column \"{}\", which starts at 1 and steps by 1: only RESTART is supported for it (HINT: \
+             For other options, CREATE SEQUENCE one and give it to the column as its default.)",
+            crate::core::sql_scan::shown_spaces(column)
+        );
+        return Ok(Err(("0A000", message)));
+    }
+    if let Some(to) = options.restart {
+        let literal = crate::core::rql::views::quote_ident(name).replace('\'', "''");
+        let sql = format!("SELECT pg_catalog.setval('{literal}', {}, false)", to.unwrap_or(1));
+        if let Err(e) = super::view_statements::run_internal(database, state, &sql).await? {
+            return Ok(Err((sqlstate_for(&e), e)));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// What a sequence statement does, in the open transaction `tx`.
 async fn change(
     database: &Arc<Database>,
@@ -187,6 +223,13 @@ async fn change(
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
             let found = sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await.unwrap_or_default();
             if found.is_empty() {
+                let of = match sequence_catalog::owned_sequences(database).into_iter().find(|(s, _, _)| *s == name) {
+                    Some((_, table, column)) => Some((table, column)),
+                    None => sequence_catalog::temporary_counter(database, &name),
+                };
+                if let Some((table, column)) = of {
+                    return Box::pin(alter_counter(database, state, &name, &table, &column, &options, rename_to.is_some())).await;
+                }
                 if if_exists {
                     crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
                     return Ok(Ok(()));
@@ -244,33 +287,65 @@ async fn change(
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
             let found = sequence_catalog::load(database, Some(&names), Some(tx)).await.unwrap_or_default();
-            let readers = sequence_catalog::implicit_sequences(database);
+            let mut readers = sequence_catalog::implicit_sequences(database);
+            for name in &names {
+                if let Some((table, column)) = sequence_catalog::temporary_counter(database, name) {
+                    readers.push((name.clone(), table, column));
+                }
+            }
             // Every one before the first of them goes.
             let there: Vec<String> = names.iter().filter(|n| found.iter().any(|d| d.name == **n)).cloned().collect();
             if let Some(refusal) = Box::pin(owner_refusal(database, state, &there)).await {
                 return Ok(Err(refusal));
             }
             for name in &names {
-                if !found.iter().any(|d| d.name == *name) {
+                let kept = found.iter().any(|d| d.name == *name);
+                // A column's counter with no row of its own: its table's owner's.
+                let counter = if kept { None } else { sequence_catalog::table_of(&readers, name).map(str::to_string) };
+                if let Some(table) = &counter
+                    && let Some((code, _)) = Box::pin(owner_refusal(database, state, std::slice::from_ref(table))).await
+                {
+                    return Ok(Err((code, format!("must be owner of sequence {name}"))));
+                }
+                if !kept && counter.is_none() {
+                    if let Some(refusal) = super::index_statements::wrong_kind(database, name, "sequence", Some(tx)).await {
+                        return Ok(Err(refusal));
+                    }
                     if if_exists {
                         crate::core::notice::push("NOTICE", "00000", format!("sequence \"{name}\" does not exist, skipping"));
                         continue;
-                    }
-                    if database.has_table(name) {
-                        return Ok(Err(("42809", format!("\"{name}\" is not a sequence"))));
                     }
                     return Ok(Err(("42P01", format!("sequence \"{name}\" does not exist"))));
                 }
                 // A column default reads it: PostgreSQL's dependency.
                 let users: Vec<&(String, String, String)> = readers.iter().filter(|(s, _, _)| s == name).collect();
-                if let Some((_, table, column)) = users.first() {
+                // An identity column has it for as long as it is there.
+                let identity = users.iter().find(|(_, table, column)| {
+                    database.schema_view(table).is_some_and(|view| {
+                        crate::core::rql::column_default::identity_of(column, &view.schema().defaults).is_some()
+                    })
+                });
+                if let Some((_, table, column)) = identity {
+                    return Ok(Err((
+                        "2BP01",
+                        format!(
+                            "cannot drop sequence {name} because column {column} of table {table} requires it (HINT: You can drop column \
+                             {column} of table {table} instead.)"
+                        ),
+                    )));
+                }
+                if !users.is_empty() {
                     if !cascade {
+                        let lines: Vec<String> = users
+                            .iter()
+                            .map(|(_, table, column)| format!("default value for column {column} of table {table} depends on sequence {name}"))
+                            .collect();
                         return Ok(Err((
                             "2BP01",
                             format!(
-                                "cannot drop sequence {name} because other objects depend on it: default value for \
-                                 column {column} of table {table} depends on sequence {name} (use DROP ... CASCADE \
-                                 to drop the dependent objects too)"
+                                "cannot drop sequence {name} because other objects depend on it: {} (use DROP ... CASCADE \
+                                 to drop the dependent objects too)",
+                                lines.join("\n")
                             ),
                         )));
                     }
@@ -290,7 +365,11 @@ async fn change(
                         }
                     }
                 }
-                if let Err(e) = drop_with_grants(database, name, tx).await {
+                let gone = match &counter {
+                    Some(_) => drop_grants(database, name, tx).await,
+                    None => drop_with_grants(database, name, tx).await,
+                };
+                if let Err(e) = gone {
                     return failed(e);
                 }
             }
@@ -303,6 +382,11 @@ async fn change(
 /// under the name was the first one's owner's.
 async fn drop_with_grants(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), String> {
     sequence_catalog::drop_in(database, name, tx).await?;
+    drop_grants(database, name, tx).await
+}
+
+/// The part of [`drop_with_grants`] that a column's counter needs.
+async fn drop_grants(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), String> {
     if !database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         return Ok(());
     }
@@ -467,8 +551,11 @@ async fn denied_calls(
     let Ok(rows) = privileges::load_shared(database, tx).await else {
         return Err(("42501", "permission denied: the privileges could not be read".to_string()));
     };
-    let implicit = if calls.is_empty() { Vec::new() } else { sequence_catalog::implicit_sequences(database) };
+    let mut implicit = if calls.is_empty() { Vec::new() } else { sequence_catalog::implicit_sequences(database) };
     for (func, name) in calls {
+        if let Some((table, column)) = sequence_catalog::temporary_counter(database, &name) {
+            implicit.push((name.clone(), table, column));
+        }
         if !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
             denied.insert((func, name));
         }
@@ -491,7 +578,7 @@ async fn prepare_calls(
     // the sequence it is given.
     let given = if lower_has(b"pg_get_serial_sequence") {
         let explicit = sequence_catalog::load(database, None, tx).await.unwrap_or_default();
-        Some(fold_serial_sequence(database, &explicit, stmt))
+        Some(fold_serial_sequence(database, &explicit, stmt)?)
     } else {
         None
     };
@@ -621,8 +708,8 @@ fn strip_computed_regclass(stmt: &str) -> Option<String> {
 
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:
 /// the sequence the column's default reads (`'public.t_id_seq'`), or one
-/// `OWNED BY` it, or NULL.
-fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &str) -> String {
+/// `OWNED BY` it, or NULL. A table or a column that is not there is refused.
+fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &str) -> Result<String, (&'static str, String)> {
     let lower = stmt.to_ascii_lowercase();
     let mut out = String::with_capacity(stmt.len());
     let mut cursor = 0;
@@ -707,6 +794,22 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                     .find(|d| same(&d.owned_by, &format!("{table}.{column}")))
                     .map(|d| d.name.clone())
             });
+        if answer.is_none() && !crate::core::rql::catalog_views::is_catalog_view(&table) && !database.views.contains(&table) {
+            let shown = crate::core::sql_scan::shown_spaces;
+            let Some(kept) = database.relation_names().into_iter().find(|t| same(t, &table)) else {
+                if explicit.iter().any(|d| same(&d.name, &table)) {
+                    return Err(("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown(&column), shown(&table))));
+                }
+                return Err(("42P01", format!("relation \"{}\" does not exist", shown(&table))));
+            };
+            let there = database.schema_view(&kept).is_none_or(|view| {
+                let hidden = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].contains(&column.as_str());
+                hidden || view.schema().fields.iter().any(|f| !f.is_deleted && same(&f.name, &column))
+            });
+            if !there {
+                return Err(("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown(&column), shown(&table))));
+            }
+        }
         out.push_str(&stmt[cursor..at]);
         match answer {
             Some(seq) => {
@@ -723,7 +826,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         from = cursor;
     }
     out.push_str(&stmt[cursor..]);
-    out
+    Ok(out)
 }
 
 /// Table DDL that bears on sequences: a table may not take a sequence's
@@ -762,7 +865,7 @@ where
                     state,
                     stream,
                     "42809",
-                    &format!("\"{}\" is not a table (use DROP SEQUENCE to remove it)", seq.name),
+                    &format!("\"{}\" is not a table (HINT: Use DROP SEQUENCE to remove a sequence.)", seq.name),
                 )
                 .await?;
                 return Ok(true);

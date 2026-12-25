@@ -348,6 +348,8 @@ where
     match ran {
         Ok(tag) => {
             state.temp_tables.retain(|t| t.real != real);
+            // (What was said of one of the name before is not of this one.)
+            database.views.temporary.forget_table(database, &real, state.current_tx());
             state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit, view: false });
             let tag = if tag.starts_with("SELECT") { tag } else { "CREATE TABLE".to_string() };
             send_command_complete(stream, &tag).await?;
@@ -426,6 +428,7 @@ pub(super) fn follow_rename(database: &Database, state: &mut SessionState, ddl: 
         return;
     }
     let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit, view: was.view };
+    database.views.temporary.rename_table(database, name, to, state.current_tx());
     state.temp_tables.push(renamed);
 }
 
@@ -455,6 +458,12 @@ pub(super) fn places_of_objects(toks: &[Tok<'_>]) -> Option<Vec<std::ops::Range<
     if kw(0, "COMMENT") && kw(1, "ON") {
         if kw(2, "VIEW") || kw(2, "TABLE") {
             return Some(one(3).into_iter().collect());
+        }
+        if kw(2, "CONSTRAINT") || kw(2, "TRIGGER") || kw(2, "POLICY") {
+            // `ON DOMAIN d` has one name more, and no table.
+            let at = on(3)?;
+            let domain = kw(at, "DOMAIN") && !kw(at + 1, "IS");
+            return (!domain).then(|| one(at).into_iter().collect());
         }
         // (The last of the names is the column's.)
         let named = if kw(2, "COLUMN") { one(3)? } else { return None };
@@ -573,7 +582,7 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
     let ddl = match first.as_str() {
         "DROP" | "ALTER" => matches!(second.as_str(), "TABLE" | "VIEW"),
         "CREATE" => matches!(second.as_str(), "INDEX" | "UNIQUE"),
-        "COMMENT" | "GRANT" | "REVOKE" => temps.iter().any(|t| t.view),
+        "COMMENT" | "GRANT" | "REVOKE" => true,
         "TRUNCATE" => true,
         _ => false,
     };
@@ -639,14 +648,16 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     // Names by position, none with an alias: read as a query's these had
     // one written after them, or were missed and the permanent table taken.
     let (toks, spans) = lock_set::tokens_spanned(sql);
-    if temps.iter().any(|t| t.view)
+    // A comment is on a temporary table as it is on a view.
+    let comment = toks.first().is_some_and(|t| lock_set::is_kw(t, "COMMENT"));
+    if (comment || temps.iter().any(|t| t.view))
         && let Some(places) = places_of_objects(&toks)
     {
         for at in places {
             let (Some(first), Some(last)) = (spans.get(at.start), spans.get(at.end - 1)) else { continue };
             let span = first.start..last.end;
-            if let Some(view) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view) {
-                edits.push((span, crate::core::rql::views::quote_ident(&view.real)));
+            if let Some(own) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view || comment) {
+                edits.push((span, crate::core::rql::views::quote_ident(&own.real)));
             }
         }
         if !edits.is_empty() || !lock_set::is_kw(&toks[0], "CREATE") {
@@ -766,6 +777,95 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
         }
     }
     written_with(given, edits)
+}
+
+/// `stmt` with the counters of the session's temporary tables by the names
+/// they are kept under: in `nextval`, `currval` and `setval`, read as a
+/// relation, altered or dropped, and as `pg_get_serial_sequence` tells them.
+pub(super) fn with_counters(database: &Database, temps: &[TempTable], stmt: &str) -> Option<String> {
+    use crate::core::rql::{sequence, sequence_catalog, temp_views};
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, split_top_level, whole_select_item};
+    const TOLD: &str = "pg_get_serial_sequence";
+    let asks = contains_ignore_ascii_case(stmt, TOLD.as_bytes());
+    if temps.is_empty() || !(asks || contains_ignore_ascii_case(stmt, b"_seq")) {
+        return None;
+    }
+    let mut counters: Vec<TempTable> = Vec::new();
+    for table in temps.iter().filter(|t| !t.view && t.on_commit != OnCommit::Transition) {
+        for (real, _) in sequence_catalog::temporary_counters(database, &table.real) {
+            let Some(name) = temp_views::shown_name(&real).map(str::to_string) else { continue };
+            counters.push(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false });
+        }
+    }
+    let mut text = stmt.to_string();
+    // (Answered first: a `setval` may name what it tells.)
+    let mut from = 0;
+    while asks && let Some(at) = text[from..].to_ascii_lowercase().find(TOLD).map(|at| at + from) {
+        from = at + TOLD.len();
+        let open = from + text[from..].len() - text[from..].trim_start().len();
+        let Some(close) = text[open..].starts_with('(').then(|| matching_close(&text, open)).flatten() else { continue };
+        let literal = |argument: &str| {
+            let inner = argument.trim().strip_prefix('\'')?;
+            let inner = &inner[..inner.rfind('\'')?];
+            Some(inner.replace("''", "'"))
+        };
+        let answer = match split_top_level(&text[open + 1..close], b',').as_slice() {
+            [table, column] => (|| {
+                let table = meant_by(temps, &literal(table)?)?;
+                let column = literal(column)?;
+                let column = crate::core::sql_scan::stored_identifier(column.trim()).into_owned();
+                sequence_catalog::temporary_counters(database, &table.real).into_iter().find(|(_, c)| c.eq_ignore_ascii_case(&column))
+            })(),
+            _ => None,
+        };
+        let Some(name) = answer.as_ref().and_then(|(real, _)| temp_views::shown_name(real)) else { continue };
+        let name = crate::core::rql::reg_casts::regclass_text(name).replace('\'', "''");
+        let named = if whole_select_item(&text, at, close + 1) { format!(" AS {TOLD}") } else { String::new() };
+        let told = format!("'pg_temp.{name}'{named}");
+        text.replace_range(at..close + 1, &told);
+        // (It may be shorter than the function's name.)
+        from = at + told.len();
+    }
+    let calls: Vec<std::ops::Range<usize>> = sequence_catalog::call_arguments(&text).into_iter().map(|(_, argument)| argument).collect();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for argument in calls {
+        if !text[argument.clone()].starts_with('\'') {
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(text.as_bytes(), argument.start, b'\'');
+        let Some(written) = text.get(argument.start + 1..end.saturating_sub(1)) else { continue };
+        let written = written.replace("''", "'");
+        let own = written.split_once('.').is_none_or(|(schema, _)| matches!(schema, "pg_temp" | "pg_temp_3"));
+        let name = sequence::sequence_name_of(&written);
+        if own && let Some(counter) = counters.iter().find(|c| c.name == name) {
+            edits.push((argument.start..end, format!("'{}'", crate::core::rql::views::quote_ident(&counter.real).replace('\'', "''"))));
+        }
+    }
+    text = written_with(&text, edits).unwrap_or(text);
+    // `ALTER SEQUENCE [IF EXISTS] s …`, `DROP SEQUENCE [IF EXISTS] s, …`.
+    let (toks, spans) = lock_set::tokens_spanned(&text);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let changed = if (kw(0, "ALTER") || kw(0, "DROP")) && kw(1, "SEQUENCE") {
+        let mut edits = Vec::new();
+        let mut at = if kw(2, "IF") { 4 } else { 2 };
+        while let Some((_, first, next)) = lock_set::relation_span_at(&toks, at) {
+            let (Some(start), Some(end)) = (spans.get(first), spans.get(next - 1)) else { break };
+            if let Some(counter) = meant_by(&counters, &text[start.start..end.end]) {
+                edits.push((start.start..end.end, crate::core::rql::views::quote_ident(&counter.real)));
+            }
+            if kw(0, "ALTER") || toks.get(next) != Some(&Tok::Punct(',')) {
+                break;
+            }
+            at = next + 1;
+        }
+        written_with(&text, edits)
+    } else if lock_set::is_kw(toks.first()?, "SELECT") || kw(0, "WITH") {
+        rewrite(&counters, &text)
+    } else {
+        None
+    };
+    let text = changed.unwrap_or(text);
+    (text != stmt).then_some(text)
 }
 
 /// Whether `sql` is DDL or one of the statements that name tables as it does.
@@ -893,14 +993,36 @@ pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState)
         state.temp_views_seen = None;
         state.temp_tables.retain(|t| !t.view);
     }
+    state.temp_tables.append(&mut state.temp_dropped);
     if !state.temp_tables.is_empty() {
         drop_where(database, state, |_| true).await;
     }
 }
 
+/// Sets aside the temporary tables the open block has dropped, for the
+/// permanent ones of their names to be found; one is back when the block has
+/// taken its drop back.
+pub(super) fn settle(database: &Database, state: &mut SessionState) {
+    if state.temp_tables.is_empty() && state.temp_dropped.is_empty() {
+        return;
+    }
+    let pending = state.transaction.as_ref().map_or_else(Vec::new, |t| database.block_drops_pending(t.id));
+    if pending.is_empty() && state.temp_dropped.is_empty() {
+        return;
+    }
+    let mut all = std::mem::take(&mut state.temp_tables);
+    for table in std::mem::take(&mut state.temp_dropped) {
+        if !all.iter().any(|t| t.real == table.real) {
+            all.push(table);
+        }
+    }
+    (state.temp_dropped, state.temp_tables) = all.into_iter().partition(|t| !t.view && pending.contains(&t.real));
+}
+
 /// After a statement, with no transaction left open: `ON COMMIT DROP`
 /// tables dropped, `ON COMMIT DELETE ROWS` ones emptied.
 pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut SessionState) {
+    settle(database, state);
     if state.temp_tables.is_empty() || state.transaction.is_some() {
         return;
     }
@@ -1051,6 +1173,11 @@ mod tests {
             ("COMMENT ON VIEW v IS 'w'", Some(format!("COMMENT ON VIEW {v} IS 'w'"))),
             ("COMMENT ON COLUMN pg_temp.v.w IS 'v'", Some(format!("COMMENT ON COLUMN {v}.w IS 'v'"))),
             ("COMMENT ON COLUMN u.v IS 'v'", None),
+            ("COMMENT ON TABLE t IS 't'", Some(format!("COMMENT ON TABLE {real} IS 't'"))),
+            ("COMMENT ON TABLE public.t IS 't'", None),
+            ("COMMENT ON COLUMN t.t IS 't'", Some(format!("COMMENT ON COLUMN {real}.t IS 't'"))),
+            ("COMMENT ON CONSTRAINT t ON t IS 't'", Some(format!("COMMENT ON CONSTRAINT t ON {real} IS 't'"))),
+            ("COMMENT ON CONSTRAINT t ON DOMAIN t IS 't'", None),
             ("GRANT SELECT (v) ON TABLE v, w TO v", Some(format!("GRANT SELECT (v) ON TABLE {v}, {w} TO v"))),
             ("REVOKE ALL ON v FROM w", Some(format!("REVOKE ALL ON {v} FROM w"))),
             ("GRANT USAGE ON SCHEMA v TO w", None),

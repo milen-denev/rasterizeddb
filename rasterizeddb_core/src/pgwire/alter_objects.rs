@@ -285,7 +285,7 @@ fn internal(e: String) -> Failure {
 }
 
 /// Whether the session's role may change what `key` names in the ACL.
-fn owns(state: &SessionState, rows: &[AclRow], key: &str) -> bool {
+pub(super) fn owns(state: &SessionState, rows: &[AclRow], key: &str) -> bool {
     state.principal.may_administer() || !state.role_rights() || privileges::owns(rows, &state.principal.name, key)
 }
 
@@ -351,8 +351,8 @@ async fn alter_routine(
     let others = named.iter().filter(|r| r.kind == routine.kind).count() > 1;
     let called = |args: usize| !others || args == routine.arg_types.len();
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    if let Some(user) = crate::core::rql::stored_calls::user_of(database, name, &called, &going) {
-        return Err(("0A000", format!("cannot rename function {name}: {user} calls it by name")));
+    if let Some(user) = crate::core::rql::stored_calls::users_of(database, name, &called, &going).first() {
+        return Err(("0A000", format!("cannot rename function {name}: {} calls it by name", user.told())));
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
     let renamed = functions::Routine { name: to.clone(), ..routine.clone() };
@@ -457,7 +457,9 @@ async fn switch_triggers(
 
 /// `DROP INDEX a, b`: each as a statement of its own, all or none of them. The
 /// engine's reader takes one name, and the others stayed with the client told
-/// they were gone. `false` for any other statement.
+/// they were gone. Each is looked up first (`index_statements`), which the
+/// engine does not say anything of. `false` for any other statement, and for
+/// one name the engine is to be handed as it is written.
 pub(super) async fn drop_indexes<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -465,11 +467,22 @@ where
     if !crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "DROP") {
         return Ok(false);
     }
-    let names = match crate::core::rql::declared_partitions::dropped_indexes(stmt) {
-        Some(names) if names.len() > 1 => names,
-        _ => return Ok(false),
+    let Some((written, if_exists)) = super::index_statements::dropped(stmt) else { return Ok(false) };
+    let names = match super::index_statements::found(database, state, &written, if_exists).await {
+        Ok(names) => names,
+        Err((code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
     };
+    if written.len() == 1 && names.first() == Some(&written[0].0) {
+        return Ok(false);
+    }
     crate::core::rql::prepared::note_rewritten();
+    if names.is_empty() {
+        send_command_complete(stream, "DROP INDEX").await?;
+        return Ok(true);
+    }
     if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
         fail_statement(state, stream, "25006", &read_only_message("DROP INDEX")).await?;
         return Ok(true);
@@ -481,8 +494,7 @@ where
         return Ok(true);
     }
     let words = words(stmt);
-    let if_exists = words.windows(2).any(|w| w[0].eq_ignore_ascii_case("IF") && w[1].eq_ignore_ascii_case("EXISTS"));
-    let cascade = names.last().is_some_and(|n| n != "cascade") && words.last().is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"));
+    let cascade = written.last().is_some_and(|(n, _)| n != "cascade") && words.last().is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"));
     let own_block = state.transaction.is_none();
     let mut failed: Option<Failure> = None;
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {

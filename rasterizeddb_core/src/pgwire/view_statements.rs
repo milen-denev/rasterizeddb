@@ -617,6 +617,11 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
+    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
+    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
+        return fail_statement(state, stream, code, &message).await;
+    }
+
     // What a rollup computes and keeps is made of its query's parts: they
     // are in the engine's own types.
     let query = if kind == ViewKind::Rollup {
@@ -646,15 +651,8 @@ where
         };
         return fail_statement(state, stream, "0A000", &message).await;
     }
-    if deps.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
-        return fail_statement(
-            state,
-            stream,
-            "42P17",
-            &format!("infinite recursion detected: the query of view \"{name}\" reads the view itself"),
-        )
-        .await;
-    }
+    // (One that is replaced may be read by its new query: that is told when
+    // it is read, as in PostgreSQL.)
     // (Asked with its names folded, as a query of its own is.)
     let asked = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
     if let Err(e) = Box::pin(rights_in_force::hold_query(database, state, &asked)).await {
@@ -665,11 +663,20 @@ where
             return fail_statement(state, stream, "42P01", &format!("relation \"{dep}\" does not exist")).await;
         }
     }
-    // The creator must hold SELECT on what the view reads, as PostgreSQL
-    // asks: the view's readers read it with its owner's rights, so a view
-    // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &asked).await {
-        return fail_statement(state, stream, code, &message).await;
+    // What a materialized view keeps is read now, by its creator. A view's
+    // owner is asked whenever it is read, and not here, as in PostgreSQL.
+    // But for the engine's own tables, which no reading of a view asks for.
+    let unreadable = privilege_statements::check(database, state, &asked).await;
+    if let Some((code, message)) = &unreadable {
+        use crate::core::rql::privileges::{engine_relation, is_protected_catalog, load_shared};
+        let kept_from_all = |dep: &String| is_protected_catalog(dep) || dep.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX);
+        let asked_later = kind == ViewKind::View
+            && !deps.iter().any(kept_from_all)
+            && ["table ", "view ", "sequence "].iter().any(|noun| message.strip_prefix("permission denied for ").is_some_and(|m| m.starts_with(noun)))
+            && load_shared(database, tx).await.is_ok_and(|rows| !deps.iter().any(|dep| engine_relation(&rows, dep)));
+        if !asked_later {
+            return fail_statement(state, stream, code, message).await;
+        }
     }
 
     // Its bare constants are read now, in this session's zone, and not in
@@ -726,6 +733,10 @@ where
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
             let given = given.and_then(|(fields, whole)| (whole && !fields.is_empty()).then_some(fields));
+            // (An error of the run may show a value.)
+            if let Some((code, message)) = unreadable {
+                return fail_statement(state, stream, code, &message).await;
+            }
             match run_for_view_described(database, state, &probe).await? {
                 Ok(columns) if given.is_some() || !columns.is_empty() => given.unwrap_or(columns),
                 Ok(_) => {
@@ -751,6 +762,12 @@ where
     // (Two that differ only by case are told apart by stand-ins until here,
     // `rql::case_marks`.)
     let inner: Vec<String> = described.iter().map(|(n, _)| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
+    // (The second without a name is numbered on its way here.)
+    let unnumbered = |n: &String| match n.strip_prefix("?column?") {
+        Some(rest) if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && !query.contains(n.as_str()) => "?column?".to_string(),
+        _ => n.clone(),
+    };
+    let inner: Vec<String> = inner.iter().map(unnumbered).collect();
     let mut names = inner.clone();
     if let Some(list) = &columns {
         if list.len() > names.len() {
@@ -779,24 +796,13 @@ where
         return fail_statement(state, stream, "42P16", &format!("column \"{name}\" has pseudo-type {ty}")).await;
     }
     // A column list renames positionally: an outer select over the query,
-    // reading each inner column by the name it is described with.
+    // reading each inner column by the name it is described with, or by its
+    // place where two have one name.
     let renamed = names != inner;
-    if renamed {
-        let mut inner_seen: Vec<&str> = Vec::new();
-        for n in &inner {
-            if inner_seen.contains(&n.as_str()) {
-                return fail_statement(
-                    state,
-                    stream,
-                    "0A000",
-                    &format!("a view whose query returns the column \"{n}\" twice cannot be renamed by a column list yet"),
-                )
-                .await;
-            }
-            inner_seen.push(n);
-        }
-    }
-    let definition = if renamed {
+    let definition = if renamed && inner.iter().enumerate().any(|(at, n)| inner[..at].contains(n)) {
+        let list = names.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
+        format!("SELECT * FROM ({query}) AS __v({list})")
+    } else if renamed {
         let items: Vec<String> = inner
             .iter()
             .zip(&names)
@@ -819,10 +825,27 @@ where
                     state,
                     stream,
                     "42P16",
-                    &format!("cannot change name of view column \"{old}\" to \"{new}\""),
+                    &format!(
+                        "cannot change name of view column \"{old}\" to \"{new}\" (HINT: Use ALTER VIEW ... RENAME COLUMN ... to change name of view \
+                         column instead)"
+                    ),
                 )
                 .await;
             }
+        }
+        // And its type. (Not where the old query is described no more.)
+        let was = described_fields(database, existing, tx).await.unwrap_or_default();
+        if was.len() == existing.columns.len()
+            && !crate::core::statement_clock::front_end()
+            && let Some(at) = (0..was.len()).find(|&at| was[at].1.pg_oid() != described[at].1.pg_oid())
+        {
+            let shown = |ty: &DbType| match ty {
+                DbType::ARRAYOF(of) => format!("{}[]", crate::core::tokenizer::predicate_rewrite::operator_type_name(&DbType::from_byte(*of))),
+                ty => crate::core::tokenizer::predicate_rewrite::operator_type_name(ty).to_string(),
+            };
+            let message =
+                format!("cannot change data type of view column \"{}\" from {} to {}", names[at], shown(&was[at].1), shown(&described[at].1));
+            return fail_statement(state, stream, "42P16", &message).await;
         }
     }
 
@@ -889,21 +912,18 @@ pub(super) async fn drop_order(
     let all = views::load_every(database, tx).await.map_err(|e| ("XX000", e))?;
     let mut targets: Vec<ViewDef> = Vec::new();
     for name in names {
-        match all.iter().find(|v| v.name == *name) {
-            Some(view) => {
-                if let Some(kind) = kind
-                    && !view.kind.is(kind)
-                {
-                    return Err(("42809", format!("\"{name}\" is not a {}", kind.noun())));
-                }
-                targets.push(view.clone());
-            }
+        let found = all.iter().find(|v| v.name == *name);
+        if let Some(kind) = kind
+            && !found.is_some_and(|v| v.kind.is(kind))
+            && let Some(refusal) = super::index_statements::wrong_kind(database, name, kind.noun(), tx).await
+        {
+            return Err(refusal);
+        }
+        match found {
+            Some(view) => targets.push(view.clone()),
             None if if_exists => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
                 crate::core::notice::push("NOTICE", "00000", format!("{noun} \"{name}\" does not exist, skipping"));
-            }
-            None if kind.is_some() && database.has_table(name) => {
-                return Err(("42809", format!("\"{name}\" is not a {}", kind.unwrap_or(ViewKind::View).noun())));
             }
             None => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
@@ -1131,13 +1151,13 @@ where
     let tx = state.current_tx();
     let view = match views::lookup(database, from, tx).await {
         Ok(Some(view)) => view,
-        Ok(None) if if_exists => {
-            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
-            return send_command_complete(stream, verb).await;
-        }
         Ok(None) if database.has_table(from) => {
             let noun = kind.unwrap_or(ViewKind::View).noun();
             return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {noun}")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
         }
         Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{from}\" does not exist")).await,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
@@ -1202,6 +1222,11 @@ pub(super) struct Followed {
 /// The columns `view`'s query is described with; `None` when it cannot be
 /// without running it.
 async fn described(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<String>> {
+    Some(described_fields(database, view, tx).await?.into_iter().map(|(n, _)| n).collect())
+}
+
+/// [`described`], with the columns' types.
+async fn described_fields(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<(String, DbType)>> {
     let typed = Box::pin(crate::core::rql::user_types::run_view(database, &view.definition, tx)).await.ok()?;
     let typed = typed.unwrap_or_else(|| view.definition.clone());
     let expanded = views::expand(database, &typed, tx, Default::default()).await.ok()?;
@@ -1210,7 +1235,7 @@ async fn described(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -
         text = crate::core::rql::rollups::counted(&text);
     }
     match Box::pin(describe_query(database, &text)).await {
-        Ok(Some((fields, true))) if !fields.is_empty() => Some(fields.into_iter().map(|(n, _)| n).collect()),
+        Ok(Some((fields, true))) if !fields.is_empty() => Some(fields),
         _ => None,
     }
 }
@@ -1628,12 +1653,10 @@ where
         TableDdl::Drop { names, cascade, .. } => {
             let found = views::views_among(database, &names, tx).await.unwrap_or_default();
             if let Some(view) = found.first() {
-                let hint = match view.kind {
-                    ViewKind::View => "DROP VIEW",
-                    ViewKind::Materialized | ViewKind::Rollup => "DROP MATERIALIZED VIEW",
-                };
-                fail_statement(state, stream, "42809", &format!("\"{}\" is not a table (use {hint} to remove it)", view.name))
-                    .await?;
+                let (code, message) = super::index_statements::wrong_kind(database, &view.name, "table", tx)
+                    .await
+                    .unwrap_or_else(|| ("42809", format!("\"{}\" is not a table", view.name)));
+                fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
             let tables: Vec<String> = names.iter().filter(|n| database.has_table(n)).cloned().collect();
@@ -1691,6 +1714,9 @@ where
                     Some(to) => {
                         let verb = "ALTER TABLE";
                         rename_view(database, state, stream, &name, &to, None, false, verb).await?;
+                    }
+                    None if let Some((code, message)) = super::alter_forms::not_on_a(view.kind.noun(), &name, stmt) => {
+                        fail_statement(state, stream, code, &message).await?;
                     }
                     None if options.is_some() => {
                         if read_only(state) {

@@ -164,6 +164,13 @@ pub(crate) async fn of_a_caller(
     None
 }
 
+/// Holds the session's place among the temporary relations of `database`.
+pub(super) fn make_room(database: &Database, state: &mut SessionState) {
+    let hold = state.temp_views.take().filter(|hold| hold.is_of(&database.views.temporary));
+    state.temp_views = Some(hold.unwrap_or_else(|| database.views.temporary.open(state.temp_session)));
+    state.temp_views_seen = None;
+}
+
 /// What `stmt` means in this session: a view that is a temporary one, a
 /// statement of an object `pg_temp` has none of, one that is not supported of
 /// a temporary relation.
@@ -179,9 +186,7 @@ pub(super) fn as_meant(database: &Database, state: &mut SessionState, stmt: &str
             None => {}
             Some(Err((code, message))) => return Meant::Refused(code, message),
             Some(Ok(create)) => {
-                let hold = state.temp_views.take().filter(|hold| hold.is_of(&database.views.temporary));
-                state.temp_views = Some(hold.unwrap_or_else(|| database.views.temporary.open(state.temp_session)));
-                state.temp_views_seen = None;
+                make_room(database, state);
                 state.temp_view_notices = create.notices;
                 let real = temp_views::real_name(state.temp_session, &create.name);
                 return Meant::Text(create.before + &crate::core::rql::views::quote_ident(&real) + &create.after);
@@ -277,7 +282,9 @@ fn create_of(temps: &[TempTable], stmt: &str) -> Option<Result<Create, Refusal>>
     let own = schema.as_deref().is_some_and(is_own_schema);
     let rest = as_select(&toks, &spans, stmt, at + 1);
     let mut after = rest.clone();
-    if let Some(read) = temp_tables::rewrite(&lasting(temps), &rest) {
+    // (A recursive view's own name in its query is the query's.)
+    let read: Vec<TempTable> = lasting(temps).into_iter().filter(|t| !(recursive && t.name == name)).collect();
+    if let Some(read) = temp_tables::rewrite(&read, &rest) {
         if !temporary && !own {
             notices.push(("NOTICE", "00000", format!("view \"{name}\" will be a temporary view")));
         }
@@ -410,8 +417,8 @@ fn refusal(temps: &[TempTable], stmt: &str) -> Option<Refusal> {
         }
         return None;
     }
-    let what = if kw(0, "COMMENT") { "COMMENT ON" } else if kw(0, "GRANT") { "GRANT on" } else { "REVOKE on" };
-    (!one.view).then(|| on(what))
+    let what = if kw(0, "GRANT") { "GRANT on" } else { "REVOKE on" };
+    (!one.view && !kw(0, "COMMENT")).then(|| on(what))
 }
 
 /// The refusal of a statement of views, or of tables, that names a temporary
@@ -579,7 +586,9 @@ mod tests {
             ("ALTER TABLE t RENAME COLUMN a TO b", None),
             ("GRANT SELECT ON t TO r", Some("0A000")),
             ("GRANT SELECT ON v TO r", None),
-            ("COMMENT ON TABLE t IS 'x'", Some("0A000")),
+            ("REVOKE SELECT ON t FROM r", Some("0A000")),
+            ("COMMENT ON TABLE t IS 'x'", None),
+            ("COMMENT ON COLUMN t.a IS 'x'", None),
             ("COMMENT ON VIEW v IS 't'", None),
             ("COMMENT ON TABLE v IS 't'", Some("42809")),
             ("COMMENT ON VIEW t IS 'x'", Some("42809")),

@@ -1605,7 +1605,8 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
             if constraint_name && crate::core::rql::catalog_model::is_type_check(&name) {
                 continue;
             }
-            edits.push((spans[i].clone(), crate::core::rql::views::quote_ident(&own_name(&name, from, to))));
+            let own = if index_name { own_index_name(&name, from, to) } else { own_name(&name, from, to) };
+            edits.push((spans[i].clone(), crate::core::rql::views::quote_ident(&own)));
         }
     }
     let mut out = statement.to_string();
@@ -1687,6 +1688,16 @@ pub fn own_name(name: &str, from: &str, to: &str) -> String {
     }
 }
 
+/// [`own_name`] of an index, also of a parent whose name has capitals
+/// (`"Par_b_idx"`, which an index of `"Par"` written without a name gets).
+fn own_index_name(name: &str, from: &str, to: &str) -> String {
+    let rest = match name.get(..from.len()) {
+        Some(front) if front.eq_ignore_ascii_case(from) => name[from.len()..].strip_prefix('_'),
+        _ => None,
+    };
+    rest.map_or_else(|| own_name(name, from, to), |rest| format!("{to}_{rest}"))
+}
+
 /// A DDL statement on a table that, run on a parent, is run on its
 /// partitions too and joins the recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1766,6 +1777,11 @@ pub fn dropped_indexes(sql: &str) -> Option<Vec<String>> {
 /// The name `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON …`
 /// gives its index, lowercased; `None` when it gives none.
 pub fn created_index(sql: &str) -> Option<String> {
+    created_index_as_written(sql).map(|name| name.to_ascii_lowercase())
+}
+
+/// [`created_index`] with the capitals of a name in quotes.
+pub(crate) fn created_index_as_written(sql: &str) -> Option<String> {
     let (toks, _) = lock_set::tokens_spanned(sql);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     let mut at = if kw(1, "UNIQUE") { 2 } else { 1 };
@@ -1782,7 +1798,7 @@ pub fn created_index(sql: &str) -> Option<String> {
     if kw(at, "ON") {
         return None;
     }
-    name_at(&toks, at).map(|(name, _)| name.to_ascii_lowercase())
+    name_at(&toks, at).map(|(name, _)| name)
 }
 
 // ---------------------------------------------------------------------------

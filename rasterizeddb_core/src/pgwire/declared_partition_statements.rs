@@ -1654,11 +1654,26 @@ async fn drop_parent_index_steps(
     stmt: &str,
     found: &[(Vec<String>, Loaded)],
 ) -> io::Result<Result<String, Failure>> {
+    let there = super::index_statements::stored_names(database, state).await;
     for (indexes, loaded) in found {
         for index in indexes {
+            // The partition's is named after the parent's as it was written.
+            let Some(step) = loaded.parent.recipe.iter().find(|step| dp::created_index(step).as_deref() == Some(index.as_str())) else {
+                continue;
+            };
             for partition in &loaded.parent.partitions {
-                let theirs = dp::own_name(index, &loaded.parent.name, &partition.name);
-                if let Err(e) = run_plain(database, state, &format!("DROP INDEX IF EXISTS {}", quote_ident(&theirs)), true).await? {
+                // (The second is what an older version called it where the
+                // parent's name has capitals.)
+                let theirs = [
+                    dp::created_index_as_written(&dp::retarget(step, &loaded.parent.name, &partition.name)),
+                    dp::created_index_as_written(step).map(|name| format!("{}_{name}", partition.name)),
+                ];
+                let is = |stored: &str| theirs.iter().flatten().any(|name| name == stored);
+                let is_nearly = |stored: &str| theirs.iter().flatten().any(|name| name.eq_ignore_ascii_case(stored));
+                // One that a partition has dropped is passed over in silence.
+                let stored = there.iter().find(|name| is(name.as_str())).or_else(|| there.iter().find(|name| is_nearly(name.as_str())));
+                let Some(stored) = stored else { continue };
+                if let Err(e) = run_plain(database, state, &format!("DROP INDEX IF EXISTS {}", quote_ident(stored)), true).await? {
                     return Ok(Err(e));
                 }
             }

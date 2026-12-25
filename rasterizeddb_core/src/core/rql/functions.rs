@@ -130,6 +130,13 @@ impl Routine {
         self.arg_modes.as_bytes().get(n) == Some(&b'o')
     }
 
+    /// Whether it takes or gives a value of the enum type or domain `name`,
+    /// or an array of them.
+    pub(crate) fn declared_with(&self, name: &str) -> bool {
+        let columns = self.table_columns().ok().flatten().unwrap_or_default();
+        self.arg_types.iter().chain(std::iter::once(&self.return_type)).chain(columns.iter().map(|(_, ty)| ty)).any(|ty| type_name(ty) == name)
+    }
+
     /// The parameters a call answers with, `OUT` and `INOUT`, by position.
     pub fn outputs(&self) -> Vec<usize> {
         self.arg_modes.bytes().enumerate().filter(|(_, mode)| *mode != b'i').map(|(n, _)| n).collect()
@@ -181,7 +188,7 @@ pub enum RoutineStatement {
     /// `security_definer`: `SECURITY DEFINER`, kept as an ACL marker
     /// (`privileges::DEFINER`) rather than in the routine's row.
     Create { routine: Routine, or_replace: bool, security_definer: bool },
-    Drop { kind: RoutineKind, targets: Vec<(String, Option<usize>)>, if_exists: bool },
+    Drop { kind: RoutineKind, targets: Vec<(String, Option<usize>)>, if_exists: bool, cascade: bool },
     Call { name: String, args: Vec<String> },
 }
 
@@ -719,9 +726,16 @@ fn parse_drop(text: &str, kind: RoutineKind) -> Result<RoutineStatement, Refusal
         if_exists = true;
         rest = rest[9..].trim();
     }
+    let mut cascade = false;
     for suffix in ["CASCADE", "RESTRICT"] {
-        if rest.len() >= suffix.len() && rest.as_bytes()[rest.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes()) {
-            rest = rest[..rest.len() - suffix.len()].trim();
+        let Some(at) = rest.len().checked_sub(suffix.len()) else { continue };
+        if rest.as_bytes()[at..].eq_ignore_ascii_case(suffix.as_bytes())
+            && at > 0
+            && matches!(rest.as_bytes()[at - 1], b' ' | b'\t' | b'\r' | b'\n' | b')' | b'"')
+        {
+            cascade = suffix == "CASCADE";
+            rest = rest[..at].trim();
+            break;
         }
     }
     let mut targets = Vec::new();
@@ -740,7 +754,7 @@ fn parse_drop(text: &str, kind: RoutineKind) -> Result<RoutineStatement, Refusal
     if targets.is_empty() {
         return Err(("42601", format!("DROP {keyword} names nothing")));
     }
-    Ok(RoutineStatement::Drop { kind, targets, if_exists })
+    Ok(RoutineStatement::Drop { kind, targets, if_exists, cascade })
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,9 +1227,12 @@ pub(super) fn outermost_or_nested_calls(sql: &str, names: &dyn Fn(&str) -> bool)
     calls_in(sql, names)
 }
 
-/// Every `name(…)` in `sql` outside literals, quoted identifiers and
-/// comments, whose name is one of `names` and which is not qualified by
-/// another relation (`t.f(…)` is no call here).
+/// Whether `text` calls `name` with a number of arguments `of` holds of.
+pub(crate) fn calls_function(text: &str, name: &str, of: &dyn Fn(usize) -> bool) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes())
+        && calls_in(text, &|n: &str| n == name).iter().any(|call| of(call.args.len()))
+}
+
 /// The names of the routines of `database` that `sql` calls.
 pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     let known = |n: &str| database.functions.names.contains_key(n);
@@ -1225,6 +1242,9 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     out
 }
 
+/// Every `name(…)` in `sql` outside literals, quoted identifiers and
+/// comments, whose name is one of `names` and which is not qualified by
+/// another relation (`t.f(…)` is no call here).
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
     crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
@@ -3292,7 +3312,7 @@ mod tests {
         assert_eq!((r.return_type.as_str(), r.language.as_str()), ("trigger", "plpgsql"));
         assert_eq!(
             parse_routine_statement("DROP FUNCTION IF EXISTS add(int, int), f CASCADE").unwrap().unwrap(),
-            RoutineStatement::Drop { kind: RoutineKind::Function, targets: vec![("add".into(), Some(2)), ("f".into(), None)], if_exists: true }
+            RoutineStatement::Drop { kind: RoutineKind::Function, targets: vec![("add".into(), Some(2)), ("f".into(), None)], if_exists: true, cascade: true }
         );
         assert_eq!(
             parse_routine_statement("CALL p(1, 'a, b')").unwrap().unwrap(),
