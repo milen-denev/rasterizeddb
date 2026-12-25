@@ -4263,8 +4263,7 @@ impl BackupService {
     }
 
     /// Refuses a check whose copy would fill the disk it is made on, which by
-    /// default is the one the live files are on: the copy's size, and a tenth
-    /// of the disk left free. A disk whose space cannot be read refuses none.
+    /// default is the one the live files are on ([`no_room`]). A disk whose space cannot be read refuses none.
     async fn room_for_a_check(&self, scratch: &Path) -> Result<(), String> {
         let needed = {
             let manifest = self.manifest.lock().await;
@@ -4687,14 +4686,16 @@ mod bundle_tests {
 }
 
 /// Why a copy of `needed` bytes is not made on a disk with `free` of `total`
-/// bytes free, if it is not.
+/// bytes free, if it is not. As much again stays free, a gigabyte at least,
+/// but no more than a tenth of the disk.
 fn no_room(needed: u64, free: u64, total: u64) -> Option<String> {
     let mib = |n: u64| n.div_ceil(1 << 20);
-    let wanted = needed.saturating_add(total / 10);
+    let wanted = needed.saturating_add(needed.max(1 << 30).min(total / 10));
     (free < wanted).then(|| {
         format!(
-            "not enough disk space to check the backup: its copy takes {} MiB, a tenth of the disk stays free, and {} MiB are free",
+            "not enough disk space to check the backup: its copy takes {} MiB, {} MiB stay free, and {} MiB are free",
             mib(needed),
+            mib(wanted - needed),
             mib(free)
         )
     })
@@ -4725,9 +4726,14 @@ fn remove_cut_off_checks(live: &Path) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_check_leaves_a_tenth_of_the_disk_free() {
-        assert!(super::no_room(3400, 3800, 10000).is_some());
-        assert!(super::no_room(3400, 4400, 10000).is_none());
+    fn a_check_leaves_room_on_the_disk() {
+        let mib = |n: u64| n << 20;
+        let refused = |needed, free, total| super::no_room(mib(needed), mib(free), mib(total)).is_some();
+        assert!(refused(3400, 3800, 10000));
+        assert!(!refused(3400, 4400, 10000));
+        // A small copy on a large disk that is nearly full.
+        assert!(!refused(1, 34000, 458000));
+        assert!(refused(1, 500, 458000));
     }
 
     #[test]

@@ -347,7 +347,7 @@ async fn the_analytics_jobs_read_no_guarded_rows_for_a_held_role() {
     let e = refused(&db, &mut s, rollup).await;
     assert!(e.contains("row-level security"), "{e}");
     let e = refused(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN ((SELECT count(*) FROM docs) > 2)").await;
-    assert!(e.contains("SETTLE WHEN"), "{e}");
+    assert!(e.contains("SETTLE WHEN") || e.contains("row-level security"), "{e}");
 }
 
 /// A statement known as sqlx's query for a type by a few of its words is

@@ -1324,7 +1324,8 @@ async fn references_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str,
         }
         let granted = privileges::granted_columns(rows, me, &name, "REFERENCES");
         if columns.is_empty() || !columns.iter().all(|c| granted.iter().any(|g| g.eq_ignore_ascii_case(c))) {
-            return Some(("42501", format!("permission denied for table {name}")));
+            let stored = database.schema_view(&name).map_or(name, |view| view.schema().name.clone());
+            return Some(("42501", format!("permission denied for table {stored}")));
         }
     }
     None
@@ -1565,8 +1566,10 @@ async fn check_reading(
         }
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
-        // them from the owner closes the view too.
+        // them from the owner closes the view too. The rows a REFRESH writes
+        // are a materialized view's own; what it reads is asked for beside.
         if let Some(view) = view
+            && (privilege == "SELECT" || view.kind != crate::core::rql::views::ViewKind::Materialized)
             && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, &view, me, privilege, 0)).await
         {
             return Some(refusal);
@@ -1838,7 +1841,7 @@ pub(super) async fn vacuum_share(database: &Arc<Database>, state: &SessionState,
             .map(|name| format!("VACUUM ({}) {}", options.join(", "), crate::core::value_codec::double_quoted(name)))
             .collect(),
         // (Not the engine's own, which no client named.)
-        skipped: others.into_iter().filter(|name| !name.starts_with("__")).collect(),
+        skipped: others.into_iter().filter(|name| !name.starts_with("__") && name != crate::auth::ROLE_TABLE).collect(),
     })
 }
 
