@@ -9,6 +9,7 @@ use super::r14_undo_tests::notices;
 use super::param_type_tests::described;
 use super::type_round_tests::{answers, once_in, said};
 use super::*;
+use std::time::{Duration, Instant};
 
 /// The DETAIL and the HINT of the error of `sql`.
 async fn detail(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
@@ -163,4 +164,19 @@ async fn a_column_list_names_what_a_star_shows() {
     let db = db().await;
     let mut s = session(&db);
     assert_eq!(described(&db, &mut s, nested).await, Ok((vec![], Some(vec![("k".to_string(), 23)]))));
+}
+
+/// Breaks when a row's sleep is left out, or is not made where nobody waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sleep_beside_a_from_waits_for_each_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE t (id int)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1), (2), (3)").await;
+    let began = Instant::now();
+    assert_eq!(said(q(&db, &mut s, "SELECT pg_sleep(0.05), id FROM t ORDER BY id").await), "|1 / |2 / |3");
+    assert!(began.elapsed() >= Duration::from_millis(150), "{:?}", began.elapsed());
+    assert_eq!(said(q(&db, &mut s, "SELECT pg_sleep(NULL), id FROM t WHERE id = 1").await), "NULL|1");
+    let got = said(q(&db, &mut s, "SELECT id FROM t WHERE pg_sleep(0.05) IS NULL").await);
+    assert!(got.starts_with("!0A000") && got.ends_with("in the select list of a query"), "{got}");
 }

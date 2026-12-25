@@ -425,6 +425,21 @@ impl NoFrom {
     }
 }
 
+/// Whether the select list of `sql`, a query that reads something, calls one
+/// of the `pg_sleep` family, and nothing after it does: a `WHERE` may be
+/// tested more than once for a row, and a sorted join makes rows its `LIMIT`
+/// leaves out, so their waits would be too long.
+pub(crate) fn sleeps_per_row(sql: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"pg_sleep") {
+        return false;
+    }
+    let Some(from) = find_keyword(sql, "FROM", 0) else { return false };
+    !contains_ignore_ascii_case(&sql[from..], b"pg_sleep")
+        && !(crate::core::rql::join::statement_has_join(sql)
+            && ["LIMIT", "OFFSET", "FETCH"].iter().any(|word| find_keyword(sql, word, from).is_some()))
+}
+
 /// An item that is a call of the `pg_sleep` family: the function and its
 /// argument.
 fn sleep_call(e: &Expr) -> Option<(crate::core::rql::pg_functions::PgFunc, &Expr)> {

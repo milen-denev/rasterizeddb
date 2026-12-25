@@ -10108,7 +10108,9 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     let read = matches!(query_purpose, crate::core::rql::lexer_s1::QueryPurpose::QueryRows(_));
     // A named owner for the native protocol's statements (§7 Owner;
     // finding L3): never `FROZEN_TX`, and one per statement.
-    let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
+    let sleeps = read && crate::core::rql::no_from::sleeps_per_row(query);
+    let run = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone());
+    let response = if sleeps { Box::pin(crate::core::cancel::sleeping_after(run)).await } else { run.await };
     // The rows typed by their columns (`pgwire::native_retag`), from the
     // statement's description, read only when a cell may need it. A write's
     // `RETURNING` rows too: they are read from storage as a SELECT's are, and

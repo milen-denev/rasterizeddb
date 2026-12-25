@@ -19107,7 +19107,9 @@ where
             }
         }
         tx => {
-            let rows = result_stream::stream_for(state, &purpose_exec);
+            // Its rows go out once it has slept for them.
+            let sleeps = matches!(&purpose_exec, QueryPurpose::QueryRows(q) if crate::core::rql::no_from::sleeps_per_row(&q.query));
+            let rows = if sleeps { None } else { result_stream::stream_for(state, &purpose_exec) };
             let wait = state.synchronous_commit();
             let read = async {
                 match tx {
@@ -19116,6 +19118,7 @@ where
                 }
             };
             match rows {
+                None if sleeps => Box::pin(crate::core::cancel::sleeping_after(read)).await,
                 None => read.await,
                 Some(rows) => {
                     let under = result_stream::Description {
@@ -20519,9 +20522,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("rdb03: ") {
         return "RDB03";
     }
-    // `pg_sleep` evaluated over rows (`pg_functions::call`), wrapped by the
+    // `pg_sleep` where nobody waits (`pg_functions::call`), wrapped by the
     // scan that evaluated it: feature_not_supported.
-    if has("() is supported only as an item of a select with no from") {
+    if has("() is supported only in the select list of a query") {
         return "0A000";
     }
     // `FOR UPDATE` of a table whose rows nothing names: feature_not_supported.
