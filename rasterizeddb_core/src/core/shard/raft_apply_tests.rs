@@ -183,3 +183,113 @@ fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
         assert!(!harmless(sql), "{sql}");
     }
 }
+
+const CHILD_ENV: &str = "RDB_OWN_COMMIT_CHILD";
+
+/// In a process of its own: a group installed is the whole process's.
+#[test]
+fn a_commit_the_group_has_is_not_undone() {
+    if std::env::var(CHILD_ENV).is_ok() {
+        return;
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::own_commit_child"), "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
+}
+
+/// The child half of the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_commit_child() {
+    use super::super::raft_group::{Group, GroupError, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(ShardMachine::new(catalog.clone(), 1, 0).unwrap());
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // One the group accepts. This node has its rows, so what they are does
+    // not matter here.
+    let accepted = || {
+        let tx = db.transactions.begin();
+        capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+        db.transactions.mark_wrote(tx);
+        db.commit_written_transaction(tx).map(|_| tx)
+    };
+
+    // Its outcome is logged. Another transaction's is not, for a moment, and
+    // the first one's caller, who writes them all again, undoes its own.
+    let first = accepted().unwrap();
+    db.transactions.commit(db.transactions.begin());
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.transactions.flush_deferred().unwrap_err();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.abort_transaction(first);
+    assert_eq!(db.transactions.outcome(first), TxOutcome::Committed);
+    assert_eq!(group.halted(), None);
+    // Asked for its own alone, it is there already.
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(tx);
+    let family = db.commit_written_transaction(tx).unwrap();
+    db.transactions.commit(db.transactions.begin());
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(tx, &family).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(None));
+
+    // One that is no entry (temporary tables only) has nobody else to keep
+    // it: its failure is told, and then it is undone.
+    let alone = db.transactions.begin();
+    db.transactions.mark_wrote(alone);
+    let family = db.commit_written_transaction(alone).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(alone, &family).unwrap_err();
+    db.abort_transaction(alone);
+    drop(family);
+    assert_eq!((db.transactions.outcome(alone), group.halted()), (TxOutcome::Aborted, None));
+    accepted().expect("the group goes on");
+
+    // One that did not commit is undone as ever.
+    let open = db.transactions.begin();
+    db.abort_transaction(open);
+    assert_eq!((db.transactions.outcome(open), group.halted()), (TxOutcome::Aborted, None));
+
+    // Given up, it stays: a later commit may stand on its rows. Not a block
+    // whose tables have gone back already.
+    let (given_up, ddl) = (accepted().unwrap(), accepted().unwrap());
+    note_ddl_block(db.id, ddl);
+    group.halt("the log takes nothing".to_string());
+    db.abort_transaction(given_up);
+    db.abort_transaction(ddl);
+    assert_eq!(db.transactions.outcome(given_up), TxOutcome::Committed);
+    assert_eq!(db.transactions.outcome(ddl), TxOutcome::Aborted);
+    // Halted, it takes nothing more, and does not lead.
+    assert!(accepted().unwrap_err().to_string().contains("57P03"));
+    assert_eq!(group.propose(Vec::new()).await, Err(GroupError::Refused("the log takes nothing".to_string())));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while group.status().serves || group.status().halted.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its status says so");
+}

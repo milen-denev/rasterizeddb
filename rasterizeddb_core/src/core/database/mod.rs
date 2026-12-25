@@ -429,6 +429,9 @@ pub struct TransactionFamily {
         StdArc<crate::replication::Replication>,
         StdArc<TransactionManager>,
     )>,
+    /// A Raft group has it as an entry, and its outcome is in the log here
+    /// ([`Database::log_committed`]).
+    logged: bool,
 }
 
 /// A commit's place in the change streams (`Database::prepare_streams`).
@@ -2513,7 +2516,10 @@ impl Database {
     /// is durable and the copy is bookkeeping the log already covers (see
     /// [`Database::copy_staged_outcomes`]).
     pub fn sync_own_location(&self) -> std::io::Result<()> {
-        self.sync_own_log()?;
+        let synced = self.sync_own_log();
+        #[cfg(feature = "sharding_raft")]
+        let synced = synced.map_err(crate::core::shard::raft_apply::sync_failed);
+        synced?;
         self.copy_staged_outcomes();
         Ok(())
     }
@@ -2629,15 +2635,27 @@ impl Database {
                 return Err(e);
             }
         };
-        let committed = self.commit_family(tx, family);
+        #[cfg_attr(not(feature = "sharding_raft"), allow(unused_mut))]
+        let mut committed = self.commit_family(tx, family);
         // Its outcome into the log here, not by the caller, who would undo it
         // if that failed.
         #[cfg(feature = "sharding_raft")]
         if let Some(own_entry) = own_entry {
-            own_entry.log(
+            let logged = own_entry.log(
                 || self.transactions.flush_deferred(),
                 || self.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
-            )?;
+            );
+            if let Err(e) = logged {
+                // It stays committed (`raft_apply::stays_committed`), and so
+                // do its tables: the caller finds no DDL step to undo, and the
+                // intents tell the next start, as after a crash.
+                std::mem::forget(self.block_ddl.remove(&tx));
+                return Err(e);
+            }
+            committed.logged = true;
+            if self.block_ddl.contains_key(&tx) {
+                crate::core::shard::raft_apply::note_ddl_block(self.id, tx);
+            }
         }
         // After the log has it: a restart applies the entry of one that
         // failed there, and streams it then. Dropped, it gives its place up.
@@ -2646,6 +2664,26 @@ impl Database {
             streamed.release();
         }
         Ok(committed)
+    }
+
+    /// The outcome of `tx`, which [`Database::commit_written_transaction`]
+    /// committed as `family`, into the log without a sync. One a Raft group
+    /// has as an entry is there already, and what this call could fail on is
+    /// another transaction's: the caller must not undo its own for that. On
+    /// an error the caller undoes `tx` ([`Database::abort_transaction`]).
+    pub fn log_committed(&self, tx: crate::core::mvcc::TxId, family: &TransactionFamily) -> std::io::Result<()> {
+        if family.logged {
+            return Ok(());
+        }
+        let logged = self.transactions.flush_deferred();
+        // Temporary tables only, say: no other member has it.
+        #[cfg(feature = "sharding_raft")]
+        if logged.is_err() {
+            crate::core::shard::raft_apply::note_own_alone(self.id, tx);
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = tx;
+        logged
     }
 
     /// Everything of a commit that may refuse it, and then what the other
@@ -3020,6 +3058,7 @@ impl Database {
             return TransactionFamily {
                 members: vec![(tx, true)],
                 record: None,
+                logged: false,
             };
         }
 
@@ -3031,11 +3070,16 @@ impl Database {
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect(),
             record: None,
+            logged: false,
         }
     }
 
     /// Ends `tx` without effect and discards what replication buffered for it.
     pub fn abort_transaction(&self, tx: crate::core::mvcc::TxId) {
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::raft_apply::stays_committed(self, tx) {
+            return;
+        }
         #[cfg(feature = "sharding_raft")]
         crate::core::shard::capture::discard(self.id, tx);
         // Read before the abort: nothing prunes the parent map today, but

@@ -13950,7 +13950,7 @@ where
                         )));
                     }
                 };
-                if let Err(e) = database.transactions.flush_deferred() {
+                if let Err(e) = database.log_committed(tx, &family) {
                     log::error!("Could not record the transaction outcome: {}", e);
                     database.abort_transaction(tx);
                     return Err(io::Error::other(format!(
@@ -17005,7 +17005,7 @@ async fn commit_block_inner(
     // debris. Reporting success would be reporting a write that silently is
     // not there, so this fails and rolls back — which is what the restart
     // would have concluded anyway.
-    if let Err(e) = database.transactions.flush_deferred() {
+    if let Err(e) = database.log_committed(t.id, &family) {
         log::error!("Could not record the transaction outcome: {}", e);
         database.block_ddl_abort(t.id).await;
         database.abort_transaction(t.id);

@@ -314,7 +314,8 @@ fn until_logged(
 /// node's log. Every other member applies it, so the commit must follow; where
 /// it cannot, this replica halts ([`halt`]). Led on, it served and committed
 /// on data without the entry, and a restart then wrote the entry over its own
-/// later commits.
+/// later commits. Once committed in memory it stays so ([`stays_committed`]):
+/// its row locks are gone, and a later commit may stand on its rows.
 pub struct OwnCommit(Index);
 
 impl OwnCommit {
@@ -389,6 +390,96 @@ pub fn halt(why: String) {
     if let Some((group, _, _)) = RAFT.get() {
         group.halt(why);
     }
+}
+
+/// The latest blocks with DDL steps whose commit came through
+/// (`Database::commit_written_transaction`): undone after it, their tables go
+/// back first (`Database::block_ddl_abort`).
+static DDL_BLOCKS: std::sync::Mutex<std::collections::VecDeque<(u64, TxId)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Block `tx` of database `db`, which has DDL steps, committed.
+pub fn note_ddl_block(db: u64, tx: TxId) {
+    let mut blocks = DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    // Asked about by the commit that noted it, a moment later.
+    if blocks.len() >= 1024 {
+        blocks.pop_front();
+    }
+    blocks.push_back((db, tx));
+}
+
+/// Transactions committed here that are no entry of the group's, whose outcome
+/// this node's log did not take: their callers undo them next.
+static OWN_ALONE: std::sync::Mutex<std::collections::BTreeSet<(u64, TxId)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `tx` of database `db` is one of those: its caller, who tells the client that
+/// it was rolled back, undoes it as on a server of its own.
+pub fn note_own_alone(db: u64, tx: TxId) {
+    if RAFT.get().is_some() {
+        OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).insert((db, tx));
+    }
+}
+
+/// Whether `tx` of `db`, which its caller is about to undo, stays committed:
+/// it has committed here in memory, so the group has it and a step after that
+/// failed. Its rows could be read and written over since. Undone, and that
+/// recorded, a restart wrote its entry over a later commit that had reached
+/// the log. Left, the next outcome logged takes it along, and a restart finds
+/// both or applies both.
+///
+/// The outcome is tried again as [`OwnCommit::log`] does it: what the caller
+/// failed on may have been another transaction's. This replica halts if the
+/// log does not take it.
+pub fn stays_committed(db: &Database, tx: TxId) -> bool {
+    let Some((group, _, _)) = RAFT.get() else { return false };
+    if OWN_ALONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(db.id, tx)) {
+        return false;
+    }
+    if !matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
+        return false;
+    }
+    let why = |e: &str| {
+        format!(
+            "transaction {tx} of {} was committed by the group and could not be made durable here ({e}); see that the disk works and \
+             has room, then restart this node, which applies it from the group's log",
+            db.name
+        )
+    };
+    // The tables of such a block are as before it already: it is undone whole.
+    if DDL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(db.id, tx)) {
+        halt(why("its schema changes are undone"));
+        return false;
+    }
+    // One this replica halted for, or another leader's entry, whose apply
+    // answers with the error that halts it.
+    if not_halted(group).is_err() || is_applying(db.id, tx) {
+        return true;
+    }
+    let logged = until_logged(
+        || db.transactions.flush_deferred().and_then(|()| db.sync_own_location()),
+        || db.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
+        |e| log::error!("raft: the log here does not take how transaction {tx} of {} ended: {e}. Make room on the disk", db.name),
+    );
+    match logged {
+        Ok(()) => log::warn!("raft: transaction {tx} of {} is committed and durable, though its client was told of an error", db.name),
+        Err(e) => halt(why(&e.to_string())),
+    }
+    true
+}
+
+/// `e`, a failed sync of a database's log, as a client of a Raft group is told
+/// of it.
+pub fn sync_failed(e: std::io::Error) -> std::io::Error {
+    if RAFT.get().is_none() {
+        return e;
+    }
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. This node is in a Raft group: a write the group has accepted is applied on every member, here after a restart, so \
+             look for it before you run it again"
+        ),
+    )
 }
 
 /// The first own entry at or below `index` whose commit failed here.
@@ -799,9 +890,12 @@ impl ShardMachine {
                 Ok::<(), String>(())
             }
             .await;
-            APPLYING.remove(&(db.id, tx));
-            let Err(e) = result else { break (tx, owner) };
+            let Err(e) = result else {
+                APPLYING.remove(&(db.id, tx));
+                break (tx, owner);
+            };
             db.abort_transaction(tx);
+            APPLYING.remove(&(db.id, tx));
             owner.release();
             capture::discard(db.id, tx);
             // A passed entry meets only local transactions that cannot commit

@@ -26694,7 +26694,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // read whole — so a torn tail can lose the outcome but can never keep it
     // while losing the rows. Two syncs of one file, back to back, was what an
     // `INSERT` used to cost.
-    if let Err(e) = database.transactions.flush_deferred() {
+    if let Err(e) = database.log_committed(tx, &family) {
         error!("Could not record the transaction outcome: {}", e);
         crate::core::mvcc::owner::outlive(tx);
         database.abort_transaction(tx);
