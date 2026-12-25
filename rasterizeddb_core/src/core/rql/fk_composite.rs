@@ -627,7 +627,9 @@ async fn run_action(
     let Some(purpose) = recognize_query_purpose(statement) else {
         return Err(format!("could not build the action for \"{}\"", fk.name));
     };
-    let response = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx)).await;
+    // As the key's, not the role's: it needs no right to the child.
+    let action = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx));
+    let response = crate::core::rights::engine_step(crate::core::rights::Step::ForeignKey, action).await;
     if response.first() == Some(&3) {
         let message = String::from_utf8_lossy(&response[1..]).to_string();
         return Err(format!("foreign key \"{}\" action on \"{}\" failed: {}", fk.name, child_table, message));

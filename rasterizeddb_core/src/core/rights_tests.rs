@@ -1,0 +1,105 @@
+//! The notes of a statement's checks, and what an open asks of them. What a
+//! whole statement does is `pgwire::relation_guard_tests`.
+
+use super::*;
+
+fn rights() -> StdArc<Rights> {
+    Rights::of("worker", 7)
+}
+
+/// Each lock mode, and each verb, against each right.
+#[test]
+fn an_open_is_met_by_the_rights_it_needs() {
+    let read = Need::Open(TableMode::AccessShare);
+    let write = Need::Open(TableMode::RowExclusive);
+    let share = Need::Open(TableMode::Share);
+    let change = Need::Open(TableMode::AccessExclusive);
+    for (need, enough, not_enough) in [
+        (read, READ | WRITES | LOCK | CHANGE, HELD | FREE),
+        (write, WRITES | LOCK | CHANGE, READ | HELD | FREE),
+        (share, WRITES | LOCK | CHANGE, READ | HELD | FREE),
+        (change, CHANGE, READ | WRITES | LOCK | HELD | FREE),
+        (Need::Write(INSERT), INSERT | CHANGE, READ | UPDATE | DELETE | LOCK),
+        (Need::Write(UPDATE), UPDATE | CHANGE, READ | INSERT | DELETE | LOCK),
+        (Need::Write(DELETE), DELETE | CHANGE, READ | INSERT | UPDATE | LOCK),
+    ] {
+        for bit in (0..8).map(|n| 1u8 << n) {
+            if enough & bit != 0 {
+                assert!(need.met_by(bit, false), "{need:?} by {bit:#b}");
+            }
+            if not_enough & bit != 0 {
+                assert!(!need.met_by(bit, false), "{need:?} by {bit:#b}");
+            }
+        }
+        assert!(!need.met_by(0, false) && !need.met_by(0, true), "{need:?} by nothing");
+    }
+    // A write the engine wrote out as another.
+    assert!(Need::Write(DELETE).met_by(UPDATE, true));
+    assert!(!Need::Write(DELETE).met_by(READ, true));
+}
+
+#[test]
+fn nothing_is_allowed_until_it_is_noted() {
+    let rights = rights();
+    let read = Need::Open(TableMode::AccessShare);
+    assert!(!rights.allows("t", read, false, false));
+    rights.note("t", READ);
+    assert!(rights.allows("t", read, false, false));
+    assert!(rights.allows("T", read, false, false), "two relations never differ by case alone");
+    assert!(!rights.allows("tt", read, false, false));
+    assert!(!rights.allows("t", Need::Open(TableMode::RowExclusive), false, false));
+    rights.note("T", UPDATE);
+    assert!(rights.allows("t", Need::Write(UPDATE), false, false), "added to what was noted");
+    assert!(rights.allows("t", read, false, false));
+}
+
+/// Rows are read only once it is known that no policy holds the role, or
+/// that the statement's text is held to those that do.
+#[test]
+fn rows_wait_for_the_answer_about_policies() {
+    let read = Need::Open(TableMode::AccessShare);
+    let one = rights();
+    one.note("t", READ);
+    one.note("u", READ);
+    assert!(!one.allows("t", read, false, true));
+    assert!(one.allows("t", read, false, false), "the engine's own text is not held to them");
+    one.note_held("t");
+    assert!(one.allows("t", read, false, true));
+    assert!(!one.allows("u", read, false, true));
+    one.note_no_policy();
+    assert!(one.allows("u", read, false, true));
+    // Held is not allowed.
+    let two = rights();
+    two.note_held("t");
+    assert!(!two.allows("t", read, false, true));
+}
+
+#[test]
+fn the_switch_refuses_unless_told_otherwise() {
+    for said in [None, Some(""), Some("refuse"), Some("no"), Some("0"), Some("of")] {
+        assert_eq!(mode_of(said), Mode::Refuse, "{said:?}");
+    }
+    assert_eq!(mode_of(Some(" LOG ")), Mode::Log);
+    assert_eq!(mode_of(Some("off")), Mode::Off);
+    assert_eq!(mode_of(Some("shadow")), Mode::Shadow);
+}
+
+/// A step's scope ends with it, and one inside another is asked again.
+#[tokio::test]
+async fn a_step_is_unasked_only_while_it_runs() {
+    let database = crate::replication::test_support::in_memory_database().await;
+    let opens = Opens::new(rights(), &database, None, false, true, "SELECT 1");
+    assert!(!armed());
+    held(Runs::Asked(opens.clone()), async {
+        assert!(armed());
+        engine_step(Step::ForeignKey, async {
+            assert!(!armed());
+            held(Runs::Asked(opens.clone()), async { assert!(armed()) }).await;
+            assert!(!armed());
+        })
+        .await;
+        assert!(armed());
+    })
+    .await;
+    assert!(!armed());
+}

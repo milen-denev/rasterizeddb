@@ -874,7 +874,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights() };
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), notes: state.rights.as_deref() };
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
@@ -928,7 +928,12 @@ pub(super) async fn domain_reads_refusal(
     let none = std::collections::HashSet::new();
     for (domain, queries) in brought {
         let owner = match privileges::owner_of(&rows, &format!("@domain:{domain}")) {
-            Some(owner) if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) => continue,
+            Some(owner) if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) => {
+                if let Some(notes) = &state.rights {
+                    queries.iter().for_each(|query| notes.lend_query(query, true));
+                }
+                continue;
+            }
             Some(owner) => owner,
             None => state.principal.name.as_str(),
         };
@@ -957,7 +962,7 @@ async fn declared_query_refusal(
     let tx = state.current_tx();
     let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
     let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(query)).into_owned();
-    let asks = Asks { asked: named_before, own: &own, engines: false };
+    let asks = Asks { asked: named_before, own: &own, engines: false, notes: state.rights.as_deref() };
     if let Some(refusal) = Box::pin(check_reading(database, me, tx, &query, &asks)).await {
         return Some(refusal);
     }
@@ -1019,7 +1024,7 @@ pub(super) async fn declared_reads_refusal(
     if source && let Some(query) = asked.first() {
         let named = temporaries(query);
         let query = named.as_deref().unwrap_or(query);
-        let asks = Asks { asked: &none, own: &own, engines: false };
+        let asks = Asks { asked: &none, own: &own, engines: false, notes: state.rights.as_deref() };
         if Box::pin(check_reading(database, me, tx, query, &asks)).await.is_some() {
             named_before.extend(crate::core::rql::lock_set::relation_references(query).into_iter().map(|r| r.name));
         }
@@ -1063,7 +1068,7 @@ pub(super) async fn unread_versions_of(
         // The right to all of it: `xmin` is none of the columns a grant on
         // some of them names.
         let read = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&table));
-        let asks = Asks { asked: &none, own, engines: false };
+        let asks = Asks { asked: &none, own, engines: false, notes: None };
         if Box::pin(check_reading(database, me, tx, &read, &asks)).await.is_some() {
             out.push(table);
         }
@@ -1275,8 +1280,19 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    check_role_noted(database, me, tx, stmt, None).await
+}
+
+/// [`check_role`], what it allows noted in `notes`.
+pub(crate) async fn check_role_noted(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+    notes: Option<&crate::core::rights::Rights>,
+) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, notes }).await
 }
 
 /// The refusal of a `CREATE` or an `ALTER` with a foreign key to a table of
@@ -1354,6 +1370,9 @@ struct Asks<'a> {
     /// what a write in it reads, and what it does to an index, is not the
     /// role's to be asked.
     engines: bool,
+    /// Where what is allowed is noted, for the check made as a relation is
+    /// opened (`core::rights`); `None` for a question no statement runs on.
+    notes: Option<&'a crate::core::rights::Rights>,
 }
 
 /// [`check_role`], as `asks` says.
@@ -1364,7 +1383,13 @@ async fn check_reading(
     stmt: &str,
     asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
-    let Asks { asked, own, engines } = *asks;
+    use crate::core::rights;
+    let Asks { asked, own, engines, notes } = *asks;
+    let note = |name: &str, bits: u8| {
+        if let Some(notes) = notes {
+            notes.note(name, bits);
+        }
+    };
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1451,6 +1476,8 @@ async fn check_reading(
             if let Some(refusal) = table_owner_refusal(database, rows, me, &name, tx).await {
                 return Some(refusal);
             }
+            // (A dropped one's owner is forgotten before it goes.)
+            note(&name, rights::CHANGE);
         }
         return if engines { None } else { references_refusal(database, rows, me, stmt, tx).await };
     }
@@ -1497,6 +1524,7 @@ async fn check_reading(
             if relation_exists(database, name, tx).await && !privileges::allows(&rows, me, name, "TRUNCATE") {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
+            note(name, rights::CHANGE);
         }
         return None;
     }
@@ -1510,9 +1538,14 @@ async fn check_reading(
         Vec::new()
     };
     for r in crate::core::rql::lock_set::relation_references(stmt) {
+        #[cfg(any(test, feature = "test_tokens"))]
+        if rights::test_hooks::passed_over(&r.name) {
+            continue;
+        }
         if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
+        let mut allowed = rights::READ;
         // What this reference does, from the keyword written before it, so
         // a data-modifying CTE (`WITH d AS (DELETE FROM t …) SELECT …`)
         // needs DELETE on t, not SELECT (roles plan R1).
@@ -1528,11 +1561,13 @@ async fn check_reading(
                     if ["INSERT", "UPDATE"].iter().any(|p| !privileges::allows(&rows, me, &r.name, p)) {
                         return Some(("42501", format!("permission denied for table {}", r.name)));
                     }
+                    allowed |= rights::WRITES;
                     "DELETE"
                 }
             }
         };
         if privilege == "SELECT" && asked.contains(&r.name) {
+            note(&r.name, allowed);
             continue;
         }
         // A locking read needs UPDATE besides SELECT, on one column at least,
@@ -1564,6 +1599,15 @@ async fn check_reading(
         {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
+        allowed |= match privilege {
+            "INSERT" if may_update_conflicting(stmt, &r) => rights::INSERT | rights::UPDATE,
+            "INSERT" => rights::INSERT,
+            "UPDATE" => rights::UPDATE,
+            "DELETE" => rights::DELETE,
+            _ if locking || sharing || r.locking => rights::LOCK,
+            _ => 0,
+        };
+        let read_view = view.is_some();
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
         // them from the owner closes the view too. The rows a REFRESH writes
@@ -1574,8 +1618,19 @@ async fn check_reading(
         {
             return Some(refusal);
         }
+        note(&r.name, allowed);
+        if read_view && let Some(notes) = notes {
+            notes.lend(stmt);
+        }
     }
     None
+}
+
+/// Whether the INSERT into `target` in `stmt` may write rows that are there
+/// (`ON CONFLICT … DO UPDATE`), which its check asked UPDATE for.
+fn may_update_conflicting(stmt: &str, target: &crate::core::rql::lock_set::RelationRef) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"conflict")
+        && target_use(stmt, target, true, false, &[], &|_: &str| Vec::new()).is_none_or(|used| used.updates)
 }
 
 /// The first name in `stmt` that holds a blank other than a space and may be
@@ -1683,7 +1738,7 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
 /// name has an owner, and is asked about as any, but for SQL Server's `##t`,
 /// which is every session's (`mssql::conn`, `temp_name`), and one an earlier
 /// release made (`privileges::open_to_all`).
-fn not_asked(rows: &[AclRow], name: &str) -> bool {
+pub(crate) fn not_asked(rows: &[AclRow], name: &str) -> bool {
     if name.starts_with("__rdb_tmp_tds_global_") || privileges::open_to_all(rows, name) {
         return true;
     }
@@ -3080,7 +3135,14 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if state.principal.may_administer() {
         return None;
     }
-    definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    let refusal = definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await;
+    if refusal.is_none()
+        && let Some(notes) = &state.rights
+        && crate::core::rql::functions::may_call_a_routine(database, stmt).await
+    {
+        notes.lend(stmt);
+    }
+    refusal
 }
 
 /// [`definer_refusal`] for `me`, a role that does not administer: what a

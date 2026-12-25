@@ -496,7 +496,8 @@ async fn answer_taken(
         // More than a query reads from there: moved first.
         match super::store::waiting(&table).await {
             Some(slots) if slots > super::store::LOOSE_MOST => {
-                if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, &name)).await {
+                let moving = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, &name));
+                if let Err((_, e)) = crate::core::rights::engine_step(crate::core::rights::Step::ColumnarUpkeep, moving).await {
                     log::warn!("columnar: the rows of {name} could not be moved into row groups: {e}");
                 }
             }

@@ -901,7 +901,8 @@ impl Lane {
             };
             let ended = block.ended;
             let count = block.count;
-            let written = match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
+            let write = crate::core::rights::held(state.opens(database, "COPY FROM"), self.write(database, block, tx));
+            let written = match owner::under(&database.transactions, tx, OwnerKind::Block, write).await {
                 Ok(written) => written,
                 Err(e) => {
                     out.push(Loaded::Failed(e));
@@ -931,6 +932,12 @@ impl Lane {
         for (name, rows) in block.rows {
             let found = Box::pin(database.relation_for(&name, owner::current(), TableMode::RowExclusive)).await;
             let Ok(Some(Relation::Plain(table))) = found else { return Ok(false) };
+            // (What is not allowed here the statements report.)
+            if let Some(asking) = crate::core::rights::writes(database, &name, crate::core::rights::INSERT)
+                && asking.await.is_err()
+            {
+                return Ok(false);
+            }
             if !table.takes_batches() || !same_shape(&table.schema, &self.shape.schema) {
                 return Ok(false);
             }
