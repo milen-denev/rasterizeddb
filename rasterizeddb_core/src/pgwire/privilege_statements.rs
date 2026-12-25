@@ -106,9 +106,11 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
                     let (noun, types) = (if kind == "routine" { "function" } else { kind }, types.map(|types| format!("({})", types.join(", "))));
                     return Err(("42883", format!("{noun} {name}{} does not exist", types.unwrap_or_default())));
                 };
+                if types.is_none() && matching.len() > 1 {
+                    return Err(("42725", format!("{kind} name \"{name}\" is not unique")));
+                }
                 let noun = first.kind.noun();
-                // One of several has rights of its own from here on; all of
-                // them those given to the name.
+                // One of several has rights of its own from here on.
                 let apart = match types.is_some() {
                     true => routine_rights::apart(database, noun, &name, None, tx).await,
                     false => routine_rights::are_apart(database, noun, &name, tx).await,
@@ -376,6 +378,23 @@ fn grantor_of(rows: &[AclRow], me: &str, admin: bool, key: &str) -> String {
     }
 }
 
+/// Whether `me`, who does not administer, may call each of the functions
+/// `objects` and may grant none: PostgreSQL warns it then, and refuses only
+/// who has no right at all.
+fn may_only_call(rows: &[AclRow], me: &str, objects: &[(String, String)]) -> bool {
+    let only = |key: &str| !privileges::may_grant(rows, me, key, "EXECUTE") && privileges::may_execute(rows, me, key);
+    !objects.is_empty() && objects.iter().all(|(key, _)| only(key))
+}
+
+/// Warns that nothing was done for `objects`, once for each name.
+fn warn_of_none(code: &'static str, what: &str, objects: &[(String, String)]) {
+    let mut names: Vec<&str> = objects.iter().map(|(_, shown)| shown.as_str()).collect();
+    names.dedup();
+    for shown in names {
+        crate::core::notice::push("WARNING", code, format!("{what} for \"{shown}\""));
+    }
+}
+
 /// `CREATE/ALTER/DROP POLICY` and `ALTER TABLE … ROW LEVEL SECURITY`
 /// (R3): the table's owner's, or a superuser's.
 pub(super) async fn handle_policy_statement<S>(
@@ -543,9 +562,11 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
-                    for (_, shown) in &tables {
-                        crate::core::notice::push("WARNING", "01007", format!("no privileges were granted for \"{shown}\""));
-                    }
+                    warn_of_none("01007", "no privileges were granted", &tables);
+                    return Ok("GRANT");
+                }
+                if label == "function" && !admin && may_only_call(&rows, &me, &tables) {
+                    warn_of_none("01007", "no privileges were granted", &tables);
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -625,9 +646,11 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
-                    for (_, shown) in &tables {
-                        crate::core::notice::push("WARNING", "01006", format!("no privileges could be revoked for \"{shown}\""));
-                    }
+                    warn_of_none("01006", "no privileges could be revoked", &tables);
+                    return Ok("REVOKE");
+                }
+                if label == "function" && !admin && may_only_call(&rows, &me, &tables) {
+                    warn_of_none("01006", "no privileges could be revoked", &tables);
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -1623,14 +1646,14 @@ fn expression_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, table
     functions_of_expressions(database, table, privilege, rest)
         .into_iter()
         .find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}")))
-        .map(|name| ("42501", format!("permission denied for function {name}")))
+        .map(|name| ("42501", format!("permission denied for function {}", crate::core::rql::overloads::shown(&name))))
 }
 
 /// The `CREATE FUNCTION` functions of [`expression_refusal`]. An `UPDATE`
 /// computes a generated column or an index's key when it assigns a column of
 /// it; each `CHECK` is tested by any write.
 fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &str, rest: &str) -> Vec<String> {
-    use crate::core::rql::functions;
+    use crate::core::rql::{functions, stored_calls};
     if !functions::has_functions(database) {
         return Vec::new();
     }
@@ -1638,7 +1661,10 @@ fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &s
     let schema = view.schema();
     let checks = schema.checks.iter().filter(|c| !c.is_deleted).filter_map(|c| c.written.as_deref());
     let computed: Vec<&str> = schema.generated.iter().filter(|g| !g.is_deleted).filter_map(|g| g.written.as_deref()).collect();
-    let mut out: Vec<String> = checks.flat_map(|text| functions::called_routines(database, text)).collect();
+    // (Each with the types of the function a call of it means, where several
+    // have the name.)
+    let called = |text: &str| functions::called_routines(database, &stored_calls::as_meant(database.id, text));
+    let mut out: Vec<String> = checks.flat_map(called).collect();
     if !computed.is_empty() {
         let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
         let changes = |text: &str| {
@@ -1646,7 +1672,7 @@ fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &s
                 crate::core::rql::lock_set::named_words(text).iter().any(|w| assigned.iter().any(|a| a.eq_ignore_ascii_case(&w.name)))
             })
         };
-        out.extend(computed.into_iter().filter(|text| changes(text)).flat_map(|text| functions::called_routines(database, text)));
+        out.extend(computed.into_iter().filter(|text| changes(text)).flat_map(called));
     }
     out
 }

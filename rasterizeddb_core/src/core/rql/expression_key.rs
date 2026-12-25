@@ -349,6 +349,38 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
     Ok(Some(Plan { adds, statement: format!("{}{}{}", parts.head, items.join(", "), parts.tail) }))
 }
 
+/// `sql`, a `CREATE UNIQUE INDEX`, with the calls of its expressions that the
+/// types of the table's columns tell written as those of the functions they
+/// mean ([`super::stored_calls`]); `None` where it has none.
+pub(crate) async fn with_told_calls(
+    database: &rclite::Arc<Database>,
+    sql: &str,
+    tx: crate::core::mvcc::TxId,
+) -> Result<Option<String>, String> {
+    use super::stored_calls::{self, Columns};
+    let Some(parts) = parts(sql).filter(|p| p.items.iter().any(|i| is_expression(i)) && super::functions::has_functions(database)) else {
+        return Ok(None);
+    };
+    let Some(columns) = database.schema_view(parts.table).map(|view| Columns::of_a_table(view.schema())) else { return Ok(None) };
+    let mut items: Vec<String> = Vec::with_capacity(parts.items.len());
+    let mut changed = false;
+    for item in &parts.items {
+        let expression = unwrapped(without_modifiers(item));
+        let told = match is_expression(item) {
+            true => Box::pin(stored_calls::declared(database, expression, &columns, tx)).await?,
+            false => None,
+        };
+        match told.filter(|(kept, _)| kept != expression) {
+            Some((kept, _)) => {
+                items.push(item.replacen(expression, &kept, 1));
+                changed = true;
+            }
+            None => items.push(item.to_string()),
+        }
+    }
+    Ok(changed.then(|| format!("{}{}{}", parts.head, items.join(", "), parts.tail)))
+}
+
 /// `INSERT … ON CONFLICT (org, lower(name))` with each expression of the
 /// target as the hidden column the index over it keeps it in, wherever in
 /// `sql` the clause is. `None` when there is none, and for a target no

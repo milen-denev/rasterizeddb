@@ -147,6 +147,10 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
     let hint = |hint: String| Told { message, detail: None, hint: Some(hint) };
     match sqlstate {
 
+        // One of several functions, by its name alone.
+        "42725" if message.ends_with("\" is not unique") && !message.contains('(') => {
+            hint("Specify the argument list to select the function unambiguously.".to_string())
+        }
         // A value for an identity or a generated column. (Kept in one message
         // inside the server: the other front ends send all of it.)
         "428C9" => match message.rsplit_once(": it is ") {

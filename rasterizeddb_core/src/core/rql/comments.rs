@@ -830,11 +830,15 @@ pub(crate) async fn refused(database: &Arc<Database>, target: &Target, tx: Optio
             }
             of(name, format!("sequence {name}"))
         }
-        Target::Routine { name, .. } => {
-            if privileges::owns(&rows, me, &format!("@procedure:{name}")) {
-                return None;
-            }
-            of(&format!("@function:{name}"), format!("function {name}"))
+        Target::Routine { name, args } => {
+            // The owner of that one of the functions with the name.
+            let found = match Box::pin(crate::core::rql::functions::load(database, Some(name), tx)).await {
+                Ok(found) => found,
+                Err(e) => return Some(privileges::unreadable("routine", &e)),
+            };
+            let routine = found.iter().find(|r| args.as_ref().is_none_or(|args| *args == r.arg_types));
+            let key = routine.map_or_else(|| format!("@function:{name}"), crate::core::rql::routine_rights::key);
+            of(&key, format!("{} {name}", routine.map_or("function", |r| r.kind.noun())))
         }
         Target::Type(name) | Target::DomainConstraint { domain: name, .. } => {
             if privileges::owns(&rows, me, &format!("@domain:{name}")) {

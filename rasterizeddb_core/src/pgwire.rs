@@ -17982,6 +17982,18 @@ where
     if let Some((code, message)) = index_refusal(database, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    let told_index = match crate::core::rql::expression_key::is_statement(stmt) {
+        true => {
+            let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+            Box::pin(crate::core::rql::expression_key::with_told_calls(database, stmt, tx)).await
+        }
+        false => Ok(None),
+    };
+    let told_index = match told_index {
+        Ok(told) => told,
+        Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+    };
+    let stmt = told_index.as_deref().unwrap_or(stmt);
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,
         Ok(Some(plan)) => {

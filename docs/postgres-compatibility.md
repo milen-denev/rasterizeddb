@@ -2790,10 +2790,17 @@ Refused by name rather than run in part:
 - **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
   OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
   too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The
-  owner and the grants of a function are kept by its name, for all its
-  overloads. A function that a view or a policy calls is not renamed (0A000):
-  they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
-  there is one schema.
+  owner and the grants are those of the one function of several that the
+  statement names by its types; without them a name that several have is
+  refused (42725), in `GRANT`, `REVOKE` and `COMMENT` too. A function that a
+  view or a policy calls is not renamed (0A000): they keep their query as
+  text. `ALTER SCHEMA … RENAME TO` is refused, as there is one schema.
+- **Functions in what is kept**: a `DEFAULT`, a `CHECK`, a generated column,
+  a unique index on an expression, a view and a policy go on calling the
+  function that their call meant when it was written, whatever others of the
+  name are made later, and `DROP FUNCTION` knows which one that is. Refused
+  (0A000): a second function that takes just the arguments a kept call gives
+  the first one, whose other parameters have defaults.
 - **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
   and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
   1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:

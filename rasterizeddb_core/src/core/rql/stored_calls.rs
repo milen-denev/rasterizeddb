@@ -15,6 +15,12 @@
 //! written ([`current`]). `expression` is the text with the calls put in, as
 //! before: what is evaluated where the database's functions are not known.
 //!
+//! A call of a name that several functions have is in `written` under the
+//! name that means the one it was made with (`f__rdb_of_17(a)`, `overloads`):
+//! the types of the columns are at hand where it is declared, and not where a
+//! row is written. A plain one is of the first function that was made with
+//! its number of arguments ([`settled`]), whatever others came after it.
+//!
 //! # On disk
 //!
 //! In the record's one expression field ([`encode`]):
@@ -39,6 +45,7 @@ use dashmap::DashMap;
 use rclite::Arc;
 
 use super::functions::{self, Routine, RoutineKind};
+use super::overloads;
 use crate::core::database::Database;
 use crate::core::js::CALL_FUNCTION;
 use crate::core::mvcc::{TransactionManager, TxId};
@@ -126,17 +133,63 @@ impl Known {
     }
 }
 
-/// `text` with every call of `routines` put in, as deep as they call each
-/// other; `None` when it calls none.
+/// Whether `name`, its own or one of `overloads`', may mean one of `routines`.
+fn holds(routines: &HashMap<String, Vec<Routine>>, name: &str) -> bool {
+    routines.contains_key(name) || routines.contains_key(overloads::own_name(name))
+}
+
+/// The functions that `name` means, its own or one of `overloads`'.
+fn named<'k>(routines: &'k HashMap<String, Vec<Routine>>, name: &str) -> Cow<'k, [Routine]> {
+    if let Some(found) = routines.get(name) {
+        return Cow::Borrowed(found.as_slice());
+    }
+    let Some(one) = overloads::one_of(name) else { return Cow::Owned(Vec::new()) };
+    let mut found = routines.get(&one.name).cloned().unwrap_or_default();
+    one.keep(name, &mut found);
+    Cow::Owned(found)
+}
+
+/// Those `call` may be of; the error is of one that is gone.
+fn meant_by<'k>(routines: &'k HashMap<String, Vec<Routine>>, call: &functions::Call) -> Result<Cow<'k, [Routine]>, String> {
+    let found = named(routines, &call.name);
+    if found.is_empty() {
+        let (name, types) = overloads::signature_of(&call.name).unwrap_or_else(|| (call.name.clone(), Vec::new()));
+        return Err(format!("function {name}({}) does not exist", types.join(", ")));
+    }
+    Ok(found)
+}
+
+/// `text`, a declaration's, with each plain call of a name that several of
+/// `routines` have written as that of the one it was made with: the first
+/// that was made with its number of arguments, or it would say another
+/// ([`pinned`]). `None` where there is none.
+fn settled(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Option<String> {
+    let several = |name: &str| routines.get(name).is_some_and(|found| found.len() > 1);
+    let mut put: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for call in functions::outermost_or_nested_calls(text, &several) {
+        let first = routines[&call.name].iter().find(|r| r.row.is_empty() && r.arg_types.len() == call.args.len());
+        if let (Some(routine), Some(span)) = (first.filter(|r| !overloads::takes_any_type(r)), overloads::name_span(text, &call)) {
+            put.push((span, identifier(&overloads::alone(routine))));
+        }
+    }
+    (!put.is_empty()).then(|| crate::core::sql_scan::put_in(text, put))
+}
+
+/// `text`, a declaration's, with every call of `routines` put in, as deep as
+/// they call each other; `None` when it calls none.
 fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {
-    let mut text = text.to_string();
+    put_in_named(routines, text).map_err(|e| overloads::uncoded(&e).into_owned())
+}
+
+fn put_in_named(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {
+    let mut text = settled(routines, text).unwrap_or_else(|| text.to_string());
     let mut changed = false;
     // A body that calls another twice, that another twice, doubles at each
     // level: as `functions::inline_calls`, by what its functions say.
     let bodies = routines.values().flatten().map(|r| r.body.len()).fold(0usize, usize::saturating_add);
     let most = crate::core::stack_limit::most_text(text.len()).saturating_add(bodies.saturating_mul(16));
     for _ in 0..MAX_DEPTH {
-        let calls = functions::outermost_calls(&text, &|name: &str| routines.contains_key(name));
+        let calls = functions::outermost_calls(&text, &|name: &str| holds(routines, name));
         if calls.is_empty() {
             return Ok(changed.then_some(text));
         }
@@ -144,8 +197,9 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         // its arguments by name.
         let mut full = false;
         for call in calls.iter().rev() {
-            let meant = super::overloads::of_a_declaration(call, &routines[&call.name]).map_err(|(_, e)| e)?;
-            let found = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
+            let of_the_name = meant_by(routines, call)?;
+            let meant = overloads::of_a_declaration(call, &of_the_name).map_err(|(_, e)| e)?;
+            let found = meant.as_ref().map_or(&*of_the_name, std::slice::from_ref);
             if let Some(next) = functions::completed(&text, call, found).map_err(|(_, e)| e)? {
                 crate::core::stack_limit::fits_text(most, next.len()).map_err(|(_, e)| e)?;
                 text = next;
@@ -160,8 +214,9 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         let names = super::call_scope::Text::new(&text);
         let mut written = text.len();
         for call in calls.iter().rev() {
-            let meant = super::overloads::of_a_declaration(call, &routines[&call.name]).map_err(|(_, e)| e)?;
-            let named = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
+            let of_the_name = meant_by(routines, call)?;
+            let meant = overloads::of_a_declaration(call, &of_the_name).map_err(|(_, e)| e)?;
+            let named = meant.as_ref().map_or(&*of_the_name, std::slice::from_ref);
             let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
             let Some(routine) = routine else { continue };
             let value = functions::stored_call_text(&names, call, routine).map_err(|(_, e)| e)?;
@@ -257,7 +312,7 @@ pub(crate) struct Asking {
 impl Asking {
     /// The call with `args` in place of its own.
     pub(crate) fn with(&self, args: &[String]) -> String {
-        format!("{}({})", identifier(&self.routine.name), functions::argument_list(&self.routine, args))
+        format!("{}({})", identifier(self.routine.called_as()), functions::argument_list(&self.routine, args))
     }
 
     /// This call of the constants `args`.
@@ -308,14 +363,24 @@ impl Functions {
     pub(crate) fn asking(&self, text: &str) -> Result<Vec<Asking>, String> {
         let routines = &self.0.routines;
         let mut out = Vec::new();
-        for call in functions::outermost_calls(text, &|name: &str| routines.contains_key(name)) {
+        for call in functions::outermost_calls(text, &|name: &str| holds(routines, name)) {
             let written = &text[call.span.clone()];
             let Some(resolved) = put_in(routines, written)? else { continue };
             if !super::table_defaults::holds_a_query(&resolved) && !super::table_defaults::asks_the_session(&resolved) {
                 continue;
             }
-            let meant = super::overloads::of_a_declaration(&call, &routines[&call.name]).map_err(|(_, e)| e)?;
-            let named = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
+            // As the call it was made for, where several have the name.
+            let of_the_name = meant_by(routines, &call)?;
+            let plain = |r: &&Routine| r.row.is_empty() && r.arg_types.len() == call.args.len() && !overloads::takes_any_type(r);
+            let settled_on = of_the_name.iter().filter(|_| of_the_name.len() > 1).find(plain).cloned().map(|routine| {
+                let called = overloads::alone(&routine);
+                Routine { called, ..routine }
+            });
+            let meant = match settled_on {
+                Some(routine) => Some(routine),
+                None => overloads::of_a_declaration(&call, &of_the_name).map_err(|(_, e)| e)?,
+            };
+            let named = meant.as_ref().map_or(&*of_the_name, std::slice::from_ref);
             // With what it leaves out, each of its arguments in its place.
             let own = functions::Call { span: 0..written.len(), ..call.clone() };
             let full = functions::completed(written, &own, named).map_err(|(_, e)| e)?;
@@ -373,18 +438,31 @@ pub(crate) fn runs_a_query(database: u64, expression: &str, written: Option<&str
 /// `database` that is `VOLATILE`; where its functions are not known, it may.
 pub(crate) fn calls_volatile(database: u64, written: &str) -> bool {
     let Some(known) = known(Some(database)) else { return true };
-    functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
+    called_in(&known, written, |found| found.iter().any(|routine| routine.volatility == 'v'))
+}
+
+/// Whether `is` holds of the functions one of the calls in `written` may mean.
+fn called_in(known: &Known, written: &str, is: impl Fn(&[Routine]) -> bool) -> bool {
+    let told = settled(&known.routines, written);
+    functions::outermost_or_nested_calls(told.as_deref().unwrap_or(written), &|name: &str| holds(&known.routines, name))
         .iter()
-        .any(|call| known.routines[&call.name].iter().any(|routine| routine.volatility == 'v'))
+        .any(|call| is(&named(&known.routines, &call.name)))
+}
+
+/// `written`, a declaration as it is kept, with each call of a name several
+/// functions have as that of the one it means.
+pub(crate) fn as_meant(database: u64, written: &str) -> Cow<'_, str> {
+    match known(Some(database)).and_then(|known| settled(&known.routines, written)) {
+        Some(told) => Cow::Owned(told),
+        None => Cow::Borrowed(written),
+    }
 }
 
 /// Whether every function of `database` that `written` calls is `IMMUTABLE`;
 /// where its functions are not known, one may not be.
 pub(crate) fn calls_immutable_alone(database: u64, written: &str) -> bool {
     let Some(known) = known(Some(database)) else { return false };
-    functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
-        .iter()
-        .all(|call| known.routines[&call.name].iter().all(|routine| routine.volatility == 'i'))
+    !called_in(&known, written, |found| found.iter().any(|routine| routine.volatility != 'i'))
 }
 
 /// [`current`] for a default or a check, in the session's zone. A bare
@@ -408,30 +486,127 @@ pub(crate) fn current_here<'a>(
     Ok(Cow::Owned(literals_as_instants(&resolved, is_instant).into_owned()))
 }
 
-/// `text`, a client's expression in a declaration, with its calls put in;
-/// `None` when it calls no function of `database`. The functions are read as
-/// `tx` sees them, not taken from what is kept: a peer that runs the
-/// statement may have been sent the function a moment ago.
-pub(crate) async fn declared(database: &Arc<Database>, text: &str, tx: TxId) -> Result<Option<String>, String> {
+/// What the arguments of a declaration's calls are of: the columns it may
+/// read, each with its type; `None` for one whose type is not told.
+pub(crate) struct Columns(Vec<(String, Option<String>)>);
+
+impl Columns {
+    /// A `DEFAULT` reads none.
+    pub(crate) fn none() -> Columns {
+        Columns(Vec::new())
+    }
+
+    pub(crate) fn of_a_table(schema: &crate::core::row::schema::TableSchema) -> Columns {
+        Self::of(&schema.fields, &schema.checks)
+    }
+
+    fn of(fields: &[crate::core::row::schema::SchemaField], checks: &[super::check::CheckConstraint]) -> Columns {
+        use super::type_modifier::{TextTypmod, catalogue_type_of};
+        use crate::core::db_type::DbType;
+        // An enum's and a domain's column is known by its check.
+        let of_the_user = |column: &str| {
+            checks.iter().filter(|c| !c.is_deleted).find_map(|check| {
+                if let Some((ty, of)) = super::user_types::constraint_parts(&check.name, &check.expression) {
+                    return of.eq_ignore_ascii_case(column).then_some(ty);
+                }
+                let (domain, of) = check.name.strip_prefix(super::domains::CONSTRAINT_PREFIX)?.split_once("__")?;
+                let (own, more) = (of.get(..column.len())?, &of[column.len()..]);
+                (own.eq_ignore_ascii_case(column) && (more.is_empty() || more.starts_with("__"))).then(|| domain.to_string())
+            })
+        };
+        let of_the_engine = |field: &crate::core::row::schema::SchemaField| {
+            let oid = match (field.text_typmod(), field.declared_type()) {
+                _ if let Some(oid) = catalogue_type_of(field) => oid,
+                (Some(TextTypmod::Varchar(_)), _) => 1043,
+                (Some(TextTypmod::Bpchar(_)), _) => 1042,
+                (_, DbType::ARRAY) => return None,
+                (_, ty) => ty.pg_oid(),
+            };
+            super::catalog_model::format_type(i64::from(oid), None)
+        };
+        let typed = |field: &crate::core::row::schema::SchemaField| {
+            let array = matches!(field.db_type, DbType::ARRAY | DbType::ARRAYOF(_));
+            let own = of_the_user(&field.name).map(|ty| {
+                let ty = identifier(&ty);
+                if array { format!("{ty}[]") } else { ty }
+            });
+            (field.name.clone(), own.or_else(|| of_the_engine(field)))
+        };
+        Columns(fields.iter().filter(|f| !f.is_deleted).map(typed).collect())
+    }
+}
+
+/// `text`, a client's expression in a declaration over `columns`, with each
+/// call its arguments' types tell written as the call of the function it
+/// means; `None` where there is none.
+async fn pinned(
+    database: &Arc<Database>,
+    routines: &HashMap<String, Vec<Routine>>,
+    text: &str,
+    columns: &Columns,
+    tx: Option<TxId>,
+) -> Result<Option<String>, String> {
+    use crate::core::rql::views::quote_ident;
+    let told = |name: &str| routines.get(name).is_some_and(|found| overloads::told_by_type(found));
+    if functions::outermost_or_nested_calls(text, &told).is_empty() {
+        return Ok(None);
+    }
+    let mut list: Vec<String> = Vec::with_capacity(columns.0.len());
+    for (name, ty) in &columns.0 {
+        match ty {
+            Some(ty) => list.push(format!("CAST(NULL AS {ty}) AS {}", quote_ident(name))),
+            None if crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes()) => {
+                return Err(format!("0A000: a call told by the type of the column \"{name}\", an array of no known type, is not supported"));
+            }
+            None => {}
+        }
+    }
+    // (In parentheses, or a call that is all of it is given a name.)
+    const HEAD: &str = "SELECT (";
+    let tail = match list.is_empty() {
+        true => ")".to_string(),
+        false => format!(") FROM (SELECT {}) AS \"__rdb_declared\"", list.join(", ")),
+    };
+    let query = format!("{HEAD}{text}{tail}");
+    let read = Box::pin(crate::core::rql::statement_snapshot::apart(functions::named_calls(database, &query, tx)));
+    let told = read.await.map_err(|(code, e)| format!("{code}: {}", overloads::uncoded(&e)))?;
+    let told = told.as_deref().and_then(|t| t.strip_prefix(HEAD)?.strip_suffix(tail.as_str()));
+    Ok(told.filter(|t| *t != text).map(str::to_string))
+}
+
+/// `text`, a client's expression in a declaration over `columns`, as it is
+/// kept and with its calls put in; `None` when it calls no function of
+/// `database`. The functions are read as `tx` sees them, not taken from what
+/// is kept: a peer that runs the statement may have been sent the function a
+/// moment ago.
+pub(crate) async fn declared(database: &Arc<Database>, text: &str, columns: &Columns, tx: TxId) -> Result<Option<(String, String)>, String> {
     if !database.has_table(functions::FUNCTION_TABLE) || !text.contains('(') {
         return Ok(None);
     }
     let tx = Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX);
     let loaded = Box::pin(crate::core::rql::statement_snapshot::apart(functions::load(database, None, tx))).await?;
     // What the write of the next row will ask.
-    if loaded.iter().any(|r| crate::core::sql_scan::contains_ignore_ascii_case(text, r.name.as_bytes())) {
-        put_in(&Known::of(database, loaded).routines, text)
-    } else {
-        Ok(None)
+    if !loaded.iter().any(|r| crate::core::sql_scan::contains_ignore_ascii_case(text, r.name.as_bytes())) {
+        return Ok(None);
     }
+    let known = Known::of(database, loaded);
+    let kept = pinned(database, &known.routines, text, columns, tx).await?.unwrap_or_else(|| text.to_string());
+    let resolved = put_in(&known.routines, &kept)?;
+    Ok(resolved.map(|resolved| (kept, resolved)))
 }
 
 /// [`declared`], as the two fields of a record: the expression to evaluate,
 /// and the client's text when that is another.
-pub(crate) async fn declare(database: &Arc<Database>, expression: &mut String, written: &mut Option<String>, tx: TxId) -> Result<(), String> {
+pub(crate) async fn declare(
+    database: &Arc<Database>,
+    expression: &mut String,
+    written: &mut Option<String>,
+    columns: &Columns,
+    tx: TxId,
+) -> Result<(), String> {
     let text = written.clone().unwrap_or_else(|| expression.clone());
-    if let Some(resolved) = declared(database, &text, tx).await? {
-        *written = Some(text);
+    if let Some((kept, resolved)) = declared(database, &text, columns, tx).await? {
+        *written = Some(kept);
         *expression = resolved;
     }
     Ok(())
@@ -455,7 +630,7 @@ pub(crate) async fn declare_default(
         *written = Some(shown);
         return Ok(());
     }
-    declare(database, expression, written, tx).await?;
+    declare(database, expression, written, &Columns::none(), tx).await?;
     super::table_defaults::mark(expression, written);
     Ok(())
 }
@@ -466,9 +641,10 @@ pub(crate) async fn declare_check(
     database: &Arc<Database>,
     expression: &mut String,
     written: &mut Option<String>,
+    columns: &Columns,
     tx: TxId,
 ) -> Result<(), String> {
-    declare(database, expression, written, tx).await?;
+    declare(database, expression, written, columns, tx).await?;
     super::table_defaults::mark(expression, written);
     super::asked::note(written);
     Ok(())
@@ -480,12 +656,16 @@ pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::c
         let db_type = table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&d.column)).map(|c| &c.data_type);
         declare_default(database, &mut d.expression, &mut d.written, db_type, tx).await?;
     }
+    if table.generated.is_empty() && table.checks.is_empty() {
+        return Ok(());
+    }
+    let columns = Columns::of(&crate::core::rql::executor::declared_fields(table), &table.checks);
     for g in table.generated.iter_mut() {
-        declare(database, &mut g.expression, &mut g.written, tx).await?;
+        declare(database, &mut g.expression, &mut g.written, &columns, tx).await?;
         super::asked::note(&g.written);
     }
     for c in table.checks.iter_mut() {
-        declare_check(database, &mut c.expression, &mut c.written, tx).await?;
+        declare_check(database, &mut c.expression, &mut c.written, &columns, tx).await?;
     }
     Ok(())
 }
@@ -493,9 +673,27 @@ pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::c
 /// What a client is shown of a declaration.
 pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a, str> {
     match written {
-        Some(written) => Cow::Borrowed(written),
+        Some(written) => overloads::uncoded(written),
         None => as_written(expression),
     }
+}
+
+/// Whether `text`, a declaration as it is kept, calls `routine`, one of
+/// `beside`, the routines of its name: a call that has the types of one is of
+/// that, and any other of the first made with its number of arguments
+/// ([`settled`]).
+pub(crate) fn calls(text: &str, routine: &Routine, beside: &[Routine]) -> bool {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, routine.name.as_bytes()) {
+        return false;
+    }
+    let types = overloads::printed(&routine.arg_types);
+    let of_the_name = |name: &str| overloads::own_name(name) == routine.name;
+    let alone = beside.iter().filter(|r| r.kind == routine.kind).count() <= 1;
+    let first = |n: usize| beside.iter().find(|r| r.kind == routine.kind && r.row.is_empty() && r.arg_types.len() == n);
+    functions::outermost_or_nested_calls(text, &of_the_name).iter().any(|call| match overloads::signature_of(&call.name) {
+        Some((_, of)) => of == types,
+        None => alone || first(call.args.len()).map_or_else(|| routine.takes(call.args.len()), |r| r.same_types(routine)),
+    })
 }
 
 /// A declaration of a table that calls a function, by the names it is
@@ -540,16 +738,25 @@ impl User {
     }
 }
 
-/// The declarations of the tables of `database` that call the function `name`
-/// with a number of arguments `of` holds of. `going` are the tables the
+/// The declarations of the tables of `database` that call `routine`, one of
+/// `beside`, the routines of its name ([`calls`]). `going` are the tables the
 /// running block has dropped.
-pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Vec<User> {
+pub(crate) fn users_of(database: &Database, routine: &Routine, beside: &[Routine], going: &[String]) -> Vec<User> {
+    users(database, &|text: &str| calls(text, routine, beside), going)
+}
+
+/// The declarations of the tables of `database` whose text, as it is kept, is
+/// one that `calls` holds of.
+pub(crate) fn users(database: &Database, calls: &dyn Fn(&str) -> bool, going: &[String]) -> Vec<User> {
     let mut found: Vec<User> = Vec::new();
     database.each_schema(|table, schema| {
         if going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
             return;
         }
-        let calls = |expression: &str, written: &Option<String>| functions::calls_function(&shown(expression, written.as_deref()), name, of);
+        let calls = |expression: &str, written: &Option<String>| match written {
+            Some(written) => calls(written),
+            None => calls(&as_written(expression)),
+        };
         let table = || table.to_string();
         for d in schema.defaults.iter().filter(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
             found.push(User::Default { table: table(), column: d.column.clone() });
