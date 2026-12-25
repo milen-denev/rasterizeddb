@@ -336,12 +336,12 @@ pub(crate) enum Kind {
     Query,
     /// An INSERT or REPLACE. `auto` is the auto-increment column a
     /// `RETURNING` was added for, whose first value is the insert id;
-    /// `supplied` (the table) when the statement may give that column a
-    /// value itself (named in its column list, or no list), after which the
-    /// counter moves past the column's largest value, as MySQL's
-    /// AUTO_INCREMENT does. `changes` is the table of one that changes a
+    /// `supplied` (the table and that column) when the statement may give the
+    /// column a value itself (named in its column list, or no list), after
+    /// which the counter moves past the column's largest value, as MySQL's
+    /// AUTO_INCREMENT does, whether or not the id is reported. `changes` is the table of one that changes a
     /// row already there (`ON DUPLICATE KEY UPDATE`, REPLACE).
-    Insert { auto: Option<String>, supplied: Option<String>, changes: Option<String> },
+    Insert { auto: Option<String>, supplied: Option<(String, String)>, changes: Option<String> },
     /// An UPDATE, DELETE or anything else answered with a count.
     Write,
     /// DDL: commits an open transaction first, as MySQL does.
@@ -3051,8 +3051,8 @@ fn rewrite_insert(
     // counter stayed at 1 and the next category collided with it.
     let supplied = auto
         .as_ref()
-        .is_some_and(|a| !id_drawn && columns.as_ref().is_none_or(|c| c.iter().any(|x| x == a)))
-        .then(|| table.clone());
+        .filter(|a| !id_drawn && columns.as_ref().is_none_or(|c| c.iter().any(|x| x == *a)))
+        .map(|a| (table.clone(), a.clone()));
     Ok(Forward {
         statements: vec![render(&out)?],
         kind: if returning_at.is_some() {
@@ -7014,7 +7014,7 @@ mod tests {
     fn the_returning_of_an_insert_id_is_taken_back() {
         let mut f = Forward {
             statements: vec![format!("INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 RETURNING {}", ident_sql("Id"))],
-            kind: Kind::Insert { auto: Some("Id".into()), supplied: Some("t".into()), changes: Some("t".into()) },
+            kind: Kind::Insert { auto: Some("Id".into()), supplied: Some(("t".into(), "Id".into())), changes: Some("t".into()) },
             found_rows: None,
             params: 0,
             deferred: Vec::new(),
@@ -7023,7 +7023,7 @@ mod tests {
         for _ in 0..2 {
             f.without_id();
             assert_eq!(f.statements, ["INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1"]);
-            assert!(matches!(&f.kind, Kind::Insert { auto: None, .. }));
+            assert!(matches!(&f.kind, Kind::Insert { auto: None, supplied: Some((_, column)), .. } if column == "Id"));
         }
     }
 

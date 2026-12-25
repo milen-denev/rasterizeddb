@@ -1784,6 +1784,7 @@ impl Session {
     /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
     /// value, after an insert that gave the column values itself: MySQL's
     /// counter does; the engine's sequence would hand out a taken one next.
+    /// The value is this front end's to read, whatever the login may.
     async fn advance_auto_increment(&mut self, table: &str, column: &str) {
         let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
         let Ok((_, rows)) = self.fetch(&format!("SELECT pg_get_serial_sequence({}, {})", lit(table), lit(column))).await else {
@@ -1791,7 +1792,7 @@ impl Session {
         };
         let Some(Some(sequence)) = rows.first().and_then(|r| r.first()).cloned() else { return };
         let Ok((_, rows)) = self
-            .fetch(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
+            .fetch_system(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
             .await
         else {
             return;
@@ -1820,7 +1821,8 @@ impl Session {
         self.fetch_as(sql, false).await
     }
 
-    /// [`Self::fetch`] for this front end's own read of its catalogue; see
+    /// [`Self::fetch`] for this front end's own read, of its catalogue or for
+    /// a counter, which no login's rights are asked for; see
     /// [`Self::silent_system`].
     async fn fetch_system(
         &mut self,
@@ -2270,11 +2272,10 @@ impl Session {
                     reported_id = id;
                     self.last_insert_id = id;
                 }
-                if let Kind::Insert { auto: Some(column), supplied: Some(table), .. } = &forward.kind {
-                    if affected > 0 {
-                        let (table, column) = (table.clone(), column.clone());
-                        self.advance_auto_increment(&table, &column).await;
-                    }
+                if let Kind::Insert { supplied: Some((table, column)), .. } = &forward.kind
+                    && affected > 0
+                {
+                    self.advance_auto_increment(table, column).await;
                 }
                 self.row_count = affected as i64;
                 let info = match &forward.kind {
