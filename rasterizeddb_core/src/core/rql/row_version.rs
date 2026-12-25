@@ -184,6 +184,14 @@ pub(crate) fn unversioned(database: &Database, sql: &str) -> Vec<String> {
     out
 }
 
+/// Whether a table `sql` names has an `xmin` to read: [`COLUMN`], or a column
+/// of its own of that name.
+pub(crate) fn readable(database: &Database, sql: &str) -> bool {
+    relations_named(sql).iter().filter_map(|name| database.schema_view(name)).any(|view| {
+        view.schema().fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin")))
+    })
+}
+
 /// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
 /// (every row it has reads 0), but those in `except`, which the role that
 /// runs `sql` may not read.

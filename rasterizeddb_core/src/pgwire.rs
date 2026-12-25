@@ -5646,7 +5646,8 @@ async fn description_with(
                 let temp_rewritten = temp_tables::rewrite(&session.temp_tables, query);
                 let query = temp_rewritten.as_deref().unwrap_or(query);
                 let unread = privilege_statements::unread_versions(database, session, query).await;
-                describe_versioned(database, query, &unread).await
+                let block = session.transaction.as_ref().map(|t| t.id);
+                describe_versioned(database, query, &unread, block).await
             });
             match until_stopped(own, fresh).await? {
                 Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
@@ -6388,18 +6389,38 @@ fn dml_ctes_as_reads(query: &str) -> Option<String> {
 
 /// [`describe_for_wire`], once the tables `query` reads `xmin` of have the
 /// column it is read from. `unread` are those the role may not read
-/// (`privilege_statements::unread_versions`): with one there nothing is
-/// changed and nothing described, and running the statement refuses it.
+/// (`privilege_statements::unread_versions`): those are left as they are, and
+/// where no table has an `xmin` then nothing is described. `block` is the
+/// block the connection is in, whose locks are its own to pass.
 async fn describe_versioned(
     database: &Arc<Database>,
     query: &str,
     unread: &[String],
+    block: Option<TxId>,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
-    if !unread.is_empty() {
+    use crate::core::rql::row_version;
+    // (One that fails is the statement's to report.)
+    let missing = row_version::unversioned(database, query);
+    if missing.iter().any(|table| !unread.contains(table)) {
+        match block {
+            Some(root) => {
+                let ddl = crate::core::rql::executor::BlockDdl::begin(database, root, "ALTER TABLE");
+                let transactions = database.transactions.clone();
+                let kind = crate::core::mvcc::owner::OwnerKind::Block;
+                let added = row_version::ensure(database, query, unread);
+                let _ = Box::pin(crate::core::mvcc::owner::under(&transactions, root, kind, added)).await;
+                if let Some(ddl) = ddl {
+                    ddl.end(database);
+                }
+            }
+            None => {
+                let _ = Box::pin(row_version::ensure(database, query, unread)).await;
+            }
+        }
+    }
+    if !unread.is_empty() && !row_version::readable(database, query) {
         return Ok(None);
     }
-    // (One that fails is the statement's to report.)
-    let _ = crate::core::rql::row_version::ensure(database, query, &[]).await;
     describe_for_wire(database, query).await
 }
 

@@ -1587,7 +1587,7 @@ async fn a_refused_read_of_xmin_leaves_the_table_as_it_is() {
     assert!(e.contains("42501"), "{e}");
     let unread = privilege_statements::unread_versions(&db, &s.state, sql).await;
     assert_eq!(unread, ["t"]);
-    assert!(describe_versioned(&db, sql, &unread).await.unwrap().is_none());
+    assert!(describe_versioned(&db, sql, &unread, None).await.unwrap().is_none());
     assert_eq!(unversioned(), ["t"]);
     act_as(&mut s, Some("app"));
     assert!(privilege_statements::unread_versions(&db, &s.state, sql).await.is_empty());
@@ -1732,4 +1732,31 @@ async fn a_domain_reads_with_the_rights_of_its_owner() {
     ok(&db, &mut s, "ALTER TABLE src ENABLE ROW LEVEL SECURITY").await;
     act_as(&mut s, Some("user_role"));
     refused(&db, &mut s, "CREATE TABLE a2 (id INT PRIMARY KEY, c first_v)").await;
+}
+
+/// A read of one table's `xmin` is described as it runs, beside a table the
+/// role reads by its columns alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_xmin_beside_column_grants_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, note TEXT)",
+        "INSERT INTO customers (id, name, note) VALUES (1, 'a', 'b')",
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT)",
+        "INSERT INTO orders (id, customer_id) VALUES (1, 1)",
+        "GRANT SELECT ON orders TO app",
+        "GRANT SELECT (id, name) ON customers TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("app"));
+    let sql = "SELECT o.xmin, c.name FROM orders o JOIN customers c ON c.id = o.customer_id";
+    let unread = privilege_statements::unread_versions(&db, &s.state, sql).await;
+    assert_eq!(unread, ["customers"]);
+    let (fields, rows) = describe_versioned(&db, sql, &unread, None).await.unwrap().expect("described");
+    assert!(rows && fields.len() == 2, "{fields:?}");
+    assert_eq!(crate::core::rql::row_version::unversioned(&db, sql), ["customers"]);
+    assert_eq!(ok(&db, &mut s, sql).await, 1);
 }

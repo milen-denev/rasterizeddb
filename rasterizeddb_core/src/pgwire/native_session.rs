@@ -1327,11 +1327,19 @@ impl NativeSession {
         // Without the `lock_timeout`, as pgwire's (`text_signal`).
         let signal = std::sync::Arc::new(self.statement_cancel(None).with_lock_timeout(0));
         let described = until_stopped(Some(signal), Box::pin(async {
+            // The open block's, which sees what it made itself.
+            let (block, tx, own) = match self.in_block().then(|| self.state.try_lock()) {
+                Some(Ok(slot)) => slot.as_ref().map_or((None, None, Vec::new()), |s| {
+                    (s.transaction.as_ref().map(|t| t.id), s.current_tx(), s.own_tables.clone())
+                }),
+                _ => (None, None, Vec::new()),
+            };
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
             let unread = match self.resolve_admin().await {
                 true => Vec::new(),
-                false => super::privilege_statements::unread_versions_of(&self.database, &self.user, None, &[], query).await,
+                false => super::privilege_statements::unread_versions_of(&self.database, &self.user, tx, &own, query).await,
             };
-            super::describe_versioned(&self.database, query, &unread).await
+            super::describe_versioned(&self.database, query, &unread, block).await
         }));
         let described = {
             use futures::FutureExt;
@@ -2374,6 +2382,30 @@ mod tests {
             let said = String::from_utf8_lossy(&answer).into_owned();
             assert!(said.contains(code), "{code}: {said:?}");
             assert_eq!(answer.last(), Some(&b'T'), "{code}: {said:?}");
+        }
+    }
+
+    /// A read of `xmin` is described in the block that made its table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_describe_in_a_block_sees_the_table_the_block_made() {
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE ROLE maker LOGIN PASSWORD 'pw'").await;
+        ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+        for (user, superuser) in [("maker", false), ("rasterized", true)] {
+            let native = NativeSession::new(db.clone(), user, superuser, true, false);
+            for sql in ["BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)"] {
+                let answer = Box::pin(native.run(sql)).await;
+                assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+            }
+            let described = Box::pin(native.describe("SELECT xmin, id FROM n"));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), described).await.expect("it waits for its own block");
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(answer.get(1), Some(&b'T'), "{user}: {said:?}");
+            assert!(said.contains("id"), "{user}: {said:?}");
+            let answer = Box::pin(native.run("ROLLBACK")).await;
+            assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
         }
     }
 

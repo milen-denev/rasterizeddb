@@ -1024,9 +1024,9 @@ pub(super) async fn declared_reads_refusal(
     None
 }
 
-/// The tables `stmt` reads `xmin` of that would be given its column
-/// (`rql::row_version`) and that the session's role may not read: the
-/// statement is refused, and changes none of them.
+/// The tables `stmt` names, where it reads `xmin`, that would be given its
+/// column (`rql::row_version`) and that the session's role may not read whole:
+/// the statement changes none of them.
 pub(super) async fn unread_versions(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Vec<String> {
     if state.principal.may_administer() || state.system_statement || state.partition_internal || !state.role_rights() {
         return Vec::new();
