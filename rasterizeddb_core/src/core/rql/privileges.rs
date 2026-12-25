@@ -1361,8 +1361,11 @@ pub async fn grants_without_column(
     for row in load(database, tx).await?.into_iter().filter(|r| r.relation == relation) {
         let Some((_, column)) = row.privilege.split_once(':') else { continue };
         let Some(view) = database.schema_view(relation) else { continue };
-        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
-        if !has || dropped.iter().any(|d| d.eq_ignore_ascii_case(column)) {
+        // The column a name is of: one's own before one in another case.
+        let live = || view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.as_str());
+        let of = |name: &str| live().find(|f| *f == name).or_else(|| live().find(|f| f.eq_ignore_ascii_case(name)));
+        let kept = of(column);
+        if kept.is_none() || dropped.iter().any(|d| of(d) == kept) {
             out.push(row.privilege);
         }
     }
@@ -1383,7 +1386,15 @@ pub async fn forget_grants(database: &Arc<Database>, relation: &str, grants: &[S
 
 /// The grants on column `from` of `relation`, once that is called `to`.
 pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column.eq_ignore_ascii_case(from));
+    // (Not those on a column that differs from it in case alone.)
+    let there: Vec<String> = database.schema_view(relation).map_or_else(Vec::new, |view| {
+        view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()
+    });
+    let on = |r: &AclRow| {
+        r.privilege
+            .split_once(':')
+            .is_some_and(|(_, column)| column == from || (column.eq_ignore_ascii_case(from) && !there.iter().any(|f| f == column)))
+    };
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
     for row in &rows {
         let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
