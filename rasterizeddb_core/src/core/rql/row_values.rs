@@ -77,7 +77,9 @@ fn assigned(t: &Text<'_>, at: usize) -> bool {
     let mut set = false;
     let mut i = lo;
     while i < at {
-        if t.is_any(i, &["SET", "SELECT", "FROM", "WHERE", "RETURNING"]) && !(i > lo && t.kind(i - 1) == Some(Kind::Dot)) {
+        // (`IS DISTINCT FROM` begins no clause.)
+        let part = i > lo && (t.kind(i - 1) == Some(Kind::Dot) || t.is(i, "FROM") && t.is(i - 1, "DISTINCT"));
+        if t.is_any(i, &["SET", "SELECT", "FROM", "WHERE", "RETURNING"]) && !part {
             set = t.is(i, "SET");
         }
         i = t.next(i);
@@ -114,6 +116,7 @@ mod tests {
             "UPDATE t SET (a, b) = (SELECT 1, 2)",
             "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET c = 1, (a, b) = (SELECT 1, 2)",
             "UPDATE t SET c = 1, (a, b) = (SELECT 1) WHERE id = 1",
+            "UPDATE t SET c = a IS DISTINCT FROM b, (a, b) = (SELECT 1, 2)",
             "SELECT id FROM t WHERE (id, a) = (SELECT * FROM u)",
             "SELECT id FROM t WHERE f(id, a) = (SELECT 1, 2)",
             "SELECT id FROM t WHERE (id, a) IN (SELECT 1, 2)",
