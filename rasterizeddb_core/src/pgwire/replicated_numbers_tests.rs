@@ -183,6 +183,30 @@ async fn a_peer_takes_a_child_before_its_parent() {
     assert_eq!(there, here);
 }
 
+/// Breaks when a key asked at the end of each statement here still waits at
+/// the peer as its table is changed: that was refused there (55006).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_alters_a_table_whose_keys_were_asked_here() {
+    let nodes = pair().await;
+    let [here, there] = after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE TABLE w (id INT PRIMARY KEY, k INT UNIQUE DEFERRABLE)",
+            "INSERT INTO w VALUES (1, 1), (2, 2)",
+            "BEGIN",
+            "UPDATE w SET k = 3 - k",
+            "ALTER TABLE w ADD COLUMN z INT DEFAULT 4",
+            "UPDATE w SET z = 5 WHERE id = 1",
+            "COMMIT",
+        ],
+        "SELECT string_agg(concat_ws(':', id, k, z), ',' ORDER BY id) FROM w",
+    )
+    .await;
+    assert_eq!(here, "1:2:5,2:1:4");
+    assert_eq!(there, here);
+}
+
 /// Breaks when a read is taken for a write: what its function writes goes to
 /// the peers as statements of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

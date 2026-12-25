@@ -359,6 +359,22 @@ pub(crate) fn has_pending_key(database: &Database, tx: TxId, table: &str) -> boo
         && BLOCKS.lock().get(&key(database, tx)).is_some_and(|b| b.pending.keys.iter().any(|k| k.table.eq_ignore_ascii_case(table)))
 }
 
+/// The values of `table` that `tx`, which applies a transaction of another
+/// node, was to look up as it ends, looked up now: that node had none left as
+/// it came to change the table, or it would have refused to.
+pub(crate) async fn settle_applied(database: &Arc<Database>, tx: TxId, table: &str) -> Result<(), String> {
+    let now: HashSet<KeyValue> = match BLOCKS.lock().get_mut(&key(database, tx)) {
+        Some(block) if block.applied => {
+            let all = std::mem::take(&mut block.pending.keys);
+            let (now, later): (HashSet<_>, HashSet<_>) = all.into_iter().partition(|k| k.table.eq_ignore_ascii_case(table));
+            block.pending.keys = later;
+            now
+        }
+        _ => return Ok(()),
+    };
+    check_keys(database, tx, now.iter()).await
+}
+
 /// Refuses each of `keys` that two rows have, as `tx` sees them. A row of a
 /// transaction that has not ended is waited for, as an insert waits for it.
 pub(crate) async fn check_keys<'a>(database: &Arc<Database>, tx: TxId, keys: impl Iterator<Item = &'a KeyValue>) -> Result<(), String> {

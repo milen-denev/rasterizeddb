@@ -30537,6 +30537,11 @@ async fn alter_table_action(
     use crate::core::rql::nullable;
 
     // The values a block looks up at its COMMIT are kept as they are stored.
+    if database.replication.is_applying(tx)
+        && let Err(e) = Box::pin(crate::core::rql::deferred_constraints::settle_applied(database, tx, &plan.table_name)).await
+    {
+        return ddl_error(&e);
+    }
     if crate::core::rql::deferred_constraints::has_pending_key(database, tx, &plan.table_name) {
         return ddl_error(&format!(
             "55006: cannot ALTER TABLE \"{}\" because it has pending trigger events",
