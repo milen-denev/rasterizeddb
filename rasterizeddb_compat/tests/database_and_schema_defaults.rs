@@ -211,8 +211,8 @@ async fn a_plpgsql_function_with_a_full_body_is_called() {
     assert_eq!(rows(&c, "SELECT strictly(NULL) IS NULL").await, vec!["t"]);
     assert_eq!(refused(&c, "SELECT fact(-1)").await, "P0001");
     assert_eq!(refused(&c, "SELECT nothing()").await, "2F005");
-    // Over a column: not yet, and said so.
-    assert_eq!(refused(&c, "SELECT fact(id) FROM audit").await, "0A000");
+    // Over a column: run for each value there is.
+    assert_eq!(rows(&c, "SELECT fact(id) FROM audit ORDER BY id").await, vec!["1", "2"]);
 }
 
 /// A PL/pgSQL function called with a column for an argument, row by row:
@@ -271,7 +271,7 @@ async fn a_plpgsql_function_is_called_row_by_row() {
     );
     // Constant arguments still run through the interpreter.
     assert_eq!(rows(&c, "SELECT band(42)").await, vec!["mid:42"]);
-    // A body this cannot write as one expression is refused, not guessed.
+    // A body this cannot write as one expression is run for each value.
     run(
         &c,
         "CREATE FUNCTION looped(p int) RETURNS int LANGUAGE plpgsql AS $$ \
@@ -279,5 +279,5 @@ async fn a_plpgsql_function_is_called_row_by_row() {
     )
     .await;
     assert_eq!(rows(&c, "SELECT looped(4)").await, vec!["10"]);
-    assert_eq!(refused(&c, "SELECT looped(id) FROM items").await, "0A000");
+    assert_eq!(rows(&c, "SELECT looped(id) FROM items ORDER BY id").await, vec!["1", "3", "6", "10"]);
 }
