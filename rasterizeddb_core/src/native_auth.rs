@@ -427,6 +427,13 @@ impl RoleAuthenticator {
         if !may_login {
             return Err(Self::refuse(channel, &user).await);
         }
+        // The exchange takes as long as the caller does: the name may be
+        // another database's by now, whose roles were not asked.
+        if let (Some(name), Some(checked)) = (named.as_deref(), &database)
+            && !self.resolve(name).is_ok_and(|now| now.id == checked.id)
+        {
+            return Err(Self::refuse(channel, &user).await);
+        }
 
         let mut message = vec![S_OK];
         message.extend_from_slice(server_final.as_bytes());

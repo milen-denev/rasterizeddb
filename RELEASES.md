@@ -173,6 +173,7 @@ On a server with a tenancy policy:
 
 - **After an error in a batch, the rest of the batch up to the `Sync` is not run**, as in PostgreSQL, also after an error of a transaction or session statement.
 - **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
+- **A native connection stays with the database it logged in to.** One that has run nothing yet when that database is dropped, and another is made under the name, is closed with 57P01: log in again.
 - **An empty statement in the extended protocol** is answered with EmptyQueryResponse. It was an error (26000).
 - **A query ends when its client disconnects**, also when the client closes at once or closes its sending side while it waits. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, within its `statement_timeout`.
 

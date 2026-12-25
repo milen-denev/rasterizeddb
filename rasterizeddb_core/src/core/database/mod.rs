@@ -7535,6 +7535,11 @@ pub(crate) struct NativeConnection {
     trust_principal: std::sync::OnceLock<StdArc<rastcp::session::Principal>>,
     multiplexed: bool,
     session: std::sync::OnceLock<crate::pgwire::NativeSession>,
+    /// The id of the database its login was made to: by its first statement
+    /// the name may be another database's. `None` where the login fixes none.
+    logged_in_to: Option<u64>,
+    /// Closes the connection, where its listener lets it.
+    closer: Option<rastcp::server::ConnectionCloser>,
     /// The connection asked for notices
     /// ([`crate::pgwire::NATIVE_NOTICES_PREFIX`]): its answers carry them.
     notices: std::sync::atomic::AtomicBool,
@@ -7585,6 +7590,7 @@ fn open_seated(
           connection: &rastcp::server::ConnectionInfo,
           closer: rastcp::server::ConnectionCloser| {
         let mut opened = open_native_session(context, principal, connection);
+        opened.closer = Some(closer.clone());
         if !crate::core::policy_hooks::installed() {
             return opened;
         }
@@ -7709,6 +7715,13 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
+        if name == self.login_database() && self.logged_in_to.is_some_and(|id| id != database.id) {
+            // Dropped since the login, and the name given to another.
+            if let Some(closer) = &self.closer {
+                closer.close();
+            }
+            return Err(("57P01", format!("database \"{name}\" is not the one this connection logged in to: log in again")));
+        }
         let made = native_session_in(&self.context, database, self.principal(), self.multiplexed);
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
@@ -7815,6 +7828,8 @@ pub(crate) fn gateway_native_connection(
         trust_principal: std::sync::OnceLock::new(),
         multiplexed,
         session: std::sync::OnceLock::new(),
+        logged_in_to: Some(database.id),
+        closer: None,
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
@@ -7848,6 +7863,11 @@ impl DirectEndpoint {
     /// connection is the trust caller a socket connection would be, and
     /// `login` is unused.
     pub async fn connect(&self, login: Option<&str>) -> NativeDirect {
+        self.connect_in(login, None).await
+    }
+
+    /// `named`: the id of the endpoint's database, where the caller chose it.
+    async fn connect_in(&self, login: Option<&str>, named: Option<u64>) -> NativeDirect {
         let context = self.context.clone();
         let principal = match login {
             Some(user) if context.authentication_required => {
@@ -7866,6 +7886,8 @@ impl DirectEndpoint {
             // control needs that.
             multiplexed: false,
             session: std::sync::OnceLock::new(),
+            logged_in_to: named,
+            closer: None,
             notices: std::sync::atomic::AtomicBool::new(false),
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
@@ -7890,9 +7912,10 @@ impl DirectEndpoint {
                 "28000: role \"{user}\" does not exist in database \"{name}\": roles are per database"
             ));
         }
+        let id = database.id;
         let mut context = self.context.clone();
         context.database = database;
-        Ok(DirectEndpoint { context }.connect(login).await)
+        Ok(DirectEndpoint { context }.connect_in(login, Some(id)).await)
     }
 }
 
@@ -7947,12 +7970,20 @@ fn open_native_session(
     // caller does, one that logged in as an authenticated one's.
     let mut context = context.clone();
     context.authentication_required &= !principal.is_anonymous();
+    // As the first statement will look for it; one that is gone already is
+    // none that has the name later (no database has this id).
+    let logged_in_to = (principal.database.is_some() || context.authentication_required).then(|| {
+        let name = principal.database.as_deref().unwrap_or(&context.database.name);
+        resolve_native_database(context.catalog.as_deref(), &context.database, name).map_or(u64::MAX, |database| database.id)
+    });
     NativeConnection {
         context,
         principal: principal.clone(),
         trust_principal: std::sync::OnceLock::new(),
         multiplexed: connection.multiplexed,
         session: std::sync::OnceLock::new(),
+        logged_in_to,
+        closer: None,
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
@@ -8069,6 +8100,7 @@ async fn serve_native_request(
     }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,
+        Err((code @ "57P01", message)) => return error_response(&format!("{message} (SQLSTATE {code})")),
         Err((_, message)) => return error_response(&message),
     };
     let admitted = connection
