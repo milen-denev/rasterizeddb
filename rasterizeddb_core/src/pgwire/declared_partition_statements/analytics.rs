@@ -364,6 +364,20 @@ async fn make_them(
             Err(e) => return Ok(Err(e)),
         };
         let (partition, _, _) = named(database, &name, kind, options.time_unit, spot, from, to);
+        // Another session's `CREATE` or `DROP` of that name may be waited
+        // for, and the row have its partition then.
+        if let Err(e) = lock_parent(database, &partition, TableMode::AccessExclusive).await {
+            return Ok(Err(e));
+        }
+        *loaded = match load_now(database, state, &name).await {
+            Ok(Some(again)) => again,
+            Ok(None) => return Ok(Err(not_partitioned(database, &name))),
+            Err(e) => return Ok(Err(e)),
+        };
+        missing.retain(|spot| !has(&loaded.parent, *spot));
+        if missing.first() != Some(&spot) || database.has_table(&partition) {
+            continue;
+        }
         let [low, high] = [from, to].map(|v| end_text(kind, options.time_unit, v));
         let side = |v: String| match spot.0 {
             Some(bucket) => vec![bucket.to_string(), v],

@@ -14943,6 +14943,13 @@ where
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);
     }
+    // Whose a table is that was made while this waited for its name.
+    if matches!(ddl, crate::core::rql::views::TableDdl::Drop { .. })
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
         && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
     {
