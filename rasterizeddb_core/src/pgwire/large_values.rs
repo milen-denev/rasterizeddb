@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use super::learned_write::{Token, tokens};
-use super::{SessionState, param_infer, trigger_exec};
+use super::{SessionState, param_infer, told_by_type, trigger_exec};
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::set_aside::{SetAside, enabled};
