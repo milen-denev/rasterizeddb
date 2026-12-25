@@ -23,7 +23,7 @@
 //! and stores integers into them), and `TRUE`/`FALSE` in expressions are
 //! sent as `1`/`0`, which is what MySQL computes with.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rclite::Arc;
 
@@ -2840,10 +2840,34 @@ fn is_boolean(database: &Database, table: &str, column: &str) -> bool {
     })
 }
 
+/// The places in `value` of each AND that joins the bounds of a BETWEEN: the
+/// first after it, within the same parentheses and the same CASE.
+fn bounds_joined(value: &[Token]) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    // The BETWEENs still without their AND, for each parenthesis and CASE.
+    let mut open = vec![0usize];
+    for (k, t) in value.iter().enumerate() {
+        if t.is_op("(") || t.is_word("CASE") {
+            open.push(0);
+        } else if (t.is_op(")") || t.is_word("END")) && open.len() > 1 {
+            open.pop();
+        } else if let Some(waiting) = open.last_mut() {
+            if t.is_word("BETWEEN") {
+                *waiting += 1;
+            } else if *waiting > 0 && t.is_word("AND") {
+                *waiting -= 1;
+                found.insert(k);
+            }
+        }
+    }
+    found
+}
+
 /// Whether the operand `value[at..end]` stands where a condition does: `IF`'s
 /// first argument, a searched `CASE`'s `WHEN`, beside `NOT`, `AND` or `OR`,
-/// before `IS TRUE`. Not where it is compared or computed with.
-fn is_condition(value: &[Token], at: usize, end: usize, pipes_as_concat: bool) -> bool {
+/// before `IS TRUE`. Not where it is compared or computed with, nor beside an
+/// AND of `bounds` ([`bounds_joined`]).
+fn is_condition(value: &[Token], at: usize, end: usize, bounds: &HashSet<usize>, pipes_as_concat: bool) -> bool {
     let (mut at, mut end) = (at, end);
     let op = |k: usize, o: &str| value.get(k).is_some_and(|t| t.is_op(o));
     let word = |k: usize, w: &str| value.get(k).is_some_and(|t| t.is_word(w));
@@ -2865,10 +2889,8 @@ fn is_condition(value: &[Token], at: usize, end: usize, pipes_as_concat: bool) -
         let asked = end + 1 + usize::from(word(end + 1, "NOT"));
         return ["TRUE", "FALSE", "UNKNOWN"].iter().any(|w| word(asked, w));
     }
-    // The AND of a BETWEEN joins its bounds.
-    let ranged = value.iter().any(|t| t.is_word("BETWEEN"));
     let joins = |k: usize| {
-        !ranged && (word(k, "AND") || op(k, "&&")) || word(k, "OR") || !pipes_as_concat && op(k, "||")
+        word(k, "AND") && !bounds.contains(&k) || op(k, "&&") || word(k, "OR") || !pipes_as_concat && op(k, "||")
     };
     let closes = end >= value.len()
         || op(end, ")")
@@ -2932,6 +2954,7 @@ fn with_assigned(
     }
     let mut open: Vec<Open> = Vec::new();
     let mut unit = None;
+    let mut bounds = None;
     let mut out = Vec::with_capacity(value.len());
     let mut j = 0;
     while j < value.len() {
@@ -3022,7 +3045,9 @@ fn with_assigned(
         }
         writes(held.len())?;
         let past = j + if dotted { 3 } else { 1 };
-        if *truth && is_condition(value, j, past, env.mode().pipes_as_concat) {
+        if *truth
+            && is_condition(value, j, past, bounds.get_or_insert_with(|| bounds_joined(value)), env.mode().pipes_as_concat)
+        {
             // A number, a parameter or a truth, as the boolean the column
             // holds: `CASE WHEN (1)` is no condition.
             let mut cast = held.clone();
@@ -6099,6 +6124,12 @@ mod tests {
             ("b = NOT a = 1", "b=NOT(1)=1".to_string()),
             ("b = 1 = a AND n > 1", "b=1=(1)ANDn>1".to_string()),
             ("b = n BETWEEN 0 AND a", "b=nBETWEEN0AND(1)".to_string()),
+            ("b = n BETWEEN a AND 5", "b=nBETWEEN(1)AND5".to_string()),
+            ("b = a AND n BETWEEN 1 AND 5", format!("b={TRUTH}ANDnBETWEEN1AND5")),
+            ("b = n BETWEEN 1 AND 5 AND a", format!("b=nBETWEEN1AND5AND{TRUTH}")),
+            ("b = n BETWEEN 1 AND 5 && a", format!("b=nBETWEEN1AND5&&{TRUTH}")),
+            ("b = (n BETWEEN 1 AND 5) AND a", format!("b=(nBETWEEN1AND5)AND{TRUTH}")),
+            ("label = IF(a AND n BETWEEN 1 AND 5, 'on', 'off')", format!("label=IF({TRUTH}ANDnBETWEEN1AND5,'on','off')")),
         ] {
             assert_eq!(read(&format!("a = 1, {rest}")), expected, "{rest}");
         }

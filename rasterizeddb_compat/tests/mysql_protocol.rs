@@ -2637,6 +2637,18 @@ async fn mysql_a_set_list_reads_what_it_assigned() {
     assert_eq!(done.rows_affected(), 1);
     let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
     assert_eq!(v, 41);
+    // A boolean column is one where a condition reads it, whatever it was given.
+    c.execute("CREATE TABLE lwb (id INT PRIMARY KEY, a BOOLEAN, b BOOLEAN, n INT, label VARCHAR(9))").await.unwrap();
+    c.execute("INSERT INTO lwb VALUES (1, 0, 0, 3, '')").await.unwrap();
+    for (list, on) in [
+        ("a = 1, label = IF(a, 'on', 'off')", true),
+        ("a = 1, label = IF(a AND n BETWEEN 1 AND 5, 'on', 'off')", true),
+        ("a = 1, label = IF(n BETWEEN 4 AND 5 AND a, 'on', 'off')", false),
+    ] {
+        c.execute(sqlx::AssertSqlSafe(format!("UPDATE lwb SET {list} WHERE id = 1"))).await.unwrap();
+        let label: String = sqlx::query_scalar("SELECT label FROM lwb WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(label, if on { "on" } else { "off" }, "{list}");
+    }
     // The row a key met is assigned so too.
     for (list, row) in [
         ("a = a + 1, v = a", (41, 41)),
