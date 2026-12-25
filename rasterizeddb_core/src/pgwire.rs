@@ -7517,7 +7517,7 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
 /// (`rights::by_text`). A second time with constants of their types in the
 /// subqueries' places, where NULLs could not be described.
 pub(crate) async fn describe_by_text(database: &Arc<Database>, query: &str) -> Option<Vec<(String, DbType)>> {
-    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let left = StdArc::new(std::sync::atomic::AtomicBool::new(false));
     for constants in [false, true] {
         if constants && !left.load(std::sync::atomic::Ordering::Relaxed) {
             break;

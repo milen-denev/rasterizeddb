@@ -4304,11 +4304,11 @@ mod tests {
         let names = |sql: &str| named_objects(sql).map(|n| (n.kind, n.names, n.creates));
         assert_eq!(
             names("CREATE OR REPLACE FUNCTION public . f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
-            Some(("function", vec!["f".to_string()], true))
+            Some(("function", vec![("f".to_string(), Some(0))], true))
         );
-        assert_eq!(names("DROP FUNCTION mine(), theirs()"), Some(("function", vec!["mine".to_string(), "theirs".to_string()], false)));
-        assert_eq!(names("DROP TYPE a, b"), Some(("type", vec!["a".to_string(), "b".to_string()], false)));
-        assert_eq!(names("DROP DOMAIN a, b"), Some(("domain", vec!["a".to_string(), "b".to_string()], false)));
+        assert_eq!(names("DROP FUNCTION mine(), theirs()"), Some(("function", vec![("mine".to_string(), Some(0)), ("theirs".to_string(), Some(0))], false)));
+        assert_eq!(names("DROP TYPE a, b"), Some(("type", vec![("a".to_string(), None), ("b".to_string(), None)], false)));
+        assert_eq!(names("DROP DOMAIN a, b"), Some(("domain", vec![("a".to_string(), None), ("b".to_string(), None)], false)));
         assert_eq!(names("SELECT 1"), None);
     }
 

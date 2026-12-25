@@ -24738,7 +24738,11 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
     // The drop is sent to the other members after the block it ends: they
     // still have the table, and the name, when the new index reaches them.
-    let gone = match database.replication.is_active() || crate::core::shard::capture::active() {
+    #[cfg(feature = "sharding_raft")]
+    let in_a_group = crate::core::shard::capture::active();
+    #[cfg(not(feature = "sharding_raft"))]
+    let in_a_group = false;
+    let gone = match database.replication.is_active() || in_a_group {
         true => Vec::new(),
         false => database.dropped_by_this_block(),
     };
