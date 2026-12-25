@@ -2561,13 +2561,32 @@ async fn a_type_is_changed_in_the_tables_of_others() {
     act_as(&mut s, Some("user_role"));
     ok(&db, &mut s, "CREATE TABLE theirs (id INT PRIMARY KEY, m mood, n small)").await;
     ok(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (1, 'sad', 5)").await;
+    // No trigger of the table fires for it.
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE fired (n INT)",
+        "CREATE FUNCTION fires() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (n) VALUES (1); RETURN NEW; END $$",
+        "CREATE TRIGGER fires_t BEFORE UPDATE ON theirs FOR EACH ROW EXECUTE FUNCTION fires()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
     act_as(&mut s, Some("maker"));
     ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT n FROM fired").await, 0);
+    act_as(&mut s, Some("maker"));
     let e = refused(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_least CHECK (VALUE > 9)").await;
     assert!(e.contains("23514"), "{e}");
     ok(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_most CHECK (VALUE < 9)").await;
     ok(&db, &mut s, "ALTER DOMAIN small SET NOT NULL").await;
     refused(&db, &mut s, "SELECT m FROM theirs").await;
+    // What a function in the check reads is not lent by that: a row that
+    // fails, or none, would tell of it.
+    ok(&db, &mut s, "CREATE FUNCTION peek(v int) RETURNS boolean LANGUAGE sql AS 'SELECT EXISTS (SELECT 1 FROM theirs WHERE id = 1)'").await;
+    for negated in ["", "NOT "] {
+        let e = refused(&db, &mut s, &format!("ALTER DOMAIN small ADD CONSTRAINT told CHECK ({negated}peek(VALUE))")).await;
+        assert!(e.contains("42501"), "{e}");
+    }
     act_as(&mut s, Some("user_role"));
     assert_eq!(first_cell(&db, &mut s, "SELECT m FROM theirs WHERE id = 1").await.as_deref(), Some("low"));
     refused(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (2, 'ok', 10)").await;
@@ -2812,6 +2831,42 @@ async fn a_block_drops_what_its_dropped_table_had() {
     let e = refused(&db, &mut s, "INSERT INTO t (id, v, w) VALUES (3, 1, 1)").await;
     assert!(e.contains("23505"), "{e}");
     assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
+}
+
+/// Where the database replicates, the name of an index of a table the block
+/// has dropped is not free before the block's end: the others drop the table
+/// after what the block did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_name_a_block_dropped_is_not_reused_before_the_others_drop_it() {
+    let db = db().await;
+    let config = crate::replication::ReplicationConfig {
+        node_id: 1,
+        // Never bound: this node's replication is not started.
+        listen_port: crate::replication::test_support::listener().1,
+        ..Default::default()
+    };
+    db.replication.set_config(config).unwrap();
+    db.replication.open_storage(None).unwrap();
+    db.replication.set_active(true);
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT)",
+        "BEGIN",
+        "DROP TABLE t",
+        "DROP INDEX IF EXISTS t_v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "CREATE INDEX t_v ON u (v)").await;
+    assert!(e.contains("already exists"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
+    for sql in ["BEGIN", "DROP TABLE t", "COMMIT", "CREATE INDEX t_v ON u (v)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("u"));
 }
 
 /// A column in an array's elements is a column, whatever relation has its

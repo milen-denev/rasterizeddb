@@ -32,10 +32,6 @@ async fn replace_constraint(
     let old = format!("{}{}__{}", user_types::CONSTRAINT_PREFIX, old_type, column);
     let mut statements = vec![format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&old))];
     if let Some(set) = update {
-        // The type's owner's to change, in whoever's table.
-        if let Some(rights) = &state.rights {
-            rights.note(table, crate::core::rights::READ | crate::core::rights::UPDATE);
-        }
         statements.push(format!("UPDATE {} SET {set}", quote_ident(table)));
     }
     statements.push(format!("ALTER TABLE {} ADD {}", quote_ident(table), user_types::column_constraint(def, column, array)));
@@ -44,7 +40,8 @@ async fn replace_constraint(
         let ran = if ddl {
             view_statements::run_internal_ddl(database, state, &sql).await?
         } else {
-            view_statements::run_internal(database, state, &sql).await?
+            // The type's owner's to change, in whoever's table.
+            run_step_on(database, state, table, crate::core::rights::READ | crate::core::rights::UPDATE, &sql).await?
         };
         if let Err(e) = ran {
             return Ok(Err(e));
@@ -53,12 +50,26 @@ async fn replace_constraint(
     Ok(Ok(()))
 }
 
-/// The rows of `table`, whoever's it is, are the domain's owner's to have
-/// tested by the engine: only whether one fails is told.
-fn allow_probe(state: &SessionState, table: &str) {
-    if let Some(rights) = &state.rights {
-        rights.note(table, crate::core::rights::READ);
+/// Runs `sql`, the engine's own `SELECT` or `UPDATE` of `table`, for the owner
+/// of a type or domain its rows have, whoever's the table is. What a client's
+/// expression in it reads besides is asked for as ever: whether a row fails
+/// would tell of it.
+async fn run_step_on(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    bits: u8,
+    sql: &str,
+) -> io::Result<Result<String, String>> {
+    let rights = state.rights.clone();
+    if let Some(rights) = &rights {
+        rights.note_step_on(Some(table), bits);
     }
+    let ran = view_statements::run_internal(database, state, sql).await;
+    if let Some(rights) = &rights {
+        rights.note_step_on(None, 0);
+    }
+    ran
 }
 
 /// Deletes what the privilege catalogue holds of the dropped `kind` `name`,
@@ -278,6 +289,24 @@ async fn apply_change(
         .filter(|(_, _, t)| t == old_name)
         .map(|(table, column, _)| (table, column))
         .collect();
+    // To PostgreSQL a label's new name changes no row: no trigger of the
+    // tables fires, in whose body the type's owner would run another's text.
+    let held_off = state.triggers_suppressed.len();
+    state.triggers_suppressed.extend(columns.iter().map(|(table, _)| table.clone()));
+    let changed = change_columns(database, state, old_name, new, rename, columns).await;
+    state.triggers_suppressed.truncate(held_off);
+    changed
+}
+
+/// The part of [`apply_change`] that is each column's.
+async fn change_columns(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    old_name: &str,
+    new: &EnumType,
+    rename: Option<(String, String)>,
+    columns: Vec<(String, String)>,
+) -> io::Result<Result<(), String>> {
     for (table, column) in columns {
         let update = rename.as_ref().map(|(from, to)| {
             use crate::auth::quote;
@@ -485,8 +514,7 @@ async fn alter_domain(
             for (table, column) in &columns {
                 let test = domains::value_as(expr, &quote_ident(column));
                 let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
-                allow_probe(state, table);
-                match view_statements::run_internal(database, state, &probe).await? {
+                match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err((
                             "23514",
@@ -588,8 +616,7 @@ async fn alter_domain(
             }
             for (table, column) in &columns {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
-                allow_probe(state, table);
-                match view_statements::run_internal(database, state, &probe).await? {
+                match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err(("23502", format!("column \"{column}\" of table \"{table}\" contains null values"))));
                     }

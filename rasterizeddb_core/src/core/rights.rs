@@ -149,6 +149,9 @@ struct Noted {
     lent: Vec<Lent>,
     /// The partitioned tables that were written out as their partitions.
     written_out: Vec<Box<str>>,
+    /// The table a statement the engine wrote tests or changes the rows of
+    /// ([`Rights::note_step_on`]).
+    step_on: Option<Box<str>>,
     /// Every partition's parent, once it was asked for.
     parents: Option<StdArc<HashMap<String, String>>>,
 }
@@ -207,6 +210,21 @@ impl Rights {
             Some((_, had)) => *had |= bits,
             None => noted.relations.push((name.into(), bits)),
         }
+    }
+
+    /// The engine's own `SELECT` or `UPDATE` of `table`, whoever's it is, is a
+    /// step of this statement until `None` is said: `bits` of the table are
+    /// allowed, and its text's check does not ask for that one reference
+    /// ([`Rights::steps_on`]).
+    pub(crate) fn note_step_on(&self, table: Option<&str>, bits: u8) {
+        if let Some(table) = table {
+            self.note(table, bits);
+        }
+        self.noted.lock().step_on = table.map(Into::into);
+    }
+
+    pub(crate) fn steps_on(&self, name: &str) -> bool {
+        self.noted.lock().step_on.as_deref().is_some_and(|table| table.eq_ignore_ascii_case(name))
     }
 
     /// The statement's text now holds the role to `name`'s policies.
@@ -500,6 +518,16 @@ pub(crate) fn held<F: Future>(runs: Runs, fut: F) -> impl Future<Output = F::Out
         }
         Runs::Unasked(_) => Either::Left(fut),
     }
+}
+
+/// The future `make` gives, made and boxed in a frame that is gone before it
+/// is polled. For [`held`] of a large one, a pass over the statement's text:
+/// each move of a future by value may take its size in the frame it is moved
+/// in, and the statement path's frame is there once for every trigger that
+/// fires inside another.
+#[inline(never)]
+pub(crate) fn apart<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
 }
 
 /// Runs `fut`, a step of the engine's own inside a statement, unasked. Its
