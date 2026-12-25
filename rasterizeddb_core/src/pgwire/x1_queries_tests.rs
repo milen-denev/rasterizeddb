@@ -153,3 +153,53 @@ async fn a_volatile_subquery_is_asked_for_each_row() {
     ])
     .await;
 }
+
+/// A trigger's `WHEN`, an index and a table's declarations, with another function of the name since; an `ON CONFLICT` names the index over the function that is meant now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_kept_calls_the_function_it_was_made_with() {
+    agree(&[
+        ("create table s1(id int primary key, a int, v bigint)", &[]),
+        ("create table s2(id int primary key, a int)", &[]),
+        ("create function fs(n bigint) returns int immutable language sql as 'select ($1 % 10)::int'", &[]),
+        ("create function trg() returns trigger language plpgsql as 'begin new.v := 77; return new; end'", &[]),
+        ("create trigger tw before insert on s1 for each row when (fs(new.a) = 1) execute function trg()", &[]),
+        ("create index sx on s2(fs(a))", &[]),
+        ("create index sp on s2(a) where fs(a) = 1", &[]),
+        ("create unique index su on s2((fs(a) + a))", &[]),
+        ("insert into s1 values (1, 1, 0)", &[]),
+        ("insert into s2 values (1, 1)", &[]),
+        ("create function fs(n int) returns int immutable language sql as 'select 100 + $1 % 10'", &[]),
+        ("insert into s1 values (2, 11, 0), (3, 2, 0)", &[]),
+        ("insert into s2 values (2, 2)", &[]),
+        ("select * from s1 order by 1", &["1,1,77", "2,11,77", "3,2,0"]),
+        ("select fs(1), fs(1::bigint)", &["101,1"]),
+        ("insert into s2 values (4, 2) on conflict ((fs(a) + a)) do nothing", &["!42P10"]),
+        ("insert into s2 values (4, 2) on conflict ((fs(a::bigint) + a)) do nothing", &[]),
+        ("insert into s2 values (5, 2) on conflict ((fs(a::bigint) + a)) do update set id = 50 returning id", &["50"]),
+        ("drop function fs(bigint)", &["!2BP01"]),
+        ("create trigger tn before insert on s1 for each row when (fs(new.a) = 105) execute function trg()", &[]),
+        ("insert into s1 values (4, 5, 0), (5, 6, 0) returning id, v", &["4,77", "5,0"]),
+        ("create table s3(id int primary key, a int, g int generated always as (fs(a)) stored, check (fs(a) > 100))", &[]),
+        ("create unique index s3u on s3(fs(a::bigint), a)", &[]),
+        ("insert into s3 values (1, 1) returning g", &["101"]),
+        ("insert into s3 values (2, 1) on conflict (fs(a), a) do nothing", &["!42P10"]),
+        ("insert into s3 values (2, 1) on conflict (fs(a::bigint), a) do nothing", &[]),
+        ("insert into s3 values (2, 1) on conflict (fs(a::bigint), a) do update set id = 9 returning id", &["9"]),
+        ("create table s4(id int primary key, a int)", &[]),
+        ("create unique index s4u on s4(fs(a), a)", &[]),
+        ("create index s4n on s4(fs(a))", &[]),
+        ("insert into s4 values (1, 1)", &[]),
+        ("insert into s4 values (2, 1) on conflict (fs(a), a) do nothing", &[]),
+        ("insert into s4 values (2, 1) on conflict (fs(a::bigint), a) do nothing", &["!42P10"]),
+        ("create unique index s4v on s4(fs(a::bigint), a)", &[]),
+        ("insert into s4 values (2, 1) on conflict (fs(a), a) do update set id = 5 returning id", &["5"]),
+        ("insert into s4 values (2, 1) on conflict (fs(a::bigint), a) do update set id = 6 returning id", &["6"]),
+        ("drop trigger tn on s1", &[]),
+        ("drop table s3", &[]),
+        ("drop function fs(int)", &["!2BP01"]),
+        ("drop table s4", &[]),
+        ("drop function fs(int)", &[]),
+        ("drop function fs(bigint)", &["!2BP01"]),
+    ])
+    .await;
+}

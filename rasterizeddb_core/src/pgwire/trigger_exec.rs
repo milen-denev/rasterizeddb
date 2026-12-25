@@ -7041,6 +7041,7 @@ where
                 let when = database.schema_view(&trigger.table).map(|v| when_with_offsets(&trigger.when, &v.schema().fields));
                 trigger.when = when.unwrap_or(trigger.when);
             }
+            Box::pin(triggers::keep_calls(database, &mut trigger, None, tx)).await;
             if let Err(e) = triggers::store(database, &trigger, exists, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }

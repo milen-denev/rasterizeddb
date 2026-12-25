@@ -614,6 +614,8 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
         (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
         (crate::core::rql::views::VIEW_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
         (crate::core::rql::policies::POLICY_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::triggers::TRIGGER_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::declared_indexes::DECL_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
         ("_schema_DEF", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
         ("_schema_GEN", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
         ("_schema_CHK", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
@@ -731,7 +733,7 @@ mod tests {
             std::fs::write(at.join("__rdb_partitions.db"), setting).unwrap();
         }
         std::fs::write(without.join("__rdb_views.db"), r#"c{"every":null,"distinct":[{"value":"v"}]}"#).unwrap();
-        for (at, file) in [("c", "__rdb_views.db"), ("d", "__rdb_policy.db"), ("e", "t_schema_CHK.db")] {
+        for (at, file) in [("c", "__rdb_views.db"), ("d", "__rdb_policy.db"), ("f", "__rdb_index_decl.db"), ("e", "t_schema_CHK.db")] {
             let at = dir.path().join(at);
             std::fs::create_dir_all(&at).unwrap();
             std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
@@ -740,7 +742,7 @@ mod tests {
         fence_restored_directory(dir.path()).unwrap();
         assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
         assert_eq!(flags(&without), Ok(vec![ROLLUP_DISTINCT_V1.to_string()]));
-        for at in ["c", "d", "e"] {
+        for at in ["c", "d", "e", "f"] {
             assert_eq!(flags(&dir.path().join(at)), Ok(vec![NAMED_CALLS_V1.to_string()]), "{at}");
         }
         assert_eq!(check(&with), Ok(()));

@@ -17340,7 +17340,22 @@ where
     };
     // A function's arguments given by name, or left out, in their places.
     let named_calls;
-    let ordered = if crate::core::rql::functions::may_complete_calls(database, stmt) {
+    let told_target;
+    let completes = crate::core::rql::functions::may_complete_calls(database, stmt);
+    // `ON CONFLICT (f(a))`, before its call is put in as a value's is.
+    let stmt = match completes {
+        true => match Box::pin(crate::core::rql::expression_key::told_conflict_target(database, stmt, state.current_tx())).await {
+            Ok(None) => stmt,
+            Ok(Some(text)) => {
+                crate::core::rql::prepared::note_rewritten();
+                told_target = text;
+                told_target.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+        false => stmt,
+    };
+    let ordered = if completes {
         Box::pin(crate::core::rql::functions::named_calls(database, stmt, state.current_tx())).await
     } else {
         Ok(None)

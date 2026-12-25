@@ -20,6 +20,7 @@ use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::mvcc::transaction::TxId;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::overloads;
 
 pub const DECL_TABLE: &str = "__rdb_index_decl";
 
@@ -364,6 +365,47 @@ async fn delete(database: &Arc<Database>, d: &Declared, tx: Option<TxId>) -> Res
     run(database, &sql, tx).await.map(|_| ())
 }
 
+/// `d` with the calls in it kept as those of the functions they mean now;
+/// with `of`, those of that name among these functions. `None` where that
+/// changes nothing.
+async fn with_calls_kept(
+    database: &Arc<Database>,
+    d: &Declared,
+    of: Option<(&str, &[super::functions::Routine])>,
+    tx: Option<TxId>,
+) -> Option<Declared> {
+    let from = super::views::quote_ident(&d.table);
+    let items = overloads::kept_over(database, &d.items, &from, of, tx).await;
+    let predicate = match &d.predicate {
+        Some(predicate) => overloads::kept_over(database, predicate, &from, of, tx).await,
+        None => None,
+    };
+    if items.is_none() && predicate.is_none() {
+        return None;
+    }
+    let mut kept = d.clone();
+    kept.items = items.unwrap_or(kept.items);
+    kept.predicate = predicate.or(kept.predicate);
+    Some(kept)
+}
+
+/// Keeps the calls of `name` in every declared index as those of the one of
+/// `found` they mean: another function of the name is about to be made.
+pub(crate) async fn pin(database: &Arc<Database>, name: &str, found: &[super::functions::Routine], tx: Option<TxId>) -> Result<(), String> {
+    for d in try_load_kept(database, tx).await? {
+        if let Some(kept) = with_calls_kept(database, &d, Some((name, found)), tx).await {
+            may_keep(database, &kept)?;
+            replace(database, &d, &kept, tx).await?;
+        }
+    }
+    Ok(())
+}
+
+fn may_keep(database: &Database, d: &Declared) -> Result<(), String> {
+    database.may_keep_calls(&d.items)?;
+    d.predicate.as_deref().map_or(Ok(()), |predicate| database.may_keep_calls(predicate))
+}
+
 /// Writes `new` over `old`.
 async fn replace(database: &Arc<Database>, old: &Declared, new: &Declared, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
@@ -466,6 +508,9 @@ pub(crate) async fn rename(database: &Arc<Database>, d: &Declared, to: &str, tx:
     if stored_table(database, to).is_some() || name_taken(database, to, tx).await {
         return Err(("42P07", format!("relation \"{}\" already exists", crate::core::sql_scan::shown_spaces(to))));
     }
+    // (`d` is as it is shown.)
+    let kept = try_load_kept(database, tx).await.map_err(|e| ("XX000", e))?;
+    let d = kept.iter().find(|k| k.name == d.name && k.table == d.table).unwrap_or(d);
     let renamed = Declared { name: to.to_string(), ..d.clone() };
     replace(database, d, &renamed, tx).await.map_err(|e| ("XX000", e))
 }
@@ -497,6 +542,21 @@ pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
 
 /// [`load`], saying when they could not be read.
 pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
+    let mut found = try_load_kept(database, tx).await?;
+    for d in &mut found {
+        if d.items.contains(overloads::OF) {
+            d.items = overloads::uncoded(&d.items).into_owned();
+        }
+        if d.predicate.as_deref().is_some_and(|p| p.contains(overloads::OF)) {
+            d.predicate = d.predicate.as_deref().map(|p| overloads::uncoded(p).into_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// [`try_load`], each call of one function of several by the name it is kept
+/// under (`overloads`).
+pub(crate) async fn try_load_kept(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
     let mut found = all(database, tx).await?;
     found.retain(|d| !d.is_gone(database));
     Ok(found)
@@ -637,6 +697,10 @@ pub async fn store(database: &Arc<Database>, declared: &Declared, tx: Option<TxI
         return Err(("42P07", format!("relation \"{name}\" already exists")));
     }
     let internal = |e: String| ("XX000", e);
+    let of_the_table = Declared { table: table.clone(), ..declared.clone() };
+    let kept = Box::pin(with_calls_kept(database, &of_the_table, None, tx)).await;
+    let declared = kept.as_ref().unwrap_or(declared);
+    may_keep(database, declared).map_err(internal)?;
     if !database.has_table(DECL_TABLE) {
         crate::core::rql::user_types::there_now(database, DECL_TABLE, run(database, DECL_TABLE_DDL, None).await).map_err(internal)?;
     }

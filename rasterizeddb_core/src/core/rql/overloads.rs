@@ -812,6 +812,38 @@ pub(crate) async fn pinned(
     Ok((now != text).then_some(now))
 }
 
+/// `text`, what a trigger or an index keeps, with each call that the types it
+/// is given tell apart as that of the function it means now; `from` is what
+/// its columns are read of. With `of`, the calls of that name among those
+/// functions alone, each one ([`pinned`]). `None` where there is none; a call
+/// that cannot be told stays as it is written.
+pub(crate) async fn kept_over(
+    database: &Arc<Database>,
+    text: &str,
+    from: &str,
+    of: Option<(&str, &[Routine])>,
+    tx: Option<TxId>,
+) -> Option<String> {
+    let calls = functions::outermost_calls(text, &|name: &str| match of {
+        Some((own, _)) => name == own,
+        None => database.functions.holds(name),
+    });
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for call in calls {
+        let (head, tail) = ("SELECT (", format!(") FROM {from}"));
+        let query = format!("{head}{}{tail}", &text[call.span.clone()]);
+        let told = match of {
+            Some((name, found)) => Box::pin(pinned(database, &query, name, found, tx)).await,
+            None => Box::pin(functions::told_calls(database, &query, tx)).await,
+        };
+        let Ok(Some(told)) = told else { continue };
+        if let Some(told) = told.strip_prefix(head).and_then(|t| t.strip_suffix(tail.as_str())) {
+            edits.push((call.span, told.to_string()));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(text, edits))
+}
+
 /// Whether `text`, a query that calls the name of `routine`, calls that one:
 /// yes where it cannot be told.
 pub(crate) async fn is_called(database: &Arc<Database>, text: &str, routine: &Routine, tx: Option<TxId>) -> bool {
