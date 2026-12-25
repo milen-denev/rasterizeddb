@@ -210,3 +210,24 @@ async fn a_function_of_a_with_is_called_for_each_row() {
     ])
     .await;
 }
+
+/// The statements of a `BEGIN ATOMIC` body are no statements of the client's:
+/// its `END` left there ended the block it was sent in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_begins_atomic_is_one_statement() {
+    use super::split_statements;
+    let one = "create function f(a int) returns int begin atomic select case when a > 1 then a + 1 else 0 end; select a; END";
+    assert_eq!(split_statements(&format!("begin; {one}; select 1")), ["begin", one, "select 1"]);
+    assert_eq!(split_statements("select atomic from t; begin; select 2; end"), ["select atomic from t", "begin", "select 2", "end"]);
+    assert_eq!(split_statements("select 1 /* a /* ; */ ; */; select 2"), ["select 1 /* a /* ; */ ; */", "select 2"]);
+    agree(&[
+        ("begin", &[]),
+        ("create function ba(a int) returns int language sql begin atomic select case when a > 1 then a + 1 else 0 end; end", &[]),
+        ("create function bt(a int) returns table(x int) language sql begin atomic select 1; select a; end", &[]),
+        ("select ba(4), ba(1)", &["5,0"]),
+        ("select * from bt(3)", &["3"]),
+        ("rollback", &[]),
+        ("select ba(4)", &["!42883"]),
+    ])
+    .await;
+}
