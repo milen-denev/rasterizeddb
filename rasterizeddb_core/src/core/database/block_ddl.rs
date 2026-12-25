@@ -475,8 +475,19 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
                     .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));
             let mut existing = vec![(name, if leaves { FileSet::All } else { FileSet::Whole })];
-            if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
+            // A conversion, or a change of the partitions: rows move. (Not a
+            // column called `partition`.)
+            let moves = up.contains(" PARTITION ")
+                && up.split_whitespace().nth(i + 1).is_some_and(|w| ["PARTITION", "ATTACH", "DETACH", "SPLIT", "MERGE"].contains(&w));
+            if up.contains(" RENAME TO ") || moves {
                 return None;
+            }
+            // Taken, and nothing done: no copy is made for it.
+            if up.contains(" SET TABLESPACE") {
+                use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+                if parse_alter_table_actions(sql).is_ok_and(|all| all.iter().all(|a| matches!(a.action, AlterAction::NoOp { .. }))) {
+                    return Some((Vec::new(), Vec::new()));
+                }
             }
             // A foreign key's referenced table holds its side of the key.
             for (n, w) in words.iter().enumerate() {
@@ -558,6 +569,33 @@ pub(crate) fn found_done_by_name(database: &Database, sql: &str) -> bool {
             AlterAction::DropColumn { cascade: false, .. } => view.schema().generated.iter().all(|g| g.is_deleted),
             _ => false,
         }
+}
+
+/// The table that `sql` converts to a partitioned one, when that is what it
+/// is already, by the same key: the conversion was made before. (How many
+/// partitions is each node's own.)
+pub(crate) fn stands_converted(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::partition::reshape::{parse_partition_by, parse_partition_index};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let asked = parse_partition_by(sql).or_else(|| parse_partition_index(sql))?.ok()?;
+    let key = database.partitioned_table(&asked.table)?.key_columns().ok()?;
+    let same = key.len() == asked.key.len() && key.iter().zip(&asked.key).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    same.then_some(asked.table)
+}
+
+/// Whether `sql`, a schema change made before the conversion of `table` in
+/// its transaction, is one of that table: the conversion put it beyond any
+/// undo ([`Database::block_ddl_table_moved`]). So is the drop of an index
+/// that is not here, which no longer says whose it was.
+pub(crate) fn stays_with_conversion(database: &Database, sql: &str, table: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    targets(database, sql).is_some_and(|(existing, _)| match existing.as_slice() {
+        [] => crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DROP"),
+        some => some.iter().any(|(changed, _)| changed.eq_ignore_ascii_case(table)),
+    })
 }
 
 /// Of `sql`, for which [`Database::block_ddl_prepare`] kept nothing: whether
@@ -2047,9 +2085,25 @@ mod tests {
             assert_eq!(existing.into_iter().map(|(t, _)| t).collect::<Vec<_>>(), ["t"], "{sql}");
             assert!(created.is_empty());
         }
-        for sql in ["ALTER TABLE t RENAME TO u", "ALTER TABLE t MERGE PARTITION a"] {
+        for sql in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t MERGE PARTITION a",
+            "ALTER TABLE t PARTITION BY HASH (id)",
+            "ALTER TABLE ONLY t ATTACH PARTITION a DEFAULT",
+            "ALTER TABLE \"t\" DETACH PARTITION a",
+        ] {
             assert!(targets(&db, sql).is_none(), "{sql}");
         }
+        // A column of the name, and what is done beside a tablespace: each was
+        // made at once, and stayed when its block was rolled back.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN partition INT",
+            "ALTER TABLE t ADD PRIMARY KEY ( partition )",
+            "ALTER TABLE t ADD COLUMN c INT, SET TABLESPACE pg_default",
+        ] {
+            assert_eq!(targets(&db, sql).map(|(existing, _)| existing.len()), Some(1), "{sql}");
+        }
+        assert!(targets(&db, "ALTER TABLE t SET TABLESPACE pg_default").is_some_and(|(e, c)| e.is_empty() && c.is_empty()));
         assert_eq!(emptied_quotes("é 'a' \"b\" $1 $$c$$ d", false), "é '' \"b\" $1 '' d");
     }
 

@@ -513,16 +513,21 @@ Room for this: a change that rewrites a table's rows on a peer takes a copy of
 the table for as long as the record runs. A transaction of nothing but one
 `ADD COLUMN`, `DROP COLUMN` or named `CREATE UNIQUE INDEX` takes none.
 
-Those, `SET TABLESPACE`, an `ALTER TABLE` with the word `PARTITION` in it, the
-conversions between a plain and a partitioned table, and the drop of a table
-that this node could not open are made at once. A mark that one was started is
-written ahead of it. Until the record is applied, such a change that fails
-because its work is already there (the column exists, the table is already
-gone) is taken as done, where this node made it in a try before, or may have
-made it before it was restarted. Any other failure of the kind is a conflict,
+Those, the conversion of a plain table to a partitioned one, and the drop of a
+table that this node could not open are made at once. A mark that one was
+started is written ahead of it. Until the record is applied, such a change that
+fails because its work is already there (the column exists, the table is
+already gone, or is partitioned by the key the conversion names) is taken as
+done, where this node made it in a try before, or may have made it before it
+was restarted. So are the changes of a table that stand before its conversion
+in the record, which nothing can undo once the table is converted. Any other failure of the kind is a conflict,
 at every delivery, wherever the statement stands in its transaction. (A mark
 that a 1.2.9 node left is read as that release meant it: all that the
 transaction had made stayed. 1.2.9 does not read a mark of 1.2.10.)
+
+`ATTACH PARTITION` and `DETACH PARTITION` are not sent as such: the changes and
+catalogue rows they are made of are, and are undone with their record. `SET
+TABLESPACE` changes nothing.
 
 A `DROP TABLE` in a block is sent where it stands in the block, with the rest
 of it, so a block may drop a table and make another of its name.
