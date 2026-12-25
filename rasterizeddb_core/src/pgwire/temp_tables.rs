@@ -348,6 +348,8 @@ where
     match ran {
         Ok(tag) => {
             state.temp_tables.retain(|t| t.real != real);
+            // (What was said of one of the name before is not of this one.)
+            database.views.temporary.forget_table(database, &real, state.current_tx());
             state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit, view: false });
             let tag = if tag.starts_with("SELECT") { tag } else { "CREATE TABLE".to_string() };
             send_command_complete(stream, &tag).await?;
@@ -426,6 +428,7 @@ pub(super) fn follow_rename(database: &Database, state: &mut SessionState, ddl: 
         return;
     }
     let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit, view: was.view };
+    database.views.temporary.rename_table(database, name, to, state.current_tx());
     state.temp_tables.push(renamed);
 }
 
@@ -573,7 +576,7 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
     let ddl = match first.as_str() {
         "DROP" | "ALTER" => matches!(second.as_str(), "TABLE" | "VIEW"),
         "CREATE" => matches!(second.as_str(), "INDEX" | "UNIQUE"),
-        "COMMENT" | "GRANT" | "REVOKE" => temps.iter().any(|t| t.view),
+        "COMMENT" | "GRANT" | "REVOKE" => true,
         "TRUNCATE" => true,
         _ => false,
     };

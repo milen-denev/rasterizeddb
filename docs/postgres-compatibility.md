@@ -2412,7 +2412,9 @@ source) all run now and are no longer gaps. What is still missing:
   - A `SECURITY DEFINER` function does not read a temporary view of its caller
     (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
     it. Name the permanent relation with its schema in the function.
-  - A temporary table cannot be granted or commented on (`0A000`).
+  - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
+    and `CREATE TEMP SEQUENCE` are refused (`0A000`). A `SERIAL` or an
+    identity column of a temporary table works.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

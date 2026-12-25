@@ -124,3 +124,40 @@ async fn a_recursive_view_reads_itself_in_its_query_alone() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comment_is_on_what_it_names() {
+    let on = |name: &str| format!("A select objsubid, description from pg_description where objoid = '{name}'::regclass order by 1");
+    let (of_v, of_t) = (on("v"), on("tt"));
+    in_order(&[""], &[
+        ("A create table t (a int, b int)", ""),
+        ("A create view v as select a, b from t", ""),
+        ("A create materialized view mv as select a from t", ""),
+        ("A comment on table v is 'x'", "!42809 \"v\" is not a table"),
+        ("A comment on view t is 'x'", "!42809 \"t\" is not a view"),
+        ("A comment on view mv is 'x'", "!42809 \"mv\" is not a view"),
+        ("A comment on table nosuch is 'x'", "!42P01"),
+        ("A comment on column v.nosuch is 'x'", "!42703 column \"nosuch\" of relation \"v\" does not exist"),
+        ("A comment on view v is 'the view'", ""),
+        ("A comment on column v.b is 'second'", ""),
+        (&of_v, "0|the view / 2|second"),
+        ("A select col_description('v'::regclass, 2)", "second"),
+        ("A alter view v rename column b to c", ""),
+        (&of_v, "0|the view / 2|second"),
+        // Those on a temporary table go with it.
+        ("A create temp table tt (a int, b int)", ""),
+        ("A comment on table tt is 'mine'", ""),
+        ("A comment on column tt.b is 'b of it'", ""),
+        ("A comment on column tt.z is 'b of it'", "!42703 column \"z\" of relation \"tt\" does not exist"),
+        (&of_t, "0|mine / 2|b of it"),
+        ("A begin", ""),
+        ("A comment on table tt is null", ""),
+        (&of_t, "2|b of it"),
+        ("A rollback", ""),
+        (&of_t, "0|mine / 2|b of it"),
+        ("A drop table tt", ""),
+        ("A create temp table tt (a int, b int)", ""),
+        (&of_t, ""),
+    ])
+    .await;
+}

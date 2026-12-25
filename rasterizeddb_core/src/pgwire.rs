@@ -24575,8 +24575,26 @@ where
             }
         };
         if let Some(database) = state.catalog.get(&state.database_name) {
+            use crate::core::rql::comments;
+            if let Some((code, message)) = Box::pin(comments::of_another_kind(&database, s, &comment, state.current_tx())).await {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+            let named = match &comment.target {
+                comments::Target::Relation(name) | comments::Target::Column { table: name, .. } => Some(name),
+                _ => None,
+            };
+            if named.is_some_and(|name| state.temp_tables.iter().any(|t| !t.view && t.real == *name)) {
+                temp_views::make_room(&database, state);
+                if let Err((code, message)) = comments::of_a_temporary_table(&database, &comment, state.current_tx()) {
+                    fail_statement(state, stream, code, &message).await?;
+                    return Ok(true);
+                }
+                send_command_complete(stream, "COMMENT").await?;
+                return Ok(true);
+            }
             let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-            let store = Box::pin(crate::core::rql::comments::store(&database, &comment, state.current_tx()));
+            let store = Box::pin(comments::store(&database, &comment, state.current_tx()));
             if let Err((code, message)) = crate::core::cancel::reading_as(reader, store).await {
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
