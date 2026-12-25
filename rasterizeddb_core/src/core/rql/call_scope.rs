@@ -146,7 +146,7 @@ pub(crate) struct Taken {
 /// Set-returning functions of one column, which goes by the item's alias.
 const ONE_COLUMN: &[&str] = &[
     "generate_series", "unnest", "regexp_split_to_table", "string_to_table", "generate_subscripts", "json_object_keys",
-    "jsonb_object_keys",
+    "jsonb_object_keys", "regexp_matches", "jsonb_path_query",
 ];
 
 /// Those whose columns' names are known.
@@ -284,8 +284,10 @@ impl<'a> Text<'a> {
         self.after_dot(i) || self.before(i, 1, &["AS"]) || (self.before(i, 1, &["DISTINCT"]) && self.before(i, 2, &["IS", "NOT"]))
     }
 
-    /// The names a query written from `from` to `to` gives its columns.
-    fn outputs(&self, mut from: usize, mut to: usize) -> Outputs {
+    /// The names a query written from `from` to `to` gives its columns;
+    /// `star` are those of the `*` at a token, or of the relation that goes by
+    /// a label before it.
+    fn outputs(&self, mut from: usize, mut to: usize, star: &dyn Fn(usize, Option<&str>) -> Outputs) -> Outputs {
         // `((SELECT …))`.
         while self.punct(from, '(') && self.close[from] < to {
             to = self.close[from];
@@ -320,7 +322,7 @@ impl<'a> Text<'a> {
                 || (self.any(i, &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR"])
                     && begins_clause(&self.toks, i));
             if ends || self.punct(i, ',') {
-                self.output(start, i.min(to), &mut out);
+                self.output(start, i.min(to), &mut out, star);
                 start = i + 1;
             }
             if ends {
@@ -332,7 +334,7 @@ impl<'a> Text<'a> {
 
     /// Adds the column the select-list item from `from` to `to` makes, by its
     /// name where that is certain.
-    fn output(&self, mut from: usize, to: usize, out: &mut Outputs) {
+    fn output(&self, mut from: usize, to: usize, out: &mut Outputs, star: &dyn Fn(usize, Option<&str>) -> Outputs) {
         if self.any(from, &["DISTINCT", "ALL"]) {
             from += 1;
             if self.any(from, &["ON"]) && self.punct(from + 1, '(') {
@@ -344,7 +346,15 @@ impl<'a> Text<'a> {
         }
         let last = to - 1;
         if self.punct(last, '*') {
-            out.more = true;
+            // `*`, `t.*`; of anything else (`(f(1)).*`) nothing is known.
+            let label = if last > from + 1 && self.punct(last - 1, '.') { self.word(last - 2) } else { None };
+            let all = match last == from || label.is_some() {
+                true => star(last, label.as_deref()),
+                false => Outputs::unknown(),
+            };
+            out.names.extend(all.names);
+            out.maybe.extend(all.maybe);
+            out.more |= all.more;
             return;
         }
         if last > from && self.any(last - 1, &["AS"]) {
@@ -406,6 +416,24 @@ impl Reader<'_, '_> {
     fn mark(&mut self, range: Range<usize>) {
         let end = range.end.min(self.names.len());
         self.names[range.start.min(end)..end].fill(true);
+    }
+
+    /// What a `*` at the token `at`, of a query already read, stands for.
+    /// Said to be short where it is of several relations: a join may make
+    /// one column of two.
+    fn star(&self, at: usize, label: Option<&str>) -> Outputs {
+        let of: Vec<&Item> = self
+            .items
+            .iter()
+            .filter(|item| item.visible.contains(&at) && label.is_none_or(|label| item.label.eq_ignore_ascii_case(label)))
+            .collect();
+        let mut out = Outputs { more: of.len() != 1, ..Outputs::default() };
+        for item in of {
+            out.names.extend(item.outputs.names.iter().cloned());
+            out.maybe.extend(item.outputs.maybe.iter().cloned());
+            out.more |= item.outputs.more || item.opaque;
+        }
+        out
     }
 
     /// Reads the queries written from `lo` to `hi`, the text or what a
@@ -560,7 +588,7 @@ impl Reader<'_, '_> {
             let alias = alias_at(&text.toks, close + 1).filter(|&at| at < hi);
             if opens_a_query(text.toks.get(inner)) && (inner == i + 1 || alias.is_some()) {
                 self.query(i + 1, close);
-                let outputs = text.outputs(i + 1, close);
+                let outputs = text.outputs(i + 1, close, &|at, label| self.star(at, label));
                 let n = self.items.len();
                 let past = self.add(String::new(), outputs, false, i..close + 1, alias, None, hi, own);
                 self.items[n].lateral = lateral;
@@ -667,7 +695,7 @@ impl Reader<'_, '_> {
             at += 1;
         }
         let mut outputs = match text.punct(at, '(') {
-            true => text.outputs(at + 1, text.close[at]),
+            true => text.outputs(at + 1, text.close[at], &|at, label| self.star(at, label)),
             false => Outputs::unknown(),
         };
         outputs.listed(listed);
@@ -904,6 +932,10 @@ impl<'a> Scope<'a> {
         if t.any(i, &["TRUE", "FALSE", "NULL", "DEFAULT"]) {
             return true;
         }
+        // `LIMIT ALL`.
+        if t.any(i, &["ALL"]) && i > first && t.any(i - 1, &["LIMIT"]) {
+            return true;
+        }
         let ends = i + 1 >= t.toks.len() || matches!(t.toks[i + 1], Tok::Punct(',' | ')' | ']' | '|' | '=' | '<' | '>' | '/' | '%' | ':'));
         if t.any(i, RESERVED) {
             if !due {
@@ -911,7 +943,9 @@ impl<'a> Scope<'a> {
             }
             // `NOT LIKE`, `IS NOT DISTINCT FROM`, `OVER (ORDER BY …)`.
             let after_not = t.before(i, 1, &["NOT"]) && t.any(i, &["LIKE", "ILIKE", "BETWEEN", "SIMILAR", "IN", "DISTINCT"]);
-            let clause = (t.any(i, &["ORDER", "GROUP"]) && t.any(i + 1, &["BY"])) || (t.any(i, &["FROM"]) && t.before(i, 1, &["DISTINCT"]));
+            let clause = (t.any(i, &["ORDER", "GROUP"]) && t.any(i + 1, &["BY"]))
+                || (t.any(i, &["FROM"]) && t.before(i, 1, &["DISTINCT"]))
+                || (t.any(i, &["WHEN"]) && i > first && t.any(i - 1, &["CASE"]) && !t.any(i + 1, &["WHEN"]));
             return clause || (!ends && (after_not || t.any(i, PREFIX)));
         }
         let next = |words: &[&str]| t.any(i + 1, words);
@@ -937,7 +971,7 @@ impl<'a> Scope<'a> {
             || (t.any(i, &["NULLS"]) && !due && next(&["FIRST", "LAST"]))
             || (t.any(i, &["FIRST", "LAST"]) && prev(&["NULLS"]))
             || (t.any(i, &["FIRST", "NEXT"]) && prev(&["FETCH"]))
-            || (t.any(i, &["ROW", "ROWS"]) && !due && next(&["ONLY", "WITH"]))
+            || (t.any(i, &["ROW", "ROWS"]) && !due && self.clause_of(i).is_some_and(|at| at > first && t.any(at, &["OFFSET", "FETCH"])))
             || (t.any(i, &["TIES"]) && prev(&["WITH", "EXCLUDE"]))
             || (t.any(i, &["PARTITION"]) && next(&["BY"]) && (!due || (i > first && t.punct(i - 1, '('))))
             || (t.any(i, &["BY"]) && prev(&["PARTITION", "ORDER", "GROUP"]))
@@ -953,6 +987,12 @@ impl<'a> Scope<'a> {
             || (t.any(i, &["RECURSIVE", "ORDINALITY"]) && prev(&["WITH"]))
             || (t.any(i, &["UNKNOWN", "JSON", "DOCUMENT", "NORMALIZED"]) && (prev(&["IS"]) || (prev(&["NOT"]) && i > first + 1 && t.any(i - 2, &["IS"]))))
             || (t.any(i, &["VALUE", "SCALAR", "OBJECT"]) && prev(&["JSON"]))
+            // `JSON_VALUE(a, '$.b' RETURNING int NULL ON EMPTY)`.
+            || (t.within[i] > first + 1
+                && t.word(t.within[i] - 2).is_some_and(|called| called.starts_with("json_"))
+                && (prev(&["RETURNING"])
+                    || (t.any(i, &["EMPTY", "ERROR"]) && prev(&["ON"]))
+                    || (t.any(i, &["ERROR"]) && !due && next(&["ON"]) && !prev(&["DEFAULT"]))))
             // `FOR UPDATE OF m`, `OVER w`, `WINDOW w AS (…)`: a name.
             || (prev(&["OF"]) && i > first + 1 && self.locks(i - 2, first))
             || (prev(&["OVER"]) && i > first + 1 && t.punct(i - 2, ')'))
@@ -1430,7 +1470,11 @@ mod tests {
         let cases: &[(&str, &[&str], &[&str], bool)] = &[
             ("(SELECT 1 AS secret) q(a)", &["a"], &[], false),
             ("(SELECT 1 AS secret, 2 AS b) q(a)", &["a", "b"], &[], false),
-            ("(SELECT *, id AS b FROM mine) q(a)", &["a"], &[], true),
+            ("(SELECT *, id AS b FROM mine) q(a)", &["a", "v", "b"], &[], false),
+            ("(SELECT m.* FROM mine m, other) q", &["id", "v"], &[], false),
+            ("(SELECT * FROM mine, other) q", &["id", "v", "id", "w"], &[], true),
+            ("(SELECT * FROM (SELECT * FROM mine) r) q", &["id", "v"], &[], false),
+            ("(SELECT * FROM untold) q", &[], &[], true),
             ("mine q(a)", &["a", "v"], &[], false),
             ("(VALUES (1, 2)) q(a)", &["a", "column2"], &[], false),
             ("(SELECT DISTINCT ON (v) id, m.v, id x, max(id), id::text FROM mine m) q", &["id", "v", "x", "max", "id"], &[], false),
@@ -1479,6 +1523,10 @@ mod tests {
             "(SELECT count(*) FILTER (WHERE v > 'a') FROM mine)",
             "(SELECT rank() OVER (PARTITION BY v ORDER BY v DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM mine LIMIT 1)",
             "(SELECT v label FROM mine FETCH FIRST 1 ROW ONLY)",
+            "(SELECT v FROM mine ORDER BY v OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY)",
+            "(SELECT v FROM mine OFFSET 1 ROWS)",
+            "(SELECT max(v) FROM mine LIMIT ALL)",
+            "JSON_VALUE('{}', '$.a' RETURNING int NULL ON EMPTY ERROR ON ERROR)",
         ] {
             let got = bound(&format!("SELECT f({arg})"), BODY).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
             assert_eq!(got.args, [arg]);
