@@ -845,7 +845,11 @@ PostgreSQL.
   table one with `=`.
 - `DEFERRABLE` and `INITIALLY DEFERRED` are accepted, and the constraint is checked
   at once. `INCLUDE (…)`, `WITH (…)` and `USING INDEX TABLESPACE` are accepted and
-  not shown again.
+  not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
+  (`0A000`), as in PostgreSQL.
+- An expression (`lower(name) WITH =`) is kept in a hidden stored column, as a unique
+  index's is ([indexes.md](indexes.md)). `DROP CONSTRAINT` leaves that column, which
+  the same expression's next constraint or index reuses.
 - On a partitioned table every partition key column has to be among the columns
   `WITH =`. A column-only table takes no exclusion constraint (`0A000`).
 - `pg_constraint` (`contype` `x`), `pg_index`, `pg_get_constraintdef`, `\d` and
