@@ -4493,6 +4493,10 @@ mod tests {
             spelled("SELECT * FROM a, LATERAL generate_series(1, a.v) g").as_deref(),
             Some("SELECT a.*, g.* FROM a, LATERAL generate_series(1, a.v) g")
         );
+        assert_eq!(
+            spelled("SELECT * FROM a, unnest(a.v) WITH ORDINALITY k (x, n)").as_deref(),
+            Some("SELECT a.*, k.* FROM a, unnest(a.v) WITH ORDINALITY k (x, n)")
+        );
         assert_eq!(spelled("SELECT * FROM a JOIN b USING (id), LATERAL (SELECT a.v) l"), None);
         assert_eq!(spelled("SELECT count(*), a.* FROM a, LATERAL (SELECT a.v) l"), None);
     }

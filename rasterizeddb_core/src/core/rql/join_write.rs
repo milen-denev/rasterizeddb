@@ -93,7 +93,10 @@ pub(crate) fn source_relations(clause: &str) -> Vec<SourceRelation> {
             (None, None, past_parens(&toks, i))
         } else if let Some((name, start, next)) = relation_span_at(&toks, i) {
             if toks.get(next) == Some(&Tok::Punct('(')) {
-                (None, Some(start..next), past_parens(&toks, next))
+                // (`WITH ORDINALITY` is the call's, before its alias.)
+                let end = past_parens(&toks, next);
+                let numbered = toks.get(end).is_some_and(|t| is_kw(t, "WITH")) && toks.get(end + 1).is_some_and(|t| is_kw(t, "ORDINALITY"));
+                (None, Some(start..next), if numbered { end + 2 } else { end })
             } else {
                 (Some(name), Some(start..next), next)
             }
@@ -625,6 +628,10 @@ mod tests {
                 table("u", "u"),
                 table("w", "w")
             ]
+        );
+        assert_eq!(
+            labels("s r, unnest(r.a, r.b) WITH ORDINALITY k (x, y, n), unnest(r.a) WITH ORDINALITY"),
+            [table("s", "r"), (None, "k".to_string()), (None, "unnest".to_string())]
         );
         let renamed: Vec<bool> = source_relations("s x (a, b), t, u AS y").iter().map(|s| s.renamed).collect();
         assert_eq!(renamed, [true, false, false]);
