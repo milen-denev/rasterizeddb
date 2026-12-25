@@ -2877,6 +2877,30 @@ async fn index_holders(database: &Arc<Database>, rows: &[AclRow], me: &str, name
     held
 }
 
+/// The refusal of a `CREATE INDEX` or a `DROP INDEX` by a role that does not
+/// own the table, asked before a block locks the table for it; [`check`]
+/// asks again as the statement runs. `None` for any other statement.
+pub(super) async fn index_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    if state.view_internal || state.partition_internal || state.principal.may_administer() {
+        return None;
+    }
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    let words = ddl_words(stmt);
+    let word = |i: usize| words.get(i).map(String::as_str).unwrap_or("");
+    if !matches!((word(0), word(1)), ("CREATE" | "DROP", "INDEX")) && !matches!((word(0), word(1), word(2)), ("CREATE", "UNIQUE", "INDEX")) {
+        return None;
+    }
+    let tx = state.current_tx();
+    let me = state.principal.name.as_str();
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    // A temporary table is the session's own.
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    object_ddl_refusal(database, &rows_with_own(&rows, me, &own), me, stmt, tx).await
+}
+
 /// Ownership of the objects that are not relations, and of what is built on
 /// a table (roles plan R1):
 /// - `CREATE INDEX … ON t` and `DROP INDEX`: the table's owner;

@@ -698,6 +698,53 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
     }
 }
 
+/// A block locks the table of an index it makes or drops ahead of the
+/// statement: its owner's to ask for, as the statement is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocks_index_is_asked_about_before_its_table_is_locked() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO worker",
+        "CREATE TABLE theirs (id INT PRIMARY KEY, n INT)",
+        "CREATE INDEX theirs_n ON theirs (n)",
+        "GRANT SELECT ON theirs TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let mut holder = session(&db);
+    ok(&db, &mut holder, "BEGIN").await;
+    ok(&db, &mut holder, "LOCK TABLE theirs IN ACCESS SHARE MODE").await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "SET lock_timeout = 2000").await;
+    for sql in [
+        "CREATE INDEX theirs_m ON theirs (n)",
+        "CREATE UNIQUE INDEX theirs_u ON theirs (n)",
+        "DROP INDEX theirs_n",
+        "DROP INDEX IF EXISTS theirs_n",
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // Its own table's indexes, and a temporary table's, are its to change.
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE mine (id INT PRIMARY KEY, n INT)",
+        "CREATE INDEX mine_n ON mine (n)",
+        "DROP INDEX mine_n",
+        "CREATE TEMP TABLE passing (id INT PRIMARY KEY, n INT)",
+        "CREATE INDEX passing_n ON passing (n)",
+        "DROP INDEX passing_n",
+        "COMMIT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut holder, "ROLLBACK").await;
+}
+
 /// A statement is described by its text and by what its role may read: the
 /// same whatever rows a table it may not read holds, or policies keep from
 /// it.

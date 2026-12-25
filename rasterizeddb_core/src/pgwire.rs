@@ -17668,6 +17668,11 @@ where
     if !state.view_internal && Box::pin(catalog_guards(database, state, stream, stmt)).await? {
         return Ok(Deferral::Answered);
     }
+    // An index's too: the block locks its table next (`block_ddl_prepare`).
+    if let Some((code, message)) = Box::pin(privilege_statements::index_refusal(database, state, stmt)).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(Deferral::Answered);
+    }
     let drops = match deferred_drops(database, root, stmt) {
         None => return Ok(Deferral::NoDrop),
         Some(Ok(drops)) => drops,
