@@ -544,6 +544,34 @@ fn without_queries(list: &str) -> String {
     out
 }
 
+/// Which of `items`, those of the `FROM` list `toks[from]`, may have no row
+/// under the condition `toks[condition]` (`nullable_locks`).
+fn left_empty(
+    database: &Database,
+    (toks, spans): (&[Tok<'_>], &[Range<usize>]),
+    items: &[Item],
+    from: Range<usize>,
+    condition: Range<usize>,
+    is_cte: &dyn Fn(&str) -> bool,
+) -> Option<std::collections::BTreeSet<usize>> {
+    let columns = |item: &Item| -> Option<Vec<String>> {
+        let Source::Relation(name) = &item.source else { return None };
+        if is_cte(name) {
+            return None;
+        }
+        Some(crate::core::rql::wire_types::table(database, name)?.into_iter().map(|(name, _)| name).collect())
+    };
+    let rels: Vec<nullable_locks::Rel> = items
+        .iter()
+        .map(|item| nullable_locks::Rel {
+            label: item.label.clone(),
+            at: spans.partition_point(|s| s.start < item.span.start),
+            columns: columns(item),
+        })
+        .collect();
+    nullable_locks::without_rows(toks, &rels, from, condition, &|name| database.functions.may_hold(name))
+}
+
 /// PostgreSQL's refusal of a locking clause, anywhere in `stmt`, whose `OF`
 /// names what its query's `FROM` does not have, or that is over what has no
 /// rows to lock. The names were not looked at: every row was locked, or none.
@@ -606,22 +634,8 @@ pub(super) fn named(database: &Database, stmt: &str) -> Option<Failure> {
                 let rest = lock_set::find_at_depth(&toks, end..at, |i| ["ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|w| is(i, w))).unwrap_or(at);
                 let condition = if is(end, "WHERE") && end < rest { end + 1..rest } else { rest..rest };
                 let ctes = lock_set::cte_items(&toks);
-                let columns = |item: &Item| match &item.source {
-                    Source::Relation(name) if lock_set::cte_at(&ctes, name, from).is_none() => {
-                        crate::core::rql::wire_types::table(database, name).map(|columns| columns.into_iter().map(|(name, _)| name).collect())
-                    }
-                    _ => None,
-                };
-                let rels: Vec<nullable_locks::Rel> = found
-                    .iter()
-                    .map(|item| nullable_locks::Rel {
-                        label: item.label.clone(),
-                        at: spans.partition_point(|s| s.start < item.span.start),
-                        columns: columns(item),
-                    })
-                    .collect();
-                let made = |name: &str| database.functions.may_hold(name);
-                let empty = nullable_locks::without_rows(&toks, &rels, from + 1..end, condition, &made);
+                let is_cte = |name: &str| lock_set::cte_at(&ctes, name, from).is_some();
+                let empty = left_empty(database, (&toks, &spans), &found, from + 1..end, condition, &is_cte);
                 if found.iter().enumerate().any(|(n, item)| locked(&item) && empty.as_ref().is_none_or(|empty| empty.contains(&n))) {
                     return Some(("0A000".into(), format!("{clause} cannot be applied to the nullable side of an outer join")));
                 }
@@ -1383,7 +1397,16 @@ async fn export_one(
     let mut of_view = in_view;
     let mut from = String::new();
     let mut copied = parts.from.start;
-    for item in &parts.items {
+    let empty = match clauses {
+        None if parts.items.iter().any(|item| item.nullable) => {
+            let (toks, spans) = lock_set::tokens_spanned(text);
+            let within = |r: &Range<usize>| spans.partition_point(|s| s.start < r.start)..spans.partition_point(|s| s.start < r.end);
+            let is_cte = |name: &str| ctes.contains(&name.to_ascii_lowercase());
+            left_empty(locks.database, (&toks, &spans), &parts.items, within(&parts.from), within(&parts.condition), &is_cte)
+        }
+        _ => None,
+    };
+    for (n, item) in parts.items.iter().enumerate() {
         if let Some(clauses) = clauses {
             let Some(lock) = LockingClause::lock_of(clauses, &item.label) else { continue };
             locks.lock = lock;
@@ -1392,7 +1415,7 @@ async fn export_one(
             continue;
         }
         // (Of the statement's own [`named`] was asked.)
-        if item.nullable && clauses.is_none() {
+        if item.nullable && clauses.is_none() && empty.as_ref().is_none_or(|empty| empty.contains(&n)) {
             let clause = locks.lock.clause;
             return Err(("0A000".into(), format!("{clause} cannot be applied to the nullable side of an outer join")));
         }

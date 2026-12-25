@@ -444,6 +444,7 @@ async fn an_outer_joins_nullable_side_is_locked_where_its_rows_are_there() {
         "select rt.id from rt left join ru using (id) where rid=1 for update",
         "select rt.id from rt left join (select * from ru) u on rt.id=u.id where u.w=5 for update",
         "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 for share of ru nowait",
+        "select id from (select rt.id from rt left join ru on rt.id=ru.id where ru.w=5) d for update",
         "select rt.id from rt left join ru on rt.id=ru.id where not ru.w=5 for update",
         "select rt.id from rt left join ru on rt.id=ru.id where ru.w=ru.g for update",
         "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 or ru.g=1 for update",
