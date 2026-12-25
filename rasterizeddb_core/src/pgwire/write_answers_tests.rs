@@ -1300,3 +1300,43 @@ async fn a_value_is_refused_before_the_partition_is_looked_for() {
     ok(&db, &mut s, "INSERT INTO rp SELECT 1.7, 2.5").await;
     assert_eq!(cells(&db, &mut s, "SELECT id, a, t FROM rp ORDER BY id").await, ["2,3,NULL", "5,2,true", "15,2,true"]);
 }
+
+/// The rows a `MERGE` updates and deletes by a key are written some to a
+/// statement, each with its own values and as its columns hold them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_writes_its_rows_together() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (t, key) in [("mi", "INT"), ("mu", "UUID")] {
+        let id = |of: &str| match key {
+            "UUID" => format!("lpad(({of})::text, 32, '0')::uuid"),
+            _ => format!("({of})::int"),
+        };
+        for sql in [
+            format!("CREATE TABLE {t} (id {key} PRIMARY KEY, no INT, n NUMERIC, c CHAR(3), q INT UNIQUE, z TEXT DEFAULT 'none')"),
+            format!("INSERT INTO {t} SELECT {}, g, g, 'a', g, 'was' FROM generate_series(1, 700) g", id("g")),
+            format!("CREATE TABLE {t}_s (id {key} PRIMARY KEY, v INT, w NUMERIC, c TEXT)"),
+            format!("INSERT INTO {t}_s SELECT {}, g, g + 0.50, CASE WHEN g % 2 = 0 THEN 'b' END FROM generate_series(101, 800) g", id("g")),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        let of = format!("FROM {t}");
+        ok(&db, &mut s, &format!(
+            "MERGE INTO {t} t USING {t}_s s ON t.id = s.id WHEN MATCHED AND s.v > 600 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET n = t.n + s.w, c = s.c, z = DEFAULT \
+             WHEN NOT MATCHED THEN INSERT (id, no, z) VALUES (s.id, s.v, 'new')"
+        )).await;
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT z, count(*), sum(n), count(c), min(no), max(no) {of} GROUP BY z ORDER BY z")).await,
+            ["new,100,NULL,0,701,800", "none,500,350750.00,250,101,600", "was,100,5050,100,1,100"],
+            "{t}"
+        );
+        assert_eq!(cells(&db, &mut s, &format!("SELECT n, c {of} WHERE no IN (102, 103) ORDER BY no")).await, ["204.50,b  ", "206.50,NULL"]);
+        // A unique value goes from one row to another; a call is each row's.
+        ok(&db, &mut s, &format!("MERGE INTO {t} t USING {t}_s s ON t.id = s.id AND t.no <= 600 WHEN MATCHED THEN UPDATE SET q = 5000 - s.v, n = random()")).await;
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT count(DISTINCT q), count(DISTINCT n) > 400 {of} WHERE no BETWEEN 101 AND 600")).await,
+            ["500,t"]
+        );
+    }
+}
