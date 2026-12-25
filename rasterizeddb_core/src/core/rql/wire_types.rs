@@ -61,8 +61,8 @@ const REGROLE: i32 = 4096;
 const REGCONFIG: i32 = 3734;
 const REGDICTIONARY: i32 = 3769;
 const REGCOLLATION: i32 = 4191;
-const BPCHAR: i32 = 1042;
-const VARCHAR: i32 = 1043;
+pub(crate) const BPCHAR: i32 = 1042;
+pub(crate) const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
 
 /// The array types that matter here, each with its element's.
@@ -344,7 +344,12 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
 /// The name of `ty`, a type of the catalogues, for a column that has only a
 /// cast's (an array's is its elements').
 pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
-    match oid(ty) {
+    cast_name_of(oid(ty))
+}
+
+/// The same of the type with the oid `id`.
+pub(crate) fn cast_name_of(id: i32) -> Option<&'static str> {
+    match id {
         OID => Some("oid"),
         XID => Some("xid"),
         CID => Some("cid"),
@@ -623,6 +628,11 @@ fn concatenates(a: i32, b: i32) -> bool {
 fn becomes(from: i32, to: i32) -> bool {
     const NUMBERS: &[i32] = &[INT2, INT4, INT8, NUMERIC, 700, 701];
     const TIMES: &[i32] = &[1082, 1114, 1184];
+    // A `time` becomes an `interval`, of another category, and a `timetz`, and
+    // neither of them another.
+    if let (1083 | 1266, _) | (_, 1083 | 1266) = (from, to) {
+        return from == to || (from == 1083 && matches!(to, 1266 | 1186));
+    }
     let widens = |order: &[i32]| match (order.iter().position(|t| *t == from), order.iter().position(|t| *t == to)) {
         (Some(from), Some(to)) => Some(from <= to),
         _ => None,
@@ -638,6 +648,8 @@ fn becomes(from: i32, to: i32) -> bool {
 pub(crate) fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usize) -> &'static str) -> Option<user_types::Refusal> {
     let array = |ty: usize| ty & ARRAY != 0;
     let kind = |ty: usize| if array(ty) { Some('A') } else { category(oid(ty)) };
+    // Times in an array's list, which nothing else judges.
+    let times = |ty: usize| what == "ARRAY" && matches!(kind(ty), Some('D' | 'T'));
     let implicit = |from: usize, to: usize| array(from) == array(to) && becomes(oid(from & !ARRAY), oid(to & !ARRAY));
     let mut chosen = UNKNOWN;
     for ty in types {
@@ -651,13 +663,13 @@ pub(crate) fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usiz
         } else if kind(chosen) != kind(ty) {
             let of_ours = [chosen, ty].into_iter().any(|ty| matches!(kind(ty), Some('A' | 'E')));
             let message = format!("{what} types {} and {} cannot be matched", shown(chosen)?, shown(ty)?);
-            return of_ours.then_some(("42804", message));
+            return (of_ours || times(chosen) && times(ty)).then_some(("42804", message));
         } else if implicit(chosen, ty) && !implicit(ty, chosen) {
             chosen = ty;
         }
     }
     let left = types.iter().position(|ty| ty.is_some_and(|ty| ty != UNKNOWN && !implicit(bare(ty), chosen)))?;
-    if !matches!(kind(chosen), Some('A' | 'E')) {
+    if !matches!(kind(chosen), Some('A' | 'E')) && !types.iter().all(|ty| ty.is_some_and(|ty| ty == UNKNOWN || times(bare(ty)))) {
         return None;
     }
     let message = format!("{what}{} could not convert type {} to {}", place(left), shown(bare(types[left]?))?, shown(chosen)?);
@@ -769,6 +781,19 @@ fn as_declared(database: &Database, name: &str) -> Option<Columns> {
     Some(columns)
 }
 
+/// PostgreSQL's words for a value of type `from` assigned to `column`, of type
+/// `to`, where `to` is an enum or an array of one: no other type becomes it.
+/// (The rest is `rql::assignment`'s, which has no name for a client's types.)
+pub(crate) fn no_assignment(column: &str, to: Option<usize>, from: Option<usize>) -> Option<user_types::Refusal> {
+    let (to, from) = (bare(to?), bare(from?));
+    if to == UNKNOWN || from == UNKNOWN || to == from || enum_name(oid(to & !ARRAY)).is_none() {
+        return None;
+    }
+    // (Where the engine may have another type under it, it is not said.)
+    category(oid(from & !ARRAY))?;
+    Some(("42804", format!("column \"{column}\" is of type {} but expression is of type {}", shown(to)?, shown(from)?)))
+}
+
 /// The cheap test before [`refusal`]: a word that makes such a value, or the
 /// name of a column that holds one.
 fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -786,8 +811,11 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     {
         return false;
     }
-    // The rows of an `INSERT` compare nothing.
-    if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
+    // The rows of an `INSERT` compare nothing, and assign an enum what it does
+    // not take only where a type is written.
+    let insert = crate::core::sql_scan::starts_with_keyword(head, "INSERT");
+    let typed = !database.types.is_empty() && (sql.contains(['[', ':']) || has("cast"));
+    if insert && !typed && !has("select") && !has("conflict") {
         return false;
     }
     if (sql.contains('[') && (has("array") || sql.contains("[]"))) || has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
@@ -806,7 +834,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
             let schema = relation.schema();
-            let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| has(&column));
+            let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| insert || has(&column));
             schema.fields.iter().any(|f| {
                 if combined && !f.is_deleted && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_)) {
                     return true;
@@ -1508,6 +1536,12 @@ mod tests {
             ("SELECT CASE WHEN true THEN ma ELSE ta END FROM t", "42846 CASE/WHEN could not convert type mood[] to text[]"),
             ("SELECT coalesce(ia, i) FROM t", "42804 COALESCE types integer[] and integer cannot be matched"),
             ("VALUES (ARRAY[1]), (ARRAY['a'])", "42846 VALUES could not convert type text[] to integer[]"),
+            ("SELECT ARRAY['10:00'::time, '1 hour'::interval] FROM t", "42804 ARRAY types time without time zone and interval cannot be matched"),
+            ("UPDATE t SET i = 1, m = n WHERE i = 2", "42804 column \"m\" is of type mood but expression is of type text"),
+            ("UPDATE t SET ma = '{ok}'::text[]", "42804 column \"ma\" is of type mood[] but expression is of type text[]"),
+            ("INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING", "42804 column \"m\" is of type mood but expression is of type text"),
+            ("INSERT INTO t (m, n) SELECT w, n FROM t", "42804 column \"m\" is of type mood but expression is of type weight"),
+            ("INSERT INTO t (n) VALUES ('a') ON CONFLICT (n) DO UPDATE SET ma = excluded.ta", "42804 column \"ma\" is of type mood[] but expression is of type text[]"),
         ] {
             assert_eq!(refused(sql).as_deref(), Some(expected), "{sql}");
         }
@@ -1521,7 +1555,9 @@ mod tests {
             "SELECT CASE m WHEN 'ok' THEN ma ELSE '{}' END FROM t",
             // What the engine keeps as an array of text.
             "SELECT ra = ta, ra = ARRAY['[1,2)'::int4range] FROM t",
-            "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING",
+            "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b'::text, 'sad') ON CONFLICT DO NOTHING",
+            "INSERT INTO t (m, n, ma) SELECT 'ok', m, ma FROM t",
+            "UPDATE t SET m = 'ok'::mood, ma[1] = 'ok', n = m, ma = NULL WHERE n = 'a'::text",
             "UPDATE t SET ia = '{1}', m = 'ok' WHERE ia = '{2}'",
         ] {
             assert_eq!(refused(sql), None, "{sql}");

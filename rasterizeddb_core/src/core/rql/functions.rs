@@ -963,6 +963,37 @@ pub(crate) fn cast_as(routine: &Routine, value: &str, ty: &str) -> Result<String
     through(&routine.types, value, ty, 0)
 }
 
+/// `value`, what a run of `routine` returned as text, as its type `ty`. No
+/// pass reads the casts of the text it is put in any more: a `regclass` and
+/// its kin are the name they are shown as.
+pub(crate) fn returned_as(routine: &Routine, value: &str, ty: &str) -> Result<String, Refusal> {
+    match object_identifier(routine, ty) {
+        Some("regconfig") => Ok(format!("CAST(({value}) AS text)")),
+        Some(name) => Ok(format!("__{name}_name(CAST(({value}) AS text))")),
+        None => cast_as(routine, value, ty),
+    }
+}
+
+/// `ty`, a type `routine` is declared with, where it is `regclass` or one of
+/// its kin.
+pub(crate) fn object_identifier(routine: &Routine, ty: &str) -> Option<&'static str> {
+    const TYPES: &[&str] = &[
+        "regclass",
+        "regtype",
+        "regproc",
+        "regprocedure",
+        "regoper",
+        "regoperator",
+        "regrole",
+        "regnamespace",
+        "regcollation",
+        "regdictionary",
+        "regconfig",
+    ];
+    let base = base_type(&routine.types, ty).trim().trim_start_matches("pg_catalog.").to_ascii_lowercase();
+    TYPES.iter().find(|name| **name == base).copied()
+}
+
 /// Makes the table the routines are kept in, when there is none yet.
 pub(crate) async fn ensure_catalogue(database: &Arc<Database>) -> Result<(), String> {
     if !database.has_table(FUNCTION_TABLE) {
@@ -1553,7 +1584,11 @@ impl RunCall {
                 Some(Some(value)) => crate::auth::quote(value),
                 _ => "NULL".to_string(),
             };
-            let value = if ty == "void" { "NULL".to_string() } else { cast_as(&self.routine, &value, ty)? };
+            let value = match json {
+                _ if ty == "void" => "NULL".to_string(),
+                Some(_) => returned_as(&self.routine, &value, ty)?,
+                None => cast_as(&self.routine, &value, ty)?,
+            };
             list.push(format!("{value} AS {}", quote_ident(name)));
         }
         if self.ordinality {

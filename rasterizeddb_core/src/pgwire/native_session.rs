@@ -1298,7 +1298,7 @@ impl NativeSession {
         }
         // A locking clause that names what its FROM does not have: refused
         // there, and ignored by the engine.
-        if super::view_locks::named(stmt).is_some() {
+        if super::view_locks::named(database, stmt).is_some() {
             return true;
         }
         // One of a table without a key, which is locked as a whole there.

@@ -511,9 +511,7 @@ async fn a_field_of_a_row() {
                 "5|5|1; 9|9|9; SELECT 2",
             ),
             ("SELECT (s).b, (s).i FROM (SELECT s FROM (VALUES (1, 'x'), (2.5, NULL)) s(i, b)) q ORDER BY 2", "x|1; NULL|2.5; SELECT 2"),
-            // (PostgreSQL answers 2 and 2.5: refused here, not read as the first
-            // part has it.)
-            ("SELECT (s).b FROM (SELECT s FROM (VALUES (1, 2) UNION ALL VALUES (2, 2.5)) s(i, b)) q", "0A000…"),
+            ("SELECT (s).b FROM (SELECT s FROM (VALUES (1, 2) UNION ALL VALUES (2, 2.5)) s(i, b)) q ORDER BY 1", "2; 2.5; SELECT 2"),
         ],
     )
     .await;

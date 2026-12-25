@@ -1288,6 +1288,76 @@ pub(crate) fn fields_read(query: &str, database: &Database) -> Vec<(String, Vec<
         .collect()
 }
 
+/// `sql` with each comparison of an element of an `array_agg` of a text under
+/// a nondeterministic collation, `(array_agg(n))[1] = 'b'`, made of keys: the
+/// array itself says no collation.
+pub(crate) fn elements_compared(sql: &str, database: &Database) -> Option<String> {
+    const CALL: &str = "array_agg";
+    if !contains_ignore_ascii_case(sql, CALL.as_bytes()) || !sql.contains('[') {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    let mut from = 0usize;
+    for _ in 0..MOST {
+        let bytes = text.as_bytes();
+        while from < bytes.len() && !(starts_with_keyword(&text[from..], CALL) && (from == 0 || !is_identifier_byte(bytes[from - 1]))) {
+            from = match skip_quoted(bytes, from) {
+                Some(end) => end.max(from + 1),
+                None => from + 1,
+            };
+            while !text.is_char_boundary(from) {
+                from += 1;
+            }
+        }
+        if from >= text.len() {
+            break;
+        }
+        let at = from;
+        from += CALL.len();
+        if let Some((span, strength)) = collated_element(&text, at, database)
+            && strength.function().is_some_and(|function| !in_a_call(&text, span.start, function))
+            && let Some(next) = on_keys(&text, span, strength, &|_| false)
+        {
+            // (Read again from where it moved to, inside its key.)
+            text = next;
+            changed = true;
+        }
+    }
+    changed.then_some(text)
+}
+
+/// Where the element of the `array_agg` at `at` is written, and its collation.
+fn collated_element(sql: &str, at: usize, database: &Database) -> Option<(Range<usize>, Strength)> {
+    let open = sql[at..].find('(').map(|n| at + n)?;
+    let close = matching_close(sql, open)?;
+    let around = sql[..at].trim_end().strip_suffix('(')?.len();
+    let past_call = super::lexer_query::trailing_filter(sql, close + 1).map_or(close + 1, |(_, past)| past);
+    let rest = sql[past_call..].trim_start().strip_prefix(')')?.trim_start();
+    let index = rest.strip_prefix('[')?;
+    let end = sql.len() - index.len() + index.find([']', '['])?;
+    if sql.as_bytes()[end] != b']' {
+        return None;
+    }
+    let inner = sql[open + 1..close].trim();
+    let leading = super::lexer_query::leading_word;
+    let inner = leading(inner, "DISTINCT").or_else(|| leading(inner, "ALL")).unwrap_or(inner);
+    let (argument, _, _) = super::aggregate::split_call_arguments(inner).ok()?;
+    let mut query = sql;
+    let mut before = around;
+    while let Some(open) = enclosing(sql, before) {
+        let within = &sql[open + 1..matching_close(sql, open)?];
+        if ["SELECT", "WITH"].iter().any(|w| starts_with_keyword(within.trim_start(), w)) {
+            query = within;
+            break;
+        }
+        before = open;
+    }
+    let read = fields_read(query, database);
+    let relations: Vec<(&str, &[SchemaField])> = read.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+    Some((around..end + 1, super::join::strength_over(argument, &relations)?))
+}
+
 /// The columns `query` gives, each with its nondeterministic collation; empty
 /// when none has one, or they are not known.
 fn output_columns(query: &str, known: &[(String, Option<Vec<SchemaField>>)], database: &Database) -> Vec<(String, Option<Strength>)> {
@@ -1738,7 +1808,8 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
         || after.starts_with([',', ';'])
         || named
         || ["FROM", "WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| starts_with_keyword(after, w));
-    if !ends || !(before.ends_with(',') || is_one_of(word_before(sql, span.start).1, &["SELECT", "DISTINCT"])) {
+    let first = is_one_of(word_before(sql, span.start).1, &["SELECT", "DISTINCT"]) || distinct_keys_end(query) == Some(before.len());
+    if !ends || !(before.ends_with(',') || first) {
         return None;
     }
     let value = &sql[span.clone()];
@@ -1754,6 +1825,13 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
 /// Whether `query` is a `SELECT DISTINCT ON (…)`.
 fn is_distinct_on(query: &str) -> bool {
     find_keyword(query, "DISTINCT", 0).is_some_and(|at| past(query, at + "DISTINCT".len(), "ON").is_some())
+}
+
+/// Where the parentheses after the `DISTINCT ON` of `query` end.
+fn distinct_keys_end(query: &str) -> Option<usize> {
+    let on = past(query, find_keyword(query, "DISTINCT", 0)? + "DISTINCT".len(), "ON")?;
+    let open = on + query[on..].find('(').filter(|at| query[on..on + at].trim().is_empty())?;
+    Some(matching_close(query, open)? + 1)
 }
 
 /// The place in the list of the query `sql`, a `SELECT DISTINCT`, of the item
@@ -1954,6 +2032,10 @@ mod tests {
             (
                 "SELECT DISTINCT ON (t COLLATE rdb_ci) id FROM p ORDER BY t COLLATE rdb_ci, id",
                 "SELECT DISTINCT ON (__rdb_ci_key(t)) id FROM p ORDER BY __rdb_ci_key(t), id",
+            ),
+            (
+                "SELECT DISTINCT ON (t COLLATE rdb_ci) t COLLATE rdb_ci, id FROM p ORDER BY t COLLATE rdb_ci, id",
+                "SELECT DISTINCT ON (__rdb_ci_key(t)) __rdb_ci_text(t) AS t, id FROM p ORDER BY __rdb_ci_key(t), id",
             ),
             ("SELECT max(t COLLATE rdb_ci) OVER () FROM p", "SELECT max(__rdb_ci_text(t)) OVER () FROM p"),
             (

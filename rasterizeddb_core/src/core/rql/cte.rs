@@ -550,6 +550,16 @@ pub(crate) fn constant_body(body: &str) -> Option<Vec<ConstantColumn>> {
     Some(columns)
 }
 
+/// What PostgreSQL calls a column with no name of its own, which a relation
+/// here numbers (`rql::item_names`).
+pub(crate) fn unnumbered(name: &str) -> &str {
+    const UNNAMED: &str = "?column?";
+    match name.strip_prefix(UNNAMED) {
+        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => UNNAMED,
+        _ => name,
+    }
+}
+
 /// The output names of a `SELECT` that is about to be materialised.
 ///
 /// Each item's own name, as PostgreSQL gives it. A list holding a `*` has
@@ -3603,15 +3613,13 @@ fn declared_types_among(
 /// trailing spaces kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '`
 /// for `'ab'`).
 pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
-    columns_of_characters(query, database, true)
+    characters_told(query, database).into_iter().map(|told| told.is_some_and(|(padded, _)| padded)).collect()
 }
 
-/// Whether each output column of `query`, by position, is a `character(n)`.
-pub(crate) fn character_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
-    columns_of_characters(query, database, false)
-}
-
-fn columns_of_characters(query: &str, database: &Arc<Database>, varying: bool) -> Vec<bool> {
+/// [`blank_padded_columns`], and beside each whether it is a `character(n)`
+/// itself; `None` for a column whose type is not told here (a join's, a
+/// view's, a derived table's).
+pub(crate) fn characters_told(query: &str, database: &Arc<Database>) -> Vec<Option<(bool, bool)>> {
     use crate::core::rql::type_modifier::TextTypmod;
     let Some(list) = select_list_of(query) else {
         return Vec::new();
@@ -3639,15 +3647,12 @@ fn columns_of_characters(query: &str, database: &Arc<Database>, varying: bool) -
         .into_iter()
         .enumerate()
         .map(|(at, f)| match f {
-            Some(f) => {
-                f.db_type == DbType::STRING
-                    && match f.text_typmod() {
-                        Some(TextTypmod::Bpchar(_)) => true,
-                        Some(TextTypmod::Varchar(_)) => varying,
-                        _ => false,
-                    }
-            }
-            None => written.get(at).is_some_and(Option::is_some),
+            Some(f) => Some(match f.text_typmod() {
+                Some(TextTypmod::Bpchar(_)) if f.db_type == DbType::STRING => (true, true),
+                Some(TextTypmod::Varchar(_)) if f.db_type == DbType::STRING => (true, false),
+                _ => (false, false),
+            }),
+            None => written.get(at).copied().flatten().map(|_| (true, true)),
         })
         .collect()
 }
@@ -4624,6 +4629,13 @@ async fn build_table_as(
     if statement.columns.len() > labels.len() {
         return Err("too many column names were specified".to_string());
     }
+    // A length or a precision that the query's text says a value has
+    // (`x::numeric(5,1)`), which its rows do not.
+    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
+    let lengths = match told {
+        Some(told) => told,
+        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
+    };
     // The statement's list names the leading columns; the rest keep theirs.
     // (A stand-in for a name's capitals is the query's alone, `case_marks`.)
     let names: Vec<std::borrow::Cow<'_, str>> = labels
@@ -4631,7 +4643,32 @@ async fn build_table_as(
         .enumerate()
         .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
-    let names: Vec<&str> = names.iter().map(|n| &**n).collect();
+    let mut names: Vec<&str> = names.iter().map(|n| &**n).collect();
+    // `5::oid` is `oid`, which the engine names after its own type. A column's
+    // own name, and an alias, stand: `SELECT relname AS text`.
+    let items = select_list_of(query).map(|list| crate::core::rql::lexer_ct::split_definitions(without_set_quantifier(list))).unwrap_or_default();
+    let of_a_cast = |index: usize| {
+        items.len() == labels.len() && items.get(index).is_some_and(|item| {
+            let item = item.trim();
+            split_alias(item).1.is_none() && implicit_alias(item).is_none() && bare_column(item).is_none() && !item.ends_with(".*")
+        })
+    };
+    for (index, name) in names.iter_mut().enumerate().skip(statement.columns.len()) {
+        if matches!(*name, "int8" | "varchar" | "text")
+            && of_a_cast(index)
+            && let Some(own) = lengths.get(index).copied().flatten().and_then(|(oid, _)| crate::core::rql::wire_types::cast_name_of(oid))
+        {
+            *name = own;
+        }
+    }
+    // (A statement's own relation keeps the numbers.)
+    let table = statement.name.trim_start_matches('"');
+    if !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX) {
+        for name in names.iter_mut().skip(statement.columns.len()) {
+            *name = unnumbered(*name);
+        }
+    }
+    let names = names;
     for (index, name) in names.iter().enumerate() {
         if names[..index].contains(name) {
             return Err(format!("column \"{name}\" specified more than once"));
@@ -4663,16 +4700,18 @@ async fn build_table_as(
             return Err(format!("column \"{name}\" has pseudo-type record{rest}"));
         }
     }
+    // (A name is a text to the engine, so a column of `regclass` with no value
+    // in it was made one of texts. One with values has the oids.)
+    let valueless: Vec<bool> =
+        (0..labels.len()).map(|k| !telling.iter().any(|row| row.columns.get(k).is_some_and(|c| c.column_type != DbType::NULL))).collect();
     drop(telling);
-    // A length or a precision that the query's text says a value has
-    // (`x::numeric(5,1)`), which its rows do not.
-    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
-    let lengths = match told {
-        Some(told) => told,
-        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
-    };
-    for (column, length) in columns.iter_mut().zip(lengths) {
-        if let Some(sql_type) = length.and_then(|length| crate::core::rql::wire_types::with_length(&column.sql_type, length)) {
+    for ((column, length), valueless) in columns.iter_mut().zip(lengths).zip(valueless) {
+        let named = |oid: i32| u32::try_from(oid).is_ok_and(|oid| crate::core::rql::type_modifier::reg_name(oid).is_some());
+        let told = length.and_then(|length| {
+            let numbers = valueless && column.sql_type == "TEXT" && named(length.0);
+            crate::core::rql::wire_types::with_length(if numbers { "BIGINT" } else { column.sql_type.as_str() }, length)
+        });
+        if let Some(sql_type) = told {
             column.sql_type = sql_type;
         }
     }

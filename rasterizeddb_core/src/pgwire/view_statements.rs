@@ -762,13 +762,7 @@ where
     // (Two that differ only by case are told apart by stand-ins until here,
     // `rql::case_marks`.)
     let inner: Vec<String> = described.iter().map(|(n, _)| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
-    // (The second without a name is numbered on its way here.)
-    let unnumbered = |n: &String| match n.strip_prefix("?column?") {
-        Some(rest) if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && !query.contains(n.as_str()) => "?column?".to_string(),
-        _ => n.clone(),
-    };
-    let inner: Vec<String> = inner.iter().map(unnumbered).collect();
-    let mut names = inner.clone();
+    let mut names: Vec<String> = inner.iter().map(|n| crate::core::rql::cte::unnumbered(n).to_string()).collect();
     if let Some(list) = &columns {
         if list.len() > names.len() {
             return fail_statement(
@@ -797,11 +791,16 @@ where
     }
     // A column list renames positionally: an outer select over the query,
     // reading each inner column by the name it is described with, or by its
-    // place where two have one name.
+    // place where the query has a name twice (`(a, b) AS SELECT 1, 2`).
     let renamed = names != inner;
-    let definition = if renamed && inner.iter().enumerate().any(|(at, n)| inner[..at].contains(n)) {
-        let list = names.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
-        format!("SELECT * FROM ({query}) AS __v({list})")
+    let twice = inner.iter().enumerate().any(|(at, n)| {
+        let n = crate::core::rql::cte::unnumbered(n);
+        inner[..at].iter().any(|before| crate::core::rql::cte::unnumbered(before) == n)
+    });
+    let definition = if renamed && twice {
+        let listed: Vec<String> = names.iter().map(|n| views::quote_ident(n)).collect();
+        let items: Vec<String> = listed.iter().map(|n| format!("__v.{n} AS {n}")).collect();
+        format!("SELECT {} FROM ({}) AS __v ({})", items.join(", "), query, listed.join(", "))
     } else if renamed {
         let items: Vec<String> = inner
             .iter()

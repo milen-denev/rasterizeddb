@@ -566,7 +566,8 @@ const VOLATILE_CALLS: &[&str] = &[
     "inet_client_addr",
     "inet_client_port",
 ];
-// The same, spelled without parentheses.
+// The same, spelled without parentheses, or with those of a precision,
+// `current_timestamp(3)`.
 const VOLATILE_WORDS: &[&str] = &[
     "current_timestamp",
     "current_date",
@@ -587,7 +588,7 @@ const VOLATILE_WORDS: &[&str] = &[
 pub(crate) fn is_volatile(expression: &str) -> bool {
     words_of(expression).iter().any(|(w, called)| {
         if *called {
-            VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+            VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
         } else {
             VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
         }
@@ -663,7 +664,7 @@ pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), S
         }
         let volatile = words.iter().any(|(w, called)| {
             if *called {
-                VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+                VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
             } else {
                 VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
                     && !columns.iter().any(|c| c.eq_ignore_ascii_case(w))
@@ -1189,7 +1190,7 @@ mod tests {
             refused(&[entry("g1", "g1 * 2")]),
             "cannot use generated column \"g1\" in column generation expression"
         );
-        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "gen_random_uuid()::text"] {
+        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "current_timestamp (3)::text", "localtime(2)", "gen_random_uuid()::text"] {
             assert_eq!(
                 refused(&[entry("g1", volatile)]),
                 "generation expression is not immutable",

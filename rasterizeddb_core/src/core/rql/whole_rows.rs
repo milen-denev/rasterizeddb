@@ -20,7 +20,7 @@ use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, show
 use crate::core::rql::views::quote_ident;
 
 /// No enclosing parenthesis, no partner.
-const NONE: usize = usize::MAX;
+pub(super) const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Kind {
@@ -50,8 +50,8 @@ pub(super) struct Token {
 pub(crate) struct Column {
     /// What the statement calls it.
     pub(super) name: String,
-    /// Its key in the JSON object.
-    key: String,
+    /// Its key in the JSON object: what PostgreSQL calls it.
+    pub(super) key: String,
     not_null: bool,
     /// A `json` column of a columnar table, which the columnar engine answers
     /// as text: cast back, so that it is a document in the row.
@@ -74,8 +74,17 @@ impl Column {
     pub(crate) fn new(name: &str, not_null: bool) -> Self {
         // (`rql::item_names` numbers the unnamed columns of a relation.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        let key = if unnamed { "?column?" } else { name };
+        let key = if unnamed { "?column?" } else { super::repeated_names::written(name) };
         Column { name: name.to_string(), key: key.to_string(), not_null, json: false, ty: None, row: None }
+    }
+
+    /// The same column under the name `name`, or with PostgreSQL's name `key`.
+    pub(super) fn named(self, name: String) -> Self {
+        Column { name, ..self }
+    }
+
+    pub(super) fn keyed(self, key: &str) -> Self {
+        Column { key: key.to_string(), ..self }
     }
 
     /// The column of `relation`, a name as a statement writes it.
@@ -97,7 +106,7 @@ pub(super) struct Relation {
     pub(super) own: Option<Vec<String>>,
     /// Its first token, and the parenthesis of a derived table.
     pub(super) start: usize,
-    open: usize,
+    pub(super) open: usize,
     lateral: bool,
     pub(super) function: bool,
     /// On the side of an outer join that may have no row.
@@ -130,7 +139,7 @@ pub(super) struct Text<'a> {
     pub t: Vec<Token>,
 }
 
-const CLAUSES: &[&str] = &[
+pub(super) const CLAUSES: &[&str] = &[
     "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
     "INTO",
 ];
@@ -440,7 +449,7 @@ impl<'a> Reader<'a> {
 
     /// The `WITH` queries of the query in `lo..hi`, and where its main
     /// statement starts.
-    fn with_queries(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+    pub(super) fn with_queries(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
         let (mut with, main) = self.main(lo, hi)?;
         // `INSERT INTO t WITH … SELECT`.
         if self.is(main, "INSERT")
@@ -495,13 +504,12 @@ impl<'a> Reader<'a> {
 
     fn query_columns_now(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
         let main = if self.is(lo, "MERGE") { lo } else { self.main(lo, hi)?.1 };
-        // The branches of a set operation agree on a type that no one of them
-        // tells.
+        // The branches of a set operation agree on a type.
         let of_one = self.find(main, hi, &["UNION", "INTERSECT", "EXCEPT"]).is_none();
         if self.paren(main) {
             let mut columns = self.query_columns(main + 1, self.t[main].mate)?;
             if !of_one {
-                columns.iter_mut().for_each(|c| c.ty = None);
+                self.agree(&mut columns, (lo, main, hi));
             }
             return Some(columns);
         }
@@ -510,9 +518,13 @@ impl<'a> Reader<'a> {
                 return None;
             }
             let width = self.split(main + 2, self.t[main + 1].mate).len();
-            let types = if self.fields && of_one { self.values_types(main + 1, width) } else { vec![None; width] };
+            let types = if self.fields { self.values_types(main + 1, width) } else { vec![None; width] };
             let column = |(n, ty): (usize, Option<String>)| Column { ty, ..Column::new(&format!("column{}", n + 1), false) };
-            return Some(types.into_iter().enumerate().map(column).collect());
+            let mut columns: Vec<Column> = types.into_iter().enumerate().map(column).collect();
+            if !of_one {
+                self.agree(&mut columns, (lo, main, hi));
+            }
+            return Some(columns);
         }
         let (from, to) = if self.is(main, "SELECT") {
             let from = self.after_quantifier(main + 1);
@@ -564,7 +576,7 @@ impl<'a> Reader<'a> {
                 }
                 Some(name) => {
                     let (ty, row) = match self.fields {
-                        true => self.item_type(l, h, &relations, of_one),
+                        true => self.item_type(l, h, &relations),
                         false => (None, None),
                     };
                     out.push(Column { ty, row, ..Column::new(&name, false) });
@@ -577,7 +589,76 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        if !of_one {
+            self.agree(&mut out, (lo, main, hi));
+        }
         Some(out)
+    }
+
+    /// The types of `columns`, those of the first part of the set operation at
+    /// `main` in the query `lo..hi`, as its parts agree on them: of numbers the
+    /// widest, and none where they do not tell. Those of a recursive query are
+    /// its first part's, and so are the fields of a row written out, as in
+    /// PostgreSQL, which stops at a row of others.
+    fn agree(&self, columns: &mut [Column], (lo, main, hi): (usize, usize, usize)) {
+        if !self.fields {
+            return;
+        }
+        const OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+        const WIDER: [&str; 3] = ["integer", "bigint", "numeric"];
+        let wide = |ty: &str| WIDER.iter().position(|t| *t == ty);
+        let named = |ty: Option<String>| {
+            ty.map(|ty| match ty.to_ascii_lowercase().as_str() {
+                "int" | "int4" => "integer".to_string(),
+                "int8" => "bigint".to_string(),
+                _ => ty,
+            })
+        };
+        let recursive = self.reads_itself(lo, hi);
+        columns.iter_mut().for_each(|c| c.ty = named(c.ty.take()));
+        let mut next = self.find(main, hi, OPERATORS);
+        while let Some(at) = next {
+            let part = at + if self.is_any(at + 1, &["ALL", "DISTINCT"]) { 2 } else { 1 };
+            next = self.find(part, hi, OPERATORS);
+            let Some(others) = self.query_columns(part, next.unwrap_or(hi)).filter(|others| others.len() == columns.len()) else {
+                if !recursive {
+                    columns.iter_mut().for_each(|c| c.ty = None);
+                }
+                continue;
+            };
+            for (column, other) in columns.iter_mut().zip(others) {
+                let ty = named(other.ty);
+                column.ty = match (column.ty.take(), ty) {
+                    (Some(one), None) if recursive => Some(one),
+                    (Some(one), Some(ty)) if one == ty => Some(one),
+                    (Some(one), Some(ty)) => match (wide(&one), wide(&ty)) {
+                        (Some(a), Some(b)) => Some(WIDER[a.max(b)].to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (Some(row), Some(other)) = (&mut column.row, other.row) else { continue };
+                if row.table.is_some() {
+                    continue;
+                }
+                for (field, other) in row.columns.iter_mut().zip(other.columns) {
+                    if other.ty.is_some() && named(other.ty) != named(field.ty.clone()) {
+                        field.ty = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the query in `lo..hi` is one of a `WITH RECURSIVE` that names
+    /// itself.
+    fn reads_itself(&self, lo: usize, hi: usize) -> bool {
+        self.levels(lo).into_iter().any(|(l, h, _)| {
+            self.with_queries(l, h).is_some_and(|(with, _)| {
+                let own = with.iter().find(|w| w.recursive && w.lo == lo);
+                own.is_some_and(|w| (lo..hi).any(|i| self.name(i).is_some_and(|name| name == w.name)))
+            })
+        })
     }
 
     /// What the select item in `l..h` is a whole row of: a relation of its
@@ -621,16 +702,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The type of the select item in `l..h`, whose query reads `relations`,
-    /// and what it is a whole row of. `of_one`: of no set operation.
-    fn item_type(&self, l: usize, h: usize, relations: &[Relation], of_one: bool) -> (Option<String>, Option<RowOf>) {
+    /// and what it is a whole row of.
+    fn item_type(&self, l: usize, h: usize, relations: &[Relation]) -> (Option<String>, Option<RowOf>) {
         let mut row = self.row_item(l, h);
         // (A MERGE's relations are no FROM list's.)
         let end = self.item_end(l, h);
         if row.is_none() && end == l + 1 && !relations.is_empty() {
             row = self.row_of_merge(l, relations);
-        }
-        if !of_one {
-            return (None, row);
         }
         if row.is_none() {
             row = self.written_out(l, end, relations);
@@ -1081,7 +1159,7 @@ impl<'a> Reader<'a> {
         Some(Relation { alias, columns, table, own: None, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
     }
 
-    fn joins(&self, i: usize) -> bool {
+    pub(super) fn joins(&self, i: usize) -> bool {
         self.is_any(i, &["JOIN", "INNER", "CROSS", "NATURAL"]) || (self.is_any(i, &["LEFT", "RIGHT", "FULL"]) && !self.paren(i + 1))
     }
 
@@ -1127,7 +1205,7 @@ impl<'a> Reader<'a> {
 
     /// The item of a `FROM` list at `i`, put at the end of `out`; the token
     /// after it.
-    fn item(&self, i: usize, out: &mut Vec<Relation>, missing: bool) -> Option<usize> {
+    pub(super) fn item(&self, i: usize, out: &mut Vec<Relation>, missing: bool) -> Option<usize> {
         let start = i;
         let mut i = i;
         let lateral = self.is(i, "LATERAL");
@@ -1239,7 +1317,7 @@ impl<'a> Reader<'a> {
 
     /// The relation `name` stands for at token `at`. With `column_first`, not
     /// where some column there has the name, or one might.
-    fn relation(&self, name: &str, at: usize, column_first: bool) -> Option<Relation> {
+    pub(super) fn relation(&self, name: &str, at: usize, column_first: bool) -> Option<Relation> {
         let mut found = None;
         for (lo, hi, here) in self.levels(at) {
             let Some(relations) = self.relations(lo, hi, here) else { continue };
@@ -2789,6 +2867,13 @@ pub(crate) fn take_written() -> bool {
     WRITTEN.replace(false)
 }
 
+/// Says that the running rewrite wrote out a table's columns
+/// ([`take_written`]).
+pub(super) fn note_written() {
+    WRITTEN.set(true);
+    crate::core::rql::prepared::note_rewritten();
+}
+
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     REFUSED.take();
@@ -2822,8 +2907,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
         )
     };
     let out = rewrite(sql, &columns_of)?;
-    WRITTEN.set(true);
-    crate::core::rql::prepared::note_rewritten();
+    note_written();
     Some(out)
 }
 
@@ -3121,6 +3205,11 @@ mod tests {
             ("SELECT (r).f1 FROM (SELECT ROW(CAST(id AS numeric(4, 1)), 2) AS r FROM a) q", field("r", 1, "numeric(4, 1)")),
             ("SELECT (r).f2 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 2, "bigint")),
             ("SELECT (r).f1 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 1, "numeric")),
+            ("SELECT (q.r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')) q", field("q.r", 1, "integer")),
+            (
+                "WITH RECURSIVE q(r, n) AS (SELECT ROW(1, 'a'), 1 UNION ALL SELECT ROW(n + 1, 'b'), n + 1 FROM q WHERE n < 3) SELECT (r).f1 + 1 FROM q",
+                field("r", 1, "integer"),
+            ),
             ("SELECT (d).n FROM (SELECT x AS d FROM (SELECT id, 1 AS n FROM a) x) q", field("d", 2, "integer")),
             ("WITH w AS (UPDATE a SET id = 1 RETURNING ROW(id, true) AS r) SELECT (r).f2 FROM w", field("r", 2, "boolean")),
             (
@@ -3140,12 +3229,18 @@ mod tests {
             // Nothing says what these are.
             ("SELECT (r).f1 FROM (SELECT ROW(id + 1, name) AS r FROM a) q", "0A000"),
             ("SELECT (r).f1 FROM (SELECT ROW(id::int + 1, name) AS r FROM a) q", "0A000"),
+            // PostgreSQL stops at the row of another type.
+            ("SELECT (r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2.5, 'b')) q", "0A000"),
         ] {
             assert_eq!(fields(sql).1, Some(code), "{sql}");
         }
-        // The branches agree on a type that neither tells.
+        // The branches agree on a type that the first does not tell.
         let (out, _) = fields("SELECT (x).n FROM (SELECT x FROM (SELECT 1 AS n UNION ALL SELECT 2.5) x) q");
-        assert!(!out.contains("AS integer"), "{out}");
+        assert!(out.contains("AS numeric)"), "{out}");
+        let (_, refused) = fields("SELECT (x).n FROM (SELECT x FROM (SELECT 1 AS n UNION ALL SELECT id + 1 FROM a) x) q");
+        assert_eq!(refused, Some("0A000"));
+        let (out, _) = fields("WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM r WHERE i < 3) SELECT (q.r).i FROM (SELECT r FROM r) q");
+        assert!(out.contains("AS integer)"), "{out}");
     }
 
     #[test]

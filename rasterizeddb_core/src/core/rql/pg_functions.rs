@@ -554,7 +554,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
         "__RDB_T7_DIGIT" => (TickDigit, &[1]),
         "RDB_MYSQL_NUMBER" => (MysqlNumber, &[1]),
-        "RDB_REGCLASS" => (RdbRegclass, &[1]),
+        "RDB_REGCLASS" => (RdbRegclass, &[1, 2]),
         "RDB_REGTYPE" => (RdbRegtype, &[1]),
         "__RDB_T7_TEXT" => (TickText, &[2]),
         "__RDB_T7_FLOOR" => (TickFloor, &[2]),
@@ -2374,12 +2374,28 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RdbRegclass => {
             // An index's is its table's and its own (`catalog_model::index_oid`),
             // which the statement's model knows.
-            let name = reg_name(&s(0));
-            use crate::core::rql::catalog_model::{named_oid, regclass_oid};
-            int_value(named_oid(&name).unwrap_or_else(|| regclass_oid(&name)))
+            let text = s(0);
+            // (A subquery's oid is one.)
+            if let Ok(oid) = text.trim().parse::<i64>() {
+                return Ok(data(oid.to_le_bytes().to_vec(), DbType::I64));
+            }
+            let name = reg_name(&text);
+            use crate::core::rql::catalog_model::{named_oid, regclass_name, regclass_oid};
+            let oid = named_oid(&name).unwrap_or_else(|| regclass_oid(&name));
+            // Where it is shown, the statement has the catalogue at hand.
+            if args.len() == 2 && regclass_name(oid) == oid.to_string() {
+                return Err(format!("relation \"{}\" does not exist", text.trim().trim_matches('"')));
+            }
+            int_value(oid)
         }
         // `…::regtype` of a computed type name: as `format_type` prints it.
-        RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
+        RdbRegtype => {
+            let text = s(0);
+            text_value(match text.trim().parse::<i64>() {
+                Ok(oid) => crate::core::rql::catalog_model::format_type(oid, None).unwrap_or(text),
+                Err(_) => regtype_display(&reg_name(&text)),
+            })
+        }
         TickFloor => {
             let offset = int_of(&args[1], "the 100 ns offset")?;
             tick_floor(&args[0], offset).unwrap_or_else(|| args[0].clone())
@@ -3049,7 +3065,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // An array of another type converts element by element, as that
             // type's cast does (`ARRAY[1.5, 2.25]::int[]` is `{2,2}`); its
             // text read as the new type's input would refuse `1.5`. To text,
-            // only a boolean's differs from the text kept: `t` is `true`.
+            // only a boolean's differs from the text kept: `t` is `true`,
+            // and an address's: `10.0.0.1` is `10.0.0.1/32`.
             // The element type, and the modifier when the tag carries one
             // (`expr::cast_to`).
             let (tag, modifier) = match &args[1] {
@@ -3068,7 +3085,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 // the whole `if`, and only timestamps would be cast.
                 && let stamped = (!zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP))
                 && let Some(target) =
-                    tag.clone().or_else(|| (source == DbType::BOOL || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING))
+                    tag.clone().or_else(|| {
+                        (matches!(source, DbType::BOOL | DbType::INET) || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING)
+                    })
                 && source != target
                 // (A numeric's text is what is kept, `1.50`.)
                 && !(source == DbType::DECIMAL && target == DbType::STRING)
@@ -3513,8 +3532,25 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 text_value(String::from_utf8(bytes).map_err(|_| "invalid byte sequence for encoding \"UTF8\"".to_string())?)
             }
         }
+        // What a PL/pgSQL function returns is a text, of a name or an oid.
+        RegclassName | RegtypeName | RegprocName | RegprocedureName | RegoperName | RegoperatorName | RegcollationName
+        | RegdictionaryName | RegroleName | RegnamespaceName
+            if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) && s(0).parse::<u32>().is_ok() =>
+        {
+            let oid = i64::from(s(0).parse::<u32>().map_err(|e| e.to_string())?);
+            return call_inner(func, &[data(oid.to_le_bytes().to_vec(), DbType::I64)]);
+        }
         // (A `regclass` cast on the way is the name already.)
-        RegclassName | RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        RegclassName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        // Nor is a text the type's own name: `int4` is `integer`.
+        RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => {
+            let text = s(0);
+            let named = match crate::core::rql::reg_casts::type_oid(&text) {
+                0 => None,
+                oid => crate::core::rql::catalog_model::format_type(oid, None),
+            };
+            text_value(named.unwrap_or(text))
+        }
         RegclassName => text_value(crate::core::rql::catalog_model::regclass_name(int_of(&args[0], "the relation's oid")?)),
         // An oid no type has is shown as the number, as PostgreSQL shows it.
         RegtypeName => {

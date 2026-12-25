@@ -442,6 +442,8 @@ fn may_have_one(sql: &str) -> bool {
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
     let mut i = 0;
     let mut first = true;
+    // `WITH q AS (…) VALUES …`, a table made of one.
+    let mut values = false;
     while i < b.len() {
         let c = b[i];
         if matches!(c, b'\'' | b'"' | b'$' | b'-' | b'/') {
@@ -456,9 +458,10 @@ fn may_have_one(sql: &str) -> bool {
                 i += 1;
             }
             let w = &sql[start..i];
-            if first && w.eq_ignore_ascii_case("VALUES") {
+            if (first || values) && w.eq_ignore_ascii_case("VALUES") {
                 return true;
             }
+            values |= w.eq_ignore_ascii_case("WITH");
             first = false;
             // `count(DISTINCT (a, b))`, a row value counted: looked at only
             // when the words after the name say so, which every other count
@@ -529,12 +532,15 @@ fn next_edit(sql: &str, kept: &[&str], most: usize) -> Option<Edit> {
     with_ties(&t)
 }
 
-/// `VALUES (1, 'a'), (2, 'b') ORDER BY 1`, the whole statement.
+/// `VALUES (1, 'a'), (2, 'b') ORDER BY 1`, the whole statement, or all of it
+/// after its `WITH`.
 fn standalone_values(t: &Text) -> Option<Edit> {
-    if !t.is(0, "VALUES") || !t.opens(1, "(") {
+    let start = if t.is(0, "VALUES") { 0 } else { values_after_with(t.sql)? };
+    let at = (0..t.tokens.len()).find(|&i| t.tokens[i].start == start || start == 0)?;
+    if !t.is(at, "VALUES") || !t.opens(at + 1, "(") {
         return None;
     }
-    let mut i = 1;
+    let mut i = at + 1;
     let mut width = 0;
     loop {
         let close = t.close(i)?;
@@ -551,8 +557,19 @@ fn standalone_values(t: &Text) -> Option<Edit> {
         }
     }
     let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
-    let body = t.between(0, i);
-    Some((t.tokens[0].start, t.tokens[i - 1].end, format!("SELECT * FROM ({body}) AS __values({})", names.join(", "))))
+    let body = t.between(at, i);
+    Some((t.tokens[at].start, t.tokens[i - 1].end, format!("SELECT * FROM ({body}) AS __values({})", names.join(", "))))
+}
+
+/// Where the `VALUES` that a `WITH` clause introduces starts, of a query or of
+/// a `CREATE TABLE … AS`.
+fn values_after_with(sql: &str) -> Option<usize> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") {
+        return None;
+    }
+    let text = super::whole_rows::Text::new(sql)?;
+    let (with, main) = text.main(0, text.t.len())?;
+    (!with.is_empty() && text.is(main, "VALUES")).then(|| text.t[main].start)
 }
 
 /// `x [NOT] BETWEEN SYMMETRIC a AND b` as the two ways round it can hold.
@@ -1696,6 +1713,10 @@ mod tests {
         assert_eq!(r("SELECT substring('foobar' from 'o.b')"), "SELECT __rdb_substring_regex('foobar', 'o.b') AS substring");
         assert_eq!(r("SELECT substring(s from 2 for 3) FROM t"), "SELECT substring(s from 2 for 3) FROM t");
         assert_eq!(r("VALUES (1, 'a'), (2, 'b')"), "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS __values(column1, column2)");
+        assert_eq!(
+            r("WITH q AS (SELECT 7 AS x) VALUES (2), ((SELECT x FROM q)) ORDER BY 1"),
+            "WITH q AS (SELECT 7 AS x) SELECT * FROM (VALUES (2), ((SELECT x FROM q))) AS __values(column1) ORDER BY 1"
+        );
         assert_eq!(
             r("SELECT json_exists(d, '$.a') FROM t"),
             "SELECT __rdb_json_exists(d, '$.a', 'NULL', 'FALSE') AS json_exists FROM t"

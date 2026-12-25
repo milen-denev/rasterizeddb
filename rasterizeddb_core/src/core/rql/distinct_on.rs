@@ -441,7 +441,7 @@ fn may_have_bare_alias(item: &str) -> bool {
 /// the name is figured from the text without its top-level `OVER` and
 /// `FILTER` clauses: `sum(x) OVER ()::text` is `sum`, and `sum(x) OVER () + 1`
 /// has no name.
-pub(super) fn figure_name(expr: &str) -> String {
+pub(crate) fn figure_name(expr: &str) -> String {
     // A window in a `CASE` is not what names it.
     if crate::core::sql_scan::starts_with_keyword(expr.trim_start(), "CASE") {
         return pg_column_name(expr);

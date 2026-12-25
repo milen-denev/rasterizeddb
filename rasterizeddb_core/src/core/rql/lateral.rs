@@ -1609,15 +1609,16 @@ async fn column_types(
     // (`smallint[]`, a copy of `pg_constraint.conkey`): as `TEXT[]` the
     // item's `unnest(c.conkey)` was typed text, and a join of its elements
     // with `pg_attribute.attnum` failed "text = smallint".
-    let element = |column: &str| {
-        use crate::core::rql::type_modifier::TextTypmod;
+    use crate::core::rql::type_modifier::TextTypmod;
+    let typmod = |column: &str| {
         let view = database.schema_view(relation)?;
         let name = column.trim_matches('"');
         let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?.clone();
-        match field.text_typmod() {
-            Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::element_db_type(code),
-            _ => None,
-        }
+        field.text_typmod()
+    };
+    let element = |column: &str| match typmod(column) {
+        Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::element_db_type(code),
+        _ => None,
     };
     described
         .0
@@ -1628,6 +1629,11 @@ async fn column_types(
                 && let Some(name) = element(column).as_ref().and_then(cast_type_name)
             {
                 return Ok(format!("{name}[]"));
+            }
+            // (Its blanks count for nothing beside a `character(n)`; those of a
+            // text do.)
+            if *ty == crate::core::db_type::DbType::STRING && matches!(typmod(column), Some(TextTypmod::Varchar(_))) {
+                return Ok("VARCHAR".to_string());
             }
             cast_type_name(ty).ok_or_else(|| format!("LATERAL: a {ty:?} outer column is not supported yet"))
         })

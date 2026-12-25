@@ -52,6 +52,7 @@ mod routine_users;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+mod nullable_locks;
 pub(crate) mod view_catalogue;
 mod view_writes;
 mod byte_collations;
@@ -312,6 +313,8 @@ mod r14_stream_tests;
 mod r13_forms_tests;
 #[cfg(test)]
 mod r14_names_tests;
+#[cfg(test)]
+mod j3_query_tests;
 #[cfg(test)]
 mod r15_tempview_tests;
 #[cfg(test)]
@@ -8805,6 +8808,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
+    if let Ok(Some(text)) = crate::core::rql::repeated_names::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::item_names::rewrite(&catalog) {
         catalog = text;
     }
@@ -8826,6 +8832,9 @@ async fn describe_query_text(
         if unquoted != catalog {
             catalog = unquoted;
         }
+    }
+    if let Some(text) = crate::core::rql::collation_given::elements_compared(&catalog, database) {
+        catalog = text;
     }
     if let Some(text) = crate::core::sql_scan::having_without_group(&catalog) {
         catalog = text;
@@ -8993,6 +9002,9 @@ async fn describe_query_text(
                 expanded_views = text;
             }
             // A view's row, whose columns its query now says.
+            if let Ok(Some(text)) = crate::core::rql::repeated_names::rewrite_in(database, &expanded_views) {
+                expanded_views = text;
+            }
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
             // One made by an older release may have a set in its list.
             expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
@@ -10824,6 +10836,18 @@ where
         Some(worded) => ("42804", worded.as_str()),
         None => (sqlstate, message),
     };
+    // PostgreSQL looks a statement's names up before it reads its patterns.
+    let unnamed = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "2201B" && !raised => {
+            let text = state.error_text.clone();
+            Box::pin(undefined_when_prepared(&database, state, &text)).await
+        }
+        _ => None,
+    };
+    let (sqlstate, message) = match &unnamed {
+        Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message
@@ -11007,6 +11031,9 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
     } else if message.starts_with("column reference \"") && message.ends_with("\" is ambiguous") {
         // A bare name more than one relation has.
         "42702"
+    } else if message.starts_with("relation \"") && message.ends_with("\" does not exist") {
+        // A computed `::regclass` of no relation's name.
+        "42P01"
     } else if (message.starts_with("function ") && message.ends_with(") does not exist"))
         || (message.starts_with("operator does not exist: ") && message.contains("character"))
     {
@@ -14440,6 +14467,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(message) = crate::core::sql_scan::repeated_with(&stmt) {
         return Err(("42601", message));
     }
+    // `INSERT INTO t (WITH q AS (…) SELECT …)`, before the `WITH` is moved.
+    if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -14494,6 +14525,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `(SELECT cu.id)`: a subquery with no FROM, as its value
     // (`rql::from_less_values`).
     if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `HAVING (array_agg(n))[1] = 'b'` over a case-insensitive `n`.
+    if let Some(text) = crate::core::rql::collation_given::elements_compared(&stmt, database) {
         stmt = Cow::Owned(text);
     }
     // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over
@@ -14611,6 +14646,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `x <<= ANY('{…}'::inet[])` and `'{…}'::text[]::inet[]`
     // (`sql_scan::quantified_array_operators`).
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT * FROM (SELECT a.id, b.id …) q`: two columns of one name, told
+    // apart (`rql::repeated_names`), before anything reads them by it.
+    if let Some(text) = crate::core::rql::repeated_names::rewrite_in(database, &stmt)? {
         stmt = Cow::Owned(text);
     }
     // The names PostgreSQL gives items the passes below write another way
@@ -16039,6 +16079,9 @@ where
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
     let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    if let Some((code, message)) = view_locks::named(database, stmt) {
+        return fail_statement(state, stream, &code, &message).await;
+    }
     // A row lock inside an `EXISTS` read as an aggregate
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
     let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
@@ -16049,9 +16092,6 @@ where
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
     // Over a view or a derived table that is done below (`view_locks`).
-    if let Some((code, message)) = view_locks::named(stmt) {
-        return fail_statement(state, stream, &code, &message).await;
-    }
     let one_lock = crate::core::sql_scan::one_locking_clause(stmt);
     let stmt = one_lock.as_deref().unwrap_or(stmt);
     let no_rows = view_locks::without_rows(stmt);
@@ -16389,8 +16429,13 @@ where
     let stmt = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
-            // Its row as JSON, now that its columns are known.
-            let rows = crate::core::rql::whole_rows::rewrite_in(database, &text);
+            // Its row as JSON, now that its columns are known, and those of
+            // one name.
+            let apart = match crate::core::rql::repeated_names::rewrite_in(database, &text) {
+                Ok(apart) => apart,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
+            let rows = crate::core::rql::whole_rows::rewrite_in(database, apart.as_deref().unwrap_or(&text)).or(apart);
             if let Some((code, message)) = crate::core::rql::whole_rows::take_refused() {
                 return fail_statement(state, stream, code, &message).await;
             }

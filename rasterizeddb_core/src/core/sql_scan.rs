@@ -3154,7 +3154,8 @@ fn quantifiers_apart(sql: &str) -> Option<String> {
 /// tighter than `IS`, and `IS` tighter than `NOT`: read from the word before
 /// it, `y IS NULL` was the pattern, or the statement was refused. A `NOT`
 /// before a tested group is written over the test, `NOT ((a = 1) IS NULL)`.
-/// `None` when there is none.
+/// `x ISNULL` and `x NOTNULL` are written `x IS NULL` and `x IS NOT NULL`:
+/// few readers know the short words. `None` when there is none.
 pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     /// What one parenthesis, or one `CASE`, holds.
     #[derive(Default)]
@@ -3215,7 +3216,8 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     let is = |(from, to): (usize, usize), word: &str| bytes[from..to].eq_ignore_ascii_case(word.as_bytes());
 
     let mut levels: Vec<Level> = vec![Level::default()];
-    let mut put: Vec<(usize, char)> = Vec::new();
+    // What goes in at a place, and how much of the text there it replaces.
+    let mut put: Vec<(usize, &str, usize)> = Vec::new();
     // Where the last token ended.
     let mut last = 0usize;
     let mut i = 0usize;
@@ -3333,7 +3335,9 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
                     level.between = true;
                 } else if is(word, "ALL") && level.start.is_none() {
                     // `SELECT ALL a`, `UNION ALL`.
-                } else if is(word, "IS") || is(word, "ISNULL") || is(word, "NOTNULL") {
+                } else if is(word, "IS")
+                    || (is(word, "ISNULL") || is(word, "NOTNULL")) && bytes.get(word_after(i).0) != Some(&b'(')
+                {
                     let test = if is(word, "IS") {
                         let mut next = word_after(i);
                         if is(next, "NOT") {
@@ -3355,18 +3359,24 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
                     if let (Some(end), Some(start)) = (test, level.start) {
                         let group = level.negated && bytes[start] == b'(' && matching_close(sql, start).is_some_and(|close| close + 1 == last);
                         if level.compares {
-                            put.push((start, '('));
-                            put.push((last, ')'));
+                            put.push((start, "(", 0));
+                            put.push((last, ")", 0));
+                        }
+                        if !is(word, "IS") {
+                            let glued = if last == from { " " } else { "" };
+                            put.push((from, glued, 0));
+                            put.push((from, if is(word, "ISNULL") { "IS NULL" } else { "IS NOT NULL" }, i - from));
                         }
                         if level.negated && (level.compares || group) {
-                            put.push((start, '('));
-                            put.push((end, ')'));
+                            put.push((start, "(", 0));
+                            put.push((end, ")", 0));
                             level.negated = false;
                         }
                         level.compares = false;
                         i = end;
                     }
                 } else {
+                    // Here too a function called `isnull(…)`.
                     level.start.get_or_insert(from);
                 }
             }
@@ -3380,13 +3390,13 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     if put.is_empty() {
         return None;
     }
-    put.sort_by_key(|(at, _)| *at);
-    let mut out = String::with_capacity(sql.len() + put.len());
+    put.sort_by_key(|(at, ..)| *at);
+    let mut out = String::with_capacity(sql.len() + 5 * put.len());
     let mut copied = 0usize;
-    for (at, c) in put {
+    for (at, text, replaced) in put {
         out.push_str(&sql[copied..at]);
-        out.push(c);
-        copied = at;
+        out.push_str(text);
+        copied = at + replaced;
     }
     out.push_str(&sql[copied..]);
     Some(out)
@@ -4923,8 +4933,14 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     const OWN_TAIL: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
     let head = sql.trim_start();
     if let Some(at) = parentheses_after_with(sql) {
-        return match plain_branch_parentheses(&sql[at..]) {
-            Cow::Owned(plain) if starts_with_keyword(&plain, "SELECT") => Cow::Owned(format!("{}{plain}", &sql[..at])),
+        let main = sql[at..].trim_end().trim_end_matches(';');
+        return match plain_branch_parentheses(main) {
+            Cow::Owned(plain) if starts_with_keyword(&plain, "SELECT") || starts_with_keyword(&plain, "VALUES") => {
+                Cow::Owned(format!("{}{plain}", &sql[..at]))
+            }
+            _ if starts_with_keyword(without_outer_parentheses(main), "VALUES") => {
+                Cow::Owned(format!("{}{}", &sql[..at], without_outer_parentheses(main)))
+            }
             _ => Cow::Borrowed(sql),
         };
     }
@@ -4989,7 +5005,8 @@ pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         let within = plain_branch_parentheses(inner);
         let table = (alone && starts_with_keyword(&within, "TABLE")).then(|| format!("SELECT * FROM{}", &within["TABLE".len()..]));
         let inner = table.as_deref().unwrap_or(within.as_ref());
-        if !(starts_with_keyword(inner, "SELECT") || alone && starts_with_keyword(inner, "WITH")) {
+        let values = alone && !after.is_empty() && starts_with_keyword(inner, "VALUES");
+        if !(starts_with_keyword(inner, "SELECT") || alone && starts_with_keyword(inner, "WITH") || values) {
             continue;
         }
         let set_operation = operator(inner, 0).is_some();
@@ -5122,6 +5139,32 @@ fn with_outer_clauses(inner: &str, after: &str) -> Result<String, &'static str> 
 /// PostgreSQL's refusal of a query in parentheses with a clause of its own
 /// that also stands after them, or with a `WITH` inside and outside.
 pub(crate) fn repeated_clause(sql: &str) -> Option<String> {
+    // Of a query further in, `FROM ((SELECT … LIMIT 1) LIMIT 1) q`.
+    let bytes = sql.as_bytes();
+    if memchr::memchr_iter(b'(', bytes).any(|at| bytes[at + 1..].trim_ascii_start().first() == Some(&b'(')) {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+                i = end.max(i + 1);
+                continue;
+            }
+            if bytes[i] == b'('
+                && let lead = i + 1 + (bytes.len() - i - 1 - bytes[i + 1..].trim_ascii_start().len())
+                && bytes.get(lead) == Some(&b'(')
+                && let Some(close) = matching_close(sql, lead)
+                && OUTER_CLAUSES.iter().any(|kw| starts_with_keyword(sql[close + 1..].trim_start(), kw))
+                && let Some(end) = matching_close(sql, i)
+                && let Some(message) = repeated_in(sql[lead..end].trim_end())
+            {
+                return Some(message);
+            }
+            i += 1;
+        }
+    }
+    repeated_in(sql)
+}
+
+fn repeated_in(sql: &str) -> Option<String> {
     let text = sql.trim().trim_end_matches(';').trim_end();
     let at = match text.starts_with('(') {
         true => 0,
@@ -5133,7 +5176,7 @@ pub(crate) fn repeated_clause(sql: &str) -> Option<String> {
     let query = &text[at..];
     let close = matching_close(query, 0)?;
     let inner = plain_branch_parentheses(query[1..close].trim());
-    if !["SELECT", "WITH"].iter().any(|kw| starts_with_keyword(&inner, kw)) {
+    if !["SELECT", "WITH", "VALUES"].iter().any(|kw| starts_with_keyword(&inner, kw)) {
         return None;
     }
     match with_outer_clauses(&inner, query[close + 1..].trim()) {
@@ -5160,7 +5203,9 @@ pub(crate) fn repeated_with(sql: &str) -> Option<String> {
             && !["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| starts_with_keyword(after, kw))
     };
     let bytes = text.as_bytes();
-    let mut found = repeats(text);
+    // `INSERT INTO t WITH q AS (…) (WITH …)`.
+    let source = crate::core::rql::lexer_ir::insert_select_source(text).map(|(_, source)| source);
+    let mut found = repeats(source.unwrap_or(text));
     let mut i = 0usize;
     while !found && i < bytes.len() {
         if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
@@ -5520,8 +5565,8 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
 
 /// `INSERT INTO t [(columns)] (SELECT …)` and `CREATE TABLE t AS (SELECT …)`
 /// with the query that supplies their rows read as the top level reads one
-/// ([`plain_branch_parentheses`]). Borrowed when the query is not in
-/// parentheses.
+/// ([`plain_branch_parentheses`]), after a `WITH` of its own or the
+/// statement's too. Borrowed when the query is not in parentheses.
 ///
 /// A parenthesised query there was read as a value: "a subquery used as a
 /// value must select exactly one column", or with one column and one row, a
@@ -5531,6 +5576,19 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let lead = sql.len() - sql.trim_start().len();
     let head = &sql[lead..];
+    if starts_with_keyword(head, "WITH") {
+        if !contains_ignore_ascii_case(head, b"insert") {
+            return Cow::Borrowed(sql);
+        }
+        let Ok(Some((_, main))) = crate::core::rql::cte::split_with(sql) else { return Cow::Borrowed(sql) };
+        if !starts_with_keyword(&main, "INSERT") || !sql.ends_with(main.as_str()) {
+            return Cow::Borrowed(sql);
+        }
+        return match source_query_parentheses(&main) {
+            Cow::Owned(plain) => Cow::Owned(format!("{}{plain}", &sql[..sql.len() - main.len()])),
+            _ => Cow::Borrowed(sql),
+        };
+    }
     let bytes = sql.as_bytes();
     let skip_ws = |mut at: usize| {
         while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
@@ -5538,6 +5596,7 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         }
         at
     };
+    let with = |at: usize| starts_with_keyword(&sql[at..], "WITH");
     // Where the query starts and where it ends.
     let (start, end) = if starts_with_keyword(head, "INSERT") {
         let mut at = skip_ws(lead + 6);
@@ -5562,17 +5621,25 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         if starts_with_keyword(&sql[at..], "AS") {
             return Cow::Borrowed(sql);
         }
-        if bytes.get(at) != Some(&b'(') {
+        if bytes.get(at) != Some(&b'(') && !with(at) {
             return Cow::Borrowed(sql);
         }
-        let Some(close) = matching_close(sql, at) else {
-            return Cow::Borrowed(sql);
-        };
         // A column list holds names; a query opens with its keyword or with
-        // a parenthesis of its own.
-        let first = sql[at + 1..close].trim_start();
-        let is_query = |text: &str| text.starts_with('(') || starts_with_keyword(text, "SELECT") || starts_with_keyword(text, "WITH");
-        if !is_query(first) {
+        // a parenthesis of its own. (`values` may be a column's name.)
+        let is_query = |text: &str| {
+            text.starts_with('(')
+                || starts_with_keyword(text, "SELECT")
+                || starts_with_keyword(text, "WITH")
+                || starts_with_keyword(text, "VALUES") && text[6..].trim_start().starts_with('(')
+        };
+        let close = match with(at) {
+            true => at,
+            false => match matching_close(sql, at) {
+                Some(close) => close,
+                None => return Cow::Borrowed(sql),
+            },
+        };
+        if !with(at) && !is_query(sql[at + 1..close].trim_start()) {
             at = skip_ws(close + 1);
             if starts_with_keyword(&sql[at..], "OVERRIDING") {
                 let Some(value) = find_keyword(sql, "VALUE", at) else {
@@ -5580,14 +5647,16 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
                 };
                 at = skip_ws(value + 5);
             }
-            if bytes.get(at) != Some(&b'(') {
-                return Cow::Borrowed(sql);
-            }
-            let Some(close) = matching_close(sql, at) else {
-                return Cow::Borrowed(sql);
-            };
-            if !is_query(sql[at + 1..close].trim_start()) {
-                return Cow::Borrowed(sql);
+            if !with(at) {
+                if bytes.get(at) != Some(&b'(') {
+                    return Cow::Borrowed(sql);
+                }
+                let Some(close) = matching_close(sql, at) else {
+                    return Cow::Borrowed(sql);
+                };
+                if !is_query(sql[at + 1..close].trim_start()) {
+                    return Cow::Borrowed(sql);
+                }
             }
         }
         // `ON CONFLICT` and `RETURNING` are the statement's, after its query.
@@ -5597,7 +5666,8 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         let Some(parsed) = crate::core::rql::ctas::parse(sql) else {
             return Cow::Borrowed(sql);
         };
-        if !sql[parsed.query_span.clone()].trim_start().starts_with('(') {
+        let query = sql[parsed.query_span.clone()].trim_start();
+        if !query.starts_with('(') && !starts_with_keyword(query, "WITH") {
             return Cow::Borrowed(sql);
         }
         (parsed.query_span.start, parsed.query_span.end)
@@ -5605,12 +5675,18 @@ pub fn source_query_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         return Cow::Borrowed(sql);
     };
     let query = sql[start..end].trim_end().trim_end_matches(';');
-    match plain_branch_parentheses(query) {
-        Cow::Owned(plain) if !plain.trim_start().starts_with('(') => {
-            Cow::Owned(format!("{}{} {}", &sql[..start], plain, sql[start + query.len()..].trim_start()).trim_end().to_string())
+    let plain = match plain_branch_parentheses(query) {
+        Cow::Owned(plain) if !plain.trim_start().starts_with('(') => match plain_branch_parentheses(&plain) {
+            // `(WITH q AS (…) (SELECT …))`.
+            Cow::Owned(within) if !within.trim_start().starts_with('(') => within,
+            _ => plain,
+        },
+        _ if query.trim_start().starts_with('(') && starts_with_keyword(without_outer_parentheses(query), "VALUES") => {
+            without_outer_parentheses(query).to_string()
         }
-        _ => Cow::Borrowed(sql),
-    }
+        _ => return Cow::Borrowed(sql),
+    };
+    Cow::Owned(format!("{}{} {}", &sql[..start], plain, sql[start + query.len()..].trim_start()).trim_end().to_string())
 }
 
 /// Whether `sql[start..end]` is a whole item of a select list: at depth
@@ -7083,8 +7159,30 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
             text = marked;
             continue;
         }
-        let replacement = format!("{function}({operand})");
-        text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
+        let end = close + 3 + target.len();
+        // Where the row shows it, or a text is made of it, it is the name.
+        // (The keys of a grouped query are written as its items are.)
+        let rest = text[end..].trim_start();
+        let as_text = rest
+            .strip_prefix("::")
+            .map(str::trim_start)
+            .and_then(|ty| ["text", "varchar", "name"].into_iter().find(|w| starts_with_keyword(ty, w)).map(|w| text.len() - ty.len() + w.len()));
+        let shown = (as_text.is_some()
+            || rest.starts_with("||")
+            || text[..start].trim_end().ends_with("||")
+            || crate::core::rql::reg_casts::put_out(&text, start, end))
+            && !contains_ignore_ascii_case(&text, b"group by");
+        let replacement = match function {
+            "rdb_regclass" if shown => format!("__regclass_name(rdb_regclass({operand}, true))"),
+            _ => format!("{function}({operand})"),
+        };
+        // It keeps the name PostgreSQL gives the item.
+        let item_end = as_text.unwrap_or(end);
+        let label = match whole_select_item(&text, start, item_end) {
+            true => format!(" AS {}", crate::core::rql::views::quote_ident(&crate::core::rql::distinct_on::figure_name(&text[start..item_end]))),
+            false => String::new(),
+        };
+        text = format!("{}{}{}{label}{}", &text[..start], replacement, &text[end..item_end], &text[item_end..]);
         changed = true;
     }
     let text = text.replace('\u{1}', "");
@@ -7682,12 +7780,15 @@ fn unnest_items(sql: &str) -> Option<String> {
                     let close = matching_close(sql, open)?;
                     out.push_str(&sql[copied..i]);
                     out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
-                    if whole(i, close + 1) {
+                    // Its casts keep the name (`unnest(a)::text`).
+                    let item = casts_after(bytes, close + 1);
+                    out.push_str(&sql[close + 1..item]);
+                    if whole(i, item) {
                         out.push_str(" AS unnest");
                     }
-                    copied = close + 1;
+                    copied = item;
                     changed = true;
-                    i = close + 1;
+                    i = item;
                     continue;
                 }
                 SUBSCRIPTS if last.last().copied().flatten() == Some(true) && bytes.get(end) == Some(&b'(') => {
@@ -7732,6 +7833,28 @@ fn unnest_items(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// Where the casts written after a value that ends at `at` end, each to a
+/// type of one word: `::text`, `::numeric(10,2)::int[]`.
+fn casts_after(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while bytes[end..].starts_with(b"::") {
+        let name = end + 2 + bytes[end + 2..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        if name == end + 2 {
+            break;
+        }
+        end = name;
+        for (open, close) in [(b'(', b')'), (b'[', b']')] {
+            let closed = |from: usize| bytes[from..].iter().position(|b| *b == close).map(|n| from + n + 1);
+            if bytes.get(end) == Some(&open)
+                && let Some(after) = closed(end)
+            {
+                end = after;
+            }
+        }
+    }
+    end
 }
 
 /// `pg_index.indkey` and the other vectors selected as they are, printed as
@@ -9915,6 +10038,7 @@ mod tests {
             computed_reg_casts(r#"SELECT ('"' || s || '"."' || n || '"')::"regtype" AS t, x::regclass FROM v"#).as_deref(),
             Some(r#"SELECT rdb_regtype(('"' || s || '"."' || n || '"')) AS t, x::regclass FROM v"#)
         );
+        assert_eq!(computed_reg_casts("SELECT ('a' || n)::regclass FROM v").as_deref(), Some("SELECT __regclass_name(rdb_regclass(('a' || n), true)) AS \"regclass\" FROM v"));
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
     }
@@ -10948,7 +11072,9 @@ mod multibyte_text_tests {
             ("SELECT a, m BETWEEN 1 AND 2 IS NULL FROM t", "SELECT a, (m BETWEEN 1 AND 2) IS NULL FROM t"),
             ("SELECT 1 WHERE a = 1 AND b IN (1, 2) IS UNKNOWN OR c", "SELECT 1 WHERE a = 1 AND (b IN (1, 2)) IS UNKNOWN OR c"),
             ("SELECT a = CASE WHEN b = 1 IS NULL THEN 1 END IS NULL", "SELECT (a = CASE WHEN (b = 1) IS NULL THEN 1 END) IS NULL"),
-            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) ISNULL WHERE (x ~ 'é') IS NULL"),
+            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) IS NULL WHERE (x ~ 'é') IS NULL"),
+            ("SELECT id isnull, a.n NotNull FROM t WHERE NOT x = 1 NOTNULL", "SELECT id IS NULL, a.n IS NOT NULL FROM t WHERE NOT ((x = 1) IS NOT NULL)"),
+            ("SELECT count(*)ISNULL, 'é'ISNULL", "SELECT count(*) IS NULL, 'é' IS NULL"),
             ("SELECT a <= /* IS */ b -- IS NULL\n IS NULL", "SELECT (a <= /* IS */ b) -- IS NULL\n IS NULL"),
             ("SELECT NOT (1 = 1) IS NULL", "SELECT NOT ((1 = 1) IS NULL)"),
             ("CREATE TABLE c (a text CHECK (a LIKE 'x%' IS NOT FALSE))", "CREATE TABLE c (a text CHECK ((a LIKE 'x%') IS NOT FALSE))"),
@@ -10964,6 +11090,8 @@ mod multibyte_text_tests {
             "COMMENT ON COLUMN t.c IS NULL",
             "SELECT m BETWEEN 1 AND 2 AND b IS NULL FROM t WHERE a = b OR c IS NULL",
             "SELECT $$ a = b IS NULL $$",
+            "CREATE FUNCTION isnull(int) RETURNS boolean",
+            "SELECT isnull(a, 0), t.isnull, 1 AS notnull, \"isnull\" FROM t",
         ] {
             assert_eq!(super::tested_conditions_grouped(sql), None, "{sql}");
         }
@@ -11080,12 +11208,18 @@ mod branch_parentheses_tests {
             ("(SELECT a FROM t LIMIT 5) ORDER BY a", None),
             ("(SELECT a FROM t LIMIT 1) UNION ALL (SELECT a FROM t LIMIT 1) LIMIT 1", None),
             ("SELECT a FROM (SELECT a FROM t LIMIT 1) q LIMIT 1", None),
+            ("SELECT * FROM ((SELECT 1 LIMIT 1) LIMIT 1) q", Some("multiple LIMIT clauses not allowed")),
+            ("SELECT 1 WHERE 1 IN ( ((SELECT 1 ORDER BY 1)) ORDER BY 1 )", Some("multiple ORDER BY clauses not allowed")),
+            ("SELECT * FROM ((SELECT 1 LIMIT 1) ORDER BY 1) q", None),
+            ("(VALUES (1) LIMIT 1) LIMIT 1", Some("multiple LIMIT clauses not allowed")),
         ] {
             assert_eq!(repeated_clause(sql).as_deref(), message, "{sql}");
         }
         for (sql, refused) in [
             ("SELECT * FROM (WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r)) z", true),
             ("WITH q AS (WITH r AS (SELECT 2) SELECT * FROM r) (SELECT * FROM q)", false),
+            ("INSERT INTO t (a) WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r)", true),
+            ("INSERT INTO t WITH q AS (SELECT 1) (SELECT * FROM q)", false),
             ("SELECT ') (WITH' FROM (WITH q AS (SELECT 1 AS a) SELECT a FROM q) z", false),
         ] {
             assert_eq!(repeated_with(sql).is_some(), refused, "{sql}");
@@ -11256,9 +11390,23 @@ mod branch_parentheses_tests {
         );
         assert_eq!(source("CREATE TABLE c AS (SELECT a FROM s) WITH NO DATA"), "CREATE TABLE c AS SELECT a FROM s WITH NO DATA");
         assert_eq!(source("CREATE TABLE c (x) AS (SELECT 1) UNION ALL (SELECT 2)"), "CREATE TABLE c (x) AS SELECT 1 UNION ALL SELECT 2");
+        for (sql, expected) in [
+            ("INSERT INTO t WITH q AS (SELECT 1) (SELECT * FROM q)", "INSERT INTO t WITH q AS (SELECT 1) SELECT * FROM q"),
+            ("INSERT INTO t (a) WITH q AS (SELECT 1) (VALUES (5)) RETURNING a", "INSERT INTO t (a) WITH q AS (SELECT 1) VALUES (5) RETURNING a"),
+            ("INSERT INTO t (WITH q AS (SELECT 1) SELECT * FROM q)", "INSERT INTO t WITH q AS (SELECT 1) SELECT * FROM q"),
+            ("INSERT INTO t (a) (WITH q AS (SELECT 1) (SELECT * FROM q))", "INSERT INTO t (a) WITH q AS (SELECT 1) SELECT * FROM q"),
+            ("INSERT INTO t (VALUES (5, 6))", "INSERT INTO t VALUES (5, 6)"),
+            ("WITH q AS (SELECT 1) INSERT INTO t (VALUES (5, 6))", "WITH q AS (SELECT 1) INSERT INTO t VALUES (5, 6)"),
+            ("CREATE TABLE c AS WITH q AS (SELECT 1 AS a) (SELECT a FROM q)", "CREATE TABLE c AS WITH q AS (SELECT 1 AS a) SELECT a FROM q"),
+        ] {
+            assert_eq!(source(sql), expected, "{sql}");
+        }
         for sql in [
             "INSERT INTO t (a, b) VALUES (1, (SELECT 2))",
             "INSERT INTO t (a, b) SELECT 1, 2",
+            "INSERT INTO t (values) SELECT 1",
+            "INSERT INTO t WITH q AS (SELECT 1) SELECT * FROM q",
+            "WITH q AS (SELECT 1) INSERT INTO t SELECT * FROM q",
             "INSERT INTO t VALUES ((SELECT 1))",
             "INSERT INTO t (a) VALUES ('(SELECT 1)')",
             "INSERT INTO t DEFAULT VALUES",
@@ -11852,6 +12000,7 @@ mod tool_spelling_tests {
              generate_series(1, array_length(a, 1)) AS __ea1(__ean) ) q WHERE x > 1"
         );
         assert!(read("SELECT DISTINCT unnest(a) FROM t").contains("AS unnest FROM t"));
+        assert!(read("SELECT unnest(a)::text::int[], id FROM t").contains("]::text::int[] AS unnest, id"));
         assert!(read("SELECT unnest(a) AS x FROM t EXCEPT SELECT 1").ends_with("AS __ea1(__ean) EXCEPT SELECT 1"));
         // Each SELECT has its own.
         let two = read("SELECT unnest(a) AS x FROM t UNION ALL SELECT unnest(b) AS x FROM u");

@@ -78,6 +78,8 @@ pub(crate) mod records;
 pub(crate) mod alias_marks;
 pub(crate) mod column_reads;
 pub(crate) mod item_names;
+pub(crate) mod repeated_names;
+pub(crate) mod merge_join;
 pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;

@@ -157,6 +157,25 @@ This release keeps the databases of different customers on one server further ap
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page.** Every row of the result was built and held before the sort. The rows and their order, ties included, are as before. `SELECT DISTINCT` over a join, `INTERSECT` and `EXCEPT` still hold them all, and each branch of a `UNION` is still read whole before the next.
 - **Long statements are read in one pass**: a chain of `||`, of `+` and `-` or of `*`, `/` and `%`, a `CASE` with many branches under an aggregate or in an `UPDATE`, a `SELECT` with thousands of parentheses (`VALUES` lists, `OR`s of `AND`s). The time grew with the square of their length. A chain of `||` no longer does so for each row either.
 - `ARRAY[]::int[] || ARRAY[1, 2]::int[]` answered `{}`: the expression was taken for the empty array it begins with.
+- **A derived table, a `LATERAL` item or a `WITH` query may give two columns one name**, as in PostgreSQL: `SELECT * FROM (SELECT a.id, b.id FROM a, b) q` shows both. It was refused, and in a few forms the name read the second. A reference that may mean either is refused (`42702`). `unnest(a, b)` without a list of names calls every column `unnest`.
+- `x ISNULL` and `x NOTNULL` work wherever `x IS NULL` and `x IS NOT NULL` do.
+- `CREATE VIEW v (a, b)` names the columns of a query that gives a name twice or gives none (`SELECT 1, 2`), which was refused. Without a list, two columns with no name are refused in `CREATE VIEW`, `CREATE TABLE … AS` and `SELECT … INTO` (`42701`), as in PostgreSQL; `SELECT 1, 2` was taken and its second column could not be read by a name.
+- `ORDER BY` a position over a join sorts by the item in that place when an earlier item has the same name.
+- **A `WITH` may stand before `VALUES` and before a query in parentheses**, in a statement, a view, `CREATE TABLE … AS` and `INSERT INTO t WITH …`: `WITH q AS (…) (VALUES (2))`, `INSERT INTO t (WITH … SELECT …)`, `INSERT INTO t (VALUES …)`. These were syntax errors. `ORDER BY` or `LIMIT` inside and after the same parentheses is refused in a derived table too (`42601`).
+- **`MERGE … USING` takes a join, and a subquery without a name**: `MERGE INTO t USING a JOIN b USING (id) ON t.id = a.id …`. Each table's columns are read by its name.
+- **`time[]` beside `interval[]` in a `UNION`, `coalesce` or `CASE` is an `interval[]`**, and an `inet[]` cast to `text[]` keeps each address's length (`10.0.0.1/32`), as in PostgreSQL. A `time` beside a `date` or a timestamp reports `42846`, and `unnest(a)::text` is headed `unnest`.
+- **An enum column takes no `text`, and a `time` no `date`, without a cast** (`42804`), as in PostgreSQL: `UPDATE t SET mood = name`, `INSERT INTO t (moods) VALUES (ARRAY['ok'::text])`, `a time DEFAULT current_date`. Constants in quotes are read as the column's type as before.
+- `ON CONFLICT … DO UPDATE SET j = excluded.b` stores a `jsonb` in a `json` or a text column as `jsonb` writes it.
+- The blanks a `varchar` ends in count for nothing beside a `character(n)` in a row comparison, in `IS [NOT] DISTINCT FROM`, and in a subquery that reads the outer row, a join, a view or a derived table, as they did in `=` already.
+- `CREATE TABLE … AS` keeps `regclass`, `regtype` and their kin when they are read from the catalogue (`SELECT oid::regclass FROM pg_class`) or grouped by, and names a column of `5::oid` `oid`; `oid::regclass::oid` works over the catalogue.
+- A view that joins `pg_class` or another catalogue is described without asking for its own columns again (54001 before).
+- A text column cast to `regtype` gives the type's own name: `'int4'` is `integer`.
+- A `regclass` made of a text the query computes (`('a' || n)::regclass`) is shown as the relation's name, where it was its number, and one that names no relation is refused (42P01).
+- A PL/pgSQL function that returns `regclass`, `regtype` or one of their kin, or rows of them, can be called; it was refused with "cast to 'regclass' is not supported yet".
+- `FOR UPDATE` and its kin over an outer join are refused exactly where PostgreSQL refuses them. A condition a row of NULLs passes (`WHERE a.v = 7`, `b.id = 1 OR b.id IS NULL`, `coalesce(b.w, 1) = 5`) let the clause through, and one written another way (`NOT (a.v = 7 OR b.id IS NULL)`) was refused.
+- `SELECT … FROM a JOIN b USING (id) … FOR UPDATE` and one over a `NATURAL` join lock their rows; they were refused as a syntax error.
+- A field of a row that a set operation or a recursive `WITH` gives, `(q.r).f1` over `SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')`, is read; it was refused with "function '' is not supported yet".
+- The `HAVING` of a join may read a case-insensitive column anywhere (`HAVING a.n = 'B'`, `HAVING count(a.n) > 1`, `HAVING bool_or(a.n = 'B')`); it was refused outside `min`, `max` and their like. `(array_agg(n))[1] = 'b'` over such a column compares under its collation, where it compared the bytes, and `SELECT DISTINCT ON (t COLLATE c) t COLLATE c` is answered.
 
 ### Functions a table calls
 

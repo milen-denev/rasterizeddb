@@ -927,6 +927,13 @@ pub(crate) fn rewrite_reg_casts(sql: &str) -> String {
         };
         let class = *cast == "::regclass";
         let trimmed = out.trim_end().len();
+        // A column cast on to its number (`oid::regclass::oid`) is that.
+        let on = rest[cast.len()..].trim_start().strip_prefix("::").map(str::trim_start);
+        let numbered = on.is_some_and(|ty| ["oid", "bigint", "int8", "integer", "int4", "int"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(ty, word)));
+        if numbered && out[..trimmed].ends_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '"')) {
+            i += cast.len();
+            continue;
+        }
         if *cast == "::regnamespace" && out[..trimmed].ends_with('\'') {
             // A literal is the input direction: the schema it names, as its
             // oid (Directus: `rel.relnamespace IN ('public'::regnamespace)`).
@@ -3483,6 +3490,7 @@ mod tests {
         assert_eq!(r("SELECT oid::regclass FROM pg_class"), "SELECT __regclass_name(oid) AS oid FROM pg_class");
         assert_eq!(r("SELECT c.oid::regclass::text, 1 FROM pg_class c"), "SELECT __regclass_name(c.oid) AS oid, 1 FROM pg_class c");
         assert_eq!(r("SELECT oid::regclass AS t FROM pg_class"), "SELECT __regclass_name(oid) AS t FROM pg_class");
+        assert_eq!(r("SELECT oid::regclass::oid AS t FROM pg_class"), "SELECT oid::oid AS t FROM pg_class");
         assert_eq!(r("SELECT 1 FROM c WHERE oid::regclass = 'a'"), "SELECT 1 FROM c WHERE __regclass_name(oid) = 'a'");
     }
 

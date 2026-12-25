@@ -6581,12 +6581,23 @@ pub fn plan(
                 .collect()
         };
         let mut labels: Vec<String> = Vec::new();
+        // The names the items so far have in the answer.
+        let mut named: Vec<String> = Vec::new();
         for raw in split_top_level_commas(select_list) {
             match star_relations(raw.trim()) {
-                Some(rels) => labels.extend(star_labels(rels?)),
+                Some(rels) => {
+                    let stars = star_labels(rels?);
+                    named.extend(stars.iter().map(|l| l.rsplit('.').next().unwrap_or(l).to_string()));
+                    labels.extend(stars);
+                }
                 None => {
                     let (expr, alias) = select_entry(raw.trim());
-                    labels.push(alias.unwrap_or(expr));
+                    let name = alias.clone().unwrap_or_else(|| pg_column_name(&expr));
+                    // An earlier item of the same name (`a.id AS x, b.id AS x`)
+                    // would be found by it: this one is meant by what it is.
+                    let repeated = named.iter().any(|n| n.eq_ignore_ascii_case(&name));
+                    labels.push(alias.filter(|_| !repeated).unwrap_or(expr));
+                    named.push(name);
                 }
             }
         }
@@ -7822,7 +7833,7 @@ fn build_post_join_filter(
 /// Deliberately generous: a keyword or a function name may come back, and the
 /// caller discards whatever does not resolve to a column. Anything inside a
 /// string literal is skipped, so `WHERE status = 'a.b'` names nothing.
-fn column_references(text: &str) -> Vec<String> {
+pub(crate) fn column_references(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;

@@ -279,7 +279,17 @@ pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Colu
 /// `varchar(80)` read through a view was `text`, a `numeric(10,2)` one
 /// `numeric`.
 pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], types: &UserTypes) -> Vec<(String, Vec<Column>)> {
-    view_columns_in(database, views, types, None).await
+    // A view that joins `pg_class` is described over that catalogue, which
+    // lists the views' columns: those are not asked for again.
+    if DESCRIBING.try_with(|_| ()).is_ok() {
+        return views.iter().filter(|v| v.kind != ViewKind::Materialized).map(|v| (v.name.clone(), Vec::new())).collect();
+    }
+    DESCRIBING.scope((), view_columns_in(database, views, types, None)).await
+}
+
+tokio::task_local! {
+    /// Set while the views are described for a catalogue ([`view_columns`]).
+    static DESCRIBING: ();
 }
 
 /// [`view_columns`] as the transaction `tx` sees the views, which may have
