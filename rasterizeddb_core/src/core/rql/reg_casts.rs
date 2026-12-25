@@ -2637,7 +2637,7 @@ mod tests {
 
     #[test]
     fn to_regproc_is_the_name_or_null() {
-        let oid = f("SELECT pg_get_functiondef('now'::regproc)").unwrap();
+        let oid = rewrite_with_functions("SELECT pg_get_functiondef('now'::regproc)", &|_| false, &|_| false, &|_| false).unwrap().unwrap();
         assert!(oid.trim_end_matches(')').ends_with(|c: char| c.is_ascii_digit()), "{oid}");
         let f = |sql: &str| rewrite_with_functions(sql, &|_| false, &|_| false, &|n| n == "my_fn").unwrap();
         assert_eq!(

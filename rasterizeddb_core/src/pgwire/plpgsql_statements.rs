@@ -785,6 +785,8 @@ async fn procedure_body(
         function: true,
         volatile: true,
         returned: None,
+        conflict: block.conflict,
+        seen: Default::default(),
     };
     // Each parameter by its position and by its name, which is the one the
     // body sets; `places` is where each ends up.

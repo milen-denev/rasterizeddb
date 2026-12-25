@@ -311,7 +311,9 @@ async fn dependents(
     let found = domains::standing_over(&every_domain, &going);
     for (domain, base) in &found {
         match cascade {
-            true => said(format!("type {}", pg_ident(domain))),
+            true => {
+                said(format!("type {}", pg_ident(domain)));
+            }
             false => users.push(depends(format!("type {}", pg_ident(domain)), base)),
         }
     }

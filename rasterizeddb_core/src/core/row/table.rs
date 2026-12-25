@@ -5230,7 +5230,7 @@ impl<S: StorageIO> Table<S> {
         let visibility = self.visibility_for(tx);
         let mut met = std::collections::HashSet::new();
         let (mut held, mut waits) = (0, false);
-        while let Some((row, in_flight)) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None).await? {
+        while let Some((row, in_flight)) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None, None).await? {
             met.insert(row);
             if in_flight {
                 waits = true;

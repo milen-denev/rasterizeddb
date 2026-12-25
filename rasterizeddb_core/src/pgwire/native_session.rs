@@ -2920,11 +2920,12 @@ mod tests {
         let native = NativeSession::new(db, "rasterized", true, true, true);
         let failed = |answer: &[u8]| answer.first() == Some(&3);
         let (mut first, mut second) = (native.new_state(), native.new_state());
-        for (state, sql) in [
-            (&mut first, "CREATE TEMP TABLE one (id INT)"),
-            (&mut second, "CREATE TEMP TABLE two (id INT)"),
-            (&mut second, "CREATE TEMP VIEW three AS SELECT 3 AS id"),
+        for (of_first, sql) in [
+            (true, "CREATE TEMP TABLE one (id INT)"),
+            (false, "CREATE TEMP TABLE two (id INT)"),
+            (false, "CREATE TEMP VIEW three AS SELECT 3 AS id"),
         ] {
+            let state = if of_first { &mut first } else { &mut second };
             assert!(!failed(&Box::pin(native.run_whole(state, sql, true)).await), "{sql}");
         }
         native.keep_temp_tables(&mut second);

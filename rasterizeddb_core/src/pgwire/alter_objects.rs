@@ -448,7 +448,8 @@ async fn with_attributes(
     if routine.kind == RoutineKind::Function && routine.runs_under_settings() {
         let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
         let arity = routine.arg_types.len();
-        if let Some(user) = crate::core::rql::stored_calls::user_of(database, &routine.name, &|n| n == arity, &going) {
+        if let Some(user) = crate::core::rql::stored_calls::users_of(database, &routine.name, &|n| n == arity, &going).first() {
+            let user = user.told();
             return Err(("0A000", format!("cannot give function {} settings of its own (SET): {user} calls it", routine.name)));
         }
     }

@@ -1087,7 +1087,7 @@ fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
         (1009, array) if names_of(array).is_some() => true,
         (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
-        (BIT, BIT) | (VARBIT, VARBIT) => ty.1 > 0,
+        (1560, BIT) | (1562, VARBIT) => ty.1 > 0,
         (2249 | 2287, oid) => is_row(oid),
         _ => false,
     };
