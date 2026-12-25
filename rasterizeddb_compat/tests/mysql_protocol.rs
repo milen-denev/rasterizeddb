@@ -2707,6 +2707,12 @@ async fn mysql_procedures_have_an_owner() {
     maker.execute("CREATE TABLE Own2 (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
     maker.execute("RENAME TABLE Own2 TO Own3").await.unwrap();
     maker.execute("DROP TABLE Own3").await.unwrap();
+    // Another's IF NOT EXISTS makes nothing and records nothing: its column
+    // would be written by every UPDATE of the owner's.
+    maker.execute("CREATE TABLE `own 4` (id INT, v INT)").await.unwrap();
+    maker.execute("INSERT INTO `own 4` VALUES (1, 1)").await.unwrap();
+    other.execute("CREATE TABLE IF NOT EXISTS `own 4` (id INT, up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("UPDATE `own 4` SET v = 2").await.unwrap();
     // CREATE on the schema is asked for, as of a function.
     postgres(&s).await.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC, other").await.unwrap();
     assert!(other.execute("CREATE PROCEDURE late() SELECT 4 AS n").await.is_err());

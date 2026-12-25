@@ -8362,6 +8362,16 @@ pub(crate) fn record_names(
 /// encoded): a column's, an index's or a table's (`kind` empty or OBJECT).
 pub(crate) fn rename_records(parts: &[String], new: &str, kind: &str) -> Vec<String> {
     let names = NAMES_TABLE;
+    // No `#` name is recorded: the databases' own names are kept under one
+    // (`mssql::conn`, `DATABASES_REL`), which are no table's to write.
+    let object = kind.is_empty() || kind == "OBJECT";
+    let of = parts.len().checked_sub(if object { 1 } else { 2 }).and_then(|i| parts.get(i));
+    if of.is_some_and(|table| table.starts_with('#')) {
+        return Vec::new();
+    }
+    if object && new.starts_with('#') {
+        return of.map_or_else(Vec::new, |old| record_names(old, None, &[], &[], true));
+    }
     if kind == "COLUMN" && parts.len() >= 2 {
         let table = &parts[parts.len() - 2];
         // The old spelling goes first: a rename in case only
@@ -9860,6 +9870,11 @@ mod tests {
             ["five", "four", "o'ne", "three", "two"].map(String::from)
         );
         assert_eq!(recorded_relations(&["DROP TABLE t".to_string()]), None);
+        // Nothing under a `#` name, where the databases' names are.
+        let to = |from: &str, to: &str| recorded_relations(&rename_records(&[from.to_string()], to, "")).unwrap();
+        assert_eq!(to("mine", "#databases"), ["mine"]);
+        assert!(to("#databases", "mine").is_empty());
+        assert!(rename_records(&["#databases".to_string(), "c".to_string()], "d", "COLUMN").is_empty());
     }
 
     impl Env for TestEnv {
