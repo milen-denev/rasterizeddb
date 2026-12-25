@@ -247,6 +247,8 @@ async fn a_function_is_not_run_for_no_row() {
         ("select count(*), fw(22) from ft where id = 9", &["0,22"]),
         ("!insert into ft select 7, fw(23) from ft where a = 9 returning fw(24)", &[]),
         ("insert into ft select 7, 1 from ft where a = 9 returning fw(24)", &[]),
+        ("!create table fe (id int, a int)", &[]),
+        ("insert into ft select 7, fw(24) from fe on conflict (id) do update set a = 5 where ft.a = 1 returning id", &[]),
         ("select fw(25) from ft where id = 1 union all select 3 order by 1", &["3", "25"]),
         ("(select fw(26) from ft where a = 9) union all (select fw(27) from ft where id = 2)", &["27"]),
         ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27"]),
