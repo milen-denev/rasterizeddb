@@ -1260,6 +1260,27 @@ pub(crate) fn output_columns(sql: &str, columns: Columns<'_>) -> Option<Vec<Stri
     known.all.then_some(known.names)
 }
 
+/// How many columns the query `sql` answers, when its text says so: a constant
+/// has no name [`output_columns`] knows, and is one.
+pub(crate) fn output_width(sql: &str) -> Option<usize> {
+    let text = Text::new(sql);
+    let mut range = 0..text.toks.len();
+    while text.punct(range.start, '(') {
+        range = range.start + 1..text.inside(range.start);
+    }
+    let writes = |q: &Query| q.parts.iter().any(|p| p.items.iter().any(|i| i.target));
+    let part = text.queries.iter().find(|q| q.range == range && !writes(q))?.parts.first()?;
+    let at = part.range.start;
+    if text.kw(at, "VALUES") && text.punct(at + 1, '(') {
+        return Some(text.pieces(at + 2..text.inside(at + 1)).len());
+    }
+    let items = text.select_items(part)?;
+    match items.is_empty() || items.iter().any(|item| item.is_empty() || text.punct(item.end - 1, '*')) {
+        true => output_columns(sql, &|_: &str| None).map(|names| names.len()),
+        false => Some(items.len()),
+    }
+}
+
 impl Part {
     /// The items an expression at `at` sees.
     fn seen_from(&self, at: usize) -> Vec<&Item> {
