@@ -27,7 +27,7 @@ use log::{error, info, warn};
 use rclite::Arc;
 
 use super::Database;
-use super::partitioned::unique_key_refusal;
+use super::partitioned::declared_key_refusal;
 use super::relation::Relation;
 use super::rewrite::FileSet;
 use crate::core::partition::files;
@@ -164,7 +164,9 @@ impl Database {
                 // or after `CONSTRAINT`.
                 let (clause, _) = crate::core::rql::unique_key::strip_if_not_exists(description);
                 match crate::core::rql::unique_key::parse_clause(&clause, t) {
-                    Ok(Some(unique)) => unique_key_refusal(&key, &unique.columns).map(|why| format!("{why} {SUFFIX}")),
+                    Ok(Some(unique)) => declared_key_refusal(&key, &unique, t)
+                        // (PostgreSQL's own words, which end with their DETAIL.)
+                        .map(|why| if unique.exclusion.is_some() { why } else { format!("{why} {SUFFIX}") }),
                     _ => None,
                 }
             }

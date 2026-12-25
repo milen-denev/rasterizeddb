@@ -1372,7 +1372,7 @@ fn cache_generation_for(_visibility: &Visibility, generation: u64) -> Option<u64
 /// `{"a":1.0}` collide in PostgreSQL's unique index, and the hash index and
 /// key stripe a check goes through already key them alike.
 #[inline]
-fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
+pub(crate) fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
     // A legacy `CHAR` by its one stored form: an older build's `'a '` cell is
     // the `'a'` a new write stores (`value_codec::legacy_char_canonical`), and
     // compared byte for byte a UNIQUE column took the second.
@@ -1481,6 +1481,31 @@ pub(crate) struct OwnKeys {
     /// Their keys are the ones in `written`, so the table's view of them is
     /// skipped.
     updated: std::collections::HashSet<u64>,
+    /// Per exclusion constraint and the values of its `=` columns, the keys
+    /// written so far: they are compared, not looked up.
+    excluding: std::collections::HashMap<(usize, Vec<u8>), Vec<Vec<Vec<u8>>>>,
+}
+
+/// A new row's key under an exclusion constraint, and what it met.
+struct Excluding<'a> {
+    /// Each column, the value written to it, and its operator.
+    compared: Vec<(&'a SchemaField, &'a [u8], crate::core::rql::exclusion::Operator)>,
+    /// The key of the row it conflicts with.
+    existing: Vec<Vec<u8>>,
+}
+
+impl Excluding<'_> {
+    /// Whether every operator is true of the key and the one `other` gives,
+    /// column by column; a NULL (`None`) conflicts with nothing.
+    fn conflicts<'v>(&self, other: impl Fn(usize) -> Option<&'v [u8]>) -> std::result::Result<bool, String> {
+        for (at, (field, value, operator)) in self.compared.iter().enumerate() {
+            let Some(stored) = other(at) else { return Ok(false) };
+            if !operator.holds(&field.db_type, stored, value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// About what the log keeps in memory of a row overwritten in place, until
@@ -1527,6 +1552,23 @@ impl OwnKeys {
     /// statement already wrote it.
     fn claim(&mut self, constraint: usize, key: Vec<u8>) -> bool {
         self.written.entry(constraint).or_default().insert(key)
+    }
+
+    /// Whether an earlier row of the statement wrote a key `row` conflicts
+    /// with under the exclusion constraint `constraint`, that key then in
+    /// `row.existing`; else `row`'s is kept for the rows to come.
+    fn meets(&mut self, constraint: usize, row: &mut Excluding<'_>) -> std::result::Result<bool, String> {
+        use crate::core::rql::exclusion::Operator;
+        let equal = Self::key(row.compared.iter().filter(|(_, _, op)| *op == Operator::Equal).map(|(f, v, _)| (*f, *v)));
+        let earlier = self.excluding.entry((constraint, equal)).or_default();
+        for other in earlier.iter() {
+            if row.conflicts(|at| other.get(at).map(Vec::as_slice))? {
+                row.existing = other.clone();
+                return Ok(true);
+            }
+        }
+        earlier.push(row.compared.iter().map(|(_, v, _)| v.to_vec()).collect());
+        Ok(false)
     }
 }
 
@@ -5001,15 +5043,27 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
+            // An exclusion constraint compares by its operators.
+            if let Some(exclusion) = &key.exclusion {
+                let compared = tuple.iter().zip(&exclusion.operators).map(|((f, v), op)| (*f, *v, *op)).collect();
+                let excluding = Excluding { compared, existing: Vec::new() };
+                let met = Box::pin(self.excluded(position, excluding, exclude_id, visibility, written_by, own.as_deref_mut(), condition))
+                    .await?;
+                if let Some(message) = met {
+                    violations.push(key.columns.clone(), &key.name, message);
+                }
+                continue;
+            }
+
             let stale = own.as_deref().map(|o| &o.updated);
             #[cfg(feature = "columnar")]
             let found = if self.schema.special.is_column_only() {
                 Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
             } else {
-                self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?
+                self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?
             };
             #[cfg(not(feature = "columnar"))]
-            let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?;
+            let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?;
             if let Some((existing, in_flight)) = found {
                 // Another transaction's unfinished write: replayed, not
                 // guessed at — the single-column rule above, for the reason
@@ -5046,8 +5100,87 @@ impl<S: StorageIO> Table<S> {
         violations.into_result()
     }
 
+    /// What a new row's key is refused for under the exclusion constraint at
+    /// `position`: the message of the first row it conflicts with, `None`
+    /// when there is none. As a key's own check in [`Self::check_unique`]
+    /// has it: the rows under the values of its `=` columns are asked, one
+    /// that is not finished yet is waited for, and an UPDATE's own rows count.
+    #[allow(clippy::too_many_arguments)]
+    async fn excluded(
+        &self,
+        position: usize,
+        mut row: Excluding<'_>,
+        exclude_id: Option<u64>,
+        visibility: &Visibility,
+        written_by: TxId,
+        own: Option<&mut OwnKeys>,
+        condition: Option<&crate::core::rql::expr::Cond>,
+    ) -> Result<Option<String>> {
+        use crate::core::rql::exclusion::Operator;
+        let key = &self.schema.unique_keys[position];
+        let equal: Vec<(&SchemaField, &[u8])> =
+            row.compared.iter().filter(|(_, _, op)| *op == Operator::Equal).map(|(f, v, _)| (*f, *v)).collect();
+        let stale = own.as_deref().map(|o| &o.updated);
+        // (A column-only table takes none: `Database::add_table`.)
+        let found =
+            self.find_row_with_tuple(&equal, exclude_id, stale, visibility, written_by, condition, Some(&mut row)).await?;
+        if let Some((existing, in_flight)) = found {
+            if in_flight {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "exclusion constraint {} is being written by another transaction{}",
+                        key.describe(),
+                        Self::CONFLICT_RETRYABLE
+                    ),
+                ));
+            }
+            log::debug!("{}: row {existing} conflicts with the one written (updating {exclude_id:?})", key.name);
+            return Ok(Some(self.exclusion_message(key, &row)));
+        }
+        if let Some(own) = own
+            && own
+                .meets(Self::unique_key_constraint(position), &mut row)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+        {
+            return Ok(Some(self.exclusion_message(key, &row)));
+        }
+        Ok(None)
+    }
+
+    /// The conflict of `row` with the key it met, which pgwire sends as
+    /// PostgreSQL's message and DETAIL (`duplicate_key`).
+    fn exclusion_message(&self, key: &crate::core::rql::unique_key::UniqueKey, row: &Excluding<'_>) -> String {
+        let mut message = format!("conflicting key value violates exclusion constraint \"{}\"", key.name);
+        // (What a collation compares is not the value written.)
+        if !row.compared.iter().any(|(f, _, _)| crate::core::rql::collation::is_companion(&f.name)) {
+            let shown = |value: &[u8], field: &SchemaField| {
+                crate::core::rql::failing_row::text_of(field, value).unwrap_or_else(|| format!("{value:02x?}"))
+            };
+            let columns: Vec<String> = row
+                .compared
+                .iter()
+                .map(|(f, _, _)| crate::core::rql::exclusion::shown_column(&f.name, &self.schema.generated))
+                .collect();
+            let written: Vec<String> = row.compared.iter().map(|(f, v, _)| shown(v, f)).collect();
+            let existing: Vec<String> = row.compared.iter().zip(&row.existing).map(|((f, _, _), v)| shown(v, f)).collect();
+            let columns = columns.join(", ");
+            message.push_str(&format!(
+                ": key ({columns})=({}) conflicts with existing key ({columns})=({})",
+                written.join(", "),
+                existing.join(", ")
+            ));
+        }
+        crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+        message
+    }
+
     /// Id of a live row whose whole tuple equals `tuple`, other than
     /// `exclude_id`.
+    ///
+    /// `excluding`: of an exclusion constraint, whose `=` columns `tuple` is
+    /// (it may have none, and every row is read then), a row conflicts only
+    /// when all its operators are true; its key is put there.
     ///
     /// The filter can only narrow on one column at a time, so the probe runs on
     /// the first column it indexes and every surviving candidate is then
@@ -5062,13 +5195,23 @@ impl<S: StorageIO> Table<S> {
         visibility: &Visibility,
         written_by: TxId,
         predicate: Option<&crate::core::rql::expr::Cond>,
+        mut excluding: Option<&mut Excluding<'_>>,
     ) -> Result<Option<(u64, bool)>> {
         // As for one column: sampled again while a round meets a version
         // replaced after the snapshot (see `Supersessions`).
         let mut supersessions = Supersessions::default();
         for _ in 0..Supersessions::MAX_ROUNDS {
             let found = self
-                .find_row_with_tuple_once(tuple, exclude_id, stale, visibility, written_by, predicate, &mut supersessions)
+                .find_row_with_tuple_once(
+                    tuple,
+                    exclude_id,
+                    stale,
+                    visibility,
+                    written_by,
+                    predicate,
+                    excluding.as_deref_mut(),
+                    &mut supersessions,
+                )
                 .await?;
             if found.is_some() || !supersessions.take_fresh() {
                 return Ok(found);
@@ -5095,6 +5238,7 @@ impl<S: StorageIO> Table<S> {
         // A partial key's predicate: a row holding the tuple conflicts only
         // when the predicate holds for it too.
         predicate: Option<&crate::core::rql::expr::Cond>,
+        excluding: Option<&mut Excluding<'_>>,
         supersessions: &mut Supersessions,
     ) -> Result<Option<(u64, bool)>> {
         let d = self.data()?;
@@ -5173,6 +5317,31 @@ impl<S: StorageIO> Table<S> {
             if let Some(flag) = self.null_companion(field) {
                 let (column_offset, schema_id) =
                     calc.calculate_schema_offset(&flag.name, &self.schema.fields);
+                columns_fetching_data.push(ColumnFetchingData {
+                    column_offset,
+                    column_type: flag.db_type.clone(),
+                    size: flag.size,
+                    schema_id,
+                });
+                flag_ids.push(schema_id);
+            }
+        }
+        // The columns an exclusion constraint compares otherwise than by `=`.
+        let mut compared_ids: Vec<u64> = Vec::new();
+        for (field, _, _) in excluding.as_deref().into_iter().flat_map(|e| e.compared.iter()) {
+            let (column_offset, schema_id) = calc.calculate_schema_offset(&field.name, &self.schema.fields);
+            compared_ids.push(schema_id);
+            if columns_fetching_data.iter().any(|c| c.schema_id == schema_id) {
+                continue;
+            }
+            columns_fetching_data.push(ColumnFetchingData {
+                column_offset,
+                column_type: field.db_type.physical(),
+                size: field.size,
+                schema_id,
+            });
+            if let Some(flag) = self.null_companion(field) {
+                let (column_offset, schema_id) = calc.calculate_schema_offset(&flag.name, &self.schema.fields);
                 columns_fetching_data.push(ColumnFetchingData {
                     column_offset,
                     column_type: flag.db_type.clone(),
@@ -5277,6 +5446,17 @@ impl<S: StorageIO> Table<S> {
             if !all_match {
                 continue;
             }
+            let compared = |at: usize| {
+                let id = *compared_ids.get(at)?;
+                row.columns.iter().find(|c| u64::from(c.schema_id) == id).map(|c| c.data.into_slice())
+            };
+            if let Some(excluding) = excluding.as_deref()
+                && !excluding
+                    .conflicts(compared)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            {
+                continue;
+            }
             if let Some(predicate) = predicate {
                 // An unwind is an error here: an UPDATE asks with its storage
                 // transaction open.
@@ -5294,6 +5474,10 @@ impl<S: StorageIO> Table<S> {
                 }
                 continue;
             };
+            if let Some(excluding) = excluding {
+                excluding.existing =
+                    (0..compared_ids.len()).map(|at| compared(at).unwrap_or_default().to_vec()).collect();
+            }
             return Ok(Some((pointer.row_id(), in_flight)));
         }
 
@@ -5507,6 +5691,19 @@ impl<S: StorageIO> Table<S> {
             let Some(mut values) = values else {
                 continue;
             };
+            // Two rows that may conflict under an exclusion constraint have
+            // its `=` columns alike, all rows of one that has none.
+            if let Some(exclusion) = &key.exclusion {
+                if !values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
+                    let equal = values
+                        .into_iter()
+                        .zip(&exclusion.operators)
+                        .filter(|(_, op)| **op == crate::core::rql::exclusion::Operator::Equal)
+                        .map(|(value, _)| value);
+                    stripes.push(Self::constraint_hash(Self::unique_key_constraint(position), equal));
+                }
+                continue;
+            }
             if key.nulls_equal {
                 self.with_null_flags(&mut values, row_write);
             } else if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
@@ -5583,7 +5780,8 @@ impl<S: StorageIO> Table<S> {
             // A partial key names no single row: every soft-deleted copy
             // shares it. Its stripe is still taken through `lock_more`. (So is
             // that of a key whose NULLs are equal, which has them in it.)
-            if key.predicate.is_some() || key.nulls_equal {
+            // An exclusion constraint names no single row either.
+            if !key.is_whole() || key.nulls_equal {
                 continue;
             }
             let fields = self.unique_key_fields(key)?;

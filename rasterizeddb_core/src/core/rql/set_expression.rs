@@ -290,6 +290,8 @@ struct Key {
     fields: Vec<SchemaField>,
     nulls_equal: bool,
     seen: std::collections::HashSet<Vec<u8>>,
+    /// The keys before it, of an exclusion constraint.
+    met: crate::core::rql::exclusion::Met,
 }
 
 impl Judged {
@@ -312,7 +314,7 @@ impl Judged {
         if keys {
             let field = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).cloned();
             for f in schema.fields.iter().filter(|f| !f.is_deleted && f.is_unique && is_changed(&f.name)) {
-                over.push(Key { at: None, fields: vec![f.clone()], nulls_equal: false, seen: Default::default() });
+                over.push(Key { at: None, fields: vec![f.clone()], nulls_equal: false, seen: Default::default(), met: Default::default() });
             }
             for (at, k) in schema.unique_keys.iter().enumerate().filter(|(_, k)| !k.is_deleted) {
                 // A partial index over other columns may take in other rows.
@@ -321,7 +323,7 @@ impl Judged {
                 }
                 let fields: Option<Vec<SchemaField>> = k.columns.iter().map(|c| field(c)).collect();
                 if let Some(fields) = fields {
-                    over.push(Key { at: Some(at), fields, nulls_equal: k.nulls_equal, seen: Default::default() });
+                    over.push(Key { at: Some(at), fields, nulls_equal: k.nulls_equal, seen: Default::default(), met: Default::default() });
                 }
             }
         }
@@ -349,6 +351,17 @@ impl Judged {
             {
                 continue;
             }
+            if let Some(at) = key.at
+                && let Some(exclusion) = &self.schema.unique_keys[at].exclusion
+            {
+                use crate::core::rql::exclusion::broken_by;
+                let Some(values) = values_of(&key.fields, &self.schema.fields, &row.columns_writing_data) else { continue };
+                if let Some(before) = key.met.add(exclusion, &key.fields, values.clone())? {
+                    let (constraint, generated) = (&self.schema.unique_keys[at], &self.schema.generated);
+                    return Err(broken_by(constraint, table, &key.fields, generated, &values, &before));
+                }
+                continue;
+            }
             let Some(value) = key_of(&key.fields, key.nulls_equal, &self.schema.fields, &row.columns_writing_data) else { continue };
             if !key.seen.insert(value) {
                 let columns: Vec<String> = key.fields.iter().map(|f| f.name.clone()).collect();
@@ -370,6 +383,13 @@ fn as_read(row: &RowWrite) -> crate::core::row::row::Row {
         });
     }
     read
+}
+
+/// The values a row has in `fields`; `None` with a NULL among them.
+fn values_of(fields: &[SchemaField], all: &[SchemaField], row: &[ColumnWritePayload]) -> Option<Vec<Vec<u8>>> {
+    let cell = |f: &SchemaField| row.iter().find(|c| c.write_order as u64 == f.write_order).map(|c| c.data.into_slice());
+    let null = |f: &SchemaField| nullable::flag_field(&f.name, all).and_then(cell).is_some_and(nullable::flag_is_set);
+    fields.iter().map(|f| if null(f) { None } else { cell(f).map(<[u8]>::to_vec) }).collect()
 }
 
 /// The key a row has over `fields`, equal for two rows exactly when the keys

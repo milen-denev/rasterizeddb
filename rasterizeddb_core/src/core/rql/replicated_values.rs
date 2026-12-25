@@ -792,7 +792,7 @@ fn fold_add_column_default(sql: &str, database: &crate::core::database::Database
             .and_then(|r| strip_word(r, "NOT"))
             .and_then(|r| strip_word(r, "EXISTS"));
         let definition = if_not_exists.unwrap_or(after_column);
-        let is_constraint = ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE"]
+        let is_constraint = ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE", "NOT"]
             .iter()
             .any(|k| strip_word(definition, k).is_some());
         let (without_default, expression) = crate::core::rql::column_default::split_clause(definition);

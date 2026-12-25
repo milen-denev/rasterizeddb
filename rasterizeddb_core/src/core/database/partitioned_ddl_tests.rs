@@ -524,8 +524,9 @@ async fn a_failed_header_rewrite_puts_the_schema_files_back() {
 /// and quoted names holding a space or a keyword, on a plain and a
 /// partitioned table: CHECK, UNIQUE and IF NOT EXISTS all run (or are
 /// refused for the partitioned rule) and none panics; `"my key"` is an
-/// enforced UNIQUE named `my key`; `"unique"` naming an EXCLUDE is accepted
-/// as before, unenforced.
+/// enforced UNIQUE named `my key`; `"unique"` naming an EXCLUDE is an
+/// exclusion constraint of that name, for which the partitioned table wants
+/// its key among the columns WITH `=`, as PostgreSQL does.
 ///
 /// Mutations: the keyword match slicing by bytes again (a panic); the
 /// unread-UNIQUE scan reading the name too (`"unique" EXCLUDE` refused); the
@@ -561,7 +562,7 @@ async fn non_ascii_and_quoted_constraint_names_on_both_table_kinds() {
             format!("ALTER TABLE {t} ADD CONSTRAINT IF NOT EXISTS \"名\" UNIQUE (a, d)"),
             format!("CREATE UNIQUE INDEX IF NOT EXISTS 索引 ON {t} (a, c, d)"),
             format!("ALTER TABLE {t} ADD CONSTRAINT \"my key\" UNIQUE (a, c, d)"),
-            format!("ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (c WITH =)"),
+            format!("ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (a WITH =, c WITH =)"),
         ] {
             try_exec(&db, &ddl).await.unwrap_or_else(|e| panic!("`{ddl}`: {e}"));
         }
@@ -578,7 +579,13 @@ async fn non_ascii_and_quoted_constraint_names_on_both_table_kinds() {
         assert!(e.to_ascii_lowercase().contains("check"), "{t}: {e}");
         let e = try_exec(&db, &format!("INSERT INTO {t} (a, c, d) VALUES (1, 11, 100)")).await.expect_err("名");
         assert!(e.to_ascii_lowercase().contains("duplicate"), "{t}: {e}");
+        assert_eq!(uniques.iter().filter(|u| *u == "unique").count(), 1, "{t}: {uniques:?}");
     }
+    exec(&db, "ALTER TABLE pl ADD CONSTRAINT own EXCLUDE (d WITH =)").await;
+    let e = try_exec(&db, "INSERT INTO pl (a, c, d) VALUES (3, 30, 100)").await.expect_err("own");
+    assert!(e.contains("violates exclusion constraint \"own\""), "{e}");
+    let e = try_exec(&db, "ALTER TABLE pk ADD CONSTRAINT own EXCLUDE (d WITH =)").await.expect_err("without the key");
+    assert!(e.contains("EXCLUDE constraint on table \"pk\" lacks column \"a\""), "{e}");
     for ddl in ["ALTER TABLE pk ADD CONSTRAINT 価格_u UNIQUE (d)", "CREATE UNIQUE INDEX IF NOT EXISTS 価格_v ON pk (d)"] {
         let e = try_exec(&db, ddl).await.expect_err(ddl);
         assert!(e.contains("does not contain partition key column"), "`{ddl}`: {e}");

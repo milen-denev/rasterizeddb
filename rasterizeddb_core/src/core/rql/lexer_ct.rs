@@ -279,7 +279,14 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         let mut primary_key: Option<String> = None;
         // The columns a table-level `PRIMARY KEY (…)` names, of any arity.
         let mut key_columns: Vec<String> = Vec::new();
+        // And those a table-level `NOT NULL a` does.
+        let mut not_null_columns: Vec<String> = Vec::new();
         let mut generated: Vec<crate::core::rql::generated::GeneratedColumn> = Vec::new();
+        // The `EXCLUDE`s without a name, each with its `<table>_<columns>`,
+        // and the hidden columns the expressions of any are kept in.
+        let mut unnamed_exclusions: Vec<(usize, String)> = Vec::new();
+        let mut exclusion_columns: Vec<(String, String)> = Vec::new();
+        let mut exclusion_included: Vec<String> = Vec::new();
         let mut checks: Vec<crate::core::rql::check::CheckConstraint> = Vec::new();
         // Whether each check's name was written (`CONSTRAINT c CHECK …`)
         // rather than derived, for the duplicate rule below.
@@ -340,6 +347,37 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         }
                     }
                 }
+                match crate::core::rql::unique_key::not_null_clause(col_def) {
+                    Ok(Some(column)) => {
+                        not_null_columns.push(column);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        rejection.replace(reason);
+                        return None;
+                    }
+                }
+                match crate::core::rql::exclusion::parse(col_def, &table_name) {
+                    Ok(Some(read)) => {
+                        if !read.named {
+                            unnamed_exclusions.push((unique_keys.len(), read.stem));
+                        }
+                        unique_keys.push(read.key);
+                        exclusion_included.extend(read.included);
+                        for expression in read.expressions {
+                            if !exclusion_columns.contains(&expression) {
+                                exclusion_columns.push(expression);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        rejection.replace(reason);
+                        return None;
+                    }
+                }
                 // Table-level `UNIQUE (...)` / `PRIMARY KEY (...)`, of any
                 // arity. A composite constrains the tuple, so it goes to the
                 // sidecar rather than onto the columns individually — flagging
@@ -353,6 +391,13 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                             key_columns.extend(key.columns.iter().cloned());
                         }
                         unique_keys.push(key);
+                    }
+                    // Read as nothing there is, it would be dropped in silence.
+                    Ok(None) if foreign_key_clause(col_def).is_none() => {
+                        let rest = crate::core::rql::unique_key::split_constraint_name(col_def).map_or(col_def, |(_, rest)| rest);
+                        let word = rest.split_whitespace().next().unwrap_or(")");
+                        rejection.replace(format!("syntax error at or near \"{word}\""));
+                        return None;
                     }
                     Ok(None) => {}
                     Err(reason) => {
@@ -760,6 +805,11 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         // b)` left both nullable, and `INSERT … VALUES (NULL, 1)` was stored.
         // Nullability is the companion column, so a key column gets none.
         nullable_columns.retain(|c| !key_columns.iter().any(|k| k == c));
+        if let Some(unknown) = not_null_columns.iter().find(|c| !columns.iter().any(|have| have.name.eq_ignore_ascii_case(c))) {
+            rejection.replace(format!("column \"{unknown}\" of relation \"{table_name}\" does not exist"));
+            return None;
+        }
+        nullable_columns.retain(|c| !not_null_columns.iter().any(|k| k.eq_ignore_ascii_case(c)));
 
         // An unnamed foreign key is `<table>_<column>_fkey`, numbered past
         // every other constraint name the statement declares, as
@@ -797,6 +847,48 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 }
             }
+        }
+
+        let declared = |c: &str| columns.iter().any(|have| have.name.eq_ignore_ascii_case(c));
+        if let Some(reason) = crate::core::rql::exclusion::included_missing(&exclusion_included, declared) {
+            rejection.replace(reason);
+            return None;
+        }
+
+        // An unnamed exclusion constraint is `<table>_<columns>_excl`,
+        // numbered past the others, as PostgreSQL's `ChooseIndexName` has it.
+        for (at, stem) in unnamed_exclusions {
+            let taken = |name: &str| {
+                unique_keys.iter().enumerate().any(|(i, k)| i < at && k.name.eq_ignore_ascii_case(name))
+                    || checks.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+            };
+            match crate::core::rql::unique_key::choose_name(&stem, crate::core::rql::exclusion::LABEL, taken) {
+                Ok(name) => unique_keys[at].name = name,
+                Err(reason) => {
+                    rejection.replace(reason);
+                    return None;
+                }
+            }
+        }
+        // The expressions of the exclusion constraints, each in a hidden
+        // column whose type is read once the table's columns are known
+        // (`exclusion::settle`).
+        for (column, expression) in exclusion_columns {
+            if expression.len() > crate::core::rql::generated::MAX_EXPRESSION_LEN {
+                rejection.replace(format!(
+                    "a generation expression may be at most {} characters",
+                    crate::core::rql::generated::MAX_EXPRESSION_LEN
+                ));
+                return None;
+            }
+            nullable_columns.push(column.clone());
+            columns.push(CreateColumnData { name: column.clone(), data_type: DbType::STRING });
+            generated.push(crate::core::rql::generated::GeneratedColumn {
+                column,
+                expression,
+                written: None,
+                is_deleted: false,
+            });
         }
 
         // Companion columns come after every declared column, so the user's
@@ -1662,6 +1754,7 @@ fn is_table_constraint(def: &str) -> bool {
         "CHECK",
         "CONSTRAINT",
         "EXCLUDE",
+        "NOT NULL",
     ]
     .iter()
     .any(|kw| {

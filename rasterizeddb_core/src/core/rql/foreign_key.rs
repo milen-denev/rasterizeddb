@@ -1123,7 +1123,7 @@ pub fn referenced_key_refusal(fk: &ForeignKey, parent: &ReferencedSide<'_>) -> O
             flags[0]
                 || parent.primary_key.is_some_and(|p| p.eq_ignore_ascii_case(column))
                 || parent.unique_keys.iter().any(|k| {
-                    !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(column)
+                    !k.is_deleted && k.is_whole() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(column)
                 })
         }
         columns => {
@@ -1136,7 +1136,7 @@ pub fn referenced_key_refusal(fk: &ForeignKey, parent: &ReferencedSide<'_>) -> O
             // referenced list against a unique index.
             parent.unique_keys.iter().any(|k| {
                 !k.is_deleted
-                    && k.predicate.is_none()
+                    && k.is_whole()
                     && k.columns.len() == columns.len()
                     && columns.iter().all(|c| k.columns.iter().any(|kc| kc.eq_ignore_ascii_case(c)))
             })

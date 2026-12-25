@@ -124,11 +124,11 @@ pub(crate) fn expand(
             }
         }
         if copied.indexes {
-            for constraint in constraints.iter().filter(|c| c.contype == "p" || c.contype == "u") {
+            for constraint in constraints.iter().filter(|c| matches!(c.contype, "p" | "u" | "x")) {
                 // Named as the new table's own, as PostgreSQL names them.
                 out.push(constraint.definition.clone());
             }
-            let constrained = |index: i64| constraints.iter().any(|c| c.index == index && (c.contype == "p" || c.contype == "u"));
+            let constrained = |index: i64| constraints.iter().any(|c| c.index == index && matches!(c.contype, "p" | "u" | "x"));
             for index in indexes.iter().filter(|i| !constrained(i.oid)) {
                 let Some(on) = index.definition.find(" ON public.") else { continue };
                 let Some(using) = index.definition[on..].find(" USING ") else { continue };

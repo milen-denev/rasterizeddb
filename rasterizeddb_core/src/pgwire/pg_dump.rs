@@ -1789,7 +1789,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     let constraint = rel
                         .constraints
                         .iter()
-                        .find(|c| matches!(c.contype, "p" | "u") && c.index == index.oid);
+                        .find(|c| matches!(c.contype, "p" | "u" | "x") && c.index == index.oid);
                     // The parent's key this one is a part of: `pg_dump` adds
                     // a constraint to the parent `ONLY`.
                     let part_of = above.zip(constraint).and_then(|(p, own)| {

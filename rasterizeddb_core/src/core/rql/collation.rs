@@ -327,7 +327,7 @@ pub fn companion_of(name: &str) -> Option<(&str, Strength)> {
 /// list.
 pub(crate) fn kept_for_primary_key(schema: &crate::core::row::schema::TableSchema, name: &str) -> bool {
     let Some(key) = schema.unique_keys.iter().find(|k| {
-        !k.is_deleted && !k.primary && !k.from_index && k.predicate.is_none() && k.name.eq_ignore_ascii_case(name)
+        !k.is_deleted && !k.primary && !k.from_index && k.is_whole() && k.name.eq_ignore_ascii_case(name)
     }) else {
         return false;
     };
@@ -540,7 +540,7 @@ fn declared(sql: &str) -> Result<Vec<(String, Strength)>, String> {
         let head = first.to_ascii_uppercase();
         if matches!(
             head.as_str(),
-            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "EXCLUDE" | "LIKE"
+            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "EXCLUDE" | "NOT" | "LIKE"
         ) {
             continue;
         }
@@ -731,16 +731,10 @@ pub fn apply_to_create(
         // own name.
         if let Some(at) = ct.unique_columns.iter().position(|c| c.eq_ignore_ascii_case(&name)) {
             ct.unique_columns.remove(at);
-            ct.unique_keys.push(unique_key::UniqueKey {
-                name: unique_key::implicit_key_name(&ct.table_name, &name),
-                columns: vec![companion.clone()],
-                is_deleted: false,
-                predicate: None,
-                compiled: Default::default(),
-                from_index: false,
-                primary: false,
-                nulls_equal: false,
-            });
+            ct.unique_keys.push(unique_key::UniqueKey::new(
+                unique_key::implicit_key_name(&ct.table_name, &name),
+                vec![companion.clone()],
+            ));
         }
         for key in ct.unique_keys.iter_mut() {
             for c in key.columns.iter_mut() {
@@ -752,16 +746,10 @@ pub fn apply_to_create(
         // A primary key stays on the column (rows are found by it); the
         // collation's uniqueness is a key on the companion beside it.
         if ct.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(&name)) {
-            ct.unique_keys.push(unique_key::UniqueKey {
-                name: unique_key::name_with_label(&format!("{}_{}", ct.table_name, name), "_ci_key"),
-                columns: vec![companion.clone()],
-                is_deleted: false,
-                predicate: None,
-                compiled: Default::default(),
-                from_index: false,
-                primary: false,
-                nulls_equal: false,
-            });
+            ct.unique_keys.push(unique_key::UniqueKey::new(
+                unique_key::name_with_label(&format!("{}_{}", ct.table_name, name), "_ci_key"),
+                vec![companion.clone()],
+            ));
         }
     }
     Ok(())
@@ -1427,6 +1415,21 @@ pub fn constraint_on_keys(
             .collect()
     };
     let render = |cols: &[String]| cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+    let (exclusion, tolerant) = crate::core::rql::unique_key::strip_if_not_exists(description);
+    if crate::core::rql::exclusion::is_clause(&exclusion) {
+        let Some(read) = crate::core::rql::exclusion::parse(&exclusion, "")? else { return Ok(None) };
+        let tolerance = if tolerant { "IF NOT EXISTS " } else { "" };
+        // (One over an expression is read again over its hidden column.)
+        if !read.expressions.is_empty() || read.key.columns.iter().all(|c| of(c, fields).is_binary()) {
+            return Ok(None);
+        }
+        let shown = |c: &str| ident(&companion_name(c, of(c, fields)).unwrap_or_else(|| c.to_string()));
+        // Without a name it stays so, with what its name is derived from.
+        let name = if read.named { format!("CONSTRAINT {} ", ident(&read.key.name)) } else { String::new() };
+        let included = if read.included.is_empty() { String::new() } else { format!(" INCLUDE ({})", render(&read.included)) };
+        return Ok(crate::core::rql::exclusion::definition(&read.key, shown)
+            .map(|clause| format!("{tolerance}{name}{clause}{included}")));
+    }
     if let Some(fk) = find("FOREIGN", 0) {
         let Some(child_span) = list_after(fk) else { return Ok(None) };
         let Some(refs) = find("REFERENCES", child_span.1) else { return Ok(None) };

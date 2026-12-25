@@ -119,6 +119,11 @@ pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
 /// a plain one and let the second NULL in.
 pub const UNIQUE_NULLS_V1: &str = "unique_nulls_not_distinct_v1";
 
+/// A table in the directory has an exclusion constraint
+/// (`UniqueKey::exclusion`). A build before 1.2.10 would hold its columns
+/// unique, which refuses rows that may stand.
+pub const EXCLUSION_V1: &str = "exclusion_constraints_v1";
+
 /// A table in the directory is partitioned by a `numeric`, `double
 /// precision`, `time` or `bytea` column. A build before 1.2.10 knows no such
 /// key: it would read the parent as a table with no rows.
@@ -162,6 +167,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
     (COLUMN_ONLY_KEYS_V1, "column-only tables with a PRIMARY KEY or UNIQUE constraint"),
     (UNIQUE_NULLS_V1, "UNIQUE constraints and indexes with NULLS NOT DISTINCT"),
+    (EXCLUSION_V1, "exclusion constraints (EXCLUDE USING …)"),
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
     (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
@@ -186,6 +192,7 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
     (ROLLUP_DISTINCT_V1, [1, 2, 10]),
     (COLUMN_ONLY_KEYS_V1, [1, 2, 10]),
     (UNIQUE_NULLS_V1, [1, 2, 10]),
+    (EXCLUSION_V1, [1, 2, 10]),
     (PARTITION_KEY_TYPES_V1, [1, 2, 10]),
 ];
 
@@ -287,6 +294,7 @@ fn built_in() -> &'static [&'static str] {
         }
         k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1, UNIQUE_NULLS_V1]);
         k.push(PARTITION_KEY_TYPES_V1);
+        k.push(EXCLUSION_V1);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -581,6 +589,9 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
     for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_equal_nulls)? {
         require(&database, UNIQUE_NULLS_V1)?;
     }
+    for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_an_exclusion)? {
+        require(&database, EXCLUSION_V1)?;
+    }
     // A build without the feature cannot set this flag, nor open what needs
     // it; it is set by one that can.
     if known().contains(&COMPRESSED_VALUES_V1) {
@@ -622,7 +633,7 @@ pub fn fence_composite_foreign_keys(dir: &Path, keys: &[crate::core::rql::foreig
     require(dir, COMPOSITE_FOREIGN_KEY_V1)
 }
 
-/// Sets [`UNIQUE_NULLS_V1`] and [`COLUMN_ONLY_KEYS_V1`] in `dir` when a
+/// Sets [`UNIQUE_NULLS_V1`], [`EXCLUSION_V1`] and [`COLUMN_ONLY_KEYS_V1`] in `dir` when a
 /// table's keys need them and the flag is not set yet, as
 /// [`fence_composite_foreign_keys`] does its own.
 pub fn fence_unique_keys(dir: &Path, schema: &crate::core::row::schema::TableSchema) -> io::Result<()> {
@@ -630,7 +641,8 @@ pub fn fence_unique_keys(dir: &Path, schema: &crate::core::row::schema::TableSch
     let equal = keys().any(|k| k.nulls_equal);
     let column_only = schema.special.is_column_only()
         && (keys().next().is_some() || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted));
-    for (needed, flag) in [(equal, UNIQUE_NULLS_V1), (column_only, COLUMN_ONLY_KEYS_V1)] {
+    let excludes = keys().any(|k| k.exclusion.is_some());
+    for (needed, flag) in [(equal, UNIQUE_NULLS_V1), (excludes, EXCLUSION_V1), (column_only, COLUMN_ONLY_KEYS_V1)] {
         if needed && !flags(dir).map_err(io::Error::other)?.iter().any(|f| f == flag) {
             require(dir, flag)?;
         }

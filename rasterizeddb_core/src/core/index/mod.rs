@@ -2828,10 +2828,19 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
     // not only the rows its predicate holds for. That keeps it a superset for
     // any query, so the planner may use it without knowing about predicates;
     // only the uniqueness check reads the predicate.
-    for uk in schema.unique_keys.iter().filter(|u| !u.is_deleted) {
-        let columns: Option<Vec<u32>> = uk.columns.iter().map(|c| by_name(c)).collect();
+    // (An exclusion constraint's is over the columns it compares with `=`,
+    // which several rows may share, and after every key's: one over the same
+    // columns serves both, and says that it is unique.)
+    let (excluding, keys): (Vec<_>, Vec<_>) =
+        schema.unique_keys.iter().filter(|u| !u.is_deleted).partition(|u| u.exclusion.is_some());
+    for uk in keys.into_iter().chain(excluding) {
+        let columns: Option<Vec<u32>> = match &uk.exclusion {
+            Some(exclusion) => exclusion.equal_columns(&uk.columns).map(|c| by_name(c)).collect(),
+            None => uk.columns.iter().map(|c| by_name(c)).collect(),
+        };
         if let Some(columns) = columns.filter(|c| !c.is_empty() && c.len() <= decl::MAX_COLUMNS) {
-            add(implicit(uk.name.clone(), columns), true, &mut out);
+            let unique = uk.exclusion.is_none();
+            add(IndexDecl { unique, ..implicit(uk.name.clone(), columns) }, true, &mut out);
         }
     }
     TableIndexes::with_gin(out, gins)

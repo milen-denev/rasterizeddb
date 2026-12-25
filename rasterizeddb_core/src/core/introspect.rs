@@ -1375,7 +1375,7 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
         unique_keys += schema
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && !k.is_index())
+            .filter(|k| !k.is_deleted && !k.is_index() && k.exclusion.is_none())
             .count();
         unique_indexes += schema
             .unique_keys
@@ -2210,7 +2210,11 @@ async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -
     // the label it always had.
     for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
         push(
-            if key.is_index() { "unique_index" } else { "unique_constraint" },
+            match &key.exclusion {
+                Some(_) => "exclusion_constraint",
+                None if key.is_index() => "unique_index",
+                None => "unique_constraint",
+            },
             format!("{} ({})", key.name, key.columns.join(", ")),
             "",
         );
@@ -2853,6 +2857,7 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
         let is_primary = primary_key.as_ref().is_some_and(|key| key.columns.iter().any(|c| c.eq_ignore_ascii_case(&field.name)));
         let in_unique_key = schema.unique_keys.iter().any(|k| {
             !k.is_deleted
+                && k.exclusion.is_none()
                 && k.columns
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&field.name))

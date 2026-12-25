@@ -3271,7 +3271,7 @@ with a 125-byte name on both kinds:
   - A record an older binary wrote ASCII-filtered (`mykey`) cannot be
     dropped by its original name (`"my key"`: 42704), only by the stored
     one.
-  - `EXCLUDE` is accepted and not stored, so a DROP of it gets 42704.
+  - `EXCLUDE` was accepted and not stored. (Enforced since 1.2.10.)
   - After `RENAME TO`, a one-column primary key is matched as
     `<new>_pkey`, where PostgreSQL keeps the constraint's name
     `<old>_pkey`. A composite one keeps its sidecar name `<old>_pkey`, so

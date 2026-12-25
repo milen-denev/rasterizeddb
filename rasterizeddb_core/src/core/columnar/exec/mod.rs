@@ -296,7 +296,7 @@ fn by_key(database: &Database, q: &Query) -> bool {
         return true;
     }
     if schema.unique_keys.iter().any(|k| {
-        !k.is_deleted && k.predicate.is_none() && !k.columns.is_empty() && few(rows(&mut k.columns.iter().map(|c| c.as_str())))
+        !k.is_deleted && k.is_whole() && !k.columns.is_empty() && few(rows(&mut k.columns.iter().map(|c| c.as_str())))
     }) {
         return true;
     }

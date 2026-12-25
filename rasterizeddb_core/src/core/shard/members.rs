@@ -135,6 +135,15 @@ pub fn may_have_equal_nulls(table: &str) -> Result<(), String> {
     all_know().map_err(|why| format!("0A000: UNIQUE NULLS NOT DISTINCT on \"{table}\" is not supported yet: {why}"))
 }
 
+/// Whether `table` may have an exclusion constraint: 1.2.9 says it made one and
+/// keeps nothing of it. Asked where the statement is given.
+pub fn may_exclude(table: &str) -> Result<(), String> {
+    if !is_leading() {
+        return Ok(());
+    }
+    all_know().map_err(|why| format!("0A000: an EXCLUDE constraint on \"{table}\" is not supported yet: {why}"))
+}
+
 /// Whether a generated column of `table` may be given another expression:
 /// 1.2.9 does nothing about it and says it did. Asked where the statement is
 /// given.
@@ -314,9 +323,10 @@ pub(crate) mod tests {
     /// that member cannot apply, or one of this release alone refuses it.
     #[test]
     fn what_an_older_member_cannot_apply_waits_for_it() {
-        let gates: [(fn(&str) -> Result<(), String>, &str); 5] = [
+        let gates: [(fn(&str) -> Result<(), String>, &str); 6] = [
             (may_have_keys, "a key on column-only table \"t\""),
             (may_have_equal_nulls, "UNIQUE NULLS NOT DISTINCT on \"t\""),
+            (may_exclude, "an EXCLUDE constraint on \"t\""),
             (may_set_expression, "SET EXPRESSION on \"t\""),
             (may_change_type_in_a_zone, "whose TimeZone is not UTC"),
             (may_ask_for_a_row, "a CHECK or a generated column of \"t\""),

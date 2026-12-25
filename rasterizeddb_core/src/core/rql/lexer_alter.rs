@@ -56,10 +56,8 @@ pub enum AlterAction {
     },
     /// A table-level constraint clause, as written.
     ///
-    /// The executor decides what to do with it: `FOREIGN KEY` and `UNIQUE` are
-    /// stored and enforced, while the rest — `CHECK`, `EXCLUDE` — are accepted
-    /// so a migration can proceed and reported as unenforced rather than as
-    /// done.
+    /// The executor decides what to do with it: each kind there is is stored
+    /// and enforced, and any other clause is a syntax error.
     ConstraintClause {
         /// Whether the statement drops the constraint rather than adding one.
         ///
@@ -330,7 +328,7 @@ impl AlterAction {
                         ""
                     ),
                     Ok(Some(_))
-                ) =>
+                ) || crate::core::rql::exclusion::is_clause(&crate::core::rql::unique_key::strip_if_not_exists(description).0) =>
             {
                 "ADD KEY"
             }
@@ -696,10 +694,17 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 && rest_upper.get(i + 1).map(String::as_str) == Some("NOT")
                 && rest_upper.get(i + 2).map(String::as_str) == Some("EXISTS")
                 && constraint_word(i + 3);
-            if constraint_word(i) || if_not_exists_first {
+            let not_null = !column_word
+                && rest_upper.get(i).map(String::as_str) == Some("NOT")
+                && rest_upper.get(i + 1).map(String::as_str) == Some("NULL");
+            if constraint_word(i) || if_not_exists_first || not_null {
                 let mut description = rest[i..].join(" ");
                 if let Some(open) = rest[i].find('(') {
                     description.insert(open, ' ');
+                }
+                // `[CONSTRAINT c] NOT NULL a` is the column's own.
+                if let Some(name) = crate::core::rql::unique_key::not_null_clause(&description)? {
+                    return Ok(AlterTable { table_name, action: AlterAction::AlterColumn { name, detail: "SET NOT NULL".to_string() } });
                 }
                 return Ok(AlterTable { table_name, action: AlterAction::ConstraintClause { drop: false, description } });
             }

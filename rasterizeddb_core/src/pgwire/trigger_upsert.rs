@@ -80,6 +80,9 @@ pub(super) fn read<'a>(
                 let refused = "ON CONFLICT DO UPDATE with a WHERE that names several partial indexes is not supported";
                 return Err(("0A000".into(), refused.into()));
             }
+            if update.constraint.as_deref().is_some_and(|name| crate::core::rql::exclusion::named(schema, name).is_some()) {
+                return Err(("42809".into(), crate::core::rql::exclusion::NO_UPDATE.into()));
+            }
             // `SET (a, b) = (…)` as one assignment for each column.
             let whole = format!("UPDATE t SET {}", update.assignments);
             let whole = crate::core::sql_scan::row_assignments(&whole).map_err(failure)?.unwrap_or(whole);

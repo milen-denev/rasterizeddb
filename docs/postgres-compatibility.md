@@ -823,6 +823,46 @@ rule, and finds the conflicting row by its arbiter key as the column stores it
 row by it. A server older than 1.2.10 does not open a data directory that has
 used it, and a Raft group takes it once every member runs 1.2.10.
 
+**Exclusion constraints** work in a table definition and with `ALTER TABLE …
+ADD`, named or not: `EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT
+cancelled)` lets no two bookings of a room overlap. A row that conflicts with
+another is refused with 23P01, in PostgreSQL's words (`Key (a)=(1) conflicts
+with existing key (a)=(1).`); a row with a NULL in the key, or outside the
+`WHERE`, conflicts with none. A conflicting row that another transaction has not
+finished is waited for, as under a unique key. `ON CONFLICT DO NOTHING` skips a
+conflicting row, also `ON CONSTRAINT n`; `DO UPDATE` over an exclusion constraint
+is refused (42809) and `ON CONFLICT (columns)` never means one (42P10), as in
+PostgreSQL.
+
+- The operators are `=` and, `USING gist`, also `<>`, `&&` and `-|-`, the last two
+  over range types. `btree_gist` need not be created for `=` and `<>`. Others are
+  refused: `&&` over arrays, networks and geometric types with `0A000`, an operator
+  that is not commutative with 42809.
+- The methods are `btree` (the default), `hash` and `gist`; `spgist` is refused with
+  `0A000`. Whichever is written, a new row is compared with the rows that have the
+  same values under the `=` columns, found by an index over those. A constraint with
+  no `=` compares it with every row of the table, one writer at a time: give a large
+  table one with `=`.
+- `DEFERRABLE` and `INITIALLY DEFERRED` are accepted, and the constraint is checked
+  at once. `INCLUDE (…)`, `WITH (…)` and `USING INDEX TABLESPACE` are accepted and
+  not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
+  (`0A000`), as in PostgreSQL.
+- An expression (`lower(name) WITH =`) is kept in a hidden stored column, as a unique
+  index's is ([indexes.md](indexes.md)). `DROP CONSTRAINT` leaves that column, which
+  the same expression's next constraint or index reuses.
+- On a partitioned table every partition key column has to be among the columns
+  `WITH =`. A column-only table takes no exclusion constraint (`0A000`).
+- `pg_constraint` (`contype` `x`), `pg_index`, `pg_get_constraintdef`, `\d` and
+  `pg_dump` show them.
+- A server older than 1.2.10 does not open a data directory that has had one, and a
+  Raft group takes one once every member runs 1.2.10. Up to 1.2.9 the clause was
+  accepted and nothing was kept of it: a table made then has no such constraint
+  until it is added.
+
+`[CONSTRAINT n] NOT NULL column` as a constraint of the table, PostgreSQL 18's
+form, makes the column `NOT NULL`. Its name is not kept: `ALTER COLUMN … DROP NOT
+NULL` takes it away. With `NOT VALID` it is refused (`0A000`).
+
 The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
 expression is the index's when it reads as the same one, and one that is no

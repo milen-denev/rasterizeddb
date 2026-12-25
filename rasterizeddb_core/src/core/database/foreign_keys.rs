@@ -206,6 +206,6 @@ pub(crate) fn create_table_primary_key(ct: &CreateTable) -> Option<Vec<String>> 
     // Marked primary under any name, or, from before the mark, by its name.
     ct.unique_keys
         .iter()
-        .find(|k| !k.is_deleted && !k.is_index() && (k.primary || k.name.eq_ignore_ascii_case(&name)))
+        .find(|k| !k.is_deleted && !k.is_index() && k.exclusion.is_none() && (k.primary || k.name.eq_ignore_ascii_case(&name)))
         .map(|k| k.columns.clone())
 }

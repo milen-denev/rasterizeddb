@@ -157,7 +157,7 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
     // table-level key (`PRIMARY KEY (id)`) that has no predicate.
     let unique = key.is_unique
         || view.schema().unique_keys.iter().any(|k| {
-            !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(&key.name)
+            !k.is_deleted && k.is_whole() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(&key.name)
         });
     if !unique || crate::core::rql::nullable::flag_field(&key.name, fields).is_some() {
         return None;
@@ -199,7 +199,7 @@ fn page_is_likely_full(plan: &crate::core::rql::join::JoinPlan, database: &Datab
                 let names = |name: &String| name.eq_ignore_ascii_case(column);
                 let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && names(&f.name)) else { return false };
                 field.is_unique
-                    || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && k.columns.first().is_some_and(names))
+                    || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_whole() && k.columns.first().is_some_and(names))
                     || schema.secondary_indexes.iter().any(|i| {
                         !i.is_deleted && i.method == crate::core::index::Method::BTree && i.columns.first() == Some(&(field.write_order as u32))
                     })
@@ -215,7 +215,7 @@ fn led_by_a_key(by: &str, schema: &crate::core::row::schema::TableSchema) -> boo
     let first = by.split([',', ' ']).next().unwrap_or("").trim_matches('"');
     let leads = |key: &str| key.split(',').next().is_some_and(|c| c.trim().trim_matches('"').eq_ignore_ascii_case(first));
     schema.primary_key.as_deref().is_some_and(leads)
-        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && k.columns.first().is_some_and(|c| leads(c)))
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_whole() && k.columns.first().is_some_and(|c| leads(c)))
 }
 
 /// A join statement: read a page of its first relation at a time when its
@@ -11002,7 +11002,7 @@ async fn retype_legacy_char(
             definition
                 .unique_keys
                 .iter()
-                .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&column)))
+                .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&column)))
                 .map(|k| (k.columns.clone(), k.nulls_equal)),
         );
         for (key, nulls_equal) in keys {
@@ -11035,6 +11035,7 @@ async fn retype_legacy_char(
                 }
             }
         }
+        exclusions_hold(definition, &versions, &column, &table)?;
         Ok(versions)
     })
     .await
@@ -11086,7 +11087,7 @@ pub async fn scan_legacy_char_keys<S: crate::core::storage_providers::traits::St
         .filter(|f| !f.is_deleted && f.is_unique && f.db_type == DbType::CHAR)
         .map(|f| (describe(&[f.name.as_str()]), vec![f.clone()]))
         .collect();
-    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none()) {
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole()) {
         let fields: Option<Vec<_>> = key.columns.iter().map(|c| field_named(c).cloned()).collect();
         if let Some(fields) = fields.filter(|fs| fs.iter().any(|f| f.db_type == DbType::CHAR)) {
             let columns: Vec<&str> = key.columns.iter().map(String::as_str).collect();
@@ -11104,7 +11105,7 @@ pub async fn scan_legacy_char_keys<S: crate::core::storage_providers::traits::St
     // walked whatever this says: only full keys are judged here, so a table
     // with a partial key over a legacy column is not called canonical.
     let partial = schema.unique_keys.iter().any(|k| {
-        !k.is_deleted && k.predicate.is_some() && k.columns.iter().any(|c| field_named(c).is_some_and(|f| f.db_type == DbType::CHAR))
+        !k.is_deleted && !k.is_whole() && k.columns.iter().any(|c| field_named(c).is_some_and(|f| f.db_type == DbType::CHAR))
     });
     if keys.is_empty() {
         return LegacyCharScan { duplicates: Vec::new(), canonical: !partial };
@@ -12134,7 +12135,7 @@ fn columns_losing_their_key(
     name: &str,
 ) -> Option<Vec<String>> {
     let named = |n: &str| n.eq_ignore_ascii_case(name);
-    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none());
+    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole());
     let pk = primary_key_constraint(schema, table);
     // What the name drops, as `ALTER TABLE … DROP CONSTRAINT` reads it: a
     // stored key first, then an inline primary key's flag, then a UNIQUE
@@ -15843,7 +15844,7 @@ impl HeldUpserts {
         }
         let computed = |name: &str| crate::core::rql::generated::expression_for(name, &schema.generated).is_some();
         let unique: Vec<&String> = schema.unique_keys.iter().filter(|k| !k.is_deleted).flat_map(|k| &k.columns).collect();
-        if schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_some()) || unique.iter().any(|c| computed(c)) {
+        if schema.unique_keys.iter().any(|k| !k.is_deleted && !k.is_whole()) || unique.iter().any(|c| computed(c)) {
             return None;
         }
         let names = upsert_key_columns(schema, &row_data.table_name, spec)?;
@@ -16873,6 +16874,13 @@ fn conflict_is_on_arbiter(
             None => return true,
         }
     };
+    // An exclusion constraint is met by its name alone, and its name by it alone.
+    if let Some(name) = constraint.map(|name| name.trim_matches('"'))
+        && let Some(view) = database.schema_view(table_name)
+        && crate::core::rql::exclusion::named(view.schema(), name).is_some()
+    {
+        return violation.names.iter().any(|clashed| clashed.eq_ignore_ascii_case(name));
+    }
     let of_columns = violation.keys.iter().zip(&violation.names).filter(|(key, _)| normalized(key) == arbiter);
     let clashed: Vec<&String> = of_columns.map(|(_, name)| name).collect();
     // Another index over the same columns, with a predicate the clause does
@@ -16880,7 +16888,7 @@ fn conflict_is_on_arbiter(
     let Some(view) = database.schema_view(table_name) else { return !clashed.is_empty() };
     let schema = view.schema();
     clashed.into_iter().any(|name| {
-        let partial = schema.unique_keys.iter().find(|k| !k.is_deleted && k.predicate.is_some() && k.name == *name);
+        let partial = schema.unique_keys.iter().find(|k| !k.is_deleted && !k.is_whole() && k.name == *name);
         partial.is_none_or(|of| match constraint {
             Some(name) => of.name.eq_ignore_ascii_case(name.trim_matches('"')),
             None => crate::core::rql::conflict_arbiter::partial_keys(schema, columns, predicate)
@@ -16982,7 +16990,11 @@ pub(crate) fn conflict_arbiters(
     } else {
         let primary = crate::core::rql::unique_key::primary_key_of_named(schema, table_name).map(|key| (key.columns, None));
         let inline = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| (vec![f.name.clone()], None));
-        let declared = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| (k.columns.clone(), k.predicate.clone()));
+        let declared = schema
+            .unique_keys
+            .iter()
+            .filter(|k| !k.is_deleted && k.exclusion.is_none())
+            .map(|k| (k.columns.clone(), k.predicate.clone()));
         primary.into_iter().chain(inline).chain(declared).collect()
     };
     keys.into_iter()
@@ -21455,7 +21467,7 @@ fn validate_generated(
 
 /// The columns of a `CREATE TABLE` as its expressions read them, the
 /// nullability companions included.
-fn declared_fields(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Vec<crate::core::row::schema::SchemaField> {
+pub(super) fn declared_fields(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Vec<crate::core::row::schema::SchemaField> {
     create_table
         .columns
         .iter()
@@ -21563,7 +21575,7 @@ fn freeze_declared_words(create_table: &mut crate::core::rql::lexer_ct::CreateTa
 }
 
 /// [`freeze_declared_words`] for an expression added to a table that exists.
-fn freeze_words_over(
+pub(super) fn freeze_words_over(
     expression: String,
     whole: Option<&crate::core::db_type::DbType>,
     fields: &[crate::core::row::schema::SchemaField],
@@ -22980,6 +22992,7 @@ fn partitioned_ddl_message(e: &std::io::Error) -> String {
     let message = e.to_string();
     if e.kind() == std::io::ErrorKind::Unsupported
         && !message.to_ascii_lowercase().contains("not supported")
+        && !message.contains(" (DETAIL: ")
     {
         format!("{message} (not supported on a partitioned table)")
     } else {
@@ -23015,6 +23028,18 @@ fn check_conflict_target_infers_a_key(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
 ) -> Result<(), String> {
     use crate::core::rql::conflict_arbiter;
+    if let Some(name) = row_data.on_conflict_update.as_ref().and_then(|spec| spec.constraint.as_deref()) {
+        let excludes = |schema: &crate::core::row::schema::TableSchema| {
+            crate::core::rql::exclusion::named(schema, name.trim_matches('"')).is_some()
+        };
+        let excludes = match database.schema_view(&row_data.table_name) {
+            Some(view) => excludes(view.schema()),
+            None => database.partitioned_table(&row_data.table_name).is_some_and(|pt| excludes(&pt.shell().schema)),
+        };
+        if excludes {
+            return Err(crate::core::rql::exclusion::NO_UPDATE.to_string());
+        }
+    }
     let (target, predicate): (&[String], Option<&str>) = match &row_data.on_conflict_update {
         Some(spec) => (&spec.arbiter, spec.predicate.as_deref()),
         None if row_data.on_conflict_do_nothing => {
@@ -26694,6 +26719,8 @@ async fn existing_rows_break_unique(
         );
     }
 
+    // Of an exclusion constraint, the key of each row it covers.
+    let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut seen: ahash::HashSet<Vec<u8>> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
     for row in &rows {
@@ -26769,6 +26796,11 @@ async fn existing_rows_break_unique(
         if has_null {
             continue;
         }
+        if key.exclusion.is_some() {
+            let cells = fields.iter().filter_map(|f| row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order));
+            keys.push(cells.map(|c| c.data.into_slice().to_vec()).collect());
+            continue;
+        }
         encoded.extend_from_slice(&nulls);
         if !seen.insert(encoded) {
             // The key that is there twice is named, as PostgreSQL names it, so
@@ -26792,6 +26824,12 @@ async fn existing_rows_break_unique(
         }
     }
 
+    if let Some(exclusion) = &key.exclusion {
+        use crate::core::rql::exclusion::{broken_by, conflicting_pair};
+        if let Some((a, b)) = conflicting_pair(exclusion, &fields, &keys)? {
+            return Ok(Some(broken_by(key, table_name, &fields, &table.schema.generated, &keys[a], &keys[b])));
+        }
+    }
     Ok(None)
 }
 
@@ -26829,6 +26867,60 @@ async fn run_search_statements(statements: Vec<String>, database: &Arc<Database>
         }
     }
     last
+}
+
+/// Puts before each `ADD … EXCLUDE` over expressions among `plans` what adds
+/// the hidden columns it keeps them in. A column left behind by a constraint
+/// that then fails goes, as one does whose own constraint fails: the
+/// constraint is marked as written on it.
+fn expand_exclusions(
+    database: &Arc<Database>,
+    plans: &mut Vec<(crate::core::rql::lexer_alter::AlterTable, bool)>,
+) -> Result<(), String> {
+    use crate::core::rql::{exclusion, lexer_alter, unique_key};
+    let mut at = 0;
+    while at < plans.len() {
+        let table = plans[at].0.table_name.clone();
+        let lexer_alter::AlterAction::ConstraintClause { drop: false, description } = &plans[at].0.action else {
+            at += 1;
+            continue;
+        };
+        if !exclusion::is_clause(&unique_key::strip_if_not_exists(description).0) {
+            at += 1;
+            continue;
+        }
+        let schema = match database.schema_view(&table) {
+            Some(view) => view.schema().clone(),
+            None => match database.partitioned_table(&table) {
+                Some(pt) => pt.shell().schema.clone(),
+                // (The action says that there is no such table.)
+                None => return Ok(()),
+            },
+        };
+        if schema.special.is_column_only() {
+            return Err(format!("0A000: an EXCLUDE constraint is not supported on a column-only table (\"{table}\")"));
+        }
+        let taken = |name: &str| constraint_name_taken(&schema, &table, name);
+        let (adds, clause) = match exclusion::expanded(database, &schema, &table, description, taken) {
+            Ok(Some(expanded)) => expanded,
+            Ok(None) => {
+                at += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut first = Vec::with_capacity(adds.len());
+        for add in &adds {
+            first.extend(lexer_alter::parse_alter_table_actions_tagged(add)?);
+        }
+        let (plan, inline) = &mut plans[at];
+        plan.action = lexer_alter::AlterAction::ConstraintClause { drop: false, description: clause };
+        *inline |= !first.is_empty();
+        let added = first.len();
+        plans.splice(at..at, first);
+        at += added + 1;
+    }
+    Ok(())
 }
 
 /// Applies every action in an `ALTER TABLE`.
@@ -26907,6 +26999,12 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             return ddl_error(&e);
         }
     };
+    // Of several actions, each is read when its turn comes: it may be over a
+    // column, or beside a name, that one before it adds.
+    let in_turn = plans.len() > 1;
+    if !in_turn && let Err(e) = expand_exclusions(database, &mut plans) {
+        return ddl_error(&e);
+    }
     // A UNIQUE or FOREIGN KEY added over a column with a nondeterministic
     // collation keys its companion, as one declared in CREATE TABLE does
     // (`collation::constraint_on_keys`).
@@ -27167,7 +27265,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     let mut skipping = false;
     // Every column this statement has added, for undoing it.
     let mut added: Vec<(String, String)> = Vec::new();
-    for (plan, inline) in plans {
+    for (mut plan, inline) in plans {
         if inline {
             if skipping {
                 continue;
@@ -27186,6 +27284,35 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 }
                 _ => false,
             };
+        }
+        if in_turn
+            && matches!(&plan.action, lexer_alter::AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::exclusion::is_clause(&crate::core::rql::unique_key::strip_if_not_exists(description).0))
+        {
+            let mut steps = vec![(plan, inline)];
+            if let Err(e) = expand_exclusions(database, &mut steps) {
+                return ddl_error(&e);
+            }
+            let Some((constraint, _)) = steps.pop() else { continue };
+            for (step, _) in steps {
+                let done = Box::pin(execute_alter_table_action(step, database, tx)).await;
+                if done.first() == Some(&3u8) {
+                    return done;
+                }
+            }
+            plan = constraint;
+            if let lexer_alter::AlterAction::ConstraintClause { description, .. } = &mut plan.action
+                && let Some(view) = database.schema_view(&plan.table_name)
+            {
+                match crate::core::rql::collation::constraint_on_keys(description, &view.schema().fields, &|_| None) {
+                    Ok(Some(rewritten)) => *description = rewritten,
+                    Ok(None) => {}
+                    Err(e) => return ddl_error(&e),
+                }
+            }
+            if let Some(e) = database.partitioned_alter_refusal(&plan) {
+                return ddl_error(&e);
+            }
         }
         // What is computed from a dropped column goes first: an index's key
         // column always, another generated column with `CASCADE`.
@@ -27239,7 +27366,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                         table_name,
                         action: lexer_alter::AlterAction::DropColumn { name, if_exists: true, cascade: false },
                     };
-                    let undone = execute_alter_table_action(undo, database, tx).await;
+                    // (One that keeps an expression goes under this alone.)
+                    let undone = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table_action(undo, database, tx))).await;
                     if undone.first() == Some(&3u8) {
                         error!(
                             "ALTER TABLE: a constraint on an added column failed and the column could not \
@@ -28161,7 +28289,7 @@ fn unique_keys_hold(
         definition
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
+            .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
             .map(|k| (k.columns.clone(), k.nulls_equal)),
     );
     for (key, nulls_equal) in keys {
@@ -28189,6 +28317,58 @@ fn unique_keys_hold(
                     return Err(held_twice(table, &key));
                 }
             }
+        }
+    }
+    exclusions_hold(definition, versions, column, table)
+}
+
+/// [`unique_keys_hold`], of the exclusion constraints over `column`: each
+/// takes its new type, and no two rows conflict under it.
+fn exclusions_hold(
+    definition: &crate::core::rql::lexer_ct::CreateTable,
+    versions: &RewrittenVersions,
+    column: &str,
+    table: &str,
+) -> Result<(), String> {
+    use crate::core::rql::{exclusion, nullable, unique_key};
+    let over = |k: &&crate::core::rql::unique_key::UniqueKey| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column));
+    if !definition.unique_keys.iter().filter(over).any(|k| k.exclusion.is_some()) {
+        return Ok(());
+    }
+    let all: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> = declared_fields(definition).into_iter().collect();
+    for key in definition.unique_keys.iter().filter(over) {
+        let Some(excludes) = &key.exclusion else { continue };
+        let field = |c: &str| all.iter().find(|f| f.name.eq_ignore_ascii_case(c));
+        exclusion::check_columns(key, |c| field(c).map(|f| &f.db_type))?;
+        let fields: Vec<_> = key.columns.iter().filter_map(|c| field(c)).cloned().collect();
+        let predicate = key.predicate.as_deref().map(|text| unique_key::compile_predicate(text, &all)).transpose()?;
+        let mut rows: Vec<Vec<Vec<u8>>> = Vec::new();
+        for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
+            let mut row = crate::core::row::row::Row::default();
+            for (name, data, column_type) in version.values {
+                if let Some(field) = field(&name) {
+                    let schema_id = crate::core::row::row::schema_id_of(field.write_order);
+                    row.columns.push(crate::core::row::row::Column { schema_id, data, column_type });
+                }
+            }
+            if let Some(predicate) = &predicate
+                && !crate::core::rql::expr::eval_cond(predicate, &row, &all)?
+            {
+                continue;
+            }
+            let cell = |f: &crate::core::row::schema::SchemaField| {
+                row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order).map(|c| c.data.into_slice())
+            };
+            let null = |f: &crate::core::row::schema::SchemaField| {
+                nullable::flag_field(&f.name, &all).and_then(cell).is_some_and(nullable::flag_is_set)
+            };
+            let values: Option<Vec<Vec<u8>>> =
+                fields.iter().map(|f| if null(f) { None } else { cell(f).map(<[u8]>::to_vec) }).collect();
+            rows.extend(values);
+        }
+        if let Some((a, b)) = exclusion::conflicting_pair(excludes, &fields, &rows)? {
+            return Err(exclusion::broken_by(key, table, &fields, &definition.generated, &rows[a], &rows[b]));
         }
     }
     Ok(())
@@ -29168,7 +29348,9 @@ pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usiz
 /// What a table has that a column-only table cannot keep: all that reads a
 /// row by its place.
 pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
-    if schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_some()) {
+    if schema.unique_keys.iter().any(|k| !k.is_deleted && k.exclusion.is_some()) {
+        Some("an EXCLUDE constraint")
+    } else if schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_some()) {
         Some("a partial unique index")
     } else if schema.fields.iter().any(|f| !f.is_deleted && crate::core::rql::expression_key::is_column(&f.name)) {
         Some("an index over an expression")
@@ -31073,7 +31255,24 @@ async fn alter_table_action(
                             .iter()
                             .any(|f| f.name.eq_ignore_ascii_case(column) && !f.is_deleted)
                         {
-                            return ddl_error(&format!("column '{}' does not exist", column));
+                            return ddl_error(&match &key.exclusion {
+                                Some(_) => format!("column \"{column}\" named in key does not exist"),
+                                None => format!("column '{}' does not exist", column),
+                            });
+                        }
+                    }
+                    if key.exclusion.is_some() {
+                        let types = field_kinds(&schema.fields);
+                        let documents =
+                            |c: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(c));
+                        let typed = crate::core::rql::exclusion::check_columns(&key, |c| {
+                            types.iter().find(|(n, _)| n.eq_ignore_ascii_case(c)).map(|(_, t)| {
+                                // (One taken apart holds a reference to its document.)
+                                if documents(c) { &crate::core::rql::exclusion::DOCUMENT } else { t }
+                            })
+                        });
+                        if let Err(e) = typed {
+                            return ddl_error(&e);
                         }
                     }
                     // `WHERE d > 'today'` is the day the index is made: read
@@ -31082,11 +31281,22 @@ async fn alter_table_action(
                     key.predicate = key.predicate.take().map(|p| {
                         freeze_words_over(p, None, &schema.fields, crate::core::rql::unique_key::MAX_PREDICATE_LEN)
                     });
+                    if key.exclusion.is_some()
+                        && let Some(predicate) = key.predicate.take()
+                    {
+                        match crate::core::rql::exclusion::predicate_here(predicate, &schema.fields) {
+                            Ok(kept) => key.predicate = Some(kept),
+                            Err(e) => return ddl_error(&e),
+                        }
+                    }
                     // A partial unique index's predicate has to be one the
                     // uniqueness check can judge. One it cannot is refused
                     // here, rather than stored as a key nobody enforces.
                     if let Err(e) = key.condition(&schema.fields) {
-                        return ddl_error(&e);
+                        return ddl_error(&match &key.exclusion {
+                            Some(_) => crate::core::rql::exclusion::for_exclusion(e),
+                            None => e,
+                        });
                     }
                     // `PRIMARY KEY` makes this key the table's, whatever its
                     // arity, as in PostgreSQL: a second one is refused
@@ -31106,14 +31316,32 @@ async fn alter_table_action(
                     // next free one, as PostgreSQL's `t_a_key1`, rather than
                     // an error; a named one keeps its "already exists".
                     let unnamed = matches!(crate::core::rql::unique_key::split_constraint_name(&description), Ok((None, _)));
+                    let read = match &key.exclusion {
+                        Some(_) => crate::core::rql::exclusion::parse(&description, &plan.table_name).ok().flatten(),
+                        None => None,
+                    };
+                    let has = |c: &str| schema.fields.iter().any(|f| f.name.eq_ignore_ascii_case(c) && !f.is_deleted);
+                    if let Some(e) = read.as_ref().and_then(|r| crate::core::rql::exclusion::included_missing(&r.included, has)) {
+                        return ddl_error(&e);
+                    }
                     if unnamed && !primary && constraint_name_taken(&schema, &plan.table_name, &key.name) {
-                        let stem = crate::core::rql::unique_key::key_stem(&plan.table_name, &key.columns);
-                        key.name = match crate::core::rql::unique_key::choose_name(&stem, "_key", |candidate| {
+                        let stem = match read {
+                            Some(read) => read.stem,
+                            None => crate::core::rql::unique_key::key_stem(&plan.table_name, &key.columns),
+                        };
+                        let label = if key.exclusion.is_some() { crate::core::rql::exclusion::LABEL } else { "_key" };
+                        key.name = match crate::core::rql::unique_key::choose_name(&stem, label, |candidate| {
                             constraint_name_taken(&schema, &plan.table_name, candidate)
                         }) {
                             Ok(name) => name,
                             Err(e) => return ddl_error(&e),
                         };
+                    }
+                    if !tolerate_existing
+                        && key.exclusion.is_some()
+                        && constraint_name_taken(&schema, &plan.table_name, &key.name)
+                    {
+                        return ddl_error(&format!("relation \"{}\" already exists", key.name));
                     }
                     if schema
                         .unique_keys
@@ -31137,6 +31365,11 @@ async fn alter_table_action(
 
                     if key.nulls_equal
                         && let Err(e) = database.may_have_equal_nulls(&plan.table_name)
+                    {
+                        return ddl_error(&e.to_string());
+                    }
+                    if key.exclusion.is_some()
+                        && let Err(e) = database.may_exclude(&plan.table_name)
                     {
                         return ddl_error(&e.to_string());
                     }
@@ -31206,13 +31439,10 @@ async fn alter_table_action(
                     description, plan.table_name
                 ));
             }
-            // Anything left — `EXCLUDE` — is accepted so a migration can
-            // proceed, and reported as unenforced rather than as done.
-            warn!(
-                "ALTER TABLE {}: constraint accepted but not enforced ({})",
-                plan.table_name, description
-            );
-            return ddl_ok(0);
+            // No kind of constraint there is: accepted, it enforced nothing.
+            let rest = crate::core::rql::unique_key::split_constraint_name(&description).map_or("", |(_, rest)| rest);
+            let word = rest.split_whitespace().next().unwrap_or(";").to_string();
+            return ddl_error(&format!("syntax error at or near \"{word}\""));
         }
         AlterAction::SetDefault { name, expression } => {
             if !schema
@@ -37072,6 +37302,12 @@ async fn execute_with_need_inner(
             // beside the text the client wrote (`stored_calls`).
             if let Some(ct) = parsed.as_mut()
                 && let Err(reason) = Box::pin(declare_calls(&database, ct, tx)).await
+            {
+                error!("Cannot create table: {}", reason);
+                return ddl_error(&reason);
+            }
+            if let Some(ct) = parsed.as_mut()
+                && let Err(reason) = crate::core::rql::exclusion::settle(&database, ct)
             {
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);

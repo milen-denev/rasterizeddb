@@ -252,7 +252,7 @@ impl Failed<'_> {
         }
         let (line, text) = self.kept.row(at?)?;
         // A key is asked with the row stored, when its line is gone.
-        Some(of_line(shown, line, text.filter(|_| refusal.0 != "23505")))
+        Some(of_line(shown, line, text.filter(|_| !matches!(&*refusal.0, "23505" | "23P01"))))
     }
 
     /// The column of `tuple` whose value is refused with `message`, and that

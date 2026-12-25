@@ -4025,7 +4025,7 @@ fn described_from(
         let unique: Vec<String> = schema
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.columns.len() == 1)
+            .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.len() == 1)
             // A key on a collation's companion is a key on its column.
             .map(|k| {
                 crate::core::rql::collation::companion_of(&k.columns[0])
@@ -4055,7 +4055,7 @@ fn described_from(
                 schema
                     .unique_keys
                     .iter()
-                    .filter(|k| !k.is_deleted && k.columns.len() > 1)
+                    .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.len() > 1)
                     .map(|k| k.columns[0].clone()),
             )
             .collect();
@@ -4167,7 +4167,7 @@ pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<
         if let Some(pk) = &schema.primary_key {
             push("PRIMARY", false, std::slice::from_ref(pk), "BTREE");
         }
-        for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+        for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()) {
             // The primary key's own constraint is the PRIMARY row already.
             if schema
                 .primary_key

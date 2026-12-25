@@ -191,7 +191,7 @@ struct Column {
 /// The column of a definition with a `DEFAULT` or a generation expression.
 fn column_of(definition: &str) -> Option<Column> {
     let definition = definition.trim();
-    const TABLE_WIDE: &[&str] = &["CONSTRAINT", "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "EXCLUDE", "LIKE"];
+    const TABLE_WIDE: &[&str] = &["CONSTRAINT", "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "EXCLUDE", "NOT", "LIKE"];
     if TABLE_WIDE.iter().any(|w| starts_with_keyword(definition, w)) {
         return None;
     }

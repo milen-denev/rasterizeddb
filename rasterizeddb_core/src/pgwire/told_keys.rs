@@ -89,7 +89,13 @@ pub(super) async fn shortened_for(database: &Arc<Database>, reader: &Reader<'_>,
     if let Some(short) = foreign_key_shortened(database, reader, message).await {
         return short;
     }
-    let said = ["violates unique constraint \"", "could not create unique index \""]
+    const SAID: [&str; 4] = [
+        "violates unique constraint \"",
+        "could not create unique index \"",
+        "violates exclusion constraint \"",
+        "could not create exclusion constraint \"",
+    ];
+    let said = SAID
         .iter()
         .find_map(|words| message.find(words))
         .filter(|at| message[*at..].contains(HOLDS))?;
@@ -169,7 +175,7 @@ async fn told(database: &Arc<Database>, reader: &Reader<'_>, keys: Vec<(String, 
     policies::held_among(database, &rows, tables, &[&who], reader.tx).await.is_ok_and(|held| held.is_empty())
 }
 
-/// The table of the key a 23505 names, as the client knows it.
+/// The table of the key a 23505 or a 23P01 names, as the client knows it.
 pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<String> {
     let about = state.failing_row.as_deref().filter(|row| !row.table.is_empty() && head(&row.message) == head(message));
     let table = match about {

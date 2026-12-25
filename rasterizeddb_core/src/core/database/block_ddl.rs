@@ -474,7 +474,7 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
 ///
 /// Indexes and keys are made of the rows when the table is opened: what is
 /// declared of them is in the schema files too. (A primary key also takes a
-/// column's place for NULL.)
+/// column's place for NULL, and an exclusion of an expression adds a column.)
 fn declares_alone(sql: &str, rows: bool) -> bool {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let declares = |action: &AlterAction| match action {
@@ -486,6 +486,7 @@ fn declares_alone(sql: &str, rows: bool) -> bool {
         | AlterAction::SetRowCompression { .. } => rows,
         AlterAction::ConstraintClause { drop: false, description } => {
             rows && !crate::core::sql_scan::contains_ignore_ascii_case(description, b"PRIMARY")
+                && !crate::core::rql::exclusion::writes_rows(description)
         }
         _ => false,
     };
@@ -1830,6 +1831,15 @@ pub(crate) mod swap_back_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breaks when an exclusion of an expression, which adds a stored column,
+    /// is taken for a change of the schema files alone.
+    #[test]
+    fn an_exclusion_of_an_expression_writes_rows() {
+        assert!(declares_alone("ALTER TABLE t ADD EXCLUDE (a WITH =)", true));
+        assert!(!declares_alone("ALTER TABLE t ADD EXCLUDE (lower(a) WITH =)", true));
+        assert!(!declares_alone("ALTER TABLE t ADD CONSTRAINT c EXCLUDE (a WITH =, (b + 1) WITH =)", true));
+    }
 
     /// Breaks when a copy a later start may put back is not told of, or one
     /// it will not is.

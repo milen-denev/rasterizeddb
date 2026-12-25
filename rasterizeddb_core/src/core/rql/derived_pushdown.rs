@@ -1385,7 +1385,7 @@ fn leads_an_index(schema: &crate::core::row::schema::TableSchema, column: &str) 
     let leads = |columns: &[String]| columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&field.name));
     field.is_unique
         || crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|k| leads(&k.columns))
-        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && leads(&k.columns))
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_whole() && leads(&k.columns))
         || schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.columns.first().is_some_and(|c| u64::from(*c) == field.write_order))
 }
 

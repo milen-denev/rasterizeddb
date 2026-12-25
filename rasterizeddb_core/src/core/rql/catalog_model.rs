@@ -645,6 +645,8 @@ pub(crate) struct Constraint {
     pub delete_columns: Vec<i64>,
     /// A foreign key's `DEFERRABLE` / `INITIALLY DEFERRED`.
     pub deferral: crate::core::rql::foreign_key::Deferral,
+    /// An exclusion constraint's operators, in key order (`conexclop`).
+    pub operators: Vec<i64>,
 }
 
 impl Constraint {
@@ -1838,8 +1840,62 @@ fn table_indexes(
                 expression: None,
                 delete_columns: Vec::new(),
                 deferral: Default::default(),
+                operators: Vec::new(),
             });
         }
+    }
+    // An exclusion constraint has an index of its own, which finds no key.
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+        let Some(exclusion) = &key.exclusion else { continue };
+        let shown = |c: &str| crate::core::rql::exclusion::defined_column(c, &schema.generated);
+        let fields: Option<Vec<&SchemaField>> =
+            key.columns.iter().map(|c| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(c))).collect();
+        let Some(fields) = fields else { continue };
+        let Some(keys) =
+            fields.iter().map(|f| attnum_of_order(f.write_order as u32).map(|(attnum, _)| attnum)).collect::<Option<Vec<i64>>>()
+        else {
+            continue;
+        };
+        let operator = |f: &SchemaField, text: &str| {
+            let of = match column_type(f, schema).0 {
+                _ if crate::core::pg_types::range_element(&f.literal_type()).is_some() => "anyrange".to_string(),
+                1043 => "text".to_string(),
+                oid => format_type(oid, None)?,
+            };
+            operator_oid(&format!("{text}({of},{of})"), true, &|_| false).ok()
+        };
+        let operators = fields.iter().zip(&exclusion.operators).map(|(f, op)| operator(f, op.text()).unwrap_or(0)).collect();
+        let oid = index_oid(name, &key.name);
+        indexes.push(Index {
+            nulls_equal: false,
+            oid,
+            name: key.name.clone(),
+            unique: false,
+            primary: false,
+            ready,
+            keys: keys.clone(),
+            method: exclusion.method.name(),
+            definition: crate::core::rql::exclusion::index_definition(key, name, shown).unwrap_or_default(),
+            predicate: key.predicate_display(),
+        });
+        constraints.push(Constraint {
+            oid: constraint_oid(name, &key.name),
+            name: key.name.clone(),
+            contype: "x",
+            index: oid,
+            keys,
+            foreign_table: 0,
+            foreign_keys: Vec::new(),
+            on_update: "a",
+            on_delete: "a",
+            match_type: " ",
+            foreign_columns: Vec::new(),
+            definition: crate::core::rql::exclusion::definition(key, shown).unwrap_or_default(),
+            expression: None,
+            delete_columns: Vec::new(),
+            deferral: Default::default(),
+            operators,
+        });
     }
     // GIN indexes over one document column.
     for decl in schema
@@ -1932,6 +1988,7 @@ fn table_indexes(
             expression: None,
             delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(&shown(c))).collect(),
             deferral: fk.deferral,
+            operators: Vec::new(),
         });
     }
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
@@ -1953,6 +2010,7 @@ fn table_indexes(
             expression: Some(format!("({})", written.trim())),
             delete_columns: Vec::new(),
             deferral: Default::default(),
+            operators: Vec::new(),
         });
     }
     (indexes, constraints)
@@ -4071,7 +4129,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::N,
                         V::N,
                         if c.delete_columns.is_empty() { V::N } else { V::A(c.delete_columns.clone()) },
-                        V::N,
+                        if c.operators.is_empty() { V::N } else { V::A(c.operators.clone()) },
                     ]
                 })
             })
@@ -4404,7 +4462,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         i.expressions().map_or(V::N, t),
                         V::I(i.keys.len() as i64),
                         V::B(i.nulls_equal),
-                        V::B(false),
+                        V::B(rel.constraints.iter().any(|c| c.contype == "x" && c.index == i.oid)),
                         V::B(true),
                         V::B(false),
                         V::B(false),
@@ -4749,6 +4807,7 @@ mod tests {
             expression: Some("(note >= 0)".to_string()),
             delete_columns: Vec::new(),
             deferral: Default::default(),
+            operators: Vec::new(),
         });
         Model {
             database: "shop".to_string(),

@@ -3035,7 +3035,7 @@ pub(crate) fn conflict_target(
     for key in schema
         .unique_keys
         .iter()
-        .filter(|k| !k.is_deleted && k.predicate.is_none())
+        .filter(|k| !k.is_deleted && k.is_whole())
     {
         keys.push(
             key.columns

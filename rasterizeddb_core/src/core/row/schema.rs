@@ -776,7 +776,7 @@ impl TableSchema {
         let keys: Vec<String> = self
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1)
+            .filter(|k| !k.is_deleted && k.is_whole() && k.columns.len() == 1)
             .map(|k| k.columns[0].clone())
             .collect();
         for field in self.fields.iter_mut() {

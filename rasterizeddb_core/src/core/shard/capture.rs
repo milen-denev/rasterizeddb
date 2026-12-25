@@ -241,7 +241,7 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
 
 /// Whether `schema` has a unique key of any kind.
 pub(super) fn has_key(schema: &crate::core::row::schema::TableSchema) -> bool {
-    schema.fields.iter().any(|f| f.is_unique && !f.is_deleted) || schema.unique_keys.iter().any(|k| !k.is_deleted)
+    schema.fields.iter().any(|f| f.is_unique && !f.is_deleted) || schema.unique_keys.iter().any(|k| !k.is_deleted && k.exclusion.is_none())
 }
 
 /// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops

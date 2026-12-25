@@ -15,14 +15,14 @@ pub(super) async fn error_item(database: &Arc<Database>, code: &str, message: &s
     let key = matches!(code, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
     let told = error_position::told(code, message, true);
     let message = told.message;
-    let duplicate = (code == "23505").then(|| duplicate_key_fields(message)).flatten();
+    let duplicate = matches!(code, "23505" | "23P01").then(|| duplicate_key_fields(message)).flatten();
     let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     let overflow = (code == "22003").then(|| message.strip_prefix("numeric field overflow: a field with ")).flatten();
     let of_violated = |field: u8| {
         let named = if matches!(code, "23502" | "23514") { violated(message) } else { Vec::new() };
         named.into_iter().find(|(of, _)| *of == field).map(|(_, name)| name)
     };
-    let of_index = || (code == "23505").then(|| quoted_constraint(message)).flatten().map(str::to_string);
+    let of_index = || matches!(code, "23505" | "23P01").then(|| quoted_constraint(message)).flatten().map(str::to_string);
     let found = match item {
         "MESSAGE_TEXT" => match (&key, overflow) {
             (Some(key), _) => Some(key.message.to_string()),
