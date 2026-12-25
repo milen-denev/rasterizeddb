@@ -19,6 +19,8 @@ use std::collections::HashMap;
 
 use rclite::Arc;
 
+pub(crate) mod with_write;
+
 use super::catalog::{self, Extras};
 use super::lex::{Tok, Token, matching_paren, split_commas};
 use crate::core::database::Database;
@@ -301,7 +303,7 @@ const STARTS: &[&str] = &[
 
 /// Where the simple statement starting at `start` ends (exclusive).
 fn statement_end(tokens: &[Token], start: usize) -> usize {
-    let head = tokens[start].upper().unwrap_or_default();
+    let mut head = tokens[start].upper().unwrap_or_default();
     // A statement that opens with a parenthesis (a set operation's first
     // branch, `(SELECT 1 UNION SELECT 2) INTERSECT SELECT 2`) is inside it
     // from its first token: counted from zero, the branch's SELECT read as
@@ -309,7 +311,7 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
     let mut depth = i32::from(tokens[start].is_op("("));
     let mut case_depth = 0i32;
     let mut seen_set = false;
-    let mut main_verb = head != "WITH";
+    // The query or the VALUES of an INSERT was passed.
     let mut insert_body = false;
     let defines = matches!(head.as_str(), "CREATE" | "ALTER");
     // An `AS WITH` of a CREATE or ALTER was passed.
@@ -319,6 +321,10 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
         let t = &tokens[j];
         as_with |= defines && t.is_word("WITH") && tokens[j - 1].is_word("AS");
         if t.is_op("(") {
+            // `INSERT INTO t (SELECT …)`.
+            insert_body |= depth == 0
+                && head == "INSERT"
+                && tokens[j..].iter().find(|n| !n.is_op("(")).is_some_and(|n| n.is_word("SELECT"));
             depth += 1;
         } else if t.is_op(")") {
             depth -= 1;
@@ -339,6 +345,15 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                     if w == "VALUES" || w == "DEFAULT" {
                         insert_body = true;
                     }
+                    j += 1;
+                    continue;
+                }
+                // The statement behind the CTEs: from here on it ends where
+                // it would alone. `WITH n AS (…) INSERT INTO t SELECT …`
+                // was cut in two before its SELECT.
+                if head == "WITH" && matches!(w.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+                    head = w;
+                    insert_body = false;
                     j += 1;
                     continue;
                 }
@@ -365,15 +380,13 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             prev.as_str(),
                             "UNION" | "ALL" | "EXCEPT" | "INTERSECT" | "AS" | "FOR"
                         ) || (head == "INSERT" && !insert_body)
-                            || (head == "WITH" && !main_verb)
                             || (head == "CREATE" && prev == "AS")
                             // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
                             // view's query after its CTEs.
                             || (prev_op && as_with)
                     }
                     "SET" => {
-                        (!seen_set
-                            && (head == "UPDATE" || main_verb_is(tokens, start, j, "UPDATE")))
+                        (!seen_set && head == "UPDATE")
                             || prev == "UPDATE"
                             // `ON DELETE SET NULL` / `SET DEFAULT`.
                             || (prev == "DELETE" && matches!(head.as_str(), "ALTER" | "CREATE"))
@@ -382,7 +395,6 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                     "INSERT" | "UPDATE" | "DELETE" => {
                         matches!(prev.as_str(), "ON" | "FOR" | "OF" | "THEN" | "INSTEAD")
                             || prev_op && head == "CREATE"
-                            || (head == "WITH" && !main_verb)
                     }
                     // `CREATE OR ALTER VIEW v AS …`.
                     "ALTER" if head == "CREATE" => prev == "OR",
@@ -495,12 +507,10 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                 if w == "SET" && continues {
                     seen_set = true;
                 }
-                if matches!(
-                    w.as_str(),
-                    "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE"
-                ) && head == "WITH"
-                {
-                    main_verb = true;
+                // An INSERT has one body: the next SELECT, unless a UNION
+                // joins it, is the next statement's.
+                if head == "INSERT" && matches!(w.as_str(), "SELECT" | "EXEC" | "EXECUTE") {
+                    insert_body = true;
                 }
                 if !continues {
                     return j;
@@ -510,11 +520,6 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
         j += 1;
     }
     tokens.len()
-}
-
-fn main_verb_is(tokens: &[Token], start: usize, end: usize, verb: &str) -> bool {
-    let head = tokens[start].upper().unwrap_or_default();
-    head == "WITH" && find_top(&tokens[start..end], 0, &[verb]).is_some()
 }
 
 /// The deepest a batch's statements stand one inside the other. An `ELSE IF`
@@ -8098,9 +8103,189 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
     })
 }
 
+/// The FROM naming an UPDATE's or a DELETE's sources, from `at` on and before
+/// its WHERE: not the one of `IS DISTINCT FROM`.
+fn sources_at(tokens: &[Token], at: usize, where_at: Option<usize>) -> Option<usize> {
+    let mut from = find_top(tokens, at, &["FROM"])?;
+    while from > 0 && tokens[from - 1].is_word("DISTINCT") {
+        from = find_top(tokens, from + 1, &["FROM"])?;
+    }
+    where_at.is_none_or(|w| from < w).then_some(from)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Join {
+    /// The first relation, or one after a comma.
+    Comma,
+    Inner,
+    Cross,
+    Outer,
+    /// CROSS or OUTER APPLY.
+    Apply,
+}
+
+/// A relation of a FROM clause.
+struct Related {
+    /// As written, with its alias and hints.
+    written: Vec<Token>,
+    /// A table's or a CTE's name, in lower case; `None` for a derived
+    /// table's or a function's rows.
+    name: Option<String>,
+    /// Its name stands alone, with no schema: a CTE's can only.
+    bare: bool,
+    alias: Option<String>,
+    /// What its columns are called by: the alias, else the name.
+    label: String,
+    join: Join,
+    on: Vec<Token>,
+}
+
+/// The relations of the FROM clause of an UPDATE, a DELETE or a CTE written
+/// to, inside `from` (without its FROM).
+fn relations_of(from: &[Token]) -> Result<Vec<Related>, TsqlError> {
+    // `LEFT(a, 1)` is a call.
+    let joins = |k: usize| {
+        from[k].is_op(",")
+            || ["JOIN", "INNER", "CROSS", "FULL", "OUTER"].iter().any(|w| from[k].is_word(w))
+            || (from[k].is_word("LEFT") || from[k].is_word("RIGHT")) && !from.get(k + 1).is_some_and(|p| p.is_op("("))
+    };
+    // The end of what starts at `at`: the next join or comma, or its ON.
+    let end_of = |at: usize, on: bool| {
+        let mut depth = 0i32;
+        (at..from.len())
+            .find(|&k| {
+                if from[k].is_op("(") {
+                    depth += 1;
+                } else if from[k].is_op(")") {
+                    depth -= 1;
+                }
+                let part = k > 0 && from[k - 1].is_op(".");
+                depth == 0 && !part && (joins(k) || on && from[k].is_word("ON"))
+            })
+            .unwrap_or(from.len())
+    };
+    let mut out = Vec::new();
+    let mut join = Join::Comma;
+    let mut k = 0;
+    loop {
+        let end = end_of(k, true);
+        let written = from[k..end].to_vec();
+        if written.is_empty() {
+            return Err(TsqlError::syntax("FROM needs a table"));
+        }
+        k = end;
+        let mut on = Vec::new();
+        if kw(from, k, "ON") {
+            let end = end_of(k + 1, false);
+            on = from[k + 1..end].to_vec();
+            k = end;
+        } else if matches!(join, Join::Inner | Join::Outer) {
+            return Err(TsqlError::syntax("JOIN needs ON"));
+        }
+        out.push(related(written, join, on));
+        if k >= from.len() {
+            return Ok(out);
+        }
+        if from[k].is_op(",") {
+            join = Join::Comma;
+            k += 1;
+            continue;
+        }
+        join = Join::Inner;
+        loop {
+            match from.get(k).and_then(|t| t.upper()).as_deref() {
+                Some("JOIN") => break,
+                Some("APPLY") => {
+                    join = Join::Apply;
+                    break;
+                }
+                Some("LEFT" | "RIGHT" | "FULL" | "OUTER") => join = Join::Outer,
+                Some("CROSS") => join = Join::Cross,
+                Some("INNER" | "HASH" | "LOOP" | "MERGE" | "REMOTE") => {}
+                _ => return Err(TsqlError::syntax("JOIN was expected")),
+            }
+            k += 1;
+        }
+        k += 1;
+    }
+}
+
+fn related(written: Vec<Token>, join: Join, on: Vec<Token>) -> Related {
+    let past = |open: usize| matching_paren(&written, open).map_or(written.len(), |c| c + 1);
+    let opens = |k: usize| written.get(k).is_some_and(|t| t.is_op("("));
+    let (name, bare, mut k) = match table_name_at(&written, 0) {
+        // `f(…)`; `t (NOLOCK)` is a table under a hint.
+        Some((_, after)) if opens(after) && !with_write::old_hint(&written, after) => (None, false, past(after)),
+        Some((name, after)) => (Some(name), after == 1, after),
+        None if opens(0) => (None, false, past(0)),
+        None => (None, false, 1),
+    };
+    if with_write::old_hint(&written, k) {
+        k = past(k);
+    }
+    if kw(&written, k, "WITH") && opens(k + 1) {
+        k = past(k + 1);
+    }
+    if kw(&written, k, "AS") {
+        k += 1;
+    }
+    let alias = written.get(k).filter(|t| !is_clause_word(t)).and_then(|t| t.ident()).map(str::to_lowercase);
+    let label = alias.clone().or_else(|| name.clone()).unwrap_or_default();
+    Related { written, name, bare, alias, label, join, on }
+}
+
+/// Which of `related` an UPDATE or a DELETE of `target` writes: the one
+/// called so, else the one table of that name.
+fn target_of(related: &[Related], target: &str) -> Result<Option<usize>, TsqlError> {
+    if let Some(k) = related.iter().position(|r| r.label == target) {
+        return Ok(Some(k));
+    }
+    let mut named = related.iter().enumerate().filter(|(_, r)| r.name.as_deref() == Some(target)).map(|(k, _)| k);
+    let first = named.next();
+    if named.next().is_some() {
+        return Err(TsqlError::new(8154, format!("The table '{target}' is ambiguous.")));
+    }
+    Ok(first)
+}
+
+/// The columns telling one row of `table` from every other: its primary key,
+/// else a unique key of NOT NULL columns.
+fn key_columns(env: &dyn Env, table: &str) -> Option<Vec<String>> {
+    use crate::core::rql::{collation, nullable};
+    let view = env.database().schema_view(&name_key(table))?;
+    let schema = view.schema();
+    let ticks = tick_columns(env, table);
+    let live = |name: &str| schema.fields.iter().any(|f| !f.is_deleted && f.name == name);
+    let usable = |columns: &[String], primary: bool| -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for c in columns {
+            // The key of a case-insensitive column is kept on its companion.
+            let c = collation::companion_of(c).map_or(c.as_str(), |(base, _)| base);
+            // A time's 100 ns digit is not in the column alone.
+            if !live(c)
+                || nullable::is_hidden(c)
+                || (!primary && live(&nullable::flag_column_name(c)))
+                || ticks.iter().any(|(t, _)| t == c)
+            {
+                return None;
+            }
+            if !out.iter().any(|o| o == c) {
+                out.push(c.to_string());
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    if let Some(key) = schema.primary_key.as_ref().and_then(|k| usable(std::slice::from_ref(k), true)) {
+        return Some(key);
+    }
+    let keys = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole() && !k.deferral.deferrable());
+    keys().filter(|k| k.primary).chain(keys().filter(|k| !k.primary)).find_map(|k| usable(&k.columns, k.primary))
+}
+
 /// `… TOP (n)` on UPDATE / DELETE: the rows chosen by primary key.
 fn limited(
     table: &str,
+    alias: Option<&str>,
     where_sql: Option<String>,
     count: Vec<Token>,
     cx: &mut Cx,
@@ -8108,9 +8293,13 @@ fn limited(
     let key = primary_key(cx.env.database(), table).ok_or_else(|| {
         TsqlError::unsupported("UPDATE/DELETE TOP on a table without a primary key")
     })?;
-    let key = ident_sql(&key);
+    // Under the alias the WHERE names the table by.
+    let (key, named) = match alias {
+        Some(a) => (format!("{}.{}", ident_sql(a), ident_sql(&key)), format!(" AS {}", ident_sql(a))),
+        None => (ident_sql(&key), String::new()),
+    };
     Ok(format!(
-        "{key} IN (SELECT {key} FROM {}{} LIMIT {})",
+        "{key} IN (SELECT {key} FROM {}{named}{} LIMIT {})",
         ident_sql(table),
         where_sql.map(|w| format!(" WHERE {w}")).unwrap_or_default(),
         render_text(&count)
@@ -8126,8 +8315,8 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let (target_name, _) =
         table_name_at(&target, 0).ok_or_else(|| TsqlError::syntax("UPDATE needs a table"))?;
     let output_at = find_top(&tokens, set_at, &["OUTPUT"]);
-    let from_at = find_top(&tokens, set_at, &["FROM"]);
     let where_at = find_top(&tokens, set_at, &["WHERE"]);
+    let from_at = sources_at(&tokens, set_at, where_at);
     let assign_end = [output_at, from_at, where_at]
         .into_iter()
         .flatten()
@@ -8147,60 +8336,25 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let mut from_items: Vec<Token> = Vec::new();
     let mut conditions: Vec<Vec<Token>> = Vec::new();
     if let Some(f) = from_at {
-        let from_end = where_at.unwrap_or(tokens.len());
-        let from = tokens[f + 1..from_end].to_vec();
-        let first_end = find_top(
-            &from,
-            0,
-            &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS"],
-        )
-        .unwrap_or(from.len());
-        let first = split_commas(&from[..first_end]);
-        let (first_table, after) =
-            table_name_at(&first[0], 0).ok_or_else(|| TsqlError::syntax("FROM needs a table"))?;
-        let first_alias = first[0]
-            .get(after)
-            .and_then(|t| {
-                if t.is_word("AS") {
-                    first[0].get(after + 1)
-                } else {
-                    Some(t)
-                }
-            })
-            .and_then(|t| t.ident())
-            .map(|s| s.to_lowercase());
-        let target_is_first =
-            first_alias.as_deref() == Some(target_name.as_str()) || first_table == target_name;
-        let mut others: Vec<Vec<Token>> = Vec::new();
-        if target_is_first {
-            table = first_table;
-            alias = first_alias.filter(|a| *a != table);
-            others.extend(first[1..].iter().cloned());
-        } else {
-            others.extend(first.iter().cloned());
+        let related = relations_of(&tokens[f + 1..where_at.unwrap_or(tokens.len())])?;
+        if related.iter().any(|r| matches!(r.join, Join::Outer | Join::Apply)) {
+            return Err(TsqlError::unsupported("an outer join in UPDATE … FROM"));
         }
-        // JOINs: their tables to FROM, their ON to WHERE (inner joins only).
-        let mut k = first_end;
-        while k < from.len() {
-            let mut s = k;
-            if from[s].is_word("INNER") {
-                s += 1;
+        // The target wherever it stands: read as one relation more, `UPDATE
+        // t … FROM n JOIN t ON …` wrote every row.
+        let own = target_of(&related, &target_name)?;
+        // The others to FROM, each ON to WHERE (inner joins only).
+        let mut others: Vec<Vec<Token>> = Vec::new();
+        for (k, r) in related.into_iter().enumerate() {
+            if own == Some(k) {
+                table = r.name.ok_or_else(|| TsqlError::unsupported("an UPDATE of a derived table"))?;
+                alias = r.alias.filter(|a| *a != table);
+            } else {
+                others.push(r.written);
             }
-            if !from[s].is_word("JOIN") {
-                return Err(TsqlError::unsupported("an outer join in UPDATE … FROM"));
+            if !r.on.is_empty() {
+                conditions.push(rewrite_expr(tick_pass(r.on, &scope, cx)?, cx)?);
             }
-            let on =
-                find_top(&from, s, &["ON"]).ok_or_else(|| TsqlError::syntax("JOIN needs ON"))?;
-            let next = find_top(
-                &from,
-                on,
-                &["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS"],
-            )
-            .unwrap_or(from.len());
-            others.push(from[s + 1..on].to_vec());
-            let on_tokens = tick_pass(from[on + 1..next].to_vec(), &scope, cx)?;
-            conditions.push(rewrite_expr(on_tokens, cx)?);
-            k = next;
         }
         for (n, o) in others.into_iter().enumerate() {
             if n > 0 {
@@ -8270,12 +8424,21 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         out.push(Token::op("="));
         let value = tick_pass(part[eq + 1..].to_vec(), &scope, cx)?;
         if part[eq].is_op("+=") || part[eq].is_op("-=") {
-            out.push(Token::raw(ident_sql(name)));
+            // Another relation may have a column of that name.
+            let own = alias.as_ref().unwrap_or(&table);
+            out.push(Token::raw(if from_items.is_empty() {
+                ident_sql(name)
+            } else {
+                format!("{}.{}", ident_sql(own), ident_sql(name))
+            }));
             out.push(Token::op(if part[eq].is_op("+=") { "+" } else { "-" }));
             out.extend(wrap(rewrite_expr(value, cx)?));
         } else {
             out.extend(rewrite_expr(value, cx)?);
         }
+    }
+    if top.is_some() && !from_items.is_empty() {
+        return Err(TsqlError::unsupported("UPDATE/DELETE TOP over a join"));
     }
     if !from_items.is_empty() {
         out.push(Token::word("FROM"));
@@ -8292,6 +8455,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     if let Some(count) = top {
         conditions.push(vec![Token::raw(limited(
             &table,
+            alias.as_deref(),
             where_sql.clone(),
             count,
             cx,
@@ -8341,8 +8505,8 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let (target, after) =
         table_name_at(&tokens, i).ok_or_else(|| TsqlError::syntax("DELETE needs a table"))?;
     let output_at = find_top(&tokens, after, &["OUTPUT"]);
-    let from_at = find_top(&tokens, after, &["FROM"]);
     let where_at = find_top(&tokens, after, &["WHERE"]);
+    let from_at = sources_at(&tokens, after, where_at);
     // The relations whose columns keep a 100 ns digit: its FROM's, and the
     // target (`DELETE FROM t [AS] x`).
     let mut tick_relations = from_at.map(|f| from_relations(&tokens, f)).unwrap_or_default();
@@ -8357,36 +8521,43 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let scope = tick_scope(&tick_relations, cx);
     let mut table = target.clone();
     let mut alias: Option<String> = None;
-    let mut using_first: Vec<Vec<Token>> = Vec::new();
+    let mut using: Vec<Vec<Token>> = Vec::new();
     let mut conditions: Vec<Vec<Token>> = Vec::new();
-    let mut from: Vec<Token> = Vec::new();
-    let mut first_end = 0usize;
     if let Some(f) = from_at {
         // DELETE p FROM t AS p JOIN u ON … → DELETE FROM t AS p USING u WHERE …
-        from = tokens[f + 1..where_at.unwrap_or(tokens.len())].to_vec();
-        first_end = find_top(&from, 0, &["JOIN", "INNER"]).unwrap_or(from.len());
-        for part in split_commas(&from[..first_end]) {
-            let Some((name, after)) = table_name_at(&part, 0) else {
-                continue;
-            };
-            let part_alias = part
-                .get(after)
-                .and_then(|t| {
-                    if t.is_word("AS") {
-                        part.get(after + 1)
-                    } else {
-                        Some(t)
-                    }
-                })
-                .and_then(|t| t.ident())
-                .map(|s| s.to_lowercase());
-            if name == target || part_alias.as_deref() == Some(target.as_str()) {
-                table = name;
-                alias = part_alias.filter(|a| *a != table);
+        let sources = &tokens[f + 1..where_at.unwrap_or(tokens.len())];
+        let related = relations_of(sources)?;
+        let own = target_of(&related, &target)?;
+        if related.iter().any(|r| matches!(r.join, Join::Outer | Join::Apply)) {
+            // USING joins as an inner join does, and `LEFT JOIN u … WHERE
+            // u.id IS NULL` took no row. The rows by their key instead.
+            let own = own
+                .and_then(|k| related.get(k))
+                .and_then(|r| Some((r.name.clone()?, r.label.clone())))
+                .ok_or_else(|| TsqlError::unsupported("a DELETE over an outer join that does not name its table"))?;
+            if top.is_some() {
+                return Err(TsqlError::unsupported("UPDATE/DELETE TOP over a join"));
+            }
+            let output = output_at.map(|o| {
+                let end = [from_at, where_at].into_iter().flatten().filter(|x| *x > o).min().unwrap_or(tokens.len());
+                (o, end)
+            });
+            return delete_by_key(&tokens, own, f, output, cx);
+        }
+        for (k, r) in related.into_iter().enumerate() {
+            if own == Some(k) {
+                table = r.name.ok_or_else(|| TsqlError::unsupported("a DELETE from a derived table"))?;
+                alias = r.alias.filter(|a| *a != table);
             } else {
-                using_first.push(part);
+                using.push(r.written);
+            }
+            if !r.on.is_empty() {
+                conditions.push(rewrite_expr(tick_pass(r.on, &scope, cx)?, cx)?);
             }
         }
+    }
+    if top.is_some() && !using.is_empty() {
+        return Err(TsqlError::unsupported("UPDATE/DELETE TOP over a join"));
     }
     let mut out = vec![
         Token::word("DELETE"),
@@ -8397,32 +8568,9 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         out.push(Token::word("AS"));
         out.push(Token::raw(ident_sql(a)));
     }
-    let target = table.clone();
-    if from_at.is_some() {
-        let mut using: Vec<Vec<Token>> = using_first;
-        let mut k = first_end;
-        while k < from.len() {
-            let mut s = k;
-            if from[s].is_word("INNER") {
-                s += 1;
-            }
-            let on =
-                find_top(&from, s, &["ON"]).ok_or_else(|| TsqlError::syntax("JOIN needs ON"))?;
-            let next = find_top(&from, on, &["JOIN", "INNER"]).unwrap_or(from.len());
-            using.push(from[s + 1..on].to_vec());
-            let on_tokens = tick_pass(from[on + 1..next].to_vec(), &scope, cx)?;
-            conditions.push(rewrite_expr(on_tokens, cx)?);
-            k = next;
-        }
-        if !using.is_empty() {
-            out.push(Token::word("USING"));
-            for (n, u) in using.into_iter().enumerate() {
-                if n > 0 {
-                    out.push(Token::op(","));
-                }
-                out.extend(rewrite_expr(u, cx)?);
-            }
-        }
+    for (n, u) in using.into_iter().enumerate() {
+        out.push(if n == 0 { Token::word("USING") } else { Token::op(",") });
+        out.extend(rewrite_expr(u, cx)?);
     }
     let where_sql = match where_at {
         Some(w) => {
@@ -8434,7 +8582,8 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     };
     if let Some(count) = top {
         conditions.push(vec![Token::raw(limited(
-            &target,
+            &table,
+            alias.as_deref(),
             where_sql.clone(),
             count,
             cx,
@@ -8464,6 +8613,55 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     }
     Ok(Forward {
         statements: vec![render_text(&out)],
+        kind,
+        extra_column: None,
+        aliases: Vec::new(),
+        database: None,
+        ticks: Vec::new(),
+        binary_lengths: Vec::new(),
+        system: Vec::new(),
+    })
+}
+
+/// `DELETE a FROM t a LEFT JOIN u b ON … WHERE …`: the rows of `own` (its
+/// table and what the FROM clause at `from` calls it) whose key is among
+/// those the join answers. `output` is where the OUTPUT clause stands.
+fn delete_by_key(
+    tokens: &[Token],
+    own: (String, String),
+    from: usize,
+    output: Option<(usize, usize)>,
+    cx: &mut Cx,
+) -> Result<Forward, TsqlError> {
+    let (table, label) = own;
+    let keys = key_columns(cx.env, &table)
+        .ok_or_else(|| TsqlError::unsupported("a DELETE over an outer join from a table without a key"))?;
+    let mut select = vec![Token::word("SELECT")];
+    for (k, key) in keys.iter().enumerate() {
+        if k > 0 {
+            select.push(Token::op(","));
+        }
+        select.extend([
+            Token::new(Tok::Quoted(label.clone())),
+            Token::op("."),
+            Token::new(Tok::Quoted(key.clone())),
+        ]);
+    }
+    select.extend(tokens[from..].iter().cloned());
+    let rows = render_text(&rewrite_select("", select, cx, false)?);
+    let key = match &keys[..] {
+        [key] => ident_sql(key),
+        keys => format!("({})", keys.iter().map(|k| ident_sql(k)).collect::<Vec<_>>().join(", ")),
+    };
+    let mut statement = format!("DELETE FROM {} WHERE {key} IN ({rows})", ident_sql(&table));
+    let mut kind = Kind::Write;
+    if let Some((at, end)) = output {
+        statement.push(' ');
+        statement.push_str(&render_text(&output_clause(tokens, at, end, true, cx)?));
+        kind = Kind::Query;
+    }
+    Ok(Forward {
+        statements: vec![statement],
         kind,
         extra_column: None,
         aliases: Vec::new(),
@@ -10326,6 +10524,9 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             if kw(&tokens, 1, "RECURSIVE") {
                 recursion_stop(&tokens)?;
             }
+            if with_write::verb(&tokens).is_some() {
+                return with_write::rewrite(sql, &tokens, cx);
+            }
             let main = find_top(&tokens, 1, &["SELECT", "INSERT", "UPDATE", "DELETE"]);
             let kind = match main.and_then(|m| tokens[m].upper()).as_deref() {
                 Some("SELECT") => Kind::Query,
@@ -10947,6 +11148,167 @@ mod tests {
             ),
             "UPDATE t AS a SET x = b.y FROM u b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// [`env`] with `d (id, email, v)`, keyed by `id`, `two`, keyed by two
+    /// columns, and `heap`, which has no key.
+    fn env_with_tables() -> TestEnv {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for sql in [
+            "CREATE TABLE d (id INT PRIMARY KEY, email TEXT, v INT)",
+            "CREATE TABLE two (a INT, b INT, v INT, PRIMARY KEY (a, b))",
+            "CREATE TABLE heap (id INT, v INT)",
+        ] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+            let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+            assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        }
+        e
+    }
+
+    fn refusal(e: &TestEnv, sql: &str) -> i32 {
+        translate(sql, lex(sql).unwrap(), e).unwrap_err().number
+    }
+
+    /// Mutation: `head` left at WITH cut an INSERT before its SELECT.
+    #[test]
+    fn a_write_behind_a_with_is_one_statement() {
+        let with = "WITH n AS (SELECT 1 AS i), m (j) AS (SELECT 2)";
+        for one in [
+            "INSERT INTO t SELECT i FROM n",
+            "INSERT t (a) OUTPUT inserted.a SELECT i FROM n UNION ALL SELECT j FROM m",
+            "INSERT INTO t WITH (TABLOCK) (a) (SELECT i FROM n)",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = n.i FROM t WITH (NOLOCK) JOIN n ON t.a = n.i",
+            "DELETE TOP (1) FROM t WHERE a IN (SELECT i FROM n)",
+            "SELECT i FROM n UNION SELECT j FROM m",
+            "SELECT i INTO x FROM n",
+            "MERGE INTO t USING n ON t.a = n.i WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED THEN INSERT (a) VALUES (n.i)",
+        ] {
+            for (next, count) in [("", 1), (" SELECT 1", 2), (" UPDATE t SET a = 2", 2), (" DELETE FROM t", 2)] {
+                let sql = format!("{with} {one}{next}");
+                let stmts = parse_batch(&lex(&sql).unwrap()).unwrap();
+                assert_eq!(stmts.len(), count, "{sql}");
+                let Stmt::Simple(first) = &stmts[0] else { panic!("{sql}") };
+                assert_eq!(first.len(), lex(&format!("{with} {one}")).unwrap().len(), "{sql}");
+            }
+        }
+        // And without one.
+        let count = |sql: &str| parse_batch(&lex(sql).unwrap()).unwrap().len();
+        assert_eq!(count("INSERT INTO t SELECT 1 SELECT 2"), 2);
+        assert_eq!(count("INSERT INTO t (SELECT 1) SELECT 2"), 2);
+        assert_eq!(count("INSERT INTO t EXEC p SELECT 2"), 2);
+    }
+
+    /// Mutation: rewriting the statement behind the CTEs as an expression
+    /// alone sent T-SQL's own forms to the engine.
+    #[test]
+    fn a_write_behind_a_with_is_translated_as_alone() {
+        let e = env_with_tables();
+        let got = |sql: &str| squashed(&tr(&e, &format!("WITH n AS (SELECT 1 AS i) {sql}")));
+        for (sql, end) in [
+            ("INSERT d (id) SELECT i FROM n OPTION (MAXDOP 1)", "insertintod(id)selectifromn"),
+            (
+                "UPDATE a SET a.v = n.i FROM d a JOIN n ON a.id = n.i WHERE n.i > 0",
+                "updatedasasetv=n.ifromnwhere(a.id=n.i)and(n.i>0)",
+            ),
+            ("UPDATE d SET v += n.i FROM n JOIN d ON d.id = n.i", "updatedsetv=d.v+(n.i)fromnwhere(d.id=n.i)"),
+            ("DELETE a FROM d a JOIN n ON a.id = n.i", "deletefromdasausingnwhere(a.id=n.i)"),
+            (
+                "DELETE a FROM d a LEFT JOIN n ON a.id = n.i WHERE n.i IS NULL",
+                "deletefromdwhereidin(selecta.idfromdaleftjoinnona.id=n.iwheren.iisnull)",
+            ),
+            (
+                "DELETE TOP (2) FROM d WHERE v IN (SELECT i FROM n)",
+                "deletefromdwhere(idin(selectidfromdwherevin(selectifromn)limit2))",
+            ),
+        ] {
+            let got = got(sql);
+            assert!(got.starts_with("withnas(select") && got.ends_with(end), "{sql}: {got}");
+        }
+        assert!(got("DELETE FROM d OUTPUT deleted.id WHERE id IN (SELECT i FROM n)").contains("returningidas"));
+        // A CTE's name is not the table's.
+        let sql = squashed(&tr(&e, "WITH d AS (SELECT 7 AS id) INSERT INTO heap (id) SELECT id FROM d"));
+        assert!(sql.starts_with("withd__withas(") && sql.ends_with("selectidfromd__withasd"), "{sql}");
+        for (sql, number) in [
+            ("INSERT INTO n SELECT 1", 40000),
+            ("INSERT INTO d EXEC p", 156),
+            ("UPDATE a SET v = 1 FROM d a LEFT JOIN n ON a.id = n.i", 40000),
+            ("DELETE a FROM heap a LEFT JOIN n ON a.id = n.i", 40000),
+        ] {
+            assert_eq!(refusal(&e, &format!("WITH n AS (SELECT 1 AS i) {sql}")), number, "{sql}");
+        }
+        assert_eq!(refusal(&e, "WITH n AS (SELECT 1 AS i), N AS (SELECT 2 AS i) DELETE FROM d"), 239);
+    }
+
+    /// Mutations: deleting by the CTE's columns, not the key; keeping the
+    /// columns nothing reads.
+    #[test]
+    fn a_write_to_a_cte_writes_its_table_by_the_key() {
+        let e = env_with_tables();
+        let got = |sql: &str| squashed(&tr(&e, sql));
+        let sql = got("WITH c AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn FROM d) DELETE FROM c WHERE rn > 1");
+        assert!(sql.ends_with("deletefromdasrdb_targetusingrdb_rowswhere(rdb_target.id=rdb_rows.rdb_key1)"), "{sql}");
+        assert!(sql.contains("rdb_row_key1") && !sql.contains("d.email") && !sql.contains("d.v"), "{sql}");
+        // Renamed and computed columns, read as the CTE has them.
+        let sql = got("WITH c (k, old, new) AS (SELECT id, v, v + 1 FROM d) UPDATE c SET old = new WHERE k = 2");
+        assert!(sql.contains("updatedasrdb_targetsetv=rdb_rows.rdb_value1fromrdb_rowswhere(rdb_target.id=rdb_rows.rdb_key1)"), "{sql}");
+        // What reads no column is assigned as it stands.
+        assert!(got("WITH c AS (SELECT * FROM d) UPDATE c SET v = NULL").contains("setv=nullfromrdb_rows"));
+        // A key of two columns; one CTE over another.
+        let sql = got("WITH a AS (SELECT * FROM two), c AS (SELECT TOP (3) * FROM a ORDER BY v) DELETE FROM c");
+        assert!(sql.ends_with("where(rdb_target.a=rdb_rows.rdb_key1andrdb_target.b=rdb_rows.rdb_key2)"), "{sql}");
+        // OUTPUT names the table's column under the CTE's.
+        let sql = got("WITH c AS (SELECT id AS k FROM d) DELETE FROM c OUTPUT deleted.k");
+        assert!(sql.ends_with(r#"returningidas"k""#), "{sql}");
+        // Of the table's own name.
+        assert!(got("WITH d AS (SELECT * FROM dbo.d WHERE v = 1) DELETE FROM d").contains("deletefromdasrdb_target"));
+        for (sql, number) in [
+            ("WITH c AS (SELECT DISTINCT id FROM d) DELETE FROM c", 4403),
+            ("WITH c AS (SELECT email, COUNT(*) AS n FROM d GROUP BY email) DELETE FROM c", 4403),
+            ("WITH c AS (SELECT MAX(id) AS id FROM d) DELETE FROM c", 4403),
+            ("WITH c AS (SELECT id FROM d UNION SELECT a FROM two) DELETE FROM c", 4426),
+            ("WITH c AS (SELECT d.id FROM d JOIN two ON d.id = two.a) DELETE FROM c", 4405),
+            ("WITH c AS (SELECT id, v + 1 AS w FROM d) UPDATE c SET w = 1", 4406),
+            ("WITH c AS (SELECT id FROM d) UPDATE c SET nosuch = 1", 207),
+            ("WITH c AS (SELECT v AS a, v AS b FROM d) UPDATE c SET a = 1, b = 2", 264),
+            ("WITH c AS (SELECT id, v + 1 FROM d) DELETE FROM c", 8155),
+            ("WITH c AS (SELECT id, id FROM d) DELETE FROM c", 8156),
+            ("WITH c (a) AS (SELECT id, v FROM d) DELETE FROM c", 8158),
+            ("WITH c (a, b) AS (SELECT id FROM d) DELETE FROM c", 8159),
+            // No key tells its rows apart.
+            ("WITH c AS (SELECT *, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM heap) DELETE FROM c WHERE rn > 1", 40000),
+            ("WITH c AS (SELECT * FROM nosuch) DELETE FROM c", 40000),
+            ("WITH c AS (SELECT id, v + 1 AS w FROM d) DELETE FROM c OUTPUT deleted.w", 40000),
+        ] {
+            assert_eq!(refusal(&e, sql), number, "{sql}");
+        }
+    }
+
+    /// Mutation: a CTE left out of the copies is no table to the MERGE's
+    /// statements.
+    #[test]
+    fn a_merge_reads_its_ctes_from_copies() {
+        let e = env_with_tables();
+        let copies = |sql: &str| {
+            let mut n = 0;
+            with_write::merge_copies(lex(sql).unwrap(), &e, || {
+                n += 1;
+                format!("#m{n}")
+            })
+        };
+        let (made, merge) = copies(
+            "WITH n AS (SELECT 1 AS i), unread AS (SELECT 2 AS i), m AS (SELECT i FROM n) MERGE INTO d USING n ON d.id = n.i \
+             WHEN MATCHED AND EXISTS (SELECT 1 FROM m x WHERE x.i = n.i) THEN DELETE OPTION (MAXDOP 1)",
+        )
+        .unwrap();
+        assert_eq!(made.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["#m1", "#m2"]);
+        assert!(squashed(&render_text(&made[0].1)).ends_with("select*fromnoption(maxdop1)"));
+        let merge = squashed(&render_text(&merge));
+        assert!(merge.contains(r##"using"#m1"asnond.id"##) && merge.contains(r##"from"#m2"xwhere"##), "{merge}");
+        assert!(!merge.contains("option"), "{merge}");
+        assert!(copies("WITH d AS (SELECT 1 AS i) MERGE d USING two ON d.i = two.a WHEN MATCHED THEN DELETE").is_err());
     }
 
     #[test]

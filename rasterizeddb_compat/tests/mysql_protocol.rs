@@ -3002,6 +3002,31 @@ async fn mysql_insert_select_over_computed_rows() {
     assert_eq!(n, 2);
 }
 
+/// An UPDATE and a DELETE behind a WITH answer a count and take MySQL's own
+/// forms, as they do alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_with_in_front_of_a_write() {
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    pg.batch_execute("CREATE TABLE ww (id INT PRIMARY KEY, v INT); INSERT INTO ww VALUES (1, 1), (2, 2), (3, 3), (4, 4)").await.unwrap();
+    let mut c = mysql(&s).await;
+    for (sql, rows, sum) in [
+        ("WITH n AS (SELECT 2 AS id) UPDATE ww JOIN n ON ww.id = n.id SET ww.v = 20", 1u64, 28i64),
+        ("WITH n AS (SELECT 3 AS id) UPDATE n JOIN ww ON ww.id = n.id SET ww.v = 30", 1, 55),
+        ("WITH n AS (SELECT 1 AS id) UPDATE ww SET v = v + 1 WHERE id > (SELECT id FROM n) ORDER BY id LIMIT 1", 1, 56),
+        ("WITH n AS (SELECT 1 AS id) DELETE FROM ww WHERE id IN (SELECT id FROM n)", 1, 55),
+        ("WITH n AS (SELECT 2 AS id) DELETE ww FROM ww JOIN n ON ww.id = n.id", 1, 34),
+        ("INSERT INTO ww WITH n AS (SELECT 9 AS id) SELECT id, id FROM n", 1, 43),
+    ] {
+        let done = c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(done.rows_affected(), rows, "{sql}");
+        let got: i64 = pg.query_one("SELECT sum(v) FROM ww", &[]).await.unwrap().get(0);
+        assert_eq!(got, sum, "{sql}");
+    }
+    let e = c.execute("WITH ww AS (SELECT 3 AS id) DELETE FROM ww").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1288), "{e}");
+}
+
 /// A key asked to be deferred is refused, not made without the clause; so is
 /// SET CONSTRAINTS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

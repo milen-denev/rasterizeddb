@@ -179,7 +179,10 @@ fn relations(tokens: &[Token]) -> Vec<Named> {
             "INTO" if !tokens.get(i + 1).is_some_and(|n| n.is_word("OUTFILE") || n.is_word("DUMPFILE") || n.is_word("TABLE")) => {
                 expects = tokens.get(i + 1).is_some_and(|n| n.ident().is_some());
             }
-            "UPDATE" if explained && !selected && out.is_empty() => {
+            // Behind a WITH; not a query's `FOR UPDATE`.
+            "UPDATE" if explained && !selected && out.is_empty()
+                || head == "WITH" && depth == 1 && upper(tokens, i - 1) != "FOR" =>
+            {
                 level.list = true;
                 expects = true;
             }
@@ -494,6 +497,8 @@ mod tests {
             "SELECT * FROM (tri_b.t a JOIN tri_b.u b ON a.id = b.id)",
             "SELECT id FROM tri_b.t UNION SELECT id FROM tri_b.u",
             "WITH w AS (SELECT id FROM tri_b.t) SELECT * FROM w",
+            "WITH w AS (SELECT 1 AS id) UPDATE tri_b.t SET v = 'x' WHERE id IN (SELECT id FROM w)",
+            "WITH w AS (SELECT 1 AS id) DELETE FROM tri_b.t WHERE id IN (SELECT id FROM w)",
             "INSERT INTO tri_b.t VALUES (2,'x')",
             "INSERT IGNORE tri_b.t (id, v) VALUES (2,'x')",
             "INSERT INTO tri_b.t (id) SELECT id FROM tri_b.u",

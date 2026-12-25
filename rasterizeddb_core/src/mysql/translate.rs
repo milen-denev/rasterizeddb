@@ -3200,6 +3200,36 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         {
             return Err(MyError::unsupported("UPDATE across more than two tables"));
         }
+        // `UPDATE a JOIN b ON c SET b.x = …` writes b: the same join from
+        // its side. The name alone was kept, and a's column was written.
+        let label = |relation: &[Token]| {
+            let (name, after) = table_name_at(relation, 0)?;
+            let at = after + usize::from(kw(relation, after, "AS"));
+            Some(relation.get(at).and_then(|t| t.ident()).map_or(name, str::to_lowercase))
+        };
+        let other = &target[k + 1..on_at];
+        if let Some(other_label) = label(other).filter(|l| label(&main).as_ref() != Some(l)) {
+            let whose: Vec<Option<String>> = split_commas(&tokens[set_at + 1..assign_end])
+                .iter()
+                .map(|part| {
+                    let eq = part.iter().position(|t| t.is_op("=")).filter(|&eq| eq >= 3 && part[eq - 2].is_op("."))?;
+                    part[eq - 3].ident().map(str::to_lowercase)
+                })
+                .collect();
+            let others = whose.iter().filter(|w| w.as_ref() == Some(&other_label)).count();
+            if others > 0 && others < whose.len() {
+                return Err(MyError::unsupported("an UPDATE that assigns columns of two tables"));
+            }
+            if others > 0 {
+                let mut turned = tokens[..i].to_vec();
+                turned.extend(other.iter().cloned());
+                turned.push(Token::word("JOIN"));
+                turned.extend(main);
+                turned.extend(target[on_at..].iter().cloned());
+                turned.extend(tokens[set_at..].iter().cloned());
+                return rewrite_update(turned, cx);
+            }
+        }
         out.extend(rewrite_expr(main, cx)?);
         (
             table,
@@ -3296,6 +3326,57 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         deferred: Vec::new(),
         system: Vec::new(),
     })
+}
+
+/// Where the UPDATE or DELETE behind a statement's `WITH` starts; `None`
+/// when there is no `WITH`, or a SELECT is behind it.
+pub(crate) fn write_behind_with(tokens: &[Token]) -> Option<usize> {
+    if !kw(tokens, 0, "WITH") {
+        return None;
+    }
+    find_top(tokens, 1, &["SELECT", "UPDATE", "DELETE"]).filter(|&at| !tokens[at].is_word("SELECT"))
+}
+
+/// `WITH … UPDATE | DELETE …`, translated as the statement alone is, with
+/// its CTEs in front. As a query its joins, LIMIT and ON UPDATE columns went
+/// to the engine as written, and it was answered with no count.
+fn rewrite_with_write(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
+    let at = write_behind_with(&tokens).ok_or_else(|| MyError::syntax("a WITH needs a statement"))?;
+    let main = tokens[at..].to_vec();
+    // A CTE hides the table of its name, which would be written instead.
+    let defined = |name: &str| {
+        let open = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("("));
+        (1..at).any(|k| {
+            tokens[k].ident().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && (tokens[k - 1].is_op(",") || tokens[k - 1].is_word("WITH") || tokens[k - 1].is_word("RECURSIVE"))
+                && match open(k + 1).then(|| matching_paren(&tokens, k + 1)).flatten() {
+                    Some(close) => kw(&tokens, close + 1, "AS") && open(close + 2),
+                    None => kw(&tokens, k + 1, "AS") && open(k + 2),
+                }
+        })
+    };
+    let update = main[0].is_word("UPDATE");
+    let mut i = 1;
+    while ["LOW_PRIORITY", "QUICK", "IGNORE"].iter().any(|w| kw(&main, i, w)) {
+        i += 1;
+    }
+    if !update && kw(&main, i, "FROM") {
+        i += 1;
+    }
+    if !main.get(i + 1).is_some_and(|t| t.is_op("."))
+        && let Some(name) = main.get(i).and_then(|t| t.ident()).filter(|n| defined(n))
+    {
+        let verb = if update { "UPDATE" } else { "DELETE" };
+        return Err(MyError::new(1288, "HY000", format!("The target table {name} of the {verb} is not updatable")));
+    }
+    let before = render(&rewrite_expr(tokens[..at].to_vec(), cx)?)?;
+    let mut forward = if update { rewrite_update(main, cx)? } else { rewrite_delete(main, cx)? };
+    // Each would read the CTEs again, over what the one before it wrote.
+    let [statement] = &mut forward.statements[..] else {
+        return Err(MyError::unsupported("a WITH before an UPDATE or DELETE that runs as several statements"));
+    };
+    *statement = format!("{before} {statement}");
+    Ok(forward)
 }
 
 /// `UPDATE a LEFT [OUTER] JOIN b ON c SET … [WHERE w]` as two updates: the
@@ -5886,6 +5967,7 @@ pub(crate) fn translate(
     let mut forward = match head.as_str() {
         _ if tokens.first().is_some_and(|t| t.is_op("(")) => select_forward(sql, tokens, &mut cx)?,
         "SELECT" => select_forward(sql, tokens, &mut cx)?,
+        "WITH" if write_behind_with(&tokens).is_some() => rewrite_with_write(tokens, &mut cx)?,
         "WITH" => Forward {
             statements: vec![render(&rewrite_expr(tokens, &mut cx)?)?],
             kind: Kind::Query,
@@ -6543,6 +6625,33 @@ mod tests {
             tr(&e, "DELETE a FROM a JOIN b ON a.id = b.id WHERE b.z = 1"),
             "DELETE FROM a USING b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// Mutation: sent as a query, the join and the LIMIT went to the engine
+    /// as MySQL writes them.
+    #[test]
+    fn a_write_behind_a_with_is_the_write_with_its_ctes() {
+        let e = env();
+        let with = "WITH n AS (SELECT 1 AS id)";
+        let kind = |sql: &str| translate(sql.as_bytes(), lex(sql.as_bytes(), Mode::default()).unwrap(), &e, true).unwrap().kind;
+        for (sql, end) in [
+            ("UPDATE t JOIN n ON t.id = n.id SET t.v = 2", " UPDATE t SET v = 2 FROM n WHERE (t.id = n.id)"),
+            ("UPDATE n JOIN t ON t.id = n.id SET t.v = 2", " UPDATE t SET v = 2 FROM n WHERE (t.id = n.id)"),
+            ("DELETE t FROM t JOIN n ON t.id = n.id", " DELETE FROM t USING n WHERE (t.id = n.id)"),
+            ("DELETE FROM t WHERE id IN (SELECT id FROM n)", " DELETE FROM t WHERE id IN (SELECT id FROM n)"),
+        ] {
+            let sql = format!("{with} {sql}");
+            let got = tr(&e, &sql);
+            assert!(got.starts_with("WITH n AS (SELECT ") && got.ends_with(end), "{got}");
+            assert_eq!(kind(&sql), Kind::Write, "{sql}");
+        }
+        assert_eq!(kind(&format!("{with} SELECT id FROM n")), Kind::Query);
+        for sql in ["UPDATE n SET id = 2", "DELETE FROM n"] {
+            assert_eq!(err(&e, &format!("{with} {sql}")).code, 1288, "{sql}");
+        }
+        // Two statements, the second over what the first wrote.
+        assert_eq!(err(&e, &format!("{with} UPDATE t LEFT JOIN n ON t.id = n.id SET t.v = n.id")).code, 1235);
+        assert_eq!(err(&e, "UPDATE a JOIN b ON a.id = b.id SET a.x = 1, b.x = 2").code, 1235);
     }
 
     /// A key's DEFERRABLE is refused in every place a key is declared, never
