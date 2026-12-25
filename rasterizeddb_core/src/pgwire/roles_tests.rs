@@ -4537,3 +4537,29 @@ async fn a_body_names_no_column_of_the_text_it_is_called_in() {
         assert!(!e.contains("hidden"), "{sql}: {e}");
     }
 }
+
+/// A materialized view calls the functions that its maker names in its own
+/// query, and in the views under it those that their owners meant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_calls_what_the_views_under_it_do() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["eve"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO eve",
+        "CREATE TABLE kept (id INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO kept VALUES (1, 'hidden')",
+        "CREATE VIEW lengths AS SELECT id, length(secret) AS n FROM kept",
+        "GRANT SELECT ON lengths TO eve",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("eve"));
+    ok(&db, &mut s, "CREATE FUNCTION length(k text) RETURNS text LANGUAGE sql AS 'SELECT k'").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW eves_copy AS SELECT id, n, length('mine') AS own FROM lengths").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT n FROM lengths").await.as_deref(), Some("6"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT n FROM eves_copy").await.as_deref(), Some("6"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT own FROM eves_copy").await.as_deref(), Some("mine"));
+    // The session's own calls are its own again.
+    assert_eq!(first_cell(&db, &mut s, "SELECT length('mine')").await.as_deref(), Some("mine"));
+}

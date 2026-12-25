@@ -381,16 +381,18 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
 
-    // The columns, as the query describes them.
-    let expanded = match views::expand(database, &query, tx, Default::default()).await {
-        Ok(text) => text.unwrap_or_else(|| query.clone()),
-        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
-    };
+    // The columns, as the query describes them. Its own calls are read before
+    // the views are written out in it: those of a view are its owner's.
     let writers = state.writers();
-    let marked = crate::core::rql::functions::marked_for(database, &expanded, &writers, tx);
-    let expanded = match Box::pin(marked).await {
-        Ok(marked) => marked.unwrap_or(expanded),
+    let marked = crate::core::rql::functions::marked_for(database, &query, &writers, tx);
+    let marked = match Box::pin(marked).await {
+        Ok(marked) => marked.unwrap_or_else(|| query.clone()),
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    let written_out = views::expand(database, &marked, tx, Default::default()).await;
+    let expanded = match written_out {
+        Ok(text) => text.unwrap_or(marked),
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
         Ok(Some((fields, true))) if !fields.is_empty() => fields.into_iter().map(|(n, _)| n).collect(),
@@ -419,7 +421,10 @@ where
                 state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
             }
             resolve_names(state, &probe);
+            // (Its calls were read above.)
+            let around = state.body_writers.replace(Vec::new());
             let probed = run_for_view_described(database, state, &probe).await;
+            state.body_writers = around;
             state.names_resolved = false;
             state.asked_rights = None;
             match probed? {
@@ -534,7 +539,10 @@ where
         state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
         // (The client's own names were read before this.)
         resolve_names(state, &ctas);
+        // (So were the functions it calls.)
+        let around = state.body_writers.replace(Vec::new());
         let ran = run_ddl_as_caller(database, state, &ctas).await;
+        state.body_writers = around;
         // (One that did not come to run has not taken them.)
         state.names_resolved = false;
         state.asked_rights = None;
