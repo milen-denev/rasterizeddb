@@ -338,3 +338,19 @@ async fn a_body_uses_enum_types_and_domains() {
     ])
     .await;
 }
+
+/// A function's only parameter has no name: it is listed all the same, as a
+/// dump writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_parameter_without_a_name_is_listed() {
+    agree(&[
+        ("create function add1(int) returns int language sql as 'select $1 + 1'", &[]),
+        ("select pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), proargnames is null from pg_proc where proname = 'add1'", &["integer,integer,t"]),
+        ("select pg_get_functiondef(oid) like '%FUNCTION public.add1(integer)%' from pg_proc where proname = 'add1'", &["t"]),
+        ("select add1(1)", &["2"]),
+        ("select add1(x => 2)", &["!42883"]),
+        ("create function add1(text) returns text language sql as 'select $1 || 1'", &[]),
+        ("select add1(1), add1('a'::text), add1(x.v) from (values (5)) x(v)", &["2,a1,6"]),
+    ])
+    .await;
+}

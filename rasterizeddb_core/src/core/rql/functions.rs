@@ -1627,6 +1627,8 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 row: String::new(),
                 several: false,
             };
+            // One parameter without a name is kept as an empty list of names.
+            routine.arg_names.resize(routine.arg_types.len(), String::new());
             let row = text(8);
             if row != routine.id() {
                 routine.row = row;
