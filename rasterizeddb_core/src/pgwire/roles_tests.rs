@@ -2406,6 +2406,55 @@ async fn the_sequence_an_added_serial_column_leaves_is_its_tables_owners() {
     }
 }
 
+/// And once its column has another default, none, or another name, whatever
+/// becomes of the column and the table afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_a_changed_serial_column_leaves_is_its_tables_owners() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    let changes: [&[&str]; 6] = [
+        &["ALTER TABLE {} ALTER COLUMN s DROP DEFAULT"],
+        &["ALTER TABLE {} ALTER COLUMN s SET DEFAULT 0"],
+        &["ALTER TABLE {} RENAME COLUMN s TO r"],
+        &["ALTER TABLE {} ALTER COLUMN s DROP DEFAULT", "DROP TABLE {}"],
+        &["ALTER TABLE {} RENAME COLUMN s TO r", "ALTER TABLE {} DROP COLUMN r"],
+        &["ALTER TABLE {} RENAME COLUMN s TO r", "ALTER TABLE {} ALTER COLUMN r DROP DEFAULT"],
+    ];
+    for starts in ["none", "before", "after"] {
+        for (n, change) in changes.iter().enumerate() {
+            let table = format!("{starts}_{n}");
+            act_as(&mut s, Some("alice"));
+            ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+            if starts == "before" {
+                privileges::assign_owners(&db, "rasterized").await.unwrap();
+            }
+            for sql in *change {
+                ok(&db, &mut s, &sql.replace("{}", &table)).await;
+                if starts == "after" {
+                    privileges::assign_owners(&db, "rasterized").await.unwrap();
+                }
+            }
+            let (alter, drop) = (format!("ALTER SEQUENCE {table}_s_seq RESTART WITH 50"), format!("DROP SEQUENCE {table}_s_seq"));
+            act_as(&mut s, Some("bob"));
+            for sql in [&alter, &drop] {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains("42501"), "{sql}: {e}");
+            }
+            act_as(&mut s, Some("alice"));
+            ok(&db, &mut s, &alter).await;
+            // (One that a column's default reads is not dropped.)
+            if n != 2 {
+                ok(&db, &mut s, &drop).await;
+            }
+        }
+    }
+}
+
 /// It is no longer once the sequence is given an owner, and goes to the
 /// table's new owner with the table, renamed or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2877,7 +2877,8 @@ pub(super) async fn sequence_refusal(
             continue;
         }
         let owner = privileges::owner_of(&rows, name);
-        if tables.is_empty() && privileges::left_to(&rows, me, name) {
+        // (A renamed column's reads it still.)
+        if privileges::left_to(&rows, me, name) && tables.iter().all(|t| privileges::owns(&rows, me, t)) {
             let given = match owner {
                 Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
                 None => true,
@@ -3348,10 +3349,12 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
         && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
 }
 
-/// The columns `stmt`, an `ALTER TABLE`, drops.
-pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
+/// The columns `stmt`, an `ALTER TABLE`, drops, renames or gives another
+/// default or none: what their defaults read may be read by none after it, or
+/// by a column of another name.
+pub(super) fn columns_letting_go(stmt: &str) -> Vec<String> {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
-    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"DROP") {
+    if ![&b"DROP"[..], b"RENAME", b"DEFAULT"].iter().any(|word| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word)) {
         return Vec::new();
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
@@ -3360,7 +3363,8 @@ pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
     actions
         .into_iter()
         .filter_map(|a| match a.action {
-            AlterAction::DropColumn { name, .. } => Some(name),
+            AlterAction::DropColumn { name, .. } | AlterAction::SetDefault { name, .. } => Some(name),
+            AlterAction::RenameColumn { from, .. } => Some(from),
             _ => None,
         })
         .collect()
