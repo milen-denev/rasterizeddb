@@ -9460,12 +9460,12 @@ pub fn settled_comments(sql: &str) -> Result<Cow<'_, str>, String> {
 /// `IN (3,,1)`, and of a second `WHERE` after the first: the readers of lists
 /// leave out what is empty, and a `DELETE` was run without the words.
 ///
-/// Only for a text as a client wrote it. `KV` statements take keys as they
-/// are, and a clause's word is a column's name in a list of names
+/// Only for a text as a client wrote it. `KV` statements, which take keys as
+/// they are, are passed over, and a clause's word is a column's name in a list of names
 /// (`CREATE TABLE mails (id int, from text)`).
 pub fn out_of_place(sql: &str) -> Option<(&'static str, String)> {
     let bytes = sql.as_bytes();
-    if !may_be_out_of_place(bytes) || starts_with_keyword(after_leading_comments(sql), "KV") {
+    if !may_be_out_of_place(bytes) {
         return None;
     }
     #[derive(PartialEq, Clone, Copy)]
@@ -9508,6 +9508,12 @@ pub fn out_of_place(sql: &str) -> Option<(&'static str, String)> {
             let word = &sql[start..i];
             let is = |w: &str| word.eq_ignore_ascii_case(w);
             let outermost = queries.len() == 1;
+            if outermost && before == Before::Open && is("KV") {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)).unwrap_or(i + 1).max(i + 1);
+                }
+                continue;
+            }
             // (`CREATE VIEW v AS SELECT …` too.)
             if (is("SELECT") || (before == Before::Open && (is("UPDATE") || is("DELETE"))))
                 && let Some(query) = queries.last_mut()
@@ -10537,6 +10543,7 @@ mod tests {
             ("SELECT id,, v FROM t", ","),
             ("SELECT id FROM t, ORDER BY id", "ORDER"),
             ("SELECT 1; SELECT 2,", ""),
+            ("KV SET a 1,,2; DELETE FROM t WHERE id IN (1,)", ")"),
             ("INSERT INTO t VALUES (7,)", ")"),
         ] {
             let said = match word {
@@ -10559,6 +10566,7 @@ mod tests {
             "SELECT m.where, 1 AS where, from_day, order_by, group_id, orders.id FROM m, orders, wheres WHERE wheres.a = 1",
             "SELECT count(*), ROW(), f() FROM t GROUP BY GROUPING SETS ((a), ())",
             "KV SET a,,b 1",
+            "SELECT 1; /* n */ KV SET a 'x;',,b; SELECT 2",
             "SELECT 'a'; SELECT a[1:2], '{1,,}' FROM t",
         ] {
             assert_eq!(super::out_of_place(sql), None, "{sql}");
