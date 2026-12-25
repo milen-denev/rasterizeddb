@@ -35,6 +35,8 @@ async fn a_dropped_customers_sessions_end_first() {
     blocked.query("BEGIN; INSERT INTO t VALUES (1)").await.unwrap();
     let busy = db.connect_with(login("acme")).await.unwrap();
     let sleeping = tokio::spawn(async move { busy.query("SELECT pg_sleep(25)", &[]).await.map(|_| ()) });
+    // One that has logged in and asked for nothing yet.
+    let unused = db.connect_with(login("acme")).await.unwrap();
     let other = db.connect_with(login("globex")).await.unwrap();
     other.execute("CREATE TABLE t (id INT PRIMARY KEY)", &[]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -58,6 +60,14 @@ async fn a_dropped_customers_sessions_end_first() {
     assert!(e.contains("57P01"), "{e}");
     sleeping.await.unwrap().expect_err("its statement was ended");
     assert!(db.connect_with(login("acme")).await.is_err(), "it does not log in again");
+    // The name goes to another customer, whose data an old login does not see.
+    operator.query("CREATE TENANT acme OWNER acme_owner PASSWORD 'a-long-Password-1'").await.unwrap();
+    let next = db.connect_with(login("acme")).await.unwrap();
+    next.execute("CREATE TABLE theirs (id INT PRIMARY KEY)", &[]).await.unwrap();
+    for old in [&unused, &idle] {
+        let e = old.query("SELECT id FROM theirs", &[]).await.map(|_| ()).expect_err("a login to the database that was dropped").to_string();
+        assert!(e.contains("57P01"), "{e}");
+    }
 
     // Another customer, and the operator, go on.
     other.execute("INSERT INTO t VALUES (1)", &[]).await.unwrap();
@@ -69,6 +79,6 @@ async fn a_dropped_customers_sessions_end_first() {
     other.execute("INSERT INTO t VALUES (2)", &[]).await.unwrap();
     assert!(db.connect_with(login("globex")).await.is_err(), "but opens no other");
 
-    drop((idle, blocked, other, inside, operator));
+    drop((idle, unused, next, blocked, other, inside, operator));
     db.shutdown().await.unwrap();
 }

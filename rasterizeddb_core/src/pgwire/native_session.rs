@@ -521,7 +521,7 @@ const POISONED: u8 = 4;
 const ENDED: u8 = 8;
 
 /// PostgreSQL's message for a session `pg_terminate_backend` ended.
-const ENDED_MESSAGE: &str = "terminating connection due to administrator command";
+pub(crate) const ENDED_MESSAGE: &str = "terminating connection due to administrator command";
 
 /// The refusal of a statement whose effect a shared connection cannot keep.
 const NEEDS_ITS_OWN: &str = "what this statement sets must outlast it, which needs a connection of its own: a multiplexed \
@@ -579,8 +579,29 @@ pub(crate) fn block_open(mode: &AtomicU8) -> bool {
     mode.load(Ordering::Acquire) & IN_BLOCK != 0
 }
 
+/// Whether the session with this mode was ended.
+pub(crate) fn ended(mode: &AtomicU8) -> bool {
+    mode.load(Ordering::Acquire) & ENDED != 0
+}
+
+/// What `request` is answered once its connection's session was ended and
+/// let go of, in the form its kind of request is answered in.
+pub(crate) fn ended_answer(request: &[u8]) -> Vec<u8> {
+    let simple = request.first() == Some(&MARK) && !request.starts_with(CANCELABLE_PREFIX) && !request.starts_with(rastcp::exec::PREFIX);
+    match simple {
+        true => simple_error("57P01", ENDED_MESSAGE, b'I'),
+        false => native_error("57P01", ENDED_MESSAGE),
+    }
+}
+
+/// Where a connection keeps its session: empty before its first request, and
+/// again once the session was ended ([`NativeSession::in_slot`]).
+pub(crate) type SessionSlot = StdArc<arc_swap::ArcSwapOption<NativeSession>>;
+
 /// One native-protocol connection's session.
 pub(crate) struct NativeSession {
+    /// The slot it is kept in, which its end empties.
+    slot: std::sync::Weak<arc_swap::ArcSwapOption<NativeSession>>,
     database: Arc<Database>,
     /// Who is connected, as pgwire's gates read it.
     user: String,
@@ -707,6 +728,7 @@ impl NativeSession {
         multiplexed: bool,
     ) -> Self {
         Self {
+            slot: std::sync::Weak::new(),
             database,
             user: user.to_string(),
             superuser,
@@ -743,6 +765,12 @@ impl NativeSession {
     /// ([`block_open`]).
     pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Kept in `slot`, which is emptied when the session is ended.
+    pub(crate) fn in_slot(mut self, slot: &SessionSlot) -> Self {
+        self.slot = StdArc::downgrade(slot);
         self
     }
 
@@ -1869,7 +1897,7 @@ impl NativeSession {
             return;
         };
         let (mode, state, database) = (self.mode.clone(), self.state.clone(), self.database.clone());
-        let attached = self.attached.clone();
+        let (attached, slot) = (self.attached.clone(), self.slot.clone());
         connection.when_terminated(Box::new(move || {
             mode.fetch_or(ENDED, Ordering::AcqRel);
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1881,6 +1909,13 @@ impl NativeSession {
                 let taken = state.lock().await.take();
                 if let Some(mut taken) = taken {
                     roll_back(&database, &mut taken).await;
+                }
+                // The connection keeps neither the session nor, through it,
+                // the database: a dropped one's files stayed open, and the
+                // DROP waited for them, until the client went.
+                drop(database);
+                if let Some(slot) = slot.upgrade() {
+                    slot.store(None);
                 }
                 drop(attached.lock().unwrap_or_else(|e| e.into_inner()).take());
             });

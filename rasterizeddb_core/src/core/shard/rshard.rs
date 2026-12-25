@@ -1086,11 +1086,11 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     }
     let (context, connection) =
         crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed, pinned);
-    drop(guard);
     // The gateway opens it as its client logs in: that is when it is told.
-    if let Err((code, message)) = crate::core::database::admit_gateway_native(&connection).await {
+    if let Err((code, message)) = crate::core::database::admit_gateway_native(&connection, guard.database()).await {
         return refuse(sqlstate(code), true, message);
     }
+    drop(guard);
     let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, asked: Default::default(), whole }));
     if previous.is_some() {
         return refuse(PROTOCOL, false, format!("native session {session} was already open on this connection; it was replaced"));

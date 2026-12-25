@@ -235,7 +235,9 @@ mod wire_out;
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
-pub(crate) use native_session::block_open as native_block_open;
+pub(crate) use native_session::{
+    ENDED_MESSAGE as NATIVE_ENDED_MESSAGE, SessionSlot, block_open as native_block_open, ended as native_ended, ended_answer as native_ended_answer,
+};
 pub use native_session::{set_native_role_fast_path, NATIVE_ROLE_FAST_PATH_TAKEN};
 #[cfg(test)]
 pub(crate) use native_session::{
