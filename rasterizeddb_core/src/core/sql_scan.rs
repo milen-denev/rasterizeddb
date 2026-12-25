@@ -11598,7 +11598,7 @@ mod statement_shorthand_tests {
 
 #[cfg(test)]
 mod row_assignment_tests {
-    use super::row_assignments;
+    use super::{row_assignments, row_assignments_in};
 
     #[test]
     fn a_row_assignment_is_one_per_column() {
