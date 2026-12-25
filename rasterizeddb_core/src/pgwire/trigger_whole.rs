@@ -179,12 +179,29 @@ tokio::task_local! {
     /// The statement a foreign key's action is run for; `None` in a
     /// function's body.
     static RUN_FOR: Option<StatementTriggers>;
+    /// The snapshot from before the first of the statements that one of
+    /// several partitions is run as, which the `RETURNING` of each reads under.
+    static RETURNS: Option<Visibility>;
+}
+
+/// Runs `parts`, the statements a write of several partitions became, whose
+/// `RETURNING` reads under `began`.
+pub(in crate::pgwire) fn returning_as_of<F: std::future::Future>(
+    began: Option<Visibility>,
+    parts: F,
+) -> impl std::future::Future<Output = F::Output> {
+    RETURNS.scope(began, parts)
+}
+
+/// The snapshot [`returning_as_of`] gave the statement that runs.
+pub(in crate::pgwire) fn returns_as_of() -> Option<Visibility> {
+    RETURNS.try_with(Clone::clone).ok().flatten()
 }
 
 /// Runs `body`, a function's: what it runs are statements of their
 /// own, whatever statement fired or called it.
 pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
-    RUN_FOR.scope(None, crate::core::rql::deferred_constraints::apart(body))
+    RUN_FOR.scope(None, RETURNS.scope(None, crate::core::rql::deferred_constraints::apart(body)))
 }
 
 /// Whether the `MERGE` that is running sets one of `columns` of `table`.

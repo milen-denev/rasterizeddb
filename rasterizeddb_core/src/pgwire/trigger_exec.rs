@@ -34,7 +34,8 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 pub(super) use trigger_whole::{
     alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
-    parts_write_a_parent, rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
+    open_returning_mark, parts_write_a_parent, returning_as_of, returns_as_of, rows_left_out, run_with_clause, run_with_views, with_before,
+    writes_inside, written_with, OverWrites,
 };
 #[path = "moved_rows.rs"]
 mod moved_rows;
@@ -3582,8 +3583,11 @@ where
     }
     let mut out = HeldWire::new(database);
     let now = trigger_whole::returns_as_of_now(database, state, stmt).await;
-    let opened = if now { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
+    let before = trigger_whole::returns_as_of().filter(|_| !now);
+    let opened =
+        if now || before.is_some() { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
     let (mark, began) = opened.unzip();
+    let began = before.or(began);
     let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, now);
     // What its triggers raise is sent with the reply, and not lost with a
     // statement run in between (`notice::hold`).

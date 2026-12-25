@@ -1198,6 +1198,15 @@ pub(crate) async fn items_with_values(sql: &str, database: &Arc<Database>, tx: T
 pub(crate) fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     use crate::core::sql_scan::starts_with_keyword;
+    // An item of what an INSERT returns.
+    if starts_with_keyword(sql.trim_start(), "INSERT") {
+        let (_, list) = crate::core::rql::lexer_ir::returning_split(sql)?;
+        let at = sql.trim_end().len() - list.len();
+        let as_query = |byte: usize| byte - at + "SELECT ".len();
+        return (start >= at)
+            .then(|| scalar_subquery_label(&format!("SELECT {}", &sql[at..]), as_query(start), as_query(end), inner))
+            .flatten();
+    }
     let mut query = if starts_with_keyword(sql.trim_start(), "CREATE") {
         crate::core::rql::ctas::parse(sql)?.query_span.start
     } else {

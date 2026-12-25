@@ -9014,7 +9014,10 @@ async fn describe_query_text(
     let through_view = Box::pin(view_writes::described(database, stmt)).await;
     let stmt = through_view.as_deref().unwrap_or(stmt);
     // One that returns the rows by `old` and `new`, as a query of its table.
-    let of_rows = crate::core::rql::returning_rows::described(stmt);
+    let of_rows = {
+        use crate::core::rql::functions::{ViewColumns, columns_of};
+        crate::core::rql::returning_rows::described(stmt, &|table: &str| columns_of(database, &ViewColumns::new(), table))
+    };
     let stmt = of_rows.as_deref().unwrap_or(stmt);
     let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
@@ -17685,10 +17688,14 @@ where
             return fail_statement(state, stream, code, &message).await;
         }
     }
-    // A `RETURNING` that names the row as it was: written a row at a time,
-    // with nothing asked of it.
+    // A `RETURNING` that names the row as it was, or holds a query: written a
+    // row at a time, with nothing asked of it.
     if !of_no_partition {
-        for (part, table) in crate::core::rql::returning_rows::asked(stmt) {
+        let of_rows = {
+            use crate::core::rql::functions::{ViewColumns, columns_of};
+            crate::core::rql::returning_rows::asked(stmt, &|table: &str| columns_of(database, &ViewColumns::new(), table))
+        };
+        for (part, table) in of_rows {
             if !rls_checks.iter().any(|check| check.part == part) {
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
@@ -18819,15 +18826,16 @@ where
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
         && !crate::core::rql::generated::declares_generated(stmt)
     {
-        match crate::core::rql::executor::substitute_in_subqueries(
+        let flat = crate::core::rql::executor::substitute_in_subqueries(
             stmt,
             database,
             state
                 .current_tx()
                 .unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        )
-        .await
-        {
+        );
+        // (Of an INSERT into one partition of several: as it was before the
+        // first of them.)
+        match crate::core::rql::statement_snapshot::under(trigger_exec::returns_as_of(), flat).await {
             Ok(s) => {
                 // The subquery's answer is now literal text in the statement.
                 crate::core::rql::prepared::note_rewritten();

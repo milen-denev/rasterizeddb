@@ -1139,3 +1139,61 @@ async fn a_merged_column_is_returned_once() {
         assert_eq!(cells(&db, &mut s, &sql).await, [answer], "{sql}");
     }
 }
+
+/// A query in the `RETURNING` of a write of plain and of partitioned tables:
+/// it reads the row beside it, and every table as it was before the
+/// statement's first row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_returning_reads_what_was_there_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE s (id INT, b TEXT)",
+        "INSERT INTO s VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE TABLE nk (a INT, b INT)",
+        "INSERT INTO nk VALUES (1, 1), (1, 1), (2, 2)",
+        "CREATE TABLE p (id INT, a INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        (
+            "UPDATE t SET a = a + 1 RETURNING a, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id) AS b, \
+             EXISTS (SELECT 1 FROM s WHERE s.id = t.id), id IN (SELECT id FROM s)",
+            &["2,6,x,t,t", "3,6,y,t,t", "4,6,NULL,f,f"][..],
+        ),
+        (
+            "UPDATE t SET a = a + 1 FROM s WHERE s.id = t.id RETURNING a, s.b, (SELECT max(b) FROM s z WHERE z.id = s.id), (SELECT sum(a) FROM t)",
+            &["3,x,x,9", "4,y,y,9"],
+        ),
+        (
+            "INSERT INTO t VALUES (1, 9), (7, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.a \
+             RETURNING a, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id)",
+            &["9,11,x", "7,11,NULL"],
+        ),
+        ("INSERT INTO t VALUES (2 + 18, 5), (21, 6) RETURNING id, (SELECT b FROM s WHERE s.id = t.id - 19), (SELECT count(*) FROM t)", &["20,x,4", "21,y,4"]),
+        ("INSERT INTO t VALUES (22, 5) RETURNING id, (SELECT count(*) FROM t)", &["22,6"]),
+        ("DELETE FROM t WHERE id < 3 RETURNING id, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id)", &["1,40,x", "2,40,y"]),
+        ("DELETE FROM t WHERE false RETURNING id, (SELECT sum(a) FROM t)", &[]),
+        ("UPDATE nk SET b = b + 1 RETURNING b, (SELECT sum(b) FROM nk)", &["2,4", "2,4", "3,4"]),
+        ("DELETE FROM nk RETURNING b, (SELECT sum(b) FROM nk)", &["2,7", "2,7", "3,7"]),
+        ("INSERT INTO p VALUES (1, 1), (2, 2), (11, 3), (12, 4) RETURNING id, (SELECT count(*) FROM p)", &["1,0", "2,0", "11,0", "12,0"]),
+        (
+            "UPDATE p SET a = a + 1 RETURNING id, (SELECT sum(a) FROM p), (SELECT sum(x.a) FROM p x WHERE x.id <= p.id)",
+            &["1,10,1", "2,10,3", "11,10,6", "12,10,10"],
+        ),
+        ("UPDATE p SET id = id + 9 WHERE id = 2 RETURNING id, (SELECT sum(id) FROM p)", &["11,26"]),
+        ("INSERT INTO p VALUES (5, 1), (15, 1) RETURNING id, (SELECT sum(a) FROM p x WHERE x.id < p.id)", &["5,2", "15,14"]),
+        (
+            "WITH d AS (UPDATE s SET b = b || '!' RETURNING id, (SELECT string_agg(b, ',' ORDER BY id) FROM s) q) SELECT * FROM d ORDER BY id",
+            &["1,x,y", "2,x,y"],
+        ),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    assert_eq!(cells(&db, &mut s, "DELETE FROM p RETURNING (SELECT count(*) FROM p)").await, ["6"; 6]);
+}

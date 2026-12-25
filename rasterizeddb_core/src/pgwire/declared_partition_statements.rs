@@ -4498,6 +4498,11 @@ where
         drop_kept(database, state.current_tx(), &temps).await;
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
+    // A query in the `RETURNING` of each reads as before the first of them.
+    let several = statements.texts.len() > 1;
+    let opened = statements.texts.first().filter(|_| several);
+    let opened = opened.and_then(|first| super::trigger_exec::open_returning_mark(database, state, first, None));
+    let (mark, began) = opened.unzip();
     // The triggers and the foreign keys' actions of all of them, once each has
     // written its rows, and those that move to another partition are there:
     // what references one finds it nowhere before.
@@ -4515,9 +4520,12 @@ where
     } else {
         run_each(database, state, &statements, verb, counted, result_formats, omit_description)
     };
+    let each: analytics::Boxed<'_, io::Result<Ran>> = match began {
+        Some(began) => Box::pin(super::trigger_exec::returning_as_of(Some(began), each)),
+        None => each,
+    };
     use crate::core::rql::executor;
     let mut checks = executor::ChecksLeft::default();
-    let several = statements.texts.len() > 1;
     let mut ran = if verb == "INSERT" && several {
         as_one_insert(database, &statements, each).await?
     } else if several && !executor::every_check_waits() {
@@ -4525,6 +4533,9 @@ where
     } else {
         (each.await?, None)
     };
+    if let Some(mark) = mark {
+        super::trigger_exec::close_mark(database, state, mark, ran.0.result.is_ok());
+    }
     if ran.0.result.is_ok() && !checks.is_empty() {
         ran.0.result = Box::pin(ask_of_foreign_keys(database, state, &mut checks)).await?;
     }

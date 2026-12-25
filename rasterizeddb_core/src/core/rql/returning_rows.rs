@@ -4,9 +4,12 @@
 //!
 //! The engine's writes give back the stored row alone. One that asks for the
 //! two of them is made a row at a time (`pgwire::trigger_exec`), as one with
-//! row triggers is, which reads them by `old` and `new` ([`renamed`]).
+//! row triggers is, which reads them by `old` and `new` ([`renamed`]). So is
+//! one whose list holds a query, which reads what was there before the
+//! statement and the row beside it ([`asks_a_query`]).
 
 use crate::core::rql::lock_set::{Tok, column_key, depth_at, find_at_depth, is_kw, label_of, relation_references, relation_span_at, tokens_spanned};
+use crate::core::rql::call_scope::{Columns, Text};
 use crate::core::rql::views::quote_ident;
 use std::ops::Range;
 
@@ -266,26 +269,66 @@ fn names_rows(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Clau
     rows.iter().any(|row| !there.contains(row))
 }
 
-/// All that a statement which names no such row pays.
+/// Whether the list of `clause` holds a query that the write of the rows does
+/// not answer: any, but of an `INSERT` of new rows, whose queries are answered
+/// before it is run, only one that reads the row. `columns` gives those of a
+/// table.
+fn asks_a_query(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Clause, columns: Columns<'_>) -> bool {
+    let query = |i: usize| {
+        toks[i] == Tok::Punct('(') && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is_kw(t, kw)))
+    };
+    if !clause.list.clone().any(query) {
+        return false;
+    }
+    let updates = |i: usize| is_kw(&toks[i], "DO") && is_kw(&toks[i + 1], "UPDATE");
+    if !is_kw(&toks[clause.verb], "INSERT") || (clause.verb..clause.returning.saturating_sub(1)).any(updates) {
+        return true;
+    }
+    let Some((label, table)) = target(toks, clause.verb) else { return false };
+    let own = columns(&table).unwrap_or_default();
+    let first = spans[clause.list.start].start;
+    let text = Text::new(&sql[first..spans[clause.list.end - 1].end]);
+    clause.list.clone().any(|at| {
+        let Tok::Word { text: word, quoted } = &toks[at] else { return false };
+        let (word, begin) = (column_key(word, *quoted), spans[at].start - first);
+        if toks[at - 1] == Tok::Punct('.') || !text.in_a_query(begin) {
+            return false;
+        }
+        match qualifies(toks, at) {
+            Some(name) => name == label && !text.has_label(&label),
+            None => own.iter().any(|c| c.eq_ignore_ascii_case(&word)) && text.is_own(begin, columns) == Some(false),
+        }
+    })
+}
+
+/// Whether the write of `clause` is made a row at a time for its `RETURNING`.
+fn by_row(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Clause, columns: Columns<'_>) -> bool {
+    !is_kw(&toks[clause.verb], "MERGE")
+        && !clause.list.is_empty()
+        && (names_rows(sql, toks, spans, clause) || asks_a_query(sql, toks, spans, clause, columns))
+}
+
+/// All that a statement whose `RETURNING` is of the stored row alone pays.
 fn may_name_rows(sql: &str) -> bool {
     let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, word);
     let verb = crate::core::sql_scan::after_leading_comments(sql).trim_start();
     ["INSERT", "UPDATE", "DELETE", "WITH"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(verb, word))
         && holds(b"RETURNING")
-        && (holds(b"old") || holds(b"new"))
+        && (holds(b"old") || holds(b"new") || holds(b"select") || holds(b"values") && holds(b"(values") || holds(b"(table"))
 }
 
-/// The writes of `sql` whose `RETURNING` names the row as it was or as it is:
-/// which each is ([`crate::core::rql::policies::RowChecks::part`]), and its
-/// table. A `MERGE` reads them by itself.
-pub(crate) fn asked(sql: &str) -> Vec<(Option<usize>, String)> {
+/// The writes of `sql` whose `RETURNING` names the row as it was or as it is,
+/// or holds a query of the row: which each is
+/// ([`crate::core::rql::policies::RowChecks::part`]), and its table. A `MERGE`
+/// reads them by itself.
+pub(crate) fn asked(sql: &str, columns: Columns<'_>) -> Vec<(Option<usize>, String)> {
     if !may_name_rows(sql) {
         return Vec::new();
     }
     let (toks, spans) = tokens_spanned(sql);
     clauses(&toks)
         .iter()
-        .filter(|clause| !is_kw(&toks[clause.verb], "MERGE") && names_rows(sql, &toks, &spans, clause))
+        .filter(|clause| by_row(sql, &toks, &spans, clause, columns))
         .filter_map(|clause| {
             let at = if is_kw(&toks[clause.verb], "UPDATE") { clause.verb + 1 } else { clause.verb + 2 };
             let (_, start, _) = relation_span_at(&toks, at)?;
@@ -294,10 +337,10 @@ pub(crate) fn asked(sql: &str) -> Vec<(Option<usize>, String)> {
         .collect()
 }
 
-/// `sql` for one who asks what it answers with: each write that names the two
-/// rows as a query of its table, whose columns have their types. `None` when
-/// it has none.
-pub(crate) fn described(sql: &str) -> Option<String> {
+/// `sql` for one who asks what it answers with: each write [`asked`] finds as
+/// a query of its table, whose columns have their types. `None` when it has
+/// none.
+pub(crate) fn described(sql: &str, columns: Columns<'_>) -> Option<String> {
     if !may_name_rows(sql) {
         return None;
     }
@@ -306,7 +349,7 @@ pub(crate) fn described(sql: &str) -> Option<String> {
     let mut changed = false;
     // From the last on, so that what is before one stays where it is.
     for clause in clauses(&toks).iter().rev() {
-        if is_kw(&toks[clause.verb], "MERGE") || clause.list.is_empty() || !names_rows(sql, &toks, &spans, clause) {
+        if !by_row(sql, &toks, &spans, clause, columns) {
             continue;
         }
         let (label, table) = target(&toks, clause.verb)?;
@@ -394,9 +437,50 @@ mod tests {
         assert_eq!(renamed("UPDATE old SET a = 1 RETURNING WITH (OLD AS o) o.a").unwrap_err().0, "0A000");
     }
 
+    /// `t (a, b)` and `u (k, c)`.
+    fn columns(table: &str) -> Option<Vec<String>> {
+        let of = |names: [&str; 2]| Some(names.map(str::to_string).to_vec());
+        match table {
+            "t" => of(["a", "b"]),
+            "u" => of(["k", "c"]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_writes_whose_list_asks_a_query_are_found() {
+        let of = |sql: &str| asked(sql, &columns);
+        for sql in [
+            "UPDATE t SET a = 1 RETURNING a, (SELECT count(*) FROM u)",
+            "UPDATE t SET a = 1 RETURNING EXISTS (SELECT 1 FROM u WHERE k = a)",
+            "DELETE FROM t RETURNING a IN (SELECT k FROM u)",
+            "DELETE FROM t USING u WHERE k = a RETURNING (SELECT max(k) FROM u)",
+            "INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 1 RETURNING (SELECT count(*) FROM u)",
+            "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = t.a)",
+            "INSERT INTO t AS n VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = n.a)",
+            "INSERT INTO t VALUES (1, 2) RETURNING (SELECT c FROM u WHERE k = a)",
+        ] {
+            assert_eq!(of(sql), [(None, "t".to_string())], "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT count(*) FROM u)",
+            "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT max(a) FROM t)",
+            "INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT max(t.a) FROM t)",
+            "INSERT INTO t VALUES (1, 2) ON CONFLICT DO NOTHING RETURNING (SELECT count(*) FROM u)",
+            "INSERT INTO t SELECT k, c FROM u RETURNING a",
+            "UPDATE t SET a = (SELECT max(k) FROM u) RETURNING a, (a + 1)",
+        ] {
+            assert!(of(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            described("UPDATE t SET a = 1 RETURNING a, (SELECT c FROM u WHERE k = a) AS c", &columns).as_deref(),
+            Some("SELECT a, (SELECT c FROM u WHERE k = a) AS c FROM t")
+        );
+    }
+
     #[test]
     fn the_writes_that_name_the_rows_are_found() {
-        let of = |sql: &str| asked(sql);
+        let of = |sql: &str| asked(sql, &|_| None);
         assert_eq!(of("UPDATE t SET a = 1 RETURNING old.a"), [(None, "t".to_string())]);
         assert_eq!(of("WITH q AS (INSERT INTO u VALUES (1) RETURNING new.a) DELETE FROM t RETURNING a"), [(Some(0), "u".to_string())]);
         for sql in ["UPDATE old SET a = 1 RETURNING old.a", "UPDATE t SET a = 1 RETURNING a, 'old.a'", "UPDATE t SET a = new.b FROM new RETURNING new.b"] {
@@ -406,6 +490,7 @@ mod tests {
 
     #[test]
     fn a_write_is_described_as_a_query_of_its_table() {
+        let described = |sql: &str| super::described(sql, &|_| None);
         assert_eq!(
             described("UPDATE t AS x SET a = u.b FROM u WHERE u.k = x.k RETURNING old.a AS was, u.b").as_deref(),
             Some("SELECT \"x\".a AS was, u.b FROM t AS x, u")
