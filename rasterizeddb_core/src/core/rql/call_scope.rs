@@ -12,6 +12,7 @@
 //! as they are given.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 
 use super::functions::Refusal;
@@ -1283,7 +1284,9 @@ impl<'a> Scope<'a> {
 
 /// `body` with another name for each of its relations that goes by one of
 /// `taken`: what the arguments put into it mean by that name is the caller's.
-/// `args` are those, and `parameters` the words they are put in for.
+/// `args` are those, and `parameters` the words they are put in for. No one
+/// can tell the names it gives: a function that an argument calls is put into
+/// the body later, and would read its relation by one.
 pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameters: &[String]) -> String {
     if taken.is_empty() {
         return body.to_string();
@@ -1291,15 +1294,13 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
     let scope = Scope::read(body, &|_| None);
     let t = &scope.text;
     let mut edits: HashMap<(usize, usize), String> = HashMap::new();
-    let mut n = 0;
     for Taken { label, column } in taken {
         if !scope.items.iter().any(|item| item.label.eq_ignore_ascii_case(label)) {
             continue;
         }
         // (A plain word: the reader of outer names looks for one.)
         let name = loop {
-            n += 1;
-            let name = format!("__b{n}");
+            let name = format!("__b{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish());
             if !body.contains(&name) && !args.iter().any(|a| a.contains(&name)) {
                 break name;
             }
@@ -1641,6 +1642,27 @@ mod tests {
         assert_eq!(bound("SELECT f((SELECT max(v) FROM mine))", own).err().map(|e| e.0), Some("0A000"));
     }
 
+    /// `body` with `__b1` for the one name that [`relabelled`] gave in it.
+    fn told(body: String) -> String {
+        match body.find("__b") {
+            Some(at) => {
+                let name = body[at..at + 19].to_string();
+                assert!(name[3..].bytes().all(|b| b.is_ascii_hexdigit()), "{body}");
+                body.replace(&name, "__b1")
+            }
+            None => body,
+        }
+    }
+
+    /// The name given cannot be told from another call's.
+    #[test]
+    fn a_name_given_to_a_relation_of_the_body_is_another_each_time() {
+        let once = || relabelled("SELECT name FROM sal", &[Taken { label: "sal".to_string(), column: false }], &[], &[]);
+        let (one, other) = (once(), once());
+        assert_ne!(one, other);
+        assert_eq!(told(one), told(other));
+    }
+
     /// Any word may be a function's name: what one is given is looked up as
     /// any argument is, and is no list of columns and no relation.
     #[test]
@@ -1725,7 +1747,7 @@ mod tests {
             ("SELECT q.a FROM (SELECT 1 AS a) q", "q", "SELECT __b1.a FROM (SELECT 1 AS a) __b1"),
             ("SELECT name FROM sal WHERE id = k", "mine", "SELECT name FROM sal WHERE id = k"),
         ] {
-            let got = relabelled(body, &taken(label), &[], &["k".to_string()]);
+            let got = told(relabelled(body, &taken(label), &[], &["k".to_string()]));
             let want = want.replace("row_to_json(sal)", "row_to_json(__b1)");
             assert_eq!(got, want, "{body}");
         }

@@ -1928,6 +1928,7 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "CREATE FUNCTION rows_of() RETURNS TABLE(x int) LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION folded() RETURNS text LANGUAGE sql AS 'SELECT max(secret) FROM (SELECT (id) FROM mine) q'",
         "CREATE FUNCTION joined() RETURNS text LANGUAGE sql AS 'SELECT max(v || secret) FROM mine, rows_of()'",
+        "CREATE FUNCTION guess() RETURNS text LANGUAGE sql AS 'SELECT __b1.secret'",
         "CREATE FUNCTION most() RETURNS text LANGUAGE sql AS 'SELECT max(v) FROM mine, rows_of()'",
     ] {
         ok(&db, &mut s, sql).await;
@@ -1936,6 +1937,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("0A000"), "{sql}: {e}");
     }
+    let e = refused(&db, &mut s, "SELECT greet(sal.v || guess()) FROM mine sal").await;
+    assert!(!e.contains("s1"), "{e}");
     for sql in [
         "SELECT greet(said())",
         "SELECT greet(said_too())",
