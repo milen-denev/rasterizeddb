@@ -183,6 +183,17 @@ pub struct StatementCancel {
     /// Its database's limit on a statement holds for it as that is now, and
     /// not as it was when it began ([`Self::held_to_limit`]).
     held_to_limit: bool,
+    /// What its rows' `pg_sleep` calls are to wait, where the statement makes
+    /// the wait itself ([`sleeping_after`]); `None` where nobody would.
+    owed_sleep: parking_lot::Mutex<Option<OwedSleep>>,
+}
+
+/// The waits of a statement's rows: spans one after the other, and the
+/// latest instant one waits until (`pg_sleep_until`: the next row's is past).
+#[derive(Clone, Copy, Debug, Default)]
+struct OwedSleep {
+    span: std::time::Duration,
+    until: Option<Instant>,
 }
 
 /// What a statement's client leaving means for it.
@@ -316,6 +327,7 @@ impl StatementCancel {
             aside_on: std::sync::atomic::AtomicUsize::new(0),
             published: std::sync::atomic::AtomicU32::new(0),
             held_to_limit: false,
+            owed_sleep: parking_lot::Mutex::new(None),
         }
     }
 
@@ -1360,6 +1372,56 @@ pub async fn sleep(span: std::time::Duration) -> Result<(), EvalError> {
             return Ok(());
         }
         tokio::time::sleep(left.min(SLEEP_SLICE)).await;
+    }
+}
+
+/// A row's `pg_sleep` of `span` (`until`: to an instant that far off), left
+/// for the statement to wait ([`sleeping_after`]). `false`: nobody would.
+pub(crate) fn owe_sleep(span: std::time::Duration, until: bool) -> bool {
+    STATEMENT_CANCEL
+        .try_with(|c| {
+            let mut owed = c.owed_sleep.lock();
+            let Some(owed) = owed.as_mut() else { return false };
+            match until.then(|| Instant::now().checked_add(span)).flatten() {
+                Some(at) => owed.until = owed.until.max(Some(at)),
+                None => owed.span = owed.span.saturating_add(span),
+            }
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Runs `read`, a query whose select list sleeps for each row
+/// (`no_from::sleeps_per_row`), then waits as long as its rows' calls ask:
+/// the evaluator cannot wait without holding its worker. By then the read has
+/// let go of its locks. An answer (tag 3) that failed waits nothing.
+pub(crate) async fn sleeping_after<F: std::future::Future<Output = Vec<u8>>>(read: F) -> Vec<u8> {
+    // Not learned: a learned run does not come this way, and nobody would wait.
+    crate::core::rql::prepared::note_rewritten();
+    match current() {
+        Some(statement) => slept(&statement, read).await,
+        None => {
+            let own = Arc::new(StatementCancel::new(None));
+            STATEMENT_CANCEL.scope(own.clone(), slept(&own, read)).await
+        }
+    }
+}
+
+async fn slept<F: std::future::Future<Output = Vec<u8>>>(statement: &StatementCancel, read: F) -> Vec<u8> {
+    *statement.owed_sleep.lock() = Some(OwedSleep::default());
+    let answer = read.await;
+    let owed = statement.owed_sleep.lock().take().unwrap_or_default();
+    if answer.first() == Some(&3) {
+        return answer;
+    }
+    let until = owed.until.map_or(std::time::Duration::ZERO, |at| at.saturating_duration_since(Instant::now()));
+    match sleep(owed.span.max(until)).await {
+        Ok(()) => answer,
+        Err(e) => {
+            let mut failed = vec![3u8];
+            failed.extend_from_slice(e.as_str().as_bytes());
+            failed
+        }
     }
 }
 

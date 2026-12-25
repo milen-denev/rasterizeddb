@@ -17,15 +17,18 @@
 //! - `CROSS JOIN LATERAL` and `, LATERAL` become an inner join on the keys;
 //! - `JOIN LATERAL … ON c` and `LEFT JOIN LATERAL … ON c` keep `c`, joined to
 //!   the keys by `AND`, so a `LEFT` join's outer row whose item has no rows
-//!   is kept with NULLs, as PostgreSQL keeps it.
+//!   is kept with NULLs, as PostgreSQL keeps it;
+//! - `RIGHT` and `FULL JOIN LATERAL … ON c` take an item that reads nothing
+//!   outside itself, joined on `c` alone: its rows are the ones kept, which
+//!   no row of the other side may decide ([`refuse_outer_read`]).
 //!
 //! A key is the value's text, `'v' || x::text`, or `'n'` for NULL, so a NULL
 //! outer value still joins back to the rows its item produced (a `count(*)`
 //! over nothing is one row, not none) rather than to nothing.
 //!
 //! What is refused (0A000), rather than answered otherwise than PostgreSQL
-//! would: outer references to more than one preceding item; `RIGHT` or
-//! `FULL JOIN LATERAL` (PostgreSQL's own 42P10 for a reference); `*` over a
+//! would: a `RIGHT` or `FULL JOIN LATERAL` item that reads an item before
+//! that join (PostgreSQL's own 42P10 for one of the join itself); `*` over a
 //! statement that also joins by a `USING` not read before; more than [`MAX_TUPLES`] distinct
 //! outer values. An outer column the item names without its qualifier is
 //! resolved inside the item, as an unqualified name is resolved first there;
@@ -54,6 +57,10 @@ pub(crate) enum Form {
     Inner,
     /// `LEFT [OUTER] JOIN LATERAL … ON c`
     Left,
+    /// `RIGHT [OUTER] JOIN LATERAL … ON c`
+    Right,
+    /// `FULL [OUTER] JOIN LATERAL … ON c`
+    Full,
 }
 
 /// One `LATERAL` item as written.
@@ -70,7 +77,7 @@ pub(crate) struct Item {
     pub alias: String,
     /// `v(x, y)`: the item's columns renamed.
     pub columns: Option<Vec<String>>,
-    /// `Inner` and `Left`: the condition after `ON`, and where it ends.
+    /// All but `Comma` and `Cross`: the condition after `ON`, and where it ends.
     pub on: Option<(String, usize)>,
     /// A function call's or `VALUES` list's arguments, as a span of `body`:
     /// text with no relation of its own, where a bare name can only be an
@@ -241,11 +248,14 @@ fn parse_item(sql: &str, at: usize) -> Result<Item, String> {
             Some((w, join_at)) if w == "JOIN" => match word_before(sql, join_at) {
                 Some((w, s)) if w == "CROSS" => (Form::Cross, s),
                 Some((w, s)) if w == "LEFT" => (Form::Left, s),
+                Some((w, s)) if w == "RIGHT" => (Form::Right, s),
+                Some((w, s)) if w == "FULL" => (Form::Full, s),
                 Some((w, s)) if w == "OUTER" => match word_before(sql, s) {
                     Some((w, s)) if w == "LEFT" => (Form::Left, s),
-                    _ => return unsupported("RIGHT or FULL JOIN LATERAL"),
+                    Some((w, s)) if w == "RIGHT" => (Form::Right, s),
+                    Some((w, s)) if w == "FULL" => (Form::Full, s),
+                    _ => return unsupported("this LATERAL join"),
                 },
-                Some((w, _)) if w == "RIGHT" || w == "FULL" => return unsupported("RIGHT or FULL JOIN LATERAL"),
                 Some((w, s)) if w == "INNER" => (Form::Inner, s),
                 _ => (Form::Inner, join_at),
             },
@@ -316,7 +326,7 @@ fn parse_item(sql: &str, at: usize) -> Result<Item, String> {
 
     // `ON c` for the joins that take one.
     let on = match form {
-        Form::Inner | Form::Left => {
+        Form::Inner | Form::Left | Form::Right | Form::Full => {
             let o = skip_ws(sql, end);
             if !word_at(sql, o, "ON") {
                 return Err("JOIN LATERAL needs an ON condition".to_string());
@@ -806,6 +816,37 @@ pub(crate) fn every_outer_reference(sql: &str, item: &Item) -> Result<Vec<(Strin
         }
     }
     Ok(found)
+}
+
+/// Refuses the item of a `RIGHT` or `FULL JOIN` that reads an item before it:
+/// PostgreSQL's 42P10 for one of the join itself. An item before that join
+/// (`FROM b, a RIGHT JOIN LATERAL (… b.x …)`) may be read there, and is not
+/// supported here.
+fn refuse_outer_read(sql: &str, item: &Item) -> Result<(), String> {
+    if !matches!(item.form, Form::Right | Form::Full) {
+        return Ok(());
+    }
+    let every = every_outer_reference(sql, item)?;
+    if every.is_empty() {
+        return Ok(());
+    }
+    // The items of the join itself: those after the list's last comma.
+    let from = find_keyword(&sql[..item.start], "FROM", 0).map_or(0, |at| at + "FROM".len());
+    let own = match crate::core::sql_scan::split_top_level(&sql[from..item.start], b',').as_slice() {
+        [_, .., last] => items_before(sql, last.as_ptr() as usize - sql.as_ptr() as usize).len(),
+        _ => 0,
+    };
+    let outer = items_before(sql, item.start);
+    match every.iter().find(|(alias, ..)| outer.iter().skip(own).any(|(a, _)| a == alias)) {
+        Some((alias, ..)) => Err(format!(
+            "invalid reference to FROM-clause entry for table \"{alias}\" (DETAIL: The combining JOIN type must be INNER or \
+             LEFT for a LATERAL reference.)"
+        )),
+        None => Err(format!(
+            "a LATERAL item of a RIGHT or FULL JOIN that reads {}, an item before that join, is not supported yet",
+            every[0].0
+        )),
+    }
 }
 
 /// Whether `body` may bind `name` as a relation's name or alias somewhere in
@@ -1724,7 +1765,12 @@ fn rewrite_keyed(
         (Form::Cross, _) if keys.is_empty() => (item.end, format!(" CROSS JOIN {relation} {} ", item.alias)),
         (Form::Comma | Form::Cross, _) => (item.end, format!(" JOIN {relation} {} ON {keys} ", item.alias)),
         (form, Some((condition, stop))) => {
-            let join = if *form == Form::Left { "LEFT JOIN" } else { "JOIN" };
+            let join = match form {
+                Form::Left => "LEFT JOIN",
+                Form::Right => "RIGHT JOIN",
+                Form::Full => "FULL JOIN",
+                _ => "JOIN",
+            };
             // `ON true`, the usual LATERAL condition, says nothing the keys do
             // not: the join refuses a term that reads no column.
             let trivial = trivial_condition(condition);
@@ -1848,10 +1894,11 @@ fn trivial_condition(condition: &str) -> bool {
 
 /// The item as a `CROSS JOIN`, its `ON` dropped, when it is `JOIN … ON true`
 /// or `LEFT JOIN … ON true`: a join refuses a term that reads no column, and
-/// without outer keys there is nothing else to join on.
+/// without outer keys there is nothing else to join on. Not of a `RIGHT` or a
+/// `FULL` join, which keeps the item's rows over no outer row.
 fn as_cross_join(item: &Item) -> Option<Item> {
     let (condition, stop) = item.on.as_ref()?;
-    if !trivial_condition(condition) {
+    if !trivial_condition(condition) || matches!(item.form, Form::Right | Form::Full) {
         return None;
     }
     Some(Item { form: Form::Cross, end: *stop, on: None, ..item.clone() })
@@ -2240,6 +2287,7 @@ pub(crate) async fn materialize(
     for index in 0..48usize {
         let Some(item) = next_item(&current) else { break };
         let item = qualify_outer_columns(&current, &item?, database).await?;
+        refuse_outer_read(&current, &item)?;
         let mut item = fold_inner_join_keys(&current, item, database);
         found = true;
         let mut every = every_outer_reference(&current, &item)?;
@@ -4617,7 +4665,21 @@ mod tests {
         assert_eq!(item.body, "SELECT * FROM (VALUES (c.id * 10), (c.id)) AS t(v)");
         assert!(item.columns.is_none());
 
-        assert!(next_item("SELECT * FROM a RIGHT JOIN LATERAL (SELECT 1) s ON true").unwrap().is_err());
+        for (words, form) in [("RIGHT", Form::Right), ("FULL OUTER", Form::Full)] {
+            let sql = format!("SELECT * FROM b, a {words} JOIN LATERAL (SELECT 1 AS k) s ON s.k = a.id WHERE a.id > 0");
+            let item = next_item(&sql).unwrap().unwrap();
+            assert_eq!((item.form, &item.on.as_ref().unwrap().0[..]), (form, "s.k = a.id"));
+            assert!(refuse_outer_read(&sql, &item).is_ok());
+            let words = &words[..words.find(' ').unwrap_or(words.len())];
+            assert_eq!(rewrite(&sql, &item, "t", None, &[]), format!("SELECT * FROM b, a  {words} JOIN t s ON s.k = a.id WHERE a.id > 0"));
+        }
+        // A row of the item is kept whatever the other side has: it may not
+        // be read. One before the join may, which is not supported.
+        for (read, told) in [("a", "invalid reference to FROM-clause entry for table \"a\" (DETAIL: "), ("b", "a LATERAL item of a RIGHT")] {
+            let sql = format!("SELECT * FROM b, a RIGHT JOIN LATERAL (SELECT {read}.id AS k) s ON true");
+            let refused = refuse_outer_read(&sql, &next_item(&sql).unwrap().unwrap()).unwrap_err();
+            assert!(refused.starts_with(told), "{refused}");
+        }
         assert!(next_item("SELECT lateral FROM t").is_none() || next_item("SELECT lateral FROM t").unwrap().is_err());
     }
 

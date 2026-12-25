@@ -42,7 +42,7 @@ impl Scope {
 }
 
 /// The clauses that end a `FROM` list.
-const AFTER_FROM: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+pub(super) const AFTER_FROM: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
 
 /// Words never read as a column here: SQL's keywords, and the words that
 /// stand in a keyword's place inside a call (`EXTRACT(year …)`, `TRIM(both

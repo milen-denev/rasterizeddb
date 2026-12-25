@@ -8538,7 +8538,9 @@ pub(crate) fn joined_name(name: String) -> String {
 /// name with a stand-in that stands without quotes is given them. A text
 /// that is one name reads as with [`shown_spaces`], one that 1.2.9 stored
 /// with only its spaces stood in for (`Price_0x20_(EUR)`) too: no name holds
-/// a space, and hardly a text of SQL has none.
+/// a space, and hardly a text of SQL has none. A string is the user's own
+/// text and stays as it is, but for one that names a relation
+/// (`nextval('a_0x20_b_seq')`).
 pub(crate) fn shown_sql(text: &str) -> std::borrow::Cow<'_, str> {
     shown_with(text, true, true)
 }
@@ -8549,6 +8551,22 @@ fn capital_at(bytes: &[u8], i: usize) -> Option<u8> {
     let digit = |d: u8| char::from(d).to_digit(16);
     let value = u8::try_from(digit(b[3])? * 16 + digit(b[4])?).ok()?;
     (&b[..3] == b"_0x" && b[5] == b'_' && value.is_ascii_uppercase()).then_some(value)
+}
+
+/// Whether the string that opens at `at` of `text` names a relation: the
+/// argument of a sequence's function, or cast to `regclass`.
+fn names_a_relation(text: &str, at: usize) -> bool {
+    let before = text[..at].trim_end();
+    if before.ends_with('(') {
+        let call = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+        let word = call.len() - call.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+        if ["nextval", "currval", "setval"].iter().any(|f| call[word..].eq_ignore_ascii_case(f)) {
+            return true;
+        }
+    }
+    let end = quoted_end(text.as_bytes(), at, b'\'');
+    let after = text.get(end..).unwrap_or("").trim_start();
+    after.strip_prefix("::").is_some_and(|ty| starts_with_keyword(ty.trim_start(), "regclass"))
 }
 
 fn shown_with(text: &str, sql: bool, capitals: bool) -> std::borrow::Cow<'_, str> {
@@ -8566,6 +8584,8 @@ fn shown_with(text: &str, sql: bool, capitals: bool) -> std::borrow::Cow<'_, str
     let one_name = !bytes.contains(&b' ');
     // The quotes open where the text stands: a string's, a name's.
     let (mut string, mut name) = (false, false);
+    // Whether that string names a relation.
+    let mut of_relation = false;
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -8586,8 +8606,14 @@ fn shown_with(text: &str, sql: bool, capitals: bool) -> std::borrow::Cow<'_, str
             continue;
         }
         match bytes[i] {
-            b'\'' if !name => string = !string,
+            // A quote written twice in it ends no string.
+            b'\'' if string && !name && bytes.get(i + 1) == Some(&b'\'') => i += 1,
+            b'\'' if !name => {
+                string = !string;
+                of_relation = sql && string && names_a_relation(text, i);
+            }
             b'"' if !string => name = !name,
+            b'_' if sql && string && !of_relation => {}
             b'_' => {
                 if let Some(b) = stand_in_at(bytes, i) {
                     out.push_str(&text[copied..i]);
@@ -11657,7 +11683,9 @@ mod spaced_identifier_tests {
         assert_eq!(joined_name("plain_idx".to_string()), "plain_idx");
         // In SQL, with the quotes that make it be read again.
         assert_eq!(shown_sql(r#"("a_0x22_b" > 0)"#), r#"("a""b" > 0)"#);
-        assert_eq!(shown_sql("(a_0x2d_b > 0) AND c = 'x_0x27_y'"), r#"("a-b" > 0) AND c = 'x''y'"#);
+        assert_eq!(shown_sql("(a_0x2d_b > 0) AND c = 'x_0x27_y'"), r#"("a-b" > 0) AND c = 'x_0x27_y'"#);
+        assert_eq!(shown_sql("nextval('a_0x20_b_seq') + f('it''s a_0x20_b', a_0x20_b)"), r#"nextval('a b_seq') + f('it''s a_0x20_b', "a b")"#);
+        assert_eq!(shown_sql("'t_0x2d_1'::regclass <> 't_0x2d_1'::text"), "'t-1'::regclass <> 't_0x2d_1'::text");
         assert_eq!(shown_sql("a_0x2d_b"), "a-b");
         assert_eq!(shown_sql("Price_0x20_(EUR)"), "Price (EUR)");
         assert_eq!(shown_sql("(a_0x20_b > 0)"), r#"("a b" > 0)"#);

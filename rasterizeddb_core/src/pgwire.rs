@@ -299,6 +299,8 @@ mod r14_undo_tests;
 #[cfg(test)]
 mod statement_gap_tests;
 #[cfg(test)]
+mod a_gap_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -9495,6 +9497,17 @@ async fn describe_over_derived(
     let mut rewritten = text.to_string();
     let mut all = relations.to_vec();
     let mut found = false;
+    // A call or a `VALUES` beside an earlier CTE (`FROM a, generate_series(1,
+    // 2) AS g(n)`), as `describe_query` names one: described by nothing, the
+    // statement was one of no columns.
+    for _ in 0..16usize {
+        let Some(item) = crate::core::rql::table_functions::next_item(&rewritten) else { break };
+        let Ok(columns) = crate::core::rql::table_functions::columns_of(&item) else { break };
+        let scratch = format!("__described_fn_{}", all.len());
+        rewritten = format!("{}{scratch} {}{}", &rewritten[..item.start], item.alias, &rewritten[item.end..]);
+        all.push((scratch, scratch_fields(&columns)));
+        found = true;
+    }
     for _ in 0..16usize {
         let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
             break;
@@ -9509,6 +9522,12 @@ async fn describe_over_derived(
         let Some(columns) = columns else {
             return Ok(None);
         };
+        // `x(a, b)` over a `*`, as the executor names its columns
+        // (`cte::with_columns_listed`, which knows no earlier CTE).
+        if let Some(listed) = crate::core::rql::cte::columns_listed(&rewritten, start, end, &inner, &alias, &columns) {
+            rewritten = listed;
+            continue;
+        }
         // Under a name of its own, with the alias kept: described as `t2 t2`
         // it was the real table `t2` where one exists (Grafana names its
         // derived table t2), whose columns the statement does not read, and
@@ -19096,7 +19115,9 @@ where
             }
         }
         tx => {
-            let rows = result_stream::stream_for(state, &purpose_exec);
+            // Its rows go out once it has slept for them.
+            let sleeps = matches!(&purpose_exec, QueryPurpose::QueryRows(q) if crate::core::rql::no_from::sleeps_per_row(&q.query));
+            let rows = if sleeps { None } else { result_stream::stream_for(state, &purpose_exec) };
             let wait = state.synchronous_commit();
             let read = async {
                 match tx {
@@ -19105,6 +19126,7 @@ where
                 }
             };
             match rows {
+                None if sleeps => Box::pin(crate::core::cancel::sleeping_after(read)).await,
                 None => read.await,
                 Some(rows) => {
                     let under = result_stream::Description {
@@ -20508,9 +20530,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("rdb03: ") {
         return "RDB03";
     }
-    // `pg_sleep` evaluated over rows (`pg_functions::call`), wrapped by the
+    // `pg_sleep` where nobody waits (`pg_functions::call`), wrapped by the
     // scan that evaluated it: feature_not_supported.
-    if has("() is supported only as an item of a select with no from") {
+    if has("() is supported only in the select list of a query") {
         return "0A000";
     }
     // `FOR UPDATE` of a table whose rows nothing names: feature_not_supported.
@@ -20757,6 +20779,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `t AS x (a, b, c)` over two columns: `invalid_column_reference`.
     if has(" columns available but ") && has(" columns specified") {
+        return "42P10";
+    }
+    // `USING (…) AS a` beside a relation `a`: `duplicate_alias`.
+    if m.starts_with("table name ") && has("specified more than once") {
+        return "42712";
+    }
+    // A `RIGHT` or `FULL JOIN LATERAL` item that reads the other side:
+    // `invalid_column_reference` too (`rql::lateral`).
+    if has("the combining join type must be inner or left for a lateral reference") {
         return "42P10";
     }
     if has("malformed array literal") || has("malformed range literal") || has("invalid input value for enum") {
@@ -27974,11 +28005,21 @@ pub(crate) fn field_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// An error's `message` with the names in it as the client wrote them (a name
 /// is stored with stand-ins, `sql_scan::shown_spaces`). A value it quotes is
 /// the client's own text, and stays as it is: `'a_0x20_b'::int` was told as
-/// `invalid input syntax for type integer: "a b"`.
+/// `invalid input syntax for type integer: "a b"`. So does all that a `RAISE`
+/// said, whose code and fields were lost with its words
+/// ([`crate::core::notice::raised`]).
 pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::borrow::Cow<'m, str> {
     use crate::core::sql_scan::shown_spaces;
-    if !message.contains("_0x") {
+    if !message.contains("_0x") || crate::core::notice::raised(message).is_some() {
         return message.into();
+    }
+    // A text that is no document, which its DETAIL and its CONTEXT quote.
+    if sqlstate == "22P02" && (message.contains(crate::core::json_text::REFUSED) || message.starts_with("Token \"")) {
+        return message.into();
+    }
+    // `… (DETAIL: Failing row contains (1, value).)`.
+    if let Some(at) = message.find(&error_position::ROW_FOLLOWS[" (DETAIL: ".len()..]) {
+        return format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into();
     }
     // `invalid input value for enum e: "value"`.
     if sqlstate.starts_with("22")
@@ -27993,6 +28034,20 @@ pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::bor
         && at < end
     {
         return format!("{}{}{}", shown_spaces(&message[..at]), &message[at..end], shown_spaces(&message[end..])).into();
+    }
+    // `... "k": key (a)=(value) already exists`, and an exclusion's
+    // `key (a)=(value) conflicts with existing key (a)=(value)`.
+    if matches!(sqlstate, "23505" | "23P01")
+        && let Some(at) = message.find(")=(")
+    {
+        let again = message.rfind(")=(").filter(|again| *again > at);
+        let names = again.and_then(|again| Some(at + message[at..again].rfind(" key (")?..again));
+        return match names {
+            Some(names) if sqlstate == "23P01" => {
+                format!("{}{}{}{}", shown_spaces(&message[..at]), &message[at..names.start], shown_spaces(&message[names.clone()]), &message[names.end..]).into()
+            }
+            _ => format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into(),
+        };
     }
     // `... "t_pkey" (row 1 already holds it): a = 'value', b = 2`.
     if sqlstate == "23505"
@@ -31152,6 +31207,27 @@ mod foreign_key_field_tests {
                 r#"duplicate key value violates unique constraint "p p_pkey" (row 1 already holds it): k k = 'a_0x20_b''_0x20_', l l = 2"#,
             ),
             ("42P01", r#"relation "p_0x20_p" does not exist"#, r#"relation "p p" does not exist"#),
+            (
+                "23505",
+                r#"duplicate key value violates unique constraint "p_0x20_p": key (f_0x20_f)=(a_0x20_b) already exists"#,
+                r#"duplicate key value violates unique constraint "p p": key (f f)=(a_0x20_b) already exists"#,
+            ),
+            ("23505", "Key (f_0x20_f)=(a_0x20_b) already exists.", "Key (f f)=(a_0x20_b) already exists."),
+            (
+                "23P01",
+                r#"conflicting key value violates exclusion constraint "e_0x20_e": key (f_0x20_f)=(a_0x20_b) conflicts with existing key (f_0x20_f)=(a_0x20_b)"#,
+                r#"conflicting key value violates exclusion constraint "e e": key (f f)=(a_0x20_b) conflicts with existing key (f f)=(a_0x20_b)"#,
+            ),
+            (
+                "23514",
+                r#"new row for relation "t_0x20_t" violates check constraint "c" (DETAIL: Failing row contains (a_0x20_b).)"#,
+                r#"new row for relation "t t" violates check constraint "c" (DETAIL: Failing row contains (a_0x20_b).)"#,
+            ),
+            (
+                "22P02",
+                r#"invalid input syntax for type json (DETAIL: Token "a_0x20_b" is invalid.) (CONTEXT: JSON data, line 1: a_0x20_b)"#,
+                r#"invalid input syntax for type json (DETAIL: Token "a_0x20_b" is invalid.) (CONTEXT: JSON data, line 1: a_0x20_b)"#,
+            ),
         ] {
             assert_eq!(super::names_as_written(message, code), told, "{code}");
         }

@@ -425,6 +425,30 @@ impl NoFrom {
     }
 }
 
+/// Whether the select list of `sql`, a query that reads something, calls one
+/// of the `pg_sleep` family, and nothing after it does: a `WHERE` may be
+/// tested more than once for a row, and a sorted join makes rows its `LIMIT`
+/// leaves out, so their waits would be too long. Nor one that groups its rows,
+/// folds them or drops equal ones: its list is one value for the statement, or
+/// one for each row read, where PostgreSQL waits for each group.
+pub(crate) fn sleeps_per_row(sql: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"pg_sleep") {
+        return false;
+    }
+    let Some(from) = find_keyword(sql, "FROM", 0) else { return false };
+    let Some(list) = find_keyword(sql, "SELECT", 0).and_then(|at| sql.get(at + "SELECT".len()..from)) else { return false };
+    if super::lexer_query::leading_word(list.trim(), "DISTINCT").is_some()
+        || super::distinct_on::may_call_an_aggregate(list)
+        || ["GROUP", "HAVING"].iter().any(|word| find_keyword(sql, word, from).is_some())
+    {
+        return false;
+    }
+    !contains_ignore_ascii_case(&sql[from..], b"pg_sleep")
+        && !(crate::core::rql::join::statement_has_join(sql)
+            && ["LIMIT", "OFFSET", "FETCH"].iter().any(|word| find_keyword(sql, word, from).is_some()))
+}
+
 /// An item that is a call of the `pg_sleep` family: the function and its
 /// argument.
 fn sleep_call(e: &Expr) -> Option<(crate::core::rql::pg_functions::PgFunc, &Expr)> {
@@ -469,6 +493,31 @@ mod tests {
             let columns = parse(sql).unwrap().unwrap().columns();
             let right = element.map_or(DbType::ARRAY, |e| DbType::ARRAYOF(e.to_byte()));
             assert_eq!(columns, vec![("array".to_string(), right)], "{sql}");
+        }
+    }
+
+    /// Breaks when a grouped query is said to sleep for each row.
+    #[test]
+    fn a_sleep_is_waited_for_only_where_each_row_has_its_own() {
+        for sql in [
+            "SELECT pg_sleep(0.1) FROM t",
+            "SELECT id IS DISTINCT FROM 1, PG_SLEEP(id) FROM t WHERE id > 1 ORDER BY id LIMIT 1",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id",
+        ] {
+            assert!(sleeps_per_row(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t",
+            "SELECT id FROM t WHERE pg_sleep(0.1) IS NULL",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id LIMIT 1",
+            "SELECT id, pg_sleep(0.1) FROM t GROUP BY id",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id GROUP BY a.id",
+            "SELECT pg_sleep(0.1) FROM t HAVING true",
+            "SELECT count(*), pg_sleep(0.1) FROM t",
+            "SELECT pg_sleep(sum(id)) FROM t",
+            "SELECT DISTINCT id, pg_sleep(0.1) IS NULL FROM t",
+        ] {
+            assert!(!sleeps_per_row(sql), "{sql}");
         }
     }
 

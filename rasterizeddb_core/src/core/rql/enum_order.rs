@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
-use crate::core::rql::user_types::{display_name, refusal, EnumType, Refusal};
+use crate::core::rql::user_types::{display_name, refusal, told_name, EnumType, Refusal};
 use crate::core::rql::views::quote_ident;
 use crate::core::rql::wire_types;
 
@@ -2496,7 +2496,7 @@ impl<'a> Pass<'a> {
             // The cast, as `domains` writes it.
             "__rdb_domain_value" => {
                 let Kind::Literal(name) = &single(arguments.get(1)?)?.kind else { return None };
-                self.defs.iter().position(|d| display_name(&d.name) == *name)
+                self.defs.iter().position(|d| told_name(&d.name) == *name || display_name(&d.name) == *name)
             }
             _ => None,
         }
@@ -2921,7 +2921,7 @@ impl<'a> Pass<'a> {
     fn position_of(&self, ty: usize) -> String {
         let def = &self.defs[element_of(ty)];
         if is_array(ty) {
-            return format!("__rdb_labels_at({}, ARRAY[{}]::text[], (", crate::auth::quote(&display_name(&def.name)), def.label_list());
+            return format!("__rdb_labels_at({}, ARRAY[{}]::text[], (", crate::auth::quote(&told_name(&def.name)), def.label_list());
         }
         format!("array_position(ARRAY[{}]::text[], ", def.label_list())
     }
@@ -3062,7 +3062,7 @@ fn no_boolean(boolean: &Prim, constant: &Prim) -> Read<()> {
 }
 
 fn no_label(def: &EnumType, value: &str) -> Refusal {
-    refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name)))
+    refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", told_name(&def.name)))
 }
 
 /// Whether an array literal holds arrays (`{{ok},{sad}}`).

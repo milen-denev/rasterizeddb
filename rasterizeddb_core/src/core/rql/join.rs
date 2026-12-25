@@ -7034,7 +7034,13 @@ pub fn plan(
             for (from, to) in &layout.renames {
                 rewritten = replace_qualified(&rewritten, from, to);
             }
-            let expr = crate::core::rql::expr::parse(&rewritten, &layout.schema).map_err(|e| {
+            // A comparison (`ORDER BY 1` of `SELECT a.x = b.x`) is a value
+            // here as it is in the select list.
+            let expr = match crate::core::rql::expr::parse(&rewritten, &layout.schema) {
+                Ok(expr) => Ok(expr),
+                Err(e) => comparison_value(&rewritten, &layout.schema)?.ok_or(e),
+            }
+            .map_err(|e| {
                 format!(
                     "ORDER BY term '{}' is not a column of this join and could not be read \
                      as an expression: {}",
@@ -7156,6 +7162,31 @@ pub(crate) fn key_spelling(text: &str) -> String {
             }
             None if c.is_whitespace() => {}
             None => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Whether `text` is one call, `f(…)`: whatever stands around it reads its
+/// value alone, where `a.x + 1` in `a.x + 1 * 2` is no part of its own.
+fn is_one_call(text: &str) -> bool {
+    let open = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+    open > 0 && text[open..].starts_with('(') && crate::core::sql_scan::matching_close(text, open) == Some(text.len() - 1)
+}
+
+/// `expr` with each of `calls`, grouping keys ([`is_one_call`]), as a constant.
+fn without_keys(expr: &str, calls: &[String]) -> String {
+    let mut out = expr.to_string();
+    for call in calls {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(call.as_str()).map(|at| at + from) {
+            // Not the end of another name (`x_coalesce(…)`).
+            if out[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '"')) {
+                from = at + 1;
+                continue;
+            }
+            out.replace_range(at..at + call.len(), "0");
+            from = at + 1;
         }
     }
     out
@@ -8129,6 +8160,8 @@ fn build_aggregate_stage(
     // each. A select item spelled the same reads that column.
     // (And the collation of one whose column holds its key under it.)
     let mut computed_keys: Vec<(String, SchemaField, Option<crate::core::rql::collation::Strength>)> = Vec::new();
+    // Those that are one call, as written ([`without_keys`]).
+    let mut key_calls: Vec<String> = Vec::new();
     if let Some(list) = group_by_clause {
         // Split at the commas outside parentheses: `coalesce(n.name, '?')` is
         // one key, and was cut into `coalesce(n.name` and `'?')`.
@@ -8167,6 +8200,9 @@ fn build_aggregate_stage(
                 let field = project_computed_argument(&grouping_key_text(text, strength), items, expr_arguments);
                 group_by.push(field.clone());
                 computed_keys.push((spelled, field, strength));
+                if is_one_call(text) {
+                    key_calls.push(text.to_string());
+                }
                 continue;
             }
             let (rel, field) = resolve(name)?;
@@ -8347,7 +8383,14 @@ fn build_aggregate_stage(
         if calls.is_empty() && resolve(expr).is_err() && column_references(expr).is_empty() {
             if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
                 let row = crate::core::row::row::Row::default();
-                if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
+                let value = crate::core::rql::expr::eval(&parsed, &row, &[]);
+                // Not a key instead: over no rows, there would be no group.
+                if let Err(e) = &value
+                    && e.contains("() is supported only in the select list of a query")
+                {
+                    return Err(e.clone());
+                }
+                if let Ok(value) = value {
                     let (bytes, db_type) = match crate::core::rql::zoned::kept(value, &parsed) {
                         crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                         crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
@@ -8369,7 +8412,11 @@ fn build_aggregate_stage(
                 fold_items.push(SelectItem::Column { field: field.clone(), label });
                 continue;
             }
-            for name in column_references(expr) {
+            // What it reads beside a whole key (`coalesce(a.id, b.id) + 1`,
+            // `id + 1` over a `FULL JOIN … USING (id)`): the key has one value
+            // in a group, whatever its columns have.
+            let beside_keys = without_keys(expr, &key_calls);
+            for name in column_references(&beside_keys) {
                 let Ok((rel, field)) = resolve(&name) else {
                     continue;
                 };

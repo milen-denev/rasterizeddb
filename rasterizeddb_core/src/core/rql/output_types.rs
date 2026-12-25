@@ -17,7 +17,7 @@
 use rclite::Arc;
 
 use super::enum_order::{self, ARRAY, Typed};
-use super::user_types::{self, EnumType, Refusal, Relations, display_name, refusal};
+use super::user_types::{self, EnumType, Refusal, Relations, refusal, told_name};
 use super::{ctas, domains};
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
@@ -92,7 +92,7 @@ fn written(sql: &str, labelled: (Typed, &[EnumType]), of_domains: (Typed, &[Enum
                 && !placed.contains(at)
             {
                 placed.push(*at);
-                edits.push((*at, *at, format!(", {}", crate::auth::quote(&format!("{NAMED}{}{array}", display_name(&name))))));
+                edits.push((*at, *at, format!(", {}", crate::auth::quote(&format!("{NAMED}{}{array}", told_name(&name))))));
             }
         }
     }
@@ -204,6 +204,16 @@ mod tests {
             rewritten("SELECT pg_typeof('a'::\"Odd\")").as_deref(),
             Some("SELECT pg_typeof('a'::\"Odd\", '__rdb:\"Odd\"')")
         );
+        for (stored, told) in [("my_0x20_mood", r#""my mood""#), ("user", r#""user""#)] {
+            let enums = types(&[stored]);
+            let sql = format!("SELECT pg_typeof('ok'::\"{stored}\")");
+            let labelled = enum_order::types_in(&sql, &enums, &|_| None, false);
+            let of_domains = enum_order::types_in(&sql, &[], &|_| None, true);
+            assert_eq!(
+                written(&sql, (labelled, &enums), (of_domains, &[]), false),
+                Some(format!("SELECT pg_typeof('ok'::\"{stored}\", '__rdb:{told}')"))
+            );
+        }
         assert_eq!(
             rewritten("SELECT pg_typeof(x) FROM (SELECT p AS x FROM t UNION SELECT f FROM t) q"),
             None

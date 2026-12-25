@@ -751,7 +751,9 @@ one the server has no room for fails with `53200`.
 
 A `LATERAL` subquery may be a set operation, name the outer columns without
 their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USING`.
-It may be the first item of a subquery's `FROM`.
+It may be the first item of a subquery's `FROM`. In a `RIGHT` or `FULL JOIN`
+it may read nothing outside itself (`42P10` where it reads the other side, as
+in PostgreSQL; `0A000` where it reads an earlier item of the `FROM` list).
 
 An aggregate in a subquery that reads outer columns alone (`(SELECT max(t.id)
 FROM u)`) is one of the outer query, and is computed over its rows. It is
@@ -2474,9 +2476,13 @@ Checked against PostgreSQL 17 on 2026-11-19 with the differential harness
 `DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause; any
 aggregate may be one, `array_agg`, `json_agg` and `string_agg` included),
 sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
-`RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING`, `NATURAL JOIN`,
+`RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING` (with `AS u`, in a `SELECT`), `NATURAL JOIN`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
-alias (`FROM t AS x(a, b)`), a `WITH` query's or a function's, `^@`, `OVERLAPS`, a literal's `::regclass` /
+alias (`FROM t AS x(a, b)`), a `WITH` query's, a function's or a `*`'s over several
+tables, `pg_sleep` in the select list of a query over rows (the rows are read
+first and sent once all their waits are over; elsewhere it is refused, `0A000`:
+in a `WHERE`, a write, a query with `GROUP BY`, an aggregate or `DISTINCT`, or
+a join with `LIMIT`), `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
 and `to_regtype` (an oid is given back as the name it has, `-` as itself), `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised

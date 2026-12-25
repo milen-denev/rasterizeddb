@@ -351,9 +351,10 @@ pub enum PgFunc {
     SignalBackend,
     /// `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)`:
     /// a wait, made by the async caller of a `SELECT` with no `FROM`
-    /// (`no_from::NoFrom::wait`) before it evaluates the row. Evaluated
-    /// anywhere else it is refused ([`call`]): a synchronous evaluator could
-    /// only wait by blocking its runtime worker.
+    /// (`no_from::NoFrom::wait`) before it evaluates the row, or after the
+    /// rows of one that has it in its select list (`cancel::sleeping_after`).
+    /// Evaluated anywhere else it is refused ([`call`]): a synchronous
+    /// evaluator could only wait by blocking its runtime worker.
     PgSleep,
     /// `pg_wal_lsn_diff(a, b)`: bytes from `b` to `a`, two `X/Y` positions.
     PgWalLsnDiff,
@@ -2215,7 +2216,17 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 PgSleepFor => "pg_sleep_for",
                 _ => "pg_sleep_until",
             };
-            return Err(format!("0A000: {name}() is supported only as an item of a SELECT with no FROM"));
+            let span = sleep_span(func, &args[0]).expect("a sleep call")?;
+            if !crate::core::cancel::owe_sleep(span, func == PgSleepUntil) {
+                return Err(format!(
+                    "0A000: {name}() is supported only in the select list of a query that does not group, aggregate or deduplicate its rows"
+                ));
+            }
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            // `void`, sent as an empty text.
+            text_value(String::new())
         }
         Left | Right => {
             let text = s(0);

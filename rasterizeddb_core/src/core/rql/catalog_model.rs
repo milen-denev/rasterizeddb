@@ -61,6 +61,9 @@ pub(crate) enum V {
     A(Vec<i64>),
     /// An array of text (`text[]`): `pg_class.reloptions`.
     TA(Vec<String>),
+    /// A user's own text (a comment, an enum's label), listed as it is: in
+    /// a [`V::T`] what looks like a stand-in is read as one.
+    W(String),
     N,
 }
 
@@ -81,6 +84,7 @@ impl V {
             // A name stored with its spaces and punctuation stood in for, as
             // it was written: alone, or in a definition's text.
             V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_sql(s)),
+            V::W(s) => crate::auth::quote(s),
             V::B(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             V::A(items) => format!(
                 "'{{{}}}'",
@@ -4756,7 +4760,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .flat_map(|e| {
                 let base = 2_000_000_000 + ((e.oid() - 900_000_000) / 2 % 30_000_000) * 64;
                 e.labels.iter().enumerate().map(move |(i, label)| {
-                    vec![V::I(base + i as i64), V::I(e.oid()), V::I((i + 1) as i64), t(label)]
+                    vec![V::I(base + i as i64), V::I(e.oid()), V::I((i + 1) as i64), V::W(label.clone())]
                 })
             })
             .collect(),
@@ -4790,7 +4794,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_description" => model
             .descriptions
             .iter()
-            .map(|(objoid, classoid, sub, text)| vec![V::I(*objoid), V::I(*classoid), V::I(i64::from(*sub)), t(text)])
+            .map(|(objoid, classoid, sub, text)| vec![V::I(*objoid), V::I(*classoid), V::I(i64::from(*sub)), V::W(text.clone())])
             .collect(),
         "pg_publication" => model
             .publications
