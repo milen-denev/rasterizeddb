@@ -175,6 +175,39 @@ pub const DATABASE_PRIVILEGES: &[&str] = &["CREATE", "CONNECT", "TEMPORARY"];
 pub const NOCONNECT: &str = "NOCONNECT";
 pub const NOTEMP: &str = "NOTEMP";
 
+/// How the keys begin that the ACL keeps what is no relation under.
+const KEY_KINDS: [&str; 11] = [
+    "@schema:",
+    "@role:",
+    "@default:",
+    "@function:",
+    "@procedure:",
+    "@type:",
+    "@domain:",
+    "@collation:",
+    "@topic:",
+    "@exchange:",
+    "@upgrade:",
+];
+
+/// Which of the ACL's keys `name` is written as; `None` for a name a relation
+/// may have. A relation called so has no owner or grants of its own: the rows
+/// under the name are the key's.
+fn key_kind(name: &str) -> Option<&'static str> {
+    if !name.starts_with('@') {
+        return None;
+    }
+    [DATABASE_KEY, crate::auth::ROLE_ATTR_RELATION]
+        .into_iter()
+        .find(|key| name == *key)
+        .or_else(|| KEY_KINDS.into_iter().find(|kind| name.starts_with(kind)))
+}
+
+/// Whether `name` is one of the ACL's own keys, and so no relation's to have.
+pub fn is_key(name: &str) -> bool {
+    key_kind(name).is_some()
+}
+
 /// Whether `role` (not a superuser, who is not asked) may use `privilege`
 /// (CONNECT, TEMPORARY or CREATE) on the database: CONNECT and TEMPORARY
 /// are PUBLIC's unless their marker is there; then, as CREATE always, a
@@ -922,7 +955,8 @@ const SHARED_TEMP_PREFIX: &str = "__rdb_tmp_tds_global_";
 ///
 /// Every other relation has an owner and is asked for as one, whatever its
 /// name begins with: a role's own `__t` was open to every other, and so was
-/// a session's temporary table to one that knew its name.
+/// a session's temporary table to one that knew its name. (An `__t` that an
+/// earlier release made stays so until it is closed: [`open_to_all`].)
 pub fn engine_relation(rows: &[AclRow], name: &str) -> bool {
     use crate::core::rql::{catalog_views, cte};
     if name.starts_with("__rdb_") {
@@ -1439,6 +1473,27 @@ pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxI
     run(database, &format!("DELETE FROM {ACL_TABLE} WHERE {filter}"), tx).await.map(|_| ())
 }
 
+/// Deletes every row of the relation `name`, which is gone; none for a name
+/// that is a key ([`is_key`]).
+pub async fn forget_relation(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    if is_key(name) {
+        return Ok(());
+    }
+    delete_where(database, &format!("relation = {}", crate::auth::quote(name)), tx).await
+}
+
+/// Held while the rows of a relation called `name` are cleared before it is
+/// made, or its owner is written after: two sessions that make it at once,
+/// each statement by itself, do not take each other's. Not for a statement in
+/// a block, which keeps row locks between the two.
+pub(crate) async fn naming(database: &Database, name: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static NAMING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (database.id, name).hash(&mut hasher);
+    NAMING[(hasher.finish() % 64) as usize].lock().await
+}
+
 /// Sets role attribute `attr` of `role` to `value`, or clears it for
 /// `None` (`auth::ROLE_ATTR_RELATION`).
 pub async fn set_role_attr(database: &Arc<Database>, role: &str, attr: &str, value: Option<String>, tx: Option<TxId>) -> Result<(), String> {
@@ -1519,9 +1574,35 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
 }
 
 async fn move_rows(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation).collect();
-    if rows.is_empty() {
+    if !database.has_table(ACL_TABLE) {
         return Ok(());
+    }
+    // (A type's, a domain's or a routine's is renamed under its key.)
+    let (was, is) = (key_kind(relation), key_kind(to));
+    if was != is || was.is_some_and(|kind| !kind.ends_with(':') || kind == "@schema:") {
+        return forget_relation(database, relation, tx).await;
+    }
+    let all = load(database, tx).await?;
+    // One that was asked about is under a name with `__` too.
+    let mark = was.is_none() && takes_mark(to) && !open_to_all(&all, relation);
+    let marked = |name: &str| all.iter().any(|r| r.relation == name && r.privilege == ASKED);
+    let (was_marked, is_marked) = (marked(relation), marked(to));
+    let mut rows: Vec<AclRow> = all.into_iter().filter(|r| r.relation == relation && r.privilege != ASKED).collect();
+    // None: one without an owner, or one whose rows are under the new name
+    // already (a materialized view's, moved with its table). What is there
+    // stays.
+    if rows.is_empty() {
+        if mark && !is_marked {
+            put(database, &asked_row(to, "public"), tx).await?;
+        }
+        if was_marked {
+            delete_where(database, &format!("relation = {}", crate::auth::quote(relation)), tx).await?;
+        }
+        return Ok(());
+    }
+    if mark {
+        let by = owner_of(&rows, relation).unwrap_or("public").to_string();
+        rows.push(asked_row(relation, &by));
     }
     // (And whatever an object gone by now left under the new name.)
     for name in [relation, to] {
@@ -1552,8 +1633,11 @@ pub async fn grants_without_column(
             continue;
         }
         let Some(view) = database.schema_view(&row.relation) else { continue };
-        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
-        if !has || dropped.iter().any(|d| d == column) {
+        // The column a name is of: one's own before one in another case.
+        let live = || view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.as_str());
+        let of = |name: &str| live().find(|f| *f == name).or_else(|| live().find(|f| f.eq_ignore_ascii_case(name)));
+        let kept = of(column);
+        if kept.is_none() || dropped.iter().any(|d| of(d) == kept) {
             out.push((row.relation, row.privilege));
         }
     }
@@ -1573,7 +1657,15 @@ pub async fn forget_grants(database: &Arc<Database>, grants: &[(String, String)]
 
 /// The grants on column `from` of `relation`, once that is called `to`.
 pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    // (Not those on a column that differs from it in case alone.)
+    let there: Vec<String> = database.schema_view(relation).map_or_else(Vec::new, |view| {
+        view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()
+    });
+    let on = |r: &AclRow| {
+        r.privilege
+            .split_once(':')
+            .is_some_and(|(_, column)| column == from || (column.eq_ignore_ascii_case(from) && !there.iter().any(|f| f == column)))
+    };
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
     for row in &rows {
         let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
@@ -1597,13 +1689,148 @@ pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str,
 /// and is given an owner but no grants.
 const UPGRADE_MARKER: &str = "@upgrade:r0";
 
+/// The marker row that a client's relation whose name begins with `__`
+/// (`__EFMigrationsHistory`) is asked about as any other. Releases before
+/// 1.2.10 asked no role for a right to read or write one and left it out of
+/// `GRANT … ON ALL TABLES`; one they made has no marker and stays as it was
+/// ([`open_to_all`]). They pass over the marker as a privilege they do not
+/// know.
+pub const ASKED: &str = "ASKED";
+
+/// What [`open_to_all`] lets every role do.
+const OPEN: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "DELETE"];
+
+/// Whether every role may read and write `name`: a client's relation whose
+/// name begins with `__`, made by a release before 1.2.10 and not closed
+/// since ([`close_to_public`]). Told by what is not in the catalogue, so a
+/// member of a group writes no rows for it that the others have not.
+pub fn open_to_all(rows: &[AclRow], name: &str) -> bool {
+    use crate::core::rql::catalog_views;
+    takes_mark(name)
+        && (!catalog_views::is_internal(name) || owner_of(rows, name).is_some())
+        && !rows.iter().any(|r| r.privilege == ASKED && r.relation == name)
+}
+
+/// Writes the [`ASKED`] marker of `relation`, which `by` made; nothing for a
+/// name that needs none, or has it.
+pub async fn mark_asked(database: &Arc<Database>, relation: &str, by: &str, tx: Option<TxId>) -> Result<(), String> {
+    if !takes_mark(relation) || load_shared(database, tx).await?.iter().any(|r| r.privilege == ASKED && r.relation == relation) {
+        return Ok(());
+    }
+    put(database, &asked_row(relation, by), tx).await
+}
+
+/// Whether a relation called `name` is asked about only with the [`ASKED`]
+/// marker.
+pub(crate) fn takes_mark(name: &str) -> bool {
+    use crate::core::rql::{catalog_views, cte};
+    name.starts_with("__") && !["__rdb_", cte::TEMP_TABLE_PREFIX, catalog_views::TEMP_PREFIX].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The marker row that a sequence `ADD COLUMN … SERIAL` made is still its
+/// table's owner's (the grantee) to alter and to drop, once the column or the
+/// table that read it is gone or renamed. 1.2.10 writes it; here such a sequence
+/// goes with its column, and one that 1.2.10 left is given to the grantee
+/// ([`settle_sequences`]).
+pub const LEFT: &str = "LEFT";
+
+/// Before relation `name` is given an owner: who had it, as its owner or as
+/// one it was left to.
+pub async fn forget_owner(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    delete_where(database, &format!("relation = {} AND (privilege = 'OWNER' OR privilege = '{LEFT}')", crate::auth::quote(name)), tx).await
+}
+
+/// Whether sequence `name`, which no column reads, was left to `role`.
+pub fn left_to(rows: &[AclRow], role: &str, name: &str) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| r.privilege == LEFT && r.relation == name && acting.contains(&r.grantee))
+}
+
+/// The row that the sequences of an earlier release were given to the owners of
+/// their tables ([`settle_sequences`]).
+const SEQUENCES_MARKER: &str = "@upgrade:sequences";
+
+/// Gives the sequences that `ADD COLUMN … SERIAL` of an earlier release made to
+/// the owner of their table, once per database. Those had no owner, and the
+/// next start gave them to the database's (or another superuser): the table's
+/// owner could neither read nor change them. One that its column or its table
+/// left behind goes to whom 1.2.10 left it ([`LEFT`]).
+async fn settle_sequences(database: &Arc<Database>, rows: &[AclRow]) -> Result<(), String> {
+    use crate::core::rql::sequence_catalog;
+    if rows.iter().any(|r| r.relation == SEQUENCES_MARKER) {
+        return Ok(());
+    }
+    let roles = crate::auth::all_roles(database).await;
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let ordinary: Vec<String> = roles.into_iter().filter(|r| !r.is_superuser).map(|r| r.name).collect();
+    let of_columns = sequence_catalog::implicit_sequences(database);
+    for sequence in sequence_catalog::load(database, None, None).await.unwrap_or_default().into_iter().map(|s| s.name) {
+        let owner = owner_of(rows, &sequence);
+        // Another role's own, which a default merely reads.
+        if owner.is_some_and(|owner| ordinary.iter().any(|role| role == owner)) {
+            continue;
+        }
+        let left = || rows.iter().find(|r| r.privilege == LEFT && r.relation == sequence).map(|r| r.grantee.as_str());
+        let to = match sequence_catalog::named_for(&of_columns, &sequence) {
+            Some(table) => owner_of(rows, table),
+            None => left(),
+        };
+        let Some(to) = to.filter(|to| owner != Some(*to) && ordinary.iter().any(|role| role == to)) else { continue };
+        forget_owner(database, &sequence, None).await?;
+        let row = AclRow { relation: sequence, grantee: to.to_string(), privilege: "OWNER".to_string(), grantor: to.to_string(), grantable: false };
+        put(database, &row, None).await?;
+    }
+    put(database, &upgraded(SEQUENCES_MARKER, "public"), None).await
+}
+
+fn upgraded(marker: &str, by: &str) -> AclRow {
+    AclRow {
+        relation: marker.to_string(),
+        grantee: by.to_string(),
+        privilege: "UPGRADED".to_string(),
+        grantor: by.to_string(),
+        grantable: false,
+    }
+}
+
+fn asked_row(relation: &str, by: &str) -> AclRow {
+    AclRow {
+        relation: relation.to_string(),
+        grantee: "public".to_string(),
+        privilege: ASKED.to_string(),
+        grantor: by.to_string(),
+        grantable: false,
+    }
+}
+
+/// `REVOKE revoked ON relation FROM PUBLIC` of a relation that is
+/// [`open_to_all`]: PUBLIC keeps the rest of what every role could do, as
+/// grants, and the relation is asked about from now on. One without an owner
+/// (what an import of an earlier release made) becomes `by`'s, a superuser's:
+/// no grant on a relation counts without an owner ([`allows`]).
+pub async fn close_to_public(database: &Arc<Database>, relation: &str, revoked: &[String], by: &str, tx: Option<TxId>) -> Result<(), String> {
+    if owner_of(&load_shared(database, tx).await?, relation).is_none() {
+        put(database, &AclRow { grantee: by.to_string(), privilege: "OWNER".to_string(), ..asked_row(relation, by) }, tx).await?;
+    }
+    for privilege in OPEN.iter().filter(|p| !revoked.iter().any(|r| r == *p)) {
+        put(database, &AclRow { privilege: privilege.to_string(), ..asked_row(relation, by) }, tx).await?;
+    }
+    put(database, &asked_row(relation, by), tx).await
+}
+
 /// The relations a client names and owners are kept for: tables, views and
-/// sequences, not the engine's own nor the role catalogue.
-async fn owned_relation_names(database: &Arc<Database>) -> Vec<String> {
+/// sequences, not the engine's own nor the role catalogue. One that an earlier
+/// release made under a name with `__` is given no owner here, as that gave it
+/// none, since every member of a group must derive the same rows
+/// ([`open_to_all`]); one with the [`ASKED`] marker among `rows` is.
+async fn owned_relation_names(database: &Arc<Database>, rows: &[AclRow]) -> Vec<String> {
+    let asked = |name: &str| rows.iter().any(|r| r.privilege == ASKED && r.relation == name);
     let mut names: Vec<String> = database
         .relation_names()
         .into_iter()
-        .filter(|n| !crate::core::rql::catalog_views::is_internal(n))
+        .filter(|n| if takes_mark(n) { asked(n) } else { !crate::core::rql::catalog_views::is_internal(n) })
         .collect();
     names.extend(crate::core::rql::views::load(database, None, None).await.unwrap_or_default().into_iter().map(|v| v.name));
     names.extend(
@@ -1703,14 +1930,8 @@ pub fn public_schema_acl(rows: &[AclRow]) -> (String, Vec<String>) {
 /// (`CREATE DATABASE`, an import's target), whose relations are owned as
 /// they are made.
 pub async fn mark_current(database: &Arc<Database>, owner: &str) -> Result<(), String> {
-    let marker = AclRow {
-        relation: UPGRADE_MARKER.to_string(),
-        grantee: owner.to_string(),
-        privilege: "UPGRADED".to_string(),
-        grantor: owner.to_string(),
-        grantable: false,
-    };
-    put(database, &marker, None).await
+    put(database, &upgraded(UPGRADE_MARKER, owner), None).await?;
+    put(database, &upgraded(SEQUENCES_MARKER, "public"), None).await
 }
 
 /// Gives every relation of `database` without an owner one: `owner`, the
@@ -1730,7 +1951,25 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
     let of_columns = crate::core::rql::sequence_catalog::implicit_sequences(database);
-    for name in owned_relation_names(database).await {
+    let names = owned_relation_names(database, &rows).await;
+    // An earlier release left a renamed sequence's owner under its old name.
+    // Which sequence was called that is not kept, so none is matched to it.
+    let gone: Vec<&AclRow> = rows
+        .iter()
+        .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with(['@', '_']) && !names.contains(&r.relation))
+        .filter(|r| !of_columns.iter().any(|(sequence, _, _)| *sequence == r.relation))
+        .collect();
+    if let Some(row) = gone.first() {
+        log::warn!(
+            "Database \"{}\": \"{}\", owned by \"{}\", is not there{}. A sequence that an earlier release renamed has no \
+             owner under its new name: ALTER SEQUENCE <name> OWNER TO <role>, as a superuser, gives it back",
+            database.name,
+            row.relation,
+            row.grantee,
+            if gone.len() > 1 { format!(", nor are {} more", gone.len() - 1) } else { String::new() }
+        );
+    }
+    for name in names {
         if owner_of(&rows, &name).is_some() {
             continue;
         }
@@ -1747,7 +1986,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
             grantable: false,
         };
         put(database, &row, None).await?;
-        if legacy {
+        if legacy && !rows.iter().any(|r| r.privilege == ASKED && r.relation == name) {
             for privilege in TABLE_PRIVILEGES {
                 let grant = AclRow {
                     relation: name.clone(),
@@ -1761,6 +2000,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
         }
         assigned += 1;
     }
+    settle_sequences(database, &rows).await?;
     if legacy {
         mark_current(database, owner).await?;
         if assigned > 0 {
@@ -1891,8 +2131,12 @@ pub async fn own_database(database: &Arc<Database>, owner: &str, grantor: &str) 
 /// Whether `role` may use `privilege` on `relation` (its owner may do all that
 /// was not taken from it: [`given_up`]).
 /// A relation with no owner is nobody's to use but a superuser's, who is not
-/// asked: fails closed.
+/// asked: fails closed. But one that every role could read and write before
+/// this release still is ([`open_to_all`]).
 pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
+    if relation.starts_with("__") && OPEN.contains(&privilege) && open_to_all(rows, relation) {
+        return true;
+    }
     let Some(owner) = owner_of(rows, relation) else {
         return false;
     };
@@ -2265,5 +2509,102 @@ mod legacy_owner_tests {
         assert!(!allows(&rows, "app", "later", "SELECT"), "an ownerless relation after the upgrade must be closed");
         // And the legacy one keeps its grants: the upgrade ran once.
         assert!(allows(&rows, "app", "legacy_free", "SELECT"));
+        // One whose name begins with two underscores had no owner in releases
+        // before 1.2.10, which let every role use it. It keeps that, and no
+        // row is written for it that another member of a group has not.
+        run(&db, "CREATE TABLE __history (a INT)").await;
+        delete_where(&db, "relation = '__history'", None).await.unwrap();
+        let before = load(&db, None).await.unwrap().len();
+        assert_eq!(assign_owners(&db, "boss").await.unwrap(), 0);
+        let rows = load(&db, None).await.unwrap();
+        assert_eq!(rows.len(), before);
+        assert!(open_to_all(&rows, "__history") && !owns(&rows, "app", "__history"));
+        // What is taken from PUBLIC is gone, and the rest stays.
+        close_to_public(&db, "__history", &["INSERT".to_string()], "boss", None).await.unwrap();
+        let rows = load(&db, None).await.unwrap();
+        assert!(!open_to_all(&rows, "__history"));
+        assert!(rows.iter().any(|r| r.relation == "__history" && r.privilege == "SELECT" && r.grantee == "public"));
+        assert!(!rows.iter().any(|r| r.relation == "__history" && r.privilege == "INSERT"));
+        assert_eq!(owner_of(&rows, "__history"), Some("boss"));
+        assert!(allows(&rows, "app", "__history", "SELECT") && !allows(&rows, "app", "__history", "INSERT"));
+        // One this release made has the marker, and gets an owner as any.
+        run(&db, "CREATE TABLE __made (a INT)").await;
+        delete_where(&db, "relation = '__made'", None).await.unwrap();
+        mark_asked(&db, "__made", "public", None).await.unwrap();
+        assert_eq!(assign_owners(&db, "boss").await.unwrap(), 1);
+        let rows = load(&db, None).await.unwrap();
+        assert_eq!(owner_of(&rows, "__made"), Some("boss"));
+        assert!(!open_to_all(&rows, "__made") && !allows(&rows, "app", "__made", "SELECT"));
+        // A second rename of the same object takes nothing away.
+        for _ in 0..2 {
+            rename(&db, "legacy_free", "__free", None).await.unwrap();
+            let rows = load(&db, None).await.unwrap();
+            assert_eq!(owner_of(&rows, "__free"), Some("boss"));
+            assert!(allows(&rows, "app", "__free", "SELECT") && !open_to_all(&rows, "__free"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rows_of_a_key_are_no_relations() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let row = |relation: &str, privilege: &str| AclRow {
+            relation: relation.into(),
+            grantee: "o".into(),
+            privilege: privilege.into(),
+            grantor: "o".into(),
+            grantable: false,
+        };
+        let keys = [DATABASE_KEY, SCHEMA_KEY, crate::auth::ROLE_ATTR_RELATION, "@role:r", "@function:f"];
+        for key in keys {
+            assert!(is_key(key), "{key}");
+            put(&db, &row(key, "KEPT"), None).await.unwrap();
+        }
+        for name in ["@", "@t", "@attribute", "@databases", "a@role:x", "t"] {
+            assert!(!is_key(name), "{name}");
+        }
+        for key in keys {
+            put(&db, &row("t", "OWNER"), None).await.unwrap();
+            rename(&db, "t", key, None).await.unwrap();
+            rename(&db, key, "u", None).await.unwrap();
+            forget_relation(&db, key, None).await.unwrap();
+        }
+        let mut left: Vec<(String, String)> =
+            load(&db, None).await.unwrap().into_iter().filter(|r| r.grantee == "o").map(|r| (r.relation, r.privilege)).collect();
+        left.sort();
+        let mut kept = keys.map(|key| (key.to_string(), "KEPT".to_string()));
+        kept.sort();
+        assert_eq!(left, kept);
+        // A type keeps its owner under its new name.
+        put(&db, &row("@type:a", "OWNER"), None).await.unwrap();
+        rename(&db, "@type:a", "@type:b", None).await.unwrap();
+        assert_eq!(owner_of(&load(&db, None).await.unwrap(), "@type:b"), Some("o"));
+    }
+
+    #[test]
+    fn a_client_relation_with_two_underscores_is_open_until_it_is_marked() {
+        let row = |relation: &str, privilege: &str| AclRow {
+            relation: relation.into(),
+            grantee: "o".into(),
+            privilege: privilege.into(),
+            grantor: "o".into(),
+            grantable: false,
+        };
+        let mut rows = vec![row("__h", "OWNER"), row("__json_mine", "OWNER"), row("t", "OWNER"), row("__rdb_x", "OWNER")];
+        for (name, open) in [
+            ("__h", true),
+            ("__no_owner", true),
+            ("__txn_log", true),
+            ("__json_mine", true),
+            ("__json_users_ab", false),
+            ("__pt_00000000000000ab", false),
+            ("__rdb_x", false),
+            ("__rdb_acl", false),
+            ("t", false),
+            ("none", false),
+        ] {
+            assert_eq!(open_to_all(&rows, name), open, "{name}");
+        }
+        rows.push(row("__h", ASKED));
+        assert!(!open_to_all(&rows, "__h"));
     }
 }

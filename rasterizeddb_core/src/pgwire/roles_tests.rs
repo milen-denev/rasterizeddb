@@ -1815,6 +1815,57 @@ async fn a_types_owner_goes_with_it() {
     }
 }
 
+/// The other members of a group are told which temporary table a dropped
+/// index was of: they drop that one or none, never another table's of the
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drop_of_a_temporary_tables_index_names_the_table() {
+    use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    /// `sql` as a member runs it.
+    async fn apply(db: &Arc<Database>, sql: &str) {
+        let purpose = recognize_query_purpose(sql).unwrap();
+        let response = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, db.clone())).await;
+        assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE UNIQUE INDEX zz_p ON perm (a)").await;
+    let mut s = session(&db);
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TEMP TABLE zz (a INT)").await;
+    let real = s.state.temp_tables[0].real.clone();
+    // (By the name alone, as a member of 1.2.10 tells it: a session of this
+    // release keeps the index under a name of its own.)
+    let made = format!("CREATE UNIQUE INDEX zz_p ON \"{real}\" (a)");
+    apply(&db, &made).await;
+    let held = |table: &str| {
+        let view = db.schema_view(table).unwrap();
+        view.schema().unique_keys.iter().any(|k| !k.is_deleted && k.name == "zz_p")
+    };
+    let sent = format!("DROP INDEX IF EXISTS \"{real}\".\"zz_p\" CASCADE");
+    let told = with_own_temporaries(vec![real.clone()], async { db.index_drop("DROP INDEX IF EXISTS zz_p CASCADE") }).await;
+    assert_eq!(told, IndexDrop::OfTemporary { table: real.clone(), sent: sent.clone() });
+    // Of a session that has no such table, whatever it wrote before the name.
+    let written = format!("DROP INDEX \"{real}\".zz_p");
+    let told = with_own_temporaries(Vec::new(), async { db.index_drop(&written) }).await;
+    assert_eq!(told, IndexDrop::Written(Some("DROP INDEX \"zz_p\"".to_string())));
+
+    assert!(held("perm") && held(&real));
+    apply(&db, &sent).await;
+    assert!(held("perm") && !held(&real));
+    // A member without it.
+    assert_eq!(db.index_drop(&sent), IndexDrop::NotHere);
+    apply(&db, &sent).await;
+    assert!(held("perm"));
+    // One that names no table is the permanent one's, whoever has another.
+    apply(&db, &made).await;
+    apply(&db, "DROP INDEX zz_p").await;
+    assert!(!held("perm") && held(&real));
+}
+
 /// A function of `pg_temp` asks for no CREATE on the schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_function_needs_no_create_on_the_schema() {
@@ -1931,4 +1982,70 @@ async fn a_label_may_hold_a_line_break() {
     }
     let e = refused(&db, &mut s, "SELECT * FROM \"t\tu\"").await;
     assert!(e.contains("0A000") || e.contains("42P01"), "{e}");
+}
+
+/// Two sessions of one role each have a temporary table with an index of one
+/// name: a DROP INDEX is of the session's own, and leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_of_a_temporary_table_is_its_sessions_to_drop() {
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE INDEX zz_p ON perm (a)").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for s in [&mut a, &mut b] {
+        act_as(s, Some("alice"));
+        ok(&db, s, "CREATE TEMP TABLE zz (a INT)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_u ON zz (a)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+        ok(&db, s, "INSERT INTO zz VALUES (1)").await;
+    }
+    for (index, s) in [("zz_u", &mut b), ("zz_p", &mut a)] {
+        ok(&db, s, &format!("DROP INDEX {index}")).await;
+    }
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "DROP INDEX zz_u").await;
+    ok(&db, &mut a, "COMMIT").await;
+    ok(&db, &mut a, "INSERT INTO zz VALUES (1)").await;
+    refused(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    ok(&db, &mut b, "DROP INDEX zz_p").await;
+    ok(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    // With none of its own left, the name is the other table's.
+    let e = refused(&db, &mut a, "DROP INDEX zz_p").await;
+    assert!(e.contains("42501") && e.contains("must be owner of index zz_p"), "{e}");
+    let held = db.schema_view("perm").unwrap();
+    assert!(held.schema().secondary_indexes.iter().any(|i| !i.is_deleted && i.name == "zz_p"));
+}
+
+/// What went with a table dropped earlier in the block is not there for the
+/// rest of it: nobody's to be refused for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_drops_what_its_dropped_table_had() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE INDEX t_v ON t (v)").await;
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN s SERIAL").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (1)").await;
+    for end in ["ROLLBACK", "COMMIT"] {
+        for sql in [
+            "BEGIN",
+            "DROP TABLE IF EXISTS t",
+            "DROP SEQUENCE IF EXISTS t_id_seq",
+            "DROP SEQUENCE IF EXISTS t_s_seq",
+            "DROP INDEX IF EXISTS t_v",
+            end,
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        if end == "ROLLBACK" {
+            ok(&db, &mut s, "INSERT INTO t (v) VALUES (2)").await;
+            assert_eq!(ok(&db, &mut s, "SELECT id, s FROM t WHERE v >= 1").await, 2);
+        }
+    }
+    refused(&db, &mut s, "SELECT id FROM t").await;
 }

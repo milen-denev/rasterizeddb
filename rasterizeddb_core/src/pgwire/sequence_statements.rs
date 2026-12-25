@@ -17,6 +17,11 @@ pub(super) async fn relation_taken(database: &Arc<Database>, name: &str, tx: Opt
         || matches!(sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
 }
 
+/// The tables the block of `tx` has dropped, which are there until its COMMIT.
+pub(super) fn dropped_in_block(database: &Database, tx: Option<TxId>) -> Vec<String> {
+    tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default()
+}
+
 /// The refusal of an `ALTER` or a `DROP` of the sequences `names` by a role
 /// that owns not every one of them: they were any role's to change.
 async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
@@ -32,7 +37,7 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[
         .iter()
         // A session's temporary one is its own.
         .filter(|name| !sequence_catalog::is_temporary(database.id, name))
-        .find(|name| !privileges::owns(&rows, &state.principal.name, name))
+        .find(|name| !privileges::owns(&rows, &state.principal.name, name) && !privileges::left_to(&rows, &state.principal.name, name))
         .map(|name| ("42501", format!("must be owner of sequence {name}")))
 }
 
@@ -410,7 +415,10 @@ async fn change(
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
             let found = sequence_catalog::load(database, Some(&names), Some(tx)).await.unwrap_or_default();
+            // (Not a table this block has dropped, which is there until COMMIT.)
+            let gone = dropped_in_block(database, Some(tx));
             let mut readers = sequence_catalog::implicit_sequences(database);
+            readers.retain(|(_, table, _)| !gone.iter().any(|g| g.eq_ignore_ascii_case(table)));
             for name in &names {
                 if let Some((table, column)) = sequence_catalog::temporary_counter(database, name) {
                     readers.push((name.clone(), table, column));

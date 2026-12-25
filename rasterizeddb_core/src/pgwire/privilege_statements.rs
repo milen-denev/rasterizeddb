@@ -2634,6 +2634,8 @@ async fn index_refusal(
     tx: Option<TxId>,
 ) -> Option<(&'static str, String)> {
     use crate::core::database::block_ddl::ASIDE_PREFIX;
+    let gone = sequence_statements::dropped_in_block(database, tx);
+    let is_gone = |table: &str| table.starts_with(ASIDE_PREFIX) || gone.iter().any(|g| g.eq_ignore_ascii_case(table));
     for name in names {
         // Every table with an index a `DROP INDEX` of the name may take: it
         // finds one whatever the case, and two tables may each have one (over
@@ -2643,13 +2645,13 @@ async fn index_refusal(
             let secondary = schema.secondary_indexes.iter().filter(|i| !i.is_deleted).map(|i| &i.name);
             let paths = schema.path_indexes.iter().filter(|i| !i.is_deleted).map(|i| &i.name);
             let keys = schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_index()).map(|k| &k.name);
-            if !table.starts_with(ASIDE_PREFIX) && secondary.chain(paths).chain(keys).any(|index| index.eq_ignore_ascii_case(&name)) {
+            if !is_gone(table) && secondary.chain(paths).chain(keys).any(|index| index.eq_ignore_ascii_case(&name)) {
                 tables.push(table.to_string());
             }
         });
         match table_of_index(database, &name, tx).await {
-            // (Not one a block has dropped, beside those that are there.)
-            Ok(Some(table)) if tables.is_empty() || !table.starts_with(ASIDE_PREFIX) => tables.push(table),
+            // (Not one a block has dropped.)
+            Ok(Some(table)) if !is_gone(&table) => tables.push(table),
             Ok(_) => {}
             Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
         }
