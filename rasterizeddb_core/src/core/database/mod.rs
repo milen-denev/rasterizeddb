@@ -2062,7 +2062,9 @@ impl Database {
                 &seeds,
                 &mut tables_names,
                 &mut spared,
-                |tx| transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed,
+                // As recorded: an intent kept for a later start may be of a
+                // transaction whose outcome is forgotten by then.
+                |tx| transactions.recorded_outcome(tx).map(|o| o == crate::core::mvcc::TxOutcome::Committed),
             )
             .await
         };

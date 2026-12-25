@@ -833,3 +833,40 @@ async fn a_blocks_commit_does_not_sync_per_copied_file() {
     assert!(block_leftovers(dir.path()).is_empty(), "left behind: {:?}", block_leftovers(dir.path()));
     shut(db, dir.path());
 }
+
+/// A journal left beside the data (its undo failed, or a start could not read
+/// the outcome) is settled by the recorded outcome of its transaction, though
+/// that is forgotten by the time of the start that takes it up.
+///
+/// Mutation: `recover_files` is given `outcome` for `recorded_outcome`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let db = Arc::new(open(dir.path()).await);
+    let mut ended = Vec::new();
+    for (table, commits) in [("undone", false), ("done", true)] {
+        exec(&db, &format!("CREATE TABLE {table} (id INT)")).await.expect("create");
+        let tx = db.transactions.begin();
+        if commits {
+            db.transactions.commit(tx);
+        } else {
+            db.transactions.abort(tx);
+        }
+        let undo = block_ddl::Undo::Drop { table: table.to_string() };
+        rewrite::write_intent(&block_ddl::intent_path(&root, tx, 0), &block_ddl::encode(tx, &undo)).expect("intent");
+        ended.push(tx);
+    }
+    db.transactions.forget_all_so_far();
+    // The sidecar with the horizon, for the next start.
+    db.transactions.status().set_persist_step(1);
+    db.sync_durable().expect("sync");
+    shut(db, dir.path());
+
+    let db = Arc::new(open(dir.path()).await);
+    assert_eq!((db.has_table("undone"), db.has_table("done")), (false, true));
+    for tx in ended {
+        assert!(!block_ddl::intent_path(&root, tx, 0).exists(), "the journal of {tx} is settled");
+    }
+    shut(db, dir.path());
+}

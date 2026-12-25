@@ -1339,7 +1339,7 @@ pub(super) async fn recover_files(
     seeds: &super::SeedCache,
     tables: &mut [(String, u64)],
     spared: &mut Vec<(u64, u64)>,
-    committed: impl Fn(TxId) -> bool,
+    outcome: impl Fn(TxId) -> std::io::Result<bool>,
 ) -> Vec<Recovered> {
     let mut later = Vec::new();
     let Some(root) = io_pointers.get_location() else { return later };
@@ -1361,6 +1361,29 @@ pub(super) async fn recover_files(
             None => warn!("Malformed block DDL intent {}; leaving it in place", path.display()),
         }
     }
+    // How each ended, asked once. Not readable, its intents stay as they are
+    // for the next start, as one whose move back fails does: undone or
+    // discarded on a guess, a table would lose what it holds.
+    let mut ended: std::collections::HashMap<TxId, bool> = std::collections::HashMap::new();
+    intents.retain(|(path, tx, undo)| {
+        if ended.contains_key(tx) {
+            return true;
+        }
+        match outcome(*tx) {
+            Ok(committed) => {
+                ended.insert(*tx, committed);
+                true
+            }
+            Err(e) => {
+                error!("How transaction {tx} ended could not be read ({e}); leaving its DDL intent {} in place", path.display());
+                if let Undo::Swapped { old_uid, new_uid, .. } = undo {
+                    spared.push((*old_uid, *new_uid));
+                }
+                false
+            }
+        }
+    });
+    let committed = |tx: TxId| ended.get(&tx).copied().unwrap_or(false);
     // The transactions undone whole once open: uncommitted, and renamed.
     let renaming: std::collections::HashSet<TxId> = intents
         .iter()
