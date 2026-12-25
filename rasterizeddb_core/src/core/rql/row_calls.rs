@@ -114,10 +114,20 @@ pub(super) fn is_a_name(sql: &str, call: &Call) -> bool {
     let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
     let word = &before[word..];
     let after = sql[call.span.end..].trim_start();
+    // Past `word`, where it is what `text` starts with.
+    let past = |text: &'_ str, word: &str| match starts_with_keyword(text, word) {
+        true => text.len() - text[word.len()..].trim_start().len(),
+        false => 0,
+    };
     ["AS", "INTO", "TABLE", "UPDATE"].iter().any(|w| word.eq_ignore_ascii_case(w))
-        // `WITH f(a) AS (…)`.
-        || starts_with_keyword(after, "AS")
-            && after[2..].trim_start().trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace()).starts_with('(')
+        // `WITH f(a) AS [[NOT] MATERIALIZED] (…)`, not `f(3) AS x … g(2)`.
+        || starts_with_keyword(after, "AS") && {
+            let mut rest = after;
+            for word in ["AS", "NOT", "MATERIALIZED"] {
+                rest = &rest[past(rest, word)..];
+            }
+            rest.starts_with('(')
+        }
 }
 
 /// The parentheses around `span` and the field after them, `(f(1)).a`: where
