@@ -22,6 +22,8 @@ This release keeps the databases of different customers on one server further ap
 - **Take a snapshot of every server.** A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
 - **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
 - **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
+- **Look at the members of the operator's role in every customer's database.** Run, as the operator in each, `SELECT m.rolname FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolsuper`, and `SELECT rolname FROM pg_roles WHERE rolsuper`. Neither should name a role of the customer. End a membership with `REVOKE`, and take SUPERUSER from a role with `ALTER ROLE … NOSUPERUSER`. The update keeps the memberships and roles that are there.
+- **Name the operator's role in the configuration where it is not `rasterized`**: `operator_role` of the server's enterprise configuration and `--api-shard-role` of the gateway must be the same role. Only that role's own login may run `STORAGE ADD` in a customer's database, name a vault's key provider there, or change a superuser's role.
 - **Confirm the storage locations of customers' databases**, on a server that several customers share. Run `STORAGE ADD LOCATION '<path>' FOR DATABASE name` again for each; the log names them at start, and `SHOW STORAGE FOR DATABASE name` marks them. Until then the tables already there go on working, no new ones are placed there, and a backup location is not mirrored into. See [Locations the operator has confirmed](docs/storage-pools.md#locations-the-operator-has-confirmed).
 
 ### Gateway
@@ -57,12 +59,16 @@ This release keeps the databases of different customers on one server further ap
 - **The engine's internal search functions (`__rdb_search_…`) are refused in a tenant's SQL** (42501).
 - **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
 - **Table names with control characters are refused.**
+- **Who is a superuser is decided from the operator's database.** In a customer's database no statement makes a superuser, grants a membership in a superuser's role or gives a role the operator's name (42501), whoever runs it. `REVOKE` works.
+- **A superuser in a customer's database sees that database's sessions, locks, statements and size alone**, and one in the operator's database all of them.
+- **A function, procedure or trigger that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501).
 - **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
 - **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. See [docs/s3-backup.md](docs/s3-backup.md).
 
 ### Every server
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
+- **A function named by a reserved word is called with its name in quotes**, as in PostgreSQL: `"in"(1)`.
 - **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
 - **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
 - **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.
