@@ -607,6 +607,36 @@ mod tests {
         assert!(!g.has_pending(&[10, 11]));
     }
 
+    /// A receipt is of a committed row.
+    #[test]
+    fn a_receipt_passes_over_what_did_not_commit() {
+        let g = LedgerGuard::new();
+        let t = ledger(1);
+        let store = "memory:unit-receipt";
+        for (tx, ts) in [(10, 100), (11, 101)] {
+            g.on_insert(&t, tx, ts, &[(0, b"a")]);
+            g.prepare_commit(store, &[(tx, true)]).unwrap();
+        }
+        let receipt = |ts: i64, aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
+            let request = LedgerRequest {
+                sql: &format!("SHOW LEDGER RECEIPT payments {ts}"),
+                tables: vec![(&t, Vec::new())],
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                aborted: Some(aborted),
+            };
+            g.statement(store, request).map(|reply| reply.lines)
+        };
+        let ends = |tx| if tx == 11 { Ok(true) } else { Ok(false) };
+        assert_eq!(receipt(100, &ends).unwrap()[0], "receipt rdb-v1");
+        assert!(receipt(101, &ends).unwrap_err().starts_with("42704"));
+        assert_eq!(receipt(101, &|_| Ok(false)).unwrap()[0], "receipt rdb-v1");
+        let unread = |_| Err("no file has it".to_string());
+        assert!(receipt(101, &unread).unwrap_err().starts_with("58030"));
+    }
+
     /// An entry whose transaction aborted has no rows to look for; one whose
     /// end cannot be read is neither good nor bad, and what is wrong with the
     /// other rows is still found.
