@@ -11826,6 +11826,21 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
     Ok(out)
 }
 
+/// How many columns each branch with a `*` gives, as a client is told them: a
+/// branch without rows was never counted, and its rows were combined with
+/// others of another width. `None` for one that would have to be run to tell.
+async fn star_counts(parts: &crate::core::rql::join::UnionParts, database: &Arc<Database>) -> Vec<Option<usize>> {
+    let mut counts = vec![None; parts.branches.len()];
+    for (branch, count) in parts.branches.iter().zip(&mut counts) {
+        if crate::core::rql::set_ops::column_count(branch).is_some() || holds_a_subquery(branch) {
+            continue;
+        }
+        let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+        *count = Some(described_columns(whole, database).await.len()).filter(|n| *n > 0);
+    }
+    counts
+}
+
 async fn execute_union_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -11837,7 +11852,7 @@ async fn execute_union_inner(
         Some(Err(e)) => return ddl_error(&e),
         None => return ddl_error("not a UNION"),
     };
-    if let Err(e) = crate::core::rql::set_ops::refuse_unlike_counts(&parts) {
+    if let Err(e) = crate::core::rql::set_ops::refuse_unlike_counts(&parts, &star_counts(&parts, database).await) {
         return ddl_error(&e);
     }
     // A string constant beside a typed column, as that type

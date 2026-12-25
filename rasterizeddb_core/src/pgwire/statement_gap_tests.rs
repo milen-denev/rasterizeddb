@@ -282,3 +282,32 @@ async fn a_table_made_after_anothers_drop_goes_with_the_block() {
         assert_eq!(db.has_table("late"), commits);
     }
 }
+
+/// Breaks when the columns of a `*` are not counted where a branch of a set
+/// operation has no rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_star_without_rows_is_counted_in_a_set_operation() {
+    let refused = |op: &str| format!("!42601 each {op} query must have the same number of columns");
+    let (union, except, intersect) = (refused("UNION"), refused("EXCEPT"), refused("INTERSECT"));
+    in_order(&[
+        ("CREATE TABLE sa (a int, b int)", ""),
+        ("CREATE TABLE sb (a int, b text, c int)", ""),
+        ("CREATE VIEW sv AS SELECT * FROM sa", ""),
+        ("SELECT * FROM sa UNION SELECT * FROM sb", &union),
+        ("SELECT * FROM sa UNION ALL SELECT a FROM sb", &union),
+        ("SELECT sa.* FROM sa UNION ALL SELECT 1", &union),
+        ("SELECT *, 1 FROM sa UNION ALL SELECT a, b FROM sa", &union),
+        ("SELECT a FROM sa EXCEPT SELECT * FROM sa", &except),
+        ("SELECT a FROM sa INTERSECT (SELECT * FROM sa)", &intersect),
+        ("SELECT * FROM (SELECT * FROM sa UNION SELECT 1) x", &union),
+        ("WITH w AS (SELECT * FROM sa UNION SELECT 1) SELECT * FROM w", &union),
+        ("SELECT * FROM sv UNION SELECT 1", &union),
+        ("SELECT * FROM sa JOIN sb ON true UNION SELECT 1", &union),
+        ("INSERT INTO sa SELECT * FROM sa UNION SELECT 1", &union),
+        ("VALUES (1, 2) UNION SELECT * FROM sb", &union),
+        ("SELECT * FROM sa UNION SELECT 1, 2", "1|2"),
+        ("SELECT sb.*, sa.a FROM sa, sb UNION ALL SELECT 1, '2', 3, 4", "1|2|3|4"),
+        ("SELECT * FROM sa JOIN sb USING (a) UNION SELECT 1, 2, '3', 4", "1|2|3|4"),
+    ])
+    .await;
+}
