@@ -27948,6 +27948,13 @@ where
         false => error_position::told(sqlstate, message, called),
     };
     let message = told.message;
+    // PostgreSQL says no more of a statement that was cancelled, wherever in
+    // it that was ("subquery failed: canceling statement …").
+    let message = if sqlstate == "57014" && raised.is_none() && INTERNAL_RUN.try_with(|_| ()).is_err() {
+        message.rfind("canceling statement due to ").map_or(message, |at| &message[at..])
+    } else {
+        message
+    };
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();
