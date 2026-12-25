@@ -177,7 +177,12 @@ pub(super) async fn prepare_statement(
     }
     // A sequence read as a relation (`SELECT last_value FROM s`), as its row.
     match sequence_catalog::relations_as_rows(database, stmt)? {
-        Some(rows) => Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows))),
+        Some(rows) => {
+            if let Some(refusal) = read_refusal(database, tx, stmt, role).await {
+                return Err(refusal);
+            }
+            Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows)))
+        }
         None => prepare_calls(database, tx, stmt, role).await,
     }
 }
@@ -215,6 +220,34 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
         };
         if !needs.iter().any(|p| privileges::allows(&rows, role, &relation, p)) {
             return Some(("42501", format!("permission denied for sequence {name}")));
+        }
+    }
+    None
+}
+
+/// The refusal when `role` may not read a sequence `stmt` reads as a
+/// relation: SELECT on it, or on its table for a column's.
+async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: Option<&str>) -> Option<(&'static str, String)> {
+    use crate::core::rql::privileges;
+    let role = role?;
+    let Ok(rows) = privileges::load_shared(database, tx).await else {
+        return Some(("42501", "permission denied: the privileges could not be read".to_string()));
+    };
+    let queries = crate::core::rql::views::cte_names(stmt);
+    let implicit = sequence_catalog::implicit_sequences(database);
+    for r in crate::core::rql::lock_set::relation_references(stmt) {
+        if database.has_table(&r.name) || database.views.contains(&r.name) || queries.contains(&r.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let relation = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {
+            &r.name
+        } else if let Some((_, table, _)) = implicit.iter().find(|(s, _, _)| *s == r.name) {
+            table
+        } else {
+            continue;
+        };
+        if !privileges::allows(&rows, role, relation, "SELECT") {
+            return Some(("42501", format!("permission denied for sequence {}", r.name)));
         }
     }
     None

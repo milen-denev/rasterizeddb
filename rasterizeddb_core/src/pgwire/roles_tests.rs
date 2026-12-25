@@ -1325,3 +1325,32 @@ async fn a_table_made_after_anothers_needs_its_rights() {
     ok(&db, &mut s, "CREATE TEMP TABLE tmp (id INT)").await;
     ok(&db, &mut s, "CREATE TABLE from_tmp (LIKE tmp)").await;
 }
+
+/// A sequence is read as a relation by who may read it: by its own grants for
+/// one `CREATE SEQUENCE` made, by its table's for a column's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_read_by_who_was_granted_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE SEQUENCE own_seq START 7").await;
+    ok(&db, &mut s, "CREATE TABLE kk (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO kk (v) VALUES (1), (2)").await;
+    ok(&db, &mut s, "SELECT nextval('own_seq')").await;
+    for (name, value, grant) in [
+        ("own_seq", "7", "GRANT SELECT ON SEQUENCE own_seq TO bob"),
+        ("kk_id_seq", "2", "GRANT SELECT ON kk TO bob"),
+    ] {
+        let read = format!("SELECT last_value FROM {name}");
+        act_as(&mut s, Some("bob"));
+        let e = refused(&db, &mut s, &read).await;
+        assert!(e.contains("42501") && e.contains(&format!("permission denied for sequence {name}")), "{name}: {e}");
+        act_as(&mut s, Some("alice"));
+        assert_eq!(first_cell(&db, &mut s, &read).await.as_deref(), Some(value));
+        ok(&db, &mut s, grant).await;
+        act_as(&mut s, Some("bob"));
+        assert_eq!(first_cell(&db, &mut s, &read).await.as_deref(), Some(value));
+    }
+}
