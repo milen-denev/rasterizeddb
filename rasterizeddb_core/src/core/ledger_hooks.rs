@@ -138,6 +138,22 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// error means nothing commits and the caller aborts.
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String>;
 
+    /// What the surviving `members` of a transaction being prepared in two
+    /// phases have pending, which only memory holds: kept with it, for a
+    /// commit after a restart ([`Self::put_pending_back`]). It stays pending.
+    /// `None` when there is nothing; an error where a commit now would be
+    /// refused, and the transaction is then not prepared.
+    fn copy_pending(&self, _store: &str, _members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
+    /// Makes what [`Self::copy_pending`] read pending again for the prepared
+    /// transaction `members`, about to commit: unless it still is, or the
+    /// chain has it from an attempt before this one.
+    fn put_pending_back(&self, _store: &str, _members: &[(TxId, bool)], _kept: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Forgets anything `tx` left pending (it aborted).
     fn discard(&self, tx: TxId);
 
@@ -241,6 +257,12 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
         (**self).prepare_commit(store, members)
+    }
+    fn copy_pending(&self, store: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+        (**self).copy_pending(store, members)
+    }
+    fn put_pending_back(&self, store: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+        (**self).put_pending_back(store, members, kept)
     }
     fn discard(&self, tx: TxId) {
         (**self).discard(tx)
@@ -392,6 +414,20 @@ pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), Strin
             if h.has_pending(&ids) { h.prepare_commit(store, members) } else { Ok(()) }
         }
         None => Ok(()),
+    }
+}
+
+/// [`LedgerHooks::copy_pending`]; `None` without installed hooks.
+pub fn copy_pending(store: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+    HOOKS.get().map_or(Ok(None), |h| h.copy_pending(store, members))
+}
+
+/// [`LedgerHooks::put_pending_back`], refused without installed hooks: the
+/// rows would be committed with no chain entry.
+pub fn put_pending_back(store: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+    match HOOKS.get() {
+        Some(h) => h.put_pending_back(store, members, kept),
+        None => Err("0A000: a transaction that wrote a ledger table needs the enterprise build with feature `ledger`".to_string()),
     }
 }
 

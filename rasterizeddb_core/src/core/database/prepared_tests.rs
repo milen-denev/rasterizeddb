@@ -126,8 +126,11 @@ fn what_is_kept_reads_back_and_a_damaged_file_does_not() {
         savepoints: vec![8, 9],
         changes: Some((u64::MAX, vec![1, 2, 3])),
         statements: Some((vec!["UPDATE t SET n = 'ä'".to_string(), String::new()], vec!["t".to_string()])),
+        ledger: Some(vec![4, 5]),
     };
-    for (tx, kept) in [(7, kept), (8, Kept { savepoints: vec![9], ..Default::default() })] {
+    let rows = Kept { ledger: Some(vec![6]), ..Default::default() };
+    assert!(!rows.is_empty());
+    for (tx, kept) in [(7, kept), (8, Kept { savepoints: vec![9], ..Default::default() }), (9, rows)] {
         kept.write(dir.path(), tx).unwrap();
         assert_eq!(Kept::read(dir.path(), tx).unwrap(), Some(kept));
     }
@@ -159,14 +162,14 @@ fn in_a_child(child: &str) {
 }
 
 #[test]
-fn ledger_rows_are_chained_as_a_transaction_is_prepared() {
+fn ledger_rows_are_chained_as_a_prepared_transaction_commits() {
     if std::env::var(CHILD_ENV).is_err() {
         in_a_child("ledger_child");
     }
 }
 
-/// The child half of the test above. Mutation: `prepare_transaction` leaves
-/// the chain to the commit.
+/// The child half of the test above. Mutation: `commit_prepared` does not put
+/// back what was kept for the chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ledger_child() {
     use crate::core::ledger_hooks::{self, LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
@@ -209,6 +212,19 @@ async fn ledger_child() {
             pending.retain(|tx| !members.iter().any(|(id, _)| id == tx));
             Ok(())
         }
+        fn copy_pending(&self, _: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+            let pending = self.pending.lock().unwrap();
+            Ok(pending.iter().find(|tx| members.contains(&(**tx, true))).map(|tx| tx.to_le_bytes().to_vec()))
+        }
+        fn put_pending_back(&self, _: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+            let tx = TxId::from_le_bytes(kept.try_into().map_err(|_| "not what was kept")?);
+            assert!(members.contains(&(tx, true)));
+            let mut pending = self.pending.lock().unwrap();
+            if !pending.contains(&tx) {
+                pending.push(tx);
+            }
+            Ok(())
+        }
         fn discard(&self, tx: TxId) {
             self.pending.lock().unwrap().retain(|t| *t != tx);
         }
@@ -232,14 +248,18 @@ async fn ledger_child() {
             db.transactions.mark_wrote(tx);
             ledger.pending.lock().unwrap().push(tx);
             db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
-            assert_eq!(std::mem::take(&mut *ledger.chained.lock().unwrap()), [tx]);
             if restart {
                 db = reopened(db, dir.path()).await;
+                // As a new process has it.
+                ledger.pending.lock().unwrap().clear();
             }
+            assert!(ledger.chained.lock().unwrap().is_empty(), "an entry stays for good");
             assert_eq!(db.chained_tx_aborted(tx), Ok(true), "its rows do not count yet");
             db.finish_prepared("g", None, commit, || {}).unwrap();
             assert_eq!(db.chained_tx_aborted(tx), Ok(!commit), "restart {restart}");
-            assert!(ledger.chained.lock().unwrap().is_empty(), "chained once");
+            let chained = std::mem::take(&mut *ledger.chained.lock().unwrap());
+            assert_eq!(chained, if commit { vec![tx] } else { Vec::new() }, "restart {restart}");
+            assert!(ledger.pending.lock().unwrap().is_empty(), "commit {commit}, restart {restart}");
             drop(db);
             crate::core::wal::remove_for(&dir.path().to_string_lossy());
         }

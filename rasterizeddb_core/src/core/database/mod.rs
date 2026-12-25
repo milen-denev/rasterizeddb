@@ -2954,8 +2954,8 @@ impl Database {
     }
 
     /// Whether the rows of transaction `tx`, which this database's ledger
-    /// chain names, do not count: it aborted, or has not ended (one prepared
-    /// in two phases is chained as it is prepared). As recorded on disk: the
+    /// chain names, do not count: it aborted, or has not ended (one whose
+    /// COMMIT PREPARED had no answer is chained already). As recorded on disk: the
     /// chain keeps its entries for good, and once vacuum had let the outcome
     /// be forgotten, which reads as committed, VERIFY LEDGER reported the rows
     /// of a commit a crash had cut off as missing.

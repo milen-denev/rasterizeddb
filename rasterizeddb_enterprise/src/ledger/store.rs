@@ -137,7 +137,7 @@ pub fn entry_hash_of_digest(prev: &Hash, digest: &Hash) -> Hash {
     sha256(&[DOMAIN, prev, digest])
 }
 
-fn encode(seq: u64, txid: u64, time: i64, items: &[Item]) -> Vec<u8> {
+pub(super) fn encode(seq: u64, txid: u64, time: i64, items: &[Item]) -> Vec<u8> {
     let mut p = Vec::with_capacity(28 + items.len() * ITEM_LEN);
     p.extend_from_slice(&seq.to_le_bytes());
     p.extend_from_slice(&txid.to_le_bytes());
@@ -153,7 +153,7 @@ fn encode(seq: u64, txid: u64, time: i64, items: &[Item]) -> Vec<u8> {
     p
 }
 
-fn decode(p: &[u8]) -> Option<(u64, u64, i64, Vec<Item>)> {
+pub(super) fn decode(p: &[u8]) -> Option<(u64, u64, i64, Vec<Item>)> {
     let seq = u64::from_le_bytes(p.get(0..8)?.try_into().ok()?);
     let txid = u64::from_le_bytes(p.get(8..16)?.try_into().ok()?);
     let time = i64::from_le_bytes(p.get(16..24)?.try_into().ok()?);

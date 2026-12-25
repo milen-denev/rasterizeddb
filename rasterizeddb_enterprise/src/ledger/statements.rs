@@ -133,7 +133,8 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 continue;
             }
             // An entry whose transaction aborted after it was written, or is
-            // still prepared: its rows have not committed.
+            // still prepared (its commit had no answer): its rows have not
+            // committed.
             match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
                 Ok(true) => continue,
                 Ok(false) => {}

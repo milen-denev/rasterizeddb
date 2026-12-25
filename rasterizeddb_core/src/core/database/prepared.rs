@@ -20,9 +20,10 @@
 //! one, `rdb_prepared_kept.<id>` ([`Kept`]), synced before the line that
 //! names the transaction and removed after it: the savepoints whose rows are
 //! part of it (an `UPDATE` or `DELETE` of several rows is one), its changes
-//! for a Raft group, and its statements for the replication peers. A server
-//! older than 1.2.10 does not look at that file: after a restart it commits
-//! the rows written outside savepoints alone.
+//! for a Raft group, its statements for the replication peers, and what its
+//! commit adds to the ledger chain. A server older than 1.2.10 does not look
+//! at that file: after a restart it commits the rows written outside
+//! savepoints alone, and ledger rows with no chain entry.
 //!
 //! **An entry the group has** of one whose COMMIT PREPARED had no answer ends it
 //! as the group applies it (`Database::prepared_went_through`): committed,
@@ -95,6 +96,11 @@ struct Kept {
     /// Its statements and their tables, for the replication peers; `None`
     /// when replication was off.
     statements: Option<(Vec<String>, Vec<String>)>,
+    /// What its commit adds to the ledger chain, as the ledger hooks write
+    /// it (`LedgerHooks::copy_pending`); `None` when it wrote no such table,
+    /// and the file then ends before it. Not chained at the PREPARE: an entry
+    /// stays for good, also that of a transaction that is rolled back.
+    ledger: Option<Vec<u8>>,
 }
 
 impl Kept {
@@ -103,7 +109,7 @@ impl Kept {
     }
 
     fn is_empty(&self) -> bool {
-        self.savepoints.is_empty() && self.changes.is_none() && self.statements.is_none()
+        self.savepoints.is_empty() && self.changes.is_none() && self.statements.is_none() && self.ledger.is_none()
     }
 
     /// For `tx`, whose rows an entry of the group's writes in its stead: its
@@ -170,6 +176,9 @@ impl Kept {
                 }
             }
         }
+        if let Some(ledger) = &self.ledger {
+            put(&mut out, ledger);
+        }
         let sum = crc32fast::hash(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
@@ -207,7 +216,8 @@ impl Kept {
             0 => None,
             _ => Some((texts(&mut rest)?, texts(&mut rest)?)),
         };
-        rest.is_empty().then_some(Kept { savepoints, changes, statements })
+        let ledger = if rest.is_empty() { None } else { Some(bytes_of(&mut rest)?.to_vec()) };
+        rest.is_empty().then_some(Kept { savepoints, changes, statements, ledger })
     }
 }
 
@@ -386,16 +396,10 @@ impl Database {
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
-        // Its ledger rows are chained now, not at the COMMIT PREPARED: what to
-        // chain is in memory alone, and after a restart in between the rows
-        // were committed with no entry, which VERIFY LEDGER takes for a write
-        // past the guard. Until the commit, or after a rollback, the entry
-        // counts for nothing (`Database::chained_tx_aborted`).
-        self.ledger_prepare(tx).map_err(|e| e.to_string())?;
         // What only memory holds of it, before the line that will say it is
         // there. All its statements have ended.
         let dir = self.prepared_dir()?;
-        let kept = self.kept_of(tx);
+        let kept = self.kept_of(tx)?;
         let written = if kept.is_empty() { Ok(()) } else { kept.write(&dir, tx) };
         let named = written
             .map_err(|e| format!("58030: the transaction could not be kept for its outcome: {e}"))
@@ -487,7 +491,8 @@ impl Database {
         Ok(())
     }
 
-    fn kept_of(&self, tx: TxId) -> Kept {
+    /// What is kept of `tx`, or why it could not be committed now.
+    fn kept_of(&self, tx: TxId) -> Result<Kept, String> {
         let members = self.members_of(tx);
         #[cfg(feature = "sharding_raft")]
         let changes = {
@@ -505,11 +510,12 @@ impl Database {
         };
         #[cfg(not(feature = "sharding_raft"))]
         let changes = None;
-        Kept {
+        Ok(Kept {
             savepoints: members.iter().filter(|(id, survived)| *survived && *id != tx).map(|(id, _)| *id).collect(),
             changes,
             statements: self.replication.copy_capture(&members),
-        }
+            ledger: crate::core::ledger_hooks::copy_pending(&self.ledger_store(), &members)?,
+        })
     }
 
     /// Before a commit of the prepared `tx`, whose family is `members`, on a
@@ -590,6 +596,9 @@ impl Database {
                  not read what was kept of it, was started since, and took the rows of its savepoints for those of a crash; \
                  ROLLBACK PREPARED ends it"
             ));
+        }
+        if let Some(rows) = kept.as_ref().and_then(|kept| kept.ledger.as_deref()) {
+            crate::core::ledger_hooks::put_pending_back(&self.ledger_store(), &members, rows)?;
         }
         #[cfg(feature = "sharding_raft")]
         {
