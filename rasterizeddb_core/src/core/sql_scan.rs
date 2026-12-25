@@ -1450,8 +1450,66 @@ pub fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     )
 }
 
-/// Index just past the (possibly nested) block comment opening at `start`.
+/// Index just past the (possibly nested) block comment opening at `start`:
+/// the end of the text for one that is never closed.
 pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
+    nested_comment_end(bytes, start).unwrap_or(bytes.len())
+}
+
+/// Where block comments end, for who takes them out of a statement. They
+/// nest, as PostgreSQL's do; one that is not closed so ends at its first
+/// `*/`, as every one did before 1.2.10. Each is judged by the text from it to
+/// the end alone, so a statement and what is left of it after its first words
+/// are cut off read the same.
+#[derive(Default)]
+pub(crate) struct CommentEnds {
+    /// Once a comment was not closed: each later `/*` and `*/` by position,
+    /// with where the comment around it ends (`usize::MAX`: it does not).
+    /// Without it a text full of such comments is read through for each one.
+    closes: Option<Vec<(usize, usize)>>,
+}
+
+impl CommentEnds {
+    /// Index just past the block comment opening at `start`. Asked in the
+    /// order of the text.
+    pub(crate) fn end(&mut self, bytes: &[u8], start: usize) -> usize {
+        let body = (start + 2).min(bytes.len());
+        let nested = match &self.closes {
+            Some(closes) => Self::closing(closes, body),
+            None => {
+                let end = nested_comment_end(bytes, start);
+                if end.is_none() {
+                    self.closes = Some(Self::read(bytes, body));
+                }
+                end
+            }
+        };
+        nested.unwrap_or_else(|| memchr::memmem::find(&bytes[body..], b"*/").map_or(bytes.len(), |p| body + p + 2))
+    }
+
+    /// Where the comment that is open at `from` ends.
+    fn closing(closes: &[(usize, usize)], from: usize) -> Option<usize> {
+        let next = closes.partition_point(|(at, _)| *at < from);
+        closes.get(next).map(|(_, end)| *end).filter(|end| *end != usize::MAX)
+    }
+
+    fn read(bytes: &[u8], from: usize) -> Vec<(usize, usize)> {
+        let mark = |at: &usize| matches!(bytes.get(*at..*at + 2), Some(b"/*" | b"*/"));
+        let mut closes: Vec<(usize, usize)> = (from..bytes.len()).filter(mark).map(|at| (at, usize::MAX)).collect();
+        // From the last on: each needs only those after it.
+        for k in (0..closes.len()).rev() {
+            let at = closes[k].0;
+            let end = match bytes[at] {
+                b'*' => Some(at + 2),
+                _ => Self::closing(&closes, at + 2).and_then(|inner| Self::closing(&closes, inner)),
+            };
+            closes[k].1 = end.unwrap_or(usize::MAX);
+        }
+        closes
+    }
+}
+
+fn nested_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = start + 2;
     while i < bytes.len() && depth > 0 {
@@ -1465,7 +1523,7 @@ pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
             i += 1;
         }
     }
-    i
+    (depth == 0).then_some(i)
 }
 
 /// If a quoted run — string, escape string, dollar-quoted string or quoted
@@ -1987,11 +2045,11 @@ pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
 /// comments skipped. What a check that reads a statement's first words
 /// must look at: a script's statement often begins with a note.
 ///
-/// A block comment ends at its first `*/`, as the parser and
-/// `strip_sql_comments` end it: read as nested, `/* /* */ DROP TABLE t` had
-/// no first word for a check, and was run.
+/// A block comment ends where the parser and `strip_sql_comments` end it
+/// ([`CommentEnds`]).
 pub fn after_leading_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
+    let mut comments = CommentEnds::default();
     let mut i = 0;
     loop {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1999,7 +2057,7 @@ pub fn after_leading_comments(sql: &str) -> &str {
         }
         let end = match (bytes.get(i), bytes.get(i + 1)) {
             (Some(b'-'), Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
-            (Some(b'/'), Some(b'*')) => memchr::memmem::find(&bytes[i + 2..], b"*/").map(|p| i + p + 4),
+            (Some(b'/'), Some(b'*')) => Some(comments.end(bytes, i)),
             _ => return &sql[i..],
         };
         i = end.unwrap_or(bytes.len());
@@ -6150,12 +6208,13 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 mod tests {
     /// Found wherever it is, whichever of its bytes leads the search, and
     /// never read past either end of the text.
-    /// A check reads the first words where the parser reads them: a comment
-    /// ends at its first `*/`, whatever opened inside it.
+    /// A check reads the first words where the parser reads them: comments
+    /// nest, and one not closed so ends at its first `*/`.
     #[test]
     fn leading_comments_end_as_the_parser_ends_them() {
         for (sql, rest) in [
             ("/* /* */ DROP TABLE t", "DROP TABLE t"),
+            ("/* a /* b */ c */ DROP TABLE t", "DROP TABLE t"),
             ("-- note\n  /* a */SELECT 1", "SELECT 1"),
             ("/**/x", "x"),
             ("/*/ */x", "x"),
@@ -6167,6 +6226,41 @@ mod tests {
         ] {
             assert_eq!(super::after_leading_comments(sql), rest, "{sql}");
         }
+    }
+
+    /// The ends worked out after an unclosed comment are those a reading of
+    /// each comment by itself finds.
+    #[test]
+    fn a_comment_ends_the_same_whatever_stood_before_it() {
+        let mut seed = 7u32;
+        for round in 0..3000 {
+            let text: Vec<u8> = (0..round % 40)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    b"/*x"[(seed >> 16) as usize % 3]
+                })
+                .collect();
+            let mut comments = super::CommentEnds::default();
+            let mut i = 0;
+            while i < text.len() {
+                if text[i..].starts_with(b"/*") {
+                    let end = comments.end(&text, i);
+                    let alone = super::CommentEnds::default().end(&text, i);
+                    assert_eq!(end, alone, "{} at {i}", String::from_utf8_lossy(&text));
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Read once, not once for each.
+        let many = b"/*/**/".repeat(100_000);
+        let mut comments = super::CommentEnds::default();
+        let mut i = 0;
+        while i < many.len() {
+            i = comments.end(&many, i);
+        }
+        assert_eq!(i, many.len());
     }
 
     #[test]

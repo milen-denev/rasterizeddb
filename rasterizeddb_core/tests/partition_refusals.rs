@@ -150,9 +150,6 @@ async fn partitioning_syntax_is_refused_and_writes_no_catalogue_row_body() {
              FOR VALUES WITH (MODULUS 4, REMAINDER 1)",
         ),
         // Block comments nest, so the `(` is comment and the trailer is not.
-        // `strip_sql_comments` ends a comment at its first `*/`, so what
-        // reaches the parser has a stray `(` and is a syntax error instead;
-        // either refusal will do, as long as nothing is created.
         (
             "pt_nested_comment",
             "CREATE TABLE pt_nested_comment (k INT NOT NULL) /* x /* y */ ( */ \

@@ -16693,6 +16693,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut comments = crate::core::sql_scan::CommentEnds::default();
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -16719,13 +16720,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = comments.end(bytes, i),
             b';' => {
                 out.push(query[start..i].to_string());
                 i += 1;

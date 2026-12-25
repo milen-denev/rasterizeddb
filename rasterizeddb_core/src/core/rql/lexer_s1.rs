@@ -457,7 +457,8 @@ fn normalize_table_name(raw: &str) -> String {
 /// Removes `--` line comments and `/* … */` block comments.
 ///
 /// Text inside a string literal or a quoted identifier is data, so a `--` there
-/// is left alone.
+/// is left alone. Block comments nest, as PostgreSQL's do
+/// (`sql_scan::CommentEnds`).
 pub fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
     // Only a `--` or a `/*` starts what this removes, so text holding neither,
@@ -483,6 +484,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(sql.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut comments = crate::core::sql_scan::CommentEnds::default();
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -508,11 +510,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            i = comments.end(bytes, i);
             // A block comment separates tokens, exactly as whitespace would.
             out.push(b' ');
             continue;
@@ -925,6 +923,10 @@ mod strip_comment_tests {
             "SELECT 1 \nFROM t"
         );
         assert_eq!(strip_sql_comments("SELECT /* mid */ 1"), "SELECT   1");
+        // One inside another, and one that is not closed so.
+        assert_eq!(strip_sql_comments("SELECT /* a /* b */ c */ 1 /* d */"), "SELECT   1  ");
+        assert_eq!(strip_sql_comments("/* a /* b */ SELECT 1 /* c */"), "  SELECT 1  ");
+        assert_eq!(strip_sql_comments("SELECT 1 /* open"), "SELECT 1  ");
         // A `--` inside a literal is data, not a comment.
         assert_eq!(
             strip_sql_comments("SELECT '-- not a comment'"),
