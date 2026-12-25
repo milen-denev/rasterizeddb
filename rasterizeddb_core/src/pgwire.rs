@@ -17207,6 +17207,9 @@ where
                 fail_statement(state, stream, "0A000", message).await
             }
             Ok(mut statement) => {
+                if let Some((code, message)) = copy::executed_refusal(state, &statement) {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
                     && let Err((code, message)) =
                         declared_partition_statements::copy_of_parent(database, state, &mut statement).await

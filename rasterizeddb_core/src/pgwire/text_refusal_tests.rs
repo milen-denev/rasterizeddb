@@ -143,6 +143,8 @@ async fn a_copy_of_what_gives_no_rows_is_not_run() {
             ("UPDATE t SET v = 0", "0A000"),
             ("INSERT INTO t VALUES (9, 9)", "0A000"),
             ("WITH a AS (SELECT 1) DELETE FROM t", "0A000"),
+            ("WITH\"a\" AS (SELECT 1) DELETE FROM t", "0A000"),
+            ("(WITH a AS (SELECT 1) DELETE FROM t)", "0A000"),
             ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", "0A000"),
             ("SELECT * INTO n FROM t", "0A000"),
             ("TRUNCATE t", "42601"),
@@ -153,7 +155,11 @@ async fn a_copy_of_what_gives_no_rows_is_not_run() {
             refused(&db, &mut s, &format!("COPY ({query}) TO STDOUT"), code).await;
         }
         assert!(!db.has_table("n"));
-        ok(&db, &mut s, "COPY (DELETE FROM t WHERE id = 1 RETURNING id) TO STDOUT").await;
+        ok(&db, &mut s, "PREPARE away AS DELETE FROM t").await;
+        refused(&db, &mut s, "COPY (EXECUTE away) TO STDOUT", "0A000").await;
+        ok(&db, &mut s, "PREPARE seen AS SELECT 1").await;
+        ok(&db, &mut s, "COPY (EXECUTE seen) TO STDOUT").await;
+        ok(&db, &mut s, "COPY (DELETE FROM t WHERE id = 1 RETURNING*) TO STDOUT").await;
         ok(&db, &mut s, "COPY (WITH a AS (DELETE FROM t WHERE id = 2 RETURNING id) SELECT * FROM a) TO STDOUT").await;
         for query in ["SELECT 1", "(SELECT 1)", "VALUES (1)", "TABLE t", "WITH a AS (SELECT 1 AS b) SELECT b FROM a"] {
             ok(&db, &mut s, &format!("COPY ({query}) TO STDOUT")).await;
@@ -170,6 +176,10 @@ async fn a_with_changes_rows_at_the_top_level_alone() {
         for sql in [
             format!("SELECT * FROM ({away}) x"),
             format!("SELECT * FROM s WHERE id IN ({away})"),
+            "SELECT * FROM (WITH\"d\" AS (DELETE FROM t RETURNING *) SELECT * FROM d) x".to_string(),
+            "SELECT * FROM (WITH RECURSIVE a (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM a WHERE x < 3) SEARCH DEPTH FIRST BY x SET o, \
+             d AS (DELETE FROM t RETURNING id) SELECT * FROM a) x"
+                .to_string(),
             format!("EXPLAIN ANALYZE SELECT * FROM ({away}) x"),
             format!("WITH a AS ({away}) SELECT * FROM a"),
             format!("DO $$ BEGIN PERFORM * FROM ({away}) x; END $$"),

@@ -240,34 +240,59 @@ pub(crate) fn parse_copy(sql: &str) -> Option<Result<Copy, Refusal>> {
 
 /// PostgreSQL's refusal of a `COPY (…)` of a statement that gives no rows,
 /// told before it is run: `COPY (DELETE FROM t) TO STDOUT` said so when the
-/// rows were gone. `SHOW`, `EXPLAIN` and `KV`, which PostgreSQL refuses, are
-/// answered here.
+/// rows were gone. `SHOW`, `EXPLAIN` and the engine's own statements, which
+/// PostgreSQL refuses, are answered here.
 fn gives_rows(query: &str) -> Result<(), Refusal> {
-    use crate::core::rql::join::find_keyword;
     use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
-    if let Ok(Some((_, rest))) = crate::core::rql::cte::split_with(query) {
-        return gives_rows(&rest);
-    }
     let (toks, spans) = tokens_spanned(query);
-    let at = toks.iter().position(|t| *t != Tok::Punct('(')).unwrap_or(toks.len());
+    // The statement's own verb, past its parentheses and its `WITH`.
+    let (mut at, mut bare) = (0usize, true);
+    loop {
+        match toks.get(at) {
+            Some(Tok::Punct('(')) => (at, bare) = (at + 1, false),
+            Some(t) if is_kw(t, "WITH") => match crate::core::rql::cte::bodies_of(&toks, at) {
+                Some((_, rest)) => at = rest,
+                None => break,
+            },
+            _ => break,
+        }
+    }
     let Some(word) = toks.get(at) else {
         return Err(refuse("42601", "syntax error at or near \")\""));
     };
     let is = |words: &[&str]| words.iter().any(|w| is_kw(word, w));
+    // By tokens: `RETURNING*` and `RETURNING"id"` are the word too.
+    let has = |clause: &str| {
+        let mut depth = 0usize;
+        bare && toks[at..].iter().any(|t| {
+            match t {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && is_kw(t, clause)
+        })
+    };
     if is(&["INSERT", "UPDATE", "DELETE", "MERGE"]) {
-        return match find_keyword(query, "RETURNING", 0) {
-            Some(_) => Ok(()),
-            None => Err(refuse("0A000", "COPY query must have a RETURNING clause")),
+        return match has("RETURNING") {
+            true => Ok(()),
+            false => Err(refuse("0A000", "COPY query must have a RETURNING clause")),
         };
     }
-    if at == 0 && is(&["SELECT"]) && find_keyword(query, "INTO", 0).is_some() {
+    if is(&["SELECT"]) && has("INTO") {
         return Err(refuse("0A000", "COPY (SELECT INTO) is not supported"));
     }
     // (A `WITH` left here is one that is refused as it is run.)
-    if is(&["SELECT", "VALUES", "TABLE", "WITH", "SHOW", "EXPLAIN", "KV"]) {
+    if is(&["SELECT", "VALUES", "TABLE", "WITH", "SHOW", "EXPLAIN", "KV", "BROKER", "DESCRIBE", "DESC", "VERIFY", "EXECUTE"]) {
         return Ok(());
     }
     Err(refuse("42601", format!("syntax error at or near \"{}\"", &query[spans[at].clone()])))
+}
+
+/// [`gives_rows`] of the statement a `COPY (EXECUTE p)` runs.
+pub(super) fn executed_refusal(state: &SessionState, copy: &Copy) -> Option<Refusal> {
+    let name = super::sql_prepare::executed(copy.query.as_deref()?)?;
+    gives_rows(&state.sql_prepared.get(&name)?.body).err()
 }
 
 fn parse(sql: &str) -> Result<Copy, Refusal> {
