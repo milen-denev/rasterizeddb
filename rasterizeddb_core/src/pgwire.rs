@@ -16920,7 +16920,11 @@ where
     }
     // Their constraints, by the names stored.
     let temp_constraints_named;
-    let stmt = match if resolved { None } else { temp_tables::with_constraints(database, &state.temp_tables, stmt) } {
+    let named = match resolved {
+        true => None,
+        false => Box::pin(temp_tables::with_constraints(database, &state.temp_tables, state.current_tx(), stmt)).await,
+    };
+    let stmt = match named {
         Some(text) => {
             temp_constraints_named = text;
             temp_constraints_named.as_str()

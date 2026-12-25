@@ -827,8 +827,13 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
 /// `sql`, an `ALTER TABLE` of a temporary table by its real name, with each
 /// constraint it names by the name the catalogue shows written as the one it
 /// is stored under: one the client gave none is called after the real name.
-pub(super) fn with_constraints(database: &Database, temps: &[TempTable], sql: &str) -> Option<String> {
-    use crate::core::rql::{catalog_model, own_temporaries, views::quote_ident};
+pub(super) async fn with_constraints(
+    database: &Arc<Database>,
+    temps: &[TempTable],
+    tx: Option<crate::core::mvcc::TxId>,
+    sql: &str,
+) -> Option<String> {
+    use crate::core::rql::{catalog_model, own_temporaries, unenforced, views::quote_ident};
     if temps.is_empty() || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"constraint") {
         return None;
     }
@@ -842,6 +847,9 @@ pub(super) fn with_constraints(database: &Database, temps: &[TempTable], sql: &s
     let (table, _, _) = lock_set::relation_span_at(&toks, at)?;
     let temp = temps.iter().find(|t| t.real == table && !t.view)?;
     let (_, _, constraints) = catalog_model::table_parts(database, &temp.real)?;
+    let mut constraints: Vec<String> = constraints.into_iter().map(|c| c.name).collect();
+    // (One that is not enforced is kept beside the table.)
+    constraints.extend(Box::pin(unenforced::of_table(database, &temp.real, tx)).await.into_iter().map(|kept| kept.name));
     let mut edits = Vec::new();
     for i in at + 1..toks.len() {
         if !kw(i, "CONSTRAINT") || !["DROP", "RENAME", "ALTER", "VALIDATE"].iter().any(|w| kw(i - 1, w)) {
@@ -850,11 +858,11 @@ pub(super) fn with_constraints(database: &Database, temps: &[TempTable], sql: &s
         let named = if kw(i + 1, "IF") && kw(i + 2, "EXISTS") { i + 3 } else { i + 1 };
         let Some(Tok::Word { text, quoted }) = toks.get(named) else { continue };
         let written = lock_set::word_text(text, *quoted);
-        if constraints.iter().any(|c| c.name == written) {
+        if constraints.iter().any(|c| *c == written) {
             continue;
         }
-        if let Some(meant) = constraints.iter().find(|c| own_temporaries::as_written(&c.name, &temp.name, &temp.real) == written) {
-            edits.push((spans[named].clone(), quote_ident(&meant.name)));
+        if let Some(meant) = constraints.iter().find(|c| own_temporaries::as_written(c, &temp.name, &temp.real) == written) {
+            edits.push((spans[named].clone(), quote_ident(meant)));
         }
     }
     written_with(sql, edits)
