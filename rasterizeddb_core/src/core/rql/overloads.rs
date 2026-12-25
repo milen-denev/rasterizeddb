@@ -718,11 +718,29 @@ fn sources_of(text: &str, call: &std::ops::Range<usize>, value: &std::ops::Range
             at => crate::core::sql_scan::matching_close(text, at - 1).unwrap_or(text.len()),
         };
         let (query, own) = (&text[start..end], call.start - start);
-        let mut select = None;
+        let mut select: Option<usize> = None;
         while let Some(at) = find_keyword(query, "SELECT", select.map_or(0, |at| at + "SELECT".len())).filter(|at| *at < own) {
             select = Some(at);
         }
-        let Some(select) = select else { continue };
+        // (In a join's condition: without the call, whose type is asked.)
+        let without_it = |list: std::ops::Range<usize>| format!("{}NULL{}", &query[list.start..own], query.get(own + call.len()..list.end).unwrap_or_default());
+        let Some(select) = select else {
+            // What an `UPDATE` or a `DELETE` is joined to stands beside its target.
+            let from = if start == 0 { with } else { 0 };
+            let end = find_keyword(query, "RETURNING", from).unwrap_or(query.len());
+            let written = crate::core::rql::policies::write_target(&query[from..end]);
+            let Some((target, joined)) = written.and_then(|w| Some((w.text, w.joined?))) else { continue };
+            let at = joined.as_ptr() as usize - query.as_ptr() as usize;
+            let list = at..at + joined.len();
+            let sources = match list.contains(&own) {
+                true if in_a_query => break,
+                true => without_it(list),
+                false => joined.to_string(),
+            };
+            let sources = sources.trim_end().trim_end_matches(';');
+            out.push((text[..with].to_string(), format!(" FROM {target}, {sources}")));
+            continue;
+        };
         let inner = std::mem::replace(&mut in_a_query, true);
         const BRANCH: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
         let Some(list) = find_keyword(query, "FROM", select).filter(|at| first(query, &BRANCH, select).is_none_or(|b| b > *at)) else {
@@ -734,8 +752,7 @@ fn sources_of(text: &str, call: &std::ops::Range<usize>, value: &std::ops::Range
         let sources = match (list..ended).contains(&own) {
             // (A query of the list reads its fellows only when it says so.)
             true if inner => break,
-            // In a join's condition: without the call, whose type is asked.
-            true => format!("{}NULL{}", &query[list..own], query.get(own + call.len()..ended).unwrap_or_default()),
+            true => without_it(list..ended),
             false => query[list..ended].to_string(),
         };
         let sources = sources.trim_end().trim_end_matches(';');
@@ -887,6 +904,11 @@ mod tests {
         assert_eq!(of("SELECT a FROM (SELECT f(x) FROM r) q"), from(&[" FROM  r"]));
         assert_eq!(of("SELECT f(x) UNION SELECT a FROM r"), from(&[]));
         assert_eq!(of("WITH c AS (SELECT 1 AS x) SELECT f(x) FROM c"), [("WITH c AS (SELECT 1 AS x) ".to_string(), " FROM  c".to_string())]);
+        assert_eq!(of("UPDATE t SET a = f(x) FROM (SELECT 1 AS x) q WHERE b = x RETURNING a"), from(&[" FROM t, (SELECT 1 AS x) q"]));
+        assert_eq!(of("DELETE FROM ONLY t AS r USING q WHERE f(x) = 1;"), from(&[" FROM t AS r, q"]));
+        assert_eq!(of("UPDATE t SET a = 1 FROM r JOIN q ON f(x) = r.a"), from(&[" FROM t, r JOIN q ON NULL = r.a"]));
+        assert_eq!(of("UPDATE t SET a = f(x) WHERE b = 1"), from(&[]));
+        assert_eq!(of("WITH q AS (SELECT 1 AS x) UPDATE t SET a = f(x) FROM q"), [("WITH q AS (SELECT 1 AS x) ".to_string(), " FROM t, q".to_string())]);
         assert_eq!(sources_of("SELECT f(NULL) FROM q", &(7..14), &(9..13)), from(&[]));
     }
 

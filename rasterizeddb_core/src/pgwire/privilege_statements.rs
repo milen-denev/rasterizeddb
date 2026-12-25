@@ -1685,7 +1685,9 @@ async fn index_refusal(
         Err(e) => return Some(privileges::unreadable("index", &e)),
     };
     let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
-    for index in indexes.iter().filter(|index| index.table == table) {
+    // They are kept under the table's own name, whatever its spelling here.
+    let kept_as = database.schema_view(table).map(|view| view.schema().name.clone());
+    for index in indexes.iter().filter(|index| index.table == table || Some(&index.table) == kept_as.as_ref()) {
         let text = format!("({}) ({})", index.items, index.predicate.as_deref().unwrap_or(""));
         if assigned.as_ref().is_some_and(|assigned| !names_one_of(&text, assigned)) {
             continue;
@@ -1710,7 +1712,9 @@ fn finds_no_row(rest: &str) -> bool {
 /// `stmt`, an `UPDATE` of one table, as one of no row where it finds none and
 /// would be refused for a function its rows are judged or computed by:
 /// PostgreSQL asks for EXECUTE as the first of them is written. The refusal
-/// stands where the rows cannot be looked for (`FROM`, no right to read).
+/// stands where the rows cannot be looked for (`FROM`, no right to read), and
+/// under row-level security, whose policies may show a read fewer rows than an
+/// `UPDATE` finds.
 pub(super) async fn update_of_no_row(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Option<String>> {
     use crate::core::rql::join::find_keyword;
     use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
@@ -1732,6 +1736,9 @@ pub(super) async fn update_of_no_row(database: &Arc<Database>, state: &mut Sessi
     if expression_refusal(database, &rows, me, &target.name, "UPDATE", rest).is_none()
         && Box::pin(index_refusal(database, &rows, me, tx, &target.name, "UPDATE", rest)).await.is_none()
     {
+        return Ok(None);
+    }
+    if Box::pin(crate::core::rql::policies::governed(database, &rows, &target.name, tx)).await {
         return Ok(None);
     }
     let end = find_keyword(rest, "RETURNING", set).unwrap_or_else(|| rest.trim_end().trim_end_matches(';').len());
