@@ -2731,3 +2731,24 @@ async fn an_arguments_query_is_read_by_who_makes_the_call() {
     assert_eq!(first_cell(&db, &mut s, "SELECT value_0()").await.as_deref(), Some("k"));
     refused(&db, &mut s, "SELECT lent(1, (SELECT v FROM kept_t LIMIT 1))").await;
 }
+
+/// A call written in a string of a function's body is a part of the string,
+/// however the string is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_in_a_body_is_left_as_it_is() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("maker"));
+    for (name, body) in [
+        ("part", "SELECT ' || 1 || '"),
+        ("escaped", "SELECT E'\\' || part() || \\''"),
+        ("noted", "SELECT /* ' */ ' part() '"),
+    ] {
+        let body = body.replace('\'', "''");
+        ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS text LANGUAGE sql SECURITY DEFINER AS '{body}'")).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT escaped()").await.as_deref(), Some("' || part() || '"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT noted()").await.as_deref(), Some(" part() "));
+}

@@ -420,6 +420,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         strict,
         volatility,
     };
+    types_are_whole(&routine)?;
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
 
@@ -1142,6 +1143,24 @@ fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
     out
 }
 
+/// `body` with its strings in the standard form and no comments, as the text
+/// of a statement is before its calls are looked for: what is put in it, and
+/// what it calls, is found where it is read.
+fn plain_body(body: &str) -> Result<String, Refusal> {
+    let text = crate::core::sql_scan::normalize_string_literals(body).map_err(|e| ("22025", e))?;
+    Ok(crate::core::rql::lexer_s1::strip_sql_comments(&text).trim().trim_end_matches(';').trim().to_string())
+}
+
+/// Refuses a routine whose types are not each one whole piece of text, which
+/// stays where a cast is written with it.
+fn types_are_whole(routine: &Routine) -> Result<(), Refusal> {
+    let mut types = routine.arg_types.iter().chain([&routine.return_type]);
+    match types.any(|ty| crate::core::rql::lock_set::unclosed(ty, true).is_some()) {
+        true => Err(("42601", format!("syntax error in a type of {} {}", routine.kind.noun(), routine.name))),
+        false => Ok(()),
+    }
+}
+
 /// What a call of `routine` with `args` is written as in a statement.
 fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {
@@ -1153,12 +1172,14 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     if routine.language == crate::core::js::LANGUAGE {
         return js_call_text(routine, args, in_from, alias, from);
     }
+    // What is put in stays inside the parentheses written around it.
+    types_are_whole(routine)?;
     let body = match routine.language.as_str() {
-        "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
+        "sql" => plain_body(&routine.body)?,
         _ => match plpgsql_return_expression(&routine.body)
             .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
         {
-            Some(expression) => format!("SELECT {expression}"),
+            Some(expression) => plain_body(&format!("SELECT {expression}"))?,
             None if routine.return_type == "trigger" => {
                 return Err((
                     "0A000",
@@ -1224,11 +1245,11 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
 /// reads. `None` for one no call can put in, or that holds no query.
 pub(crate) fn query_put_in(routine: &Routine) -> Option<String> {
     let body = match routine.language.as_str() {
-        "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
+        "sql" => plain_body(&routine.body).ok()?,
         "plpgsql" => {
             let expression = plpgsql_return_expression(&routine.body)
                 .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))?;
-            format!("SELECT {expression}")
+            plain_body(&format!("SELECT {expression}")).ok()?
         }
         _ => return None,
     };
@@ -1570,6 +1591,19 @@ mod tests {
         assert_eq!(query_put_in(&r).as_deref(), Some("SELECT (SELECT max(id) FROM t)"));
         let r = create("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 1; RETURN NEW; END $$");
         assert_eq!(query_put_in(&r), None);
+    }
+
+    #[test]
+    fn a_body_is_put_in_with_standard_strings_and_no_comments() {
+        let r = create("CREATE FUNCTION g(a text) RETURNS text LANGUAGE sql AS 'SELECT E''\\'' a'' || a /* '' a */ || $q$ a $q$; -- a'");
+        let body = |a: &str| format!("''' a' || CAST(({a}) AS text)   || ' a '");
+        assert_eq!(call_text(&r, &["x.b".into()], false, "", &FromCall::default()).unwrap(), format!("CAST(({}) AS text)", body("x.b")));
+        assert_eq!(query_put_in(&r), Some(format!("SELECT {}", body("NULL"))));
+        // A type is one whole piece of text.
+        let mut r = create("CREATE FUNCTION g() RETURNS numeric(10, 2) LANGUAGE sql AS 'SELECT 1'");
+        assert!(call_text(&r, &[], false, "", &FromCall::default()).is_ok());
+        r.return_type = "text) || (text".to_string();
+        assert_eq!(call_text(&r, &[], false, "", &FromCall::default()).unwrap_err().0, "42601");
     }
 
     #[test]

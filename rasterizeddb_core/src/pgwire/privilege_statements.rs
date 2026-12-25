@@ -3266,7 +3266,7 @@ fn body_refusal<'a>(
         }
         let (text, unread) = match rewrite_statement_text(database, &plain).map(std::borrow::Cow::into_owned) {
             Ok(text) => (text, None),
-            Err(refusal) => (plain, Some(refusal)),
+            Err(refusal) => (plain.clone(), Some(refusal)),
         };
         if let Some(reader) = reader {
             let mut refusal = reads_refusal(database, rows, tx, reader, &text, unread.as_ref(), walk).await;
@@ -3289,6 +3289,12 @@ fn body_refusal<'a>(
             }
         } else if let Some(refusal) = views_refusal(database, rows, tx, &text, None, walk).await {
             return Some(refusal);
+        }
+        // Its calls are put in before those rewrites, and what they leave of
+        // it is read for calls again.
+        let refusal = called_refusal(database, rows, tx, &plain, reader, lenders, walk).await;
+        if refusal.is_some() || text == plain {
+            return refusal;
         }
         called_refusal(database, rows, tx, &text, reader, lenders, walk).await
     })
