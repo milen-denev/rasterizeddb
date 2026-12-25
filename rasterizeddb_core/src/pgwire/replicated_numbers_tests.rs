@@ -32,7 +32,14 @@ async fn node(node_id: u64, bound: (std::net::TcpListener, u16), peer: (&str, u1
 async fn pair() -> [Arc<Database>; 2] {
     let (one, two) = (listener(), listener());
     let (port_one, port_two) = (one.1, two.1);
-    [node(1, one, ("two", port_two)).await, node(2, two, ("one", port_one)).await]
+    let nodes = [node(1, one, ("two", port_two)).await, node(2, two, ("one", port_one)).await];
+    // What 1.2.9 has not is refused until each has said that it has it.
+    let end = Instant::now() + Duration::from_secs(60);
+    while let Some(why) = nodes.iter().find_map(|node| node.replication.peers_know_1_2_10().err()) {
+        assert!(Instant::now() < end, "{why}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    nodes
 }
 
 /// Runs `sql` on the first of `nodes`, waits for the second, and gives the
@@ -235,7 +242,9 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
     let nodes = pair().await;
     let mut s = session(&nodes[0]);
     ok(&nodes[0], &mut s, "CREATE TABLE r (id INT)").await;
-    ok(&nodes[0], &mut s, "CREATE TEMP TABLE tt (id INT)").await;
+    ok(&nodes[0], &mut s, "CREATE TABLE emptied (id INT)").await;
+    ok(&nodes[0], &mut s, "CREATE TEMP TABLE tt (id INT PRIMARY KEY)").await;
+    ok(&nodes[0], &mut s, "CREATE INDEX ti ON tt (id)").await;
     ok(&nodes[0], &mut s, "INSERT INTO tt VALUES (1), (2)").await;
     let [_, there] = after(&nodes, "m1", &[], "SELECT 1").await;
     assert_eq!(there, "1");
@@ -250,12 +259,27 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
         "INSERT INTO r SELECT id FROM tt",
         "UPDATE r SET id = id + 1 WHERE id IN (SELECT id FROM tt WHERE id > 1)",
         "ALTER TABLE tt ADD COLUMN a INT",
+        "CREATE INDEX tj ON tt (a)",
+        "ALTER INDEX tj RENAME TO tk",
+        "DROP INDEX ti",
+        "CREATE TEMP TABLE kid (id INT REFERENCES tt (id))",
+        "INSERT INTO kid VALUES (1)",
+        "DROP TABLE kid",
+        "CREATE TEMP TABLE tree (id INT PRIMARY KEY, up INT REFERENCES tree (id))",
+        "INSERT INTO tree VALUES (1, NULL), (2, 1)",
+        "TRUNCATE tree",
         "TRUNCATE tt",
+        "INSERT INTO emptied VALUES (1)",
+        "TRUNCATE tt, emptied",
+        "INSERT INTO emptied VALUES (7)",
         "DROP TABLE tt",
     ] {
         ok(&nodes[0], &mut s, sql).await;
     }
     let [here, there] = after(&nodes, "m2", &[], "SELECT string_agg(id::text, ',' ORDER BY id) FROM r").await;
     assert_eq!(here, "1,14");
+    assert_eq!(there, here);
+    let [here, there] = after(&nodes, "m3", &[], "SELECT string_agg(id::text, ',' ORDER BY id) FROM emptied").await;
+    assert_eq!(here, "7");
     assert_eq!(there, here);
 }
