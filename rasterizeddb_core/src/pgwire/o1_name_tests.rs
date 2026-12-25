@@ -173,6 +173,49 @@ async fn a_call_of_the_only_function_stays_with_it() {
     .await;
 }
 
+/// A directory in which a call is kept by its signature is not opened by an
+/// older release, which has no function of that name; one with functions told
+/// apart by their number of arguments alone stays one that it opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_kept_by_its_signature_marks_the_directory() {
+    use super::{feature_round_tests::ok, owner_tests::session};
+    use crate::core::database::{Database, incompat};
+    crate::replication::test_support::init_globals();
+    for (n, kept) in [
+        "create view nv as select nf(a) from nt",
+        "create policy np on nt using (nf(a) = 'int')",
+        "alter table nt add constraint nc check (nf(a) = 'int')",
+        "create unique index ni on nt ((nf(a)))",
+        "create view nw as select ng(a) from nt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rclite::Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "calls").await);
+        let marked = || incompat::flags(dir.path()).unwrap().iter().any(|f| f == incompat::NAMED_CALLS_V1);
+        let mut s = session(&db);
+        ok(&db, &mut s, "create table nt(a int)").await;
+        ok(&db, &mut s, "create function nf(int) returns text language sql immutable as $$select 'int'$$").await;
+        ok(&db, &mut s, "create function ng(int) returns text language sql immutable as $$select 'int'$$").await;
+        ok(&db, &mut s, "create view plain as select nf(1)").await;
+        ok(&db, &mut s, "alter table nt add constraint np check (ng(a) = 'int')").await;
+        assert!(!marked(), "{kept}");
+        if n < 4 {
+            ok(&db, &mut s, "drop view plain").await;
+            ok(&db, &mut s, "create function nf(text) returns text language sql immutable as $$select 'text'$$").await;
+            assert!(!marked(), "{kept}");
+        }
+        ok(&db, &mut s, kept).await;
+        if n == 4 {
+            assert!(!marked());
+            // Kept by its name alone until now.
+            ok(&db, &mut s, "create function ng(text) returns text language sql immutable as $$select 'text'$$").await;
+        }
+        assert!(marked(), "{kept}");
+    }
+}
+
 /// GRANT, REVOKE and COMMENT name one function of several by its types, and a
 /// write asks for the right to the one that is called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

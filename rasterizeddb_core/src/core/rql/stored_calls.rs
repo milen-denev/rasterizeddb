@@ -592,6 +592,7 @@ pub(crate) async fn declared(database: &Arc<Database>, text: &str, columns: &Col
     let known = Known::of(database, loaded);
     let kept = pinned(database, &known.routines, text, columns, tx).await?.unwrap_or_else(|| text.to_string());
     let resolved = put_in(&known.routines, &kept)?;
+    database.may_keep_calls(&kept)?;
     Ok(resolved.map(|resolved| (kept, resolved)))
 }
 

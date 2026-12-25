@@ -1141,6 +1141,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
     if is_temporary(&view.name) {
         return database.views.temporary.store(database, view, tx);
     }
+    database.may_keep_calls(&view.definition)?;
     if !database.has_table(VIEW_TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
         // block holds nothing.

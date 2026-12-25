@@ -2802,6 +2802,9 @@ Refused by name rather than run in part:
   name are made later, and `DROP FUNCTION` knows which one that is. Refused
   (0A000): a second function that takes just the arguments a kept call gives
   the first one, whose other parameters have defaults.
+  A server older than 1.2.10 does not open a data directory in which such a
+  call was told by the types of its arguments, and a Raft group takes one
+  once every member runs 1.2.10.
 - **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
   and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
   1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:

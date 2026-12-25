@@ -21,7 +21,7 @@ use crate::core::rql::catalog_model;
 use rclite::Arc;
 
 /// Between a function's own name and what tells the one that is called.
-const OF: &str = "__rdb_of_";
+pub(crate) const OF: &str = "__rdb_of_";
 
 /// The type of an argument that has none yet: a literal, `NULL`.
 pub(super) const UNKNOWN: &str = "unknown";
