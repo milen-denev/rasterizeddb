@@ -18417,12 +18417,20 @@ where
                 // commit, so no session's root flush can carry the outcome to
                 // disk ahead of them: `Database::commit_written_transaction`.
                 // And before that, the ids of sequences they hold.
-                if crate::core::rql::sequence_catalog::has_taken_uncovered(database.id)
-                    && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(database)).await
+                if crate::core::rql::sequence_catalog::has_taken_uncovered(database, tx)
+                    && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(database, tx)).await
                 {
                     database.abort_transaction(tx);
                     flush_outcomes(database);
-                    return Err(io::Error::other(e));
+                    // (Its client is gone.)
+                    result?;
+                    // In the place of its completion, as after a failed
+                    // `sequence_catalog::flush`: the client may try again.
+                    if INTERNAL_RUN.try_with(|_| ()).is_err() {
+                        let _ = crate::core::cancel::STATEMENT_CANCEL
+                            .try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
+                    }
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
                 let family = match database.commit_written_transaction(tx) {
                     Ok(family) => family,

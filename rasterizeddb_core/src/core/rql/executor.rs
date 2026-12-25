@@ -36252,8 +36252,8 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
 
     // The ids of sequences in its rows, before a crash could keep the rows and
     // forget that they were given.
-    if crate::core::rql::sequence_catalog::has_taken_uncovered(database.id)
-        && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(&database)).await
+    if crate::core::rql::sequence_catalog::has_taken_uncovered(&database, tx)
+        && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(&database, tx)).await
     {
         crate::core::mvcc::owner::outlive(tx);
         database.abort_transaction(tx);
@@ -38968,6 +38968,14 @@ async fn execute_with_need_inner(
                 }
             };
             let query = generated_rewrite.as_ref().unwrap_or(query);
+            // As where the statement calls it itself, above.
+            if default_rewrite.is_some()
+                && crate::core::rql::sequence::any_explicit()
+                && let QueryPurpose::UpdateRow(sql) = query
+                && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"nextval")
+            {
+                database.transactions.forbid_in_place(tx);
+            }
 
             // A JSON document assigned by an UPDATE is stored in the table
             // backing its column and the statement rewritten to carry the

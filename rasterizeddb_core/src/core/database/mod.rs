@@ -3147,7 +3147,7 @@ impl Database {
             return false;
         }
         // Values it took may have to be written ahead first.
-        if crate::core::rql::sequence_catalog::has_taken_uncovered(self.id) {
+        if crate::core::rql::sequence_catalog::has_taken_uncovered(self, tx) {
             return false;
         }
         #[cfg(feature = "sharding_raft")]
