@@ -2669,3 +2669,65 @@ async fn a_definer_called_by_another_reads_as_its_own_owner() {
     let e = refused(&db, &mut s, "SELECT again(1)").await;
     assert!(e.contains("54001"), "{e}");
 }
+
+/// A query written as an argument of a function is read with the rights of
+/// the role that makes the call, wherever it stands among the arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arguments_query_is_read_by_who_makes_the_call() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "caller"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, caller",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE FUNCTION rows_of(a int, t text) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT t'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE FUNCTION plain(a int, t text) RETURNS text LANGUAGE sql AS 'SELECT t'").await;
+    ok(&db, &mut s, "CREATE FUNCTION lent(a int, t text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT t'").await;
+    let arguments = [
+        "(SELECT v FROM kept_t LIMIT 1)",
+        "SELECT v FROM kept_t LIMIT 1",
+        "(SELECT 'a') UNION ALL SELECT v FROM kept_t OFFSET 1 LIMIT 1",
+        "TABLE kept_t",
+    ];
+    for (n, argument) in arguments.into_iter().enumerate() {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("CREATE FUNCTION value_{n}() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT plain(1, {argument}) $$")).await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION set_{n}() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lent(1, {argument}) $$")).await;
+        for made in ["plain", "lent"] {
+            refused(&db, &mut s, &format!("CREATE VIEW {made}_{n} AS SELECT {made}(1, {argument}) AS q")).await;
+        }
+        for role in ["maker", "caller"] {
+            act_as(&mut s, Some(role));
+            for sql in [
+                format!("SELECT value_{n}()"),
+                format!("SELECT * FROM set_{n}()"),
+                format!("SELECT plain(1, {argument})"),
+                format!("SELECT lent(1, {argument})"),
+                format!("SELECT * FROM rows_of(1, {argument})"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                // (`TABLE t` there may not be read as SQL at all.)
+                assert!(e.contains("42501") || n == 3, "{role}: {sql}: {e}");
+            }
+        }
+    }
+    // What the caller may read is an argument like any other.
+    act_as(&mut s, Some("caller"));
+    for sql in ["SELECT plain(1, (SELECT v FROM open_t))", "SELECT lent(1, (SELECT v FROM open_t))"] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("o"), "{sql}");
+    }
+    // What the function's owner may read, its body gives as one.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON kept_t TO maker").await;
+    act_as(&mut s, Some("caller"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT value_0()").await.as_deref(), Some("k"));
+    refused(&db, &mut s, "SELECT lent(1, (SELECT v FROM kept_t LIMIT 1))").await;
+}
