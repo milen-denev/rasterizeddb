@@ -535,6 +535,11 @@ impl<S: StorageIO> Table<S> {
         let mut next = entries.clone();
         let mut changed = record.settled.load(AtomicOrdering::Acquire);
         for c in columns {
+            // Started again by a block that is open, or whose rollback has
+            // not put the counter back yet: no place to go on from.
+            if sequence::changed_by(database, &c.name).is_some() {
+                continue;
+            }
             let placed = sequence::times_placed(&c.key);
             let Some(last) = sequence::current_at(&c.key) else {
                 continue;

@@ -18416,6 +18416,14 @@ where
                 // Rows on the other storage locations are synced before the
                 // commit, so no session's root flush can carry the outcome to
                 // disk ahead of them: `Database::commit_written_transaction`.
+                // And before that, the ids of sequences they hold.
+                if crate::core::rql::sequence_catalog::has_taken_uncovered(database.id)
+                    && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(database)).await
+                {
+                    database.abort_transaction(tx);
+                    flush_outcomes(database);
+                    return Err(io::Error::other(e));
+                }
                 let family = match database.commit_written_transaction(tx) {
                     Ok(family) => family,
                     Err(e) => {
@@ -22547,6 +22555,15 @@ async fn check_before_prepare(
         return Err((
             "40001",
             "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
+        ));
+    }
+    // Nobody waits for it after a restart of the server, which knows of the
+    // counter's change no more; and the table's record says of both counts.
+    crate::core::rql::executor::settle_restarts(database);
+    if let Some(name) = crate::core::rql::sequence::placed_in(database.id, tx) {
+        return Err((
+            "0A000",
+            format!("cannot PREPARE a transaction that has restarted \"{name}\", the sequence of a serial or identity column"),
         ));
     }
     deferred_keys_hold(database, state, tx).await?;

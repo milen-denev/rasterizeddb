@@ -284,11 +284,43 @@ impl SerialSource {
         self.seen.store(true, Ordering::Release);
     }
 
-    /// Notes that `tx` begins `name`'s counter again.
-    pub(crate) fn restart(&self, name: &str, tx: TxId) {
+    /// Notes that `tx` is about to begin `name`'s counter again. What was
+    /// drawn is reserved first: a statement that has yet to write its rows
+    /// finds the new count covered ([`Self::cover`]), and after a rollback and
+    /// a crash its ids were given again.
+    pub(crate) async fn restart(&self, name: &str, tx: TxId) -> io::Result<()> {
+        use crate::core::rql::sequence;
+        let _one = self.raising.lock().await;
+        // (But for a count that `tx`'s own block put there.)
+        let drawn = match sequence::placed_since(self.db_id, name) {
+            Some(_) => None,
+            None => sequence::current(self.db_id, name),
+        };
+        let next = {
+            let mut entries = self.entries.lock().clone();
+            let Some(entry) = entries.get_mut(name) else {
+                return Ok(());
+            };
+            match drawn {
+                Some(drawn) if drawn > entry.reserved => {
+                    entry.reserved = drawn;
+                    Some((drawn, entries))
+                }
+                _ => None,
+            }
+        };
+        if let Some(io) = &self.io
+            && let Some((_, next)) = &next
+        {
+            Self::write(io, next, "raised").await?;
+        }
         if let Some(entry) = self.entries.lock().get_mut(name) {
+            if let Some((drawn, _)) = next {
+                entry.reserved = entry.reserved.max(drawn);
+            }
             entry.restarted_by = Some(tx);
         }
+        Ok(())
     }
 
     /// Tracks `name`, whose counter the caller seeded from the maximum `last`

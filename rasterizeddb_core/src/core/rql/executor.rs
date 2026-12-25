@@ -18088,7 +18088,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                                 Box::pin(plain.restart_serial(&name, 0, tx)).await.map_err(|e| e.to_string())
                             }
                             Ok(Some(crate::core::database::Relation::Partitioned(pt))) => {
-                                pt.restart_serial(&name, tx).map_err(|e| e.to_string())
+                                Box::pin(pt.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
                             }
                             Ok(_) => Ok(()),
                             Err(e) => Err(e),
@@ -27126,7 +27126,7 @@ pub(crate) async fn restart_counter(database: &Arc<Database>, name: &str, table:
     for relation in relations {
         let recorded = match relation {
             Relation::Plain(plain) => Box::pin(plain.restart_serial(name, last, tx)).await,
-            Relation::Partitioned(pt) => pt.restart_serial(name, tx),
+            Relation::Partitioned(pt) => Box::pin(pt.restart_serial(name, tx)).await,
         };
         recorded.map_err(|e| e.to_string())?;
     }
@@ -27165,9 +27165,9 @@ async fn seed_from(
         let Some(name) = crate::core::rql::sequence::parse_nextval(expression) else {
             continue;
         };
-        // One with a row of its own goes by that, as in PostgreSQL: raised
-        // above the rows, a `RESTART WITH` below them was lost.
-        if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+        // One that was put where it is goes on from there, as in PostgreSQL:
+        // raised above the rows, a `RESTART WITH` below them was lost.
+        if crate::core::rql::sequence::is_placed(database.id, &name) {
             if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                 done.push((name, table_name.to_string()));
             }
@@ -27183,7 +27183,7 @@ async fn seed_from(
     // And those of a parent it is a partition of, which it may not read.
     for (name, column) in crate::core::rql::sequence_catalog::parents_counters(database, table_name, &table.schema) {
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
-            && crate::core::rql::sequence::explicit(database.id, &name).is_none()
+            && !crate::core::rql::sequence::is_placed(database.id, &name)
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
             && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
             && let Some(field) = table.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))
@@ -36237,6 +36237,17 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         return response;
     }
 
+    // The ids of sequences in its rows, before a crash could keep the rows and
+    // forget that they were given.
+    if crate::core::rql::sequence_catalog::has_taken_uncovered(database.id)
+        && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(&database)).await
+    {
+        crate::core::mvcc::owner::outlive(tx);
+        database.abort_transaction(tx);
+        let _ = database.transactions.flush();
+        return ddl_error(&e);
+    }
+
     // Rows on every other storage location are made durable before the
     // commit, not after: once committed, any session's root flush can carry
     // this outcome to disk, and it must not get there ahead of them. In both
@@ -38674,8 +38685,12 @@ async fn execute_with_need_inner(
             Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), &mut kept_defaults, None, None, depth, tx)).await
         }
         QueryPurpose::UpdateRow(_) => {
+            // (Nor may a sequence's value be on disk before its sequence's row
+            // says of it, `sequence_catalog::cover_taken`.)
             if let QueryPurpose::UpdateRow(sql) = &query
-                && returning_can_fail(sql)
+                && (returning_can_fail(sql)
+                    || (crate::core::rql::sequence::any_explicit()
+                        && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"nextval")))
             {
                 database.transactions.forbid_in_place(tx);
             }

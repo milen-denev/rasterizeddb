@@ -387,6 +387,11 @@ fn unrecorded(name: &str) -> String {
 /// that a hash-partitioned table keeps a reservation of here: a member that
 /// has not applied a row of it with 1.2.10 knows none of its deleted ids.
 ///
+/// Only of a counter this member has raised above the rows, as its first
+/// insert does. Any other may come of one row that arrived, and the members
+/// that know better would follow it down: what is reserved here is recorded as
+/// a value taken is, which only raises theirs.
+///
 /// For `wait` at most. A record that is not written stays as far on as it was.
 #[cfg(feature = "sharding_raft")]
 pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Duration) {
@@ -394,7 +399,12 @@ pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Dura
         ensure_loaded(database).await?;
         crate::core::rql::executor::settle_restarts(database);
         let mut taken = HashMap::new();
-        for (name, table, _) in sequence_catalog::implicit_sequences(database) {
+        let own = sequence_catalog::implicit_sequences(database);
+        let mut readers: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, table, _) in own.iter().cloned().chain(sequence_catalog::parents_sequences(database)) {
+            readers.entry(name).or_default().push(table);
+        }
+        for (name, table, _) in own {
             let at = sequence::counter_key(database.id, &name);
             let reserved = database.partitioned_table(&table).is_some_and(|pt| pt.serial_reserved(&name).is_some());
             if taken.contains_key(&name)
@@ -404,8 +414,12 @@ pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Dura
             {
                 continue;
             }
-            // Not one that would take the reading of a table first.
-            if reserved && sequence::current_at(&at).is_none() {
+            let exact = readers.get(&name).is_some_and(|readers| is_above_the_rows(database.id, &name, readers));
+            if !exact {
+                // Not one that would take the reading of a table first.
+                if !reserved {
+                    continue;
+                }
                 crate::core::rql::executor::ready_sequence(database, &name, None).await?;
             }
             // Before the counter is read ([`write`]).
@@ -415,7 +429,7 @@ pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Dura
             if REACHES.get(&at).is_some_and(|reach| *reach == last) {
                 continue;
             }
-            taken.insert(name, Counted { value: last, set: Some(since) });
+            taken.insert(name, Counted { value: last, set: exact.then_some(since) });
         }
         if taken.is_empty() { Ok(()) } else { settle(database, taken, None).await }
     };
@@ -424,6 +438,14 @@ pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Dura
         Ok(Err(e)) => log::warn!("where the counters of serial columns are was not recorded: {e}"),
         Err(_) => log::warn!("where the counters of serial columns are was not recorded within {wait:?}"),
     }
+}
+
+/// Whether this process has raised the counter `name` above the rows of all
+/// `readers`, the tables that hold its ids.
+#[cfg(any(feature = "sharding_raft", test))]
+fn is_above_the_rows(database: u64, name: &str, readers: &[String]) -> bool {
+    sequence::is_floored(database, name, "")
+        || (!readers.is_empty() && readers.iter().all(|table| sequence::is_floored(database, name, table)))
 }
 
 /// Before the block `block` commits: how far `nextval` and `setval` took the
@@ -683,7 +705,12 @@ fn follow(database: u64, name: &str, last: i64, since: Option<u64>) {
         return;
     }
     match since {
-        Some(since) => sequence::place(database, name, came_after(&at, since).map_or(last, |id| id.max(last))),
+        Some(since) => {
+            let last = came_after(&at, since).map_or(last, |id| id.max(last));
+            // (`place` is a `setval` of the open block's too.)
+            sequence::raise_before(database, name, last);
+            sequence::place(database, name, last);
+        }
         None => {
             sequence::seed(database, name, last);
         }
@@ -729,6 +756,29 @@ mod tests {
         follow(DB, "new_seq", 1000, Some(9));
         assert_eq!(now("new_seq"), Some(1000));
         forget_database(DB);
+        sequence::forget_database(DB);
+    }
+
+    /// The counter that one arrived row made is not where the ids are: a
+    /// stopping leader is not to say so.
+    ///
+    /// Mutations: `is_above_the_rows` that asks whether there is a counter, or
+    /// for any of the tables.
+    #[test]
+    fn a_counter_is_exact_once_it_is_above_all_its_rows() {
+        const DB: u64 = u64::MAX - 94;
+        let (name, readers) = ("exact_seq", ["one".to_string(), "two".to_string()]);
+        sequence::seed(DB, name, 5);
+        assert!(!is_above_the_rows(DB, name, &readers) && !is_above_the_rows(DB, name, &[]));
+        sequence::mark_floored(DB, name, "one");
+        sequence::mark_read(DB, name, "two");
+        assert!(!is_above_the_rows(DB, name, &readers));
+        sequence::mark_floored(DB, name, "two");
+        assert!(is_above_the_rows(DB, name, &readers));
+        sequence::forget_table_floors(DB, "one");
+        assert!(!is_above_the_rows(DB, name, &readers));
+        sequence::mark_floored(DB, name, "");
+        assert!(is_above_the_rows(DB, name, &readers));
         sequence::forget_database(DB);
     }
 

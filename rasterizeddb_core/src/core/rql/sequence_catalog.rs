@@ -8,7 +8,8 @@
 //! (`sequence::ExplicitSequence`) and is written ahead of itself by
 //! [`flush`]: the row says a value up to [`sequence::RESERVE_AHEAD`] steps past
 //! the last one handed out, so a crash resumes past every value a client
-//! could have seen, leaving a gap as PostgreSQL's does. A clean stop writes
+//! could have seen, leaving a gap as PostgreSQL's does. What a transaction
+//! puts into rows is covered before it commits ([`cover_taken`]). A clean stop writes
 //! the value reached instead ([`record_exact`]), and leaves no gap.
 //!
 //! In a group the row is written on other nodes too, and what is in memory is
@@ -439,6 +440,13 @@ pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> 
 // Storage
 // ---------------------------------------------------------------------------
 
+tokio::task_local! {
+    /// The statement writes a catalogue row for another one ([`run`]), which
+    /// may hold [`writing`]: it takes no values, and is not to write any ahead
+    /// ([`cover_taken`]), waiting for that.
+    static FOR_ANOTHER: ();
+}
+
 /// Runs `sql` in `tx`, or on a task of its own as a statement of its own;
 /// boxed, as `views::run` is and for its reason.
 pub(super) fn run(
@@ -454,8 +462,8 @@ pub(super) fn run(
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
             None => {
-                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
-                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                let work = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database));
+                tokio::spawn(crate::core::statement_clock::as_the_session(FOR_ANOTHER.scope((), work)))
                     .await
                     .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?
             }
@@ -854,11 +862,81 @@ pub async fn wait_until_free(database: &Arc<Database>, name: &str, tx: Option<Tx
     if found { ensure_loaded(database).await } else { Ok(()) }
 }
 
+/// Whether a statement that commits now in `database` may have taken values
+/// that no row says ([`cover_taken`]). Two loads for nearly all.
+#[inline]
+pub(crate) fn has_taken_uncovered(database: u64) -> bool {
+    sequence::any_past() && is_uncovered_in(database)
+}
+
+fn is_uncovered_in(database: u64) -> bool {
+    if FOR_ANOTHER.try_with(|_| ()).is_ok() {
+        return false;
+    }
+    let (taken, being_written) = sequence::taken_past(database);
+    being_written || !taken.is_empty()
+}
+
+/// Before a transaction that has taken values of sequences commits them in
+/// rows: those past what their sequences' rows cover are written ahead now.
+/// [`reserve_next`] has covered the first of an `INSERT`; the others of one of
+/// many rows, those many sessions take at once, and those a branch or a stop
+/// has lowered the reservation under were left to the statement's end
+/// ([`flush`]), and a crash, a branch's copy or another leader before that
+/// gave the ids in its rows again.
+///
+/// Not of a sequence an open transaction has changed: that writes it
+/// ([`hold`], [`reserve_with`]).
+pub(crate) async fn cover_taken(database: &Arc<Database>) -> Result<(), String> {
+    if sequence::any_changed() {
+        crate::core::rql::executor::settle_restarts(database);
+    }
+    let (mut taken, being_written) = sequence::taken_past(database.id);
+    taken.retain(|(name, s, _)| !is_an_open_blocks(database.id, name, s));
+    if taken.is_empty() && !being_written {
+        return Ok(());
+    }
+    // (A follower commits nothing of its own.)
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::hands_out_values().is_err() {
+        return Ok(());
+    }
+    if being_written {
+        after_the_writes(database).await?;
+        if sequence::taken_past(database.id).1 {
+            return Err("57P03: values taken of a sequence that is being changed could not be recorded; retry".to_string());
+        }
+    }
+    if taken.is_empty() {
+        return Ok(());
+    }
+    write_ahead(database).await?;
+    // (Asked of the counter the value is of, whatever is in its place now.)
+    match taken.iter().find(|(_, s, last)| !s.covers(*last)) {
+        None => Ok(()),
+        Some((name, _, _)) => Err(format!(
+            "57P03: the values taken of the sequence \"{name}\" could not be recorded, and might be given again after a restart; retry"
+        )),
+    }
+}
+
+/// Whether an open transaction put `s` in the place of the sequence `name`.
+fn is_an_open_blocks(database: u64, name: &str, s: &std::sync::Arc<ExplicitSequence>) -> bool {
+    match sequence::before_changes(database, name) {
+        None => false,
+        Some(before) => !before.is_some_and(|before| std::sync::Arc::ptr_eq(&before, s)),
+    }
+}
+
 /// Before the block `block` commits: what its statements took of the
 /// sequences it changed is written ahead with its other rows. No session
 /// writes them while it is open, and after the commit a crash could come
-/// first: every id the block gave out was given out again.
+/// first: every id the block gave out was given out again. And what they took
+/// of any other ([`cover_taken`]).
 pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), String> {
+    if has_taken_uncovered(database.id) {
+        cover_taken(database).await?;
+    }
     if !sequence::any_changed() {
         return Ok(());
     }
@@ -992,17 +1070,22 @@ fn lowered(s: &ExplicitSequence) -> (i64, bool) {
 
 /// Puts `def` in the place of the sequence `was` (`None`: a new one) for `tx`,
 /// its row and its counter; a rollback of `tx` puts both back.
-pub async fn replace(database: &Arc<Database>, was: Option<&str>, def: &SequenceDef, tx: TxId) -> Result<(), String> {
+///
+/// `placed`: it was told where to go on ([`ExplicitSequence::placed`]), as one
+/// it takes the place of may have been.
+pub async fn replace(database: &Arc<Database>, was: Option<&str>, def: &SequenceDef, placed: bool, tx: TxId) -> Result<(), String> {
     let block = database.transactions.top_level(tx);
     let renamed = was.filter(|was| *was != def.name);
     for name in renamed.into_iter().chain([def.name.as_str()]) {
         hold(database, name, tx).await?;
     }
     store(database, def, was, Some(tx)).await?;
+    let placed = placed || was.is_some_and(|was| sequence::is_placed(database.id, was));
     if let Some(was) = renamed {
         sequence::change_explicit(database.id, was, tx, block, None);
     }
     let counter = counter_of(def);
+    counter.placed.store(placed, Ordering::SeqCst);
     if is_temporary(database.id, &def.name) {
         // No row to write ahead: all of it is covered.
         counter.reserved.store(if def.increment > 0 { i64::MAX } else { i64::MIN }, Ordering::SeqCst);
@@ -1058,6 +1141,7 @@ fn counter_of(def: &SequenceDef) -> ExplicitSequence {
         called: std::sync::atomic::AtomicBool::new(def.is_called),
         reserved: std::sync::atomic::AtomicI64::new(reach(def)),
         log_cnt: std::sync::atomic::AtomicI64::new(0),
+        placed: std::sync::atomic::AtomicBool::new(false),
     }
 }
 
@@ -1739,13 +1823,7 @@ pub(super) fn in_a_led_group() -> bool {
 /// Asked of the counter the value is of: whoever has changed the sequence
 /// since wrote that one's row first ([`hold`]), or could not.
 fn uncovered(drawn: &std::collections::HashMap<usize, sequence::session::Drawn>) -> Option<&str> {
-    drawn.values().find(|d| d.of.called.load(Ordering::SeqCst) && !covers(&d.of, d.value)).map(|d| d.name.as_str())
-}
-
-/// Whether the row of `s` says of `value`.
-fn covers(s: &ExplicitSequence, value: i64) -> bool {
-    let reserved = s.reserved.load(Ordering::SeqCst);
-    if s.increment > 0 { value <= reserved } else { value >= reserved }
+    drawn.values().find(|d| d.of.called.load(Ordering::SeqCst) && !d.of.covers(d.value)).map(|d| d.name.as_str())
 }
 
 /// [`sequence::explicit_needing_reserve`], without those an open transaction
@@ -1884,7 +1962,8 @@ pub async fn record_exact(database: &Arc<Database>, until: tokio::time::Instant)
 /// [`record_exact`] of the leader of a Raft group, before it hands the lead
 /// over: afterwards the rows are another's to write. Each row is written as a
 /// `setval` writes it ([`record_set`]), and the others go by it; a value that
-/// is taken meanwhile is written ahead after it, before any client is told.
+/// is taken meanwhile is written ahead after it, before any client is told or
+/// a row with it commits ([`cover_taken`]).
 /// The counters without a row too (`serial_records::record_exact`).
 ///
 /// Nothing on a member that follows, nor in a certified group, whose nodes
@@ -2447,6 +2526,7 @@ mod tests {
             called: std::sync::atomic::AtomicBool::new(called),
             reserved: std::sync::atomic::AtomicI64::new(reserved),
             log_cnt: std::sync::atomic::AtomicI64::new(0),
+            placed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2570,8 +2650,8 @@ mod tests {
 
     #[test]
     fn a_row_covers_the_values_up_to_its_own() {
-        assert!(covers(&counter(1, 34, true, 34), 34) && !covers(&counter(1, 35, true, 34), 35));
-        assert!(covers(&counter(-1, -34, true, -34), -34) && !covers(&counter(-1, -35, true, -34), -35));
+        assert!(counter(1, 34, true, 34).covers(34) && !counter(1, 35, true, 34).covers(35));
+        assert!(counter(-1, -34, true, -34).covers(-34) && !counter(-1, -35, true, -34).covers(-35));
     }
 
     /// Mutations: `leave_changed` that keeps all (another session's flush
@@ -2633,19 +2713,19 @@ mod tests {
         let s = counter(1, 5, true, 34);
         assert!(!as_its_row(&s));
         assert_eq!(lowered(&s), (5, true));
-        assert!(!covers(&s, 5), "not before the row is written");
+        assert!(!s.covers(5), "not before the row is written");
         reserved_to(&s, 5);
-        assert!(as_its_row(&s) && covers(&s, 5) && !covers(&s, 6));
+        assert!(as_its_row(&s) && s.covers(5) && !s.covers(6));
         // The next value is the one set.
         let s = counter(1, 7, false, 34);
         assert_eq!(lowered(&s), (7, false));
-        assert!(as_its_row(&s) && !covers(&s, 7));
+        assert!(as_its_row(&s) && !s.covers(7));
         // Downwards.
         let s = counter(-2, -10, true, -74);
         assert_eq!(lowered(&s), (-10, true));
-        assert!(!covers(&s, -10));
+        assert!(!s.covers(-10));
         reserved_to(&s, -10);
-        assert!(as_its_row(&s) && covers(&s, -10) && !covers(&s, -12));
+        assert!(as_its_row(&s) && s.covers(-10) && !s.covers(-12));
     }
 
     /// Mutation: `next_is_uncovered` that asks of the last value (a sequence
@@ -2678,7 +2758,7 @@ mod tests {
         let put = counter(1, 9, false, 33);
         assert_eq!(exact_value(&row(1, 33, true), &put), Some((9, false)));
         // Which no row covers once it is given.
-        assert!(!covers(&put, 9));
+        assert!(!put.covers(9));
         // Said already, or never used.
         assert_eq!(exact_value(&row(1, 7, true), &counter(1, 7, true, 7)), None);
         assert_eq!(exact_value(&row(1, 1, false), &counter(1, 1, false, 0)), None);

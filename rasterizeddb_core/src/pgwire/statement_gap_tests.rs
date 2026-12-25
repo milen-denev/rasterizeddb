@@ -858,12 +858,11 @@ async fn a_columns_sequence_takes_its_options_in_any_order() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `RESTART` below the ids a table holds is what was asked for, and a
-/// `CREATE SEQUENCE` one goes by itself whatever a table that reads it holds.
-/// As PostgreSQL 18 has it.
+/// `RESTART` below the ids a table holds is what was asked for, and an id
+/// written explicitly does not move the sequence. As PostgreSQL 18 has it.
 ///
 /// Mutation: `restart_counter` without `keep_floors`, or `seed_from` that
-/// raises a sequence with a row (4 for 2, 51 for 1).
+/// raises a sequence that was put where it is (4 for 2, 51 for 20).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_below_the_rows_is_kept() {
     in_order(&[

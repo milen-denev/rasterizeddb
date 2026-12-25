@@ -243,6 +243,9 @@ up to 32 values further than the leader's, as on a PostgreSQL standby.
 
 A leader that is stopped (`SIGTERM`) records where each of its sequences is
 before it hands the lead over, and the next leader goes on with the next value.
+A serial column's counter that this leader has not used since it was started is
+recorded as a value taken is, 32 further on, for the others may know of ids that
+it does not.
 It has five seconds for that; what is not recorded by then, or for want of a
 quorum, leaves a gap of what was reserved, as a crash does. So does a stop of a
 node in certified mode or with statement replication, where the others take

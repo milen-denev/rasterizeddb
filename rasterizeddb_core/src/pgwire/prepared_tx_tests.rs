@@ -313,6 +313,43 @@ async fn a_block_that_changed_the_schema_is_refused() {
     close(db, &dir);
 }
 
+/// A `RESTART` of a serial column's counter is known to the server's memory
+/// until its transaction ends, which a prepared one does after that is gone.
+/// One that a savepoint took back is none.
+///
+/// Mutation: `check_before_prepare` without `placed_in`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_that_restarted_a_serial_column_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path()).await;
+    let mut s = session(&db);
+    all(&db, &mut s, &["CREATE TABLE t (id BIGSERIAL PRIMARY KEY, v INT)", "INSERT INTO t (v) VALUES (1), (2)"]).await;
+    all(&db, &mut s, &["BEGIN", "ALTER SEQUENCE t_id_seq RESTART WITH 500"]).await;
+    let e = send(&db, &mut s, "PREPARE TRANSACTION 'g'").await.expect_err("prepared");
+    assert!(e.contains("0A000") && e.contains("\"t_id_seq\""), "{e}");
+    assert!(db.prepared().unwrap().is_empty());
+    drop(s);
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "INSERT INTO t (v) VALUES (3)",
+            "BEGIN",
+            "SAVEPOINT a",
+            "ALTER SEQUENCE t_id_seq RESTART WITH 500",
+            "ROLLBACK TO SAVEPOINT a",
+            "INSERT INTO t (v) VALUES (4)",
+            "PREPARE TRANSACTION 'g'",
+            "COMMIT PREPARED 'g'",
+        ],
+    )
+    .await;
+    assert_eq!(text(&db, "SELECT id FROM t ORDER BY id").await, "1;2;3;4");
+    drop(s);
+    close(db, &dir);
+}
+
 /// What COMMIT would refuse, PREPARE does: after it, nothing may.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deferred_keys_are_checked_at_prepare() {

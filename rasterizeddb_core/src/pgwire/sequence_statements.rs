@@ -265,7 +265,8 @@ async fn with_a_row(
         return Ok(Err(refusal));
     }
     def.owned_by = format!("{table}.{column}");
-    if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
+    // Where it is was just read above the rows, or is what `options` say.
+    if let Err(e) = sequence_catalog::replace(database, None, &def, true, tx).await {
         return failed(e);
     }
     Box::pin(super::privilege_statements::own_with_table(database, state, name, table)).await;
@@ -317,7 +318,7 @@ async fn change(
             if temporary {
                 sequence_catalog::note_temporary(database.id, &name);
             }
-            if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
+            if let Err(e) = sequence_catalog::replace(database, None, &def, false, tx).await {
                 return failed(e);
             }
             Ok(Ok(()))
@@ -387,7 +388,7 @@ async fn change(
             if let Err(refusal) = sequence_catalog::apply(&mut def, &options, false) {
                 return Ok(Err(refusal));
             }
-            if let Err(e) = sequence_catalog::replace(database, Some(&name), &def, tx).await {
+            if let Err(e) = sequence_catalog::replace(database, Some(&name), &def, options.restart.is_some(), tx).await {
                 return failed(e);
             }
             // Its owner and grants go with its name: left behind, it was

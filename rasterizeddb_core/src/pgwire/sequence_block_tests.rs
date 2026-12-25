@@ -143,6 +143,155 @@ async fn an_id_is_reserved_before_its_row_commits() {
     }
 }
 
+/// `sql` as the statement alone, without what a session does after it: as far
+/// as a crash right after its commit lets it come.
+async fn alone(db: &Arc<Database>, sql: &str) {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose, sequence::session};
+    let scope = session::Scope {
+        database: db.id,
+        values: Default::default(),
+        read_only: false,
+        computed: Default::default(),
+        asker: None,
+    };
+    let statement = recognize_query_purpose(sql).unwrap();
+    let run = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, statement, db.clone());
+    let done = session::scoped(scope, run).await;
+    assert_ne!(done.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&done));
+}
+
+/// All ids of a statement are reserved before it commits, not the first alone:
+/// of an `INSERT` of many rows, after a stop's write too, and of an `UPDATE`.
+///
+/// Mutations: `execute_autocommit_body` without `cover_taken` (the row says 33
+/// when 100 is given), `may_commit_ahead` or the `UPDATE` arm that do not ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_ids_of_a_statement_are_reserved_before_it_commits() {
+    use crate::core::rql::sequence_catalog;
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |n: usize| (1..=n).map(|k| format!("({k})")).collect::<Vec<_>>().join(", ");
+    {
+        let db = on_disk(dir.path(), "seq_cover_all").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE SEQUENCE s").await;
+        ok(&db, &mut a, "CREATE TABLE t (id bigint DEFAULT nextval('s'), k int)").await;
+        let mut given = 0i64;
+        for (sql, takes) in [
+            (format!("INSERT INTO t (k) VALUES {}", rows(100)), 100),
+            ("UPDATE t SET id = nextval('s')".to_string(), 100),
+            (format!("INSERT INTO t (k) VALUES {}", rows(60)), 60),
+        ] {
+            sequence_catalog::record_exact(&db, tokio::time::Instant::now() + SOON).await;
+            tokio::time::timeout(SOON, alone(&db, &sql)).await.expect("it waited for its own write");
+            given += takes;
+            let row = sequence_catalog::load(&db, Some(&["s".to_string()]), None).await.unwrap().remove(0);
+            assert!(row.is_called && row.last_value >= given, "{} is reserved, {given} given", row.last_value);
+        }
+        assert_eq!(one(&db, &mut a, "SELECT max(id) FROM t").await, "260");
+        ok(&db, &mut a, "DELETE FROM t").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_cover_all").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "INSERT INTO t (k) VALUES (1) RETURNING id").await.parse().unwrap();
+    assert!(next > 260, "{next} was given before the crash");
+}
+
+/// A row left behind the ids, as 1.2.9 left one at a crash: the first insert
+/// goes on after them.
+///
+/// Mutation: `seed` that leaves every sequence with a row (6, which is given).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sequence_left_behind_its_ids_goes_on_after_them() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_left_behind").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE SEQUENCE s").await;
+        ok(&db, &mut a, "CREATE TABLE t (id bigint DEFAULT nextval('s'), k int)").await;
+        ok(&db, &mut a, "INSERT INTO t (k) SELECT g FROM generate_series(1, 40) g").await;
+        alone(&db, "UPDATE __rdb_sequences SET last_value = 5, is_called = TRUE WHERE name = 's'").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_left_behind").await;
+    let mut a = session(&db);
+    assert_eq!(one(&db, &mut a, "INSERT INTO t (k) VALUES (1) RETURNING id").await, "41");
+}
+
+/// Values drawn past a hash-partitioned table's reservation before a restart
+/// of its counter: its rollback, and a crash then, leave them given.
+///
+/// Mutation: `SerialSource::restart` that only notes the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_leaves_what_was_drawn_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_hash_drawn").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE TABLE h (k int, id bigserial, PRIMARY KEY (k, id)) PARTITION BY HASH (k)").await;
+        ok(&db, &mut a, "INSERT INTO h (k) VALUES (1)").await;
+        // As a statement that has yet to write its rows.
+        let drawn = one(&db, &mut a, "SELECT nextval('h_id_seq') FROM generate_series(1, 3000)").await;
+        assert!(drawn.ends_with(",3001"), "{drawn}");
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "ALTER SEQUENCE h_id_seq RESTART WITH 7").await;
+        ok(&db, &mut a, "ROLLBACK").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_hash_drawn").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "INSERT INTO h (k) VALUES (1) RETURNING id").await.parse().unwrap();
+    assert!(next > 3001, "{next} was given before the crash");
+}
+
+/// The exact write of a table's record, between a restart's rollback and what
+/// puts the counter back.
+///
+/// Mutation: `exact_serials` without `changed_by` (11, which is given).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exact_record_is_not_of_a_restart_that_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_exact_undone").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE TABLE t (id bigserial, k int)").await;
+        ok(&db, &mut a, "INSERT INTO t (k) SELECT g FROM generate_series(1, 20) g").await;
+        ok(&db, &mut a, "DELETE FROM t WHERE id > 10").await;
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "ALTER SEQUENCE t_id_seq RESTART WITH 3").await;
+        ok(&db, &mut a, "ROLLBACK").await;
+        let Some(crate::core::database::Relation::Plain(t)) = db.relation("t") else { panic!("no plain table") };
+        t.record_serials_exact().await.unwrap();
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_exact_undone").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "INSERT INTO t (k) VALUES (1) RETURNING id").await.parse().unwrap();
+    assert!(next > 20, "{next} was given before the crash");
+}
+
+/// A `setval` after a `RESTART` in the same block goes with it, as in
+/// PostgreSQL 18; one by itself is not undone.
+///
+/// Mutation: `settle_restarts` that only raises the counter (101 for 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setval_after_a_restart_is_undone_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_set_undone").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TABLE w (id bigserial, k int)").await;
+    ok(&db, &mut a, "INSERT INTO w (k) VALUES (1), (2)").await;
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "ALTER SEQUENCE w_id_seq RESTART 1").await;
+    assert_eq!(one(&db, &mut a, "SELECT setval('w_id_seq', 100)").await, "100");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut a, "SELECT nextval('w_id_seq')").await, "3");
+    ok(&db, &mut a, "BEGIN").await;
+    assert_eq!(one(&db, &mut a, "SELECT setval('w_id_seq', 100)").await, "100");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut a, "SELECT nextval('w_id_seq')").await, "101");
+}
+
 /// A sequence that `setval` moved and that the same block then changed, as a
 /// trigger may within the statement: the write of the first waited for the
 /// block it is in. It comes after the block, when that rolls back.

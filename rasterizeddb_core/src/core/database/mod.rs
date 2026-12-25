@@ -3124,8 +3124,8 @@ impl Database {
     /// [`Database::commit_written_transaction`] takes before the commit is
     /// known to do nothing here, since a transaction logged ahead can no
     /// longer be refused. One storage location, no ledger, no replication of
-    /// any kind, no change stream, no savepoints, and ids the reservation
-    /// covers.
+    /// any kind, no change stream, no savepoints, no sequence's value that is
+    /// yet to be written ahead, and ids the reservation covers.
     pub(crate) fn may_commit_ahead(&self, tx: crate::core::mvcc::TxId) -> bool {
         let Some(location) = self.location.as_deref() else {
             return false;
@@ -3144,6 +3144,10 @@ impl Database {
         }
         // It may still be refused as it ends.
         if crate::core::rql::deferred_constraints::unsettled() {
+            return false;
+        }
+        // Values it took may have to be written ahead first.
+        if crate::core::rql::sequence_catalog::has_taken_uncovered(self.id) {
             return false;
         }
         #[cfg(feature = "sharding_raft")]
