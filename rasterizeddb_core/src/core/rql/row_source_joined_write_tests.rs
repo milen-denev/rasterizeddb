@@ -535,6 +535,10 @@ async fn a_sources_numeric_is_one_in_the_write_too() {
     // Of 2.5 > 2 and 3.5 > 3.
     exec_ok(&db, "UPDATE jnt SET t = 'met' FROM jns s WHERE s.id = jnt.id AND s.z / 2 > jnt.v").await;
     assert_eq!(found(&db, "SELECT id FROM jnt WHERE t = 'met'").await, 2);
+    // Beside each word that may follow it, and as the text it is.
+    let met = "s.z IN (5, 7) AND s.z NOT IN (2, jnt.v) AND s.z IS NOT NULL AND s.z BETWEEN 5 AND 7 AND s.z::text IN ('5', '7') AND jnt.v - s.z < 0";
+    exec_ok(&db, &format!("UPDATE jnt SET t = CASE WHEN s.z IN (5) THEN 'five' ELSE s.z::text END, n = jnt.v - s.z FROM jns s WHERE s.id = jnt.id AND {met}")).await;
+    assert_eq!(found(&db, "SELECT id FROM jnt WHERE (t = 'five' AND n = -3) OR (t = '7' AND n = -4)").await, 2);
     exec_ok(&db, "DELETE FROM jnt USING jns s WHERE s.id = jnt.id AND s.z / 2 > jnt.v").await;
     assert_eq!(found(&db, "SELECT id FROM jnt").await, 0);
     close(db, dir.path());
