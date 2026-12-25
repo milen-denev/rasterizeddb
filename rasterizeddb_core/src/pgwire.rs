@@ -13914,6 +13914,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::named_types::told(database, &stmt) {
         stmt = Cow::Owned(text);
     }
+    // `WITH q AS (…) (WITH r AS (…) SELECT …)`, before the next pass makes one
+    // clause of the two.
+    if let Some(message) = crate::core::sql_scan::repeated_with(&stmt) {
+        return Err(("42601", message));
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).

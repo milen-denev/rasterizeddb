@@ -4857,12 +4857,12 @@ pub(crate) fn repeated_clause(sql: &str) -> Option<String> {
         true => 0,
         false => parentheses_after_with(text)?,
     };
+    if let Some(message) = repeated_with(text) {
+        return Some(message);
+    }
     let query = &text[at..];
     let close = matching_close(query, 0)?;
     let inner = plain_branch_parentheses(query[1..close].trim());
-    if at > 0 && starts_with_keyword(&inner, "WITH") {
-        return Some("multiple WITH clauses not allowed".to_string());
-    }
     if !["SELECT", "WITH"].iter().any(|kw| starts_with_keyword(&inner, kw)) {
         return None;
     }
@@ -4870,6 +4870,39 @@ pub(crate) fn repeated_clause(sql: &str) -> Option<String> {
         Err(name) if name != "SELECT" => Some(format!("multiple {name} clauses not allowed")),
         _ => None,
     }
+}
+
+/// PostgreSQL's refusal of a `WITH` whose query, in parentheses, has one of its
+/// own, of the statement or of a query in it. Asked before the clauses are
+/// made one (`cte::settle_client_with`).
+pub(crate) fn repeated_with(sql: &str) -> Option<String> {
+    let text = sql.trim().trim_end_matches(';').trim_end();
+    if !contains_ignore_ascii_case(text, b"with") {
+        return None;
+    }
+    let repeats = |query: &str| {
+        let Some(at) = parentheses_after_with(query) else { return false };
+        let main = &query[at..];
+        let Some(close) = matching_close(main, 0) else { return false };
+        // (A branch of a set operation has its own.)
+        let after = main[close + 1..].trim_start();
+        starts_with_keyword(without_outer_parentheses(&main[..=close]), "WITH")
+            && !["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| starts_with_keyword(after, kw))
+    };
+    let bytes = text.as_bytes();
+    let mut found = repeats(text);
+    let mut i = 0usize;
+    while !found && i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        found = bytes[i] == b'('
+            && starts_with_keyword(text[i + 1..].trim_start(), "WITH")
+            && matching_close(text, i).is_some_and(|close| repeats(text[i + 1..close].trim()));
+        i += 1;
+    }
+    found.then(|| "multiple WITH clauses not allowed".to_string())
 }
 
 /// One locking clause: its strength (from `KEY SHARE` to `UPDATE`), the names
@@ -10225,11 +10258,20 @@ mod branch_parentheses_tests {
             ("(SELECT a FROM t FETCH FIRST ROW ONLY) LIMIT 1", Some("multiple LIMIT clauses not allowed")),
             ("(SELECT a FROM t OFFSET 1) OFFSET 1", Some("multiple OFFSET clauses not allowed")),
             ("WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r) LIMIT 1", Some("multiple WITH clauses not allowed")),
+            ("WITH q AS (SELECT 1) ((WITH r AS (SELECT 2) SELECT * FROM r))", Some("multiple WITH clauses not allowed")),
+            ("WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r) UNION SELECT 3", None),
             ("(SELECT a FROM t LIMIT 5) ORDER BY a", None),
             ("(SELECT a FROM t LIMIT 1) UNION ALL (SELECT a FROM t LIMIT 1) LIMIT 1", None),
             ("SELECT a FROM (SELECT a FROM t LIMIT 1) q LIMIT 1", None),
         ] {
             assert_eq!(repeated_clause(sql).as_deref(), message, "{sql}");
+        }
+        for (sql, refused) in [
+            ("SELECT * FROM (WITH q AS (SELECT 1) (WITH r AS (SELECT 2) SELECT * FROM r)) z", true),
+            ("WITH q AS (WITH r AS (SELECT 2) SELECT * FROM r) (SELECT * FROM q)", false),
+            ("SELECT ') (WITH' FROM (WITH q AS (SELECT 1 AS a) SELECT a FROM q) z", false),
+        ] {
+            assert_eq!(repeated_with(sql).is_some(), refused, "{sql}");
         }
     }
 
