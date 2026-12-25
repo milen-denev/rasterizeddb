@@ -140,7 +140,7 @@ pub(crate) fn mismatch(database: &Database, routine: &Routine, new: bool) -> Opt
 
 /// Whether `statement` may read a parameter: a query, a write, or a `CREATE
 /// TABLE … AS`.
-fn takes_parameters(statement: &str) -> bool {
+pub(super) fn takes_parameters(statement: &str) -> bool {
     let text = after_leading_comments(statement).trim_start();
     if starts_with_keyword(text, "CREATE") {
         let find = |text: &str, word: &str| crate::core::rql::join::find_keyword(text, word, 0);

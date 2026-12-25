@@ -429,6 +429,9 @@ nothing at all, and point lookups improve ~18x.
   that has `a` (42703), in `MERGE`, `CREATE INDEX`, `ALTER TABLE`, `COPY` and
   `GRANT` and in the keys and checks of a `CREATE TABLE` too. A `MERGE` after
   a `WITH` and a generated column's expression still find `a`.
+  So is a quoted parameter of a function in its body: `id = "ID"` compares the
+  column with the parameter. Not told so is one beside a temporary table, or a
+  function that returns `record`: name the parameter `f."ID"` or `$1` there.
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,

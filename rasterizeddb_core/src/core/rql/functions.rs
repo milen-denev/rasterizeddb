@@ -1654,8 +1654,19 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
     }
     let mut views = ViewColumns::new();
     for routine in found.iter_mut().filter(|r| r.language == "sql" && !r.arg_names.iter().all(String::is_empty)) {
-        read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
-        with_parameters_apart(database, routine, &views);
+        let (relations, functions) = {
+            let text = call_scope::Text::new(&routine.body);
+            (text.relations(), if routine.body.contains('"') { text.functions() } else { Vec::new() })
+        };
+        read_view_columns(database, relations, tx, &mut views).await;
+        let mut given = ViewColumns::new();
+        for function in functions {
+            if database.functions.names.contains_key(&function) && !given.contains_key(&function) {
+                let columns = columns_given(database, &Box::pin(load(database, Some(&function), tx)).await?);
+                given.insert(function, columns);
+            }
+        }
+        with_parameters_apart(database, routine, &views, &given);
     }
     for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
         read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
@@ -2060,13 +2071,20 @@ fn with_spelled_defaults(database: &Database, routine: &mut Routine) {
 
 /// The names of an SQL function's parameters in its body told from the
 /// columns of what it reads ([`call_scope::parameters_apart`]). `views` has
-/// the columns of the views it names.
-fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &ViewColumns) {
+/// the columns of the views it names, `given` those of the functions.
+fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &ViewColumns, given: &ViewColumns) {
     if routine.language != "sql" || routine.arg_names.iter().all(String::is_empty) {
         return;
     }
     let columns = |name: &str| columns_of(database, views, name);
-    let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns);
+    let quoted_columns = |name: &str| match name.strip_suffix('(') {
+        None => columns(name),
+        Some(function) if database.functions.names.contains_key(function) => given.get(function).cloned().flatten(),
+        // One of the engine's has its columns in small letters: which, is not
+        // told here, and a parameter of such a name may be one of them.
+        Some(_) => Some(routine.arg_names.iter().map(|name| name.to_ascii_lowercase()).collect()),
+    };
+    let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns, &quoted_columns);
     let body = match routine.body.trim().trim_end_matches(';').contains(';') {
         false => apart(&routine.body),
         true => {
@@ -2077,6 +2095,23 @@ fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &Vie
     if let Some(body) = body {
         routine.body = body;
     }
+}
+
+/// The columns `routines`, those of one name, have in a `FROM` list, but for
+/// the one that goes by the alias; `None` where they are not known.
+fn columns_given(database: &Database, routines: &[Routine]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for routine in routines.iter().filter(|r| r.kind == RoutineKind::Function) {
+        let outputs = routine.out_columns();
+        if let Some(columns) = routine.table_columns().ok()? {
+            names.extend(columns.into_iter().map(|(name, _)| name));
+        } else if !outputs.is_empty() {
+            names.extend(outputs.into_iter().map(|(_, name, _)| name));
+        } else if crate::core::rql::expr::cast_target(&routine.return_type).is_none() {
+            names.extend(columns_of(database, &ViewColumns::new(), &routine.return_type)?);
+        }
+    }
+    Some(names)
 }
 
 /// The same of a PL/pgSQL body that is put in where it is called: one that
@@ -2111,7 +2146,7 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
         crate::core::sql_scan::put_in(&e, edits)
     });
     routine.body = match expression {
-        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns) {
+        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns, &columns) {
             Some(e) => format!("BEGIN RETURN {e}; END"),
             None => routine.body.replacen(&put_in, &e, 1),
         },
@@ -2143,7 +2178,7 @@ fn computed_expression(routine: &Routine) -> Option<String> {
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
     let mut spelled = routine.clone();
     with_stored_names(database, &mut spelled);
-    with_parameters_apart(database, &mut spelled, &ViewColumns::new());
+    with_parameters_apart(database, &mut spelled, &ViewColumns::new(), &ViewColumns::new());
     with_variables_apart(database, &mut spelled, &ViewColumns::new());
     with_spelled_defaults(database, &mut spelled);
     let routine = &spelled;

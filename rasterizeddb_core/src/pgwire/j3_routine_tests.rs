@@ -398,6 +398,52 @@ async fn a_quoted_name_is_one_variable_wherever_it_stands() {
     .await;
 }
 
+/// `"ID"` is the parameter of an SQL function beside a column `id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_parameter_is_no_column_in_another_case() {
+    agree(&[
+        ("create table t (id int primary key, v int)", &[]),
+        ("create table m (\"ID\" int, w int)", &[]),
+        ("insert into t values (1, 10), (2, 20), (3, 30)", &[]),
+        ("insert into m values (1, 1), (2, 2)", &[]),
+        ("create function c1(\"ID\" int) returns bigint language sql as $$ select count(*) from t where id = \"ID\" $$", &[]),
+        ("select c1(1), c1(9)", &["1,0"]),
+        ("select id, c1(id) from t order by id", &["1,1", "2,1", "3,1"]),
+        ("create function c2(\"ID\" int) returns bigint language sql begin atomic select count(*) from t where id = c2.\"ID\"; end", &[]),
+        ("select c2(1)", &["1"]),
+        ("create function c3(\"ID\" int) returns bigint language sql as $$ select count(*) from t a join t b on a.id = b.id where a.id = \"ID\" $$", &[]),
+        ("select c3(1)", &["1"]),
+        ("create function c4(\"a b\" int, id int) returns setof t language sql as $$ select * from t where id >= \"a b\" order by id $$", &[]),
+        ("select * from c4(2, 0)", &["2,20", "3,30"]),
+        ("create function c5(\"ID\" int, \"id\" int) returns bigint language sql as $$ select count(*) from t where \"id\" = \"ID\" $$", &[]),
+        ("select c5(2, 7)", &["1"]),
+        // A column of the very name is the column's, and one in another case is not.
+        ("create function c6(\"ID\" int) returns bigint language sql as $$ select count(*) from m where \"ID\" = 1 or \"ID\" = $1 $$", &[]),
+        ("select c6(2)", &["2"]),
+        ("create function c7(id int) returns bigint language sql as $$ select count(*) from m where \"ID\" = id $$", &[]),
+        ("select c7(1)", &["1"]),
+        ("create function rows_of() returns table (id int, \"Vv\" int) language sql as $$ select id, v from t $$", &[]),
+        ("create function c8(\"ID\" int, \"Vv\" int) returns bigint language sql as $$ select count(*) from rows_of() where id = \"ID\" and \"Vv\" = 10 $$", &[]),
+        ("select c8(1, 0)", &["1"]),
+        ("create function c9(\"Key\" text) returns text language sql as $$ select value from jsonb_each_text('{\"a\": \"1\", \"b\": \"2\"}') where key = \"Key\" $$", &[]),
+        ("select c9('b')", &["2"]),
+        ("create function c10(\"ID\" int) returns int language sql as $$ with q as (select \"ID\") select q.\"ID\" + 1 from q $$", &[]),
+        ("select c10(4)", &["5"]),
+        ("create function u1(\"ID\" int, \"V\" int) returns void language sql as $$ update t set v = \"V\" where id = \"ID\" $$", &[]),
+        ("select u1(1, 11) is null", &["t"]),
+        ("create function u2(\"ID\" int, \"V\" int) returns void language sql as $$ insert into t values (\"ID\", \"V\") on conflict (id) do update set v = t.v + \"V\" where t.id = \"ID\" $$", &[]),
+        ("select u2(1, 100) is null", &["t"]),
+        ("select u2(4, 40) is null", &["t"]),
+        ("select * from t order by id", &["1,111", "2,20", "3,30", "4,40"]),
+        ("create procedure p1(\"ID\" int, \"V\" int) language sql as $$ update t set v = \"V\" where id = \"ID\"; delete from t where id = \"ID\" + 1 $$", &[]),
+        ("call p1(1, 7)", &[]),
+        ("create function d1(\"ID\" int) returns bigint language sql as $$ delete from t where id = \"ID\"; select count(*) from t $$", &[]),
+        ("select d1(3)", &["2"]),
+        ("select * from t order by id", &["1,7", "4,40"]),
+    ])
+    .await;
+}
+
 /// A name that is a variable and a column is refused, or is what the option says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn variable_conflict_says_which_a_name_is() {
