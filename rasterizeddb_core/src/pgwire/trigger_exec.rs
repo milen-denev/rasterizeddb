@@ -2573,7 +2573,8 @@ pub(super) async fn run_function(
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
     let run = trigger_whole::apart(run_function_body(database, &mut *named.state, routine, &ctx, &block, vars, depth));
-    let ran = plpgsql_statements::keeping(Box::pin(run)).await;
+    let run = Box::pin(crate::core::rql::statement_snapshot::outside(ctx.volatile, run));
+    let ran = plpgsql_statements::keeping(run).await;
     drop(named);
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
