@@ -103,3 +103,42 @@ async fn the_short_null_tests() {
     )
     .await;
 }
+
+/// A `WITH` before `VALUES` or before a query in parentheses, of a statement,
+/// a view, a table made of it and the rows of an `INSERT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_before_any_query() {
+    let (db, mut s) = with_tables().await;
+    ok(&db, &mut s, "CREATE TABLE wt (a INT, b INT)").await;
+    ok(&db, &mut s, "CREATE VIEW wv AS WITH q AS (SELECT 7 AS x) VALUES (3), ((SELECT x FROM q))").await;
+    ok(&db, &mut s, "CREATE TABLE wc AS WITH q AS (SELECT 7 AS x) (SELECT x FROM q)").await;
+    ok(&db, &mut s, "CREATE TABLE wd AS WITH q AS (SELECT 7 AS x) (VALUES (1), (2))").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("WITH q AS (SELECT 7 AS x) (VALUES (2))", &["2"]),
+            ("WITH q AS (SELECT 7 AS x) VALUES (2), ((SELECT x FROM q)) ORDER BY 1 DESC", &["7", "2"]),
+            ("(VALUES (1), (2)) ORDER BY 1 DESC LIMIT 1", &["2"]),
+            ("SELECT column1 FROM wv ORDER BY 1", &["3", "7"]),
+            ("SELECT x FROM wc", &["7"]),
+            ("SELECT column1 FROM wd ORDER BY 1", &["1", "2"]),
+            ("INSERT INTO wt WITH q AS (SELECT 1 AS x) (SELECT x, x FROM q) RETURNING a, b", &["1,1"]),
+            ("INSERT INTO wt (a) WITH q AS (SELECT 2 AS x) (VALUES ((SELECT x FROM q))) RETURNING a, b", &["2,NULL"]),
+            ("INSERT INTO wt (WITH q AS (SELECT 3 AS x) SELECT x, x FROM q) RETURNING a", &["3"]),
+            ("INSERT INTO wt (b, a) (WITH q AS (SELECT 4 AS x) SELECT x, x + 1 FROM q UNION ALL SELECT 6, 7) RETURNING a", &["5", "7"]),
+            ("INSERT INTO wt (VALUES (8, 9)) RETURNING b", &["9"]),
+            ("SELECT count(*) FROM wt", &["6"]),
+        ],
+    )
+    .await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("INSERT INTO wt WITH q AS (SELECT 1) (WITH r AS (SELECT 2 AS b) SELECT b, b FROM r)", "42601", "multiple WITH clauses not allowed"),
+            ("SELECT * FROM ((SELECT 1 LIMIT 1) LIMIT 1) q", "42601", "multiple LIMIT clauses not allowed"),
+        ],
+    )
+    .await;
+}

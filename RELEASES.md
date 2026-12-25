@@ -158,6 +158,7 @@ This release keeps the databases of different customers on one server further ap
 - **A derived table, a `LATERAL` item or a `WITH` query may give two columns one name**, as in PostgreSQL: `SELECT * FROM (SELECT a.id, b.id FROM a, b) q` shows both. It was refused, and in a few forms the name read the second. A reference that may mean either is refused (`42702`). `unnest(a, b)` without a list of names calls every column `unnest`.
 - `x ISNULL` and `x NOTNULL` work wherever `x IS NULL` and `x IS NOT NULL` do.
 - `ORDER BY` a position over a join sorts by the item in that place when an earlier item has the same name.
+- **A `WITH` may stand before `VALUES` and before a query in parentheses**, in a statement, a view, `CREATE TABLE … AS` and `INSERT INTO t WITH …`: `WITH q AS (…) (VALUES (2))`, `INSERT INTO t (WITH … SELECT …)`, `INSERT INTO t (VALUES …)`. These were syntax errors. `ORDER BY` or `LIMIT` inside and after the same parentheses is refused in a derived table too (`42601`).
 
 ### Functions a table calls
 

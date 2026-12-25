@@ -14438,6 +14438,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(message) = crate::core::sql_scan::repeated_with(&stmt) {
         return Err(("42601", message));
     }
+    // `INSERT INTO t (WITH q AS (…) SELECT …)`, before the `WITH` is moved.
+    if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
