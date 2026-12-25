@@ -842,6 +842,46 @@ async fn a_settling_table_is_dropped_without_another_roles_relations() {
     ok(&db, &mut s, "DROP VIEW ch_settled").await;
 }
 
+/// A settled side its owner made again, with the view of both, is kept up and
+/// dropped with the table as the first ones were. A view of another query is
+/// left as it was written.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_of_both_made_again_is_the_settling_tables() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    for (name, only, shown) in [("cq", "", 1), ("cr", " WHERE id > 1", 0)] {
+        act_as(&mut s, Some("maker"));
+        for sql in [
+            format!("CREATE SETTLING TABLE {name} (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)"),
+            format!("DROP TABLE {name}_settled CASCADE"),
+            format!("CREATE TABLE {name}_settled (id INT, done BOOLEAN)"),
+            format!("CREATE VIEW {name}_all AS SELECT id, done FROM {name} UNION ALL SELECT id, done FROM {name}_settled{only}"),
+            format!("GRANT SELECT ON {name}_all TO reader"),
+            format!("ALTER TABLE {name} ADD COLUMN n INT"),
+            format!("INSERT INTO {name} VALUES (1, true, 3)"),
+            format!("SETTLE TABLE {name}"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        assert_eq!(ok(&db, &mut s, &format!("SELECT n FROM {name}_settled WHERE n = 3")).await, 1);
+        act_as(&mut s, Some("reader"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_all")).await, shown);
+        match only {
+            "" => assert_eq!(ok(&db, &mut s, &format!("SELECT n FROM {name}_all WHERE n = 3")).await, 1),
+            _ => drop(refused(&db, &mut s, &format!("SELECT n FROM {name}_all")).await),
+        }
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("DROP SETTLING TABLE {name}")).await;
+        let e = refused(&db, &mut s, &format!("SELECT * FROM {name}_all")).await;
+        assert!(e.contains(&format!("{name}_all")), "{e}");
+        // (Free again: the view is gone, and not only what it read.)
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_all (id INT)")).await;
+    }
+}
+
 /// A settled side given another name frees its own, as a dropped one does:
 /// the table and the view another role makes under the two names get no rows.
 #[cfg(feature = "columnar")]

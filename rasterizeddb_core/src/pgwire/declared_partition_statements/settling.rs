@@ -266,6 +266,24 @@ fn reads(view: &crate::core::rql::views::ViewDef, name: &str) -> bool {
     view.deps.iter().any(|d| d.eq_ignore_ascii_case(name))
 }
 
+/// The view of both of settling table `name`, when there is one. For a marked
+/// entry ([`Entry::is_marked`]), whose view went with its settled side, that
+/// is a view the table's owner has made again under the name.
+async fn view_of_both(
+    database: &Arc<Database>,
+    acl: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    found: &Entry,
+    tx: Option<TxId>,
+) -> Result<Option<crate::core::rql::views::ViewDef>, Failure> {
+    use crate::core::rql::privileges::owner_of;
+    use crate::core::rql::views::{ViewKind, lookup};
+    let marked = found.is_marked(name);
+    let whole = if marked { found.made_whole() } else { found.whole.clone() };
+    let view = lookup(database, &whole, tx).await.map_err(engine)?;
+    Ok(view.filter(|v| reads(v, name) && (!marked || (v.kind == ViewKind::View && owner_of(acl, &whole) == owner_of(acl, name)))))
+}
+
 /// Whether the table named `found.settled` is the settled side of `name`
 /// still, and not one another role made under that name once the side was
 /// dropped: the owner of `name` acts as its owner, or, where one of the two
@@ -342,13 +360,12 @@ fn columns_of(database: &Database, name: &str) -> Result<(Vec<String>, Vec<Strin
 }
 
 fn view_of(name: &str, settled: &str, whole: &str, names: &[String]) -> String {
+    format!("CREATE VIEW {} AS {}", quote_ident(whole), query_of_both(name, settled, names))
+}
+
+fn query_of_both(name: &str, settled: &str, names: &[String]) -> String {
     let names = names.join(", ");
-    format!(
-        "CREATE VIEW {} AS SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}",
-        quote_ident(whole),
-        quote_ident(name),
-        quote_ident(settled)
-    )
+    format!("SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}", quote_ident(name), quote_ident(settled))
 }
 
 /// The rule, checked against the table it is over: one the table cannot
@@ -442,11 +459,9 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     // owner, grants and policies. (A view is refused to any but its owner.)
     let acl = tri!(crate::core::rql::privileges::load_shared(database, Some(tx)).await.map_err(engine));
     let mut dropped = Vec::new();
-    if !found.is_marked(name) {
-        let view = tri!(crate::core::rql::views::lookup(database, &found.whole, Some(tx)).await.map_err(engine));
-        if view.is_some_and(|v| reads(&v, name)) {
-            dropped.push(("VIEW", found.whole.as_str()));
-        }
+    let view = tri!(view_of_both(database, &acl, name, &found, Some(tx)).await);
+    if let Some(view) = &view {
+        dropped.push(("VIEW", view.name.as_str()));
     }
     if database.has_table(&found.settled) {
         if tri!(is_its_side(database, &acl, name, &found, Some(tx)).await) {
@@ -533,23 +548,34 @@ async fn align(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entr
     }
     if added || has.iter().any(|h| !names.contains(h)) {
         // The view names the columns it was made over.
-        let shown = database.schema_view(&found.whole).map(|v| visible_fields(v.schema()).iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>());
-        // (One of the name that is not over the table is not its view.)
-        let its = match crate::core::rql::views::lookup(database, &found.whole, own.state.current_tx()).await.map_err(engine)? {
-            Some(view) => reads(&view, name),
-            None => shown.is_none(),
+        use crate::core::rql::privileges;
+        let tx = own.state.current_tx();
+        let marked = found.is_marked(name);
+        let whole = &if marked { found.made_whole() } else { found.whole.clone() };
+        let shown = database.schema_view(whole).map(|v| visible_fields(v.schema()).iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>());
+        // (One of the name that is not over the table is not its view. One
+        // its owner made again is when it shows what this one did: another
+        // query of theirs is not written over.)
+        let its = if marked {
+            let acl = privileges::load(database, tx).await.map_err(engine)?;
+            let plain = |sql: &str| sql.replace(|c: char| c == '"' || c.is_whitespace(), "").to_lowercase();
+            let was = plain(&query_of_both(name, &found.settled, &has));
+            view_of_both(database, &acl, name, found, tx).await?.is_some_and(|v| plain(&v.definition) == was)
+        } else {
+            match crate::core::rql::views::lookup(database, whole, tx).await.map_err(engine)? {
+                Some(view) => reads(&view, name),
+                None => shown.is_none(),
+            }
         };
         if its && shown.as_ref() != Some(&names) {
             // The same view still: its owner and its grants stay.
-            use crate::core::rql::privileges;
-            let tx = own.state.current_tx();
             let mut kept = privileges::load(database, tx).await.map_err(engine)?;
-            kept.retain(|r| r.relation == found.whole);
-            own.run(&format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole))).await?;
-            own.run(&view_of(name, &found.settled, &found.whole, &names)).await?;
+            kept.retain(|r| r.relation == *whole);
+            own.run(&format!("DROP VIEW IF EXISTS {}", quote_ident(whole))).await?;
+            own.run(&view_of(name, &found.settled, whole, &names)).await?;
             if !kept.is_empty() {
                 // (The job's, which has just made it.)
-                privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(&found.whole)), tx).await.map_err(engine)?;
+                privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(whole)), tx).await.map_err(engine)?;
                 for row in &kept {
                     privileges::put(database, row, tx).await.map_err(engine)?;
                 }
