@@ -3196,9 +3196,10 @@ impl Database {
             return;
         }
         let tx = self.transactions.begin();
-        for sql in statements {
-            self.replication.note_statement(tx, sql, None);
-        }
+        // (Not marked with a client's zone, which no such statement reads.)
+        crate::core::statement_clock::for_no_client(|| {
+            statements.iter().for_each(|sql| self.replication.note_statement(tx, sql, None));
+        });
         let _ = self.replication.commit_record(tx);
         drop(self.commit_transaction(tx));
     }

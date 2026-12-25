@@ -37,6 +37,8 @@
 //! with the next write to the table or the clean stop, whichever is first, so
 //! a crash straight after one forgets it. Not in a Raft group, where it is
 //! written down for the next leader ([`crate::core::rql::serial_records`]).
+//! Peers that replicate the statements are told of it
+//! (`sequence_catalog::where_it_is`), and it is no more lasting there.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -1829,7 +1831,8 @@ pub mod session {
         /// then, by where the counter is: the row is to say so.
         pub set: HashMap<usize, (String, Arc<super::ExplicitSequence>)>,
         /// The counters without one that a `nextval` or `setval` moved since
-        /// then, by name, in a Raft group (`serial_records`).
+        /// then, by name, in a Raft group (`serial_records`) and where peers
+        /// replicate the statements, which are told of the `setval`s.
         pub counted: HashMap<String, Counted>,
     }
 

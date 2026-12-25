@@ -755,10 +755,25 @@ Values the *engine* generates internally are not affected — see §3.1.
 
 **Sequences are counted by each node.** What a node has not received it does not
 count past, so two nodes that take a number from one sequence at the same moment
-can take the same one, and the second row to arrive meets the first (`23505` on
-the peer). Insert into such a table on one node, give each node a sequence of
-its own (`START 1 INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in
-the statement, or use `UUID` keys.
+can take the same one. Nodes that write to one table at once are not promised
+different numbers. Where the column is a key, neither node takes the other's
+row: the stream stops with `23505` on both under the `abort` policy, and under
+the others each keeps its own row. An `INSERT … ON CONFLICT` of that column that
+made a row is sent as a plain `INSERT`, so it does not write over the other
+node's; one that names another key, or none, is sent as it was written. Where
+the column is no key, both nodes have both rows, with one number. Insert into
+such a table on one node, give each node a sequence of its own (`START 1
+INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in the statement, or
+use `UUID` keys.
+
+**A `setval`, and `ALTER SEQUENCE … RESTART`, reach the peers.** The sequence of
+a serial or identity column goes on there after the value that was set. One made
+with `CREATE SEQUENCE` goes on after the 32 values this node has reserved from
+there. Forward and back, and a `setval` at once, whatever becomes of its
+transaction; in one that has changed the schema, with its commit. Numbers that
+another node takes at the same moment are not covered, as above. With strict
+replication, a `setval` is an error (`25006`) while too few peers stream; the
+node it ran on has moved the sequence then.
 
 **A session's temporary tables** are made on the peers too, in memory, since a
 later write may read them. A peer that is restarted has lost them: statements
@@ -857,6 +872,9 @@ These are not checked. While a 1.2.9 node is among them:
   `DEFERRABLE` foreign keys and in one `INSERT` too, and do not call sequence
   functions (`nextval`, `currval`, `setval`) in statements on the 1.2.9 node.
   The stream stops at such a statement, between two 1.2.9 nodes as well.
+- Run a `setval` on every node. A 1.2.9 node tells nobody of one. It passes over
+  what a 1.2.10 node says of a serial column's sequence, and reads that of a
+  `CREATE SEQUENCE` at its next start.
 - Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
   takes them and does not enforce them, and a 1.2.10 peer does.
 - Row security policies are kept by a 1.2.9 node and not enforced there.

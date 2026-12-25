@@ -36987,8 +36987,9 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
             false => sql,
         };
         // (Outside every transaction nothing takes it from there to a peer:
-        // who runs one so sends it, `Database::tell_peers`.)
-        if tx != crate::core::mvcc::transaction::FROZEN_TX {
+        // who runs one so sends it, `Database::tell_peers`. Nor is a client's
+        // sent that reads as a word between the nodes: it drops nothing.)
+        if tx != crate::core::mvcc::transaction::FROZEN_TX && !crate::core::rql::sequence_catalog::is_a_counters(sent) {
             database.replication.note_statement(tx, sent, table);
         }
         // A shard's Raft group carries schema changes as statements, in
@@ -37648,6 +37649,11 @@ async fn insert_row_resolved(
         },
         None => None,
     };
+    // Its conflict, on a peer, could only be with another row's number.
+    let by_its_number = drawn_rewrite.is_some()
+        && target
+            .as_ref()
+            .is_some_and(|t| crate::core::rql::replicated_values::drawn::conflicts_by_a_number(database.id, row_data, t.schema()));
     let (row_data, query) = match drawn_rewrite.as_deref() {
         Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
         _ => (row_data, query),
@@ -38012,7 +38018,7 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            let text = row_data.statement_text_ref();
+            let text = if by_its_number { std::borrow::Cow::Borrowed(row_data.query.as_str()) } else { row_data.statement_text_ref() };
             let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
             note_write(&database, tx, depth, &text, Some(table_name));
             if let Some(row) = returned_row {

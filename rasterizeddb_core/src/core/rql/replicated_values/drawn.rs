@@ -148,6 +148,33 @@ pub(crate) fn of_insert(database: u64, row_data: &InsertRowData, schema: &TableS
     }))
 }
 
+/// Whether the `ON CONFLICT` of the one-row `INSERT` `row_data` asks after a
+/// column that takes the next number of a sequence. A row that was inserted
+/// here under such a one is new, and is sent without the clause: a peer that
+/// has the number has it in another row, of its own, for which it took the
+/// same at the same moment. With the clause it updated or kept that one, and
+/// the nodes had two rows under one key with nothing said.
+pub(crate) fn conflicts_by_a_number(database: u64, row_data: &InsertRowData, schema: &TableSchema) -> bool {
+    let columns = match &row_data.on_conflict_update {
+        Some(update) => &update.arbiter,
+        None => &row_data.on_conflict_target.columns,
+    };
+    if columns.is_empty() {
+        return false;
+    }
+    let Some(assignments) = lexer_ir::assignments_of_insert(&row_data.query) else { return false };
+    let draws = |text: &str| calls(text).iter().any(|(_, moves)| *moves);
+    columns.iter().any(|column| {
+        let given = assignments
+            .iter()
+            .find(|(name, value)| name.eq_ignore_ascii_case(column) && !value.trim().eq_ignore_ascii_case("DEFAULT"));
+        match given {
+            Some((_, value)) => draws(value),
+            None => declared_for(column, &schema.defaults).is_some_and(|d| d.current(database).is_ok_and(|text| draws(&text))),
+        }
+    })
+}
+
 /// `text`, an `INSERT` of one row that ran here, as the peers may run it: with
 /// the number of a `GENERATED ALWAYS` identity column in it, which only
 /// `OVERRIDING SYSTEM VALUE` may give. (The clause was taken out before.)

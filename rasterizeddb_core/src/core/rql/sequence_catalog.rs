@@ -1015,13 +1015,29 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
     #[cfg(feature = "sharding_raft")]
     Box::pin(crate::core::rql::serial_records::record_with(database, block)).await?;
     let elsewhere = counted_elsewhere(database);
+    let peers = has_peers(database);
+    if peers {
+        // What a `RESTART` or a `setval` of the block did to those is known in
+        // memory alone.
+        let moved: Vec<String> = sequence::moved_in(database.id, block).iter().filter_map(|name| where_it_is(database.id, name)).collect();
+        crate::core::statement_clock::for_no_client(|| {
+            moved.iter().for_each(|sql| database.replication.note_statement(block, sql, None));
+        });
+    }
     for (name, s) in sequence::changed_in(database.id, block) {
         let called = s.called.load(Ordering::SeqCst);
         // Held and not replaced (its table was renamed), this very counter
         // stays when the commit fails, or a prepared one is rolled back, and
         // its row as it was: not taken to reach further than that.
         let kept = !is_an_open_blocks(database.id, &name, &s);
-        if called && let Some(target) = sequence::reserve_needed(&s) {
+        // The peers go on after the row, also from further back.
+        let set_back = peers && called && s.placed.load(Ordering::SeqCst) && !is_temporary(database.id, &name);
+        let needed = sequence::reserve_needed(&s);
+        if set_back && needed.is_none() {
+            let target = sequence::reserve_target(&s, s.last.load(Ordering::SeqCst));
+            run(database, &value_update(&name, target, true, ""), Some(block)).await?;
+            s.reserved.store(target, Ordering::SeqCst);
+        } else if called && let Some(target) = needed {
             run(database, &value_update(&name, target, true, ""), Some(block)).await?;
             if !kept {
                 reserved_to(&s, target);
@@ -1093,7 +1109,10 @@ fn as_its_row(s: &ExplicitSequence) -> bool {
 /// is; to one that is covered, or back, only this node knew of it, and a crash
 /// or the next leader went on after the reservation.
 ///
-/// Not where other nodes count too: to them the row says how far to go on.
+/// Peers go on after what the row says, whichever way it was set: theirs says
+/// at once how far this node may go. Told of the value itself, one gave the
+/// next ones too until it was told of the reservation. Not in a certified
+/// group, where a row that goes back is another node's restart.
 /// `block`: the session's open one, which is not to have changed any of them.
 async fn record_set(
     database: &Arc<Database>,
@@ -1124,9 +1143,10 @@ async fn record_set(
         let written = tokio::spawn(async move {
             let _alone = alone;
             let (last, called) = sequence::alone_with(own.id, &name, &s, lowered);
-            write_value(&own, &name, last, called, "").await?;
+            let (to, called) = if has_peers(&own) { (sequence::reserve_target(&s, last), true) } else { (last, called) };
+            write_value(&own, &name, to, called, "").await?;
             if called {
-                written_to(own.id, &name, &s, last, last);
+                written_to(own.id, &name, &s, last, to);
             }
             Ok(())
         })
@@ -1574,6 +1594,94 @@ pub(crate) fn counted_elsewhere(database: &Database) -> bool {
     database.replication.is_active()
 }
 
+/// Whether peers that replicate `database`'s statements follow its sequences:
+/// they are told where a `setval` put one. Not a certified group, each node of
+/// which counts values of its own.
+fn has_peers(database: &Database) -> bool {
+    behind_by() == 0 && counted_elsewhere(database)
+}
+
+/// Where the statement that says so begins ([`where_it_is`]).
+const COUNTER_AT: &str = "DROP TABLE IF EXISTS \"__rdb_counter_";
+
+/// Whether `sql` is what only a node says to its peers ([`where_it_is`]).
+pub(crate) fn is_a_counters(sql: &str) -> bool {
+    sql.starts_with(COUNTER_AT)
+}
+
+/// The statement that tells the peers where `database`'s counter `name`, which
+/// has no row of its own, stands: `None` for any other sequence, and for a
+/// temporary table's. The drop of a table that no node has, with the value,
+/// `t` or `f` (still to be given) and the bytes of the name in what it calls
+/// it: a 1.2.9 node runs that and changes nothing, where it would stop at
+/// anything it does not know.
+fn where_it_is(database: u64, name: &str) -> Option<String> {
+    if name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) || sequence::explicit(database, name).is_some() {
+        return None;
+    }
+    let last = sequence::current(database, name)?;
+    let (value, called) = match sequence::is_uncalled(database, name) {
+        true => (last.saturating_add(1), 'f'),
+        false => (last, 't'),
+    };
+    let name: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{COUNTER_AT}{value}_{called}_{name}\""))
+}
+
+/// What [`where_it_is`] made, read: the counter, its value and whether that
+/// was given.
+fn read_where(statement: &str) -> Option<(String, i64, bool)> {
+    let mut parts = statement.strip_prefix(COUNTER_AT)?.strip_suffix('"')?.splitn(3, '_');
+    let value = parts.next()?.parse().ok()?;
+    let called = match parts.next()? {
+        "t" => true,
+        "f" => false,
+        _ => return None,
+    };
+    let digits = parts.next()?.as_bytes();
+    let bytes = digits.chunks(2).map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    Some((String::from_utf8(bytes).ok()?, value, called))
+}
+
+/// Whether `statement`, of a peer's transaction, says where a counter was put
+/// there ([`where_it_is`]); it is put there here. At once and for good, as a
+/// `setval` is. One whose table is gone here is passed over.
+pub(crate) fn counter_told(database: &Database, statement: &str) -> bool {
+    let Some((name, value, called)) = read_where(statement) else { return false };
+    let read_here = || implicit_sequences(database).iter().any(|(s, _, _)| s.eq_ignore_ascii_case(&name));
+    if sequence::explicit(database.id, &name).is_none() && read_here() {
+        let _ = sequence::set_value(database.id, &name, value, called);
+    }
+    true
+}
+
+/// Tells the peers where `names`, counters without a row that a `setval` of
+/// this statement moved, stand. `block`: the session's open one. A `setval` is
+/// not taken back with it, so it is told now; but with its commit where the
+/// block has changed the schema, for the peers may not have the table yet.
+async fn tell_set(database: &Arc<Database>, names: Vec<String>, block: Option<TxId>) -> Result<(), String> {
+    let statements: Vec<String> = names.iter().filter_map(|name| where_it_is(database.id, name)).collect();
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let note = |tx| crate::core::statement_clock::for_no_client(|| statements.iter().for_each(|sql| database.replication.note_statement(tx, sql, None)));
+    if let Some(block) = block.filter(|block| database.block_ddl_len(*block) > 0) {
+        note(block);
+        return Ok(());
+    }
+    // As any write is under strict replication.
+    database.replication.admit_write()?;
+    if block.is_some() {
+        // Nobody waits for the peers with a block's locks in hand.
+        database.tell_peers(&statements);
+        return Ok(());
+    }
+    let tx = database.transactions.begin();
+    note(tx);
+    let family = database.commit_transaction(tx);
+    database.publish_transaction(family).await
+}
+
 /// Whether `row` says of values further on than those `s` has handed out.
 pub(crate) fn is_past(row: &SequenceDef, s: &ExplicitSequence) -> bool {
     let last = s.last.load(Ordering::SeqCst);
@@ -1849,6 +1957,11 @@ pub async fn flush(
         Some(session) if grouped || sequence::session::any_set() => session.lock().unwrap_or_else(|e| e.into_inner()).take_moved(),
         _ => Default::default(),
     };
+    // Of the counters without a row, those a `setval` moved, for the peers.
+    let told: Vec<String> = match !counted.is_empty() && has_peers(database) {
+        true => counted.iter().filter(|(_, c)| c.set.is_some()).map(|(name, _)| name.clone()).collect(),
+        false => Vec::new(),
+    };
     // The counters without a row here.
     #[cfg(feature = "sharding_raft")]
     if grouped {
@@ -1863,10 +1976,14 @@ pub async fn flush(
     }
     #[cfg(not(feature = "sharding_raft"))]
     let _ = (grouped, counted);
+    if !told.is_empty() {
+        // Boxed: rare, and part of every statement's future otherwise.
+        Box::pin(tell_set(database, told, tx.map(|tx| database.transactions.top_level(tx)))).await?;
+    }
     if !database.has_table(SEQUENCE_TABLE) {
         return Ok(());
     }
-    if !set.is_empty() && !counted_elsewhere(database) {
+    if !set.is_empty() && (has_peers(database) || !counted_elsewhere(database)) {
         let block = tx.map(|tx| database.transactions.top_level(tx));
         if sequence::any_changed() {
             crate::core::rql::executor::settle_restarts(database);
@@ -2574,6 +2691,24 @@ mod tests {
 
     fn create(sql: &str) -> SequenceStatement {
         parse_sequence_statement(sql).expect("a sequence statement").expect("parses")
+    }
+
+    #[test]
+    fn where_a_counter_stands_is_read_as_it_was_written() {
+        let database = u64::MAX - 7;
+        for (name, value, called) in [("t_id_seq", 100, true), ("it's \"é\"_id_seq", 7, false), ("n_seq", -3, true)] {
+            sequence::set_value(database, name, value, called).unwrap();
+            let told = where_it_is(database, name).expect("it has no row");
+            assert!(is_a_counters(&told), "{told}");
+            assert_eq!(read_where(&told), Some((name.to_string(), value, called)), "{told}");
+            // What 1.2.9 makes of it: a table it does not have.
+            let (table, if_exists) = crate::core::rql::lexer_alter::parse_drop_table(&told).unwrap();
+            assert!(if_exists && table.starts_with("__rdb_counter_"), "{table}");
+        }
+        for other in ["DROP TABLE t", "DROP TABLE IF EXISTS \"__rdb_counter_1_t_6g\"", "DROP TABLE IF EXISTS \"__rdb_counter_1_x_61\"", "DROP TABLE IF EXISTS \"__rdb_counter_1_t_61\";"] {
+            assert_eq!(read_where(other), None, "{other}");
+        }
+        assert_eq!(where_it_is(database, &format!("{}00000000000000a1_t_id_seq", crate::core::rql::cte::SESSION_TABLE_PREFIX)), None);
     }
 
     #[test]

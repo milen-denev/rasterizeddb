@@ -1107,6 +1107,10 @@ async fn apply_one(
                 }
                 continue;
             }
+            // Where a `setval` put the counter of a serial column there.
+            if crate::core::rql::sequence_catalog::counter_told(database, statement) {
+                continue;
+            }
             // A catalogue change, on the default stream: made in this node's
             // catalogue, not run as a statement (`CatalogOp`). A schema-only
             // record, so it is marked in flight before it runs, and applying

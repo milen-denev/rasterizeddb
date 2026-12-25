@@ -97,6 +97,101 @@ async fn a_peer_has_the_numbers_a_row_took_here() {
     assert_eq!(there, here);
 }
 
+/// Waits until `read` answers `wanted` on `node`.
+async fn until(node: &Arc<Database>, read: &str, wanted: &str) {
+    let mut s = session(node);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let got = q(node, &mut s, read).await.ok().and_then(|rows| rows.first()?.first()?.clone()).unwrap_or_default();
+        if got == wanted {
+            return;
+        }
+        assert!(Instant::now() < end, "{read}: {got}, not {wanted}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Breaks when a `setval`, or a `RESTART` of a serial column's sequence, stays
+/// on the node it was run on: the other went on from its own count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_goes_on_where_a_sequence_was_set() {
+    let nodes = pair().await;
+    let mut t = session(&nodes[1]);
+    let next = "INSERT INTO n (a) VALUES (0) RETURNING id";
+    let one = |rows: Vec<Vec<Option<String>>>| rows[0][0].clone().unwrap_or_default();
+    after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE SEQUENCE sq",
+            "CREATE TABLE n (id SERIAL PRIMARY KEY, a INT)",
+            "INSERT INTO n (a) VALUES (1), (2)",
+            "SELECT setval('n_id_seq', 100)",
+            "SELECT setval('sq', 500)",
+        ],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "101");
+    let far: i64 = one(ok(&nodes[1], &mut t, "SELECT nextval('sq')").await).parse().unwrap();
+    assert!(far > 500, "{far}");
+    until(&nodes[0], "SELECT count(*) FROM n WHERE id = 101", "1").await;
+
+    // Back, too.
+    after(&nodes, "m2", &["SELECT setval('n_id_seq', 50)", "SELECT setval('sq', 10)"], "SELECT 1").await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "51");
+    let back: i64 = one(ok(&nodes[1], &mut t, "SELECT nextval('sq')").await).parse().unwrap();
+    assert!(back > 10 && back < 500, "{back}");
+    until(&nodes[0], "SELECT count(*) FROM n WHERE id = 51", "1").await;
+
+    after(&nodes, "m3", &["ALTER SEQUENCE n_id_seq RESTART WITH 200"], "SELECT 1").await;
+    assert_eq!(one(ok(&nodes[1], &mut t, next).await), "200");
+
+    // Of a table that comes with the same block, and before a value.
+    after(
+        &nodes,
+        "m4",
+        &["BEGIN", "CREATE TABLE late (id SERIAL, a INT)", "SELECT setval('late_id_seq', 40, false)", "COMMIT"],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, "INSERT INTO late (a) VALUES (0) RETURNING id").await), "40");
+}
+
+/// Breaks when a number both nodes took at once ends in two different rows
+/// under one key with nothing said: an `ON CONFLICT` of the number's column
+/// updated, or kept, the other node's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_taken_on_both_nodes_is_a_unique_violation() {
+    let nodes = pair().await;
+    after(&nodes, "m1", &["CREATE TABLE n (id SERIAL PRIMARY KEY, a TEXT)"], "SELECT 1").await;
+    // Neither hears of the other's row before it has taken the number.
+    let hold = |held: bool| nodes.iter().for_each(|node| node.replication.peers()[0].set_paused(held));
+    hold(true);
+    for (node, sql) in [
+        (&nodes[0], "INSERT INTO n (a) VALUES ('one') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a"),
+        (&nodes[1], "INSERT INTO n (a) VALUES ('two') ON CONFLICT (id) DO NOTHING"),
+    ] {
+        ok(node, &mut session(node), sql).await;
+    }
+    hold(false);
+    let end = Instant::now() + Duration::from_secs(60);
+    for node in &nodes {
+        loop {
+            let said = node.replication.peers()[0].snapshot(0).last_error.unwrap_or_default();
+            if said.to_ascii_lowercase().contains("unique") || said.contains("23505") {
+                break;
+            }
+            assert!(Instant::now() < end, "the row was taken: {said:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    for (node, own) in [(&nodes[0], "one"), (&nodes[1], "two")] {
+        let rows = ok(node, &mut session(node), "SELECT string_agg(id || a, ',') FROM n").await;
+        assert_eq!(rows[0][0].as_deref(), Some(format!("1{own}").as_str()));
+    }
+}
+
 /// Breaks when the call goes as it was written: the peer has no session it is
 /// a number of, and stopped following.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -683,6 +683,10 @@ impl Replication {
     }
 
     pub fn set_active(&self, active: bool) {
+        if active {
+            // Its peers are to know of what a `setval` does.
+            crate::core::rql::sequence::others_count();
+        }
         self.active.store(active, Ordering::Relaxed);
         info!(
             "Replication {}",
