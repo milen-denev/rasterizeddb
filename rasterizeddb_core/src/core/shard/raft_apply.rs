@@ -279,6 +279,13 @@ pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
     run_block(just_elected(group)).map_err(std::io::Error::other)
 }
 
+/// Whether another member of the group holds data: a voter that is no witness,
+/// or a learner. As of the last turn of the group's loop.
+#[cfg(feature = "sharding_2pc")]
+pub fn others_hold_data() -> bool {
+    RAFT.get().is_some_and(|(group, _, _)| group.status().others_hold_data)
+}
+
 /// `Ok` once this node leads its group and has applied everything earlier
 /// leaders proposed, itself included: what was proposed before is applied
 /// here, or never will be.
@@ -918,7 +925,7 @@ impl ShardMachine {
             return Ok(());
         }
         // One prepared in two phases here, whose COMMIT PREPARED proposed it
-        // and is not waiting any more, has the entry's rows.
+        // and is not waiting any more, has the entry's rows, or gives way.
         #[cfg(feature = "sharding_2pc")]
         if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && db.prepared_went_through(c.origin_tx)? {
             log::debug!("raft apply: entry {index} is the prepared transaction {}, committed here", c.origin_tx);

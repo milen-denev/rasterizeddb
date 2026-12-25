@@ -115,6 +115,70 @@ async fn a_prepared_transaction_ends_as_the_group_has_it() {
     assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(10), Some(20)));
 }
 
+/// One prepared before a restart that did not keep its savepoints (1.2.9 kept
+/// nothing of them) has not all the entry's rows: the entry is written, and
+/// its COMMIT PREPARED says that it was committed.
+///
+/// Mutation: `prepared_is_whole` always true.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_that_lacks_rows_gives_way_to_its_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+        let tx = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (3, 10)", Some(tx)).await.unwrap();
+        // As an UPDATE of several rows runs in a block.
+        let savepoint = db.transactions.begin_savepoint(tx);
+        exec(&db, "UPDATE t SET n = 10", Some(savepoint)).await.unwrap();
+        db.transactions.release_savepoint(savepoint);
+        db.prepare_transaction(tx, "g", || Ok(())).unwrap();
+        let mut ops: Vec<Op> =
+            [1, 2].map(|id| Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, 10) }).into();
+        ops.push(Op::Insert { table: "t".to_string(), row: row(&db, 3, 10) });
+        let entry = capture::encode(&Command { origin_node: 7, origin_tx: tx, database: DATABASE.to_string(), ops, cert: None });
+        let location = db.location.clone().unwrap();
+        let kept = std::path::Path::new(&location).join(format!("rdb_prepared_kept.{tx}"));
+        if damaged {
+            std::fs::write(&kept, b"not whole").unwrap();
+        } else {
+            std::fs::remove_file(&kept).unwrap();
+        }
+        db.sync_durable().unwrap();
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::InProgress);
+        // Twice, as after another restart: nothing is written again.
+        for _ in 0..2 {
+            let mut machine = ShardMachine::new(catalog.clone(), 7, 0).unwrap();
+            machine.apply(1, &entry).unwrap();
+            for id in [1, 2, 3] {
+                assert_eq!(value(&db, id).await, Some(10), "damaged {damaged}: row {id}");
+            }
+            let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+            assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 3, "damaged {damaged}");
+        }
+        assert!(db.finish_prepared("g", false, || {}).err().unwrap().starts_with("55000"));
+        db.finish_prepared("g", true, || {}).unwrap();
+        assert!(!kept.exists());
+        assert!(db.finish_prepared("g", true, || {}).err().unwrap().starts_with("42704"));
+        assert_eq!(value(&db, 3).await, Some(10));
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+    }
+}
+
 /// An entry whose transaction did not commit here is applied however long it
 /// took to come: vacuum has let the outcome be forgotten, and a forgotten one
 /// reads as committed. One whose transaction did commit is not applied twice.
@@ -415,6 +479,20 @@ async fn own_commit_child() {
     drop(family);
     assert_eq!((db.transactions.outcome(alone), group.halted()), (TxOutcome::Aborted, None));
     accepted().expect("the group goes on");
+
+    // One prepared by 1.2.9, which kept no changes of it: this group has no
+    // other member that would lack them.
+    #[cfg(feature = "sharding_2pc")]
+    {
+        let old = db.transactions.begin();
+        db.transactions.mark_wrote(old);
+        db.prepare_transaction(old, "old", || Ok(())).unwrap();
+        let kept = format!("rdb_prepared_kept.{old}");
+        std::fs::remove_file(std::path::Path::new(db.location.as_deref().unwrap()).join(kept)).unwrap();
+        assert!(!others_hold_data());
+        db.finish_prepared("old", true, || {}).unwrap();
+        assert_eq!(db.transactions.outcome(old), TxOutcome::Committed);
+    }
 
     // A block an entry of another leader's has ended is not proposed.
     let ended = db.transactions.begin();

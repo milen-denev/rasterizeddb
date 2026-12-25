@@ -2859,11 +2859,16 @@ impl Database {
 
     /// The Raft group applies the entry of `tx`, this node's, and no session
     /// waits for it: the server restarted, or the answer was lost. If `tx` is
-    /// prepared here, it has all the rows of the entry, and commits: `true`,
-    /// and there is nothing to apply. Its COMMIT PREPARED finds it committed.
+    /// prepared here and has all the rows of the entry, it commits: `true`,
+    /// and there is nothing to apply. One that may lack some is rolled back,
+    /// and the entry is applied. Its COMMIT PREPARED finds it committed.
     #[cfg(all(feature = "sharding_raft", feature = "sharding_2pc"))]
     pub(crate) fn prepared_went_through(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
         if self.transactions.outcome(tx) != crate::core::mvcc::TxOutcome::InProgress || !self.prepared()?.values().any(|t| *t == tx) {
+            return Ok(false);
+        }
+        if !self.prepared_is_whole(tx)? {
+            self.give_way_to_entry(tx)?;
             return Ok(false);
         }
         let mut family = self.family_of(tx);

@@ -17,6 +17,13 @@
 //! for a Raft group, and its statements for the replication peers. A server
 //! older than 1.2.10 does not look at that file: after a restart it commits
 //! the rows written outside savepoints alone.
+//!
+//! **An entry the group has** of one whose COMMIT PREPARED had no answer ends it
+//! as the group applies it (`Database::prepared_went_through`): committed,
+//! where it still has all its rows here. Where it may not (no such file, or
+//! savepoints a start took for a crash's), it is rolled back and the entry is
+//! written like another member's. The file then says so
+//! ([`Kept::replaced_by_entry`]), and its COMMIT PREPARED succeeds.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -82,6 +89,18 @@ impl Kept {
 
     fn is_empty(&self) -> bool {
         self.savepoints.is_empty() && self.changes.is_none() && self.statements.is_none()
+    }
+
+    /// For `tx`, whose rows an entry of the group's writes in its stead: its
+    /// own id among its savepoints, which nothing else puts there. (An older
+    /// reader of the file finds a transaction that is not whole.)
+    #[cfg(feature = "sharding_raft")]
+    fn replaced_by_entry(tx: TxId) -> Kept {
+        Kept { savepoints: vec![tx], ..Default::default() }
+    }
+
+    fn is_replaced(&self, tx: TxId) -> bool {
+        self.savepoints.contains(&tx)
     }
 
     /// Written and synced. The directory is synced with the line's file.
@@ -349,6 +368,47 @@ impl Database {
         family.map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted)).collect()
     }
 
+    /// Whether every savepoint `kept` names is still there with its rows.
+    fn has_savepoints(&self, tx: TxId, kept: &Kept) -> bool {
+        let members = self.members_of(tx);
+        !kept.is_replaced(tx) && kept.savepoints.iter().all(|id| members.contains(&(*id, true)))
+    }
+
+    /// Whether the running prepared `tx` is known to have all its rows. After a
+    /// restart only what was kept can tell: a server older than 1.2.10 kept
+    /// nothing, and the start took its savepoints for a crash's. (In a group
+    /// this version always keeps something.)
+    #[cfg(feature = "sharding_raft")]
+    pub(super) fn prepared_is_whole(&self, tx: TxId) -> Result<bool, String> {
+        if tx >= self.transactions.opened_at() {
+            return Ok(true);
+        }
+        Ok(match Kept::read(&self.prepared_dir()?, tx) {
+            Ok(Some(kept)) => self.has_savepoints(tx, &kept),
+            Ok(None) => false,
+            Err(e) => {
+                log::error!("prepared transaction {tx}: what was kept for its commit could not be read: {e}");
+                false
+            }
+        })
+    }
+
+    /// Rolls the prepared `tx` back, durably, for the group's entry of it to be
+    /// written instead. That is on disk first: found rolled back without it,
+    /// its COMMIT PREPARED would answer that nothing was committed.
+    #[cfg(feature = "sharding_raft")]
+    pub(super) fn give_way_to_entry(&self, tx: TxId) -> Result<(), String> {
+        let dir = self.prepared_dir()?;
+        let io = |e: std::io::Error| format!("prepared transaction {tx} could not give way to its entry: {e}");
+        Kept::replaced_by_entry(tx).write(&dir, tx).map_err(io)?;
+        crate::core::sync_path::sync_dir(&dir).map_err(io)?;
+        self.abort_transaction(tx);
+        self.transactions.flush_deferred().map_err(io)?;
+        self.sync_own_location().map_err(|e| e.to_string())?;
+        log::warn!("prepared transaction {tx} of {} may lack rows here; the group's entry of it is written instead", self.name);
+        Ok(())
+    }
+
     fn kept_of(&self, tx: TxId) -> Kept {
         let members = self.members_of(tx);
         #[cfg(feature = "sharding_raft")]
@@ -388,7 +448,11 @@ impl Database {
         if certified::enabled() {
             // The group refuses a second entry of the same writes, which
             // overlaps the first and has seen no more than it: a second
-            // COMMIT PREPARED is what tells how the first one ended.
+            // COMMIT PREPARED is what tells how the first one ended. One that
+            // may be committed with no entry (`commit_prepared`) waits.
+            if commit && !raft_apply::others_hold_data() {
+                return raft_apply::leads_caught_up().map_err(|e| if lost { unknown(gid, &e) } else { e });
+            }
             return if lost && !commit { Err(unknown(gid, "it was proposed before")) } else { Ok(()) };
         }
         // Prepared in this run and never proposed: no entry of it can be.
@@ -406,7 +470,7 @@ impl Database {
         let earlier_run = tx < self.transactions.opened_at();
         let members = self.members_of(tx);
         if let Some(kept) = &kept
-            && kept.savepoints.iter().any(|id| !members.contains(&(*id, true)))
+            && !self.has_savepoints(tx, kept)
         {
             return Err(format!(
                 "55000: prepared transaction \"{gid}\" cannot be committed whole: a server older than 1.2.10, or one that could \
@@ -416,20 +480,30 @@ impl Database {
         }
         #[cfg(feature = "sharding_raft")]
         {
-            use crate::core::shard::{capture, certified};
+            use crate::core::shard::{capture, certified, raft_apply};
             if capture::active() && !capture::holds_any(self.id, &members) {
-                // Committed without them, its rows would be on this member
-                // alone.
-                let Some((snapshot, changes)) = kept.as_ref().and_then(|kept| kept.changes.as_ref()) else {
-                    return Err(format!(
-                        "55000: prepared transaction \"{gid}\" cannot be committed in this Raft group: its changes for the other \
-                         members were not kept (it was prepared by a server older than 1.2.10, or before this one was in a \
-                         group); ROLLBACK PREPARED ends it"
-                    ));
-                };
-                capture::put_back(self.id, tx, capture::decode(changes)?.ops);
-                if *snapshot != u64::MAX {
-                    certified::note_again(self.id, tx, *snapshot);
+                match kept.as_ref().and_then(|kept| kept.changes.as_ref()) {
+                    Some((snapshot, changes)) => {
+                        capture::put_back(self.id, tx, capture::decode(changes)?.ops);
+                        if *snapshot != u64::MAX {
+                            certified::note_again(self.id, tx, *snapshot);
+                        }
+                    }
+                    // Committed without them, its rows would be on this member
+                    // alone.
+                    None if raft_apply::others_hold_data() => {
+                        return Err(format!(
+                            "55000: prepared transaction \"{gid}\" cannot be committed in this Raft group: its changes for the \
+                             other members were not kept (it was prepared by a server older than 1.2.10, or before this one was \
+                             in a group); ROLLBACK PREPARED ends it, and where other parts of it have committed, this part has to \
+                             be written again"
+                        ));
+                    }
+                    // Nobody lacks them: as 1.2.9 commits it.
+                    None => log::warn!(
+                        "prepared transaction \"{gid}\" was prepared by a server older than 1.2.10, or before this one was in a \
+                         group: it is committed without an entry in the group's log"
+                    ),
                 }
             }
         }
@@ -487,6 +561,15 @@ impl Database {
             .transactions
             .recorded_outcome(tx)
             .map_err(|e| format!("58030: how prepared transaction \"{gid}\" stands could not be read: {e}"))?;
+        let replaced = matches!(Kept::read(&self.prepared_dir()?, tx), Ok(Some(kept)) if kept.is_replaced(tx));
+        let stands = match stands {
+            // The group's entry wrote its rows, or is about to.
+            TxOutcome::Aborted if replaced => TxOutcome::Committed,
+            TxOutcome::InProgress if replaced => {
+                return Err(format!("57P03: prepared transaction \"{gid}\" is being applied from the group's log; retry"));
+            }
+            stands => stands,
+        };
         let family = match (stands, commit) {
             (TxOutcome::InProgress, true) => Some(self.commit_prepared(gid, tx)?),
             (TxOutcome::InProgress, false) => {

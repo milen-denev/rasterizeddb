@@ -124,6 +124,8 @@ pub struct Status {
     /// This node leads and takes proposals and reads (a witness leading
     /// only to hand over does not).
     pub serves: bool,
+    /// Another member holds data: a voter that is no witness, or a learner.
+    pub others_hold_data: bool,
 }
 
 /// Who may keep leadership (`RaftNode::set_leadership`): every member must
@@ -891,5 +893,8 @@ impl Runner {
         s.halted = self.halted.clone();
         s.witness = self.node.is_witness();
         s.serves = self.halted.is_none() && self.node.serves();
+        let config = self.node.config();
+        let mut others = config.voters.iter().chain(&config.learners).filter(|id| **id != self.node.id());
+        s.others_hold_data = others.any(|id| !self.witnesses.contains(id));
     }
 }
