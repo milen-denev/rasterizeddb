@@ -499,7 +499,7 @@ fn keyed_in_place(inner: &str, strengths: &[Option<Strength>]) -> Option<String>
 }
 
 /// The keys of the elements of `array`, which is no subquery.
-fn keys_of_array(array: &str, strength: Strength) -> String {
+pub(crate) fn keys_of_array(array: &str, strength: Strength) -> String {
     let accents = if strength == Strength::CaseAccentInsensitive { "accents" } else { "" };
     format!("{KEYS_OF_ARRAY}({}, '{accents}')", typed_array(array))
 }
@@ -1743,12 +1743,27 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
     }
     let value = &sql[span.clone()];
     let label = super::join::pg_column_name(value);
-    if !combined && !grouped && is_sorted_by(query, span.start - from, if named { after["AS".len()..].trim_start() } else { &label }) {
-        return None;
+    // (A join sorts by the bytes of what it gives: a column is sorted by its
+    // key instead.)
+    let mut rest = sql[span.end..].to_string();
+    if !combined && !grouped {
+        let sorted = sorted_by(query, span.start - from, if named { after["AS".len()..].trim_start() } else { &label })?;
+        for term in sorted.iter().rev() {
+            let word = term.split_whitespace().next().unwrap_or("").trim_end_matches(';').len();
+            let next = term[word..].trim_start();
+            let alone = next.is_empty()
+                || next.starts_with(';')
+                || ["ASC", "DESC", "NULLS", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|w| starts_with_keyword(next, w));
+            if distinct || !alone || !is_name(value) {
+                return None;
+            }
+            let at = (term.as_ptr() as usize - sql.as_ptr() as usize).checked_sub(span.end)?;
+            rest.replace_range(at..at + word, &format!("{}({value})", strength.function()?));
+        }
     }
     let given = super::collated::given_text(value, strength)?;
     let name = if named { String::new() } else { format!(" AS {}", collation::ident(&label)) };
-    Some(format!("{}{given}{name}{}", &sql[..span.start], &sql[span.end..]))
+    Some(format!("{}{given}{name}{rest}", &sql[..span.start]))
 }
 
 /// Whether `query` is a `SELECT DISTINCT ON (…)`.
@@ -1780,20 +1795,23 @@ fn distinct_item(sql: &str, value: &str, strength: Strength) -> Option<usize> {
     }).map(|at| at + 1)
 }
 
-/// Whether the `ORDER BY` of `query` may sort by the item of its list at `at`,
-/// by its number or by the name that `named` starts with.
-fn is_sorted_by(query: &str, at: usize, named: &str) -> bool {
-    let Some(by) = find_keyword(query, "ORDER", 0).and_then(|o| past(query, o + "ORDER".len(), "BY")) else { return false };
-    let Some(list) = find_keyword(query, "SELECT", 0).map(|s| s + "SELECT".len()).filter(|s| *s <= at) else { return true };
-    let number = split_top_level(&query[list..at], b',').len();
+/// The terms of the `ORDER BY` of `query` that may sort by the item of its
+/// list at `at`, by its number or by the name that `named` starts with. `None`
+/// where the list is not found.
+fn sorted_by<'q>(query: &'q str, at: usize, named: &str) -> Option<Vec<&'q str>> {
+    let Some(by) = find_keyword(query, "ORDER", 0).and_then(|o| past(query, o + "ORDER".len(), "BY")) else { return Some(Vec::new()) };
+    let list = find_keyword(query, "SELECT", 0).map(|s| s + "SELECT".len()).filter(|s| *s <= at)?;
+    // (With a first byte of the item: a blank one is not counted.)
+    let number = split_top_level(&format!("{}x", &query[list..at]), b',').len();
     let name = match named.strip_prefix('"') {
         Some(rest) => rest.split('"').next().unwrap_or(rest),
         None => &named[..named.bytes().take_while(|b| is_identifier_byte(*b)).count()],
     };
-    split_top_level(&query[by..], b',').iter().any(|term| {
-        let word = term.split_whitespace().next().unwrap_or("");
+    let of_the_item = |term: &&str| {
+        let word = term.split_whitespace().next().unwrap_or("").trim_end_matches(';');
         word.trim_matches('"').eq_ignore_ascii_case(name) || word.parse::<usize>().is_ok_and(|n| n == number)
-    })
+    };
+    Some(split_top_level(&query[by..], b',').into_iter().filter(of_the_item).collect())
 }
 
 /// `bare`, which is `sql` without the `COLLATE` at `named` over the value at
@@ -1988,7 +2006,13 @@ mod tests {
             given_in_a_query("SELECT id, t COLLATE rdb_ci AS v FROM p ORDER BY id"),
             Ok(Some("SELECT id, __rdb_ci_text(t) AS v FROM p ORDER BY id".to_string()))
         );
-        assert!(given_in_a_query("SELECT id, t COLLATE rdb_ci AS v FROM p ORDER BY 2").is_err());
+        for (by, key) in [("2", "__rdb_ci_key(t)"), ("id, v DESC LIMIT 1", "id, __rdb_ci_key(t) DESC LIMIT 1"), ("1, 2;", "1, __rdb_ci_key(t);")] {
+            assert_eq!(
+                given_in_a_query(&format!("SELECT id, t COLLATE rdb_ci AS v FROM p ORDER BY {by}")),
+                Ok(Some(format!("SELECT id, __rdb_ci_text(t) AS v FROM p ORDER BY {key}")))
+            );
+        }
+        assert!(given_in_a_query("SELECT id, lower(t COLLATE rdb_ci) AS v FROM p ORDER BY 2").is_err());
         assert_eq!(
             given("SELECT id FROM p GROUP BY id HAVING max(t COLLATE rdb_ci) = 'a'"),
             Ok(Some(
