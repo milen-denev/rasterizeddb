@@ -943,18 +943,26 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
             }
             let mut items: Vec<String> = Vec::new();
             let mut by_grantee: Vec<(&str, String)> = Vec::new();
-            for r in rows.iter().filter(|r| r.privilege != NOEXECUTE) {
+            // (What the role gives itself is in its own item.)
+            for r in rows.iter().filter(|r| r.privilege != NOEXECUTE && r.grantee != role.name) {
                 let Some(letter) = acl_letter(&r.privilege) else { continue };
+                let letters = if r.grantable { format!("{letter}*") } else { letter.to_string() };
                 match by_grantee.iter_mut().find(|(g, _)| *g == r.grantee) {
-                    Some((_, l)) => l.push(letter),
-                    None => by_grantee.push((r.grantee.as_str(), letter.to_string())),
+                    Some((_, l)) => l.push_str(&letters),
+                    None => by_grantee.push((r.grantee.as_str(), letters)),
                 }
             }
-            // A function's defaults name PUBLIC's EXECUTE only by taking it
-            // away: listed, as PostgreSQL lists them, with the owner's own.
-            if kind == DefaultKind::Functions && rows.iter().any(|r| r.privilege == NOEXECUTE) {
-                items.push(format!("{}=X/{}", acl_name(&role.name), acl_name(&role.name)));
+            // PostgreSQL lists what an object gets in all, the owner's own
+            // among it: a dump writes what is missing here as a REVOKE.
+            if kind == DefaultKind::Functions && !rows.iter().any(|r| r.privilege == NOEXECUTE) {
+                items.push(format!("=X/{}", acl_name(&role.name)));
             }
+            let own = match kind {
+                DefaultKind::Functions => "X",
+                DefaultKind::Sequences => "rwU",
+                _ => "arwdDxtm",
+            };
+            items.push(format!("{0}={own}/{0}", acl_name(&role.name)));
             for (grantee, letters) in by_grantee {
                 let grantee = if grantee == "public" { String::new() } else { acl_name(grantee) };
                 items.push(format!("{grantee}={letters}/{}", acl_name(&role.name)));
@@ -1296,7 +1304,7 @@ impl Model {
     }
 
     /// `pg_attribute.attacl`: the grants on one column, as aclitems.
-    fn column_acl(&self, table: &str, column: &str) -> Vec<String> {
+    pub fn column_acl(&self, table: &str, column: &str) -> Vec<String> {
         let mut out: Vec<((&str, &str), String)> = Vec::new();
         for a in self.acl.iter().filter(|a| a.relation == table) {
             let Some((privilege, on)) = a.privilege.split_once(':') else { continue };
@@ -1327,7 +1335,15 @@ impl Model {
             .or_else(|| self.index(oid).map(|(_, i)| i.name.clone()))
     }
 
-    fn role_name(&self, oid: i64) -> Option<String> {
+    /// Each default ACL's oid, role, kind of object and items.
+    pub fn default_acl_rows(&self) -> impl Iterator<Item = (i64, i64, &'static str, &[String])> + '_ {
+        self.default_acls
+            .iter()
+            .enumerate()
+            .map(|(i, (role, kind, items))| (DEFAULT_ACL_OID_BASE + i as i64, *role, *kind, items.as_slice()))
+    }
+
+    pub fn role_name(&self, oid: i64) -> Option<String> {
         self.roles
             .iter()
             .find(|r| r.oid == oid)
@@ -2791,7 +2807,7 @@ pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str, 
 }
 
 /// A role name inside an aclitem: double-quoted unless plain.
-fn acl_name(name: &str) -> String {
+pub(crate) fn acl_name(name: &str) -> String {
     if name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !name.is_empty() {
         name.to_string()
     } else {
@@ -4530,12 +4546,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "pg_default_acl" => model
-            .default_acls
-            .iter()
-            .enumerate()
-            .map(|(i, (role, kind, items))| {
-                vec![V::I(DEFAULT_ACL_OID_BASE + i as i64), V::I(*role), V::I(0), t(*kind), V::TA(items.clone())]
-            })
+            .default_acl_rows()
+            .map(|(oid, role, kind, items)| vec![V::I(oid), V::I(role), V::I(0), t(kind), V::TA(items.to_vec())])
             .collect(),
         "pg_auth_members" => model
             .memberships

@@ -486,6 +486,9 @@ where
                         return Err(fail("42704", format!("role \"{grantee}\" does not exist")));
                     }
                 }
+                if grantable && grantees.iter().any(|g| g == "public") {
+                    return Err(fail("0LP01", "grant options can only be granted to roles".to_string()));
+                }
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
                 if matches!(label, "schema" | "database")
@@ -733,7 +736,7 @@ where
                 }
                 Ok("REVOKE ROLE")
             }
-            PrivilegeStatement::DefaultPrivileges { for_role, grant, privileges: privs, grantees, kind } => {
+            PrivilegeStatement::DefaultPrivileges { for_role, grant, privileges: privs, grantees, kind, grant_option } => {
                 let role = for_role.unwrap_or_else(|| me.clone());
                 if !admin && role != me {
                     return Err(fail("42501", "permission denied to change default privileges".to_string()));
@@ -750,11 +753,26 @@ where
                         // PUBLIC's EXECUTE: the default is to have it, so
                         // a REVOKE is a marker the creation copies.
                         if p == "EXECUTE" && grantee == "public" {
+                            if grant_option {
+                                if grant {
+                                    return Err(fail("0LP01", "grant options can only be granted to roles".to_string()));
+                                }
+                                continue;
+                            }
                             set_companion(database, &relation, "public", privileges::NOEXECUTE, !grant, &role, tx).await?;
                             continue;
                         }
-                        if grant {
-                            let row = AclRow { relation: relation.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: role.clone(), grantable: false };
+                        let held = rows.iter().find(|r| r.relation == relation && r.grantee == *grantee && r.privilege == *p);
+                        if grant && grant_option && grantee == "public" {
+                            return Err(fail("0LP01", "grant options can only be granted to roles".to_string()));
+                        }
+                        // Taking back the option alone leaves the privilege.
+                        if !grant && grant_option && held.is_none() {
+                            continue;
+                        }
+                        if grant || grant_option {
+                            let grantable = grant && (grant_option || held.is_some_and(|r| r.grantable));
+                            let row = AclRow { relation: relation.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: role.clone(), grantable };
                             privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                         } else {
                             let filter = format!(
@@ -2241,7 +2259,7 @@ pub(super) async fn own_new(database: &Arc<Database>, state: &SessionState, kind
     if kind == "function" || kind == "procedure" {
         let defaults = privileges::DefaultKind::Functions.relation(me);
         for d in privileges::load_shared(database, tx).await?.iter().filter(|r| r.relation == defaults) {
-            let row = AclRow { relation: relation.clone(), grantor: me.clone(), grantable: false, ..d.clone() };
+            let row = AclRow { relation: relation.clone(), grantor: me.clone(), ..d.clone() };
             privileges::put(database, &row, tx).await?;
         }
     }
@@ -2765,7 +2783,7 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
         .filter(|r| r.relation == relation)
         .collect();
     for d in defaults {
-        let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: false };
+        let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: d.grantable };
         let _ = privileges::put(database, &row, tx).await;
     }
 }

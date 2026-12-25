@@ -467,19 +467,24 @@ domains too), `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`,
 `FOREIGN KEY`, secondary indexes, `SERIAL` and explicit sequences with their
 values, identity columns, views and materialized views, functions and
 procedures, triggers, row-level security (its policies, and whether it is on
-or forced), and comments. A `SERIAL`'s value is the one its next
+or forced), rights on tables, columns, sequences, functions and the schema
+(the database's own with `--create`), default privileges, and comments. A
+`SERIAL`'s value is the one its next
 insert would seed, even right after a restart, when `pg_sequences` shows none
 yet. Expressions are schema-qualified as PostgreSQL's deparser writes them for
 the empty `search_path` a restore may run under (`nextval('public.s'::regclass)`,
 `REFERENCES public.t(id)`, a view's `FROM public.t`).
 
 **What does not**, said in a `WARNING` the session sends as `pg_dump` lists
-the relations (shown by `pg_dump --verbose` only): `GRANT`s; and, not named
-there, the engine's own column collations (`rdb_ci`, …; one made by
-`CREATE COLLATION` comes across), `COLLATE "C"` of a column, the `INCLUDE`
-list of an index, and `COST`, `ROWS` and `PARALLEL` of a function. A policy
-`TO` a role needs that role on
-the target before the restore, as from PostgreSQL.
+the relations (shown by `pg_dump --verbose` only): the `MAINTAIN` right, which
+the PostgreSQL 16 this server presents itself as does not have, and rights on
+a broker's topics and exchanges. Not named there: publications, and the
+engine's own column collations (`rdb_ci`, …; one made by `CREATE COLLATION`
+comes across). Roles and memberships are no database's, as in PostgreSQL. A
+`GRANT` or a policy `TO` a role needs that role on the target before the
+restore. A right someone other than the owner gave is written as given by the
+owner, and default privileges set `IN SCHEMA` as the role's own everywhere,
+since a schema is no more than a name here.
 `LANGUAGE javascript` functions restore into RasterizedDB only. Owners come across as the owning role's name; use
 `--no-owner` on a target without those roles (a server run with `--pg-auth
 trust` and no `--pg-user` has none, and every `OWNER TO` fails there).

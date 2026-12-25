@@ -43,7 +43,8 @@
 //!
 //! **Functions, procedures, triggers, domains, row-level security and
 //! comments** are dumped as PostgreSQL dumps them. What is left out is said
-//! in a notice (`DumpModel::not_dumped`): grants.
+//! in a notice (`DumpModel::not_dumped`): MAINTAIN, which PostgreSQL 16 does
+//! not have, and rights on a broker's topics and exchanges.
 //!
 //! **Names.** A dump sets `search_path` to `''` before it creates anything,
 //! so every relation an expression names must be schema-qualified as
@@ -84,6 +85,8 @@ const PG_ENUM: i64 = 3501;
 const PG_PROC: i64 = 1255;
 /// `pg_trigger`'s.
 const PG_TRIGGER: i64 = 2620;
+/// `pg_default_acl`'s.
+const PG_DEFAULT_ACL: i64 = 826;
 /// `pg_policy`'s.
 const PG_POLICY: i64 = 3256;
 
@@ -159,6 +162,12 @@ pub(super) enum Kind {
     TypeName(i64),
     /// `collectComments`: every comment.
     Descriptions,
+    /// `getTableAttrs`' companion: the relations with rights on a column.
+    ColumnAcls,
+    /// `getColumnACLs`: one relation's columns with rights of their own.
+    ColumnAcl(i64),
+    /// `getDefaultACLs`: every role's default privileges.
+    DefaultAcls,
     /// `dumpDatabase`: the database's own row of `pg_database`.
     Database,
 }
@@ -294,6 +303,15 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     if has("from pg_database where datname = current_database()") && has("datdba") {
         return Some(Kind::Database);
     }
+    if has("select distinct attrelid from pg_attribute where attacl is not null") {
+        return Some(Kind::ColumnAcls);
+    }
+    if has("from pg_attribute") && has("attacl") && has("attrelid = ") {
+        return quoted_number_after(f, "where at.attrelid =").or_else(|| quoted_number_after(f, "where attrelid =")).map(Kind::ColumnAcl);
+    }
+    if has("from pg_default_acl") {
+        return Some(Kind::DefaultAcls);
+    }
     const EMPTY: &[&str] = &[
         "from pg_settings where name = 'restrict_nonsystem_relation_kind'",
         "from pg_extension x",
@@ -310,7 +328,6 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_ts_config",
         "from pg_foreign_data_wrapper",
         "from pg_foreign_server",
-        "from pg_default_acl",
         "from pg_conversion",
         "from pg_cast",
         "from pg_transform",
@@ -325,7 +342,6 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_subscription",
         "with recursive w as",
         "from pg_largeobject_metadata",
-        "where attacl is not null",
         "from pg_init_privs",
         "join pg_init_privs pip",
         "from pg_seclabels",
@@ -518,8 +534,8 @@ pub(super) struct DumpModel {
     engine_collations: HashMap<(i64, String), &'static EngineCollation>,
     /// The database's name.
     database: String,
-    /// What this database holds that a dump from here leaves out: its
-    /// grants, which no catalogue query here answers yet.
+    /// What this database holds that a dump from here leaves out: rights
+    /// PostgreSQL 16, which `pg_dump` takes the server for, does not have.
     not_dumped: Vec<String>,
 }
 
@@ -568,7 +584,83 @@ fn engine_collations(database: &Database, model: &Model) -> HashMap<(i64, String
     found
 }
 
+/// `owner`'s name as the items of an ACL spell it.
+fn own_item(items: &[String], owner: &str) -> bool {
+    items.iter().any(|i| i.strip_prefix(owner).is_some_and(|rest| rest.starts_with('=')))
+}
+
+/// Aclitems as `pg_dump` is to read them, an array literal: `None` for none.
+/// Without MAINTAIN, which PostgreSQL 16 does not have, and every right
+/// given by the owner: a restore gives another's through `SET SESSION
+/// AUTHORIZATION`, which this server refuses.
+fn acl_text(items: &[String], owner: &str) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    // An object no owner is recorded for is written as `postgres`'s.
+    let unowned = !own_item(items, owner) && own_item(items, "postgres");
+    let mut out = Vec::new();
+    for item in items {
+        let end = if item.ends_with('"') { item.rfind("/\"") } else { item.rfind('/') }.unwrap_or(item.len());
+        let Some(eq) = item[..end].rfind('=') else { continue };
+        let letters = item[eq + 1..end].replace("m*", "").replace('m', "");
+        let grantee = if unowned && &item[..eq] == "postgres" { owner } else { &item[..eq] };
+        if letters.is_empty() && grantee != owner {
+            continue;
+        }
+        let item = format!("{grantee}={letters}/{owner}");
+        out.push(if item.contains([',', '{', '}', ' ', '"', '\\']) {
+            format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            item
+        });
+    }
+    Some(format!("{{{}}}", out.join(",")))
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::{acl_text, default_acl_text};
+
+    #[test]
+    fn an_acl_is_written_for_postgresql_16() {
+        let items = |list: &[&str]| list.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(acl_text(&[], "o"), None);
+        assert_eq!(
+            acl_text(&items(&["o=arwdDxtm/o", "a=r*m*w/o", "b=m/o", "=r/a"]), "o").as_deref(),
+            Some("{o=arwdDxt/o,a=r*w/o,=r/o}")
+        );
+        // Without an owner of record, it is the role `pg_class` names.
+        assert_eq!(acl_text(&items(&["postgres=rwU/postgres", "a=U/x"]), "o").as_deref(), Some("{o=rwU/o,a=U/o}"));
+        assert_eq!(
+            acl_text(&items(&["\"o-1\"=X/\"o-1\"", "\"m/n\"=X/\"o-1\""]), "\"o-1\"").as_deref(),
+            Some(r#"{"\"o-1\"=X/\"o-1\"","\"m/n\"=X/\"o-1\""}"#)
+        );
+        assert_eq!(default_acl_text("r", "o").as_deref(), Some("{o=arwdDxt/o}"));
+    }
+}
+
+/// `acldefault(kind, owner)`, as [`acl_text`] writes an ACL.
+fn default_acl_text(kind: &str, owner: &str) -> Option<String> {
+    catalog_model::default_grants(kind, owner).map(|d| d.replace("=arwdDxtm/", "=arwdDxt/"))
+}
+
 impl DumpModel {
+    /// The role's name as an aclitem spells it.
+    fn role_text(&self, oid: i64) -> String {
+        let name = self.model.role_name(oid).unwrap_or_else(|| catalog_model::user_by_id(oid));
+        catalog_model::acl_name(&name)
+    }
+
+    /// The names of the columns of `rel` with rights of their own.
+    fn column_acls(&self, rel: &Rel) -> Vec<(String, String)> {
+        let owner = self.role_text(rel.owner);
+        rel.columns
+            .iter()
+            .filter_map(|c| Some((c.name.clone(), acl_text(&self.model.column_acl(&rel.name, &c.name), &owner)?)))
+            .collect()
+    }
+
     /// Those of the engine's own collations that a column has.
     fn used_engine_collations(&self) -> impl Iterator<Item = &'static EngineCollation> + '_ {
         ENGINE_COLLATIONS.iter().filter(|c| self.engine_collations.values().any(|used| used == c))
@@ -714,16 +806,11 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
         }
     }
     let mut not_dumped: Vec<String> = Vec::new();
-    for a in acl {
-        // `DEFINER` marks a function's SECURITY DEFINER, and the last two a
-        // table's row-level security, which are dumped.
-        if a.privilege != "OWNER"
-            && a.privilege != crate::core::rql::privileges::DEFINER
-            && a.privilege != crate::core::rql::policies::RLS
-            && a.privilege != crate::core::rql::policies::RLS_FORCE
-            && a.relation != crate::auth::ROLE_ATTR_RELATION
-        {
-            not_dumped.push(match crate::core::rql::privileges::gives_up(&a) {
+    for a in acl.iter().filter(|a| a.privilege != "OWNER") {
+        let gives_up = crate::core::rql::privileges::gives_up(a);
+        let of_broker = a.relation.starts_with("@topic:") || a.relation.starts_with("@exchange:");
+        if of_broker || a.privilege == "MAINTAIN" || gives_up.is_some_and(|p| p == "MAINTAIN") {
+            not_dumped.push(match gives_up {
                 Some(privilege) => format!("REVOKE {privilege} ON {} FROM its owner", a.relation),
                 None => format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee),
             });
@@ -1226,8 +1313,19 @@ fn routine_result(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
             let ty = type_name(dm, p.result_oid, -1);
             if p.returns_set { format!("SETOF {ty}") } else { ty }
         }
-        None => p.result.clone(),
+        // A table's row, by a name a restore finds under no `search_path`.
+        None => match row_result(dm, p) {
+            Some(rel) => format!("{}public.{}", if p.returns_set { "SETOF " } else { "" }, ident(&rel.name)),
+            None => p.result.clone(),
+        },
     }
+}
+
+/// The relation whose rows a function returns.
+fn row_result<'a>(dm: &'a DumpModel, p: &catalog_model::ProcRow) -> Option<&'a Rel> {
+    let bare = p.result.get(..6).filter(|w| w.eq_ignore_ascii_case("SETOF ")).map_or(p.result.as_str(), |_| p.result[6..].trim());
+    // (A type of its own has an oid, and goes before a table of its name.)
+    (p.result_oid == 0).then(|| dm.rel_named(&unqualified(bare)).filter(|r| r.kind != "S"))?
 }
 
 /// The functions an expression may call.
@@ -1388,18 +1486,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             // 15's (`{owner=UC/owner,=U/owner}`) and writes the difference,
             // so a database whose PUBLIC may create dumps that grant.
             let (owner, items) = &dm.model.public_schema;
-            let public_acl = format!(
-                "{{{}}}",
-                items
-                    .iter()
-                    .map(|i| if i.contains([',', '{', '}', ' ', '"', '\\']) {
-                        format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\""))
-                    } else {
-                        i.clone()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let public_acl = acl_text(items, &dm.role_text(*owner)).unwrap_or_else(|| "{}".to_string());
             for (oid, name, nspowner, acl) in [
                 (catalog_model::NS_CATALOG, "pg_catalog", catalog_model::BOOTSTRAP_ROLE, None),
                 (catalog_model::NS_PUBLIC, "public", *owner, Some(public_acl)),
@@ -1468,8 +1555,11 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relhastriggers", flag(has_triggers)),
                     ("relpersistence", s("p")),
                     ("reloftype", s(0)),
-                    ("relacl", None),
-                    ("acldefault", None),
+                    ("relacl", acl_text(&rel.acl, &dm.role_text(rel.owner))),
+                    ("acldefault", {
+                        let owner = dm.model.role_name(rel.owner).unwrap_or_else(|| catalog_model::user_by_id(rel.owner));
+                        default_acl_text(if rel.kind == "S" { "s" } else { "r" }, &owner)
+                    }),
                     ("foreignserver", s(0)),
                     ("relfrozenxid", s(0)),
                     ("tfrozenxid", s(0)),
@@ -1577,9 +1667,11 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("pronargs", s(p.given_oids().len())),
                     ("proargtypes", s(p.given_oids().iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
                     ("prorettype", s(p.result_oid)),
-                    // Its grants are among `not_dumped`, with every other.
-                    ("proacl", None),
-                    ("acldefault", None),
+                    ("proacl", acl_text(&p.acl, &dm.role_text(p.owner))),
+                    ("acldefault", {
+                        let owner = dm.model.role_name(p.owner).unwrap_or_else(|| catalog_model::user_by_id(p.owner));
+                        default_acl_text("f", &owner)
+                    }),
                     ("pronamespace", s(catalog_model::NS_PUBLIC)),
                     ("proowner", s(p.owner)),
                 ]);
@@ -1929,6 +2021,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 for ty in [p.result_oid].into_iter().chain(columns).filter_map(own_type) {
                     deps.push((PG_PROC, p.oid, PG_TYPE, ty, "n"));
                 }
+                // One that returns a table's rows waits for the table, and
+                // the views that call it wait with it.
+                if let Some(rel) = row_result(dm, p) {
+                    deps.push((PG_PROC, p.oid, PG_CLASS, rel.oid, "n"));
+                    for (view, (text, _)) in &dm.views {
+                        if *view != rel.oid && names_call(text, &p.name) {
+                            deps.push((PG_CLASS, *view, PG_PROC, p.oid, "n"));
+                        }
+                    }
+                }
             }
             for rel in &dm.model.rels {
                 for ty in rel.columns.iter().filter_map(|c| own_type(c.type_oid)) {
@@ -1997,6 +2099,30 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 rows.push(vec![("last_value", s(q.last.unwrap_or(q.start))), ("is_called", flag(q.last.is_some()))]);
             }
         }
+        Kind::ColumnAcls => {
+            for rel in dm.model.rels.iter().filter(|r| !dm.column_acls(r).is_empty()) {
+                rows.push(vec![("attrelid", s(rel.oid))]);
+            }
+        }
+        Kind::ColumnAcl(oid) => {
+            for (name, acl) in dm.rel(*oid).map(|r| dm.column_acls(r)).unwrap_or_default() {
+                rows.push(vec![("attname", s(name)), ("attacl", s(acl)), ("acldefault", s("{}")), ("privtype", None), ("initprivs", None)]);
+            }
+        }
+        Kind::DefaultAcls => {
+            for (oid, role, kind, items) in dm.model.default_acl_rows() {
+                let owner = dm.model.role_name(role).unwrap_or_else(|| catalog_model::user_by_id(role));
+                rows.push(vec![
+                    ("oid", s(oid)),
+                    ("tableoid", s(PG_DEFAULT_ACL)),
+                    ("defaclrole", s(role)),
+                    ("defaclnamespace", s(0)),
+                    ("defaclobjtype", s(kind)),
+                    ("defaclacl", acl_text(items, &dm.role_text(role))),
+                    ("acldefault", default_acl_text(if kind == "S" { "s" } else { kind }, &owner)),
+                ]);
+            }
+        }
         Kind::Database => {
             // As `pg_database` lists it (`catalog_views`).
             rows.push(vec![
@@ -2008,8 +2134,14 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 ("datcollate", s("en_US.UTF-8")),
                 ("datctype", s("en_US.UTF-8")),
                 ("datfrozenxid", s(0)),
-                ("datacl", None),
-                ("acldefault", None),
+                ("datacl", {
+                    let items = crate::core::rql::privileges::database_acl(&dm.model.acl, "postgres");
+                    acl_text(&items, &dm.role_text(catalog_model::BOOTSTRAP_ROLE))
+                }),
+                ("acldefault", {
+                    let owner = dm.model.role_name(catalog_model::BOOTSTRAP_ROLE).unwrap_or_else(|| "postgres".to_string());
+                    default_acl_text("d", &owner)
+                }),
                 ("datistemplate", flag(false)),
                 ("datconnlimit", s(-1)),
                 ("datminmxid", s(0)),
@@ -2350,12 +2482,12 @@ mod tests {
             // `getPolicies`.
             ("SELECT pol.oid, pol.tableoid, pol.polrelid, pol.polname, pol.polcmd, pol.polpermissive, CASE WHEN pol.polroles = '{0}' THEN NULL ELSE    pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(rolname) from pg_catalog.pg_roles WHERE oid = ANY(pol.polroles)), ', ') END AS polroles FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_policy pol ON (src.tbloid = pol.polrelid)", Kind::Policies),
             ("SELECT classid, objid, refclassid, refobjid, deptype FROM pg_depend WHERE deptype != 'p' AND deptype != 'e'\nUNION ALL\nSELECT 'pg_opfamily'::regclass AS classid FROM pg_depend d, pg_amop o", Kind::Dependencies),
-            ("SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL", Kind::Empty),
+            ("SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL", Kind::ColumnAcls),
             ("SELECT description, classoid, objoid, objsubid FROM pg_catalog.pg_description ORDER BY classoid, objoid, objsubid", Kind::Descriptions),
             ("SELECT seqrelid, format_type(seqtypid, NULL), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle, NULL, 'f' FROM pg_catalog.pg_sequence ORDER BY seqrelid", Kind::Sequences),
             // `pg_dump` 16 and 17: one sequence at a time, one row back.
             ("SELECT format_type(seqtypid, NULL), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = '1607504362'::oid", Kind::Sequence(1607504362)),
-            ("SELECT at.attname, at.attacl, '{}' AS acldefault, pip.privtype, pip.initprivs FROM pg_catalog.pg_attribute at LEFT JOIN pg_catalog.pg_init_privs pip ON (at.attrelid = pip.objoid) WHERE at.attrelid = '6100'", Kind::Empty),
+            ("SELECT at.attname, at.attacl, '{}' AS acldefault, pip.privtype, pip.initprivs FROM pg_catalog.pg_attribute at LEFT JOIN pg_catalog.pg_init_privs pip ON (at.attrelid = pip.objoid) WHERE at.attrelid = '6100'", Kind::ColumnAcl(6100)),
             ("SELECT pg_catalog.pg_get_viewdef('16431'::pg_catalog.oid) AS viewdef", Kind::ViewDefinition(16431)),
             ("SELECT last_value, is_called FROM public.customers_id_seq", Kind::SequenceData("customers_id_seq".to_string())),
             ("SELECT oid, enumlabel FROM pg_catalog.pg_enum WHERE enumtypid = '17000'::pg_catalog.oid ORDER BY enumsortorder", Kind::EnumLabels(17000)),
