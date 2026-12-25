@@ -3409,6 +3409,12 @@ async fn materialize_recursive(
     let (anchor, all, recursive_term) = recursive_parts(&def.name, body)?;
     let values_anchor = values_as_select(anchor);
     let anchor = values_anchor.as_deref().unwrap_or(anchor);
+    let counts = [anchor, recursive_term].map(crate::core::rql::set_ops::column_count);
+    if let [Some(a), Some(b)] = counts
+        && a != b
+    {
+        return Err(crate::core::rql::set_ops::unlike_counts("UNION"));
+    }
 
     let (anchor_rows, scales) = crate::core::rql::executor::run_query_rows_scaled(anchor, database, tx)
         .await

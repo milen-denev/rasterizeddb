@@ -990,7 +990,7 @@ fn operator_name(ops: &[crate::core::rql::join::SetKind], branch: usize) -> &'st
 }
 
 /// How many columns `branch` gives, where its text tells: not of a `*`.
-fn column_count(branch: &str) -> Option<usize> {
+pub(crate) fn column_count(branch: &str) -> Option<usize> {
     use crate::core::rql::lexer_ct::split_definitions;
     let whole = crate::core::sql_scan::without_outer_parentheses(branch);
     if let Some((inner, _)) = crate::core::rql::join::union_operands(whole) {
@@ -1006,7 +1006,7 @@ fn column_count(branch: &str) -> Option<usize> {
     (!items.is_empty() && !items.iter().any(|item| item.trim_end().ends_with('*'))).then_some(items.len())
 }
 
-fn unlike_counts(op: &str) -> String {
+pub(crate) fn unlike_counts(op: &str) -> String {
     format!("42601: each {op} query must have the same number of columns")
 }
 
