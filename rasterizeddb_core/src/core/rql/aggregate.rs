@@ -2909,8 +2909,15 @@ impl Acc {
         if *held == usize::MAX {
             return Err(collect_too_large(*limit));
         }
-        // The list as text, made beside the values.
-        let _room = crate::core::large_memory::room_for_value(*held as u64, 0)?;
+        // What is made beside the values: the list, an array's elements each
+        // on its own, and the text a jsonb is read from.
+        let many = values.len() as u64;
+        let beside = match func {
+            AggFunc::ArrayAgg => 64 * many,
+            AggFunc::JsonbAgg => *held as u64 + 64 * many,
+            _ => 0,
+        };
+        let _room = crate::core::large_memory::room_for_value(*held as u64, beside)?;
         let mut values: Vec<&(Vec<Option<(Vec<u8>, DbType)>>, Option<Vec<u8>>)> = values.iter().collect();
         if !order.is_empty() {
             values.sort_by(|a, b| {
@@ -3061,38 +3068,37 @@ impl Acc {
                 if matches!(elem.as_ref().map(|f| f.literal_type()), Some(DbType::ARRAY | DbType::ARRAYOF(_))) {
                     return collected_arrays(values.iter().map(|(_, v)| v.as_deref())).map(Some);
                 }
-                let mut text = String::from("{");
-                for (i, (_, v)) in values.iter().enumerate() {
-                    if i > 0 {
-                        text.push(',');
-                    }
-                    match v {
-                        None => text.push_str("NULL"),
+                // Built from the elements: through the array's text it took
+                // several times the values' size beside them.
+                let mut texts: Vec<Option<String>> = Vec::with_capacity(values.len());
+                for (_, v) in &values {
+                    texts.push(match v {
+                        None => None,
                         // (An array holds a record with its fields' types.)
                         Some(bytes) if matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::RECORD)) => {
-                            text.push_str(&crate::core::rql::records::held(bytes));
+                            Some(crate::core::rql::records::held(bytes))
                         }
                         Some(bytes) => {
                             let value = element(bytes)?;
-                            let value = match value.as_str() {
+                            Some(match value.as_str() {
                                 "true" if boolean => "t".to_string(),
                                 "false" if boolean => "f".to_string(),
                                 _ => value,
-                            };
-                            text.push_str(&array_element_text(&value));
+                            })
                         }
-                    }
+                    });
                 }
-                text.push('}');
                 // Under the argument's element OID, so the array orders as
                 // PostgreSQL's `array_agg` of that type does (`{10}` after
                 // `{9}` for integers; `value_codec::array_order`).
                 let oid = elem
                     .as_ref()
                     .map_or(25, |f| crate::core::value_codec::array_oid_for(&f.literal_type()));
-                crate::core::value_codec::parse_array_literal_as(&text, oid)
-                    .map(Some)
-                    .ok_or_else(|| format!("array_agg could not build the array {text}"))
+                Ok(Some(crate::core::value_codec::build_array_dims(
+                    oid,
+                    &[texts.len()],
+                    texts.iter().map(|t| t.as_deref().map(str::as_bytes)),
+                )))
             }
             AggFunc::JsonAgg | AggFunc::JsonbAgg => {
                 if values.is_empty() {
@@ -6107,28 +6113,6 @@ fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Resul
     let (oid, inner) = shape.ok_or("array_agg over no arrays")?;
     let dims: Vec<usize> = std::iter::once(count).chain(inner).collect();
     Ok(with_array_lower(build_array_dims(oid, &dims, elements.into_iter()), &lower))
-}
-
-/// One element of an array's text as PostgreSQL's `array_out` writes it:
-/// quoted when it is empty, spells `NULL`, or holds a brace, a comma, a
-/// quote, a backslash or whitespace, with quotes and backslashes escaped.
-fn array_element_text(text: &str) -> String {
-    let quote = text.is_empty()
-        || text.eq_ignore_ascii_case("NULL")
-        || text.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
-    if !quote {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('"');
-    out
 }
 
 /// A `timestamptz` as PostgreSQL's JSON writes it: `T` between the date and
