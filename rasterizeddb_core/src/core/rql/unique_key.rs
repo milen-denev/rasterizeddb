@@ -872,6 +872,60 @@ pub fn split_constraint_name(clause: &str) -> Result<(Option<String>, &str), Str
     Ok((Some(stored_name(name)), body[end..].trim_start()))
 }
 
+/// Why a client's `CREATE TABLE` or `ALTER TABLE` that declares an exclusion
+/// constraint (`EXCLUDE USING gist (…)`) is refused: nothing here checks one,
+/// and the clause was passed over without a word. Asked of a client's own
+/// statement, never of one that is replayed or comes from a peer. A `CREATE
+/// TABLE IF NOT EXISTS` of a table that is there makes nothing and is `None`,
+/// as is any other statement.
+pub(crate) fn exclusion_refusal(sql: &str, has_table: impl Fn(&str) -> bool) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"EXCLUDE") {
+        return None;
+    }
+    let bare = crate::core::rql::lexer_s1::strip_sql_comments(sql);
+    let flat = crate::core::sql_scan::flatten_whitespace(&bare);
+    let text = flat.trim_start();
+    let excludes = |definition: &str| {
+        let Ok((_, rest)) = split_constraint_name(definition) else { return false };
+        starts_with_words(rest, &["EXCLUDE"]).is_some_and(|end| {
+            // Not a column of that name, which has a type behind it.
+            rest[end..].trim_start().starts_with('(') || starts_with_words(&rest[end..], &["USING"]).is_some()
+        })
+    };
+    let declares = if let Some(after) = starts_with_words(text, &["ALTER", "TABLE"]) {
+        crate::core::rql::lexer_ct::split_definitions(&text[after..]).iter().any(|action| {
+            crate::core::rql::join::find_keyword(action, "ADD", 0)
+                .is_some_and(|at| excludes(&strip_if_not_exists(action[at + "ADD".len()..].trim_start()).0))
+        })
+    } else {
+        let kinds: [&[&str]; 4] = [
+            &["CREATE", "TABLE"],
+            &["CREATE", "TEMP", "TABLE"],
+            &["CREATE", "TEMPORARY", "TABLE"],
+            &["CREATE", "UNLOGGED", "TABLE"],
+        ];
+        let after = kinds.iter().find_map(|words| starts_with_words(text, words))?;
+        let rest = &text[after..];
+        // The name ends at the list, a space or parenthesis in quotes kept.
+        let bytes = rest.as_bytes();
+        let mut open = 0;
+        while open < bytes.len() && bytes[open] != b'(' {
+            open = if bytes[open] == b'"' { crate::core::sql_scan::quoted_end(bytes, open, b'"') } else { open + 1 };
+        }
+        let list = rest.get(open..)?;
+        let close = list_close(list)?;
+        let declares = crate::core::rql::lexer_ct::split_definitions(&list[1..close]).iter().any(|d| excludes(d));
+        if declares && let Some(past) = starts_with_words(rest, &["IF", "NOT", "EXISTS"]) {
+            let name = crate::core::sql_scan::last_name_segment(rest[past..open].trim()).trim_matches('"');
+            if has_table(name) {
+                return None;
+            }
+        }
+        declares
+    };
+    declares.then(|| "an exclusion constraint (EXCLUDE) is not supported yet: leave the clause out".to_string())
+}
+
 /// Whether an ADD's clause is a `[CONSTRAINT <name>] PRIMARY KEY`, read after
 /// the name (`"primary key"` as a quoted name is a name).
 pub fn is_primary_key_clause(description: &str) -> bool {
@@ -1271,6 +1325,35 @@ pub(crate) fn key_column(item: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clause that would not be checked is refused; a column called
+    /// `exclude`, a comment, a value and a table already there are not.
+    #[test]
+    fn an_exclusion_constraint_is_refused() {
+        let asked = |sql: &str| exclusion_refusal(sql, |name| name == "there").is_some();
+        for sql in [
+            "CREATE TABLE t (id INT, r INT4RANGE, EXCLUDE USING gist (r WITH &&))",
+            "create table if not exists t (\n id int,\n constraint c exclude using gist (id with =)\n)",
+            "CREATE TABLE there (id INT, EXCLUDE (id WITH =))",
+            "CREATE TEMP TABLE t (id INT, CONSTRAINT \"a b\" EXCLUDE (id WITH =))",
+            "ALTER TABLE t ADD CONSTRAINT c EXCLUDE USING gist (id WITH =)",
+            "ALTER TABLE ONLY public.t ADD COLUMN n INT, ADD EXCLUDE USING gist (n WITH =)",
+        ] {
+            assert!(asked(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS there (id INT, EXCLUDE (id WITH =))",
+            "CREATE TABLE IF NOT EXISTS public.\"there\" (id INT, EXCLUDE (id WITH =))",
+            "CREATE TABLE t (id INT, exclude BOOL)",
+            "CREATE TABLE t (id INT DEFAULT 1 /* EXCLUDE USING gist (id WITH =) */)",
+            "CREATE TABLE t (s TEXT DEFAULT ', EXCLUDE USING gist (')",
+            "ALTER TABLE t ADD COLUMN exclude BOOL",
+            "ALTER TABLE t ADD CONSTRAINT exclude CHECK (id > 0)",
+            "SELECT sum(id) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) FROM t",
+        ] {
+            assert!(!asked(sql), "{sql}");
+        }
+    }
 
     /// `CASCADE` is the word after the name, whatever the name is.
     #[test]

@@ -9942,6 +9942,13 @@ where
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    // Not what a partitioned table keeps of its own CREATE, run for a new
+    // partition.
+    if !state.partition_internal
+        && let Some(message) = crate::core::rql::unique_key::exclusion_refusal(stmt, |name| database.has_table(name))
+    {
+        return fail_statement(state, stream, "0A000", &message).await;
+    }
     // Encrypted columns (`column_crypto`): the client's text, before any
     // pass rewrites it, may not compute on one.
     if let Err(e) = crate::core::column_crypto::guard(database, stmt) {
