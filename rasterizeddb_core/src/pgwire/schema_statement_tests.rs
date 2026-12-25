@@ -161,3 +161,45 @@ async fn a_comment_is_on_what_it_names() {
     ])
     .await;
 }
+
+/// What was granted on a relation goes on from its next owner, and what
+/// either of them held besides is the owner's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grants_follow_the_new_owner() {
+    let acl = "A select relacl from pg_class where relname = 'own'";
+    in_order(&[""], &[
+        ("A create role sa", ""),
+        ("A create role sb", ""),
+        ("A create role sc", ""),
+        ("A create table own (a int)", ""),
+        ("A alter table own owner to sa", ""),
+        ("A grant select on own to sb", ""),
+        ("A grant update, insert on own to sc", ""),
+        // A superuser's grant is the owner's.
+        (acl, "{sa=arwdDxtm/sa,sb=r/sa,sc=aw/sa}"),
+        ("A alter table own owner to sb", ""),
+        (acl, "{sb=arwdDxtm/sb,sc=aw/sb}"),
+        ("A revoke select on own from sb", ""),
+        (acl, "{sb=awdDxtm/sb,sc=aw/sb}"),
+        ("A grant select on own to sc", ""),
+        // Held by the new owner, it is the owner's again.
+        ("A alter table own owner to sc", ""),
+        (acl, "{sc=arwdDxtm/sc}"),
+        ("A create sequence sq", ""),
+        ("A alter sequence sq owner to sa", ""),
+        ("A grant usage on sequence sq to sb", ""),
+        ("A select relacl from pg_class where relname = 'sq'", "{sa=rwU/sa,sb=U/sa}"),
+        ("A reassign owned by sa to sc", ""),
+        ("A select relacl from pg_class where relname = 'sq'", "{sc=rwU/sc,sb=U/sc}"),
+        ("A grant foo on own to sa", "!42601 unrecognized privilege type \"foo\""),
+        ("A grant usage on own to sa", "!0LP01 invalid privilege type USAGE for table"),
+        ("A revoke select on own from nosuch", "!42704 role \"nosuch\" does not exist"),
+        ("A revoke sa from nosuch", "!42704 role \"nosuch\" does not exist"),
+        ("A drop owned by nosuch", "!42704 role \"nosuch\" does not exist"),
+        ("A drop role sb, nosuch", "!42704 role \"nosuch\" does not exist"),
+        ("A drop role sa, sc", "!2BP01 role \"sc\" cannot be dropped"),
+        ("A drop role if exists sa, nosuch", ""),
+        ("A select rolname from pg_roles where rolname in ('sa', 'sb', 'sc') order by 1", "sb / sc"),
+    ])
+    .await;
+}

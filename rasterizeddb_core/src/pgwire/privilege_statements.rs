@@ -310,6 +310,25 @@ async fn role_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> 
     name == "public" || crate::auth::lookup_role_in(database, name, tx).await.is_some()
 }
 
+/// 42704 for a role that is not there. A grant left under a role's name can
+/// still be taken away, and the session's own role is there though the
+/// catalogue may not list it (a database without roles).
+async fn must_be_role(database: &Arc<Database>, rows: &[AclRow], me: &str, name: &str, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
+    if name == me || rows.iter().any(|r| r.grantee == name) || role_exists(database, name, tx).await {
+        return Ok(());
+    }
+    Err(("42704", format!("role \"{name}\" does not exist")))
+}
+
+/// Whose grant one on `key` is: the owner's, where its owner, a member of it
+/// or a superuser makes it, as in PostgreSQL.
+fn grantor_of(rows: &[AclRow], me: &str, admin: bool, key: &str) -> String {
+    match privileges::owner_of(rows, key) {
+        Some(owner) if admin || privileges::owns(rows, me, key) => owner.to_string(),
+        _ => me.to_string(),
+    }
+}
+
 /// `CREATE/ALTER/DROP POLICY` and `ALTER TABLE … ROW LEVEL SECURITY`
 /// (R3): the table's owner's, or a superuser's.
 pub(super) async fn handle_policy_statement<S>(
@@ -456,11 +475,12 @@ where
     let result: Result<&'static str, (&'static str, String)> = async {
         match statement {
             PrivilegeStatement::Grant { privileges: privs, target, grantees, grantable } => {
+                let grantees: Vec<String> = grantees.into_iter().map(|g| named_role(state, g)).collect();
                 let Some(Resolved { keys: tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("GRANT");
                 };
                 let privs = privileges::privileges_for(privs, valid)
-                    .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
+                    .map_err(|p| privileges::not_taken(&p, label))?;
                 for grantee in &grantees {
                     if !role_exists(database, grantee, tx).await {
                         return Err(fail("42704", format!("role \"{grantee}\" does not exist")));
@@ -478,6 +498,7 @@ where
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
+                    let grantor = grantor_of(&rows, &me, admin, table);
                     for p in &privs {
                         if !admin && !may_grant(database, &rows, &me, table, label, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
                             return Err(fail("42501", format!("permission denied for {label} {shown}")));
@@ -494,7 +515,7 @@ where
                                     return Err(fail("42703", format!("column \"{column}\" of relation \"{shown}\" does not exist")));
                                 }
                                 for grantee in &grantees {
-                                    let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: privileges::column_key(base, column), grantor: me.clone(), grantable };
+                                    let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: privileges::column_key(base, column), grantor: grantor.clone(), grantable };
                                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                                 }
                             }
@@ -526,8 +547,9 @@ where
                             // Given back to the owner: the marker goes.
                             if label == "table" && privileges::owner_of(&rows, table) == Some(grantee.as_str()) {
                                 set_companion(database, table, "public", &privileges::given_up(p), false, &me, tx).await?;
+                                continue;
                             }
-                            let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: me.clone(), grantable };
+                            let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: grantor.clone(), grantable };
                             privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                         }
                     }
@@ -535,11 +557,15 @@ where
                 Ok("GRANT")
             }
             PrivilegeStatement::Revoke { privileges: privs, target, grantees, grant_option_only, cascade } => {
+                let grantees: Vec<String> = grantees.into_iter().map(|g| named_role(state, g)).collect();
                 let Some(Resolved { keys: tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("REVOKE");
                 };
                 let privs = privileges::privileges_for(privs, valid)
-                    .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
+                    .map_err(|p| privileges::not_taken(&p, label))?;
+                for grantee in &grantees {
+                    must_be_role(database, &rows, &me, grantee, tx).await?;
+                }
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
                 if matches!(label, "schema" | "database")
@@ -672,6 +698,9 @@ where
                 Ok("GRANT ROLE")
             }
             PrivilegeStatement::RevokeRole { roles, members, option } => {
+                for name in roles.iter().chain(&members) {
+                    must_be_role(database, &rows, &me, name, tx).await?;
+                }
                 may_manage_membership(database, &rows, &me, admin, &roles, "revoke", tx).await?;
                 for role in &roles {
                     let relation = format!("@role:{role}");
@@ -713,6 +742,9 @@ where
                     return Ok("ALTER DEFAULT PRIVILEGES");
                 }
                 let relation = kind.relation(&role);
+                for grantee in grantees.iter().chain(std::iter::once(&role)) {
+                    must_be_role(database, &rows, &me, grantee, tx).await?;
+                }
                 for grantee in &grantees {
                     for p in &privs {
                         // PUBLIC's EXECUTE: the default is to have it, so
@@ -785,6 +817,7 @@ where
                 }
                 let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&relation));
                 privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::follow_owner(database, &rows, &relation, &owner, tx).await.map_err(|e| fail("XX000", e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                 let moved = row.relation.clone();
                 privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
@@ -820,6 +853,7 @@ where
                         let sequence = sequence.to_lowercase();
                         let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&sequence));
                         privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::follow_owner(database, &rows, &sequence, &row.grantee, tx).await.map_err(|e| fail("XX000", e))?;
                         let row = AclRow {
                             relation: sequence,
                             grantee: row.grantee.clone(),
@@ -839,8 +873,8 @@ where
             }
             PrivilegeStatement::ReassignOwned { from, to } => {
                 let (from, to) = (from.into_iter().map(|r| named_role(state, r)).collect::<Vec<_>>(), named_role(state, to));
-                if !role_exists(database, &to, tx).await {
-                    return Err(fail("42704", format!("role \"{to}\" does not exist")));
+                for role in from.iter().chain(std::iter::once(&to)) {
+                    must_be_role(database, &rows, &me, role, tx).await?;
                 }
                 // As PostgreSQL asks: the giver acts as every role named.
                 let mine = privileges::settable_roles(&rows, &me);
@@ -854,12 +888,16 @@ where
                 for r in owned {
                     let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&r.relation));
                     privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::follow_owner(database, &rows, &r.relation, &to, tx).await.map_err(|e| fail("XX000", e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                 }
                 Ok("REASSIGN OWNED")
             }
             PrivilegeStatement::DropOwned { roles } => {
+                for role in &roles {
+                    must_be_role(database, &rows, &me, role, tx).await?;
+                }
                 let mine = privileges::settable_roles(&rows, &me);
                 for r in &roles {
                     if !admin && !mine.iter().any(|m| m == r) {
