@@ -1646,20 +1646,7 @@ impl Wal {
         // no concurrent writer can interleave between them.
         let (seq, payload_at) = {
             let mut file = self.writer.lock();
-            // Under the writer lock, as the fence is taken: either this record
-            // precedes the barrier and is voided by it, or it is refused.
-            if self
-                .fences
-                .read()
-                .get(&file_id)
-                .is_some_and(|fence| fence.refuses_record(born))
-            {
-                return Err(io::Error::other(format!(
-                    "refusing a log record for file id {file_id}: its file was deleted after \
-                     this writer opened it, and the record would replay into the next file \
-                     of that name"
-                )));
-            }
+            self.refuse_if_fenced_locked(file_id, born)?;
             let record_at = self.write_pos.load(Ordering::Relaxed);
             self.append_locked(&mut file, &mut [io::IoSlice::new(&header), io::IoSlice::new(bytes)])?;
             self.mark_dirty_locked(file_id);
@@ -1714,6 +1701,56 @@ impl Wal {
             .fetch_add((HEADER_LEN + bytes.len()) as u64, Ordering::Relaxed);
 
         Ok((seq, payload_at))
+    }
+
+    /// Refuses a record of a file deleted since its writer opened it. Under the
+    /// writer lock, as the fence is taken: either the record precedes the
+    /// barrier and is voided by it, or it is refused.
+    fn refuse_if_fenced_locked(&self, file_id: u64, born: Incarnation) -> io::Result<()> {
+        if self.fences.read().get(&file_id).is_some_and(|fence| fence.refuses_record(born)) {
+            return Err(io::Error::other(format!(
+                "refusing a log record for file id {file_id}: its file was deleted after \
+                 this writer opened it, and the record would replay into the next file \
+                 of that name"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Logs several writes to one file, each an offset and a length, whose
+    /// bytes follow one another in `bytes`: the records [`Wal::log_from`] would
+    /// log of them in turn, by one system call. On an error none is logged.
+    /// Each is far below a record's size.
+    pub(crate) fn log_run_from(
+        &self,
+        txn: u64,
+        file_id: u64,
+        writes: &[(u64, u32)],
+        bytes: &[u8],
+        born: Incarnation,
+    ) -> io::Result<()> {
+        self.refuse_if_contested(file_id)?;
+        let mut framed = Vec::with_capacity(HEADER_LEN * writes.len() + bytes.len());
+        let mut rest = bytes;
+        for (offset, len) in writes {
+            let Some((part, after)) = rest.split_at_checked(*len as usize).filter(|(part, _)| part.len() <= MAX_RECORD_PAYLOAD) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "WAL records do not fit their bytes"));
+            };
+            framed.extend_from_slice(&record_header(txn, file_id, *offset, part));
+            framed.extend_from_slice(part);
+            rest = after;
+        }
+        {
+            let mut file = self.writer.lock();
+            self.refuse_if_fenced_locked(file_id, born)?;
+            let record_at = self.write_pos.load(Ordering::Relaxed);
+            self.append_locked(&mut file, &mut [io::IoSlice::new(&framed)])?;
+            self.mark_dirty_locked(file_id);
+            self.write_pos.store(record_at + framed.len() as u64, Ordering::Relaxed);
+            self.issued.fetch_add(writes.len() as u64, Ordering::AcqRel);
+        }
+        self.bytes_since_checkpoint.fetch_add(framed.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Logs an in-place overwrite, holding the data-file write until commit.
@@ -5234,6 +5271,46 @@ mod tests {
         assert_eq!(stats.applied, 2);
         assert_eq!(stats.rolled_back, 0);
         assert_eq!(read_file(&data), b"hello world");
+    }
+
+    /// Writes logged together (`log_run_from`) are the records each alone
+    /// would be: replayed the same, in their order, and counted the same; and
+    /// one that does not fit its bytes logs none of them.
+    #[test]
+    fn a_run_of_writes_replays_as_its_records_one_by_one() {
+        let writes: [(u64, u32); 4] = [(8, 4), (0, 8), (12, 2), (9, 1)];
+        let bytes = b"AAAAbbbbbbbbCCd";
+        let mut replayed = Vec::new();
+        for together in [false, true] {
+            let dir = temp_dir();
+            let wal_path = dir.path().join(DEFAULT_WAL_NAME);
+            let data = dir.path().join("table.db");
+            let wal = Wal::open(&wal_path).unwrap();
+            let txn = wal.begin();
+            if together {
+                wal.log_run_from(txn, 1, &writes, bytes, Incarnation::UNFENCED).unwrap();
+            } else {
+                let mut rest = &bytes[..];
+                for (offset, len) in writes {
+                    let (part, after) = rest.split_at(len as usize);
+                    wal.log(txn, 1, offset, part).unwrap();
+                    rest = after;
+                }
+            }
+            let logged = (
+                wal.write_pos.load(Ordering::Relaxed),
+                wal.issued.load(Ordering::Relaxed),
+                wal.bytes_since_checkpoint.load(Ordering::Relaxed),
+            );
+            assert!(wal.log_run_from(txn, 1, &[(0, 1), (1, 9)], b"xx", Incarnation::UNFENCED).is_err());
+            assert_eq!(wal.write_pos.load(Ordering::Relaxed), logged.0, "a refused run was logged");
+            wal.commit_txn(txn).unwrap();
+            drop(wal);
+            let stats = Wal::recover(&wal_path, resolver(data.clone())).unwrap();
+            replayed.push((logged, stats.applied, read_file(&data)));
+        }
+        assert_eq!(replayed[0].2, b"bbbbbbbbAdAACC");
+        assert_eq!(replayed[0], replayed[1]);
     }
 
     /// The atomicity guarantee: a transaction that never reached its commit

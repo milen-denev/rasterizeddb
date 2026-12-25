@@ -2571,6 +2571,76 @@ impl LocalStorageProvider {
         txn
     }
 
+    /// `StorageIO::write_run_txn_ahead` as one write of the log and one of the
+    /// file for each stretch of neighbours: what [`Self::write_ahead`] does of
+    /// each. `false`, with nothing logged or written, where they are to go
+    /// there one by one.
+    async fn write_run_ahead(&self, txn: u64, writes: &[(u64, u32)], bytes: &[u8]) -> bool {
+        let end = writes.iter().map(|(at, len)| at + u64::from(*len)).max().unwrap_or(0);
+        if end > self.file_len.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(test)]
+        if held_stamps::in_force(&self.location) {
+            return false;
+        }
+        let _registered = gated!(self, Site::WriteInPlace, |e| {
+            GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
+            return true;
+        });
+        #[cfg(test)]
+        if failed_appends::injected_inplace_failure(&self.location) {
+            failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected in-place write failure"));
+            return true;
+        }
+        let logged = crate::core::wal::with_wal_for(&self.location, |w| {
+            let w = w?;
+            let mut outcome = w.log_run_from(txn, self.wal_file_id(), writes, bytes, self.commit.born);
+            if outcome.is_err() {
+                outcome = w
+                    .register_file(self.wal_file_id(), &self.file_str)
+                    .and_then(|()| w.log_run_from(txn, self.wal_file_id(), writes, bytes, self.commit.born));
+            }
+            Some(outcome)
+        });
+        match logged {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                error!("WAL log of early in-place writes for {} failed: {}", self.file_str, e);
+                failed_appends::record(&self.location, &self.file_str, txn, e);
+                return true;
+            }
+            None => return false,
+        }
+        let written = {
+            use crate::core::pos_io::FileExt;
+            let _writing = self.write_file.write();
+            self.mapped.note_use();
+            self.files.main.get().and_then(|file| {
+                let (mut next, mut from) = (0usize, 0usize);
+                while let Some(&(at, len)) = writes.get(next) {
+                    let mut to = from + len as usize;
+                    next += 1;
+                    while let Some(&(neighbour, len)) = writes.get(next)
+                        && neighbour == at + (to - from) as u64
+                    {
+                        to += len as usize;
+                        next += 1;
+                    }
+                    let stretch = &bytes[from..to];
+                    self.inplace.write(at + stretch.len() as u64, || file.write_all_at(stretch, at))?;
+                    from = to;
+                }
+                Ok(())
+            })
+        };
+        if let Err(e) = written {
+            error!("early in-place writes to {} failed: {}", self.file_str, e);
+            failed_appends::record(&self.location, &self.file_str, txn, e);
+        }
+        true
+    }
+
     /// `StorageIO::write_data_txn`: logged, and applied at the commit. Also
     /// what became of the bytes, which the trait tells only at the commit: too
     /// late for a copy of the file (`storage::mirror`).
@@ -2893,6 +2963,18 @@ impl StorageIO for LocalStorageProvider {
 
     async fn write_data_txn_ahead(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
         self.write_ahead(txn, position, buffer, false).await
+    }
+
+    async fn write_run_txn_ahead(&self, txn: u64, writes: &[(u64, u32)], bytes: &[u8]) {
+        if self.write_run_ahead(txn, writes, bytes).await {
+            return;
+        }
+        let mut from = 0usize;
+        for (position, len) in writes {
+            let to = from + *len as usize;
+            self.write_ahead(txn, *position, &bytes[from..to], false).await;
+            from = to;
+        }
     }
 
     async fn write_data_txn_ahead_extending(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
