@@ -12043,6 +12043,20 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::lock_set::quoted_from_labels(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `FROM .t`, `FROM a..t`: no name to PostgreSQL either. What reads such a
+    // text below would each take another part of it for the relation's.
+    // Nor is `FROM t()` the table `t`. (What may be a routine's is told once
+    // the calls are put in, `privilege_statements::called_table_refusal`.)
+    for call in crate::core::rql::lock_set::called_in_lists(&stmt).map_err(|problem| ("42601", problem))? {
+        if database.has_table(&call.name)
+            && !(call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
+            && !session_values::answers_call(&call.routine)
+            && !crate::core::rql::catalog_views::is_catalog_view(&call.name)
+            && crate::core::rql::functions::calls_no_routine(database, &call.routine)
+        {
+            return Err(("42883", format!("function {}() does not exist", call.name)));
+        }
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.

@@ -100,6 +100,18 @@ const JSONB_FUNCTIONS: &[(&str, JsonbFn)] = &[
     ("JSON_OBJECT_KEYS", JsonbFn::JsonObjectKeys),
 ];
 
+/// The other functions a `FROM` list computes rows by.
+const ROW_FUNCTIONS: &[&str] = &[
+    "GENERATE_SERIES", "GENERATE_SUBSCRIPTS", "UNNEST", "REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE",
+    "JSONB_PATH_QUERY", "JSON_TABLE", "TS_STAT", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE",
+];
+
+/// Whether a call of `name` in a `FROM` list is one the engine computes,
+/// whatever table has the name.
+pub(crate) fn is_row_function(name: &str) -> bool {
+    JSONB_FUNCTIONS.iter().map(|(f, _)| f).chain(ROW_FUNCTIONS).any(|f| f.eq_ignore_ascii_case(name))
+}
+
 /// A computed relation: its column names and types, and its rows as SQL
 /// literals (`NULL` for a NULL).
 #[derive(Debug, Clone)]

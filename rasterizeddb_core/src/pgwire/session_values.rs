@@ -410,6 +410,12 @@ const SCALAR_RELATIONS: &[&str] = &[
     "pg_backend_pid", "current_setting",
 ];
 
+/// Whether a call of `name` straight after a FROM or JOIN is one
+/// [`from_session_relations`] answers.
+pub(crate) fn answers_call(name: &str) -> bool {
+    SCALAR_RELATIONS.contains(&name) || ["pg_get_keywords", "pg_control_system"].contains(&name)
+}
+
 /// Relations that read the session, in a FROM or JOIN: `pg_settings`
 /// (Hibernate and Liquibase read it, and a failing read aborted Keycloak's
 /// validation transaction), `pg_get_keywords()` (pgjdbc's getSQLKeywords)

@@ -1416,6 +1416,9 @@ async fn check_reading(
         with_own = rows_with_own(&rows, me, own);
         &with_own
     };
+    if let Some(refusal) = Box::pin(called_table_refusal(database, stmt, tx)).await {
+        return Some(refusal);
+    }
     // Indexes, triggers and the non-relation objects (roles plan R1).
     let words = ddl_words(stmt);
     let engines_drop = engines && matches!(words.as_slice(), [verb, object, ..] if verb == "DROP" && object == "INDEX");
@@ -1579,6 +1582,40 @@ async fn check_reading(
             && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, &view, me, privilege, 0)).await
         {
             return Some(refusal);
+        }
+    }
+    None
+}
+
+/// The refusal of `stmt` where it names a relation as no name is written, or
+/// calls a table (`FROM t()`), which PostgreSQL looks up as a function.
+async fn called_table_refusal(
+    database: &Arc<Database>,
+    stmt: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::functions::{self, RoutineKind};
+    let calls = match crate::core::rql::lock_set::called_in_lists(stmt) {
+        Ok(calls) => calls,
+        Err(problem) => return Some(("42601", problem)),
+    };
+    for call in calls {
+        if !database.has_table(&call.name)
+            || crate::core::rql::catalog_views::is_catalog_view(&call.name)
+            || (call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
+            || (call.first && session_values::answers_call(&call.routine))
+        {
+            continue;
+        }
+        // A routine's, where the call is one its body is put in for
+        // (`functions::inline_calls`).
+        let is_routine = functions::may_call_a_routine(database, &call.head).await
+            && functions::called_routines(database, &call.head).contains(&call.routine)
+            && functions::load(database, Some(&call.routine), tx)
+                .await
+                .is_ok_and(|routines| routines.iter().any(|r| r.kind == RoutineKind::Function));
+        if !is_routine {
+            return Some(("42883", format!("function {}() does not exist", call.name)));
         }
     }
     None
@@ -3137,6 +3174,9 @@ pub(crate) async fn definer_refusal_of(
             };
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
+            if let Some(refusal) = Box::pin(called_table_refusal(database, &body, tx)).await {
+                return Some(refusal);
+            }
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;

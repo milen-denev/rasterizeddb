@@ -2126,6 +2126,60 @@ async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() 
     }
 }
 
+/// A relation goes by a name; what is no name, and a call of a table, are
+/// PostgreSQL's errors for every role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_is_read_by_a_name_and_not_as_a_function() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reader"]).await;
+    for sql in [
+        "CREATE TABLE theirs (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO theirs (id, v) VALUES (1, 'b')",
+        "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO mine (id, v) VALUES (1, 'a')",
+        "GRANT SELECT ON mine TO reader",
+        "CREATE TABLE unnest (id INT PRIMARY KEY)",
+        "CREATE TABLE version (id INT PRIMARY KEY)",
+        "CREATE TABLE both (id INT PRIMARY KEY)",
+        "CREATE FUNCTION both(n INT) RETURNS INT LANGUAGE sql AS 'SELECT n + 1'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in [None, Some("reader")] {
+        act_as(&mut s, role);
+        for table in ["mine", "theirs"] {
+            for from in [".{}", "a..{}", "'a'.{}", "a . {}"] {
+                let sql = format!("SELECT * FROM {}", from.replace("{}", table));
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42601"), "{sql}: {e}");
+            }
+            for sql in [
+                "SELECT * FROM {}()",
+                "SELECT * FROM {} ()",
+                "SELECT * FROM public.{}()",
+                "SELECT * FROM mine JOIN {}() x ON true",
+                "SELECT * FROM mine WHERE id IN (SELECT id FROM {}())",
+                "TABLE {}()",
+            ] {
+                let sql = sql.replace("{}", table);
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42883"), "{sql}: {e}");
+            }
+        }
+        for sql in [
+            "SELECT * FROM mine",
+            "SELECT * FROM public.mine",
+            "SELECT * FROM unnest(ARRAY[1, 2]) AS x",
+            "SELECT * FROM version()",
+            "SELECT * FROM both(1)",
+            "SELECT * FROM generate_series(1, 2) AS g",
+        ] {
+            assert!(ok(&db, &mut s, sql).await > 0, "{sql}");
+        }
+    }
+}
+
 /// A statement that has been run often is asked for as the first time was,
 /// for a table with a space in its name too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
