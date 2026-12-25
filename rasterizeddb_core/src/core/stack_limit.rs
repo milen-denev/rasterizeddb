@@ -63,7 +63,9 @@ fn measure(at: usize) -> usize {
         _ => (at.saturating_sub(UNKNOWN), UNKNOWN / 2),
     };
     FLOOR.with(|f| f.set(floor));
-    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + kept / 2));
+    // (Frames are some ten times as large in a build without optimization.)
+    let statement = if cfg!(debug_assertions) { kept } else { kept / 2 };
+    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + statement));
     floor
 }
 

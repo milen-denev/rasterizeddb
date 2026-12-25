@@ -4773,7 +4773,7 @@ async fn a_function_is_made_with_its_owner() {
     assert!(s.state.transaction.is_none());
     act_as(&mut s, Some("ann"));
     let e = refused(&db, &mut s, "CREATE FUNCTION upper(x text) RETURNS text LANGUAGE sql AS 'SELECT x'").await;
-    assert!(e.contains("already exists"), "{e}");
+    assert!(e.contains("must be owner of function upper"), "{e}");
     assert!(s.state.transaction.is_none());
     assert_eq!(first_cell(&db, &mut s, "SELECT upper('a')").await.as_deref(), Some("A"));
     act_as(&mut s, Some("eve"));

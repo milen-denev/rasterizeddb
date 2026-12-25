@@ -12655,8 +12655,11 @@ where
     };
     // Its rows in the catalogues below are under the names it is kept by.
     let ddl = under_kept_names(database, ddl);
-    // A table's DDL is its owner's (`rql::privileges`).
-    if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+    // A table's DDL is its owner's (`rql::privileges`). (But the analytics job
+    // makes a partition for an owner who may have lost the right to make tables.)
+    if !(state.engines_job && state.system_catalog)
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
