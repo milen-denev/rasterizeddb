@@ -320,6 +320,11 @@ fn emptied_quotes(sql: &str, names: bool) -> String {
 
 /// The table a `CREATE TABLE`, `CREATE LEDGER TABLE` or `CREATE VAULT` makes.
 fn created_table(sql: &str) -> Option<String> {
+    created_or_kept(sql).map(|(name, _)| name)
+}
+
+/// [`created_table`], and whether it is made only `IF NOT EXISTS`.
+fn created_or_kept(sql: &str) -> Option<(String, bool)> {
     let emptied = emptied_quotes(sql, false);
     let words: Vec<&str> = emptied.split_whitespace().collect();
     let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w.eq_ignore_ascii_case(word));
@@ -328,12 +333,13 @@ fn created_table(sql: &str) -> Option<String> {
         (true, _, true) => 2,
         _ => return None,
     };
-    if is(i, "IF") && is(i + 1, "NOT") && is(i + 2, "EXISTS") {
+    let kept = is(i, "IF") && is(i + 1, "NOT") && is(i + 2, "EXISTS");
+    if kept {
         i += 3;
     }
     let raw = words.get(i)?.trim_end_matches([';', '(']).split('(').next()?;
     let name = crate::core::sql_scan::bare_name(raw);
-    (!name.is_empty()).then_some(name)
+    (!name.is_empty()).then_some((name, kept))
 }
 
 /// The tables a block DDL statement changes, as `(existing, created)`, or
@@ -599,13 +605,26 @@ impl Database {
         // `DROP` of it ended, and this one's undo then dropped the other's
         // table, or left its own. (Over a table that is there, `CREATE TABLE
         // AS` and those the wire makes of other statements wait for no one.)
-        if let Some(name) = created_table(sql)
+        let created = created_or_kept(sql);
+        // `IF NOT EXISTS` over a table that is there waits for its readers no
+        // more than PostgreSQL's does, and keeps nothing.
+        if let Some((name, true)) = &created
+            && self.table_stands(name)
+        {
+            return Ok(true);
+        }
+        if let Some((name, kept)) = created
             && (self.relation(&name).is_none()
                 || crate::core::rql::ctas::parse(sql).is_none()
                     && crate::core::rql::declared_partitions::parse_statement(sql).is_none())
         {
             let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
-            Box::pin(self.lock_names(&[(name, exclusive)], crate::core::mvcc::owner::current())).await?;
+            let held = self.exclusive_held(&name);
+            Box::pin(self.lock_names(&[(name.clone(), exclusive)], crate::core::mvcc::owner::current())).await?;
+            if kept && !held && (self.has_table(&name) || self.is_partitioned(&name)) {
+                self.release_exclusive(&name);
+                return Ok(true);
+            }
         }
         let Some((mut existing, created)) = targets(self, sql) else {
             return Ok(false);

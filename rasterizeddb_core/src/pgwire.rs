@@ -321,6 +321,8 @@ mod r14_names_tests;
 #[cfg(test)]
 mod j3_query_tests;
 #[cfg(test)]
+mod j4_sql_tests;
+#[cfg(test)]
 mod r15_tempview_tests;
 #[cfg(test)]
 mod schema_statement_tests;
@@ -8788,6 +8790,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::sql_scan::first_laterals(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::set_branches::unnamed_queries(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
@@ -14516,6 +14521,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::first_laterals(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `FROM (SELECT …)` without a name (`rql::set_branches::unnamed_queries`).
+    if let Some(text) = crate::core::rql::set_branches::unnamed_queries(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `SELECT a FROM t UNION VALUES (6)`: the list as the SELECT it means
     // (`rql::set_branches::values_as_selects`).
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&stmt) {
@@ -20150,7 +20159,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
         "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
-        "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
+        "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
         "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
         "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",

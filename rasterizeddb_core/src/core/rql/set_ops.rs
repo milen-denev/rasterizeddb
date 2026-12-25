@@ -989,6 +989,41 @@ fn operator_name(ops: &[crate::core::rql::join::SetKind], branch: usize) -> &'st
     }
 }
 
+/// How many columns `branch` gives, where its text tells: not of a `*`.
+pub(crate) fn column_count(branch: &str) -> Option<usize> {
+    use crate::core::rql::lexer_ct::split_definitions;
+    let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+    if let Some((inner, _)) = crate::core::rql::join::union_operands(whole) {
+        return inner.first().and_then(|first| column_count(first));
+    }
+    if crate::core::sql_scan::starts_with_keyword(whole, "VALUES") {
+        let open = whole.find('(')?;
+        let close = crate::core::sql_scan::matching_close(whole, open)?;
+        return Some(split_definitions(&whole[open + 1..close]).len());
+    }
+    let (_, list, _) = branch_list(whole)?;
+    let items = split_definitions(list);
+    (!items.is_empty() && !items.iter().any(|item| item.trim_end().ends_with('*'))).then_some(items.len())
+}
+
+pub(crate) fn unlike_counts(op: &str) -> String {
+    format!("42601: each {op} query must have the same number of columns")
+}
+
+/// Refuses branches of unlike numbers of columns (42601). Those a `*` gives
+/// are counted in the rows ([`Combined::same_families`]).
+pub fn refuse_unlike_counts(parts: &UnionParts) -> Result<(), String> {
+    let mut first = None;
+    for (branch, text) in parts.branches.iter().enumerate() {
+        let Some(count) = column_count(text) else { continue };
+        if *first.get_or_insert(count) != count {
+            let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
+            return Err(unlike_counts(operator_name(&ops, branch)));
+        }
+    }
+    Ok(())
+}
+
 /// The type of each item of `branch` that is a NULL with a type written on it
 /// (`NULL::text`, `true`), or a constant that has one (`15`, `'a'::text`):
 /// what the cells of the first never tell, being NULL. A quoted constant
@@ -1429,6 +1464,8 @@ pub struct Combined {
     /// Each output column's family, the type that set it, and whether that
     /// was a string constant ([`Combined::same_families`]).
     families: Vec<Option<(u8, DbType, bool)>>,
+    /// How many columns the first branch with a row has.
+    width: Option<usize>,
     /// The memory the kept rows and keys take.
     room: crate::core::large_memory::Growth,
 }
@@ -1504,6 +1541,7 @@ impl Combined {
             ops: parts.ops.iter().map(|op| op.kind).collect(),
             constant: parts.branches.iter().map(|b| constant_branch(b).is_some() && has_quoted_item(b)).collect(),
             families: Vec::new(),
+            width: None,
             room: crate::core::large_memory::Growth::in_engine(),
         })
     }
@@ -1527,6 +1565,12 @@ impl Combined {
         for row in serialized_rows(rows) {
             let row = row.map_err(read)?;
             crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
+            if shown.is_empty() {
+                let count = serialized_cells(row).map_err(read)?.count();
+                if *self.width.get_or_insert(count) != count {
+                    return Err(unlike_counts(operator_name(&self.ops, branch)));
+                }
+            }
             for (position, cell) in serialized_cells(row).map_err(read)?.enumerate() {
                 let cell = cell.map_err(read)?;
                 if shown.len() <= position {

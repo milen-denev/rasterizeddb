@@ -5181,8 +5181,8 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
         Expr::Arith(lhs, op, rhs) => {
             let (l, r) = (static_type(lhs), static_type(rhs));
             match (l, r) {
-                (DbType::DATETIME, DbType::INTERVAL) => yields_timestamp(lhs),
-                (DbType::INTERVAL, DbType::DATETIME) if matches!(op, ArithOp::Add) => yields_timestamp(rhs),
+                (DbType::DATETIME, DbType::INTERVAL | DbType::TIME) => yields_timestamp(lhs),
+                (DbType::INTERVAL | DbType::TIME, DbType::DATETIME) if matches!(op, ArithOp::Add) => yields_timestamp(rhs),
                 // `date + interval`, `date + time`: a `timestamp`.
                 (DbType::DATE, DbType::INTERVAL | DbType::TIME) | (DbType::INTERVAL | DbType::TIME, DbType::DATE) => true,
                 _ => false,
@@ -5886,8 +5886,9 @@ fn arith_type(lt: DbType, op: ArithOp, rt: DbType) -> DbType {
     }
     // A time of day moved by an interval is a time of day; two of them differ
     // by an interval (`time_pl_interval`, `time_mi_time`).
+    // A timestamp moved by either stays one.
     let time = |t: &DbType| matches!(t, DbType::TIME);
-    if time(&lt) || time(&rt) {
+    if (time(&lt) || time(&rt)) && !timestamp(&lt) && !timestamp(&rt) {
         return if time(&lt) && time(&rt) { DbType::INTERVAL } else { DbType::TIME };
     }
     if timestamp(&lt) && timestamp(&rt) && matches!(op, ArithOp::Sub) {
@@ -6138,6 +6139,19 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
         Value::Data { bytes, db_type: DbType::TIME } => bytes.get(..8).and_then(|b| b.try_into().ok()).map(i64::from_be_bytes),
         _ => None,
     };
+    // Beside a timestamp a time is the interval PostgreSQL casts it to.
+    let as_span = |v: &Value| {
+        time_of(v).map(|micros| Value::Data {
+            bytes: crate::core::pg_types::encode_interval(crate::core::pg_types::Interval { months: 0, days: 0, micros }),
+            db_type: DbType::INTERVAL,
+        })
+    };
+    if is_timestamp(a) && let Some(span) = as_span(b) {
+        return arith(a, op, &span);
+    }
+    if is_timestamp(b) && matches!(op, ArithOp::Add) && let Some(span) = as_span(a) {
+        return arith(b, op, &span);
+    }
     if time_of(a).is_some() || time_of(b).is_some() {
         const DAY: i64 = 86_400_000_000;
         let span = |v: &Value| match v {
@@ -6262,6 +6276,18 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             });
         }
 
+        // Beside a number there is no such operator: the number was taken
+        // for microseconds.
+        let number = |v: &Value| match v {
+            Value::Data { db_type: t @ (DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL), .. } => {
+                Some(crate::core::value_codec::pg_input_type_name(t))
+            }
+            _ => None,
+        };
+        if (number(a).is_some() || number(b).is_some()) && !crate::core::statement_clock::front_end() {
+            const OF: &str = "timestamp without time zone";
+            return Err(format!("operator does not exist: {} {} {}", number(a).unwrap_or(OF), op.symbol(), number(b).unwrap_or(OF)));
+        }
         let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) else {
             return Err("a timestamp can only be offset by an interval".to_string());
         };

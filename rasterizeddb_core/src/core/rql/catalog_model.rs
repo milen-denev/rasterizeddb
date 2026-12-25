@@ -3832,7 +3832,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(r.base_typmod),
                     V::I(0),
                     V::I(r.collation),
-                    r.default.as_ref().map_or(V::N, t),
+                    r.default.as_ref().map_or(V::N, |d| t(crate::core::rql::sequence_catalog::as_catalogued(d))),
                     t(match r.typtype {
                         _ if array => "array_subscript_handler",
                         'b' => built_in::subscript_function(&r.name),
@@ -3841,7 +3841,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(modifier_in),
                     t(modifier_out),
                     t(if array { "array_typanalyze" } else { built_in::analyze_function(&r.name, r.typtype) }),
-                    r.default.as_ref().map_or(V::N, t),
+                    r.default.as_ref().map_or(V::N, |d| t(crate::core::rql::sequence_catalog::as_catalogued(d))),
                     V::N,
                 ]
             })
@@ -3962,7 +3962,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                             V::I(oid_of(&format!("{}.{}.def", model.name_kept(rel), c.name))),
                             V::I(rel.oid),
                             V::I(c.attnum),
-                            t(d),
+                            t(crate::core::rql::sequence_catalog::as_catalogued(d)),
                         ]
                     })
                 })

@@ -340,6 +340,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                     } else if k > name_start
                         && !matches!(bytes.get(k), Some(b'(') | Some(b'['))
                         && is_builtin_type_name(&sql[name_start..k])
+                        && !(param.value.is_some() && names_an_object(&sql[name_start..k]))
                     {
                         consumed_cast = Some(&sql[name_start..k]);
                         i = k;
@@ -1478,6 +1479,12 @@ fn is_builtin_type_name(name: &str) -> bool {
     BUILTIN_TYPE_NAMES.binary_search(&name.to_ascii_lowercase().as_str()).is_ok()
 }
 
+/// Whether a cast to the type `name` looks up what its value names. The value
+/// alone, `attrelid = 't'` for `attrelid = $1::regclass`, is no oid.
+fn names_an_object(name: &str) -> bool {
+    ["regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole"].iter().any(|ty| name.eq_ignore_ascii_case(ty))
+}
+
 fn push_param_literal(out: &mut String, p: &BoundParam) -> Result<(), String> {
     let Some(raw) = p.value.as_deref() else {
         out.push_str("NULL");
@@ -2337,6 +2344,13 @@ mod tests {
         assert!(BUILTIN_TYPE_NAMES.windows(2).all(|w| w[0] < w[1]), "sorted");
         assert!(is_builtin_type_name("INT4") && is_builtin_type_name("regclass") && !is_builtin_type_name("posint"));
         let n = |v: &str| text(OID_INT4, v);
+        // One to `regclass` and its kin stays: the value is a name to look up.
+        let named = |sql: &str, v| inline_params(sql, &[v]).unwrap();
+        assert_eq!(
+            named("SELECT 1 FROM pg_index WHERE indrelid = $1::regclass", text(0, "public.t")),
+            "SELECT 1 FROM pg_index WHERE indrelid = 'public.t'::regclass"
+        );
+        assert_eq!(named("SELECT 1 FROM pg_type WHERE oid = $1::regtype", text(2206, "int4")), "SELECT 1 FROM pg_type WHERE oid = 'int4'::regtype");
         // The placeholder's own cast is consumed; one left after it takes the
         // whole value, as PostgreSQL casts a bound one.
         assert_eq!(inline_params("SELECT $1::int::posint", &[n("-3")]).unwrap(), "SELECT (-3)::posint");

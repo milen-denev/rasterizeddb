@@ -508,6 +508,9 @@ statement starts. A bare `user` is left as a column name: a table here may
 have a column created as `user`, and reading the session's user in its place
 would be a wrong answer. Statements that store an expression for later
 (`DEFAULT current_user`, a view's or a function's body) keep it unevaluated.
+`pg_blocking_pids(pid)` names the sessions that hold or are before `pid` in the
+queue for the table lock, the row or the advisory lock it waits for (a row's
+wait is told of once it has lasted `deadlock_timeout`).
 A native-protocol statement that names one runs through the same path, in its
 connection's session, so `SELECT current_database()` answers there too.
 
@@ -916,9 +919,10 @@ ENFORCED` constraints are refused (0A000).
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
-move it, as a `setval` does: a `ROLLBACK` does not take it back. Its other
-options are refused (0A000): create a sequence with them, and give it to the
-column as its default.
+move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
+leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
+taken, and any other is refused (0A000): create a sequence with them, and give
+it to the column as its default.
 Its name follows the table's and the column's when they are renamed, where
 PostgreSQL keeps the old one.
 

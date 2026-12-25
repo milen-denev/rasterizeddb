@@ -288,6 +288,45 @@ async fn a_block_keeps_no_lock_on_a_name_it_found_no_table_under() {
     ok(&db, &mut x, "SELECT a FROM was").await;
 }
 
+/// `CREATE TABLE IF NOT EXISTS` of a table that is there waits for none of
+/// its readers and writers and keeps nothing on it. While another block makes
+/// the table, it waits for that block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_if_not_exists_of_a_table_that_is_there_takes_no_lock() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE lk (a INT)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "INSERT INTO lk VALUES (1)").await;
+    let mut y = session(&db);
+    within("in a statement of its own", ok(&db, &mut y, "CREATE TABLE IF NOT EXISTS lk (a INT)")).await;
+    ok(&db, &mut y, "BEGIN").await;
+    within("in a block", ok(&db, &mut y, "CREATE TABLE IF NOT EXISTS lk (a INT)")).await;
+    within("a write beside it", ok(&db, &mut x, "INSERT INTO lk VALUES (2)")).await;
+    ok(&db, &mut x, "COMMIT").await;
+    within("a change of it beside the block", ok(&db, &mut x, "ALTER TABLE lk ADD COLUMN b INT")).await;
+    ok(&db, &mut y, "COMMIT").await;
+    for (end, there) in [("COMMIT", true), ("ROLLBACK", false)] {
+        ok(&db, &mut x, "BEGIN").await;
+        ok(&db, &mut x, "DROP TABLE IF EXISTS made").await;
+        ok(&db, &mut x, "CREATE TABLE made (a INT)").await;
+        ok(&db, &mut y, "BEGIN").await;
+        let wait = spawn(&db, y, "CREATE TABLE IF NOT EXISTS made (b INT)");
+        tokio::time::sleep(SETTLE).await;
+        assert!(!wait.is_finished(), "it did not wait for the block that makes the table");
+        ok(&db, &mut x, end).await;
+        let (back, out) = within("the CREATE", wait).await.unwrap();
+        y = back;
+        out.unwrap();
+        ok(&db, &mut y, if there { "SELECT a FROM made" } else { "SELECT b FROM made" }).await;
+        if there {
+            within("a write beside the block", ok(&db, &mut x, "INSERT INTO made VALUES (1)")).await;
+        }
+        ok(&db, &mut y, "COMMIT").await;
+        ok(&db, &mut x, "DROP TABLE made").await;
+    }
+}
+
 /// The statements that are the first to need a catalogue's table, at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_objects_of_a_kind_are_made_beside_each_other() {

@@ -64,6 +64,8 @@ const REGCOLLATION: i32 = 4191;
 pub(crate) const BPCHAR: i32 = 1042;
 pub(crate) const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
+const BIT: i32 = 1560;
+const VARBIT: i32 = 1562;
 const REFCURSOR: i32 = 1790;
 
 /// The array types that matter here, each with its element's.
@@ -449,6 +451,15 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
                 return None;
             }
             typed(NUMERIC, (precision << 16 | scale) + 4)
+        }
+        // (One bit without a length; a varying one has none then.)
+        "bit" | "varbit" => {
+            let varying = varying || name == "varbit";
+            let bits = match modifier.trim() {
+                "" => if varying || quoted { -1 } else { 1 },
+                n => n.parse::<i32>().ok().filter(|n| *n > 0)?,
+            };
+            typed(if varying { VARBIT } else { BIT }, bits)
         }
         _ => typed(UNSIZED.iter().find(|(known, _)| *known == name)?.1, -1),
     }
@@ -1036,6 +1047,8 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         // a column's type it rounded what is written later.
         (NUMERIC, _) if typmod < 0 && sql_type.starts_with("NUMERIC(38,") => "NUMERIC".to_string(),
         (1114, "TIMESTAMP") | (1083, "TIME") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
+        (BIT, "\"bit\"") if typmod > 0 => format!("BIT({typmod})"),
+        (VARBIT, "VARBIT") if typmod > 0 => format!("VARBIT({typmod})"),
         (1184, "TIMESTAMPTZ") | (1266, "TIMETZ") if (0..6).contains(&typmod) => format!("{sql_type}({typmod})"),
         _ => return None,
     })
@@ -1074,6 +1087,7 @@ fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
         (1009, array) if names_of(array).is_some() => true,
         (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
+        (BIT, BIT) | (VARBIT, VARBIT) => ty.1 > 0,
         (2249 | 2287, oid) => is_row(oid),
         _ => false,
     };
@@ -1476,6 +1490,7 @@ mod tests {
             ("SELECT 5::oid, 'a'::name, 'a'::\"char\", '1.5'::numeric(5,2), 'a'::varchar(3), CAST('a' AS character varying(4)), 'a'::char, '{1}'::oid[]", "26 19 18 1700:327686 1043:7 1043:8 1042:5 1028"),
             ("SELECT '5'::xid, '{5}'::cid[], xmin, 'x'::regclass, '{x}'::regclass[], b::xid8, 'x'::regnamespace FROM t", "28 1012 28 2205 2210 5069 4089"),
             ("SELECT 'x'::regproc, 'x()'::regprocedure, 'x'::regrole, 'x'::regconfig, '{x}'::regproc[], to_regproc('x'), to_regclass('x')", "24 2202 4096 3734 1008 24 2205"),
+            ("SELECT '1'::bit, '101'::bit(3), '1'::bit varying(5), CAST('1' AS varbit)", "1560:1 1560:3 1562:5 1562"),
             ("SELECT -n, n::numeric, v || 'x', o = 5, v COLLATE \"C\" FROM t", "1700 1700 - - 1043:11"),
             ("SELECT current_user, session_user, current_schemas(true), pg_get_userbyid(o) FROM t", "19 19 1003 19"),
             ("SELECT lag(o, 1, 5) OVER (), lag(v) OVER (), first_value(n) OVER (ORDER BY v) FROM t", "26 1043 1700"),

@@ -206,6 +206,27 @@ impl AggFunc {
                 AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::STRING => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));
                 }
+                // Nor is a date, a timestamp (summed as its microseconds), a
+                // uuid, bytes or an address. (MySQL's `SUM(ts)` is a number.)
+                AggFunc::Sum | AggFunc::Avg
+                    if matches!(
+                        f.db_type,
+                        DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::BYTEA | DbType::INET | DbType::CIDR
+                            | DbType::ARRAY
+                    ) && !crate::core::statement_clock::front_end() =>
+                {
+                    let ty = match f.db_type {
+                        DbType::DATETIME if !f.without_time_zone => "timestamp with time zone",
+                        DbType::DATETIME | DbType::TIMESTAMP => "timestamp without time zone",
+                        _ => shown(),
+                    };
+                    return Err(format!("function {}({ty}) does not exist", self.name()));
+                }
+                // PostgreSQL's are of the interval a time is cast to; a NULL
+                // was answered.
+                AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::TIME && !crate::core::statement_clock::front_end() => {
+                    return Err(format!("0A000: {0}() of a time is not supported: cast it, as in {0}(t::interval)", self.name()));
+                }
                 // PostgreSQL has no `sum`, `avg`, `min` or `max` of a
                 // boolean (`bool_and`, `bool_or` and `count(*) FILTER` are
                 // its forms); these answered a number and a boolean. MySQL

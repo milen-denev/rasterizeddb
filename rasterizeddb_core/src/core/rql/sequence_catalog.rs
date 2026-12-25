@@ -314,6 +314,21 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
     Ok(o)
 }
 
+/// `options` without `RESTART`, `OWNED BY` and those that leave a column's
+/// counter as it is: it starts at 1, steps by 1 and counts in 64 bits. (Django
+/// writes `AS bigint` where a key is widened.)
+pub fn beyond_a_counter(options: &SequenceOptions) -> SequenceOptions {
+    let mut rest = SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    rest.data_type = rest.data_type.filter(|ty| ty != "bigint");
+    rest.increment = rest.increment.filter(|by| *by != 1);
+    rest.min = rest.min.filter(|min| !matches!(min, None | Some(1)));
+    rest.max = rest.max.filter(|max| max.is_some());
+    rest.start = rest.start.filter(|start| *start != 1);
+    rest.cache = rest.cache.filter(|cache| *cache < 1);
+    rest.cycle = rest.cycle.filter(|cycle| *cycle);
+    rest
+}
+
 /// The definition `options` give a new sequence `name`, with PostgreSQL's
 /// defaults and checks (22023).
 pub fn definition_of(name: &str, options: &SequenceOptions) -> Result<SequenceDef, Refusal> {
@@ -1894,6 +1909,22 @@ pub(crate) fn of_a_temporary(database: &Database, name: &str) -> Option<(String,
     })
 }
 
+/// A column's default as a catalogue shows it: a sequence it names is written
+/// as PostgreSQL's deparser does, `nextval('t_id_seq'::regclass)`. TypeORM,
+/// Rails and Prisma tell a serial column by that text.
+pub(crate) fn as_catalogued(default: &str) -> String {
+    let mut calls = call_arguments(default);
+    calls.sort_by_key(|(_, argument)| std::cmp::Reverse(argument.start));
+    let mut out = default.to_string();
+    for (_, argument) in calls {
+        if let Some(name) = literal_name(&default[argument.clone()]) {
+            let name = crate::core::rql::catalog_views::pg_ident(&name).replace('\'', "''");
+            out.replace_range(argument, &format!("'{name}'::regclass"));
+        }
+    }
+    out
+}
+
 /// Each `nextval`/`currval`/`setval` call a statement makes: the function,
 /// and where its first argument stands.
 pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> {
@@ -1970,6 +2001,16 @@ mod tests {
         assert_eq!(options.restart, Some(Some(7)));
         let SequenceStatement::Alter { options, .. } = create("ALTER SEQUENCE s RESTART") else { panic!() };
         assert_eq!(options.restart, Some(None));
+        for (written, taken) in [
+            ("AS bigint", true),
+            ("AS int8 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 20 NO CYCLE RESTART WITH 5 OWNED BY t.id", true),
+            ("INCREMENT BY 10", false),
+            ("MAXVALUE 100", false),
+            ("AS smallint", false),
+        ] {
+            let SequenceStatement::Alter { options, .. } = create(&format!("ALTER SEQUENCE t_id_seq {written}")) else { panic!() };
+            assert_eq!(beyond_a_counter(&options) == SequenceOptions::default(), taken, "{written}");
+        }
         assert!(parse_sequence_statement("CREATE TABLE s (a INT)").is_none());
     }
 
@@ -1984,6 +2025,16 @@ mod tests {
         assert_eq!(named_in("SELECT 'x', nextval('s') /* currval('q') */"), vec!["s"]);
         // Two literals joined are no name: read as one, it was `c'||'s`.
         assert!(named_in("SELECT nextval('c'||'s'), setval(n, 5), nextval('c'::text || 's')").is_empty());
+        for (written, shown) in [
+            ("nextval('t_id_seq')", "nextval('t_id_seq'::regclass)"),
+            ("nextval('public.s'::regclass) + 1", "nextval('s'::regclass) + 1"),
+            ("nextval('\"Odd\"'::regclass)", "nextval('\"Odd\"'::regclass)"),
+            ("nextval('a') * nextval('b')", "nextval('a'::regclass) * nextval('b'::regclass)"),
+            ("'nextval(''x'')'", "'nextval(''x'')'"),
+            ("now()", "now()"),
+        ] {
+            assert_eq!(as_catalogued(written), shown);
+        }
         assert!(computes_a_name("SELECT nextval('c'||'s')") && computes_a_name("SELECT nextval((SELECT n FROM t))"));
         assert!(!computes_a_name("SELECT nextval('s'::regclass), setval('t', 5, false), 'nextval(n)'"));
     }

@@ -213,6 +213,66 @@ pub(crate) fn opening_branches(sql: &str) -> Option<String> {
     (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
 }
 
+/// Each query of a `FROM` list that has no name (`FROM (SELECT …) WHERE …`,
+/// as PostgreSQL has taken since 16) under the name PostgreSQL gives it.
+pub(crate) fn unnamed_queries(sql: &str) -> Option<String> {
+    use super::whole_rows::{CLAUSES, NO_ALIAS, Text};
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    // Nearly every statement ends here, before it is taken apart.
+    let opens = |at: usize| {
+        let inside = sql[at + 1..].trim_start();
+        inside.starts_with("--") || inside.starts_with("/*") || ["SELECT", "VALUES", "WITH"].iter().any(|word| starts_with_keyword(inside, word))
+    };
+    if !memchr::memchr_iter(b'(', sql.as_bytes()).any(opens)
+        || !contains_ignore_ascii_case(sql, b"from") && !contains_ignore_ascii_case(sql, b"using")
+    {
+        return None;
+    }
+    let text = Text::new(sql)?;
+    let mut edits = Vec::new();
+    let mut number = 0;
+    for i in 1..text.t.len() {
+        if !text.paren(i) || !text.is_any(i + 1, &["SELECT", "VALUES", "WITH"]) {
+            continue;
+        }
+        let close = text.t[i].mate;
+        let next = close + 1;
+        // (`AS` is before a name, and `WITH` is no word after a query here.)
+        let unnamed = matches!(text.text(next), "" | ")" | "," | ";")
+            || !text.is(next, "AS") && (text.is_any(next, NO_ALIAS) || text.is_any(next, CLAUSES) || text.is(next, "WHEN"));
+        let before = if text.is(i - 1, "LATERAL") { i.saturating_sub(2) } else { i - 1 };
+        if !unnamed || !(text.text(before) == "," && crate::core::rql::subquery::after_comma_in_from_list(sql, text.t[before].end) || lists_tables(&text, before)) {
+            continue;
+        }
+        let name = loop {
+            let name = if number == 0 { "unnamed_subquery".to_string() } else { format!("unnamed_subquery_{number}") };
+            number += 1;
+            if !contains_ignore_ascii_case(sql, name.as_bytes()) {
+                break name;
+            }
+        };
+        edits.push((text.t[close].end, text.t[close].end, format!(" AS {name}")));
+    }
+    (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
+}
+
+/// Whether the word at `at` opens a table of a query: a `JOIN`, a `USING` or
+/// the `FROM` of a clause, not that of `extract(year FROM …)` or `IS DISTINCT
+/// FROM`.
+fn lists_tables(text: &super::whole_rows::Text, at: usize) -> bool {
+    if text.is_any(at, &["JOIN", "USING"]) {
+        return true;
+    }
+    if !text.is(at, "FROM") || at == 0 {
+        return false;
+    }
+    if text.is(at - 1, "DISTINCT") && at > 1 && text.is_any(at - 2, &["IS", "NOT"]) {
+        return false;
+    }
+    let up = text.t[at].up;
+    text.t.get(up).is_none() || text.is_any(up + 1, &["SELECT", "WITH", "UPDATE", "DELETE", "INSERT"])
+}
+
 fn values_as_select(branch: &str, number: usize) -> Option<String> {
     if !starts_with_keyword(branch, "VALUES") {
         return None;
@@ -338,6 +398,36 @@ mod tests {
             "SELECT ((1) + 2), '((SELECT 1) UNION SELECT 2)' UNION SELECT 1, ''",
         ] {
             assert_eq!(opening_branches(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_query_of_a_from_list_without_a_name_is_given_one() {
+        for (sql, named) in [
+            ("SELECT * FROM (SELECT 1)", "SELECT * FROM (SELECT 1) AS unnamed_subquery"),
+            (
+                "SELECT * FROM (SELECT 1 a) WHERE a IN (SELECT b FROM (VALUES (1), (2)) v(b))",
+                "SELECT * FROM (SELECT 1 a) AS unnamed_subquery WHERE a IN (SELECT b FROM (VALUES (1), (2)) v(b))",
+            ),
+            (
+                "SELECT 1 FROM t, (SELECT 1), LATERAL (SELECT t.a) JOIN (VALUES (1)) ON true",
+                "SELECT 1 FROM t, (SELECT 1) AS unnamed_subquery, LATERAL (SELECT t.a) AS unnamed_subquery_1 JOIN (VALUES (1)) AS unnamed_subquery_2 ON true",
+            ),
+            (
+                "SELECT x FROM (SELECT x FROM (SELECT 1 x) LIMIT 1) UNION SELECT 2",
+                "SELECT x FROM (SELECT x FROM (SELECT 1 x) AS unnamed_subquery_1 LIMIT 1) AS unnamed_subquery UNION SELECT 2",
+            ),
+        ] {
+            assert_eq!(unnamed_queries(sql).as_deref(), Some(named), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM (SELECT 1) x, (SELECT 2) AS y",
+            "SELECT extract(year FROM (SELECT now())), a IS DISTINCT FROM (SELECT 1) FROM t",
+            "SELECT 1, (SELECT 2), 3 FROM t WHERE a IN (SELECT 1)",
+            "SELECT trim((SELECT 'x') FROM (SELECT 'xa'))",
+            "INSERT INTO t (SELECT 1)",
+        ] {
+            assert_eq!(unnamed_queries(sql), None, "{sql}");
         }
     }
 

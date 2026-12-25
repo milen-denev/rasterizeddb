@@ -3409,6 +3409,12 @@ async fn materialize_recursive(
     let (anchor, all, recursive_term) = recursive_parts(&def.name, body)?;
     let values_anchor = values_as_select(anchor);
     let anchor = values_anchor.as_deref().unwrap_or(anchor);
+    let counts = [anchor, recursive_term].map(crate::core::rql::set_ops::column_count);
+    if let [Some(a), Some(b)] = counts
+        && a != b
+    {
+        return Err(crate::core::rql::set_ops::unlike_counts("UNION"));
+    }
 
     let (anchor_rows, scales) = crate::core::rql::executor::run_query_rows_scaled(anchor, database, tx)
         .await
@@ -4663,7 +4669,8 @@ async fn build_table_as(
     }
     // (A statement's own relation keeps the numbers.)
     let table = statement.name.trim_start_matches('"');
-    if !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX) {
+    let lasting = !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX);
+    if lasting {
         for name in names.iter_mut().skip(statement.columns.len()) {
             *name = unnumbered(*name);
         }
@@ -4713,6 +4720,10 @@ async fn build_table_as(
         });
         if let Some(sql_type) = told {
             column.sql_type = sql_type;
+        } else if lasting && length.is_none() && column.sql_type.starts_with("NUMERIC(38,") {
+            // Computed (`n * 2`, `avg(n)`): the scale is that of the values
+            // there are, and would round those that are written later.
+            column.sql_type = "NUMERIC".to_string();
         }
     }
     // A column of an enum or a domain stays one: as its base type the new
