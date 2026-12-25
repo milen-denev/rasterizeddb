@@ -1349,7 +1349,8 @@ fn uncommented(stmt: &str) -> std::borrow::Cow<'_, str> {
 /// Whether `words`, a statement's in capitals, make a temporary view,
 /// function or procedure, which has the name the engine gave it by now.
 fn makes_temp_named(words: &[String]) -> bool {
-    let kind = words.iter().position(|w| matches!(w.as_str(), "VIEW" | "FUNCTION" | "PROCEDURE"));
+    // (The kind of what is made, not one of these words further on.)
+    let kind = words.iter().position(|w| w != "RECURSIVE").filter(|&at| matches!(words[at].as_str(), "VIEW" | "FUNCTION" | "PROCEDURE"));
     // (The whole form of it: a view that is kept may begin the same way. A
     // function's has lost its quotes by the time a statement is asked about,
     // as any name before a parenthesis has: `sql_scan::catalog_syntax`.)
@@ -3528,6 +3529,12 @@ mod ddl_reading_tests {
         ] {
             assert!(!creates_schema_object(&sql) && creates_temp_object(&sql), "{sql}");
         }
+        // Such a name further on is not what the statement makes.
+        let bare = crate::core::rql::temp_views::real_name(7, "f");
+        for sql in [format!("CREATE TABLE t AS SELECT view {kept}"), format!("CREATE TABLE t AS SELECT view {bare}")] {
+            assert!(creates_schema_object(&sql) && !creates_temp_object(&sql), "{sql}");
+        }
+        assert!(creates_temp_object(&format!("CREATE RECURSIVE VIEW {kept} (a) AS SELECT 1")));
     }
 
     #[test]
