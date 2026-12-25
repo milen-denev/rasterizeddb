@@ -17,6 +17,13 @@
 //!   without waiting. Then, once a relation and statement, the catalogue:
 //!   the engine's own names, the role's own right to the whole table, the
 //!   parent of a partition, what a view or a function lends. Then refused.
+//!   A right to write is none to read, but for the query a write finds its
+//!   rows with ([`finding_rows_of`]). `LOCK TABLE` asks too ([`locks`]).
+//! - **The engine's catalogues** are opened by its own steps
+//!   ([`Step::Catalogue`]). A client's text that names one opens it only
+//!   where a rewrite put it there (`names_catalogues`).
+//! - **A describe** is held as well ([`Runs::describing`]): what it may not
+//!   open it leaves unread.
 //! - **Policies.** A table whose row-level security holds the role is
 //!   refused when the statement's text was not held to it
 //!   ([`Rights::note_held`]).

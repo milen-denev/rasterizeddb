@@ -20,7 +20,9 @@
 //!   lock) take none (finding L12).
 //! - **The role's right.** Before the lock is waited for, a statement of a
 //!   role that does not administer is held to what its checks allowed
-//!   (`core::rights`): a relation none of them saw is refused (42501).
+//!   (`core::rights`): a relation none of them saw is refused (42501). The
+//!   locks a statement takes ahead of its work leave such a relation out
+//!   (`rights::leave_out_unasked`).
 //! - **The wait** is the table locks' one loop: woken by a grant, polling
 //!   `cancel::tripped()` (57014), bounded by the session's `lock_timeout`
 //!   (55P03; `0` waits as long as it takes), and after `deadlock_timeout`
