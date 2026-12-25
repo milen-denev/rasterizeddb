@@ -15442,6 +15442,15 @@ fn ships_its_text(database: &Database, stmt: &str) -> bool {
 /// place of a function keeps its own room there for as long as it runs.
 type OnTheHeap<F> = std::pin::Pin<Box<F>>;
 
+/// The future `make` gives, made on the heap ([`OnTheHeap`]) for a caller
+/// that keeps no room for it: `made_apart(|| f(…))` where `Box::pin(f(…))`,
+/// or `f(…).await`, is written in a function that statements inside one
+/// another each run.
+#[inline(never)]
+fn made_apart<F: std::future::Future>(make: impl FnOnce() -> F) -> OnTheHeap<F> {
+    Box::pin(make())
+}
+
 /// A statement's work, an unwind out of it (`stack_limit::said`) as `Err` of
 /// what it says. A real panic goes on.
 struct Unwinding<F>(F);
@@ -15942,7 +15951,7 @@ where
     if pg_dump::is_dump_session(state)
         && let Some(kind) = pg_dump::recognize(stmt)
     {
-        return pg_dump::answer(database, state, stream, stmt, kind, omit_description).await;
+        return made_apart(|| pg_dump::answer(database, state, stream, stmt, kind, omit_description)).await;
     }
     // Its lock of the list of imported files, which is no table.
     #[cfg(feature = "columnar")]
@@ -15978,7 +15987,7 @@ where
     let stmt: &str = &made;
     #[cfg(feature = "columnar")]
     let listed_files = match pg_dump::is_dump_session(state) {
-        true => match Box::pin(pg_dump::select_imported_files(database, state, stmt)).await {
+        true => match made_apart(|| pg_dump::select_imported_files(database, state, stmt)).await {
             Ok(text) => text,
             Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         },
@@ -16012,7 +16021,7 @@ where
     // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
     // the query is run as a statement of its own.
     if let Some(parsed) = cursors::parse(stmt) {
-        return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
+        return made_apart(|| cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
     }
     // An index built or dropped `CONCURRENTLY`, in a client's block or after
     // another statement of its implicit one. A body's is refused before
@@ -16055,7 +16064,7 @@ where
             Ok(parts) => parts,
             Err(message) => return fail_statement(state, stream, "42601", &message).await,
         };
-        let (from, to, temporary) = match Box::pin(index_statements::renamed(database, state, from, to)).await {
+        let (from, to, temporary) = match made_apart(|| index_statements::renamed(database, state, from, to)).await {
             Ok(names) => names,
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         };
@@ -16147,7 +16156,7 @@ where
     }
     let stmt = configured.as_deref().unwrap_or(stmt);
     // `pg_cancel_backend` and `pg_terminate_backend` (`signal`).
-    match Box::pin(signal::run(database, state, stmt)).await? {
+    match made_apart(|| signal::run(database, state, stmt)).await? {
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
@@ -16688,10 +16697,10 @@ where
         match words.as_slice() {
             ["discard", "all"] if state.transaction.is_none() => {
                 state.advisory.unlock_all();
-                temp_tables::drop_all(database, state).await;
+                made_apart(|| temp_tables::drop_all(database, state)).await;
                 *state.sequence_values.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             }
-            ["discard", "temp" | "temporary"] => temp_tables::drop_all(database, state).await,
+            ["discard", "temp" | "temporary"] => made_apart(|| temp_tables::drop_all(database, state)).await,
             ["discard", "sequences"] => {
                 *state.sequence_values.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             }
@@ -16752,11 +16761,11 @@ where
     // A function's or a trigger's rename and owner, `REINDEX`
     // (`alter_objects`): before the `OWNER TO` of a relation is read.
     if let Some(parsed) = alter_objects::parse(stmt) {
-        return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
+        return made_apart(|| alter_objects::run(database, state, stream, parsed)).await;
     }
     // What was taken with no look at it, or is run as other statements.
-    if let Some(meant) = Box::pin(alter_forms::read(database, state, stmt)).await {
-        return Box::pin(alter_forms::run(database, state, stream, meant)).await;
+    if let Some(meant) = made_apart(|| alter_forms::read(database, state, stmt)).await {
+        return made_apart(|| alter_forms::run(database, state, stream, meant)).await;
     }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
@@ -16799,7 +16808,7 @@ where
             other => other,
         };
         return match parsed {
-            Ok(statement) => Box::pin(declared_partition_statements::handle_statement(database, state, stream, statement)).await,
+            Ok(statement) => made_apart(|| declared_partition_statements::handle_statement(database, state, stream, statement)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -16809,7 +16818,7 @@ where
         || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
         && let Some(parsed) = crate::core::rql::policies::parse_policy_statement(stmt)
     {
-        return privilege_statements::handle_policy_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_policy_statement(database, state, stream, parsed)).await;
     }
     // A column a policy names in a way its text does not tell apart cannot be
     // renamed under it: refused before any part of the table is changed.
@@ -16847,7 +16856,7 @@ where
         } else {
             stmt
         };
-        if let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await {
+        if let Some((code, message)) = made_apart(|| policy_paths::kept_values_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
         }
         // An `ALTER … USING` that calls a function reading a table over a
@@ -16875,7 +16884,7 @@ where
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && alters_only_one_table(stmt)
-        && Box::pin(declared_partition_statements::restored_partition_key(database, state, stream, stmt)).await?
+        && made_apart(|| declared_partition_statements::restored_partition_key(database, state, stream, stmt)).await?
     {
         return Ok(());
     }
@@ -16883,7 +16892,7 @@ where
     // before a parent's is carried to its partitions.
     let index_named;
     let stmt = if index_statements::is_create(stmt) {
-        match Box::pin(index_statements::as_meant(database, state, stmt)).await {
+        match made_apart(|| index_statements::as_meant(database, state, stmt)).await {
             Ok(Some(text)) => {
                 index_named = text;
                 index_named.as_str()
@@ -16901,7 +16910,7 @@ where
     {
         return Ok(());
     }
-    if Box::pin(alter_objects::drop_indexes(database, state, stream, stmt)).await? {
+    if made_apart(|| alter_objects::drop_indexes(database, state, stream, stmt)).await? {
         return Ok(());
     }
     // `DROP INDEX` names an index, not its table: one a parent made is
@@ -16909,7 +16918,7 @@ where
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::dropped_indexes(stmt).is_some()
-        && Box::pin(declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
+        && made_apart(|| declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
     {
         return Ok(());
     }
@@ -16921,7 +16930,7 @@ where
         }
         && let Some(parsed) = crate::core::rql::privileges::parse_privilege_statement(stmt)
     {
-        return privilege_statements::handle_privilege_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_privilege_statement(database, state, stream, parsed)).await;
     }
     // Views (`core::rql::views`): their own statements are answered here,
     // table DDL is checked against them, and a statement reading one is
@@ -16966,30 +16975,30 @@ where
         return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::collations::parse(stmt) {
-        return Box::pin(type_statements::handle_collation_statement(database, state, stream, parsed)).await;
+        return made_apart(|| type_statements::handle_collation_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        return routine_statements::handle_routine_statement(database, state, stream, parsed, result_formats, omit_description).await;
+        return made_apart(|| routine_statements::handle_routine_statement(database, state, stream, parsed, result_formats, omit_description)).await;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
-        return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;
+        return made_apart(|| trigger_exec::handle_trigger_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::privileges::parse_privilege_statement(stmt) {
-        return privilege_statements::handle_privilege_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_privilege_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::merge::parse_merge(stmt) {
         return match parsed {
-            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description).await,
+            Ok(merge) => made_apart(|| merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
     if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
-        return Box::pin(merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
+        return made_apart(|| merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
     }
     // `EXPLAIN [ANALYZE] …` (`explain`).
     if let Some(parsed) = explain::parse_explain(stmt) {
         return match parsed {
-            Ok(statement) => explain::run_explain(database, state, stream, statement, omit_description).await,
+            Ok(statement) => made_apart(|| explain::run_explain(database, state, stream, statement, omit_description)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -17113,7 +17122,7 @@ where
     let run_by_item;
     let _kept_items;
     let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
-        match Box::pin(trigger_exec::run_by_item(database, state, stmt)).await? {
+        match made_apart(|| trigger_exec::run_by_item(database, state, stmt)).await? {
             Ok(None) => stmt,
             Ok(Some((text, values, own_block))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17156,7 +17165,7 @@ where
     let run_by_row;
     let _kept_rows;
     let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
-        match Box::pin(trigger_exec::run_by_row(database, state, stmt, None)).await? {
+        match made_apart(|| trigger_exec::run_by_row(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, rows))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17174,7 +17183,7 @@ where
     let run_by_value;
     let _kept_values;
     let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
-        match Box::pin(trigger_exec::run_by_value(database, state, stmt, None)).await? {
+        match made_apart(|| trigger_exec::run_by_value(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, values))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17529,7 +17538,7 @@ where
                         Ok(moved) => moved.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
+                    match made_apart(|| trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_rows, rows))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
@@ -17547,7 +17556,7 @@ where
                         Ok(full) => full.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_value(database, state, &text, of_views.as_ref())).await? {
+                    match made_apart(|| trigger_exec::run_by_value(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_values, values))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
@@ -17714,7 +17723,7 @@ where
     let mut to_partition = false;
     let stmt = if names_a_parent && !reads_later {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
+        match made_apart(|| declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 // The partition is named by this execution's key: the next
@@ -17915,7 +17924,7 @@ where
     let read_text;
     let stmt = if reads_later {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
+        match made_apart(|| declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 if let Some(capture) = state.write_capture.as_mut() {
@@ -18235,7 +18244,7 @@ where
     let stmt = match refused {
         Some(e) => {
             let why = e.rsplit_once("does not run it (").map_or("it does not parse it", |(_, w)| w.trim_end_matches(')'));
-            match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
+            match made_apart(|| crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
                 Some(Ok(text)) => {
                     answer = None;
                     log::debug!("column-only copy for the row executor ({why}): {text}");
@@ -18394,7 +18403,7 @@ where
     }
 
     crate::core::row::late_error::own(stmt);
-    let source_read = Box::pin(crate::core::rql::cte::materialize(stmt, database, effective_tx));
+    let source_read = made_apart(|| crate::core::rql::cte::materialize(stmt, database, effective_tx));
     let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
         Err(e) => {
@@ -18417,7 +18426,7 @@ where
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
     crate::core::row::late_error::own(after_cte);
-    let source_read = Box::pin(crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
+    let source_read = made_apart(|| crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
     let derived =
         match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
             Ok(d) => d,
@@ -18461,15 +18470,17 @@ where
     }
     // One parse memo per statement: its describe, its scales and its run
     // read the same SELECT (`lexer_query::parse_memo_scope`).
-    let ran = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
-        database,
-        state,
-        stream,
-        effective,
-        result_formats,
-        omit_description,
-        unique_index,
-    )));
+    let ran = made_apart(|| {
+        crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
+            database,
+            state,
+            stream,
+            effective,
+            result_formats,
+            omit_description,
+            unique_index,
+        ))
+    });
     let ran = crate::core::rql::ctas::TOLD.scope(told, ran);
     let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
