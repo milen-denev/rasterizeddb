@@ -1219,6 +1219,23 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     Ok(format!("CAST(({value}) AS {})", routine.return_type))
 }
 
+/// The query a call of `routine` puts in a statement ([`call_text`]), with a
+/// NULL of its type for each parameter: what the check of a function's body
+/// reads. `None` for one no call can put in, or that holds no query.
+pub(crate) fn query_put_in(routine: &Routine) -> Option<String> {
+    let body = match routine.language.as_str() {
+        "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
+        "plpgsql" => {
+            let expression = plpgsql_return_expression(&routine.body)
+                .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))?;
+            format!("SELECT {expression}")
+        }
+        _ => return None,
+    };
+    let nulls = vec!["NULL".to_string(); routine.arg_types.len()];
+    (!body.contains(';')).then(|| substitute(&body, routine, &nulls))
+}
+
 /// What a call in a `FROM` list is written with, beyond the call: the name
 /// its rows go by (the alias written after it, or the function's), and the
 /// columns of the table a `RETURNS SETOF <table>` function answers rows of.
@@ -1540,6 +1557,19 @@ mod tests {
         let r = create("CREATE FUNCTION d(v text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN upper(v); END $$");
         assert_eq!(call_text(&r, &["'q'".into()], false, "", &FromCall::default()).unwrap(), "CAST((upper(CAST(('q') AS text))) AS text)");
         assert!(call_text(&r, &[], false, "", &FromCall::default()).is_err());
+    }
+
+    #[test]
+    fn a_body_is_read_as_the_query_a_call_puts_in() {
+        let r = create("CREATE FUNCTION g(a int) RETURNS SETOF int LANGUAGE sql AS 'SELECT id FROM t WHERE id > a OR id = $1;'");
+        assert_eq!(
+            query_put_in(&r).as_deref(),
+            Some("SELECT id FROM t WHERE id > CAST((NULL) AS int) OR id = CAST((NULL) AS int)")
+        );
+        let r = create("CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT max(id) FROM t); END $$");
+        assert_eq!(query_put_in(&r).as_deref(), Some("SELECT (SELECT max(id) FROM t)"));
+        let r = create("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 1; RETURN NEW; END $$");
+        assert_eq!(query_put_in(&r), None);
     }
 
     #[test]

@@ -1397,6 +1397,8 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A function runs with its caller's privileges, or its owner's when it
     is `SECURITY DEFINER`. PUBLIC may execute a function until
     `REVOKE EXECUTE … FROM PUBLIC`.
+  - A function a view calls needs EXECUTE from whoever reads the view, as
+    in PostgreSQL. What a materialized view has stored does not.
   - Sequence calls are checked as in PostgreSQL. A SERIAL column's
     sequence follows its table's privileges.
   - A column default that calls `nextval` is not checked, which is laxer
