@@ -332,7 +332,8 @@ pub(in crate::pgwire) async fn described(database: &Arc<Database>, stmt: &str, v
     let fields = fields_of(database, view).await.ok()??;
     let known_as = known_as(head, view);
     let row = ReturningRow { target: &known_as, event: view_writes::event_of(verb), old: None, new: None, beside: &[] };
-    Some(format!("{with}SELECT {} WHERE FALSE", project(database, list, &row, &fields).ok()?))
+    let read_in_list = ReadInReturning::of(database, &with, list, None).await;
+    Some(format!("{with}SELECT {} WHERE FALSE", project(&read_in_list, list, &row, &fields).ok()?))
 }
 
 /// `value` as a value of the column `f`.
@@ -637,6 +638,7 @@ async fn write_rows(
         }
     }
 
+    let read_in_list = ReadInReturning::of(database, &with, list.unwrap_or_default(), tx).await;
     let mut count = 0u64;
     let mut described = false;
     loop {
@@ -698,7 +700,7 @@ async fn write_rows(
         }
         let Some(list) = list else { continue };
         let row = ReturningRow { target: &known_as, event, old: old.as_ref(), new: made.as_ref(), beside: &beside };
-        let projected = match project(database, list, &row, &fields) {
+        let projected = match project(&read_in_list, list, &row, &fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
@@ -721,7 +723,7 @@ async fn write_rows(
         // No row: a list that names what is not there is refused all the
         // same, and any other described.
         let row = ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside };
-        let projected = match project(database, list, &row, &fields) {
+        let projected = match project(&read_in_list, list, &row, &fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };

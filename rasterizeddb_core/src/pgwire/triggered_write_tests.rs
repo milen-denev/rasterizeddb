@@ -65,6 +65,37 @@ async fn a_query_in_returning_reads_as_the_statement_began() {
     }
 }
 
+/// A name in a query of `RETURNING` is a column of what the query reads, a
+/// view, a query, a function or an item of a `WITH`, and else the row's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_in_a_query_of_returning_is_the_querys_first() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE tg (a int PRIMARY KEY, n bigint)",
+        "CREATE TABLE o (x int, k int)",
+        "INSERT INTO o VALUES (1, 10), (2, 20)",
+        "CREATE VIEW vo AS SELECT x, k FROM o",
+        "CREATE VIEW va AS SELECT x AS a, k FROM o",
+        "CREATE FUNCTION tgf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+        "CREATE TRIGGER x BEFORE INSERT OR UPDATE ON tg FOR EACH ROW EXECUTE FUNCTION tgf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, expected) in [
+        ("INSERT INTO tg VALUES (1, 2) RETURNING (SELECT k FROM vo WHERE x = a), (SELECT k FROM vo WHERE vo.x = tg.n)", "10|20"),
+        ("INSERT INTO tg VALUES (2, 7) RETURNING (SELECT max(k) FROM va WHERE a = 1), (SELECT sum(g) FROM generate_series(1, n) g)", "10|28"),
+        ("INSERT INTO tg VALUES (3, 1) RETURNING (SELECT z.k FROM (SELECT k, x FROM o) z WHERE z.x = n), (SELECT n FROM (SELECT 5 AS n) q)", "10|5"),
+        ("INSERT INTO tg VALUES (4, 9) RETURNING (WITH w AS (SELECT x, k FROM o) SELECT k FROM w WHERE x = a - 2)", "20"),
+        ("INSERT INTO tg VALUES (5, 9) RETURNING (SELECT a FROM o a LIMIT 1), (SELECT k AS n FROM o ORDER BY n DESC LIMIT 1)", "5|20"),
+        ("WITH w AS (SELECT x, k FROM o) INSERT INTO tg VALUES (6, 2) RETURNING (SELECT k FROM w WHERE x = n)", "20"),
+    ] {
+        let rows = pg_rows(&db, &mut s, sql).await;
+        let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|")).collect();
+        assert_eq!(rows, [expected], "{sql}");
+    }
+}
+
 /// A cascade that does end runs to its end, the rows of every level kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_cascade_runs_to_its_end() {

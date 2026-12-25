@@ -1005,6 +1005,28 @@ impl<'a> Text<'a> {
         })
     }
 
+    /// Whether the word at the byte `at`, with no `.` beside it, is a name of
+    /// the queries of this text around it, before one of what is around them
+    /// all; `None` where that cannot be told.
+    pub(crate) fn is_own(&self, at: usize, columns: Columns<'_>) -> Option<bool> {
+        let at = self.token_at(at);
+        let Some(word) = self.key(at) else { return Some(true) };
+        if !self.reads_a_value(at) || self.means_an_output(at, &word, columns) {
+            return Some(true);
+        }
+        // (A relation's own name is its row's only where no column has it, the
+        // columns around it too.)
+        let mut told = true;
+        for item in self.scopes(at).into_iter().flat_map(|(_, items)| items) {
+            match self.has(item, &word, columns) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => told = false,
+            }
+        }
+        told.then_some(false)
+    }
+
     /// Whether something it reads goes by the name `word`.
     pub(crate) fn has_label(&self, word: &str) -> bool {
         self.items().any(|i| i.label == word)
@@ -1258,6 +1280,22 @@ pub(crate) fn output_columns(sql: &str, columns: Columns<'_>) -> Option<Vec<Stri
     let text = Text::new(sql);
     let known = text.query_columns(&(0..text.toks.len()), columns, 0);
     known.all.then_some(known.names)
+}
+
+/// The items of the clause `with` that a query after it can read, each with
+/// its columns where the text says them all.
+pub(crate) fn with_columns(with: &str, columns: Columns<'_>) -> Vec<(String, Option<Vec<String>>)> {
+    let whole = format!("{with} SELECT 1");
+    let text = Text::new(&whole);
+    let end = text.toks.len() - 1;
+    let mut out = Vec::new();
+    for (n, item) in text.ctes.iter().enumerate() {
+        if cte_at(&text.ctes, &item.name, end) == Some(n) {
+            let known = text.cte_columns(n, columns, 0);
+            out.push((item.name.clone(), known.all.then_some(known.names)));
+        }
+    }
+    out
 }
 
 /// How many columns the query `sql` answers, when its text says so: a constant
@@ -1907,6 +1945,24 @@ mod tests {
         let end = crate::core::sql_scan::matching_close(sql, start + 1).expect("closed") + 1;
         placed(&text, &(start..end), body, &["k".to_string()], &tables)
             .map(|p| (p.args.join("; "), p.body.unwrap_or_default(), p.lateral))
+    }
+
+    #[test]
+    fn a_name_in_a_query_is_its_own_before_the_rows_around_it() {
+        // (The last `id` written.)
+        let own = |sql: &str| Text::new(sql).is_own(sql.rfind("id").expect("a name"), &tables);
+        assert_eq!(own("(SELECT 1 FROM s WHERE id = 1)"), Some(true));
+        assert_eq!(own("(SELECT 1 FROM w WHERE w = id)"), Some(false));
+        assert_eq!(own("(SELECT w FROM w id LIMIT 1)"), Some(true));
+        assert_eq!(own("(SELECT 1 FROM w id WHERE id = 1)"), Some(false));
+        assert_eq!(own("(SELECT 1 FROM (SELECT z FROM x) q WHERE z = id)"), Some(false));
+        assert_eq!(own("(SELECT w AS id FROM w ORDER BY id)"), Some(true));
+        assert_eq!(own("(SELECT sum(g) FROM generate_series(1, id) g)"), Some(false));
+        assert_eq!(own("(SELECT 1 FROM nowhere WHERE id = 1)"), None);
+        assert_eq!(
+            with_columns("WITH a AS (SELECT id, v AS b FROM s), c (d) AS (WITH e AS (SELECT 1) SELECT z FROM x)", &tables),
+            [("a".to_string(), Some(vec!["id".to_string(), "b".to_string()])), ("c".to_string(), Some(vec!["d".to_string()]))]
+        );
     }
 
     #[test]

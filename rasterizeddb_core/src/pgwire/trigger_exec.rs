@@ -4264,6 +4264,8 @@ async fn fire_write(
         }
     }
 
+    let tx = state.current_tx();
+    let read_in_list = ReadInReturning::of(database, with, returning_list.as_deref().unwrap_or_default(), tx).await;
     let mut count = 0u64;
     let mut described = false;
     let held = |row: &Values| -> Vec<Option<String>> { row.iter().map(|(_, v)| v.clone()).collect() };
@@ -4729,7 +4731,7 @@ async fn fire_write(
                     }
                     false => list.clone(),
                 };
-                let projected = match project(database, &list, &row, fields) {
+                let projected = match project(&read_in_list, &list, &row, fields) {
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -4758,7 +4760,7 @@ async fn fire_write(
     {
         // No row: the description is still owed, and a list that names what
         // is not there is still refused. Computed over no row.
-        let projected = match project(database, list, &ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside }, fields) {
+        let projected = match project(&read_in_list, list, &ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside }, fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
@@ -5975,30 +5977,33 @@ struct ReturningRow<'a> {
     beside: &'a [Beside],
 }
 
-/// What the names in a subquery of a `RETURNING` mean first.
-struct OwnNames {
-    /// What its relations go by.
-    relations: Vec<String>,
-    /// The columns it reads, with the names of their relations.
-    names: Vec<String>,
-    /// Whether those are all; not where it reads a query, a function or a view.
-    known: bool,
+/// What the queries in a `RETURNING` list read.
+struct ReadInReturning<'a> {
+    database: &'a Database,
+    /// The columns of the views, and of the items of the statement's `WITH`,
+    /// that a query there can name.
+    named: crate::core::rql::functions::ViewColumns,
 }
 
-impl OwnNames {
-    fn of(query: &str, database: &Database) -> OwnNames {
-        use crate::core::rql::join_write;
-        let relations = join_write::own_relations(query);
-        match join_write::own_names(query, &[], database) {
-            Some(names) => OwnNames { relations, names, known: true },
-            // (A table held to policies is read as a query of it.)
-            None => {
-                let mut names = relations.clone();
-                for relation in crate::core::rql::lock_set::relation_references(query) {
-                    names.extend(join_write::columns_of(&relation.name, database).unwrap_or_default());
-                }
-                OwnNames { relations, names, known: false }
-            }
+impl<'a> ReadInReturning<'a> {
+    /// Of `list`, behind the statement's clause `with`.
+    async fn of(database: &'a Arc<Database>, with: &str, list: &str, tx: Option<TxId>) -> ReadInReturning<'a> {
+        use crate::core::rql::{call_scope, functions};
+        let mut read = ReadInReturning { database, named: functions::ViewColumns::new() };
+        if crate::core::sql_scan::contains_ignore_ascii_case(list, b"select") {
+            let mut names = call_scope::Text::new(list).relations();
+            names.extend(call_scope::Text::new(with).relations());
+            Box::pin(functions::read_view_columns(database, names, tx, &mut read.named)).await;
+            let items = call_scope::with_columns(with, &|name: &str| read.columns(name));
+            read.named.extend(items);
+        }
+        read
+    }
+
+    fn columns(&self, name: &str) -> Option<Vec<String>> {
+        match self.named.get(name) {
+            Some(columns) => columns.clone(),
+            None => crate::core::rql::functions::columns_of(self.database, &self.named, name),
         }
     }
 }
@@ -6024,7 +6029,7 @@ pub(super) fn ends_item(rest: &str) -> bool {
 /// is none, as in PostgreSQL 18. A name in a subquery is a column of what that
 /// reads before it is one of the row.
 fn project(
-    database: &Database,
+    read: &ReadInReturning<'_>,
     list: &str,
     row: &ReturningRow<'_>,
     fields: &[crate::core::row::schema::SchemaField],
@@ -6048,8 +6053,10 @@ fn project(
             return Ok(format!("{}{others}", every(stored)));
         }
         let nested = crate::core::sql_scan::contains_ignore_ascii_case(item, b"select");
-        // Each parenthesis open, with what its query reads where it opens one.
-        let mut open: Vec<Option<OwnNames>> = Vec::new();
+        let text = nested.then(|| crate::core::rql::call_scope::Text::new(item));
+        // Each parenthesis open, with the names of what its query reads where
+        // it opens one.
+        let mut open: Vec<Option<Vec<String>>> = Vec::new();
         // The item's text with each column name replaced.
         let bytes = item.as_bytes();
         let mut out = String::new();
@@ -6071,7 +6078,7 @@ fn project(
                     let query = ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(within, w));
                     open.push(query.then(|| {
                         let close = crate::core::sql_scan::matching_close(item, i).unwrap_or(item.len());
-                        OwnNames::of(&item[i + 1..close], database)
+                        crate::core::rql::join_write::own_relations(&item[i + 1..close])
                     }));
                 } else if nested && ch == ')' {
                     open.pop();
@@ -6118,21 +6125,26 @@ fn project(
             let column = if star { None } else { names.pop().map(|(name, _)| name) };
             let values = match names.last() {
                 None => {
-                    let queries = || open.iter().flatten();
-                    let own = |name: &String| queries().any(|q| q.names.iter().any(|n| n.eq_ignore_ascii_case(name)));
-                    if column.as_ref().is_some_and(own) {
-                        out.push_str(written);
-                        continue;
+                    let text = text.as_ref().filter(|_| open.iter().any(Option::is_some));
+                    match text.map_or(Some(false), |text| text.is_own(begin, &|name: &str| read.columns(name))) {
+                        Some(true) => {
+                            out.push_str(written);
+                            continue;
+                        }
+                        Some(false) => stored,
+                        // Taken for the row's, it could be another value.
+                        None => {
+                            if let Some(column) = column.as_ref().filter(|c| field(fields, c).is_some()) {
+                                let message = format!(
+                                    "column \"{column}\" in a subquery of RETURNING needs the name of its table: write it as table.{column}"
+                                );
+                                return Err(("0A000".into(), message));
+                            }
+                            stored
+                        }
                     }
-                    // Taken for the row's, it could be another value.
-                    if let Some(column) = column.as_ref().filter(|c| field(fields, c).is_some() && queries().any(|q| !q.known)) {
-                        let message =
-                            format!("column \"{column}\" in a subquery of RETURNING needs the name of its table: write it as table.{column}");
-                        return Err(("0A000".into(), message));
-                    }
-                    stored
                 }
-                Some((q, _)) if open.iter().flatten().any(|own| own.relations.iter().any(|r| r.eq_ignore_ascii_case(q))) => {
+                Some((q, _)) if open.iter().flatten().any(|own| own.iter().any(|r| r.eq_ignore_ascii_case(q))) => {
                     out.push_str(written);
                     continue;
                 }
