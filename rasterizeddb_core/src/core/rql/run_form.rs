@@ -159,6 +159,11 @@ fn quoted(text: &str) -> String {
 /// The PL/pgSQL body that runs `routine`; `None` when its call is put in, or
 /// it is run as it stands.
 pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
+    of_told(database, routine, tx, &mut false).await
+}
+
+/// [`of`]; `told` is set where one that it calls tells the client something.
+async fn of_told(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>, told: &mut bool) -> Result<Option<Routine>, Refusal> {
     let returned = match routine.language.as_str() {
         "sql" => None,
         "plpgsql" => match functions::plpgsql_return_expression(&routine.body) {
@@ -168,7 +173,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
         _ => return Ok(None),
     };
     let put_in = returned.is_some() || is_one_query(&routine.body);
-    if put_in && !routine.runs_under_settings() && !calls_past_temporaries(database, routine) && !calls_one_that_is_run(database, routine, tx).await? {
+    if put_in && !routine.runs_under_settings() && !calls_past_temporaries(database, routine) && !calls_one_that_is_run(database, routine, tx, told).await? {
         return Ok(None);
     }
     as_run(database, routine, returned).map(Some)
@@ -249,13 +254,15 @@ pub(super) fn of_a_with(database: &Database, routine: &Routine, inside: bool) ->
 /// calls it; `None` where its call is put in. With it, whether that is only
 /// for what it tells the client: it could be put in too.
 pub(super) async fn for_rows(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<(Routine, bool)>, Refusal> {
-    if let Some(run) = of(database, routine, tx).await? {
+    let mut told = false;
+    if let Some(run) = of_told(database, routine, tx, &mut told).await? {
         return Ok(Some((run, false)));
     }
-    if routine.language != "plpgsql" {
-        return Ok(None);
+    let returned = functions::plpgsql_return_expression(&routine.body).filter(|_| routine.language == "plpgsql");
+    if routine.language != "plpgsql" || returned.is_some() {
+        return Ok(told.then(|| as_run(database, routine, returned).ok()).flatten().map(|run| (run, true)));
     }
-    let mut told = tells(&routine.body);
+    told = tells(&routine.body);
     let runs = functions::body_of(routine).is_err() || calls_one_that_is_run(database, routine, tx, &mut told).await?;
     Ok((runs || told).then(|| (routine.clone(), !runs)))
 }
