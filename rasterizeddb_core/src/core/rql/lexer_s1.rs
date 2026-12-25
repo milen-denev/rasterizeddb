@@ -240,7 +240,7 @@ pub(crate) fn conflict_update_at(query: &str) -> Option<usize> {
 /// clause, so it is moved back onto the `INSERT`. Cutting at `ON CONFLICT` and
 /// discarding the rest would have dropped it, and the caller would have got no
 /// rows back from a statement that asked for them.
-fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
+pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
     // The clause is found as `ON CONFLICT` in the uppercased text; a statement
     // that holds it nowhere, in any case, skips the copy. Every `INSERT` asks.
     if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"ON CONFLICT") {

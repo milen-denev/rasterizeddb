@@ -238,7 +238,9 @@ fn quoted_body(text: &str) -> Option<(String, usize)> {
 pub fn parse_routine_statement(sql: &str) -> Option<Result<RoutineStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
     let upper = text.to_ascii_uppercase();
-    let mut words = upper.split_whitespace();
+    // As `lock_set::tokens_spanned` cuts them: a space that is not ASCII is a
+    // part of a word.
+    let mut words = upper.split(|c: char| c.is_ascii_whitespace() || c == '\x0b').filter(|w| !w.is_empty());
     match words.next()? {
         "CREATE" => {
             let mut second = words.next()?;

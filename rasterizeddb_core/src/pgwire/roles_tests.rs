@@ -1030,3 +1030,107 @@ async fn a_row_is_replaced_with_insert_and_delete() {
     act_as(&mut s, None);
     assert_eq!(first_cell(&db, &mut s, "SELECT v FROM sec").await.as_deref(), Some("11"));
 }
+
+/// `ON CONFLICT DO UPDATE` asks for UPDATE wherever the words of its clause
+/// end: a quote ends one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conflicts_update_is_asked_for_beside_a_quoted_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["adds_r", "part_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, a TEXT, b TEXT)",
+        "INSERT INTO sec VALUES (1, 'kept', 'kept')",
+        "GRANT INSERT, SELECT ON sec TO adds_r",
+        "GRANT INSERT (id, a, b), SELECT, UPDATE (b) ON sec TO part_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["adds_r", "part_r"] {
+        for clause in [
+            "ON CONFLICT (id) DO UPDATE SET a = 'taken'",
+            "ON CONFLICT (id) DO UPDATE SET\"a\" = 'taken'",
+            "ON CONFLICT(id)DO UPDATE SET\"a\"='taken'",
+            "ON CONFLICT (id) DO UPDATE SET/**/\"a\" = 'taken'",
+            "ON CONFLICT (id) DO UPDATE SET(\"a\", b) = ('taken', 'x')",
+        ] {
+            let sql = format!("INSERT INTO sec (id, a) VALUES (1, 'x') {clause}");
+            act_as(&mut s, Some(role));
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{role}: {sql}: {e}");
+            act_as(&mut s, None);
+            assert_eq!(first_cell(&db, &mut s, "SELECT a || b FROM sec").await.as_deref(), Some("keptkept"), "{role}: {sql}");
+        }
+    }
+    // The column it may update.
+    act_as(&mut s, Some("part_r"));
+    ok(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET b = 'new'").await;
+    if let Err(e) = send(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET\"b\" = 'new'").await {
+        assert!(!e.contains("42501"), "{e}");
+    }
+}
+
+/// A space that is not ASCII is part of a word: a DDL statement with one
+/// outside quotes is a syntax error, whichever words it stands between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ddl_with_a_space_that_is_not_ascii_is_a_syntax_error() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["owner_r", "other_r"]).await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO owner_r").await;
+    act_as(&mut s, Some("owner_r"));
+    ok(&db, &mut s, "CREATE FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    act_as(&mut s, Some("other_r"));
+    for space in ['\u{a0}', '\u{2003}'] {
+        for sql in [
+            "DROP FUNCTION~theirs()",
+            "DROP~FUNCTION theirs()",
+            "~DROP FUNCTION theirs()",
+            "CREATE~OR REPLACE FUNCTION theirs() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 2'",
+            "CREATE OR REPLACE~FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "CREATE~FUNCTION fresh() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "CREATE~VIEW fresh AS SELECT 1 AS a",
+            "DROP~TYPE mood",
+            "DROP TYPE~mood",
+        ] {
+            let sql = sql.replace('~', &space.to_string());
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42601") || e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT theirs()").await.as_deref(), Some("1"));
+    refused(&db, &mut s, "SELECT fresh()").await;
+    refused(&db, &mut s, "SELECT * FROM fresh").await;
+    // Inside quotes it is data.
+    act_as(&mut s, Some("owner_r"));
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT length(''\u{a0}'')'").await;
+    ok(&db, &mut s, "DROP TYPE mood").await;
+}
+
+/// A label with a line break or a tab is answered to a role as to a
+/// superuser: it names no relation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_may_hold_a_line_break() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reads_r"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (region TEXT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES ('n', 1), ('n', 2), ('s', 3)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO reads_r").await;
+    for sql in [
+        "SELECT region AS \"Sales\nregion\", sum(v) AS \"Total\nsales\" FROM t GROUP BY region ORDER BY \"Total\nsales\"",
+        "SELECT q.\"a\tb\" FROM (SELECT v AS \"a\tb\" FROM t) q",
+        "SELECT v AS \"a\u{a0}b\" FROM t ORDER BY \"a\u{a0}b\"",
+    ] {
+        act_as(&mut s, None);
+        let own = send(&db, &mut s, sql).await;
+        act_as(&mut s, Some("reads_r"));
+        let theirs = send(&db, &mut s, sql).await;
+        assert_eq!(format!("{theirs:?}"), format!("{own:?}"), "{sql}");
+    }
+    let e = refused(&db, &mut s, "SELECT * FROM \"t\tu\"").await;
+    assert!(e.contains("0A000") || e.contains("42P01"), "{e}");
+}

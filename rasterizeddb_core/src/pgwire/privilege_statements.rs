@@ -858,7 +858,13 @@ pub(super) async fn check_parts(
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    if state.principal.may_administer() || state.view_internal || !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
+    if state.principal.may_administer() || state.view_internal {
+        return None;
+    }
+    if let Some(refusal) = unread_ddl(stmt) {
+        return Some(refusal);
+    }
+    if !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
         return None;
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {
@@ -879,6 +885,22 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
         return Some(("42501", format!("permission denied to create temporary tables in database \"{}\"", database.name)));
     }
     None
+}
+
+/// Whether `stmt` begins as a `CREATE`, `ALTER` or `DROP` does, whatever
+/// follows those letters.
+fn begins_as_ddl(stmt: &str) -> bool {
+    let bytes = stmt.trim_start().as_bytes();
+    ["CREATE", "ALTER", "DROP"].iter().any(|verb| bytes.get(..verb.len()).is_some_and(|w| w.eq_ignore_ascii_case(verb.as_bytes())))
+}
+
+/// The refusal of a DDL statement whose words [`ddl_words`] and the parsers
+/// could cut at different places: a space in it is not an ASCII one.
+fn unread_ddl(stmt: &str) -> Option<(&'static str, String)> {
+    if stmt.is_ascii() || !begins_as_ddl(stmt) {
+        return None;
+    }
+    crate::core::rql::lock_set::unclosed(stmt.trim_start(), false).map(|problem| ("42601", problem))
 }
 
 /// The first words of a `CREATE`, `ALTER` or `DROP`, in capitals, read as the
@@ -1024,13 +1046,10 @@ async fn check_reading(
     };
     // A quoted name is one word here, whatever it holds. A space in one is
     // written out before anything reads the statement
-    // (`sql_scan::spaced_identifiers`); another blank is not.
-    let blank = |c: char| c.is_whitespace() && c != ' ';
-    if stmt.contains('"')
-        && stmt.contains(blank)
-        && let Some(word) = crate::core::rql::lock_set::named_words(stmt).iter().find(|w| !w.alias && w.name.contains(blank))
-    {
-        return Some(("0A000", format!("a name with a tab or a line break in it is not supported: {:?}", word.name)));
+    // (`sql_scan::spaced_identifiers`); another blank is not. (A column or an
+    // alias is looked up nowhere, and may have one.)
+    if let Some(name) = object_with_a_blank(stmt) {
+        return Some(("0A000", format!("a name with a tab or a line break in it is not supported: {name:?}")));
     }
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
@@ -1201,6 +1220,105 @@ async fn check_reading(
     None
 }
 
+/// The first name in `stmt` that holds a blank other than a space and may be
+/// a relation's, a `WITH` query's, a function's or, in a statement that is no
+/// query, that of an object it makes or changes.
+fn object_with_a_blank(stmt: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, cte_items, function_references, is_kw, relation_references, tokens_spanned};
+    let blank = |c: char| c.is_whitespace() && c != ' ';
+    if !stmt.contains('"') || !stmt.contains(blank) {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let any = |i: usize, words: &[&str]| words.iter().any(|w| kw(i, w));
+    let holds = |i: usize| matches!(toks.get(i), Some(Tok::Word { text, quoted: true }) if text.contains(blank));
+    if !(0..toks.len()).any(&holds) {
+        return None;
+    }
+    let mut named = vec![false; toks.len()];
+    for item in cte_items(&toks) {
+        named[item.name_at] = true;
+    }
+    for r in relation_references(stmt).into_iter().chain(function_references(stmt)) {
+        // (A function's reaches to its closing parenthesis.)
+        let first = spans.partition_point(|s| s.start < r.span.start);
+        let mut i = first;
+        while i < toks.len() && spans[i].start < r.span.end && (i == first || toks[i] == Tok::Punct('.') || toks[i - 1] == Tok::Punct('.')) {
+            named[i] = true;
+            i += 1;
+        }
+    }
+    let queries = ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "EXPLAIN"];
+    let query = any(0, &queries) || toks.first() == Some(&Tok::Punct('('));
+    let of_a_table = kw(0, "ALTER") && kw(1, "TABLE");
+    // Its function comes after the `AS` of a transition table.
+    let trigger = kw(0, "CREATE") && (1..4).any(|i| kw(i, "TRIGGER"));
+    // `UPDATE OF a, b ON t` of a trigger, `INHERITS (a, b)`.
+    let (mut columns, mut depth, mut parents) = (false, 0usize, None);
+    for i in 0..toks.len() {
+        match &toks[i] {
+            Tok::Punct('(') => {
+                depth += 1;
+                if i > 0 && kw(i - 1, "INHERITS") {
+                    parents = Some(depth);
+                }
+            }
+            Tok::Punct(')') => {
+                if parents == Some(depth) {
+                    parents = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        // The query or the condition a statement ends with.
+        if !query && !trigger && depth == 0 && any(i, &["AS", "WHERE"]) {
+            break;
+        }
+        if kw(i, "OF") && i > 0 && kw(i - 1, "UPDATE") {
+            columns = true;
+        } else if kw(i, "ON") {
+            columns = false;
+        }
+        if !holds(i) {
+            continue;
+        }
+        // Where the name begins that this is a part of, and what is before
+        // it.
+        let mut start = i;
+        while start >= 2 && toks[start - 1] == Tok::Punct('.') && matches!(toks[start - 2], Tok::Word { .. }) {
+            start -= 2;
+        }
+        let mut before = start.checked_sub(1);
+        while let Some(at) = before.filter(|at| any(*at, &["IF", "NOT", "EXISTS", "ONLY"])) {
+            before = at.checked_sub(1);
+        }
+        let after = |words: &[&str]| before.is_some_and(|at| any(at, words));
+        let qualifies = toks.get(i + 1) == Some(&Tok::Punct('.'));
+        let called = toks.get(i + 1) == Some(&Tok::Punct('('));
+        named[i] |= if query {
+            // (`FROM (…) AS "q"(a)`, `FROM (…) "q"(a)`: an alias.)
+            let alias = after(&["AS"]) || before.is_some_and(|at| toks[at] == Tok::Punct(')'));
+            (called && !alias) || after(&["INTO", "TABLE"])
+        } else if depth == 0 || parents == Some(depth) {
+            // `RENAME a TO b`, not `RENAME TO b` or `OWNER TO b`.
+            let new_column = after(&["TO"]) && !before.and_then(|at| at.checked_sub(1)).is_some_and(|at| any(at, &["RENAME", "OWNER"]));
+            let column = columns
+                || (after(&["COLUMN"]) && !qualifies)
+                || (of_a_table && (after(&["ADD", "ALTER", "DROP", "RENAME"]) || new_column));
+            !column
+        } else {
+            called || after(&["REFERENCES", "LIKE", "FROM", "JOIN", "INTO", "TABLE"])
+        };
+    }
+    let at = (0..toks.len()).find(|&i| named[i] && holds(i))?;
+    match toks[at] {
+        Tok::Word { text, quoted } => Some(crate::core::rql::lock_set::word_text(text, quoted)),
+        _ => None,
+    }
+}
+
 /// Whether `name` is a relation the engine keeps for itself and names in the
 /// statements it writes: a catalogue, which the catalogue guard keeps clients
 /// off, or a statement's own temporary. A table a client made under such a
@@ -1345,7 +1463,9 @@ fn target_use(
     columns: &[String],
     columns_of: &dyn Fn(&str) -> Vec<String>,
 ) -> Option<TargetUse> {
-    use crate::core::rql::lock_set::{Tok, find_at_depth, is_kw, label_of, query_around, relation_references, skip_alias, tokens_spanned, word_text};
+    use crate::core::rql::lock_set::{
+        Tok, column_key, find_at_depth, is_kw, label_of, query_around, relation_references, skip_alias, tokens_spanned, word_text,
+    };
     let (toks, spans) = tokens_spanned(stmt);
     let token_at = |byte: usize| spans.iter().position(|s| s.start == byte);
     let past = |byte: usize| spans.iter().position(|s| s.start >= byte).unwrap_or(toks.len());
@@ -1360,6 +1480,10 @@ fn target_use(
         // read or changed.
         let conflict = |i: usize| is_kw(&toks[i], "DO") && toks.get(i + 1).is_some_and(|t| is_kw(t, "UPDATE"));
         let Some(update) = find_at_depth(&toks, next..scope.end, conflict) else {
+            // As the statement's own parser finds the clause.
+            let after = to_its_end(stmt.get(target.span.end..).unwrap_or(""));
+            found.updates = set_on_conflict(after).is_some();
+            found.whole = found.updates;
             return Some(found);
         };
         found.updates = true;
@@ -1384,7 +1508,7 @@ fn target_use(
                 Tok::Word { text, quoted } if naming => {
                     assigned.push(i);
                     if toks.get(i + 1) != Some(&Tok::Punct('.')) {
-                        found.set.push(word_text(text, *quoted));
+                        found.set.push(column_key(text, *quoted));
                     }
                 }
                 _ => {}
@@ -1577,18 +1701,23 @@ fn columns_suffice(database: &Arc<Database>, rows: &[AclRow], role: &str, table:
         "SELECT" => used.iter().all(|c| granted.contains(c)),
         "INSERT" => {
             // `INSERT INTO t (a, b) …`: the list is what is written.
-            let rest = stmt.get(after_ref..).unwrap_or("").trim_start();
-            let Some(list) = rest.strip_prefix('(') else {
+            let rest = past_alias(crate::core::sql_scan::after_leading_comments(stmt.get(after_ref..).unwrap_or("")));
+            if !rest.starts_with('(') {
+                return false;
+            }
+            let Some(close) = crate::core::sql_scan::matching_close(rest, 0) else {
                 return false;
             };
-            let Some(close) = list.find(')') else {
+            let list = crate::core::sql_scan::split_top_level(&rest[1..close], b',');
+            let Some(targets) = list.into_iter().map(column_of).collect::<Option<Vec<String>>>() else {
                 return false;
             };
-            let targets: Vec<String> = list[..close].split(',').map(|c| object_name(c.trim())).collect();
             targets.iter().all(|c| granted.contains(c)) && used.iter().all(readable)
         }
         "UPDATE" => {
-            let Some(targets) = set_targets(stmt) else {
+            let after = to_its_end(stmt.get(after_ref..).unwrap_or(""));
+            // (A MERGE may have a second SET list, which is not read.)
+            let Some(targets) = set_targets(after).filter(|_| after_set(after).and_then(after_set).is_none()) else {
                 return false;
             };
             targets.iter().all(|c| granted.contains(c)) && used.iter().all(readable)
@@ -1633,26 +1762,114 @@ fn star_outside_count(stmt: &str) -> bool {
     false
 }
 
+/// `rest` up to the parenthesis that closes the `WITH` part it is in.
+fn to_its_end(rest: &str) -> &str {
+    use crate::core::sql_scan::{skip_comment, skip_quoted};
+    let bytes = rest.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return &rest[..i],
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    rest
+}
+
+/// The columns the `ON CONFLICT … DO UPDATE` of an INSERT sets, `after` being
+/// what follows its table; `None` without one (`DO NOTHING`), `Some(None)`
+/// for one whose columns cannot be read.
+fn set_on_conflict(after: &str) -> Option<Option<Vec<String>>> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(after, b"conflict") {
+        return None;
+    }
+    let after = to_its_end(after);
+    match crate::core::rql::lock_set::do_update_set(after) {
+        Some(list) => Some(list.and_then(|at| listed_targets(&after[at..]))),
+        // As the statement's own parser finds the clause.
+        None => crate::core::rql::lexer_s1::split_on_conflict(after).2.map(|_| None),
+    }
+}
+
+/// `rest`, what follows the table of an INSERT, past the alias it begins with.
+fn past_alias(rest: &str) -> &str {
+    use crate::core::sql_scan::{after_leading_comments, skip_quoted, starts_with_keyword};
+    if !starts_with_keyword(rest, "AS") {
+        return rest;
+    }
+    let rest = after_leading_comments(&rest["AS".len()..]);
+    let word = || rest.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(rest.len());
+    let quoted = if rest.starts_with('"') { skip_quoted(rest.as_bytes(), 0) } else { None };
+    let end = quoted.unwrap_or_else(word);
+    after_leading_comments(rest.get(end..).unwrap_or(""))
+}
+
+/// What follows the first `SET` of `text` outside parentheses, read by words
+/// as the parsers read it: a quote ends one (`SET"a" = 1`).
+fn after_set(text: &str) -> Option<&str> {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"set") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(text);
+    let at = find_at_depth(&toks, 0..toks.len(), |i| is_kw(&toks[i], "SET"))?;
+    text.get(spans.get(at)?.end..)
+}
+
 /// The columns an UPDATE's SET assigns, `None` when they cannot be read.
 fn set_targets(stmt: &str) -> Option<Vec<String>> {
-    let at = crate::core::rql::join::find_keyword(stmt, "SET", 0)?;
-    let rest = &stmt[at + 3..];
-    let end = ["WHERE", "FROM", "RETURNING"]
-        .iter()
-        .filter_map(|k| crate::core::rql::join::find_keyword(rest, k, 0))
-        .min()
-        .unwrap_or(rest.len());
+    listed_targets(after_set(stmt)?)
+}
+
+/// The columns assigned in the `SET` list that `list` begins with; `None`
+/// when one cannot be read.
+fn listed_targets(list: &str) -> Option<Vec<String>> {
+    use crate::core::rql::lock_set::{Tok, find_at_depth, is_kw, tokens_spanned};
+    use crate::core::sql_scan::{after_leading_comments, split_top_level};
+    let (toks, spans) = tokens_spanned(list);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let ends = |i: usize| {
+        kw(i, "WHERE") || kw(i, "RETURNING") || (kw(i, "FROM") && !i.checked_sub(1).is_some_and(|before| kw(before, "DISTINCT")))
+    };
+    let end = find_at_depth(&toks, 0..toks.len(), ends).and_then(|i| spans.get(i)).map_or(list.len(), |span| span.start);
     let mut out = Vec::new();
-    for assignment in crate::core::sql_scan::split_top_level(&rest[..end], b',') {
-        let target = assignment.split('=').next()?.trim();
+    for assignment in split_top_level(&list[..end], b',') {
+        let (toks, spans) = tokens_spanned(assignment);
+        let equals = toks.iter().position(|t| *t == Tok::Punct('='))?;
+        let target = after_leading_comments(&assignment[..spans.get(equals)?.start]).trim();
         // `(a, b) = (…)`.
-        if let Some(list) = target.strip_prefix('(') {
-            out.extend(list.trim_end_matches(')').split(',').map(|c| object_name(c.trim())));
-        } else {
-            out.push(object_name(target));
+        match target.strip_prefix('(') {
+            Some(several) => {
+                for column in split_top_level(several.trim_end_matches(')'), b',') {
+                    out.push(column_of(column)?);
+                }
+            }
+            None => out.push(column_of(target)?),
         }
     }
     Some(out)
+}
+
+/// The column a list of them or an assignment names: `a`, `"A"`, `t.a`,
+/// `a[1]`.
+fn column_of(target: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, column_key, tokens_spanned};
+    let toks = tokens_spanned(target).0;
+    let mut at = 0;
+    while toks.get(at + 1) == Some(&Tok::Punct('.')) && matches!(toks.get(at + 2), Some(Tok::Word { .. })) {
+        at += 2;
+    }
+    match toks.get(at)? {
+        Tok::Word { text, quoted } => Some(column_key(text, *quoted)),
+        _ => None,
+    }
 }
 
 /// The name a DDL word names: unquoted folded, quoted kept, schema and an
@@ -1677,12 +1894,22 @@ pub(super) async fn object_ddl_gate(
     stmt: &str,
 ) -> Result<Option<Object>, (&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    if !state.role_rights() {
+    if !begins_as_ddl(stmt) || !state.role_rights() {
         return Ok(None);
+    }
+    let administers = state.principal.may_administer();
+    if !administers && let Some(refusal) = unread_ddl(stmt) {
+        return Err(refusal);
     }
     let head = ddl_words(stmt);
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     if !matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER")) {
+        // One its own parser would run all the same is not run unasked.
+        if !administers
+            && (named_objects(stmt).is_some() || matches!(crate::core::rql::triggers::parse_trigger_statement(stmt), Some(Ok(_))))
+        {
+            return Err(("42601", "syntax error: the object of this statement could not be read".to_string()));
+        }
         return Ok(None);
     }
     let tx = state.current_tx();
@@ -1691,7 +1918,7 @@ pub(super) async fn object_ddl_gate(
         Ok(rows) => rows,
         Err(e) => return Err(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
     };
-    if !state.principal.may_administer() {
+    if !administers {
         // A temporary table's trigger is asked of the session's own table.
         let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
         let with_own = rows_with_own(&rows, me, &own);
@@ -2423,5 +2650,69 @@ mod tests {
         assert_eq!(names("DROP TYPE a, b"), Some(("type", vec!["a".to_string(), "b".to_string()], false)));
         assert_eq!(names("DROP DOMAIN a, b"), Some(("domain", vec!["a".to_string(), "b".to_string()], false)));
         assert_eq!(names("SELECT 1"), None);
+    }
+
+    #[test]
+    fn an_object_with_a_blank_in_its_name_is_told_from_a_column() {
+        for sql in [
+            "SELECT a AS \"x\ny\", sum(b) FROM t GROUP BY a ORDER BY \"x\ny\"",
+            "SELECT q.\"a\tb\" FROM (SELECT v AS \"a\tb\" FROM t) q",
+            "SELECT \"a\u{a0}b\" FROM t WHERE \"a\u{a0}b\" > 1",
+            "SELECT * FROM (VALUES (1)) AS \"v\tw\"(a)",
+            "INSERT INTO t (\"a\tb\") VALUES (1)",
+            "UPDATE t SET \"a\tb\" = 1",
+            "CREATE TABLE t (\"a\tb\" int CHECK (\"a\tb\" > 1))",
+            "CREATE INDEX i ON t (\"a\tb\") WHERE \"a\tb\" > 1",
+            "CREATE VIEW v AS SELECT a AS \"x\ny\" FROM t ORDER BY \"x\ny\"",
+            "CREATE TRIGGER g AFTER UPDATE OF \"a\tb\" ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "ALTER TABLE t ADD \"a\tb\" int",
+            "ALTER TABLE t RENAME COLUMN \"a\tb\" TO \"c\td\"",
+            "COMMENT ON COLUMN t.\"a\tb\" IS 'x'",
+            "SELECT 's\tt' FROM \"t\"",
+        ] {
+            assert_eq!(object_with_a_blank(sql), None, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM \"s\tt\"",
+            "SELECT * FROM \"s\tt\".t",
+            "SELECT 1 FROM a JOIN \"s\tt\" ON true",
+            "SELECT \"s\tt\"(1)",
+            "WITH \"s\tt\" AS (SELECT 1) SELECT 1",
+            "INSERT INTO \"s\tt\" VALUES (1)",
+            "UPDATE \"s\tt\" SET a = 1",
+            "MERGE INTO \"s\tt\" USING u ON true WHEN MATCHED THEN DELETE",
+            "DROP TABLE a, \"s\tt\"",
+            "ALTER TABLE \"s\tt\" ADD a int",
+            "ALTER TABLE t RENAME TO \"s\tt\"",
+            "CREATE TABLE c (a int) INHERITS (p, \"s\tt\")",
+            "CREATE TABLE c (a int REFERENCES \"s\tt\" (id))",
+            "CREATE INDEX i ON \"s\tt\" (a)",
+            "CREATE TRIGGER g AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION \"s\tt\"()",
+            "LOCK TABLE \"s\tt\"",
+            "VACUUM \"s\tt\"",
+            "TRUNCATE t, \"s\tt\"",
+            "COMMENT ON COLUMN \"s\tt\".a IS 'x'",
+        ] {
+            assert_eq!(object_with_a_blank(sql).as_deref(), Some("s\tt"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_columns_a_conflict_updates_are_read_by_words() {
+        let set = |tail: &str| set_on_conflict(&format!(" (id, a) VALUES (1, 'x'){tail}"));
+        let columns = |names: &[&str]| Some(Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()));
+        assert_eq!(set(""), None);
+        assert_eq!(set(" ON CONFLICT (id) DO NOTHING"), None);
+        assert_eq!(set(" ON CONFLICT (id) DO UPDATE SET\"a\" = 'x'"), columns(&["a"]));
+        assert_eq!(set("ON CONFLICT(id)DO UPDATE SET/**/(\"A\", b) = (1, 2), c[1] = 3 WHERE t.d = 1 RETURNING e"), columns(&["A", "b", "c"]));
+        assert_eq!(set(" ON CONFLICT (id) DO UPDATE SET a = b IS DISTINCT FROM 1, \"c=d\" = 2"), columns(&["a", "c=d"]));
+        // There, and not read: asked for as an UPDATE of the whole table.
+        assert_eq!(set(" ON CONFLICT (id) DO UPDATE x SET a = 1"), Some(None));
+        assert_eq!(set(" ON CONFLICT (id) DO UPDATE SET a"), Some(None));
+        // Another query's, behind the parenthesis this one ends with.
+        assert_eq!(set(" RETURNING id), b AS (INSERT INTO u VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1) SELECT 1"), None);
+        assert_eq!(past_alias("AS \"x(v)\"(secret) VALUES (1)"), "(secret) VALUES (1)");
+        assert_eq!(past_alias("AS x (v) VALUES (1)"), "(v) VALUES (1)");
+        assert_eq!(past_alias("AS"), "");
     }
 }

@@ -12695,16 +12695,17 @@ where
     // Row-level security (R3): a condition that closes a parenthesis it did
     // not open ends the one the passes below put it in, and what follows it
     // is held to nothing. Refused before the first of them, as PostgreSQL
-    // refuses it; the text of a role exempt from policies is not read.
+    // refuses it; the text of a role exempt from policies is not read. Of a
+    // statement with a space that is not ASCII, whatever it begins with: such
+    // a space is part of a word to some of its readers.
     if !state.principal.may_administer()
-        && database.has_table(crate::core::rql::privileges::ACL_TABLE)
-        && {
+        && (!stmt.is_ascii() || database.has_table(crate::core::rql::privileges::ACL_TABLE) && {
             let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
             head.starts_with('(')
                 || ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "COPY", "EXPLAIN", "CREATE", "VALUES", "TABLE"]
                     .iter()
                     .any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
-        }
+        })
         && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
     {
         return fail_statement(state, stream, "42601", &problem).await;

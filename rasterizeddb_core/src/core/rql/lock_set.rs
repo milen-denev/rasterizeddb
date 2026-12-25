@@ -981,6 +981,19 @@ pub(crate) fn find_at_depth(
     None
 }
 
+/// Where the assignments of an INSERT's `ON CONFLICT … DO UPDATE SET` begin
+/// in `sql`: `None` without the clause, `Some(None)` where no `SET` follows
+/// its `DO UPDATE`.
+pub(crate) fn do_update_set(sql: &str) -> Option<Option<usize>> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"CONFLICT") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let at = find_at_depth(&toks, 0..toks.len(), |i| kw(i, "DO") && kw(i + 1, "UPDATE"))?;
+    Some(if kw(at + 2, "SET") { spans.get(at + 2).map(|span| span.end) } else { None })
+}
+
 /// Whether a locking clause of the query `query` locks the rows of its
 /// relation `label`: one with no `OF` list, or one that names it.
 pub(crate) fn locks_relation(toks: &[Tok<'_>], query: &std::ops::Range<usize>, label: &str) -> bool {
