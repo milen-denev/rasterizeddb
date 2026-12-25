@@ -873,6 +873,37 @@ async fn a_table_made_under_a_renamed_settled_sides_name_is_given_no_rows() {
     assert_eq!(ok(&db, &mut s, "SELECT * FROM ci_settled").await, 0);
 }
 
+/// A settling table with capitals in its name is dropped and renamed in the
+/// catalogue as any other: the next table of the name, another role's, has
+/// none of its rows moved.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_table_is_followed_by_the_name_it_is_kept_under() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    let ends: [&[&str]; 3] = [
+        &["DROP TABLE \"Ca\" CASCADE"],
+        &["BEGIN", "DROP TABLE \"Ca\" CASCADE", "COMMIT"],
+        &["ALTER TABLE \"Ca\" RENAME TO \"Cb\"", "SETTLE TABLE \"Cb\"", "DROP SETTLING TABLE \"Cb\""],
+    ];
+    for end in ends {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, "DROP TABLE IF EXISTS \"Ca_settled\"").await;
+        ok(&db, &mut s, "CREATE SETTLING TABLE \"Ca\" (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+        for sql in end {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, Some("other"));
+        ok(&db, &mut s, "CREATE TABLE \"Ca\" (id INT PRIMARY KEY, done BOOLEAN)").await;
+        ok(&db, &mut s, "INSERT INTO \"Ca\" VALUES (1, true)").await;
+        let e = refused(&db, &mut s, "SETTLE TABLE \"Ca\"").await;
+        assert!(e.contains("not a settling table"), "{end:?}: {e}");
+        ok(&db, &mut s, "DROP TABLE \"Ca\"").await;
+    }
+}
+
 /// A settling table dropped in a block is one no longer: the next table of
 /// its name, another role's, has none of its rows moved.
 #[cfg(feature = "columnar")]

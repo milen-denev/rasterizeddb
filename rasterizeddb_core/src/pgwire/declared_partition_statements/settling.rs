@@ -698,7 +698,8 @@ pub(super) async fn pass(database: &Arc<Database>) {
 /// renamed is marked ([`Entry::is_marked`]): the table's own name stands for
 /// that of the view of both, so that no view made later under the name is
 /// taken for it ([`is_its_side`]). The mark follows the table's name: another
-/// role's table may have the old one.
+/// role's table may have the old one. (A name is one table's in any case:
+/// no `"Carts"` is made beside `carts`.)
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
     use crate::auth::quote;
     use crate::core::rql::views::TableDdl;
@@ -709,13 +710,14 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         TableDdl::Drop { names, .. } => names
             .iter()
             .map(|n| quote(&n.to_ascii_lowercase()))
-            .flat_map(|n| [format!("DELETE FROM {TABLE} WHERE tbl = {n}"), format!("UPDATE {TABLE} SET whole = tbl WHERE lower(settled) = {n}")])
+            .flat_map(|n| [format!("DELETE FROM {TABLE} WHERE lower(tbl) = {n}"), format!("UPDATE {TABLE} SET whole = tbl WHERE lower(settled) = {n}")])
             .collect(),
         TableDdl::Alter { name, rename_to: Some(to) } => {
-            let (from, to) = (quote(&name.to_ascii_lowercase()), quote(&to.to_ascii_lowercase()));
+            // (The name it is kept under now.)
+            let (from, to) = (quote(&name.to_ascii_lowercase()), quote(&database.resolve_key(to).unwrap_or_else(|| to.clone())));
             vec![
-                format!("UPDATE {TABLE} SET whole = {to} WHERE tbl = {from} AND whole = {from}"),
-                format!("UPDATE {TABLE} SET tbl = {to} WHERE tbl = {from}"),
+                format!("UPDATE {TABLE} SET whole = {to} WHERE lower(tbl) = {from} AND lower(whole) = {from}"),
+                format!("UPDATE {TABLE} SET tbl = {to} WHERE lower(tbl) = {from}"),
                 format!("UPDATE {TABLE} SET whole = tbl WHERE lower(settled) = {from}"),
             ]
         }
