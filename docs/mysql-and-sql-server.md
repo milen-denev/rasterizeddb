@@ -334,8 +334,12 @@ on a `PRIMARY KEY`, `UNIQUE` or index is error 102. After a foreign key's
 
 **Computed rows.** `GENERATE_SERIES(1, 3)` gives a column `value`, also inside
 `INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's
-spelling, works where it is the query's only relation. A CTE that reads itself
-is recursive without a word for it.
+spelling, works where it is the query's only relation; `ORDER BY g` reads
+an output column named `g` before the relation's. A CTE that reads itself is recursive
+without a word for it. SQL Server's default stop after 100 levels (error 530) is
+not applied: a recursion runs to its end, and one past 10,000 levels is an
+error. `OPTION (MAXRECURSION n)` is accepted at 0 and from 100 on, where it
+does not change that limit, and refused from 1 to 99 (error 40000).
 
 **Limits and plans.** `SET ROWCOUNT n` (JDBC's `setMaxRows`) ends every
 result set after `n` rows until `SET ROWCOUNT 0` or the pooled connection's

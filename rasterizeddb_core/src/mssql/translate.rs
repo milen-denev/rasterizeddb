@@ -1805,6 +1805,9 @@ fn series_by_alias(tokens: Vec<Token>, at: usize) -> Vec<Token> {
             .collect()
     };
     let mut out = tokens[..at].to_vec();
+    // Whether an item other than the column itself is named as the relation
+    // is: `10 - value AS s`.
+    let mut output = false;
     for (k, item) in split_commas(&tokens[at..from]).into_iter().enumerate() {
         if k > 0 {
             out.push(Token::op(","));
@@ -1813,16 +1816,40 @@ fn series_by_alias(tokens: Vec<Token>, at: usize) -> Vec<Token> {
             out.extend([Token::word("value"), Token::word("AS"), item[0].clone()]);
         } else if item.len() >= 3 && item[1].is_op("=") {
             // T-SQL's `alias = expr`.
+            output |= named(&item[0]) || matches!(&item[0].tok, Tok::Str(s) if s.eq_ignore_ascii_case(alias.as_bytes()));
             out.extend(item[..2].iter().cloned());
             out.extend(column(&item[2..]));
         } else {
-            let expr = split_alias(&item).0.len();
+            let (expr, name) = split_alias(&item);
+            let expr = expr.len();
+            output |= name.is_some_and(|n| n.eq_ignore_ascii_case(&alias));
             out.extend(column(&item[..expr]));
             out.extend(item[expr..].iter().cloned());
         }
     }
     out.extend(tokens[from..=alias_at].iter().cloned());
-    out.extend(column(&tokens[alias_at + 1..]));
+    let tail = &tokens[alias_at + 1..];
+    let mut read = column(tail);
+    // A sort key that is a name alone is the select list's before it is the
+    // relation's; within an expression it is the relation's.
+    if let Some(order) = find_top(tail, 0, &["ORDER"]).filter(|_| output) {
+        let mut depth = 0i32;
+        for k in order + 1..tail.len() {
+            if tail[k].is_op("(") {
+                depth += 1;
+            } else if tail[k].is_op(")") {
+                depth -= 1;
+            }
+            let starts = tail[k - 1].is_word("BY") || tail[k - 1].is_op(",");
+            let ends = tail.get(k + 1).is_none_or(|n| {
+                n.is_op(",") || n.is_op(")") || ["ASC", "DESC", "OFFSET", "OPTION", "FOR"].iter().any(|w| n.is_word(w))
+            });
+            if depth == 0 && starts && ends {
+                read[k] = tail[k].clone();
+            }
+        }
+    }
+    out.extend(read);
     out
 }
 
@@ -1854,6 +1881,21 @@ fn recursive_with(mut tokens: Vec<Token>) -> Vec<Token> {
         at = close + 2;
     }
     tokens
+}
+
+/// Refuses `OPTION (MAXRECURSION n)` below SQL Server's default of 100, a
+/// recursion the client wants stopped early: the engine has its own limit
+/// (`cte::RECURSIVE_ITERATION_LIMIT`) and would go on past `n` and keep every
+/// row. From 100 on, and at 0, the option asks for room, which there is.
+fn recursion_stop(tokens: &[Token]) -> Result<(), TsqlError> {
+    let Some(option) = find_top(tokens, 0, &["OPTION"]) else { return Ok(()) };
+    let Some(at) = (option + 1..tokens.len()).find(|&k| tokens[k].is_word("MAXRECURSION")) else { return Ok(()) };
+    match tokens.get(at + 1).map(|t| &t.tok) {
+        Some(Tok::Num(n)) if n.parse::<u32>().is_ok_and(|n| (1..100).contains(&n)) => {
+            Err(TsqlError::unsupported(format!("MAXRECURSION {n} (a limit under 100)")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether a CTE's `body` is a UNION with `name` in a FROM list of it.
@@ -8718,6 +8760,7 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<String, TsqlError> {
                 // `REFERENCES p (id)`: kept whole, its name (the CONSTRAINT
                 // before it) was lost with it.
                 let from = if w == "FOREIGN" && kw(def, k + 1, "KEY") { k + 2 } else { k };
+                no_deferred_key(&def[from..])?;
                 attrs.push(render_text(&rewrite_expr(def[from..].to_vec(), cx)?));
                 k = def.len();
             }
@@ -8783,11 +8826,29 @@ fn index_columns(tokens: &[Token]) -> Result<Vec<String>, TsqlError> {
 
 /// Refuses `[NOT] DEFERRABLE` and `INITIALLY …` among `tokens`, what stands
 /// after a key's columns: T-SQL has no such clause (102), and a key made
-/// without it is checked at once, not when the client asked.
+/// without it is checked at once, not when the client asked. An index's
+/// filter may read columns of those names.
 fn no_deferral(tokens: &[Token]) -> Result<(), TsqlError> {
-    match find_top(tokens, 0, &["DEFERRABLE", "INITIALLY"]) {
-        Some(at) => Err(TsqlError::syntax(format!("Incorrect syntax near '{}'.", render_text(&tokens[at..=at])))),
-        None => Ok(()),
+    match find_top(tokens, 0, &["DEFERRABLE", "INITIALLY", "WHERE"]) {
+        Some(at) if !tokens[at].is_word("WHERE") => {
+            Err(TsqlError::syntax(format!("Incorrect syntax near '{}'.", render_text(&tokens[at..=at]))))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`no_deferral`] for a column's constraints from its CHECK or REFERENCES
+/// on, which the engine reads as written: only a foreign key's may be
+/// deferred.
+fn no_deferred_key(tokens: &[Token]) -> Result<(), TsqlError> {
+    let mut from = 0;
+    loop {
+        let foreign = find_top(tokens, from, &["REFERENCES"]).unwrap_or(tokens.len());
+        no_deferral(&tokens[from..foreign])?;
+        match find_top(tokens, foreign, &["PRIMARY", "UNIQUE", "CHECK"]) {
+            Some(next) => from = next,
+            None => return Ok(()),
+        }
     }
 }
 
@@ -10258,6 +10319,9 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
         }),
         "WITH" => {
             let tokens = recursive_with(tokens);
+            if kw(&tokens, 1, "RECURSIVE") {
+                recursion_stop(&tokens)?;
+            }
             let main = find_top(&tokens, 1, &["SELECT", "INSERT", "UPDATE", "DELETE"]);
             let kind = match main.and_then(|m| tokens[m].upper()).as_deref() {
                 Some("SELECT") => Kind::Query,
@@ -11239,6 +11303,21 @@ mod tests {
         ] {
             assert_eq!(squashed(&tr(&e, sql)), want, "{sql}");
         }
+        // A sort key alone is the output's name first, within an expression
+        // the function's column. Mutation: `ORDER BY value` turns the rows.
+        for (sql, order) in [
+            ("SELECT 10 - value AS s FROM GENERATE_SERIES(1, 3) AS s ORDER BY s", "s"),
+            ("SELECT 10 - value s FROM GENERATE_SERIES(1, 3) s WHERE s > 1 ORDER BY s DESC", "s"),
+            ("SELECT s = 10 - value FROM GENERATE_SERIES(1, 3) s ORDER BY s OFFSET 1 ROWS", "s"),
+            ("SELECT -g AS g FROM generate_series(1, 3) g ORDER BY g + 1", "value"),
+            ("SELECT -g AS n FROM generate_series(1, 3) g ORDER BY g", "value"),
+            ("SELECT g FROM generate_series(1, 3) g ORDER BY g", "value"),
+        ] {
+            let got = series_by_alias(lex(sql).unwrap(), 1);
+            let at = find_top(&got, 0, &["ORDER"]).unwrap();
+            assert_eq!(got[at + 2].ident(), Some(order), "{sql}");
+            assert!(find_top(&got, 0, &["WHERE"]).is_none_or(|w| got[w + 1].is_word("value")), "{sql}");
+        }
         // Another relation may have a column of that name.
         let sql = squashed(&tr(&e, "INSERT INTO t SELECT g FROM generate_series(1, 3) g CROSS JOIN u"));
         assert!(sql.starts_with("insertintotselectgfrom"), "{sql}");
@@ -11252,7 +11331,8 @@ mod tests {
         let own = "WITH c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3)";
         for sql in [
             format!("{own} SELECT n FROM c"),
-            format!("{own} INSERT INTO t SELECT n FROM c OPTION (MAXRECURSION 10)"),
+            format!("{own} INSERT INTO t SELECT n FROM c OPTION (MAXRECURSION 1000)"),
+            format!("{own} SELECT n FROM c OPTION (MAXDOP 1, MAXRECURSION 0)"),
             format!("WITH a (x) AS (SELECT 1), {} SELECT n FROM c", &own[5..]),
         ] {
             let got = tr(&e, &sql);
@@ -11263,6 +11343,11 @@ mod tests {
             "WITH c AS (SELECT a, c FROM d UNION ALL SELECT a, c FROM d) SELECT a FROM c",
         ] {
             assert!(!tr(&e, sql).contains("RECURSIVE"), "{sql}");
+        }
+        // An early stop there is none of is refused, not dropped.
+        for option in ["MAXRECURSION 10", "MAXDOP 1, MAXRECURSION 99"] {
+            let sql = format!("{own} INSERT INTO t SELECT n FROM c OPTION ({option})");
+            assert_eq!(translate(&sql, lex(&sql).unwrap(), &e).unwrap_err().number, 40000, "{sql}");
         }
     }
 
@@ -11276,6 +11361,9 @@ mod tests {
             "CREATE TABLE k (a int, PRIMARY KEY (a) INITIALLY DEFERRED)",
             "CREATE TABLE k (a int UNIQUE DEFERRABLE)",
             "CREATE TABLE k (a int CONSTRAINT u UNIQUE NOT DEFERRABLE)",
+            "CREATE TABLE k (a int CHECK (a > 0) CONSTRAINT u UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE k (a int REFERENCES p (id) UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a int REFERENCES p (id) DEFERRABLE CONSTRAINT u UNIQUE INITIALLY DEFERRED)",
             "ALTER TABLE k ADD CONSTRAINT u UNIQUE (a) DEFERRABLE",
             "CREATE UNIQUE INDEX u ON k (a) DEFERRABLE",
         ] {
@@ -11283,6 +11371,14 @@ mod tests {
         }
         let sql = "CREATE TABLE k (a int, CONSTRAINT u UNIQUE CLUSTERED (a) WITH (FILLFACTOR = 90) ON [PRIMARY])";
         assert!(tr(&e, sql).contains("UNIQUE ("), "its storage clauses go");
+        // A foreign key's is the engine's to read, and a filter's a column.
+        for sql in [
+            "CREATE TABLE k (a int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE k (a int CHECK (a > 0) UNIQUE REFERENCES p (id) DEFERRABLE)",
+        ] {
+            assert!(tr(&e, sql).contains("DEFERRABLE"), "{sql}");
+        }
+        assert!(tr(&e, "CREATE INDEX ix ON k (a) WHERE deferrable = 1").starts_with("CREATE INDEX"));
     }
 
     /// Flags in arithmetic, negated, compared from the right and as a CASE's

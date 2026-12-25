@@ -3862,9 +3862,17 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
             }
             "REFERENCES" | "CHECK" | "CONSTRAINT" => {
                 // `CONSTRAINT u UNIQUE DEFERRABLE`: refused as without the
-                // name. After REFERENCES it is a foreign key's.
-                let key = find_top(def, k, &["REFERENCES"]).unwrap_or(def.len());
-                no_deferral(&def[k..key])?;
+                // name. After REFERENCES it is a foreign key's, until the
+                // next key or check.
+                let mut from = k;
+                loop {
+                    let foreign = find_top(def, from, &["REFERENCES"]).unwrap_or(def.len());
+                    no_deferral(&def[from..foreign])?;
+                    match find_top(def, foreign, &["PRIMARY", "UNIQUE", "CHECK"]) {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
                 let previous = std::mem::replace(&mut cx.ddl, true);
                 let r = render(&rewrite_expr(def[k..].to_vec(), cx)?);
                 cx.ddl = previous;
@@ -6550,6 +6558,8 @@ mod tests {
             "CREATE TABLE k (a INT, PRIMARY KEY (a) DEFERRABLE)",
             "CREATE TABLE k (a INT UNIQUE DEFERRABLE)",
             "CREATE TABLE k (a INT CONSTRAINT u UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a INT CHECK (a > 0) CONSTRAINT u UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a INT REFERENCES p (id) UNIQUE DEFERRABLE)",
             "ALTER TABLE k ADD CONSTRAINT u UNIQUE (a) DEFERRABLE",
             "ALTER TABLE k ADD PRIMARY KEY (a) DEFERRABLE INITIALLY DEFERRED",
             "ALTER TABLE k ADD COLUMN b INT UNIQUE DEFERRABLE",

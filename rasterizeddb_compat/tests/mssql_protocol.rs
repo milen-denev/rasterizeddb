@@ -5656,6 +5656,12 @@ async fn tiberius_insert_select_over_computed_rows() {
             pg.batch_execute(&format!("DELETE FROM {table}")).await.unwrap();
         }
     }
+    // ORDER BY names the output before the relation.
+    batch(&mut c, "INSERT INTO gs_row SELECT TOP (1) 10 - value AS s FROM GENERATE_SERIES(1, 3) AS s ORDER BY s").await.unwrap();
+    let got: i32 = pg.query_one("SELECT a FROM gs_row", &[]).await.unwrap().get(0);
+    assert_eq!(got, 7);
+    let e = batch(&mut c, &format!("{own} INSERT INTO gs_row SELECT i FROM n OPTION (MAXRECURSION 2)")).await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
     let e = batch(&mut c, "INSERT INTO gs_row SELECT nosuch FROM GENERATE_SERIES(1, 3)").await.unwrap_err();
     assert_eq!(number(&e), Some(207), "{e}");
 }
