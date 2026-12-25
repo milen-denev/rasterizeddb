@@ -447,7 +447,7 @@ mod tests {
             .match_indices(name)
             .filter(|(at, _)| sql[at + name.len()..].trim_start().starts_with('('))
             .map(|(at, _)| at)
-            .next_back()
+            .last()
             .unwrap_or_else(|| panic!("{sql}: no {name}("));
         // From its qualifier, as `functions::calls_in` asks.
         let at = if sql[..at].ends_with("public.") { at - "public.".len() } else { at };
