@@ -517,6 +517,17 @@ pub(crate) fn stands_in() -> bool {
     BY_TEXT.try_with(|by| by.constants).unwrap_or(false)
 }
 
+/// Whose statement is described here ([`Runs::describing`]): the writer of
+/// its text (`functions::marked_for`).
+pub(crate) fn described_role() -> Vec<String> {
+    OPENS
+        .try_with(|opens| opens.as_ref().filter(|o| o.describing.is_some()).map(|o| o.rights.role.clone()))
+        .ok()
+        .flatten()
+        .into_iter()
+        .collect()
+}
+
 /// Notes that a subquery was left unread, for [`by_text`]'s caller.
 pub(crate) fn note_left() {
     let _ = BY_TEXT.try_with(|by| by.left.store(true, Ordering::Relaxed));
@@ -923,6 +934,14 @@ impl Opens {
                 true => self.columns_of(&read),
                 false => HashSet::new(),
             };
+            // (No view of those names is read, `views::expand`.)
+            let (mut catalogues, mut others) = (HashSet::new(), HashSet::new());
+            for r in &read {
+                match text.sql.get(r.span.clone()).is_some_and(crate::core::rql::catalog_views::is_the_catalogues) {
+                    true => catalogues.insert(r.name.clone()),
+                    false => others.insert(r.name.clone()),
+                };
+            }
             let mut named: Vec<(String, u8)> = read
                 .into_iter()
                 .map(|r| {
@@ -953,7 +972,7 @@ impl Opens {
                 }
             }
             if views::may_name_a_view(database, &text.sql).await {
-                let mut names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+                let mut names: Vec<String> = named.iter().map(|(n, _)| n.clone()).filter(|n| !catalogues.contains(n) || others.contains(n)).collect();
                 names.sort();
                 names.dedup();
                 for view in views::load(database, Some(&names), tx).await? {
@@ -962,20 +981,21 @@ impl Opens {
                         continue;
                     }
                     let whole = self.is_superusers(acl, &view.name).await;
-                    walk.push(Text { sql: view.definition, plain: None, bits, itself: true, whole, depth: text.depth + 1 });
+                    let definition = functions::marked_for_owner_of(database, view.definition, acl, &view.name, tx).await?;
+                    walk.push(Text { sql: definition, plain: None, bits, itself: true, whole, depth: text.depth + 1 });
                 }
             }
             for sql in text.plain.iter().chain([&text.sql]) {
                 if !functions::may_call_a_routine(database, sql).await {
                     continue;
                 }
-                for (called, args) in functions::called_with(database, sql) {
+                for called in functions::called_with(database, sql) {
                     // The one of its name the call is of, and its body as it
                     // is put in, both as the statement's check read them.
                     // (A body run as statements of its own is asked about as
                     // its owner's, with notes of its own.)
-                    let routines = functions::load(database, Some(&called), tx).await?;
-                    let Some(routine) = functions::called_one(&routines, args) else { continue };
+                    let routines = functions::load(database, Some(&called.name), tx).await?;
+                    let Some(routine) = functions::called_function(database, &routines, &called, acl, tx).await else { continue };
                     let key = crate::core::rql::routine_rights::key_for(acl, routine);
                     let definer = privileges::is_definer(acl, &key);
                     // (The body of any other a client's text calls was put in
@@ -984,10 +1004,11 @@ impl Opens {
                         continue;
                     }
                     let whole = if definer { self.is_superusers(acl, &key).await } else { text.whole };
-                    if !seen.insert((format!("{key}/{args}"), u8::from(whole))) {
+                    if !seen.insert((format!("{key}/{}", called.args), u8::from(whole))) {
                         continue;
                     }
                     let Some(body) = functions::query_put_in(routine) else { continue };
+                    let body = functions::marked_for_owner_of(database, body, acl, &key, tx).await?;
                     let sql = crate::pgwire::privilege_statements::as_it_runs(database, &body);
                     let plain = (sql != body).then_some(body);
                     walk.push(Text { sql, plain, bits: 0, itself: true, whole, depth: text.depth + 1 });

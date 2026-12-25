@@ -1016,7 +1016,7 @@ pub(super) async fn declaration_refusal(
         return Some(refusal);
     }
     let me = state.principal.name.as_str();
-    match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(me), true).await {
+    match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(me), true, &state.writers()).await {
         Ok(Some(text)) => declared_reads_refusal(database, state, resolved, Some(stmt), &text).await,
         Err(refusal) if refusal.0 == "42501" => Some(refusal),
         // (Another is the statement's to report, where its calls are run.)
@@ -1118,7 +1118,7 @@ pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &Sessi
         return None;
     }
     let me = state.principal.name.as_str();
-    let refusal = match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true).await {
+    let refusal = match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true, &state.writers()).await {
         Ok(Some(text)) => match rewrite_statement_text(database, &text) {
             Ok(text) => check(database, state, &text).await,
             Err(refusal) => Some(refusal),
@@ -1715,7 +1715,10 @@ async fn check_reading_within(
         if anothers_temporary(rows, session, &r.name) && relation_exists(database, &r.name, tx).await {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
-        if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+        if not_asked(&rows, &r.name)
+            || !r.is_written() && crate::core::rql::catalog_views::is_the_catalogues(&stmt[r.span.clone()])
+            || !relation_exists(database, &r.name, tx).await
+        {
             continue;
         }
         // (Noted already, as far as that step goes.)
@@ -3502,7 +3505,10 @@ fn view_owner_refusal<'a>(
                     let refusal = ("42501", format!("permission denied for table {}", r.name));
                     return walk.settle(key, Some(refusal));
                 }
-                if not_asked(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+                if not_asked(rows, &r.name)
+                    || crate::core::rql::catalog_views::is_the_catalogues(&view.definition[r.span.clone()])
+                    || !relation_exists(database, &r.name, tx).await
+                {
                     continue;
                 }
                 if let Some(owner) = owner
@@ -3537,7 +3543,11 @@ fn view_owner_refusal<'a>(
             ViewKind::View => reader,
         };
         let lenders: Vec<String> = owner.map(str::to_string).into_iter().collect();
-        let refusal = called_refusal(database, rows, tx, &view.definition, caller, Some(&lenders), walk).await;
+        let definition = match crate::core::rql::functions::marked_for_owner_of(database, view.definition.clone(), rows, &view.name, tx).await {
+            Ok(definition) => definition,
+            Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+        };
+        let refusal = called_refusal(database, rows, tx, &definition, caller, Some(&lenders), walk).await;
         walk.settle(key, refusal)
     })
 }
@@ -3565,13 +3575,14 @@ fn called_refusal<'a>(
         if !functions::may_call_a_routine(database, text).await {
             return None;
         }
-        for (name, args) in functions::called_with(database, text) {
+        for called in functions::called_with(database, text) {
+            let name = called.name.clone();
             let routines = match functions::load(database, Some(&name), tx).await {
                 Ok(routines) => routines,
                 Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
             };
             // (Of several by the name, the one the call is of.)
-            let Some(routine) = functions::called_one(&routines, args) else { continue };
+            let Some(routine) = functions::called_function(database, &routines, &called, rows, tx).await else { continue };
             let key = crate::core::rql::routine_rights::key_for(rows, routine);
             if let Some(caller) = caller
                 && !privileges::may_execute(rows, caller, &key)
@@ -3618,6 +3629,10 @@ fn called_refusal<'a>(
             let walk = Walk { calls: walk.calls + 1, ..walk };
             // (One that cannot be put in is refused where it is called.)
             let Some(body) = functions::query_put_in(routine) else { continue };
+            let body = match functions::marked_for_owner_of(database, body, rows, &key, tx).await {
+                Ok(body) => body,
+                Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+            };
             let refusal = body_refusal(database, rows, tx, &name, &body, reader, lent_by.as_deref(), walk).await;
             if refusal.is_some() {
                 return walk.settle(asked, refusal);
@@ -3734,6 +3749,9 @@ fn views_refusal<'a>(
             return None;
         }
         for r in crate::core::rql::lock_set::relation_references(text) {
+            if crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]) {
+                continue;
+            }
             let refusal = match views::lookup(database, &r.name, tx).await {
                 Ok(Some(view)) => view_owner_refusal(database, rows, tx, &view, reader, "SELECT", true, walk).await,
                 Ok(None) => None,
@@ -3772,6 +3790,7 @@ pub(super) async fn described_as(
     let folded = crate::core::sql_scan::fold_core_statement(query);
     let written = session_values::relations_written_out(&folded);
     let text = as_it_runs(database, written.as_deref().unwrap_or(&folded));
+    let text = functions::marked_for(database, &text, &[me.to_string()], tx).await.ok().flatten().unwrap_or(text);
     // (Nothing is opened for a statement with no subquery in it.)
     if text.contains('(') || views::may_name_a_view(database, &text).await {
         let asks = Asks { asked: &std::collections::HashSet::new(), own, session: Some(temp_session), engines: false, notes: Some(&rights) };

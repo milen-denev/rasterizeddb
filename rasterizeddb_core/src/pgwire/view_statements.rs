@@ -386,6 +386,12 @@ where
         Ok(text) => text.unwrap_or_else(|| query.clone()),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    let writers = state.writers();
+    let marked = crate::core::rql::functions::marked_for(database, &expanded, &writers, tx);
+    let expanded = match Box::pin(marked).await {
+        Ok(marked) => marked.unwrap_or(expanded),
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
     let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
         Ok(Some((fields, true))) if !fields.is_empty() => fields.into_iter().map(|(n, _)| n).collect(),
         Ok(_) => {

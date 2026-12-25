@@ -275,7 +275,7 @@ pub(super) async fn declared_refusal(database: &Arc<Database>, tx: Option<TxId>,
         return None;
     }
     // (An error of the functions' is the statement's when it writes them out.)
-    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked)).await.ok().flatten();
+    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked), &[asked.role().to_string()]).await.ok().flatten();
     let text = inlined.as_deref().unwrap_or(stmt);
     read_rights(database, tx, Some(&asked), text).await;
     asked.declared(text).err().map(|e| ("42501", e))
@@ -435,7 +435,7 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
         if database.has_table(&r.name) || database.views.contains(&r.name) || queries.contains(&r.name.to_ascii_lowercase()) {
             continue;
         }
-        if privileges::open_to_all(&rows, &r.name) {
+        if privileges::open_to_all(&rows, &r.name) || crate::core::rql::catalog_views::is_the_catalogues(&stmt[r.span.clone()]) {
             continue;
         }
         let relations = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {

@@ -910,6 +910,7 @@ pub async fn expand(
             .into_iter()
             .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
             .filter(|r| database.views.names.contains_key(&r.name))
+            .filter(|r| !crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]))
             .collect();
         if refs.is_empty() {
             return Ok(changed.then_some(text));
@@ -965,8 +966,15 @@ pub async fn expand(
                         Some(rollup) => Some(crate::core::rql::rollups::reading(database, rollup, tx).await?),
                         None => None,
                     };
-                    let query = computed.as_ref().unwrap_or(&view.definition);
-                    brought.extend(crate::core::rql::lock_set::named_words(query).into_iter().map(|w| w.name.to_lowercase()));
+                    let query = computed.unwrap_or_else(|| view.definition.clone());
+                    // Its owner's own functions of the engine's names.
+                    let query = match query.contains('(') {
+                        true => Box::pin(crate::core::rql::functions::marked_for_relation(database, query, &view.name, tx))
+                            .await
+                            .map_err(|e| refusal("XX000", e))?,
+                        false => query,
+                    };
+                    brought.extend(crate::core::rql::lock_set::named_words(&query).into_iter().map(|w| w.name.to_lowercase()));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

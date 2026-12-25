@@ -271,7 +271,15 @@ where
             };
             // In the caller's transaction, one statement after another; the
             // first failure is the CALL's. The body is a client's text.
-            let around = policy_paths::enter_body(state);
+            let of = policy_paths::BodyOf::Routine("procedure", &routine.name, routine.arg_types.len());
+            let writers = match Box::pin(policy_paths::body_writers(database, state, &of, before.is_none())).await {
+                Ok(writers) => writers,
+                Err((code, message)) => {
+                    policy_paths::leave_definer(state, before);
+                    return fail_statement(state, stream, code, &message).await;
+                }
+            };
+            let around = policy_paths::enter_body(state, Some(writers));
             let mut ran = Ok(Ok(String::new()));
             for sql in statements {
                 let scope = super::sequence_statements::body_scope(database, state);
