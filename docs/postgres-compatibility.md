@@ -2498,10 +2498,13 @@ source) all run now and are no longer gaps. What is still missing:
   - `nextval`, `currval`, `setval`, `pg_get_serial_sequence` and `SELECT … FROM
     t_id_seq` find the sequence of a temporary table's `SERIAL` or identity
     column, before a permanent one of the name. The catalogues do not list it.
-    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change,
-    and `CREATE TEMPORARY SEQUENCE`, is refused (0A000).
-  - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
-    and `COMMENT` on one or on a constraint of it are refused (`0A000`).
+    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change
+    is refused (0A000).
+  - `CREATE TEMPORARY SEQUENCE` makes a sequence that goes with its session
+    and is listed in `pg_class`. `OWNED BY` a column is refused (0A000) for it.
+  - `GRANT`, `REVOKE`, triggers and policies work on temporary tables.
+    `COMMENT` on one, on a constraint, a trigger or a policy of it is refused
+    (`0A000`).
 - **Queries**: values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over

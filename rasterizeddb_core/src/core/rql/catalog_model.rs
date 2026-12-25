@@ -988,6 +988,29 @@ pub(crate) struct Model {
     pub operators_needed: Needed,
 }
 
+/// The relation of a temporary sequence.
+fn temporary_sequence(oid: i64, name: &str, owner: i64) -> Rel {
+    Rel {
+        oid,
+        name: name.to_string(),
+        kind: "S",
+        owner,
+        columns: Vec::new(),
+        indexes: Vec::new(),
+        constraints: Vec::new(),
+        bytes: 0,
+        index_bytes: 0,
+        tuples: 1,
+        partition_key: Vec::new(),
+        options: Vec::new(),
+        acl: Vec::new(),
+        rls: (false, false),
+        search: Vec::new(),
+        columnar: false,
+        column_only: false,
+    }
+}
+
 impl Model {
     /// Every relation the session is shown, its temporary tables first: a
     /// name is theirs before it is a permanent table's.
@@ -1006,6 +1029,20 @@ impl Model {
     /// The name `rel` is kept under in what is read by a relation's name.
     fn name_kept<'m>(&'m self, rel: &'m Rel) -> &'m str {
         self.real_names.iter().find(|(oid, _)| *oid == rel.oid).map_or(rel.name.as_str(), |(_, real)| real)
+    }
+
+    /// The relation that is kept under `kept`, which is what a trigger or a
+    /// policy of it names; `None` where the session is not shown it.
+    fn listed_by(&self, kept: &str) -> Option<&Rel> {
+        match self.real_names.iter().find(|(_, real)| real == kept) {
+            Some((oid, _)) => self.temporaries.iter().find(|r| r.oid == *oid),
+            None => self.rels.iter().find(|r| r.name == kept),
+        }
+    }
+
+    /// Whether `kept` is a temporary table of another session's.
+    fn is_anothers(&self, kept: &str) -> bool {
+        kept.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && self.listed_by(kept).is_none()
     }
 
     /// The schema and the name that `name`, a relation as it is kept, is
@@ -1038,7 +1075,26 @@ impl Model {
         let user = crate::core::cancel::reader().map(|r| r.user);
         let owner = user.and_then(|u| self.roles.iter().find(|r| r.name == u)).map_or(BOOTSTRAP_ROLE, |r| r.oid);
         for (name, real) in own {
-            let Some(relation) = database.relation(real) else { continue };
+            let Some(relation) = database.relation(real) else {
+                if let Some(def) = crate::core::rql::sequence_catalog::temporary_def(database, real) {
+                    let oid = oid_of(real);
+                    self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
+                        name: def.name,
+                        data_type: def.data_type,
+                        start: def.start,
+                        min: def.min,
+                        max: def.max,
+                        increment: def.increment,
+                        cycle: def.cycle,
+                        cache: def.cache,
+                        last: def.is_called.then_some(def.last_value),
+                        table: None,
+                    });
+                    self.temporaries.push(temporary_sequence(oid, name, owner));
+                    self.real_names.push((oid, real.clone()));
+                }
+                continue;
+            };
             let schema = relation.schema();
             let mut columns = typed_columns(&schema, &self.types);
             let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
@@ -1083,25 +1139,7 @@ impl Model {
                     last: None,
                     table: Some(real.clone()),
                 });
-                self.temporaries.push(Rel {
-                    oid,
-                    name: shown.to_string(),
-                    kind: "S",
-                    owner,
-                    columns: Vec::new(),
-                    indexes: Vec::new(),
-                    constraints: Vec::new(),
-                    bytes: 0,
-                    index_bytes: 0,
-                    tuples: 1,
-                    partition_key: Vec::new(),
-                    options: Vec::new(),
-                    acl: Vec::new(),
-                    rls: (false, false),
-                    search: Vec::new(),
-                    columnar: false,
-                    column_only: false,
-                });
+                self.temporaries.push(temporary_sequence(oid, shown, owner));
                 self.real_names.push((oid, counter));
             }
             self.real_names.push((oid_of(real), real.clone()));
@@ -1118,8 +1156,8 @@ impl Model {
                 tuples,
                 partition_key: Vec::new(),
                 options: Vec::new(),
-                acl: Vec::new(),
-                rls: (false, false),
+                acl: aclitems(&self.acl, real, "arwdDxtm"),
+                rls: crate::core::rql::policies::rls_state(&self.acl, real),
                 search: Vec::new(),
                 columnar: false,
                 column_only: false,
@@ -4578,8 +4616,9 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_policy" => model
             .policies
             .iter()
+            .filter(|p| !model.is_anothers(&p.table))
             .map(|p| {
-                let relid = model.rels.iter().find(|r| r.name == p.table).map_or(0, |r| r.oid);
+                let relid = model.listed_by(&p.table).map_or(0, |r| r.oid);
                 let cmd = match p.command.as_str() {
                     "SELECT" => "r",
                     "INSERT" => "a",
@@ -4654,7 +4693,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .triggers
             .iter()
             .filter_map(|trigger| {
-                let rel = model.rels.iter().find(|r| r.name == trigger.table)?;
+                let rel = model.listed_by(&trigger.table)?;
                 let columns = trigger
                     .update_columns
                     .iter()

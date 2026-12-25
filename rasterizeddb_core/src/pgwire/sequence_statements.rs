@@ -30,6 +30,8 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[
     };
     names
         .iter()
+        // A session's temporary one is its own.
+        .filter(|name| !sequence_catalog::is_temporary(database.id, name))
         .find(|name| !privileges::owns(&rows, &state.principal.name, name))
         .map(|name| ("42501", format!("must be owner of sequence {name}")))
 }
@@ -205,6 +207,10 @@ async fn change(
     crate::core::rql::executor::settle_restarts(database);
     match statement {
         SequenceStatement::Create { name, if_not_exists, options } => {
+            let temporary = sequence_catalog::name_of_temporary(&name).is_some();
+            if temporary && options.owned_by.as_ref().is_some_and(|by| !by.is_empty()) {
+                return Ok(Err(("0A000", "OWNED BY of a temporary sequence is not supported yet".to_string())));
+            }
             if relation_taken(database, &name, Some(tx)).await
                 || sequence_catalog::implicit_sequences(database).iter().any(|(s, _, _)| *s == name)
             {
@@ -221,6 +227,9 @@ async fn change(
                 Ok(def) => def,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            if temporary {
+                sequence_catalog::note_temporary(database.id, &name);
+            }
             if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
                 return failed(e);
             }
@@ -249,6 +258,15 @@ async fn change(
             if let Some(refusal) = refusal {
                 return Ok(Err(refusal));
             }
+            let temporary = sequence_catalog::is_temporary(database.id, &name);
+            if temporary && options.owned_by.as_ref().is_some_and(|by| !by.is_empty()) {
+                return Ok(Err(("0A000", "OWNED BY of a temporary sequence is not supported yet".to_string())));
+            }
+            // Renamed, it stays its session's.
+            let rename_to = match rename_to {
+                Some(to) if temporary => crate::core::rql::temp_views::beside(&name, &to),
+                other => other,
+            };
             // From here no other session takes a value of it.
             if let Err(e) = sequence_catalog::hold(database, &name, tx).await {
                 return failed(e);
@@ -273,6 +291,9 @@ async fn change(
             if let Some(to) = &rename_to {
                 if relation_taken(database, to, Some(tx)).await {
                     return Ok(Err(("42P07", format!("relation \"{to}\" already exists"))));
+                }
+                if temporary {
+                    sequence_catalog::note_temporary(database.id, to);
                 }
                 def.name = to.clone();
             }

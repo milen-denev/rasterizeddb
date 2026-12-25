@@ -927,8 +927,12 @@ fn substitute(
                     "tg_name" => Some(format!("'{}'", ctx.trigger.name.replace('\'', "''"))),
                     "tg_when" => Some(format!("'{}'", when_word(ctx.timing))),
                     "tg_level" => Some(if ctx.row_level { "'ROW'".into() } else { "'STATEMENT'".into() }),
-                    "tg_table_name" | "tg_relname" => Some(format!("'{}'", ctx.trigger.table.replace('\'', "''"))),
+                    "tg_table_name" | "tg_relname" => Some(format!("'{}'", table_shown(&ctx.trigger.table).replace('\'', "''"))),
+                    "tg_table_schema" if crate::core::rql::temp_views::shown_name(&ctx.trigger.table).is_some() => {
+                        Some(format!("'{}'", crate::core::rql::own_temporaries::SCHEMA))
+                    }
                     "tg_table_schema" => Some("'public'".into()),
+                    "tg_relid" => Some(crate::core::rql::catalog_model::regclass_oid(&ctx.trigger.table).to_string()),
                     "tg_nargs" => Some(ctx.trigger.args.len().to_string()),
                     _ => None,
                 };
@@ -3049,6 +3053,11 @@ fn javascript_value(
     }
 }
 
+/// The table of a trigger as its session writes it, where it is temporary.
+fn table_shown(table: &str) -> &str {
+    crate::core::rql::temp_views::shown_name(table).unwrap_or(table)
+}
+
 /// Runs a `LANGUAGE javascript` trigger function over the row, as
 /// [`fire_one`] runs a PL/pgSQL one. What it returns is the row: a member
 /// for a column gives the column's value, a column it does not name keeps
@@ -3075,7 +3084,7 @@ fn fire_javascript(
         old: given(&old),
         op: event.word(),
         name: &trigger.name,
-        table: &trigger.table,
+        table: table_shown(&trigger.table),
         when: when_word(trigger.timing),
         level: if trigger.row_level { "ROW" } else { "STATEMENT" },
         args: &trigger.args,

@@ -297,6 +297,8 @@ mod r13_types_tests;
 #[cfg(test)]
 mod r14_undo_tests;
 #[cfg(test)]
+mod statement_gap_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -6831,7 +6833,7 @@ async fn describe_in_session(
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
-    let sequences_named = temp_sequences::rewrite(database, &state.temp_tables, query);
+    let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
     describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
 }
 
@@ -13838,7 +13840,7 @@ where
     // What it may see of others' work goes by the role it runs as, and what
     // it is shown of temporary tables by the session.
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-    let temporaries = temp_tables::listed_to(state, stmt);
+    let temporaries = temp_tables::listed_to(database, state, stmt);
     if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
         let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
@@ -14023,7 +14025,7 @@ where
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-    let temporaries = temp_tables::listed_to(state, stmt);
+    let temporaries = temp_tables::listed_to(database, state, stmt);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
     let run = crate::core::cancel::reading_as(reader, run);
@@ -15497,12 +15499,11 @@ where
         {
             log::error!("the grants on the columns that `{stmt}` dropped were not removed: {e}");
         }
-        // The policies that name a renamed column follow it. A temporary
-        // table has none, and hides the table of its name. Before
+        // The policies that name a renamed column follow it. (A temporary
+        // table, which hides the table of its name, by its real one.) Before
         // the hooks below, which drop an index over a column that is gone.
-        let renamed = renamed_column(database, stmt);
+        let renamed = renamed_column(database, temp_named.as_deref().unwrap_or(stmt));
         if let Some((table, from, to)) = &renamed
-            && !state.temp_tables.iter().any(|t| t.name == *table)
             && let Err((_, e)) = crate::core::rql::policies::rename_column(database, table, from, to, state.current_tx(), true).await
         {
             log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
@@ -16479,9 +16480,12 @@ where
         }
         None => stmt,
     };
+    if !resolved && let Err(e) = Box::pin(temp_tables::owned_from_here(database, state, stmt)).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     // And the sequences of their columns.
     let temp_sequences_named;
-    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, &state.temp_tables, stmt) } {
+    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
             temp_sequences_named = text;

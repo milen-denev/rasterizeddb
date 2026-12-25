@@ -1006,7 +1006,10 @@ impl NativeSession {
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() || super::temp_sequences::may_name(&temps, stmt) {
+            if super::temp_tables::rewrite(&temps, stmt).is_some()
+                || super::temp_sequences::may_name(&temps, stmt)
+                || super::temp_sequences::names_one(database, self.temp_session, stmt)
+            {
                 return true;
             }
         }
@@ -1389,7 +1392,10 @@ impl NativeSession {
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() || super::temp_sequences::may_name(&temps, stmt) {
+            if super::temp_tables::rewrite(&temps, stmt).is_some()
+                || super::temp_sequences::may_name(&temps, stmt)
+                || super::temp_sequences::names_one(database, self.temp_session, stmt)
+            {
                 return true;
             }
             // A default's function may read one that a write does not name.
@@ -2328,9 +2334,11 @@ impl Drop for NativeSession {
                         crate::core::mvcc::transaction::FROZEN_TX,
                     )
                     .await;
+                    crate::core::rql::own_temporaries::delete_rows(&database, &t.real).await;
                 }
             });
         }
+        super::temp_sequences::forget(&self.database, self.temp_session);
         // Held by nothing but a termination, which ends the block itself.
         let Some(mut state) = self.state.try_lock().ok().and_then(|mut slot| slot.take()) else {
             return;

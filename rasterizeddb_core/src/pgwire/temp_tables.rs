@@ -70,8 +70,8 @@ struct CreateTemp {
 
 /// `CREATE TABLE pg_temp.t` as the `CREATE TEMP TABLE t` it is: the schema
 /// makes a table temporary without the word. (It made a permanent `t`.)
-/// `None` for any other statement (a view's is `temp_views::as_meant`); an
-/// `UNLOGGED` one is refused, and a sequence, as with the word.
+/// `None` for any other statement (a view's is `temp_views::as_meant`, a
+/// sequence's `temp_sequences::rewrite`); an `UNLOGGED` one is refused.
 pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, String)>> {
     if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "CREATE")
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_temp")
@@ -92,8 +92,7 @@ pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, S
     if kw(at, "OR") && kw(at + 1, "REPLACE") {
         at += 2;
     }
-    let sequence = kw(at, "SEQUENCE");
-    if !kw(at, "TABLE") && !sequence {
+    if !kw(at, "TABLE") {
         return None;
     }
     let table = at;
@@ -110,9 +109,6 @@ pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, S
     };
     if !theirs || toks.get(at + 1) != Some(&Tok::Punct('.')) {
         return None;
-    }
-    if sequence {
-        return Some(Err(("0A000", "CREATE TEMPORARY SEQUENCE is not supported yet".to_string())));
     }
     if unlogged {
         return Some(Err(("42P16", "only temporary relations may be created in temporary schemas".to_string())));
@@ -232,16 +228,17 @@ fn prune(database: &Database, state: &mut SessionState) {
     state.temp_tables.retain(|t| t.view || database.has_table(&t.real));
 }
 
-/// The session's temporary tables, for the catalogues `stmt` may read
-/// (`rql::own_temporaries`); `None` where it can ask for none of them. One
-/// that casts to `regclass` is told there are none, so another session's is
-/// not taken for a table of its own.
-pub(super) fn listed_to(state: &SessionState, stmt: &str) -> Option<crate::core::rql::own_temporaries::Own> {
+/// The session's temporary tables and sequences, for the catalogues `stmt`
+/// may read (`rql::own_temporaries`); `None` where it can ask for none of
+/// them. One that casts to `regclass` is told there are none, so another
+/// session's is not taken for a table of its own.
+pub(super) fn listed_to(database: &Database, state: &SessionState, stmt: &str) -> Option<crate::core::rql::own_temporaries::Own> {
+    let sequences = super::temp_sequences::made(database, state.temp_session);
     // (Hidden from the body that runs, they are told to be none.)
-    if state.temp_tables.is_empty() && state.temp_hidden.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
+    if state.temp_tables.is_empty() && sequences.is_empty() && state.temp_hidden.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
         return None;
     }
-    let own = state.temp_tables.iter().filter(|t| t.on_commit != OnCommit::Transition);
+    let own = state.temp_tables.iter().filter(|t| t.on_commit != OnCommit::Transition).chain(&sequences);
     Some(own.map(|t| (t.name.clone(), t.real.clone())).collect())
 }
 
@@ -346,7 +343,8 @@ where
     }
     // (One this block has dropped is there until its commit.)
     let dropped = state.transaction.as_ref().map_or_else(Vec::new, |t| database.block_drops_pending(t.id));
-    if state.temp_tables.iter().any(|t| t.name == create.name && t.on_commit != OnCommit::Transition && database.has_table(&t.real) && !dropped.contains(&t.real)) {
+    let sequences = super::temp_sequences::made(database, state.temp_session);
+    if sequences.iter().any(|s| s.name == create.name) || state.temp_tables.iter().any(|t| t.name == create.name && t.on_commit != OnCommit::Transition && database.has_table(&t.real) && !dropped.contains(&t.real)) {
         if create.if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{}\" already exists, skipping", create.name));
             send_command_complete(stream, "CREATE TABLE").await?;
@@ -528,7 +526,7 @@ pub(super) fn meant_by<'t>(temps: &'t [TempTable], written: &str) -> Option<&'t 
 }
 
 /// Whether `word` is the schema of the session's own.
-fn is_own_schema(word: &Tok<'_>) -> bool {
+pub(super) fn is_own_schema(word: &Tok<'_>) -> bool {
     let Tok::Word { text, quoted } = word else { return false };
     let name = lock_set::column_key(text, *quoted);
     name == "pg_temp" || name == crate::core::rql::own_temporaries::SCHEMA
@@ -650,6 +648,40 @@ pub(super) async fn with_bodies_over(database: &Arc<Database>, state: &SessionSt
     Some(format!("{}{text}{}", &sql[..at], &sql[at + query.len()..]))
 }
 
+/// Before `stmt`, written with the real names, gives a temporary table of the
+/// session a trigger, a policy, row security or a grant: its owner is
+/// recorded, by whom these go. A table with none of them has no row in the
+/// catalogue, and is every role's its session takes.
+pub(super) async fn owned_from_here(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Result<(), String> {
+    use crate::core::rql::{own_temporaries, privileges};
+    if state.temp_tables.is_empty()
+        || !["CREATE", "ALTER", "GRANT", "REVOKE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb))
+        || !stmt.contains(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    {
+        return Ok(());
+    }
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let secured = kw(0, "ALTER") && kw(1, "TABLE") && (2..toks.len()).any(|i| kw(i, "ROW") && kw(i + 1, "LEVEL") && kw(i + 2, "SECURITY"));
+    let places: Vec<usize> = match secured {
+        true => placed(&toks).into_iter().flatten().take(1).collect(),
+        false => places_of_objects(&toks).into_iter().flatten().map(|at| at.start).collect(),
+    };
+    for at in places {
+        let Some((name, _, _)) = lock_set::relation_span_at(&toks, at) else { continue };
+        let Some(own) = state.temp_tables.iter().find(|t| t.real == name && !t.view) else { continue };
+        let tx = state.current_tx();
+        let rows = privileges::load_shared(database, tx).await?;
+        own_temporaries::note_rows(database.id, &own.real);
+        if privileges::owner_of(&rows, &own.real).is_none() {
+            let me = state.principal.name.clone();
+            let row = privileges::AclRow { relation: own.real.clone(), grantee: me.clone(), privilege: "OWNER".into(), grantor: me, grantable: false };
+            privileges::put(database, &row, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// `sql` with each reference to one of the session's temporary tables
 /// written as its real name; `None` when it names none.
 pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
@@ -674,15 +706,11 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     // Names by position, none with an alias: read as a query's these had
     // one written after them, or were missed and the permanent table taken.
     let (toks, spans) = lock_set::tokens_spanned(sql);
-    // A comment is on a temporary table as it is on a view.
-    let comment = toks.first().is_some_and(|t| lock_set::is_kw(t, "COMMENT"));
-    if (comment || temps.iter().any(|t| t.view))
-        && let Some(places) = places_of_objects(&toks)
-    {
+    if let Some(places) = places_of_objects(&toks) {
         for at in places {
             let (Some(first), Some(last)) = (spans.get(at.start), spans.get(at.end - 1)) else { continue };
             let span = first.start..last.end;
-            if let Some(own) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view || comment) {
+            if let Some(own) = meant_by(temps, &sql[span.clone()]).filter(|t| t.on_commit != OnCommit::Transition) {
                 edits.push((span, crate::core::rql::views::quote_ident(&own.real)));
             }
         }
@@ -1008,12 +1036,14 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
         if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await {
             log::warn!("temporary table {} could not be dropped: {e}", t.name);
         }
+        crate::core::rql::own_temporaries::delete_rows(database, &t.real).await;
     }
 }
 
 /// Every one of the session's temporary tables, dropped: at its end, and for
 /// `DISCARD TEMP` and `DISCARD ALL`.
 pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState) {
+    super::temp_sequences::forget(database, state.temp_session);
     if let Some(hold) = state.temp_views.take() {
         hold.clear();
         state.temp_views_seen = None;
@@ -1093,8 +1123,7 @@ mod tests {
             assert_eq!(of(sql), Some(Ok(expected.to_string())), "{sql}");
         }
         assert_eq!(of("CREATE UNLOGGED TABLE pg_temp.t (a INT)"), Some(Err("42P16")));
-        assert_eq!(of("CREATE SEQUENCE pg_temp.s"), Some(Err("0A000")));
-        for sql in ["CREATE OR REPLACE VIEW pg_temp.v AS SELECT 1", "CREATE TABLE pg_temp (a INT)", "CREATE TABLE t (a text DEFAULT 'pg_temp.t')", "SELECT 1 FROM pg_temp.t"] {
+        for sql in ["CREATE SEQUENCE pg_temp.s", "CREATE OR REPLACE VIEW pg_temp.v AS SELECT 1", "CREATE TABLE pg_temp (a INT)", "CREATE TABLE t (a text DEFAULT 'pg_temp.t')", "SELECT 1 FROM pg_temp.t"] {
             assert_eq!(of(sql), None, "{sql}");
         }
     }

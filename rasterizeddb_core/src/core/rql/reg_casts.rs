@@ -2232,8 +2232,11 @@ async fn relation_oid(
 /// the catalogues list it to the session: its real name's, which is what a
 /// result's columns name their table by.
 fn temporary_oid(database: &Database, own: &[(String, String)], name: &str) -> Option<i64> {
-    use crate::core::rql::{catalog_model, own_temporaries};
-    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && (database.has_table(real) || database.views.temporary.holds(real))) {
+    use crate::core::rql::{catalog_model, own_temporaries, sequence_catalog};
+    let there = |real: &str| {
+        database.has_table(real) || database.views.temporary.holds(real) || sequence_catalog::temporary_def(database, real).is_some()
+    };
+    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && there(real)) {
         return Some(catalog_model::oid_of(real));
     }
     own.iter().find_map(|(n, real)| {

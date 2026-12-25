@@ -1404,7 +1404,9 @@ pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxI
     if database.views.temporary.any() {
         database.views.temporary.delete_rights(database, filter, tx)?;
         let of_one = filter.strip_prefix("relation = '").and_then(|f| f.split('\'').next());
-        if of_one.is_some_and(crate::core::rql::views::is_temporary) {
+        if of_one.is_some_and(|name| {
+            crate::core::rql::views::is_temporary(name) && !crate::core::rql::own_temporaries::has_rows(database.id, name)
+        }) {
             return Ok(());
         }
     }

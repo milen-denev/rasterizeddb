@@ -753,13 +753,17 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
     if !referencing.is_empty() {
         referencing.insert_str(0, " REFERENCING");
     }
+    let (schema, table) = match crate::core::rql::temp_views::shown_name(&t.table) {
+        Some(shown) => ("pg_temp.", shown),
+        None => ("public.", t.table.as_str()),
+    };
     format!(
         "CREATE TRIGGER {} {} {} ON {}{}{referencing} FOR EACH {}{} {}",
         quote_ident(&t.name),
         timing_word(t),
         events.join(" OR "),
-        if pretty { "" } else { "public." },
-        quote_ident(&t.table),
+        if pretty { "" } else { schema },
+        quote_ident(table),
         if t.row_level { "ROW" } else { "STATEMENT" },
         if t.when.is_empty() { String::new() } else { format!(" WHEN (({}))", t.when) },
         trigger_action(t, qualified)
