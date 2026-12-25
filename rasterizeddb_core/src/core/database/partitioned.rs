@@ -740,7 +740,7 @@ impl Database {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
         }
         if self.has_table(name) || self.is_partitioned(name) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Table already exists"));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("relation \"{name}\" already exists")));
         }
         // A reload, MOVE or plain DROP takes the table out of `tables` and
         // may put it (or its row) back, without a claim. On disk its files

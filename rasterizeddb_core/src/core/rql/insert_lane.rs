@@ -14,6 +14,11 @@
 //! A piece with a row that is refused, or that may clash with another, is not
 //! written here: its statement is, and says why.
 //!
+//! What a table does ask more of (a foreign key, a generated column), or a
+//! statement (`RETURNING`, `DO NOTHING`, a hash partitioned table), goes by
+//! the `VALUES`, whose rows are made one by one and stored together too
+//! (`executor::insert_together`).
+//!
 //! Off with `RDB_INSERT_LANE=0`.
 
 use std::borrow::Cow;
@@ -39,7 +44,7 @@ use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::core::value_codec;
 
 /// So many pieces in a row that were not written here, and none is tried.
-const GIVE_UP: u32 = 2;
+pub(crate) const GIVE_UP: u32 = 2;
 
 /// 0 not yet read from the environment, 1 on, 2 off.
 static ON: AtomicU8 = AtomicU8::new(0);
@@ -47,7 +52,21 @@ static ON: AtomicU8 = AtomicU8::new(0);
 /// The rows written here, over the process.
 pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
-fn enabled() -> bool {
+/// The rows of `VALUES` lists stored together (`executor::insert_together`),
+/// by database: a test's proof that they were, and how many, while others run.
+#[cfg(test)]
+pub(crate) static TOGETHER: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn note_together(database: u64, rows: u64) {
+    *TOGETHER.lock().unwrap().entry(database).or_insert(0) += rows;
+}
+
+#[cfg(not(test))]
+pub(crate) fn note_together(_: u64, _: u64) {}
+
+pub(crate) fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         0 => {
             let on = std::env::var("RDB_INSERT_LANE").map_or(true, |v| v != "0");
@@ -198,19 +217,29 @@ fn columns_of(query: String, schema: &TableSchema, width: usize) -> Option<Vec<T
 /// Whether a statement adds nothing to a row of `schema` but what its default
 /// is, and asks nothing about it but its `CHECK`s and its unique keys.
 fn plain(schema: &TableSchema) -> bool {
+    schema.foreign_keys.is_empty() && !(parted(schema) && numbered(schema)) && schema.generated.is_empty() && holds_batches(schema)
+}
+
+/// Whether two rows of a batch that are alike in a key of `schema` may clash
+/// there and not in the statement.
+pub(crate) fn parted(schema: &TableSchema) -> bool {
+    schema.unique_keys.iter().any(|k| !k.is_deleted && (k.predicate.is_some() || k.deferral.deferrable()))
+}
+
+/// Whether a row of `schema` draws a number: one drawn for a batch that
+/// clashes would be lost.
+pub(crate) fn numbered(schema: &TableSchema) -> bool {
+    schema.defaults.iter().any(|d| !d.is_deleted && contains_ignore_ascii_case(&d.expression, b"nextval"))
+}
+
+/// Whether the rows of `schema` can be stored many at once, and are made
+/// without a query.
+pub(crate) fn holds_batches(schema: &TableSchema) -> bool {
     // Rows whose keys cannot be told apart by a hash all clash in a batch.
     let keyed = |f: &SchemaField| {
         f.is_unique || schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&f.name)))
     };
-    // Two rows of a batch that are alike in such a key clash there, and none
-    // may in the statement: the numbers drawn for the batch would be lost.
-    let parted = schema.unique_keys.iter().any(|k| !k.is_deleted && (k.predicate.is_some() || k.deferral.deferrable()));
-    let numbered =
-        || schema.defaults.iter().any(|d| !d.is_deleted && contains_ignore_ascii_case(&d.expression, b"nextval"));
-    schema.foreign_keys.is_empty()
-        && !(parted && numbered())
-        && schema.json_columns.is_empty()
-        && schema.generated.is_empty()
+    schema.json_columns.is_empty()
         && !schema.special.is_column_only()
         // An exclusion's rows are nearly all of one key to a batch.
         && !schema.unique_keys.iter().any(|k| !k.is_deleted && k.exclusion.is_some())
@@ -243,6 +272,43 @@ async fn append(_: &Table<DbStorageProvider>, _: Vec<RowWrite>, _: TxId) -> Resu
     Ok(false)
 }
 
+/// [`append`] of rows of which each was routed to `table`: what is not
+/// written is given back, as far as it was kept.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+pub(crate) async fn append_routed(table: &Table<DbStorageProvider>, rows: Vec<RowWrite>, tx: TxId) -> Result<(), Vec<RowWrite>> {
+    use crate::core::row::table::load::Appended;
+    if !table.takes_routed_batches() {
+        return Err(rows);
+    }
+    let Ok(packed) = table.pack(rows) else { return Err(Vec::new()) };
+    // (An error left nothing written too, and the row alone meets it again.)
+    match table.append_packed(&packed, tx).await {
+        Ok(Appended::Written) => Ok(()),
+        _ => Err(packed.into_rows()),
+    }
+}
+
+#[cfg(not(all(feature = "columnar", not(feature = "enable_long_row"))))]
+pub(crate) async fn append_routed(_: &Table<DbStorageProvider>, rows: Vec<RowWrite>, _: TxId) -> Result<(), Vec<RowWrite>> {
+    Err(rows)
+}
+
+/// Whether what is written under `tx` is told to nobody as statements.
+pub(crate) fn stores_rows_only(database: &Database, tx: TxId) -> bool {
+    // A node that replicates statements sends the text of each.
+    if database.replication.is_active() || executor::applied_here(database, tx) {
+        return false;
+    }
+    // What such a statement wrote is taken from the capture again.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active()
+        && (crate::core::shard::certified::is_uncaptured() || crate::replication::Replication::is_local_only())
+    {
+        return false;
+    }
+    true
+}
+
 impl Lane {
     /// The lane for rows of `width` values each into the table and columns
     /// `head` names (`INSERT INTO t (…)`), of which the statement has written
@@ -256,15 +322,7 @@ impl Lane {
         tx: TxId,
     ) -> Pin<Box<dyn Future<Output = Option<Lane>> + Send + 'a>> {
         Box::pin(async move {
-            // A node that replicates statements sends the text of each.
-            if !enabled() || width == 0 || database.replication.is_active() || executor::applied_here(database, tx) {
-                return None;
-            }
-            // What such a statement wrote is taken from the capture again.
-            #[cfg(feature = "sharding_raft")]
-            if crate::core::shard::capture::active()
-                && (crate::core::shard::certified::is_uncaptured() || crate::replication::Replication::is_local_only())
-            {
+            if !enabled() || width == 0 || !stores_rows_only(database, tx) {
                 return None;
             }
             let (name, query) = target_of(head, width)?;

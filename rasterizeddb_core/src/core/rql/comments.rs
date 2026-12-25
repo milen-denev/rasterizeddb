@@ -497,6 +497,11 @@ fn type_key(name: &str) -> String {
 /// argument may be written with its mode and name (`IN x integer`), of which
 /// the type is the last part that reads as one.
 fn same_arguments(written: &[String], types: &[String]) -> bool {
+    // (Nor are `OUT` ones part of a function's name.)
+    let written: Vec<&String> = match written.len() == types.len() {
+        true => written.iter().collect(),
+        false => written.iter().filter(|w| !crate::core::sql_scan::starts_with_keyword(w, "OUT")).collect(),
+    };
     written.len() == types.len()
         && written.iter().zip(types).all(|(w, t)| {
             let wanted = type_key(t);

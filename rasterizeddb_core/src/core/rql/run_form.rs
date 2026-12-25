@@ -26,7 +26,7 @@ pub(crate) fn statements(body: &str) -> Vec<String> {
 
 /// Whether `text` is a query that writes nothing itself: what may stand in
 /// another statement.
-fn is_query(text: &str) -> bool {
+pub(crate) fn is_query(text: &str) -> bool {
     let text = after_leading_comments(text).trim_start();
     if starts_with_keyword(text, "WITH") {
         let (toks, _) = crate::core::rql::lock_set::tokens_spanned(text);
@@ -58,14 +58,17 @@ pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
     if routine.language != "sql" || routine.kind != RoutineKind::Function || routine.return_type.eq_ignore_ascii_case("void") {
         return None;
     }
-    if statements(&routine.body).last().is_some_and(|last| gives_rows(last)) {
-        return None;
+    if let Some(last) = statements(&routine.body).last().filter(|last| gives_rows(last)) {
+        // One value may be the whole row.
+        let given = crate::core::rql::call_scope::output_columns(last, &|_: &str| None).map(|own| own.len()).filter(|given| *given != 1)?;
+        let outputs = routine.out_columns().len();
+        return (outputs > 1 && given != outputs).then(|| ("42P13", "return type mismatch in function declared to return record".to_string()));
     }
     Some((
         "42P13",
         format!(
             "return type mismatch in function declared to return {}: its final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING",
-            routine.return_type
+            routine.returns()
         ),
     ))
 }
@@ -124,7 +127,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     let void = routine.return_type.eq_ignore_ascii_case("void");
     let last = if void { None } else { texts.pop() };
     let mut body = String::new();
-    let row = routine.return_type == "record" || routine.returns_a_table_row(database);
+    let row = routine.returns() == "record" || routine.returns_a_table_row(database);
     if last.is_some() && !routine.returns_set {
         let ty = if row { "record" } else { routine.return_type.as_str() };
         body.push_str(&format!("DECLARE __rdb_value {ty}; "));
@@ -143,7 +146,21 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     }
     body.push_str("END");
     let arg_names = vec![String::new(); routine.arg_types.len()];
-    Ok(Some(Routine { body, arg_names, language: "plpgsql".to_string(), ..routine.clone() }))
+    // The outputs are what the last statement gives, and no variables.
+    let output = |mode: char| if matches!(mode, 'o' | 'b') { 'r' } else { mode };
+    let declared = routine.declared.iter().map(|p| functions::Declared { mode: output(p.mode), ..p.clone() }).collect();
+    Ok(Some(Routine { body, arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
+}
+
+/// The PL/pgSQL body that runs `routine` for the rows of a statement that
+/// calls it; `None` where its call is put in.
+pub(super) async fn for_rows(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
+    if let Some(run) = of(database, routine, tx).await? {
+        return Ok(Some(run));
+    }
+    let runs = routine.language == "plpgsql"
+        && (functions::body_of(routine).is_err() || calls_one_that_is_run(database, routine, tx).await?);
+    Ok(runs.then(|| routine.clone()))
 }
 
 /// Whether `routine`, whose `search_path` has the permanent relations first,
@@ -156,8 +173,12 @@ fn calls_past_temporaries(database: &Database, routine: &Routine) -> bool {
         && !functions::called_routines(database, &routine.body).is_empty()
 }
 
-/// Whether what `routine` calls, however deep, has one that cannot be put in.
+/// Whether what `routine` calls, however deep, has one that cannot be put in,
+/// or is itself.
 async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<bool, Refusal> {
+    if functions::calls_itself(routine) {
+        return Ok(true);
+    }
     let mut read = vec![routine.name.clone()];
     let mut bodies = vec![routine.body.clone()];
     while let Some(body) = bodies.pop() {
@@ -173,7 +194,8 @@ async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: 
                 if called.kind != RoutineKind::Function || called.language == crate::core::js::LANGUAGE || called.return_type == "trigger" {
                     continue;
                 }
-                if functions::body_of(&called).is_err() || called.runs_under_settings() {
+                let around = functions::calls_function(&called.body, &routine.name, &|args| routine.takes(args));
+                if around || functions::calls_itself(&called) || functions::body_of(&called).is_err() || called.runs_under_settings() {
                     return Ok(true);
                 }
                 bodies.push(called.body);

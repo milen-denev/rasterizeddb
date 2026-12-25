@@ -120,6 +120,11 @@ pub enum AlterAction {
     SetAccessMethod {
         kind: crate::core::row::schema::SpecialTable,
     },
+    /// `REPLICA IDENTITY …` (`rql::replica_identity`): what the change stream
+    /// names an old row by.
+    ReplicaIdentity {
+        to: crate::core::rql::replica_identity::Wanted,
+    },
     /// `RECOMPRESS`: every row rewritten under the table's compression as it
     /// stands now, with dictionaries trained from the values the table holds
     /// (`core::compression::train`).
@@ -256,6 +261,7 @@ impl AlterAction {
             AlterAction::RenameIndex { .. } => "RENAME INDEX",
             AlterAction::SetRowCompression { .. } => "SET COMPRESSION",
             AlterAction::SetAccessMethod { .. } => "SET ACCESS METHOD",
+            AlterAction::ReplicaIdentity { .. } => "REPLICA IDENTITY",
             AlterAction::Recompress => "RECOMPRESS",
             AlterAction::InlineJson => "SET JSON STORAGE",
             AlterAction::NoOp { .. } => "NO-OP",
@@ -1036,14 +1042,8 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
         "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {
-            let how = rest_upper[2..].join(" ");
-            if how != "DEFAULT" {
-                return Err(format!(
-                    "0A000: ALTER TABLE ... REPLICA IDENTITY {how} is not supported: a changed row is named by its primary key, and by \
-                     all its columns in a table without one"
-                ));
-            }
-            AlterAction::NoOp { reason: "the replica identity every table has" }
+            let to = crate::core::rql::replica_identity::parse(&rest[2..]).map_err(|at| near(rest.get(2 + at)))?;
+            AlterAction::ReplicaIdentity { to }
         }
         other @ ("OF" | "NOT" | "IN" | "ATTACH" | "DETACH" | "SPLIT" | "MERGE" | "FORCE" | "RECOMPRESS" | "EXPORT" | "IMPORT") => {
             return Err(format!("ALTER TABLE ... {} is not supported yet", other));
@@ -1531,6 +1531,63 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<
     }
     let rest = (!others.is_empty()).then(|| format!("{head} {}", others.join(", ")));
     Some((table, rest, constraints))
+}
+
+/// What is written behind the columns of a `CREATE [UNIQUE] INDEX` and is
+/// none of its clauses, or is not where that clause goes (`(a) DEFERRABLE`).
+/// What reads the statement looks for the clauses it knows and passes over
+/// the rest, so an index was made that is not the one asked for.
+pub fn misplaced_in_index(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "CREATE") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let open = |i: usize| matches!(toks.get(i), Some(Tok::Punct('(')));
+    // Behind the group that opens at `i`.
+    let behind = |i: usize| {
+        let mut depth = 0usize;
+        (i..toks.len()).find_map(|k| {
+            match &toks[k] {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(k + 1)
+        })
+    };
+    if !(kw(1, "INDEX") || (kw(1, "UNIQUE") && kw(2, "INDEX"))) {
+        return None;
+    }
+    let on = (2..toks.len()).find(|&i| kw(i, "ON"))?;
+    let columns = (on..toks.len()).find(|&i| open(i))?;
+    // A conversion to a partitioned table, which reads its own words.
+    if kw(columns - 1, "PARTITION") {
+        return None;
+    }
+    let mut i = behind(columns)?;
+    if kw(i, "INCLUDE") && open(i + 1) {
+        i = behind(i + 1)?;
+    }
+    if kw(i, "NULLS") {
+        i += match (kw(i + 1, "DISTINCT"), kw(i + 1, "NOT") && kw(i + 2, "DISTINCT")) {
+            (true, _) => 2,
+            (_, true) => 3,
+            _ => 0,
+        };
+    }
+    if kw(i, "WITH") && open(i + 1) {
+        i = behind(i + 1)?;
+    }
+    if kw(i, "TABLESPACE") && matches!(toks.get(i + 1), Some(Tok::Word { .. })) {
+        i += 2;
+    }
+    if kw(i, "WHERE") || matches!(toks.get(i), Some(Tok::Punct(';'))) {
+        return None;
+    }
+    let word = sql.get(spans.get(i)?.clone())?;
+    Some(format!("syntax error at or near \"{word}\""))
 }
 
 /// `None` when the statement is not one.
@@ -2516,6 +2573,31 @@ mod tests {
                 .unwrap()
                 .contains("IF NOT EXISTS")
         );
+    }
+
+    /// Breaks when an index is made with words behind its columns that say
+    /// nothing of an index.
+    #[test]
+    fn what_is_behind_an_index_is_its_clauses() {
+        for (behind, word) in [
+            ("", None),
+            (";", None),
+            (" include (b) nulls not distinct with (fillfactor = 70) tablespace pg_default where a > 0", None),
+            (" NULLS DISTINCT /* x */ WHERE (a > 0) IS TRUE", None),
+            (" deferrable", Some("deferrable")),
+            (" nulls first", Some("nulls")),
+            (" with (fillfactor = 70) include (b)", Some("include")),
+            (" (b)", Some("(")),
+            (" \"x\"", Some("\"x\"")),
+        ] {
+            for head in ["CREATE UNIQUE INDEX i ON t (a, lower(b))", "create index concurrently on only s.t using btree (a)"] {
+                let said = word.map(|w| format!("syntax error at or near \"{w}\""));
+                assert_eq!(misplaced_in_index(&format!("{head}{behind}")), said, "{head}{behind}");
+            }
+        }
+        for other in ["CREATE INDEX p ON t USING partition (a) WITH (partitions = 4)", "CREATE TABLE t (a int) x", "DROP INDEX i"] {
+            assert_eq!(misplaced_in_index(other), None, "{other}");
+        }
     }
 
     #[test]

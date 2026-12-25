@@ -593,6 +593,130 @@ fn qualifiers<'a>(toks: &[Tok<'a>], range: std::ops::Range<usize>) -> Option<Vec
     Some(found)
 }
 
+/// The first aggregate or window call of `sql` that stands where PostgreSQL
+/// takes none (`WHERE count(*) > 1`, `sum(max(a))`): its byte, and the refusal.
+/// Asked once a statement has failed, as each reader words it its own way.
+pub(crate) fn misplaced(sql: &str, columns_of: ColumnsOf<'_>) -> Option<(usize, Refusal)> {
+    let read = Read::of(sql);
+    (0..read.toks.len()).find_map(|i| read.misplaced_call(i, columns_of).map(|refusal| (read.spans[i].start, refusal)))
+}
+
+impl Read<'_> {
+    /// Whether `toks[i]` names a call of an aggregate or a window function,
+    /// and then whether `OVER` follows it.
+    fn folds(&self, i: usize) -> Option<bool> {
+        let toks = &self.toks;
+        let Some(Tok::Word { text: name, quoted: false }) = toks.get(i) else { return None };
+        let qualified = i.checked_sub(1).is_some_and(|p| toks[p] == Tok::Punct('.'))
+            && i.checked_sub(2).is_none_or(|q| !is_kw(&toks[q], "pg_catalog"));
+        let aggregate = AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a));
+        let window = super::declared_text::WINDOW.iter().any(|w| name.eq_ignore_ascii_case(w));
+        if qualified || !(aggregate || window) || toks.get(i + 1) != Some(&Tok::Punct('(')) {
+            return None;
+        }
+        let mut end = past_parens(toks, i + 1);
+        let is = |at: usize, word: &str| toks.get(at).is_some_and(|t| is_kw(t, word));
+        loop {
+            end = match () {
+                _ if is(end, "WITHIN") && is(end + 1, "GROUP") => past_parens(toks, end + 2),
+                _ if is(end, "FILTER") => past_parens(toks, end + 1),
+                _ if (is(end, "IGNORE") || is(end, "RESPECT")) && is(end + 1, "NULLS") => end + 2,
+                _ => break,
+            };
+        }
+        let over = is(end, "OVER");
+        (aggregate || over).then_some(over)
+    }
+
+    fn misplaced_call(&self, i: usize, columns_of: ColumnsOf<'_>) -> Option<Refusal> {
+        let toks = &self.toks;
+        let over = self.folds(i)?;
+        let refuse = |clause: &str| {
+            Some(match over {
+                true => ("42P20", format!("window functions are not allowed in {clause}")),
+                false => ("42803", format!("aggregate functions are not allowed in {clause}")),
+            })
+        };
+        let query = query_around(toks, i);
+        // One of an outer query's columns is that query's, and may stand there.
+        if query.start > 0 && !over {
+            let own = |name: &str| {
+                super::lock_set::relation_references(self.text(&query))
+                    .iter()
+                    .any(|r| columns_of(&r.name).is_none_or(|columns| columns.iter().any(|c| c.eq_ignore_ascii_case(name))))
+            };
+            let inside = i + 2..past_parens(toks, i + 1).saturating_sub(1);
+            let of_another = match qualifiers(toks, inside.clone()) {
+                Some(of) => !of.is_empty() && !of.iter().any(|q| self.binds(&query, q)),
+                None => !inside.clone().any(|t| matches!(&toks[t], Tok::Word { text, .. } if own(text))),
+            };
+            if of_another {
+                return None;
+            }
+        }
+        let is = |at: Option<usize>, word: &str| at.and_then(|at| toks.get(at)).is_some_and(|t| is_kw(t, word));
+        let before = |at: usize, word: &str| is(at.checked_sub(1), word);
+        // The parentheses around it in its own query, the innermost last.
+        let mut open: Vec<usize> = Vec::new();
+        for at in query.start..i {
+            match toks[at] {
+                Tok::Punct('(') => open.push(at),
+                Tok::Punct(')') => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+        let joins = |t: usize| is_kw(&toks[t], "ON") && !before(t, "DISTINCT") && !is(Some(t + 1), "CONFLICT");
+        for &at in open.iter().rev() {
+            if find_at_depth(toks, at + 1..i, joins).is_some() {
+                return refuse("JOIN conditions");
+            }
+            if before(at, "FILTER") {
+                return refuse("FILTER");
+            }
+            if before(at, "OVER") && over {
+                return refuse("window definitions");
+            }
+            let within = before(at, "GROUP") && at.checked_sub(2).is_some_and(|p| is_kw(&toks[p], "WITHIN"));
+            match at.checked_sub(1).and_then(|p| self.folds(p)) {
+                Some(false) if over => {
+                    return Some(("42803", "aggregate function calls cannot contain window function calls".to_string()));
+                }
+                Some(true) if over => return Some(("42P20", "window function calls cannot be nested".to_string())),
+                Some(false) => return Some(("42803", "aggregate function calls cannot be nested".to_string())),
+                _ if within && !over => return Some(("42803", "aggregate function calls cannot be nested".to_string())),
+                _ => {}
+            }
+        }
+        const CLAUSES: &[&str] =
+            &["SELECT", "FROM", "ON", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "SET", "VALUES", "RETURNING"];
+        let clause = |t: usize| {
+            CLAUSES.iter().find(|w| is_kw(&toks[t], w)).copied().filter(|w| match *w {
+                "ON" => joins(t),
+                "FROM" => !before(t, "DISTINCT"),
+                "GROUP" => !before(t, "WITHIN"),
+                _ => t.checked_sub(1).is_none_or(|p| toks[p] != Tok::Punct('.')),
+            })
+        };
+        let (mut last, mut from) = ("", query.start);
+        while let Some(at) = find_at_depth(toks, from..i, |t| clause(t).is_some()) {
+            last = clause(at).unwrap_or("");
+            from = at + 1;
+        }
+        match last {
+            "WHERE" | "RETURNING" | "VALUES" | "LIMIT" | "OFFSET" => refuse(last),
+            "FETCH" => refuse("LIMIT"),
+            "GROUP" => refuse("GROUP BY"),
+            "ON" => refuse("JOIN conditions"),
+            "SET" => refuse("UPDATE"),
+            "FROM" => refuse("functions in FROM"),
+            "HAVING" if over => refuse("HAVING"),
+            _ => None,
+        }
+    }
+}
+
 /// [`rewrite`] over `database`'s tables, those of a session's own among them
 /// by the names `real` gives.
 pub(crate) fn rewrite_in(
@@ -641,6 +765,49 @@ mod tests {
         ] {
             assert_eq!(written(sql).unwrap().as_deref(), Some(over), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_call_is_refused_by_the_clause_it_stands_in() {
+        let columns = |name: &str| match name {
+            "t" => Some(vec!["id".to_string(), "n".to_string()]),
+            "u" => Some(vec!["k".to_string(), "total".to_string()]),
+            _ => None,
+        };
+        let aggregate = |clause: &str| Some(("42803", format!("aggregate functions are not allowed in {clause}")));
+        let window = |clause: &str| Some(("42P20", format!("window functions are not allowed in {clause}")));
+        let nested = Some(("42803", "aggregate function calls cannot be nested".to_string()));
+        for (sql, said) in [
+            ("SELECT id FROM t WHERE id = 1 AND count(*) > 1", aggregate("WHERE")),
+            ("SELECT id FROM t WHERE id IN (sum(n))", aggregate("WHERE")),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE max(k) = 1)", aggregate("WHERE")),
+            ("SELECT id FROM t WHERE percentile_cont(0.5) WITHIN GROUP (ORDER BY n) > 1", aggregate("WHERE")),
+            ("SELECT id FROM t GROUP BY id, sum(n)", aggregate("GROUP BY")),
+            ("SELECT t.id FROM t JOIN u ON max(u.k) = t.id", aggregate("JOIN conditions")),
+            ("SELECT t.id FROM (t JOIN u ON max(u.k) = t.id)", aggregate("JOIN conditions")),
+            ("SELECT id FROM t, generate_series(1, max(n)) g", aggregate("functions in FROM")),
+            ("SELECT id FROM t LIMIT max(id)", aggregate("LIMIT")),
+            ("SELECT sum(id) FILTER (WHERE max(n) > 1) FROM t", aggregate("FILTER")),
+            ("UPDATE t SET n = max(id)", aggregate("UPDATE")),
+            ("INSERT INTO t VALUES (max(1), 2)", aggregate("VALUES")),
+            ("DELETE FROM t RETURNING count(*)", aggregate("RETURNING")),
+            ("SELECT id FROM t WHERE sum(id) OVER () > 1", window("WHERE")),
+            ("SELECT id FROM t GROUP BY id HAVING row_number() OVER () = 1", window("HAVING")),
+            ("SELECT rank() OVER (ORDER BY rank() OVER ()) FROM t", window("window definitions")),
+            ("SELECT sum(count(*)) FROM t", nested.clone()),
+            ("SELECT id FROM t GROUP BY id HAVING max(sum(n) + 1) > 1", nested),
+            // Each of these may stand where it does.
+            ("SELECT sum(count(*)) OVER (ORDER BY max(n)) FROM t GROUP BY id", None),
+            ("SELECT id FROM t WHERE id = (SELECT max(k) FROM u)", None),
+            ("SELECT n FROM t GROUP BY n HAVING EXISTS (SELECT 1 FROM u WHERE k = max(t.id))", None),
+            ("SELECT n FROM t GROUP BY n HAVING EXISTS (SELECT 1 FROM u WHERE k = max(id))", None),
+            ("SELECT a.count(1), \"max\"(n) FROM t WHERE max > 1", None),
+            ("SELECT DISTINCT ON (max(n)) id FROM t GROUP BY id ORDER BY max(n), sum(id)", None),
+            ("SELECT n IS DISTINCT FROM max(id) FROM t GROUP BY n", None),
+        ] {
+            assert_eq!(misplaced(sql, &columns).map(|(_, refusal)| refusal), said, "{sql}");
+        }
+        assert_eq!(misplaced("SELECT id FROM t WHERE sum(n) > 1", &columns).map(|(at, _)| at), Some(23));
     }
 
     #[test]

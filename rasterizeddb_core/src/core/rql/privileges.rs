@@ -310,7 +310,8 @@ pub fn not_taken(p: &str, what: &str) -> (&'static str, String) {
 
 /// Gives what was granted on `relation` to its new owner, as PostgreSQL does
 /// after `OWNER TO`: what the old one granted, the new one now has, and what
-/// either held besides is in the new owner's own.
+/// either held besides is in the new owner's own. (Its rows stay, as the new
+/// owner's: rights written out are listed, `catalog_model::aclitems`.)
 pub async fn follow_owner(
     database: &Arc<Database>,
     rows: &[AclRow],
@@ -341,6 +342,10 @@ pub async fn follow_owner(
                 crate::auth::quote(&given_up(&r.privilege))
             );
             delete_where(database, &marker, tx).await?;
+            if !r.privilege.contains(':') {
+                let own = AclRow { grantee: owner.to_string(), grantor: owner.to_string(), grantable: false, ..r.clone() };
+                put(database, &own, tx).await?;
+            }
         } else if r.grantor != owner && (Some(r.grantor.as_str()) == old || !holds(&r.grantor, &r.privilege)) {
             put(database, &AclRow { grantor: owner.to_string(), ..r.clone() }, tx).await?;
         }
@@ -1404,7 +1409,9 @@ pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxI
     if database.views.temporary.any() {
         database.views.temporary.delete_rights(database, filter, tx)?;
         let of_one = filter.strip_prefix("relation = '").and_then(|f| f.split('\'').next());
-        if of_one.is_some_and(crate::core::rql::views::is_temporary) {
+        if of_one.is_some_and(|name| {
+            crate::core::rql::views::is_temporary(name) && !crate::core::rql::own_temporaries::has_rows(database.id, name)
+        }) {
             return Ok(());
         }
     }

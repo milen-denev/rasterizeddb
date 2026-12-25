@@ -163,15 +163,86 @@ pub enum FrameBound {
     Preceding(u64),
     CurrentRow,
     Following(u64),
-    /// `INTERVAL '7 days' PRECEDING`, of a `RANGE` over dates or timestamps.
+    /// `INTERVAL '7 days' PRECEDING`, of a `RANGE` over dates, timestamps,
+    /// times or intervals.
     PrecedingBy(Interval),
     FollowingBy(Interval),
+    /// `1.5 PRECEDING`, of a `RANGE` over a `numeric` or a float.
+    PrecedingPart(Part),
+    FollowingPart(Part),
     UnboundedFollowing,
+}
+
+/// A frame's offset that is no whole number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// A `numeric`: units of `10^-scale`.
+    Exact { units: i128, scale: u32 },
+    /// The bits of a `float8`.
+    Float(u64),
+}
+
+impl Part {
+    fn as_f64(self) -> f64 {
+        match self {
+            // (Through its text, which rounds once.)
+            Part::Exact { units, scale } => format!("{units}e-{scale}").parse().unwrap_or(f64::NAN),
+            Part::Float(bits) => f64::from_bits(bits),
+        }
+    }
+
+    /// The rows it counts in a `ROWS` or `GROUPS` frame, whose offset is a
+    /// `bigint`: a numeric's half goes up, a float's to the even one.
+    fn rows(self) -> Result<u64, String> {
+        let n = match self {
+            Part::Exact { units, scale } => {
+                let one = 10i128.checked_pow(scale).unwrap_or(i128::MAX);
+                units / one + i128::from(units % one >= one - units % one)
+            }
+            Part::Float(bits) => f64::from_bits(bits).round_ties_even() as i128,
+        };
+        i64::try_from(n).map(|n| n as u64).map_err(|_| "bigint out of range".to_string())
+    }
 }
 
 impl FrameBound {
     fn is_number(&self) -> bool {
-        matches!(self, FrameBound::Preceding(_) | FrameBound::Following(_))
+        matches!(self, FrameBound::Preceding(_) | FrameBound::Following(_)) || self.part().is_some()
+    }
+
+    fn part(&self) -> Option<Part> {
+        match self {
+            FrameBound::PrecedingPart(part) | FrameBound::FollowingPart(part) => Some(*part),
+            _ => None,
+        }
+    }
+
+    /// The digits after its point.
+    fn scale(&self) -> u32 {
+        match self.part() {
+            Some(Part::Exact { scale, .. }) => scale,
+            _ => 0,
+        }
+    }
+
+    /// The bound as `ROWS` and `GROUPS` read it.
+    fn in_rows(self) -> Result<FrameBound, String> {
+        Ok(match self {
+            FrameBound::PrecedingPart(part) => FrameBound::Preceding(part.rows()?),
+            FrameBound::FollowingPart(part) => FrameBound::Following(part.rows()?),
+            whole => whole,
+        })
+    }
+
+    /// The type of its offset, as PostgreSQL names it.
+    fn offset_type(&self) -> &'static str {
+        match self {
+            FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) => "interval",
+            FrameBound::PrecedingPart(Part::Exact { .. }) | FrameBound::FollowingPart(Part::Exact { .. }) => "numeric",
+            FrameBound::PrecedingPart(Part::Float(_)) | FrameBound::FollowingPart(Part::Float(_)) => "double precision",
+            FrameBound::Preceding(n) | FrameBound::Following(n) if i32::try_from(*n).is_err() => "bigint",
+            _ => "integer",
+        }
     }
 
     fn is_interval(&self) -> bool {
@@ -935,7 +1006,7 @@ fn build(
     let frame = match frame_at {
         None => Frame::default_for(!order_by.is_empty()),
         Some(_) if first.is_some() => Frame::default_for(!order_by.is_empty()),
-        Some(at) => parse_frame(&body[at..])?,
+        Some(at) => parse_frame(&body[at..], order_by.first().map(|(f, _, _)| &f.db_type))?,
     };
     // PostgreSQL's refusals of a frame its ORDER BY cannot carry (42P20).
     if frame.mode == FrameMode::Groups && order_by.is_empty() {
@@ -948,15 +1019,26 @@ fn build(
         return Err("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string());
     }
     for bound in [frame.start, frame.end] {
-        // An interval moves a date or a timestamp, a number any other key.
+        // An interval moves a date, a timestamp, a time or another interval, a
+        // number any other key.
         let key = order_by.first().map(|(f, _, _)| f).filter(|_| frame.mode == FrameMode::Range);
-        let dated = key.is_some_and(|f| matches!(f.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP));
-        if let Some(key) = key.filter(|_| bound.is_number() && dated || bound.is_interval() && !dated) {
-            return Err(format!(
-                "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {}",
-                crate::core::value_codec::pg_input_type_name(&key.db_type),
-                if bound.is_interval() { "interval" } else { "integer" }
-            ));
+        if let Some(key) = key.filter(|key| bound.is_offset() && !moved_by(&key.db_type, bound)) {
+            let of = key_type_name(key);
+            return Err(match offset_family(&key.db_type) {
+                None => format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {of}"),
+                Some(_) => format!(
+                    "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {of} and offset type {} \
+                     (HINT: Cast the offset value to an appropriate type.)",
+                    bound.offset_type()
+                ),
+            });
+        }
+        // (`1 day -1 hour`: of a time of day the hour alone moves it.)
+        if let FrameBound::PrecedingBy(span) | FrameBound::FollowingBy(span) = bound
+            && span.micros < 0
+            && key.is_some_and(|f| f.db_type == DbType::TIME)
+        {
+            return Err("22013: invalid preceding or following size in window function".to_string());
         }
         if bound.is_interval() && frame.mode != FrameMode::Range {
             let mode = if frame.mode == FrameMode::Rows { "ROWS" } else { "GROUPS" };
@@ -982,6 +1064,41 @@ fn build(
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
     })
+}
+
+/// The type of a window's key as PostgreSQL names it.
+fn key_type_name(key: &SchemaField) -> String {
+    use crate::core::rql::set_ops::type_display;
+    match key.db_type {
+        DbType::DATETIME if key.without_time_zone => type_display(&DbType::TIMESTAMP),
+        ref ty => type_display(ty),
+    }
+}
+
+/// What moves a key of the type `key` in a `RANGE` frame: whole numbers (1),
+/// numbers (2), any number (3) or an interval (4). `None` for a type that
+/// nothing moves.
+fn offset_family(key: &DbType) -> Option<u8> {
+    use DbType::*;
+    Some(match key {
+        I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 | I128 => 1,
+        DECIMAL => 2,
+        F32 | F64 => 3,
+        DATE | DATETIME | TIMESTAMP | TIME | INTERVAL => 4,
+        _ => return None,
+    })
+}
+
+fn moved_by(key: &DbType, bound: FrameBound) -> bool {
+    match offset_family(key) {
+        Some(4) => bound.is_interval(),
+        Some(family) => bound.is_number() && match bound.part() {
+            None => true,
+            Some(Part::Exact { .. }) => family > 1,
+            Some(Part::Float(_)) => family > 2,
+        },
+        None => false,
+    }
 }
 
 /// Parses an expression around one window call — `revenue - LAG(revenue)
@@ -1253,7 +1370,8 @@ fn frame_words(text: &str) -> Vec<String> {
 }
 
 /// `ROWS BETWEEN 5 PRECEDING AND CURRENT ROW`, and the single-bound forms.
-fn parse_frame(text: &str) -> Result<Frame, String> {
+/// `key`: the type of the first `ORDER BY` key, which a quoted offset takes.
+fn parse_frame(text: &str, key: Option<&DbType>) -> Result<Frame, String> {
     let words = frame_words(text);
     let mode = match words.first().map(String::as_str) {
         Some("ROWS") => FrameMode::Rows,
@@ -1268,13 +1386,19 @@ fn parse_frame(text: &str) -> Result<Frame, String> {
     if between {
         at += 1;
     }
-    let start = parse_bound(&words, &mut at)?;
+    // (Of a `ROWS` frame it is a number whatever the key.)
+    let numbered = mode != FrameMode::Range || key.and_then(offset_family).is_some_and(|family| family < 4);
+    let read = |at: &mut usize, which: &str| {
+        let bound = parse_bound(&words, at, numbered, which)?;
+        if mode == FrameMode::Range { Ok(bound) } else { bound.in_rows() }
+    };
+    let start = read(&mut at, "starting")?;
     let end = if between {
         if words.get(at).map(String::as_str) != Some("AND") {
             return Err("a BETWEEN frame needs AND between its bounds".to_string());
         }
         at += 1;
-        parse_bound(&words, &mut at)?
+        read(&mut at, "ending")?
     } else {
         FrameBound::CurrentRow
     };
@@ -1304,7 +1428,65 @@ fn parse_frame(text: &str) -> Result<Frame, String> {
     Ok(Frame { mode, start, end, exclude })
 }
 
-fn parse_bound(words: &[String], at: &mut usize) -> Result<FrameBound, String> {
+/// The offset `text`, an expression of constants, before `PRECEDING`
+/// (`back`) or `FOLLOWING`; `None` where it is none that is read.
+fn computed_offset(text: &str, back: bool, which: &str) -> Option<Result<FrameBound, String>> {
+    use crate::core::value_codec::split_decimal_cell;
+    let read = match crate::core::rql::no_from::parse(&format!("SELECT {text}"))? {
+        Ok(read) => read,
+        Err(e) => return Some(Err(e)),
+    };
+    let rows = match read.rows() {
+        Ok(rows) => rows,
+        Err(e) => return Some(Err(e)),
+    };
+    let cell = rows.first()?.columns.first()?;
+    if cell.column_type == DbType::NULL {
+        return Some(Err(format!("22004: frame {which} offset must not be null")));
+    }
+    let bytes = cell.data.into_slice();
+    let bound = |n: Option<u64>, part: Option<Part>, span: Option<Interval>| match (n, part, span, back) {
+        (Some(n), _, _, true) => Some(FrameBound::Preceding(n)),
+        (Some(n), _, _, false) => Some(FrameBound::Following(n)),
+        (_, Some(part), _, true) => Some(FrameBound::PrecedingPart(part)),
+        (_, Some(part), _, false) => Some(FrameBound::FollowingPart(part)),
+        (_, _, Some(span), true) => Some(FrameBound::PrecedingBy(span)),
+        (_, _, Some(span), false) => Some(FrameBound::FollowingBy(span)),
+        _ => None,
+    };
+    let (negative, offset) = match &cell.column_type {
+        ty @ (DbType::I16 | DbType::I32 | DbType::I64) => {
+            let n = match ty {
+                DbType::I16 => i16::from_le_bytes(bytes.try_into().ok()?).into(),
+                DbType::I32 => i32::from_le_bytes(bytes.try_into().ok()?).into(),
+                _ => i64::from_le_bytes(bytes.try_into().ok()?),
+            };
+            (n < 0, bound(u64::try_from(n).ok(), None, None))
+        }
+        DbType::DECIMAL => {
+            let (units, own) = split_decimal_cell(bytes)?;
+            let scale = own.or(read.scales().first().copied())?;
+            (units < 0, bound(None, Some(Part::Exact { units, scale }), None))
+        }
+        DbType::F64 => {
+            let n = f64::from_le_bytes(bytes.try_into().ok()?);
+            (n < 0.0 || n.is_nan(), bound(None, Some(Part::Float(n.to_bits())), None))
+        }
+        DbType::INTERVAL => {
+            let span = crate::core::pg_types::decode_interval(bytes)?;
+            (crate::core::pg_types::interval_sort_key(span) < 0, bound(None, None, Some(span)))
+        }
+        _ => return None,
+    };
+    if negative {
+        return Some(Err("22013: invalid preceding or following size in window function".to_string()));
+    }
+    offset.map(Ok)
+}
+
+/// `numbered`: a quoted offset is a number. `which`: the bound's name, for the
+/// refusal of a NULL.
+fn parse_bound(words: &[String], at: &mut usize, numbered: bool, which: &str) -> Result<FrameBound, String> {
     let first = words
         .get(*at)
         .ok_or_else(|| "a window frame is missing a bound".to_string())?
@@ -1332,7 +1514,12 @@ fn parse_bound(words: &[String], at: &mut usize) -> Result<FrameBound, String> {
             *at += 1;
             Ok(FrameBound::CurrentRow)
         }
-        quoted if quoted.starts_with('\'') && crate::core::value_codec::unquote_sql(quoted).trim().parse::<u64>().is_err() => {
+        quoted
+            if quoted.starts_with('\'')
+                && matches!(words.get(*at + 1).map(String::as_str), Some("PRECEDING" | "FOLLOWING"))
+                && crate::core::value_codec::unquote_sql(quoted).trim().parse::<f64>().map_or(true, |_| !numbered)
+                && crate::core::value_codec::unquote_sql(quoted).trim().parse::<u64>().is_err() =>
+        {
             let text = crate::core::value_codec::unquote_sql(quoted);
             let span = crate::core::pg_types::parse_interval(&text)
                 .ok_or_else(|| format!("invalid input syntax for type interval: \"{text}\""))?;
@@ -1349,10 +1536,17 @@ fn parse_bound(words: &[String], at: &mut usize) -> Result<FrameBound, String> {
             Ok(bound)
         }
         number => {
-            let n: u64 = crate::core::value_codec::unquote_sql(number)
-                .trim()
-                .parse()
-                .map_err(|_| format!("'{}' is not a frame offset", number))?;
+            let written = crate::core::value_codec::unquote_sql(number);
+            let ends = |w: &String| matches!(w.as_str(), "PRECEDING" | "FOLLOWING");
+            let whole = written.trim().parse::<u64>().ok().filter(|_| words.get(*at + 1).is_none_or(ends));
+            let Some(n) = whole else {
+                let end = words[*at..].iter().position(ends).map_or(words.len(), |n| *at + n);
+                let text = if end == *at + 1 { written.trim().to_string() } else { words[*at..end].join(" ") };
+                let back = words.get(end).is_some_and(|w| w == "PRECEDING");
+                let refused = || Err(format!("'{text}' is not a frame offset"));
+                *at = (end + 1).min(words.len());
+                return computed_offset(&text, back, which).unwrap_or_else(refused);
+            };
             *at += 1;
             match words.get(*at).map(String::as_str) {
                 Some("PRECEDING") => {
@@ -1509,7 +1703,9 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
             let (field, _, _) = spec.order_by.first().ok_or_else(|| {
                 "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string()
             })?;
-            Some(members.iter().map(|&m| range_key(&rows[m], field)).collect::<Result<Vec<_>, String>>()?)
+            // At the finest of the scales, so that no offset is cut.
+            let scale = spec.frame.start.scale().max(spec.frame.end.scale());
+            Some(members.iter().map(|&m| range_key(&rows[m], field, scale)).collect::<Result<Vec<_>, String>>()?)
         } else {
             None
         };
@@ -2050,6 +2246,10 @@ enum RangeKey {
     Float(f64),
     /// `true` for a `timestamptz`, whose days are those of the session's zone.
     Time(i64, bool),
+    /// A `time`, in microseconds of its day.
+    Clock(i128),
+    /// An `interval`, as intervals are ordered.
+    Span(i128),
 }
 
 impl RangeKey {
@@ -2059,14 +2259,34 @@ impl RangeKey {
             RangeKey::Exact(v, s) => RangeKey::Exact(v.saturating_add(delta.saturating_mul(10i128.saturating_pow(s))), s),
             RangeKey::Float(f) => RangeKey::Float(f + delta as f64),
             // (An interval moves these.)
-            RangeKey::Time(..) => self,
+            RangeKey::Time(..) | RangeKey::Clock(_) | RangeKey::Span(_) => self,
+        }
+    }
+
+    /// `self` moved by `part`, or back by it.
+    fn moved_a_part(self, part: Part, back: bool) -> RangeKey {
+        match (self, part) {
+            (RangeKey::Exact(v, s), Part::Exact { units, scale }) => {
+                let delta = units.saturating_mul(10i128.saturating_pow(s.saturating_sub(scale)));
+                RangeKey::Exact(if back { v.saturating_sub(delta) } else { v.saturating_add(delta) }, s)
+            }
+            (RangeKey::Float(f), part) => RangeKey::Float(if back { f - part.as_f64() } else { f + part.as_f64() }),
+            (other, _) => other,
         }
     }
 
     /// A time moved by `span`, or back by it. Past the last a timestamp can
     /// be, it is past every key.
     fn moved(self, span: Interval, back: bool) -> RangeKey {
-        let RangeKey::Time(us, zoned) = self else { return self };
+        let by = |v: i128, delta: i128| if back { v - delta } else { v + delta };
+        let (us, zoned) = match self {
+            RangeKey::Time(us, zoned) => (us, zoned),
+            // A time is moved by the interval's hours alone, and not into
+            // another day.
+            RangeKey::Clock(us) => return RangeKey::Clock(by(us, i128::from(span.micros))),
+            RangeKey::Span(us) => return RangeKey::Span(by(us, crate::core::pg_types::interval_sort_key(span))),
+            _ => return self,
+        };
         let end = if back { i64::MIN } else { i64::MAX };
         let zone = if zoned { crate::core::session_zone::current() } else { Default::default() };
         let moved = if back { span.negated() } else { Some(span) }
@@ -2079,6 +2299,7 @@ impl RangeKey {
         match (self, other) {
             (RangeKey::Exact(a, _), RangeKey::Exact(b, _)) => a.cmp(b),
             (RangeKey::Time(a, _), RangeKey::Time(b, _)) => a.cmp(b),
+            (RangeKey::Clock(a), RangeKey::Clock(b)) | (RangeKey::Span(a), RangeKey::Span(b)) => a.cmp(b),
             // NaN is above every number and equal to itself, as it sorts.
             (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
             _ => std::cmp::Ordering::Equal,
@@ -2087,8 +2308,9 @@ impl RangeKey {
 }
 
 /// `row`'s key on `field` for a `RANGE` offset; `None` for NULL. Refused for
-/// a type with no `+` an offset could use, as PostgreSQL refuses it.
-fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String> {
+/// a type with no `+` an offset could use, as PostgreSQL refuses it. A
+/// `numeric` is given with `scale` digits after its point, or its column's.
+fn range_key(row: &Row, field: &SchemaField, scale: u32) -> Result<Option<RangeKey>, String> {
     let Some(col) = row
         .columns
         .iter()
@@ -2123,12 +2345,17 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
             let zoned = field.db_type == DbType::DATETIME && !field.without_time_zone;
             RangeKey::Time(i64::from_le_bytes(x.try_into().expect("eight")), zoned)
         }),
+        DbType::TIME => b.get(..8).map(|x| RangeKey::Clock(i64::from_be_bytes(x.try_into().expect("eight")).into())),
+        DbType::INTERVAL => {
+            crate::core::pg_types::decode_interval(b).map(|span| RangeKey::Span(crate::core::pg_types::interval_sort_key(span)))
+        }
         DbType::F32 => b.get(..4).map(|x| RangeKey::Float(f32::from_le_bytes(x.try_into().expect("four")) as f64)),
         DbType::F64 => b.get(..8).map(|x| RangeKey::Float(f64::from_le_bytes(x.try_into().expect("eight")))),
         DbType::DECIMAL => {
-            let scale = field.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+            let column = field.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+            let scale = scale.max(column);
             crate::core::value_codec::split_decimal_cell(b).map(|(v, own)| {
-                let own = own.unwrap_or(scale);
+                let own = own.unwrap_or(column);
                 let v = if own <= scale { v.saturating_mul(10i128.pow(scale - own)) } else { v / 10i128.pow(own - scale) };
                 RangeKey::Exact(v, scale)
             })
@@ -2136,7 +2363,7 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
         ref other => {
             return Err(format!(
                 "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
-                crate::core::value_codec::pg_input_type_name(other)
+                crate::core::rql::set_ops::type_display(other)
             ))
         }
     };
@@ -2190,6 +2417,8 @@ fn frame_range(
             FrameBound::Following(n) => current.shifted(if descending { -(n as i128) } else { n as i128 }),
             FrameBound::PrecedingBy(span) => current.moved(span, !descending),
             FrameBound::FollowingBy(span) => current.moved(span, descending),
+            FrameBound::PrecedingPart(part) => current.moved_a_part(part, !descending),
+            FrameBound::FollowingPart(part) => current.moved_a_part(part, descending),
             _ => current,
         };
         let after = |k: &RangeKey| {
@@ -2232,7 +2461,9 @@ fn frame_range(
             (FrameMode::Range, _) => range_bound(spec.frame.start, true).unwrap_or(count),
             _ => position.saturating_add(n as usize),
         },
-        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) => range_bound(spec.frame.start, true).unwrap_or(count),
+        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) | FrameBound::PrecedingPart(_) | FrameBound::FollowingPart(_) => {
+            range_bound(spec.frame.start, true).unwrap_or(count)
+        }
         FrameBound::UnboundedFollowing => count,
     };
     let hi: Option<usize> = match spec.frame.end {
@@ -2251,7 +2482,9 @@ fn frame_range(
             (FrameMode::Range, _) => range_bound(spec.frame.end, false),
             _ => Some((position + n as usize).min(last)),
         },
-        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) => range_bound(spec.frame.end, false),
+        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) | FrameBound::PrecedingPart(_) | FrameBound::FollowingPart(_) => {
+            range_bound(spec.frame.end, false)
+        }
         FrameBound::UnboundedFollowing => Some(last),
     };
     let Some(hi) = hi else { return Ok((1, 0)) };

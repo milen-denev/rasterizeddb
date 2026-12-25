@@ -150,7 +150,7 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
         return void.then(|| "NULL".to_string());
     };
     match first {
-        PlStmt::Null => compile(rest, scope, void),
+        PlStmt::Null | PlStmt::Line(..) => compile(rest, scope, void),
         PlStmt::Raise { level, .. } => {
             if level.eq_ignore_ascii_case("exception") || level.is_empty() {
                 return None;

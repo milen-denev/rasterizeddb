@@ -260,7 +260,7 @@ fn fixed_by_its_columns(expr: &Expr) -> bool {
         Expr::Cast(inner, ty) => plain_type(ty) && fixed_by_its_columns(inner),
         Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => fixed_by_its_columns(value),
         Expr::Call(f, args) => function_is_fixed(f) && all(args),
-        Expr::JsonPath { .. } | Expr::DynamicPath { .. } | Expr::PathOf { .. } => false,
+        Expr::JsonPath { .. } | Expr::DynamicPath { .. } | Expr::PathOf { .. } | Expr::ByKey(_) => false,
     }
 }
 

@@ -1992,13 +1992,17 @@ pub(crate) fn may_answer_anew(text: &str) -> bool {
     text.contains("\"(")
         || replicated_values::calls_volatile(text)
         || generated::moves_a_sequence(text)
-        || !correlated::same_answer(text)
-            && generated::words_of(text).iter().filter(|(_, called)| *called).any(|(word, _)| {
+        || !correlated::same_answer(text) && {
+            let words = generated::words_of(text);
+            // (`AS u(x)` names a relation's columns.)
+            let alias = |at: usize| at > 0 && words[at - 1].0.eq_ignore_ascii_case("as");
+            words.iter().enumerate().filter(|(at, (_, called))| *called && !alias(*at)).any(|(_, (word, _))| {
                 !correlated::same_answer(&format!("{word}()"))
                     && !expr::is_function(word)
                     && !contains_aggregate_call(&format!("{word}()"))
                     && !CLAUSES.iter().any(|c| c.eq_ignore_ascii_case(word))
             })
+        }
 }
 
 /// A select item's `DISTINCT`, `DISTINCT ON (…)` or `ALL`, which the first
@@ -5975,6 +5979,10 @@ pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
                         },
                     }
                 }
+                // The keys of a `DISTINCT ON (…)` are no part of the item after it.
+                if ends_in_distinct_on(&bytes[..k]) {
+                    break;
+                }
                 i = k;
                 start = Some(i);
             }
@@ -6003,6 +6011,16 @@ pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
     }
     crate::core::cancel::text_read(end - i);
     start
+}
+
+/// Whether `head` ends in the words `DISTINCT ON`.
+fn ends_in_distinct_on(head: &[u8]) -> bool {
+    let before = |head: &[u8], word: &[u8]| -> Option<usize> {
+        let at = head.trim_ascii_end().len().checked_sub(word.len())?;
+        let whole = at == 0 || !is_identifier_byte(head[at - 1]);
+        (whole && head[at..at + word.len()].eq_ignore_ascii_case(word)).then_some(at)
+    };
+    before(head, b"ON").is_some_and(|at| before(&head[..at], b"DISTINCT").is_some())
 }
 
 /// Splits `list` on `delimiter` where it stands at nesting depth zero —
@@ -10044,8 +10062,11 @@ mod tests {
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
         assert_eq!(computed_reg_casts("SELECT 1 FROM c WHERE oid = (c.n)::regclass").as_deref(), Some("SELECT 1 FROM c WHERE oid = rdb_regclass((c.n))"));
-        for (argument, read) in [("(('t'))", "'t'"), ("(1259)", "1259"), ("(c.oid)", "c.oid")] {
-            let read = format!("SELECT 'n:' || {read}::regclass FROM c");
+        // (A column may hold the name or the oid: which, is told as it runs.)
+        for (argument, read) in
+            [("(('t'))", "'t'::regclass"), ("(1259)", "1259::regclass"), ("(c.oid)", "__regclass_name(rdb_regclass((c.oid), true))")]
+        {
+            let read = format!("SELECT 'n:' || {read} FROM c");
             assert_eq!(computed_reg_casts(&format!("SELECT 'n:' || {argument}::regclass FROM c")), Some(read));
         }
     }
@@ -10979,6 +11000,8 @@ mod row_assignment_tests {
             ("SELECT upper(a), count(*), 'nx()' FROM e WHERE a IN (1, 2) AND b = cast(c AS numeric(5, 2))", false),
             ("SELECT to_char(a, 'YY'), string_agg(b, ',') FROM e", false),
             ("SELECT count(*) FROM generate_series(1, 3) g WHERE g < 2", false),
+            ("SELECT x FROM unnest(e.a) AS u(x)", false),
+            ("SELECT nx() AS u FROM unnest(e.a) AS u(x)", true),
         ] {
             assert_eq!(super::may_answer_anew(query), anew, "{query}");
         }

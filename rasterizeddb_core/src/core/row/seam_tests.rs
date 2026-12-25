@@ -153,6 +153,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "insert_row",
     "insert_row_in_txn",
     "insert_conflict_in_txn",
+    "key_held_twice",
     "insert_version",
     "insert_version_of_group",
     "query_row",
@@ -568,6 +569,7 @@ async fn a_shell_refuses_every_data_method() {
     expect("insert_row", unit(shell.insert_row(row(1)).await));
     expect("insert_row_in_txn", unit(shell.insert_row_in_txn(row(1), FROZEN_TX).await));
     expect("insert_conflict_in_txn", unit(shell.insert_conflict_in_txn(row(1), FROZEN_TX).await));
+    expect("key_held_twice", unit(shell.key_held_twice("", &[], FROZEN_TX).await));
     expect("insert_version", unit(shell.insert_version(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));
     #[cfg(feature = "columnar")]
     expect("insert_version_of_group", unit(shell.insert_version_of_group(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));

@@ -870,6 +870,9 @@ pub enum PlStmt {
     Perform(String),
     /// An SQL statement.
     Sql(String),
+    /// The line of the statement after it ([`parse_to_run`]), and whether it
+    /// was written as a `CASE`, which may be read as an `IF`.
+    Line(u32, bool),
     /// A statement an `EXECUTE` computed, run as its text stands.
     Computed(String),
     Null,
@@ -916,15 +919,88 @@ pub(crate) fn keyword_at(text: &str, kw: &str) -> Option<usize> {
 
 /// Parses a PL/pgSQL function body.
 pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
+    read_body(body, false)
+}
+
+/// [`parse_plpgsql`] of a body that is run: each statement after the line it
+/// is on ([`PlStmt::Line`]), which an error in it tells.
+pub(crate) fn parse_to_run(body: &str) -> Result<PlBlock, Refusal> {
+    read_body(body, true)
+}
+
+fn line_ends(text: &[u8]) -> usize {
+    memchr::memchr_iter(b'\n', text).count()
+}
+
+/// A body split at its `;`, and the line each piece starts on where that is
+/// asked and known.
+struct Items {
+    texts: Vec<String>,
+    lines: Vec<u32>,
+}
+
+impl std::ops::Deref for Items {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.texts
+    }
+}
+
+impl Items {
+    /// `texts`, the pieces of `text`, whose last line is the body's `last`.
+    fn numbered(texts: Vec<String>, text: &str, last: usize) -> Items {
+        let mut lines = Vec::with_capacity(texts.len());
+        let first = (last + 1).saturating_sub(line_ends(text.as_bytes()));
+        let mut at = 0;
+        let mut found = true;
+        for item in &texts {
+            at += text[at..].len() - text[at..].trim_start_matches(|c: char| c == ';' || c.is_whitespace()).len();
+            // (A `NULL` may be put in an empty branch: `opened`.)
+            let written = [item.as_str(), item.strip_suffix(" NULL").unwrap_or(item)].into_iter().find(|w| text[at..].starts_with(*w));
+            let Some(written) = written else {
+                found = false;
+                break;
+            };
+            lines.push((first + line_ends(&text.as_bytes()[..at])) as u32);
+            at += written.len();
+        }
+        if !found {
+            lines.clear();
+        }
+        Items { texts, lines }
+    }
+
+    /// The line of `item`, a part of the piece read last before `at`.
+    fn line_of(&self, item: &str, at: usize) -> Option<u32> {
+        let n = at.checked_sub(1)?;
+        let (first, whole) = (*self.lines.get(n)?, self.texts.get(n)?);
+        // (A labelled loop is where its `LOOP` or `FOR` is.)
+        let after = if item.starts_with("<<") { item.find(">>").map_or(item, |end| item[end + 2..].trim_start()) } else { item };
+        let before = (after.as_ptr() as usize).checked_sub(whole.as_ptr() as usize)?;
+        Some(first + line_ends(whole.as_bytes().get(..before)?) as u32)
+    }
+}
+
+/// Reads a statement into `out`, after its line.
+fn read(item: &str, items: &Items, at: &mut usize, out: &mut Vec<PlStmt>) -> Result<(), Refusal> {
+    out.extend(items.line_of(item, *at).map(|line| PlStmt::Line(line, head(item) == "CASE")));
+    out.push(statement(item, items, at)?);
+    Ok(())
+}
+
+fn read_body(body: &str, numbered: bool) -> Result<PlBlock, Refusal> {
     // Comments first: one before a statement was read as part of it
     // ("syntax error in PL/pgSQL: -- …"). The statement's own were taken
     // off before it got here, but not those inside its dollar-quoted body.
     // Nor were its `E'…'` and `$$…$$` strings made plain ones, which is all
     // that its statements are searched for.
-    let body = without_comments(body);
-    let body = crate::core::sql_scan::normalize_string_literals(&body).map_err(|e| ("22025", e))?;
+    let plain = without_comments(body);
+    let body = crate::core::sql_scan::normalize_string_literals(&plain).map_err(|e| ("22025", e))?;
+    // (An `E'\n'` made plain is a line more.)
+    let numbered = numbered && line_ends(plain.as_bytes()) == line_ends(body.as_bytes());
     let (options, conflict) = compile_options(&body)?;
     let mut text = body[options..].trim().trim_end_matches(';').trim_end().to_string();
+    let last = line_ends(body.trim_end().trim_end_matches(';').trim_end().as_bytes());
     // A `<<label>>` before the block.
     let mut label = None;
     if text.starts_with("<<") {
@@ -961,6 +1037,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     let mut flat: Vec<String> = statements(&text).into_iter().map(|s| s.trim().to_string()).collect();
     flat.retain(|s| !s.is_empty());
     let flat = plpgsql_statements::opened(flat);
+    let flat = if numbered { Items::numbered(flat, &text, last) } else { Items { texts: flat, lines: Vec::new() } };
     let mut at = 1;
     let PlStmt::Block { body, handlers } = nested_block(&flat[0], &flat, &mut at)? else {
         return Err(("42601", "a PL/pgSQL body is BEGIN … END".to_string()));
@@ -982,6 +1059,93 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         return Err(refusal);
     }
     Ok(PlBlock { declarations, body, settings: Vec::new(), conflict })
+}
+
+/// What of the function's body is refused where it is written, and not first
+/// when it is run: only what no body PostgreSQL takes can come to. Any other
+/// that [`parse_plpgsql`] refuses may be one it does not know.
+pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routine) -> Option<Refusal> {
+    let body = without_comments(&routine.body);
+    let body = crate::core::sql_scan::normalize_string_literals(&body).ok()?;
+    let options = match compile_options(&body) {
+        Ok((end, _)) => end,
+        Err(refusal) => return Some(refusal),
+    };
+    if let Some(refusal) = unknown_alias(&body[options..], routine) {
+        return Some(refusal);
+    }
+    let (code, message) = parse_plpgsql(&routine.body).err()?;
+    const BEGINNINGS: &[&str] = &[
+        "diagnostics item ",
+        "unrecognized GET DIAGNOSTICS item ",
+        "FETCH statement cannot return multiple rows",
+        "too few parameters specified for RAISE",
+        "too many parameters specified for RAISE",
+        "too many arguments for cursor ",
+        "not enough arguments for cursor ",
+        "cursor FOR loop must ",
+    ];
+    let of_a_cursor = message.starts_with("cursor \"") && message.contains("\" has ")
+        || message.starts_with("value for parameter \"") && message.ends_with(" specified more than once")
+        || message.ends_with("must be of type cursor or refcursor");
+    (of_a_cursor || BEGINNINGS.iter().any(|b| message.starts_with(b))).then_some((code, message))
+}
+
+/// The refusal of an `x ALIAS FOR y` before the body's block, where nothing
+/// ahead of it is called `y`.
+fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> Option<Refusal> {
+    let mut text = text.trim_start();
+    if text.starts_with("<<") {
+        text = text[text.find(">>")? + 2..].trim_start();
+    }
+    if head(text) != "DECLARE" || !crate::core::sql_scan::contains_ignore_ascii_case(text, b"alias") {
+        return None;
+    }
+    let begin = keyword_at(text, "BEGIN")?;
+    let mut known: Vec<String> = routine.arg_names.iter().filter(|name| !name.is_empty()).cloned().collect();
+    known.push("found".to_string());
+    if routine.return_type == "trigger" {
+        const OF_A_TRIGGER: &[&str] = &[
+            "new",
+            "old",
+            "tg_name",
+            "tg_when",
+            "tg_level",
+            "tg_op",
+            "tg_relid",
+            "tg_relname",
+            "tg_table_name",
+            "tg_table_schema",
+            "tg_nargs",
+            "tg_argv",
+        ];
+        known.extend(OF_A_TRIGGER.iter().map(|name| name.to_string()));
+    }
+    // The columns of `RETURNS TABLE (…)` are variables too, and have numbers
+    // behind the parameters'.
+    let columns = routine.table_columns().ok()?.unwrap_or_default();
+    let numbers = 1..=routine.arg_types.len() + columns.len();
+    known.extend(columns.into_iter().map(|(name, _)| name));
+    for decl in statements(text.get(7..begin)?) {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let Some((new, old)) = plpgsql_statements::alias(decl) else {
+            known.push(plpgsql_statements::declaration(decl).ok()?.0);
+            continue;
+        };
+        let named = name_of(&old);
+        let there = match old.strip_prefix('$') {
+            Some(number) => number.parse::<usize>().is_ok_and(|n| numbers.contains(&n)),
+            None => old.contains('.') || known.iter().any(|name| name.eq_ignore_ascii_case(&named)),
+        };
+        if !there {
+            return Some(("42704", format!("variable \"{}\" does not exist", if old.starts_with('$') { &old } else { &named })));
+        }
+        known.push(new);
+    }
+    None
 }
 
 /// The `#option` lines a body starts with: where they end, and what they say
@@ -1042,6 +1206,8 @@ pub(crate) fn without_comments(text: &str) -> String {
         } else if let Some(end) = crate::core::sql_scan::skip_comment(bytes, i) {
             out.push_str(&text[copied..i]);
             out.push(' ');
+            // (Its line ends kept: an error tells the line it is on.)
+            out.extend(std::iter::repeat_n('\n', line_ends(&bytes[i..end.min(bytes.len())])));
             copied = end;
             i = end.max(i + 1);
         } else {
@@ -1060,7 +1226,7 @@ const MAX_NESTING: u32 = 256;
 /// The statement that opens with `item`, which holds its header and, after
 /// a `THEN`, `LOOP` or `BEGIN`, the first statement inside it (the split at
 /// `;` keeps them together); the rest of it is read from `items[*at..]`.
-fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn statement(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     use crate::core::stack_limit;
     let _level = stack_limit::inside(MAX_NESTING).map_err(|e| (stack_limit::SQLSTATE, e))?;
     match head(item).as_str() {
@@ -1129,11 +1295,11 @@ pub(crate) fn qualified_by(text: &str, label: &str) -> bool {
 pub(crate) const TURN: &str = "/turn";
 
 /// `BEGIN … [EXCEPTION WHEN … THEN …] END`, from the item that opens it.
-fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn nested_block(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut body = Vec::new();
     let tail = item[5..].trim();
     if !tail.is_empty() {
-        body.push(statement(tail, items, at)?);
+        read(tail, items, at, &mut body)?;
     }
     body.extend(block(items, at, &["EXCEPTION", "END"])?);
     let mut handlers: Vec<(Vec<String>, Vec<PlStmt>)> = Vec::new();
@@ -1153,7 +1319,7 @@ fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, 
             let mut stmts = Vec::new();
             let tail = piece[then + 4..].trim();
             if !tail.is_empty() {
-                stmts.push(statement(tail, items, at)?);
+                read(tail, items, at, &mut stmts)?;
             }
             stmts.extend(block(items, at, &["WHEN", "END"])?);
             handlers.push((conditions, stmts));
@@ -1198,10 +1364,10 @@ fn exception_conditions(text: &str) -> Result<Vec<String>, Refusal> {
 }
 
 /// A loop's statements: the one after its `LOOP`, then up to `END LOOP`.
-fn loop_body(tail: &str, items: &[String], at: &mut usize) -> Result<Vec<PlStmt>, Refusal> {
+fn loop_body(tail: &str, items: &Items, at: &mut usize) -> Result<Vec<PlStmt>, Refusal> {
     let mut body = Vec::new();
     if !tail.is_empty() {
-        body.push(statement(tail, items, at)?);
+        read(tail, items, at, &mut body)?;
     }
     body.extend(block(items, at, &["END LOOP"])?);
     match items.get(*at) {
@@ -1214,7 +1380,7 @@ fn loop_body(tail: &str, items: &[String], at: &mut usize) -> Result<Vec<PlStmt>
 }
 
 /// `FOR target IN … LOOP`: over a query's rows, or over an integer range.
-fn for_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn for_loop(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOR without LOOP: {item}")))?;
     let header = &item[3..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOR without IN: {item}")))?;
@@ -1258,7 +1424,7 @@ pub(crate) const SLICES: &str = "SELECT unnest(__rdb_array_slices(";
 /// gives them (one target; several for a composite element are not taken).
 /// With `SLICE n`, each part of the array over its last `n` dimensions, as
 /// the text of an array.
-fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn foreach_loop(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
     let header = &item["FOREACH".len()..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
@@ -1312,7 +1478,7 @@ fn range_dots(text: &str) -> Option<usize> {
 
 /// Statements from `items[*at]` until one opening with a word of `stops`
 /// (left for the caller), nesting `IF … END IF`.
-fn block(items: &[String], at: &mut usize, stops: &[&str]) -> Result<Vec<PlStmt>, Refusal> {
+fn block(items: &Items, at: &mut usize, stops: &[&str]) -> Result<Vec<PlStmt>, Refusal> {
     let mut out = Vec::new();
     while *at < items.len() {
         let item = items[*at].as_str();
@@ -1324,12 +1490,12 @@ fn block(items: &[String], at: &mut usize, stops: &[&str]) -> Result<Vec<PlStmt>
         // An `IF … THEN <first statement>`: the split at `;` keeps the first
         // statement of a branch with its condition; a loop's and a nested
         // block's likewise (`statement`).
-        out.push(statement(item, items, at)?);
+        read(item, items, at, &mut out)?;
     }
     Ok(out)
 }
 
-fn if_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn if_statement(first: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut branches: Vec<(String, Vec<PlStmt>)> = Vec::new();
     let mut otherwise: Vec<PlStmt> = Vec::new();
     // The current piece: `IF cond THEN stmt`, `ELSIF cond THEN stmt`, `ELSE
@@ -1362,7 +1528,7 @@ fn if_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt,
         if let Some(tail) = rest {
             // `IF c THEN x := 1 ELSE …` on one line is not a split point;
             // only `;` ends a statement.
-            stmts.push(statement(tail, items, at)?);
+            read(tail, items, at, &mut stmts)?;
         }
         stmts.extend(block(items, at, &["ELSIF", "ELSEIF", "ELSE", "END IF"])?);
         if in_else {
@@ -1386,7 +1552,7 @@ fn if_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt,
 /// that calls something is worked out once ([`PlStmt::Case`]). With no
 /// `ELSE`, a value no branch takes raises `case_not_found` (20000), as
 /// PostgreSQL does.
-fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn case_statement(first: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut branches: Vec<(String, Vec<PlStmt>)> = Vec::new();
     let mut otherwise: Option<Vec<PlStmt>> = None;
     // `CASE operand WHEN …` or `CASE WHEN …`: the operand, if any.
@@ -1403,7 +1569,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
                 let cond = if operand.is_empty() || once { tested.to_string() } else { format!("({operand}) IN ({tested})") };
                 let tail = piece[then + 4..].trim();
                 if !tail.is_empty() {
-                    stmts.push(statement(tail, items, at)?);
+                    read(tail, items, at, &mut stmts)?;
                 }
                 stmts.extend(block(items, at, &["WHEN", "ELSE", "END CASE"])?);
                 branches.push((cond, stmts));
@@ -1411,7 +1577,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
             "ELSE" => {
                 let tail = piece[4..].trim();
                 if !tail.is_empty() {
-                    stmts.push(statement(tail, items, at)?);
+                    read(tail, items, at, &mut stmts)?;
                 }
                 stmts.extend(block(items, at, &["END CASE"])?);
                 otherwise = Some(stmts);
@@ -1909,6 +2075,14 @@ mod tests {
         // The body's own handler makes the body one block; without one it
         // is its statements, as before.
         let block = parse_plpgsql("BEGIN NULL; EXCEPTION WHEN OTHERS THEN NULL; END").unwrap();
+        // Each statement after its line, in a body that is run.
+        let lines = |text: &str| {
+            let told = format!("{:?}", parse_to_run(text).unwrap().body);
+            told.split("Line(").skip(1).map(|at| at[..at.find(',').unwrap()].parse::<u32>().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(lines("BEGIN a := 1; END"), [1]);
+        assert_eq!(lines("\nDECLARE\n x int;\nBEGIN\n /* a\n b */ a := 1;\n IF a = 1 THEN\n  b := 2; c := 3;\n ELSE\n END IF;\nEND;\n"), [6, 7, 8, 8, 9]);
+        assert_eq!(lines("BEGIN\n <<l>>\n LOOP\n  EXIT l;\n END LOOP; END"), [3, 4]);
         assert_eq!(block.body, vec![PlStmt::Block { body: null(), handlers: vec![(vec!["others".into()], null())] }]);
         assert_eq!(parse_plpgsql("BEGIN NULL; END").unwrap().body, null());
 

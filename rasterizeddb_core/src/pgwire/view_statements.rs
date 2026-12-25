@@ -202,6 +202,17 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     result
 }
 
+/// Sets the table `name` aside where the block has dropped it, for a view to
+/// have its name, as a `CREATE TABLE` does (`block_ddl::set_aside`).
+async fn free_dropped_name(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
+    let Some(root) = state.transaction.as_ref().map(|t| t.id) else { return Ok(()) };
+    if !database.block_drops_pending(root).iter().any(|dropped| dropped.eq_ignore_ascii_case(name)) {
+        return Ok(());
+    }
+    state.kept_ddl_locks = true;
+    Box::pin(crate::core::database::block_ddl::set_aside(database, root, name)).await
+}
+
 /// [`run_as_caller`] for a query: the column names its `RowDescription` gave.
 async fn run_for_view_described(
     database: &Arc<Database>,
@@ -330,7 +341,7 @@ where
         ViewStatement::Drop { .. } => "DROP MATERIALIZED VIEW",
         ViewStatement::Refresh { .. } => "REFRESH MATERIALIZED VIEW",
         ViewStatement::Rename { kind: ViewKind::View, .. } => "ALTER VIEW",
-        ViewStatement::Rename { .. } => "ALTER MATERIALIZED VIEW",
+        ViewStatement::Rename { .. } | ViewStatement::RenameColumn { materialized: true, .. } => "ALTER MATERIALIZED VIEW",
         ViewStatement::Options { .. } | ViewStatement::RenameColumn { .. } | ViewStatement::ColumnDefault { .. } => "ALTER VIEW",
     };
     if read_only(state) {
@@ -372,7 +383,7 @@ where
         ViewStatement::ColumnDefault { view, column, value, if_exists } => {
             alter_settings(database, state, stream, &view, if_exists, ViewChange::Default { column, value }, verb).await
         }
-        ViewStatement::RenameColumn { view, from, to, if_exists } => {
+        ViewStatement::RenameColumn { view, from, to, if_exists, .. } => {
             Box::pin(rename_view_column(database, state, stream, &view, &from, &to, if_exists, verb)).await
         }
     }
@@ -410,7 +421,10 @@ where
         Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
-    if view.kind != ViewKind::View {
+    if view.kind == ViewKind::View && verb == "ALTER MATERIALIZED VIEW" {
+        return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a materialized view")).await;
+    }
+    if !matches!(view.kind, ViewKind::View | ViewKind::Materialized) {
         let noun = view.kind.noun();
         return fail_statement(state, stream, "0A000", &format!("RENAME COLUMN of a {noun} is not supported here")).await;
     }
@@ -447,7 +461,20 @@ where
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     let tx = state.current_tx();
-    let mut result = views::store(database, &next, true, tx).await.map_err(|e| (sqlstate_for(&e).to_string(), e));
+    let mut result = Ok(());
+    if view.kind == ViewKind::Materialized {
+        // The table that keeps its rows; the views that read it are asked below.
+        let sql = format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {}",
+            views::quote_ident(name),
+            views::quote_ident(from),
+            views::quote_ident(to)
+        );
+        result = run_resolved_ddl(database, state, &sql).await?.map(|_| ()).map_err(|e| (sqlstate_for(&e).to_string(), e));
+    }
+    if result.is_ok() {
+        result = views::store(database, &next, true, tx).await.map_err(|e| (sqlstate_for(&e).to_string(), e));
+    }
     if result.is_ok() {
         result = after_columns_change(database, tx, &ColumnChange::Renamed(followed)).await;
     }
@@ -602,6 +629,11 @@ where
         Ok(existing) => existing,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
+    if existing.is_none()
+        && let Err(e) = free_dropped_name(database, state, &name).await
+    {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     if existing.is_none() && or_replace && database.has_table(&name) {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
@@ -1171,6 +1203,9 @@ where
     // One that is temporary stays so, under a name beside its own.
     let own = views::is_temporary(from).then(|| crate::core::rql::temp_views::beside(from, to)).flatten();
     let to = own.as_deref().unwrap_or(to);
+    if let Err(e) = free_dropped_name(database, state, to).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     if own.is_some() && state.temp_tables.iter().any(|t| t.real == to)
         || database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))
@@ -1710,7 +1745,10 @@ where
         }
         TableDdl::Alter { name, rename_to } => {
             if let Ok(Some(view)) = views::lookup(database, &name, tx).await {
-                let options = if view.kind == ViewKind::View { views::altered_options(stmt) } else { None };
+                let options = views::altered_options(stmt).filter(|change| {
+                    view.kind == ViewKind::View
+                        || view.kind == ViewKind::Materialized && matches!(change, Ok(ViewStatement::RenameColumn { .. }))
+                });
                 match rename_to {
                     Some(to) => {
                         let verb = "ALTER TABLE";

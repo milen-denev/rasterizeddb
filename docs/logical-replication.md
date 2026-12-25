@@ -151,8 +151,11 @@ database in memory is temporary.
 
 An `UPDATE` or `DELETE` on a table with a primary key identifies the row by
 its key (`REPLICA IDENTITY DEFAULT`): the old key is sent only when an update
-changed it. A table without one is sent with the whole old row
-(`REPLICA IDENTITY FULL`).
+changed it. A table without one is sent with the whole old row, and so is one
+that `ALTER TABLE … REPLICA IDENTITY FULL` was run on. `USING INDEX` names the
+row by that index's columns. After `NOTHING`, or once the index is dropped,
+the whole old row is sent, where PostgreSQL refuses to update a published
+table.
 
 ## Cost
 

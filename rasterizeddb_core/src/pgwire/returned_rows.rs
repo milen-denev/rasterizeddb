@@ -78,13 +78,26 @@ impl<'a> ReturnedRows<'a> {
 
     /// The variables that are the columns of `RETURNS TABLE`.
     pub(super) fn variables(&self) -> Vars {
-        match self.rows.shape {
-            RowsShape::Table => {
+        match self.rows.variables {
+            true => {
                 let kept = |ty: &str| crate::core::rql::type_modifier::without_bit_length(ty).to_string();
                 self.rows.columns.iter().map(|(name, ty)| (name.clone(), kept(ty), None)).collect()
             }
-            _ => Vec::new(),
+            false => Vec::new(),
         }
+    }
+
+    /// Whether its one row is what the body's `OUT` parameters end with.
+    fn is_of_variables(&self) -> bool {
+        !self.is_set() && (self.rows.variables || self.rows.row_variable.is_some())
+    }
+
+    /// The row those variables hold.
+    fn of_variables(&self, vars: &Vars) -> Vec<Option<String>> {
+        let value = |name: &String| {
+            vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n.eq_ignore_ascii_case(name)).and_then(|v| v.2.clone())
+        };
+        self.rows.columns.iter().map(|(name, _)| value(name)).collect()
     }
 
     fn is_set(&self) -> bool {
@@ -133,7 +146,7 @@ impl<'a> ReturnedRows<'a> {
     pub(super) fn told_apart<'t>(&self, text: &'t str) -> Result<std::borrow::Cow<'t, str>, Failure> {
         use std::borrow::Cow;
         let has = |word: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, word.as_bytes());
-        if self.rows.shape != RowsShape::Table
+        if !self.rows.variables
             || !["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| has(w))
             || !self.rows.columns.iter().any(|(name, _)| has(name))
         {
@@ -253,10 +266,34 @@ pub(super) async fn end_of_rows(
             None => Ok(()),
         });
     }
+    if returned.is_of_variables() {
+        // (Their values are read once the body has ended: `ended`.)
+        return Ok(match expr {
+            Some(_) => Err(("42804".into(), "RETURN cannot have a parameter in function with OUT parameters".into())),
+            None => Ok(()),
+        });
+    }
     let Some(expr) = expr else {
         return Ok(Err(("42601".into(), "RETURN needs a value in a function that returns a row".into())));
     };
     add_row(database, state, ctx, returned, expr, vars).await
+}
+
+/// The end of a body, by a `RETURN` or without one: the row of a function
+/// that answers with its `OUT` parameters.
+pub(super) async fn ended(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    vars: &Vars,
+) -> io::Result<Result<(), Failure>> {
+    match ctx.returned.filter(|returned| returned.is_of_variables()) {
+        None => Ok(Ok(())),
+        Some(returned) => match &returned.rows.row_variable {
+            Some(name) => add_row(database, state, ctx, returned, &quote_ident(name), vars).await,
+            None => Ok(returned.push(returned.of_variables(vars).into_iter())),
+        },
+    }
 }
 
 /// Adds the row `expr` is to those of `returned`.
@@ -301,11 +338,11 @@ pub(super) async fn next(
         return Ok(Err(("42804".into(), "cannot use RETURN NEXT in a non-SETOF function".into())));
     };
     match (returned.rows.shape, expr) {
-        (RowsShape::Table, None) => {
-            let value = |name: &String| vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n == name).and_then(|v| v.2.clone());
-            Ok(returned.push(returned.rows.columns.iter().map(|(name, _)| value(name))))
+        (_, None) if returned.rows.variables => Ok(returned.push(returned.of_variables(vars).into_iter())),
+        (_, None) if let Some(name) = &returned.rows.row_variable => {
+            add_row(database, state, ctx, returned, &quote_ident(name), vars).await
         }
-        (RowsShape::Table, Some(_)) => {
+        (_, Some(_)) if returned.rows.variables || returned.rows.row_variable.is_some() => {
             Ok(Err(("42804".into(), "RETURN NEXT cannot have a parameter in function with OUT parameters".into())))
         }
         (_, None) => Ok(Err(("42601".into(), "RETURN NEXT needs a value in this function".into()))),

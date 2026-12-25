@@ -1076,6 +1076,35 @@ fn select_item_oid_type(oid: i32) -> Option<&'static str> {
         OID_TSTZRANGE => "tstzrange",
         OID_DATERANGE => "daterange",
         OID_TSVECTOR => "tsvector",
+        // Bare, a declared `int4[]` was text to all but a comparison:
+        // `array_length($1, 1)` answered NULL, `to_json($1)` one string.
+        1000 => "bool[]",
+        1005 => "smallint[]",
+        1007 => "int[]",
+        1016 => "bigint[]",
+        1009 => "text[]",
+        1015 => "varchar[]",
+        1014 => "bpchar[]",
+        1003 => "name[]",
+        1021 => "real[]",
+        1022 => "float8[]",
+        1231 => "numeric[]",
+        1115 => "timestamp[]",
+        1185 => "timestamptz[]",
+        1182 => "date[]",
+        1183 => "time[]",
+        1270 => "timetz[]",
+        1187 => "interval[]",
+        2951 => "uuid[]",
+        1001 => "bytea[]",
+        1028 => "oid[]",
+        199 => "json[]",
+        3807 => "jsonb[]",
+        1041 => "inet[]",
+        651 => "cidr[]",
+        1040 => "macaddr[]",
+        775 => "macaddr8[]",
+        1563 => "varbit[]",
         _ => return None,
     })
 }
@@ -2421,6 +2450,23 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
         assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
+    #[test]
+    fn a_declared_array_keeps_its_type_outside_comparisons() {
+        let p = [text(1007, "{7,NULL}")];
+        for (sql, want) in [
+            ("SELECT $1", "SELECT '{7,NULL}'::int[] AS \"?column?\""),
+            ("SELECT array_length($1, 1)", "SELECT array_length('{7,NULL}'::int[], 1)"),
+            ("SELECT * FROM unnest($1) u", "SELECT * FROM unnest('{7,NULL}'::int[]) u"),
+            ("SELECT id FROM t WHERE id = ANY($1)", "SELECT id FROM t WHERE id = ANY('{7,NULL}')"),
+            ("SELECT id FROM t WHERE a && $1", "SELECT id FROM t WHERE a && '{7,NULL}'"),
+            ("SELECT unnest($1::int[])", "SELECT unnest('{7,NULL}'::int[])"),
+            ("INSERT INTO t VALUES ($1)", "INSERT INTO t VALUES ('{7,NULL}')"),
+            ("UPDATE t SET a = $1", "UPDATE t SET a = '{7,NULL}'"),
+        ] {
+            assert_eq!(inline_params(sql, &p).unwrap(), want, "{sql}");
+        }
     }
 
     #[test]

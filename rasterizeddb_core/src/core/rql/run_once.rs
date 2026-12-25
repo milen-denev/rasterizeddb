@@ -408,9 +408,23 @@ fn one_by_key(database: &Database, query: &str) -> bool {
 /// Whether `body`, or what it calls, both writes and catches errors: that a
 /// write was refused could then not be told from outside.
 pub(crate) async fn may_hide_a_write(database: &Arc<Database>, body: &str, tx: Option<TxId>) -> bool {
+    let (catches, writes, _) = what_it_does(database, body, tx).await;
+    catches && writes
+}
+
+/// Whether `body`, or what it calls, may do more than give a value: write, or
+/// tell the client something. How often it is run then shows.
+pub(crate) async fn may_act(database: &Arc<Database>, body: &str, tx: Option<TxId>) -> bool {
+    let (_, writes, tells) = what_it_does(database, body, tx).await;
+    writes || tells
+}
+
+/// Whether `body`, or what it calls, catches errors, writes, and tells.
+async fn what_it_does(database: &Arc<Database>, body: &str, tx: Option<TxId>) -> (bool, bool, bool) {
     const WRITES: [&str; 11] =
         ["INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE", "TRUNCATE", "CREATE", "DROP", "ALTER", "CALL", "COPY"];
-    let (mut catches, mut writes) = (false, false);
+    const TELLS: [&str; 5] = ["NOTICE", "INFO", "WARNING", "LOG", "DEBUG"];
+    let (mut catches, mut writes, mut tells) = (false, false, false);
     let mut read: Vec<String> = Vec::new();
     let mut bodies = vec![body.to_string()];
     while let Some(body) = bodies.pop() {
@@ -418,9 +432,11 @@ pub(crate) async fn may_hide_a_write(database: &Arc<Database>, body: &str, tx: O
             let (toks, _) = tokens_spanned(&body);
             catches |= toks.windows(2).any(|t| is_kw(&t[0], "EXCEPTION") && is_kw(&t[1], "WHEN"));
             writes |= toks.iter().any(|t| WRITES.iter().any(|w| is_kw(t, w)));
+            tells |= toks.iter().any(|t| is_kw(t, "pg_notify") || is_kw(t, "NOTIFY"))
+                || toks.windows(2).any(|t| is_kw(&t[0], "RAISE") && TELLS.iter().any(|w| is_kw(&t[1], w)));
         }
-        if catches && writes || read.len() > 64 {
-            return true;
+        if catches && writes && tells || read.len() > 64 {
+            return (true, true, true);
         }
         for name in super::functions::called_routines(database, &body) {
             if read.contains(&name) {
@@ -428,12 +444,12 @@ pub(crate) async fn may_hide_a_write(database: &Arc<Database>, body: &str, tx: O
             }
             match super::functions::load(database, Some(&name), tx).await {
                 Ok(found) => bodies.extend(found.into_iter().map(|r| r.body)),
-                Err(_) => return true,
+                Err(_) => return (true, true, true),
             }
             read.push(name);
         }
     }
-    false
+    (catches, writes, tells)
 }
 
 #[cfg(test)]

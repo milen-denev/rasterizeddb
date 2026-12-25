@@ -66,9 +66,13 @@ pub(crate) mod comments;
 pub(crate) mod row_address;
 mod row_calls;
 pub(crate) mod row_version;
+pub mod replica_identity;
+pub(crate) mod not_null_names;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
 pub(crate) mod join_write;
+/// The values of a joined write's batch, found by each row's key.
+pub(crate) mod joined_values;
 pub(crate) mod delete_using;
 pub(crate) mod type_names;
 pub(crate) mod grouping_sets;
@@ -163,6 +167,7 @@ pub mod set_ops;
 pub(crate) mod union_stream;
 /// A select item's alias written without `AS`.
 pub(crate) mod select_aliases;
+pub(crate) mod search_cycle;
 pub(crate) mod select_sets;
 pub(crate) mod kept_rows;
 /// The branches of a set operation, one at a time.

@@ -1709,7 +1709,8 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
             (
                 "current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting" | "pg_current_wal_lsn"
                 | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port" | "pg_blocking_pids",
+                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port" | "pg_blocking_pids"
+                | "pg_safe_snapshot_blocking_pids",
                 true,
             ) => {
                 let open = j + gap;
@@ -1721,6 +1722,12 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                 let value = match word.as_str() {
                     "current_database" if args.is_empty() => Some(literal(session.database)),
                     "pg_backend_pid" if args.is_empty() => Some(session.backend_pid.to_string()),
+                    // (No READ ONLY DEFERRABLE transaction waits for its
+                    // snapshot here.)
+                    "pg_blocking_pids" | "pg_safe_snapshot_blocking_pids" if asks_of_null(args) => Some("NULL::integer[]".to_string()),
+                    "pg_safe_snapshot_blocking_pids" if !args.is_empty() => {
+                        Some(format!("(CASE WHEN 0 + ({args}) IS NULL THEN NULL::integer[] ELSE '{{}}'::integer[] END)"))
+                    }
                     "pg_blocking_pids" if !args.is_empty() => {
                         // (What it asks about may be `pg_backend_pid()`.)
                         let asked = format!("SELECT 0 + ({args})");
@@ -1864,6 +1871,11 @@ pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// `NULL`, or `NULL::integer`.
+fn asks_of_null(args: &str) -> bool {
+    args.split("::").next().is_some_and(|value| value.trim().eq_ignore_ascii_case("null"))
 }
 
 /// `pg_blocking_pids(asked)` as things stand: whom each waiting session waits

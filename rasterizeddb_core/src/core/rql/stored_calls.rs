@@ -97,6 +97,12 @@ impl Known {
         Known { routines, loaded, resolved: Mutex::new(HashMap::new()) }
     }
 
+    /// Whether these are `loaded`, as they would be read now. One that looks
+    /// for the permanent relations first is spelled by those there are.
+    fn is_of(&self, loaded: &[Routine]) -> bool {
+        self.loaded == loaded && !loaded.iter().any(Routine::temporaries_last)
+    }
+
     /// `text` with every call of these functions put in; `None` when it
     /// calls none of them.
     fn resolve(&self, text: &str) -> Result<Option<StdArc<str>>, String> {
@@ -134,6 +140,20 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         if calls.is_empty() {
             return Ok(changed.then_some(text));
         }
+        // Each written out in full first, from the last: its defaults, and
+        // its arguments by name.
+        let mut full = false;
+        for call in calls.iter().rev() {
+            if let Some(next) = functions::completed(&text, call, &routines[&call.name]).map_err(|(_, e)| e)? {
+                crate::core::stack_limit::fits_text(most, next.len()).map_err(|(_, e)| e)?;
+                text = next;
+                full = true;
+            }
+        }
+        if full {
+            changed = true;
+            continue;
+        }
         let mut put: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let names = super::call_scope::Text::new(&text);
         let mut written = text.len();
@@ -157,7 +177,7 @@ pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
     TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
     // Read again every other second: what was resolved stays when nothing
     // was replaced.
-    if KNOWN.get(&database.id).is_some_and(|known| known.loaded == loaded) {
+    if KNOWN.get(&database.id).is_some_and(|known| known.is_of(&loaded)) {
         return;
     }
     KNOWN.insert(database.id, StdArc::new(Known::of(database, loaded)));
@@ -168,7 +188,7 @@ pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
 pub(super) fn install_own(database: &Database, root: TxId, generation: u64, read_at: u64, loaded: Vec<Routine>) {
     TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
     let key = (database.id, root);
-    let same = OWN.get(&key).filter(|own| own.known.loaded == loaded).map(|own| own.known.clone());
+    let same = OWN.get(&key).filter(|own| own.known.is_of(&loaded)).map(|own| own.known.clone());
     let known = same.unwrap_or_else(|| StdArc::new(Known::of(database, loaded)));
     OWN.insert(key, Own { known, generation, read_at });
 }
@@ -234,7 +254,7 @@ pub(crate) struct Asking {
 impl Asking {
     /// The call with `args` in place of its own.
     pub(crate) fn with(&self, args: &[String]) -> String {
-        format!("{}({})", identifier(&self.routine.name), args.join(", "))
+        format!("{}({})", identifier(&self.routine.name), functions::argument_list(&self.routine, args))
     }
 
     /// This call of the constants `args`.
@@ -286,14 +306,20 @@ impl Functions {
         let routines = &self.0.routines;
         let mut out = Vec::new();
         for call in functions::outermost_calls(text, &|name: &str| routines.contains_key(name)) {
-            let Some(resolved) = put_in(routines, &text[call.span.clone()])? else { continue };
+            let written = &text[call.span.clone()];
+            let Some(resolved) = put_in(routines, written)? else { continue };
             if !super::table_defaults::holds_a_query(&resolved) && !super::table_defaults::asks_the_session(&resolved) {
                 continue;
             }
             let named = &routines[&call.name];
-            let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
+            // With what it leaves out, each of its arguments in its place.
+            let own = functions::Call { span: 0..written.len(), ..call.clone() };
+            let full = functions::completed(written, &own, named).map_err(|(_, e)| e)?;
+            let full = full.and_then(|full| functions::outermost_calls(&full, &|name: &str| name == call.name).into_iter().next());
+            let args = full.map_or(call.args, |full| full.args);
+            let routine = named.iter().find(|r| r.arg_types.len() == args.len()).or_else(|| named.first());
             if let Some(routine) = routine {
-                out.push(Asking { span: call.span, args: call.args, routine: routine.clone() });
+                out.push(Asking { span: call.span, args, routine: routine.clone() });
             }
         }
         Ok(out)
@@ -477,6 +503,8 @@ pub(crate) enum User {
     Check { table: String, name: String },
     /// Over an expression, or with a predicate.
     Index { table: String, name: String },
+    /// The hidden column of an expression whose index is dropped: no client's.
+    Unused { table: String, column: String },
 }
 
 impl User {
@@ -489,7 +517,9 @@ impl User {
         };
         match self {
             User::Default { table, column } => format!("default value for column {} of table {}", pg_ident(column), shown(table)),
-            User::Generated { table, column } => format!("column {} of table {}", pg_ident(column), shown(table)),
+            User::Generated { table, column } | User::Unused { table, column } => {
+                format!("column {} of table {}", pg_ident(column), shown(table))
+            }
             User::Check { table, name } => format!("constraint {} on table {}", pg_ident(name), shown(table)),
             User::Index { name, .. } => format!("index {}", shown(name)),
         }
@@ -497,7 +527,11 @@ impl User {
 
     pub(crate) fn table(&self) -> &str {
         match self {
-            User::Default { table, .. } | User::Generated { table, .. } | User::Check { table, .. } | User::Index { table, .. } => table,
+            User::Default { table, .. }
+            | User::Generated { table, .. }
+            | User::Check { table, .. }
+            | User::Index { table, .. }
+            | User::Unused { table, .. } => table,
         }
     }
 }
@@ -519,7 +553,8 @@ pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bo
         let mut indexes: Vec<String> = Vec::new();
         for g in schema.generated.iter().filter(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
             let before = indexes.len();
-            if crate::core::rql::expression_key::is_column(&g.column) {
+            let of_an_index = crate::core::rql::expression_key::is_column(&g.column);
+            if of_an_index {
                 let of_it = |k: &&crate::core::rql::unique_key::UniqueKey| {
                     !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&g.column))
                 };
@@ -530,7 +565,8 @@ pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bo
                 }
             }
             if indexes.len() == before {
-                found.push(User::Generated { table: table(), column: g.column.clone() });
+                let (table, column) = (table(), g.column.clone());
+                found.push(if of_an_index { User::Unused { table, column } } else { User::Generated { table, column } });
             }
         }
         for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
@@ -873,6 +909,9 @@ mod tests {
             kind: RoutineKind::Function,
             arg_names: vec![arg.to_string()],
             arg_modes: String::new(),
+            arg_defaults: Vec::new(),
+            variadic: false,
+            declared: Vec::new(),
             arg_types: vec!["int".to_string()],
             return_type: "int".to_string(),
             returns_set: false,

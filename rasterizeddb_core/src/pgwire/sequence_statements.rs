@@ -30,6 +30,8 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[
     };
     names
         .iter()
+        // A session's temporary one is its own.
+        .filter(|name| !sequence_catalog::is_temporary(database.id, name))
         .find(|name| !privileges::owns(&rows, &state.principal.name, name))
         .map(|name| ("42501", format!("must be owner of sequence {name}")))
 }
@@ -148,8 +150,9 @@ async fn in_a_block(
 }
 
 /// `ALTER SEQUENCE` of a serial or identity column's, which is a counter with
-/// no row of its own: it starts at 1 and steps by 1, and only where it stands
-/// can be changed. As a `setval`, that is not taken back by a `ROLLBACK`.
+/// no row of its own: it starts at 1 and steps by 1. Where it stands is changed
+/// as by a `setval`, which is not taken back by a `ROLLBACK`; for any other
+/// option it gets a row ([`with_a_row`]).
 async fn alter_counter(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -165,7 +168,15 @@ async fn alter_counter(
     }
     let rest = sequence_catalog::beyond_a_counter(options);
     let owned = options.owned_by.as_ref().is_none_or(|by| by.replace('"', "").eq_ignore_ascii_case(&format!("{table}.{column}")));
-    if renamed || !owned || rest != sequence_catalog::SequenceOptions::default() {
+    let changed = rest != sequence_catalog::SequenceOptions::default();
+    // (A temporary table's has no row, and one shard's part of a table counts
+    // in a range of its own.)
+    let bound = sequence_catalog::temporary_counter(database, name).is_some()
+        || (database.partitioned_table(table).is_some() && !database.held_whole());
+    if changed && owned && !renamed && !bound {
+        return with_a_row(database, state, name, table, column, options).await;
+    }
+    if renamed || !owned || changed {
         let message = format!(
             "sequence \"{shown}\" is the counter of column \"{}\", which starts at 1 and steps by 1: only RESTART is supported for it (HINT: \
              For other options, CREATE SEQUENCE one and give it to the column as its default.)",
@@ -180,6 +191,60 @@ async fn alter_counter(
             return Ok(Err((sqlstate_for(&e), e)));
         }
     }
+    Ok(Ok(()))
+}
+
+/// Makes the counter `name` of `table.column` a sequence with a row, which
+/// goes on from where the counter stands, with `options` applied. The column
+/// reads it by the name it always had, and owns it, as `OWNED BY` says.
+async fn with_a_row(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    table: &str,
+    column: &str,
+    options: &sequence_catalog::SequenceOptions,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let failed = |e: String| Ok(Err((sqlstate_for(&e), e)));
+    let Some(tx) = state.current_tx() else {
+        return Ok(Err(("XX000", "the statement's transaction was not opened".to_string())));
+    };
+    let kind = database.schema_view(table).and_then(|view| {
+        view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| match f.db_type {
+            crate::core::db_type::DbType::I16 => "smallint",
+            crate::core::db_type::DbType::I32 => "integer",
+            _ => "bigint",
+        })
+    });
+    let as_made = sequence_catalog::SequenceOptions {
+        data_type: Some(kind.unwrap_or("bigint").to_string()),
+        owned_by: Some(format!("{table}.{column}")),
+        ..Default::default()
+    };
+    let mut def = match sequence_catalog::definition_of(name, &as_made) {
+        Ok(def) => def,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    // Above the rows there are, as after a restart; then no other session
+    // takes a value of it.
+    if let Err(e) = Box::pin(crate::core::rql::executor::ready_sequence(database, name, Some(tx))).await {
+        return failed(e);
+    }
+    if let Err(e) = sequence_catalog::hold(database, name, tx).await {
+        return failed(e);
+    }
+    if let Some(last) = sequence::current(database.id, name).filter(|last| *last > 0) {
+        def.last_value = last;
+        def.is_called = true;
+    }
+    if let Err(refusal) = sequence_catalog::apply(&mut def, options, false) {
+        return Ok(Err(refusal));
+    }
+    def.owned_by = format!("{table}.{column}");
+    if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
+        return failed(e);
+    }
+    Box::pin(super::privilege_statements::own_with_table(database, state, name, table)).await;
     Ok(Ok(()))
 }
 
@@ -205,6 +270,10 @@ async fn change(
     crate::core::rql::executor::settle_restarts(database);
     match statement {
         SequenceStatement::Create { name, if_not_exists, options } => {
+            let temporary = sequence_catalog::name_of_temporary(&name).is_some();
+            if temporary && options.owned_by.as_ref().is_some_and(|by| !by.is_empty()) {
+                return Ok(Err(("0A000", "OWNED BY of a temporary sequence is not supported yet".to_string())));
+            }
             if relation_taken(database, &name, Some(tx)).await
                 || sequence_catalog::implicit_sequences(database).iter().any(|(s, _, _)| *s == name)
             {
@@ -221,6 +290,9 @@ async fn change(
                 Ok(def) => def,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            if temporary {
+                sequence_catalog::note_temporary(database.id, &name);
+            }
             if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
                 return failed(e);
             }
@@ -249,6 +321,15 @@ async fn change(
             if let Some(refusal) = refusal {
                 return Ok(Err(refusal));
             }
+            let temporary = sequence_catalog::is_temporary(database.id, &name);
+            if temporary && options.owned_by.as_ref().is_some_and(|by| !by.is_empty()) {
+                return Ok(Err(("0A000", "OWNED BY of a temporary sequence is not supported yet".to_string())));
+            }
+            // Renamed, it stays its session's.
+            let rename_to = match rename_to {
+                Some(to) if temporary => crate::core::rql::temp_views::beside(&name, &to),
+                other => other,
+            };
             // From here no other session takes a value of it.
             if let Err(e) = sequence_catalog::hold(database, &name, tx).await {
                 return failed(e);
@@ -273,6 +354,9 @@ async fn change(
             if let Some(to) = &rename_to {
                 if relation_taken(database, to, Some(tx)).await {
                     return Ok(Err(("42P07", format!("relation \"{to}\" already exists"))));
+                }
+                if temporary {
+                    sequence_catalog::note_temporary(database.id, to);
                 }
                 def.name = to.clone();
             }

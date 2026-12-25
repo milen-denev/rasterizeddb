@@ -14,6 +14,37 @@ use crate::core::rql::catalog_model::Model;
 pub(crate) const SCHEMA: &str = "pg_temp_3";
 pub(crate) const SCHEMA_OID: i64 = 16_383;
 
+/// The temporary tables, by database and real name, that have rows of their
+/// own in the catalogue's tables: a trigger, a policy, an owner and grants.
+/// Whoever drops one takes those out with it.
+static WITH_ROWS: std::sync::LazyLock<dashmap::DashSet<(u64, String)>> = std::sync::LazyLock::new(dashmap::DashSet::new);
+
+/// Notes that rows are about to be written of the temporary table `real`.
+pub(crate) fn note_rows(database: u64, real: &str) {
+    WITH_ROWS.insert((database, real.to_string()));
+}
+
+/// Whether [`note_rows`] was told of `real`.
+pub(crate) fn has_rows(database: u64, real: &str) -> bool {
+    WITH_ROWS.contains(&(database, real.to_string()))
+}
+
+/// Deletes the catalogue's rows of the temporary table `real`, which is gone.
+pub(crate) async fn delete_rows(database: &rclite::Arc<crate::core::database::Database>, real: &str) {
+    use crate::core::rql::{policies, privileges, triggers};
+    if !has_rows(database.id, real) {
+        return;
+    }
+    let filter = format!("relation = {}", crate::auth::quote(real));
+    let mut deleted = triggers::remove_table(database, real, None).await;
+    deleted = deleted.and(policies::remove(database, real, None, None).await);
+    deleted = deleted.and(privileges::delete_where(database, &filter, None).await);
+    match deleted {
+        Ok(()) => _ = WITH_ROWS.remove(&(database.id, real.to_string())),
+        Err(e) => log::warn!("the triggers, policies and grants of a temporary table that is gone could not be deleted: {e}"),
+    }
+}
+
 /// Each table as (the name the session writes, the real one).
 pub(crate) type Own = Arc<[(String, String)]>;
 

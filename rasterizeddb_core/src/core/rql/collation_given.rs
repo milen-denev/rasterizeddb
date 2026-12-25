@@ -1887,6 +1887,10 @@ fn sorted_by<'q>(query: &'q str, at: usize, named: &str) -> Option<Vec<&'q str>>
     };
     let of_the_item = |term: &&str| {
         let word = term.split_whitespace().next().unwrap_or("").trim_end_matches(';');
+        // (`t COLLATE x` is an expression, of the column that is read.)
+        if past(term, word.len(), "COLLATE").is_some() {
+            return false;
+        }
         word.trim_matches('"').eq_ignore_ascii_case(name) || word.parse::<usize>().is_ok_and(|n| n == number)
     };
     Some(split_top_level(&query[by..], b',').into_iter().filter(of_the_item).collect())
@@ -2054,6 +2058,10 @@ mod tests {
             (
                 "SELECT DISTINCT ON (t COLLATE rdb_ci) t COLLATE rdb_ci, id FROM p ORDER BY t COLLATE rdb_ci, id",
                 "SELECT DISTINCT ON (__rdb_ci_key(t)) __rdb_ci_text(t) AS t, id FROM p ORDER BY __rdb_ci_key(t), id",
+            ),
+            (
+                "SELECT DISTINCT ON (id) id, t COLLATE rdb_ci FROM p ORDER BY id, t COLLATE rdb_ci",
+                "SELECT DISTINCT ON (id) id, __rdb_ci_text(t) AS t FROM p ORDER BY id, __rdb_ci_key(t)",
             ),
             ("SELECT max(t COLLATE rdb_ci) OVER () FROM p", "SELECT max(__rdb_ci_text(t)) OVER () FROM p"),
             (

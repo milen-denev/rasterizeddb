@@ -200,8 +200,7 @@ async fn a_subquery_s_bigint_is_one_in_a_join_and_in_a_group() {
     }
 }
 
-/// The sequence options of an identity column that are not built are refused, not
-/// passed over; a sequence that is an object of its own goes on under its name when
+/// The sequence options of an identity column are not passed over; a sequence that is an object of its own goes on under its name when
 /// its table is renamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_table_s_sequence_follows_its_name_and_its_options_are_not_passed_over() {
@@ -213,10 +212,10 @@ async fn a_table_s_sequence_follows_its_name_and_its_options_are_not_passed_over
         "INSERT INTO r (v) VALUES (1)",
         "ALTER TABLE r RENAME TO r2",
     ], &[
-        ("ALTER TABLE ii ALTER COLUMN i SET INCREMENT BY 3", "!0A000 ALTER COLUMN … SET INCREMENT BY 3 is not supported yet"),
-        ("ALTER TABLE ii ALTER COLUMN i SET START WITH 30", "!0A000 ALTER COLUMN … SET START WITH 30 is not supported yet"),
+        ("ALTER TABLE ii ALTER COLUMN i SET INCREMENT BY 3", ""),
+        ("ALTER TABLE ii ALTER COLUMN i SET START WITH 30", ""),
         ("ALTER TABLE ii ALTER COLUMN v SET MAXVALUE 2", "!55000 column \"v\" of relation \"ii\" is not an identity column"),
-        ("INSERT INTO ii (v) VALUES (1), (2) RETURNING i", "1 / 2"),
+        ("INSERT INTO ii (v) VALUES (1), (2) RETURNING i", "1 / 4"),
         ("SELECT pg_get_serial_sequence('r2', 'id')", "public.r_id_seq"),
         ("INSERT INTO r2 (v) VALUES (2) RETURNING id > 1", "t"),
         ("DROP TABLE r2", ""),

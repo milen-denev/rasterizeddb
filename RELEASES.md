@@ -22,7 +22,9 @@
 - **`EXCLUDE` constraints are kept and checked** (`23P01`), with `=`, `<>`, `&&` and `-|-`. A table that was made with one by 1.2.9 or older must have it added again: `ALTER TABLE booking ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =, during WITH &&)` ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
 - **`DEFERRABLE` works for `UNIQUE` and `PRIMARY KEY`, and `NOT NULL a` as a constraint of the table is kept.** Declare such a key again in a table made by an earlier version, and run `ALTER COLUMN a SET NOT NULL` there.
 - **`ALTER TABLE … DISABLE TRIGGER`, `COPY` with `FORCE_NULL` and `DROP INDEX a, b` are supported.** `ALTER TABLE … INHERIT` and a table constraint of an unknown kind are refused (`0A000`, `42601`).
-- **In CSV, `ESCAPE` is the `QUOTE` character unless it is given**, as in PostgreSQL. Load a file that 1.2.9 wrote with a `QUOTE` of your own with `ESCAPE '"'`.
+- **`COPY` reads its data as PostgreSQL 18 does**, through a gateway too: in text format a line feed behind a backslash belongs to the value, and `\.` that is not alone on its line is refused (`22P04`). In CSV a line of `\.` is a value unless it is the last line, and without `ESCAPE` the escape is the quote: load a file that 1.2.9 wrote with a `QUOTE` of your own with `ESCAPE '"'`.
+- **`NOT NULL` constraints have names and stand in `pg_constraint`**, as in PostgreSQL 18. A tool that lists constraints will show them.
+- **`CREATE INDEX` refuses words behind its columns that are none of its clauses** (`42601`), such as `DEFERRABLE`, and a PL/pgSQL function with a wrong cursor argument, option or `ALIAS` is refused when it is created. `SET check_function_bodies = off` keeps such a function.
 - **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
 - **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
 
@@ -60,9 +62,9 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 
 ### New SQL
 
-- **`to_char` of a number takes PostgreSQL's templates**, window frames take an interval (`RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`), a query in `FROM` needs no name, and `pg_blocking_pids` tells who a session waits for.
+- **`to_char` of a number takes PostgreSQL's templates**, `RANGE` frames take intervals and fractions (`RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`), windows work without a `FROM`, a recursive `WITH` takes `SEARCH` and `CYCLE`, a query in `FROM` needs no name, and `pg_blocking_pids` tells who a session waits for.
 - **Views can be written**: `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a view of one table, with `WITH CHECK OPTION`, defaults of its own, and `INSTEAD OF` triggers for any other view. `security_barrier` and `security_invoker` are supported.
-- **Temporary and recursive views**: `CREATE TEMP VIEW` makes a view for its session, as does a `CREATE VIEW` over a temporary table. `CREATE RECURSIVE VIEW` works too.
+- **Temporary and recursive views**: `CREATE TEMP VIEW` makes a view for its session, as does a `CREATE VIEW` over a temporary table. `CREATE RECURSIVE VIEW` works too. So do `CREATE TEMP SEQUENCE`, and `GRANT`, policies and triggers on temporary tables.
 - **SQL cursors**: `DECLARE`, `FETCH` and `MOVE` in every direction, `WITH HOLD`, and `UPDATE` or `DELETE … WHERE CURRENT OF`. `pg_dump --inserts` works through them ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#cursors)).
 - **`RETURNING old.x, new.x`** gives a row as it was and as it is, also from `MERGE`. `MERGE` works on tables without a key, into views, in a `WITH` and with a join as its source.
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
@@ -73,13 +75,15 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Dates take `infinity`, `'today'`, zone names and `AM`/`PM`.** `date_trunc` takes a time zone, and `AT LOCAL` works.
 - **`CREATE COLLATION` gives the case-insensitive collations names of your own**, and `COLLATE` works in conditions, sorting, grouping, joins and views ([docs/collations.md](docs/collations.md)).
 - **Columns may be `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole` or `regnamespace`.** The `reg` types show the object's name and follow its rename. Arrays may be of `oid` and `name`.
-- **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
+- **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, the options of an identity column (`INCREMENT`, `START`, `CYCLE` and the rest), `REPLICA IDENTITY` in all its forms, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
 - **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from 1.2.9 that calls a `LANGUAGE sql` function again, so that it follows the function.
 - **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
 
 ### Functions and triggers
 
-- **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body.
+- **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body. An error in a body names the function, the line and the statement (`CONTEXT`).
+- **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. A 1.2.9 server reads such a function's row, but does not run it.
+- **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, at most 100000. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
@@ -136,7 +140,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 ### Known limits
 
-- **Not supported yet** (`0A000`): `CREATE TEMP SEQUENCE`; `GRANT`, policies and triggers on temporary tables; a materialized view over one; `OUT` and `INOUT` parameters of functions (procedures have them). `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
+- **Not supported yet** (`0A000`): a materialized view over a temporary table. `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
 - `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
 - A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
 

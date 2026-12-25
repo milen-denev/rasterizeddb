@@ -193,16 +193,16 @@ async fn a_table_that_is_not_to_be_scanned_is_refused() {
     let _on = SWITCH.read().await;
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    grouped(&db, &mut s, "sr", 100).await;
-    fallback::refused_for_tests().lock().unwrap().insert("sr".to_string());
+    grouped(&db, &mut s, "sr_alone", 100).await;
+    fallback::refused_for_tests().lock().unwrap().insert("sr_alone".to_string());
     for q in [
-        "SELECT count(*) FROM sr WHERE quote_ident(id::text) <> ''",
-        "SELECT md5(z.v::text) FROM (SELECT v FROM sr WHERE quote_ident(id::text) <> '') z",
+        "SELECT count(*) FROM sr_alone WHERE quote_ident(id::text) <> ''",
+        "SELECT md5(z.v::text) FROM (SELECT v FROM sr_alone WHERE quote_ident(id::text) <> '') z",
     ] {
         let e = send(&db, &mut s, q).await.expect_err(q);
         assert!(e.contains("0A000") && e.contains("column-only"), "{q}: {e}");
     }
-    assert_eq!(line(&db, &mut s, "SELECT count(*), sum(v) FROM sr").await, "100|5050");
+    assert_eq!(line(&db, &mut s, "SELECT count(*), sum(v) FROM sr_alone").await, "100|5050");
 }
 
 /// A table that is scanned, not copied, gives a cursor the rows before one

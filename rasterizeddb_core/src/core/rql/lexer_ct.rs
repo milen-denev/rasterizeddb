@@ -353,6 +353,9 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 }
                 match crate::core::rql::unique_key::not_null_clause(col_def) {
                     Ok(Some(column)) => {
+                        if let Ok((Some(given), _)) = crate::core::rql::unique_key::split_constraint_name(col_def) {
+                            type_modifiers.extend(crate::core::rql::not_null_names::record(&column, &given));
+                        }
                         not_null_columns.push(column);
                         continue;
                     }
@@ -770,6 +773,9 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             if constraints.nullable {
                 nullable_columns.push(name.clone());
             }
+            if let Some((_, given)) = crate::core::rql::not_null_names::written(&tokens[1 + tokens_used..]) {
+                type_modifiers.extend(crate::core::rql::not_null_names::record(&name, &given));
+            }
             if constraints.unique && !of_the_table {
                 unique_columns.push(name.clone());
             }
@@ -825,6 +831,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         // b)` left both nullable, and `INSERT … VALUES (NULL, 1)` was stored.
         // Nullability is the companion column, so a key column gets none.
         nullable_columns.retain(|c| !key_columns.iter().any(|k| k == c));
+        if let Some(refusal) = crate::core::rql::not_null_names::given_twice(&table_name, &type_modifiers, &checks, &unique_keys) {
+            rejection.replace(refusal);
+            return None;
+        }
         if let Some(unknown) = not_null_columns.iter().find(|c| !columns.iter().any(|have| have.name.eq_ignore_ascii_case(c))) {
             rejection.replace(format!("column \"{unknown}\" of relation \"{table_name}\" does not exist"));
             return None;

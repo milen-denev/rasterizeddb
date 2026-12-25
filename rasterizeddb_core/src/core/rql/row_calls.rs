@@ -109,7 +109,7 @@ async fn in_ordinality(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
 
 /// Whether the name at `start` is one given to a relation or a column, or a
 /// table's, and calls nothing.
-fn is_a_name(sql: &str, call: &Call) -> bool {
+pub(super) fn is_a_name(sql: &str, call: &Call) -> bool {
     let before = sql[..call.span.start].trim_end();
     let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
     let word = &before[word..];
@@ -194,7 +194,11 @@ async fn in_expressions(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -
                 }
                 Some((span, field)) => {
                     if !rows.columns.iter().any(|(c, _)| *c == field) {
-                        return Err(("42703", format!("column \"{field}\" not found in data type {}", routine.return_type)));
+                        let message = match routine.returns() {
+                            "record" => format!("could not identify column \"{field}\" in record data type"),
+                            ty => format!("column \"{field}\" not found in data type {ty}"),
+                        };
+                        return Err(("42703", message));
                     }
                     (span, one(&field), Some(field))
                 }

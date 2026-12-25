@@ -129,6 +129,11 @@ async fn a_with_before_any_query() {
             ("INSERT INTO wt (b, a) (WITH q AS (SELECT 4 AS x) SELECT x, x + 1 FROM q UNION ALL SELECT 6, 7) RETURNING a", &["5", "7"]),
             ("INSERT INTO wt (VALUES (8, 9)) RETURNING b", &["9"]),
             ("SELECT count(*) FROM wt", &["6"]),
+            // One that has more after it, in parentheses.
+            ("SELECT * FROM (VALUES (1, 2) UNION ALL VALUES (2, 3)) s ORDER BY 1", &["1,2", "2,3"]),
+            ("SELECT * FROM (VALUES (1), (2) ORDER BY 1 DESC LIMIT 1) s(i)", &["2"]),
+            ("WITH s(i, b) AS (VALUES (1, 2) UNION ALL VALUES (2, 3)) SELECT * FROM s ORDER BY 1", &["1,2", "2,3"]),
+            ("SELECT 'y' WHERE EXISTS (VALUES (1) UNION VALUES (2)) AND 1 IN (VALUES (1) UNION VALUES (2))", &["y"]),
         ],
     )
     .await;
@@ -212,6 +217,7 @@ async fn a_type_beside_another() {
             ("SELECT CASE WHEN id = 1 THEN t ELSE d END FROM ty", "42846", "CASE/WHEN could not convert type time without time zone to date"),
             ("SELECT coalesce(t, '1 hour'::interval) FROM ty", "42804", "COALESCE types time without time zone and interval cannot be matched"),
             ("SELECT ARRAY['10:00'::time, '1 hour'::interval]", "42804", "ARRAY types time without time zone and interval cannot be matched"),
+            ("SELECT ARRAY['2020-01-01'::date, '1 hour'::interval]", "42804", "ARRAY types date and interval cannot be matched"),
         ],
     )
     .await;
@@ -285,6 +291,9 @@ async fn a_varying_text_beside_a_padded_one() {
         ("(v, id) = ANY (SELECT c, 2 FROM vb)", &["2"]),
         ("(a.v, a.u) IN (SELECT c, u FROM vb)", &["1", "2"]),
         ("(v, id) IS NOT DISTINCT FROM (c, id)", &["1", "2"]),
+        ("(v, id) IS DISTINCT FROM (c, id)", &["3"]),
+        ("(c, id) IS NOT DISTINCT FROM ('ab', 1)", &["1"]),
+        ("(u, id) IS NOT DISTINCT FROM ((SELECT 2), id)", &["2"]),
         ("v IS DISTINCT FROM 'ab'::bpchar", &["3"]),
         ("v IS NOT DISTINCT FROM c", &["1", "2"]),
         ("NOT (v IS NOT DISTINCT FROM c)", &["3"]),
@@ -521,6 +530,7 @@ async fn an_outer_joins_nullable_side_is_locked_where_its_rows_are_there() {
         "select rt.id from rt natural left join ru for update",
         "select rt.id from rt left join (select * from ru) u on rt.id=u.id for update",
         "select id from rt where exists (select 1 from rt a left join ru on a.id=ru.id for update)",
+        "with q as (select a.id from rt a left join ru on a.id=ru.id for update) select * from q",
         "select rt.id from rt left join ru on rt.id=ru.id where ru is not null for update",
         "select rt.id from rt left join ru on rt.id=ru.id where ru is null for update",
         "select rt.id from rt left join ru on rt.id=ru.id where coalesce(ru.w=5,false) for update",
@@ -584,6 +594,9 @@ async fn a_case_insensitive_text_in_groups_of_a_join() {
             ("SELECT a.g FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.g HAVING count(DISTINCT a.n) = 1 ORDER BY 1", &["1", "2", "3"]),
             ("SELECT a.g FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.g HAVING max(a.n) = 'B' ORDER BY 1", &["2"]),
             ("SELECT DISTINCT ON (t COLLATE ci) t COLLATE ci, id FROM cb ORDER BY t COLLATE ci, id", &["a,1", "b,2"]),
+            ("SELECT DISTINCT ON (t COLLATE ci) id, t COLLATE ci FROM cb ORDER BY t COLLATE ci, id", &["1,a", "2,b"]),
+            ("SELECT DISTINCT ON (id) t COLLATE ci FROM cb ORDER BY id", &["a", "b", "B"]),
+            ("SELECT * FROM (SELECT id, t COLLATE ci FROM cb ORDER BY t COLLATE ci DESC, id) q", &["2,b", "3,B", "1,a"]),
         ],
     )
     .await;

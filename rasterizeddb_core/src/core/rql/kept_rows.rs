@@ -8,7 +8,7 @@
 
 use super::expr::Value;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 type Answers = HashMap<String, Option<String>>;
 
@@ -17,7 +17,13 @@ type Answers = HashMap<String, Option<String>>;
 struct Given {
     answers: Answers,
     errors: HashMap<String, String>,
+    /// Set while the arguments are being found: those with no answer, which
+    /// are NULL meanwhile.
+    asked: Option<Mutex<Asked>>,
 }
+
+/// Sets of arguments, by their text.
+type Asked = HashMap<String, Vec<Option<String>>>;
 
 static KEPT: LazyLock<dashmap::DashMap<String, Given>> = LazyLock::new(dashmap::DashMap::new);
 
@@ -35,17 +41,57 @@ impl Kept {
 
     /// [`Kept::new`], with the error the call raised for each other set.
     pub(crate) fn with_errors(answers: Answers, errors: HashMap<String, String>) -> Self {
-        let mut bytes = [0u8; 16];
-        crate::auth::fill_random(&mut bytes);
-        let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        KEPT.insert(key.clone(), Given { answers, errors });
+        let key = new_key();
+        KEPT.insert(key.clone(), Given { answers, errors, asked: None });
         Kept { key }
+    }
+
+    /// With no answers yet: a statement that asks notes what it asks for
+    /// ([`Kept::asked`]).
+    pub(crate) fn asking() -> Self {
+        let key = new_key();
+        KEPT.insert(key.clone(), Given { answers: Answers::new(), errors: HashMap::new(), asked: Some(Mutex::default()) });
+        Kept { key }
+    }
+
+    /// The arguments that were asked for since and have no answer.
+    pub(crate) fn asked(&self) -> Vec<Vec<Option<String>>> {
+        let Some(given) = KEPT.get(&self.key) else { return Vec::new() };
+        let Some(asked) = &given.asked else { return Vec::new() };
+        std::mem::take(&mut *asked.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect()
+    }
+
+    /// What the function gave for `values`.
+    pub(crate) fn answer(&self, values: &[Option<String>], answer: Option<String>) {
+        if let Some(mut given) = KEPT.get_mut(&self.key) {
+            given.answers.insert(arguments(values.iter().map(Option::as_deref)), answer);
+        }
+    }
+
+    /// The answer there is for `values`.
+    pub(crate) fn answered(&self, values: &[Option<String>]) -> Option<String> {
+        KEPT.get(&self.key)?.answers.get(&arguments(values.iter().map(Option::as_deref))).cloned().flatten()
+    }
+
+    /// Under another key from here on, for a text that is run again: nothing
+    /// kept of the last one is of this. `last`: it has every answer it will.
+    pub(crate) fn again(&mut self, last: bool) {
+        let Some((_, mut given)) = KEPT.remove(&self.key) else { return };
+        given.asked = (!last).then(Mutex::default);
+        self.key = new_key();
+        KEPT.insert(self.key.clone(), given);
     }
 
     /// The error of the call that `message`, a statement's, speaks of.
     pub(crate) fn raised(&self, message: &str) -> Option<String> {
         KEPT.get(&self.key)?.errors.values().find(|e| message.contains(e.as_str())).cloned()
     }
+}
+
+fn new_key() -> String {
+    let mut bytes = [0u8; 16];
+    crate::auth::fill_random(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Drop for Kept {
@@ -66,10 +112,13 @@ pub(crate) fn arguments<'v>(values: impl Iterator<Item = Option<&'v str>>) -> St
     out
 }
 
+/// The most different arguments one function is run for in a statement.
+pub(crate) const MOST_ASKED: usize = 100_000;
+
 const CALL: &str = "__rdb_kept_rows(";
 
 /// Whether `sql` asks for rows kept here.
-pub(super) fn asks(sql: &str) -> bool {
+pub(crate) fn asks(sql: &str) -> bool {
     crate::core::sql_scan::contains_ignore_ascii_case(sql, CALL.as_bytes())
 }
 
@@ -119,6 +168,15 @@ pub(super) fn find(args: &[Value]) -> Result<Value, String> {
         return Err("55000: the rows of this function are no longer kept".to_string());
     };
     let arguments = arguments(given.iter().map(Option::as_deref));
+    if let Some(asked) = &kept.asked
+        && !kept.answers.contains_key(&arguments)
+    {
+        let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.len() <= MOST_ASKED {
+            asked.entry(arguments).or_insert_with(|| given.to_vec());
+        }
+        return Ok(Value::Null);
+    }
     if let Some(error) = kept.errors.get(&arguments) {
         return Err(error.clone());
     }
@@ -159,6 +217,29 @@ mod tests {
         assert_eq!(find(&[text(&kept.key), text("0")]).unwrap_err(), "P0001: boom");
         assert_eq!(kept.raised("could not check: P0001: boom").as_deref(), Some("P0001: boom"));
         assert_eq!(kept.raised("division by zero"), None);
+    }
+
+    #[test]
+    fn what_has_no_answer_is_noted_while_arguments_are_found() {
+        let text = |s: &str| Value::Data { bytes: s.as_bytes().to_vec(), db_type: DbType::STRING };
+        let mut kept = Kept::asking();
+        assert!(matches!(find(&[text(&kept.key), text("1")]), Ok(Value::Null)));
+        assert!(matches!(find(&[text(&kept.key), text("0")]), Ok(Value::Null)));
+        let mut asked = kept.asked();
+        asked.sort();
+        assert_eq!(asked, [[Some("0".to_string())], [Some("1".to_string())]]);
+        kept.answer(&asked[0], None);
+        kept.answer(&asked[1], Some("one".to_string()));
+        assert_eq!(kept.answered(&asked[1]).as_deref(), Some("one"));
+        let before = kept.key.clone();
+        kept.again(false);
+        assert!(find(&[text(&before), text("1")]).unwrap_err().starts_with("55000: "));
+        assert!(matches!(find(&[text(&kept.key), text("0")]), Ok(Value::Null)));
+        assert!(matches!(find(&[text(&kept.key), text("1")]), Ok(Value::Data { bytes, .. }) if bytes == b"one"));
+        assert!(kept.asked().is_empty());
+        kept.again(true);
+        assert!(matches!(find(&[text(&kept.key), text("0")]), Ok(Value::Null)));
+        assert!(find(&[text(&kept.key), text("2")]).unwrap_err().starts_with("40001: "));
     }
 
     #[test]

@@ -336,8 +336,10 @@ async fn the_temporary_schema_makes_a_table_temporary() {
         ("select x from pg_temp.pq", "3"),
         ("create view pg_temp.pv as select 1 as a", ""),
         ("select * from pv", "1"),
-        // (PostgreSQL makes one; here a sequence is never temporary.)
-        ("create sequence pg_temp.ps", "!0A000 CREATE TEMPORARY SEQUENCE is not supported yet"),
+        ("create sequence pg_temp.ps", ""),
+        ("select nextval('ps')", "1"),
+        ("drop sequence pg_temp.ps", ""),
+        ("select nextval('ps')", "!42P01 relation \"ps\" does not exist"),
     ])
     .await;
 }

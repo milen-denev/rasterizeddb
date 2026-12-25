@@ -1066,11 +1066,8 @@ impl<'a, 'b> QueryParser<'a, 'b> {
                             let reason = crate::core::jsonb::encode_text(&text)
                                 .err()
                                 .unwrap_or_default();
-                            return Err(format!(
-                                "invalid input syntax for type json: {} ({})",
-                                crate::core::value_codec::quote_sql(&text),
-                                reason
-                            ));
+                            let reason = format!("{} ({reason})", crate::core::value_codec::quote_sql(&text));
+                            return Err(crate::core::json_text::refusal(&text, &reason));
                         }
                         // PostgreSQL reads the constant before a row, too.
                         None if matches!(left_type, DbType::INET | DbType::CIDR) => {
@@ -1453,11 +1450,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
         fn json_literal(literal: &MemoryBlock) -> Result<MemoryBlock, String> {
             let text = String::from_utf8_lossy(literal.into_slice());
             let bytes = crate::core::jsonb::encode_text(&text).map_err(|reason| {
-                format!(
-                    "invalid input syntax for type json: {} ({})",
-                    crate::core::value_codec::quote_sql(&text),
-                    reason
-                )
+                crate::core::json_text::refusal(&text, &format!("{} ({reason})", crate::core::value_codec::quote_sql(&text)))
             })?;
             let mut mb = MEMORY_POOL.acquire(bytes.len());
             mb.into_slice_mut().copy_from_slice(&bytes);

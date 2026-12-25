@@ -174,11 +174,58 @@ pub(crate) fn by_branch(
 /// A `VALUES` list that is a branch, as the `SELECT` it means: the engine's
 /// readers of a branch's types and rows know a `SELECT` alone. More than one
 /// row is a derived table of them, as a group of branches in brackets is
-/// written (`sql_scan::plain_branch_parentheses`).
+/// written (`sql_scan::plain_branch_parentheses`). In a query in parentheses
+/// (`FROM (VALUES (1) UNION VALUES (2)) v`) one that has an `ORDER BY` or a
+/// `LIMIT` too, which only a `SELECT` is read with.
 pub(crate) fn values_as_selects(sql: &str) -> Option<String> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"values") {
         return None;
     }
+    let mut text = branches_as_selects(sql);
+    // They nest: each round writes the outermost.
+    while let Some(next) = inner_values_as_selects(text.as_deref().unwrap_or(sql)) {
+        text = Some(next);
+    }
+    text
+}
+
+fn inner_values_as_selects(sql: &str) -> Option<String> {
+    use super::whole_rows::Text;
+    // Nearly every list ends here, before it is taken apart.
+    let opens = |at: usize| ["VALUES", "WITH"].iter().any(|word| starts_with_keyword(sql[at + 1..].trim_start(), word));
+    let mut brackets = memchr::memchr_iter(b'(', sql.as_bytes());
+    if !(may_be_one(sql) && brackets.clone().next().is_some() || brackets.any(opens)) {
+        return None;
+    }
+    let text = Text::new(sql)?;
+    let mut edits = Vec::new();
+    for i in 1..text.t.len() {
+        if !text.is(i, "VALUES") || !text.paren(i + 1) {
+            continue;
+        }
+        let up = text.t[i].up;
+        let Some(open) = text.t.get(up).filter(|_| text.paren(up)) else { continue };
+        let close = open.mate;
+        let branch = text.is_any(i - 1, &OPERATORS)
+            || (i > 1 && text.is_any(i - 1, &["ALL", "DISTINCT"]) && text.is_any(i - 2, &OPERATORS));
+        // (`(WITH q AS (…) VALUES …)`.)
+        let after_with = || text.text(i - 1) == ")" && text.main(up + 1, close).is_some_and(|(_, main)| main == i);
+        if !branch && i != up + 1 && !after_with() {
+            continue;
+        }
+        let next = text.find(i + 1, close, &["UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH"]);
+        if next.is_none() && !branch {
+            continue;
+        }
+        if let Some(select) = values_as_select(text.span(i, next.unwrap_or(close)), edits.len()) {
+            edits.push((text.t[i].start, text.t[next.unwrap_or(close) - 1].end, select));
+        }
+    }
+    (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
+}
+
+/// [`values_as_selects`] of the set operation that `sql` is or stores.
+fn branches_as_selects(sql: &str) -> Option<String> {
     let (start, end) = range(sql)?;
     let query = &sql[start..end];
     let spans = set_op_branch_spans(query);
@@ -477,7 +524,27 @@ mod tests {
             values_as_selects("VALUES (1, 'a'), (2, 'b') UNION ALL SELECT a, b FROM t").as_deref(),
             Some("SELECT * FROM (SELECT 1 AS column1, 'a' AS column2 UNION ALL SELECT 2, 'b') __values0 UNION ALL SELECT a, b FROM t")
         );
-        for same in ["INSERT INTO t VALUES (1)", "SELECT 'VALUES (1)' UNION SELECT 'b'", "INSERT INTO t VALUES (' union ')"] {
+        for (sql, selects) in [
+            (
+                "SELECT * FROM (VALUES (1, 2) UNION ALL VALUES (2, 2.5)) s(i, b)",
+                "SELECT * FROM (SELECT 1 AS column1, 2 AS column2 UNION ALL SELECT 2 AS column1, 2.5 AS column2) s(i, b)",
+            ),
+            (
+                "SELECT * FROM (VALUES (1), (2) ORDER BY 1 DESC LIMIT 1) s",
+                "SELECT * FROM (SELECT * FROM (SELECT 1 AS column1 UNION ALL SELECT 2) __values0 ORDER BY 1 DESC LIMIT 1) s",
+            ),
+            (
+                "SELECT 1 WHERE 1 IN (WITH q AS (SELECT 1) VALUES (1) UNION SELECT 2)",
+                "SELECT 1 WHERE 1 IN (WITH q AS (SELECT 1) SELECT 1 AS column1 UNION SELECT 2)",
+            ),
+            (
+                "SELECT ARRAY(VALUES ((VALUES (1) LIMIT 1)) LIMIT 1)",
+                "SELECT ARRAY(SELECT (SELECT 1 AS column1 LIMIT 1) AS column1 LIMIT 1)",
+            ),
+        ] {
+            assert_eq!(values_as_selects(sql).as_deref(), Some(selects), "{sql}");
+        }
+        for same in ["SELECT * FROM (VALUES (1), (2)) v ORDER BY 1", "SELECT 1 WHERE 1 IN (VALUES (1), (2))", "INSERT INTO t VALUES (1)", "SELECT 'VALUES (1)' UNION SELECT 'b'", "INSERT INTO t VALUES (' union ')"] {
             assert_eq!(values_as_selects(same), None, "{same}");
         }
     }

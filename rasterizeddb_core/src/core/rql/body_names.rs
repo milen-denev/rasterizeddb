@@ -5,12 +5,16 @@
 //! plain text, and `SELECT x FROM t, f(t.id)` did not find the `x` it
 //! declares.
 
+use crate::core::rql::expr::matching_paren;
 use crate::core::rql::join::{find_keyword, pg_column_name};
 use crate::core::rql::views::quote_ident;
 use crate::core::sql_scan::{is_identifier_byte, split_top_level, starts_with_keyword};
 
+/// What a column is called whose item gives it no name.
+pub(super) const UNNAMED: &str = "?column?";
+
 /// Whether `text` has the word `name`, in any case.
-fn has_word(text: &str, name: &str) -> bool {
+pub(super) fn has_word(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -23,13 +27,23 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
+/// What an item without an alias is called, `own` being what
+/// [`super::outer_columns::select_items`] calls it: that takes `f(a) + 1` for
+/// an `f`.
+pub(super) fn without_alias(own: &str, expression: &str) -> String {
+    let named = pg_column_name(expression);
+    if expression.contains('(') || named == UNNAMED { named } else { own.to_string() }
+}
+
 /// An item of a select list as its own name and its expression.
 fn item(text: &str) -> Option<(String, String)> {
     if text == "*" || text.ends_with(".*") {
         return None;
     }
     match super::outer_columns::select_items(text) {
-        Some(mut items) if items.len() == 1 => items.pop(),
+        Some(mut items) if items.len() == 1 => {
+            items.pop().map(|(own, expression)| if expression == text { (without_alias(&own, text), expression) } else { (own, expression) })
+        }
         Some(_) => None,
         // A cast with no alias.
         None => Some((pg_column_name(text), text.to_string())),
@@ -40,6 +54,17 @@ fn item(text: &str) -> Option<(String, String)> {
 /// `None` where they are not as many, one is a `*`, or what follows the list
 /// reads a name that would then mean something else.
 pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
+    written_in_place(body, names, None)
+}
+
+/// [`in_place`], each item being what `cast` makes of it. `None` too where the
+/// query sorts, groups or compares its rows: that would then be by the value
+/// cast.
+pub(super) fn cast_in_place(body: &str, names: &[String], cast: &dyn Fn(usize, &str) -> String) -> Option<String> {
+    written_in_place(body, names, Some(cast))
+}
+
+fn written_in_place(body: &str, names: &[String], cast: Option<&dyn Fn(usize, &str) -> String>) -> Option<String> {
     if !starts_with_keyword(body, "SELECT") {
         return None;
     }
@@ -55,7 +80,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
     }
     let list = crate::core::rql::cte::without_set_quantifier(whole);
     let quantifier = whole[..whole.len() - list.len()].trim_end();
-    if quantifier.contains('(') {
+    if quantifier.contains('(') || cast.is_some() && (sorts < body.len() || !quantifier.trim().is_empty()) {
         return None;
     }
     let items = split_top_level(list, b',');
@@ -64,7 +89,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
     }
     let after = &body[sorts..];
     let mut written = Vec::with_capacity(items.len());
-    for (text, name) in items.iter().zip(names) {
+    for (n, (text, name)) in items.iter().zip(names).enumerate() {
         let (own, expression) = item(text.trim())?;
         // `ORDER BY v` over `SELECT v` is the column whatever the list calls
         // it; over `v::int`, or after a `UNION`, it is the list's.
@@ -72,6 +97,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
         if own != *name && (has_word(after, name) || (!column || sets < body.len()) && has_word(after, &own)) {
             return None;
         }
+        let expression = cast.map_or_else(|| expression.clone(), |cast| cast(n, &expression));
         written.push(format!("{expression} AS {}", quote_ident(name)));
     }
     Some(format!("SELECT{quantifier} {} {}", written.join(", "), &body[end..]).trim_end().to_string())
@@ -98,12 +124,42 @@ pub(super) fn one_value(body: &str, name: &str, own: Option<&[String]>) -> Optio
             }
             item(list.trim())?.0
         }
+        None if starts_with_keyword(body, "WITH") || body.starts_with('(') => return unnamed(body, name),
         None => return None,
     };
     if own == name {
         return None;
     }
+    if own == UNNAMED {
+        return unnamed(body, name);
+    }
     Some(format!("SELECT {} AS {} FROM ({body}) AS __rows", quote_ident(&own), quote_ident(name)))
+}
+
+/// `body`, a query of one column that has no name to ask for it by, with that
+/// called `name`. A `SELECT` may sort by another column of that name, so its
+/// own gets one of the engine's first. (No `__rdb_…`: a statement that says
+/// one is refused.)
+pub(super) fn unnamed(body: &str, name: &str) -> Option<String> {
+    // Of a `WITH` in its last query, where a row beside the call is read too.
+    if starts_with_keyword(body, "WITH")
+        && find_keyword(body, "INSERT", 0).is_none()
+        && let Some(at) = find_keyword(body, "SELECT", 0)
+        && let Some(named) = in_place(&body[at..], std::slice::from_ref(&name.to_string()))
+    {
+        return Some(format!("{}{named}", &body[..at]));
+    }
+    let name = quote_ident(name);
+    if !starts_with_keyword(body, "SELECT") {
+        let mut body = body.trim();
+        while body.starts_with('(') && matching_paren(body, 0) == Some(body.len() - 1) {
+            body = body[1..body.len() - 1].trim();
+        }
+        return Some(format!("SELECT {name} FROM ({body}) AS __rows({name})"));
+    }
+    let value = "__value".to_string();
+    let named = in_place(body, std::slice::from_ref(&value))?;
+    Some(format!("SELECT {} AS {name} FROM ({named}) AS __rows", quote_ident(&value)))
 }
 
 #[cfg(test)]
@@ -131,6 +187,16 @@ mod tests {
     }
 
     #[test]
+    fn the_items_are_cast() {
+        let names = ["x".to_string(), "y".to_string()];
+        let cast = |body: &str| cast_in_place(body, &names, &|n, item| format!("CAST(({item}) AS t{n})"));
+        assert_eq!(cast("SELECT v, 1 AS n FROM t").unwrap(), "SELECT CAST((v) AS t0) AS \"x\", CAST((1) AS t1) AS \"y\" FROM t");
+        assert_eq!(cast("SELECT v, w FROM t ORDER BY v"), None);
+        assert_eq!(cast("SELECT DISTINCT v, w FROM t"), None);
+        assert_eq!(cast("SELECT 1, 2 UNION SELECT 3, 4"), None);
+    }
+
+    #[test]
     fn a_value_takes_the_name_of_its_call() {
         assert_eq!(
             one_value("SELECT v::int FROM t ORDER BY v", "f", None).unwrap(),
@@ -139,6 +205,14 @@ mod tests {
         let own = ["column1".to_string()];
         assert_eq!(one_value("VALUES (1), (2)", "f", Some(&own)).unwrap(), "SELECT \"column1\" AS \"f\" FROM (VALUES (1), (2)) AS __rows");
         assert_eq!(one_value("VALUES (1), (2)", "f", None), None);
+        // One without a name is not asked for by one.
+        assert_eq!(
+            one_value("SELECT f(a) + 1 FROM t ORDER BY f", "f", None).unwrap(),
+            "SELECT \"__value\" AS \"f\" FROM (SELECT f(a) + 1 AS \"__value\" FROM t ORDER BY f) AS __rows"
+        );
+        assert_eq!(one_value("(SELECT 1) UNION ALL (SELECT 2)", "f", None).unwrap(), "SELECT \"f\" FROM ((SELECT 1) UNION ALL (SELECT 2)) AS __rows(\"f\")");
+        assert_eq!(one_value("(VALUES (1), (2))", "f", None).unwrap(), "SELECT \"f\" FROM (VALUES (1), (2)) AS __rows(\"f\")");
+        assert_eq!(one_value("WITH w AS (SELECT 3 AS n) SELECT n + 1 FROM w", "f", None).unwrap(), "WITH w AS (SELECT 3 AS n) SELECT n + 1 AS \"f\" FROM w");
         assert_eq!(one_value("SELECT a, b FROM t", "f", None), None);
     }
 }

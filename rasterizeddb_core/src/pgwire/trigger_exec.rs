@@ -46,6 +46,8 @@ mod trigger_records;
 mod transition_tables;
 #[path = "plpgsql_statements.rs"]
 mod plpgsql_statements;
+#[path = "plpgsql_context.rs"]
+mod plpgsql_context;
 #[path = "plpgsql_cursors.rs"]
 mod plpgsql_cursors;
 #[path = "returned_rows.rs"]
@@ -54,10 +56,13 @@ mod returned_rows;
 mod reg_variables;
 #[path = "set_calls.rs"]
 mod set_calls;
+#[path = "value_calls.rs"]
+mod value_calls;
 #[path = "view_instead.rs"]
 pub(super) mod view_instead;
 pub(super) use plpgsql_statements::run_procedure;
 pub(super) use set_calls::{OfViews, run_by_row};
+pub(super) use value_calls::{run_by_item, run_by_value};
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -648,6 +653,11 @@ struct Context<'a> {
     conflict: triggers::Conflict,
     /// What the session's names stand for, to tell such a name by.
     seen: parking_lot::Mutex<Seen>,
+    /// The function or procedure run; `None` for a trigger's and for a `DO`.
+    routine: Option<&'a crate::core::rql::functions::Routine>,
+    /// Whether the error the body is failing with has its place in it told
+    /// (`plpgsql_context`).
+    placed: std::sync::atomic::AtomicBool,
 }
 
 /// What a body's statements name that no table of the database is.
@@ -927,8 +937,12 @@ fn substitute(
                     "tg_name" => Some(format!("'{}'", ctx.trigger.name.replace('\'', "''"))),
                     "tg_when" => Some(format!("'{}'", when_word(ctx.timing))),
                     "tg_level" => Some(if ctx.row_level { "'ROW'".into() } else { "'STATEMENT'".into() }),
-                    "tg_table_name" | "tg_relname" => Some(format!("'{}'", ctx.trigger.table.replace('\'', "''"))),
+                    "tg_table_name" | "tg_relname" => Some(format!("'{}'", table_shown(&ctx.trigger.table).replace('\'', "''"))),
+                    "tg_table_schema" if crate::core::rql::temp_views::shown_name(&ctx.trigger.table).is_some() => {
+                        Some(format!("'{}'", crate::core::rql::own_temporaries::SCHEMA))
+                    }
                     "tg_table_schema" => Some("'public'".into()),
+                    "tg_relid" => Some(crate::core::rql::catalog_model::regclass_oid(&ctx.trigger.table).to_string()),
                     "tg_nargs" => Some(ctx.trigger.args.len().to_string()),
                     _ => None,
                 };
@@ -1378,6 +1392,26 @@ async fn run_statements(
     old: &Option<Values>,
     vars: &mut Vec<(String, String, Option<String>)>,
 ) -> io::Result<Result<Option<Returned>, Failure>> {
+    let mut at = 0;
+    let ran = run_each(database, state, ctx, stmts, new, old, vars, &mut at).await;
+    if let Ok(Err((code, _))) = &ran {
+        plpgsql_context::of_statement(state, ctx, stmts, at, code, vars);
+    }
+    ran
+}
+
+/// [`run_statements`]; `at` is the one that runs.
+#[allow(clippy::too_many_arguments)]
+async fn run_each(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    stmts: &[PlStmt],
+    new: &mut Option<Values>,
+    old: &Option<Values>,
+    vars: &mut Vec<(String, String, Option<String>)>,
+    at: &mut usize,
+) -> io::Result<Result<Option<Returned>, Failure>> {
     // What the body raises is its statement's to send, whatever it runs
     // between raising it and ending (`notice::hold`).
     let _notices = crate::core::notice::hold();
@@ -1392,16 +1426,22 @@ async fn run_statements(
     #[cfg(feature = "logical_replication")]
     let slots = crate::core::rql::slot_changes::Body::begin();
     for (n, stmt) in stmts.iter().enumerate() {
+        if matches!(stmt, PlStmt::Line(..)) {
+            continue;
+        }
         #[cfg(feature = "logical_replication")]
         slots.settle();
-        if n > 0
+        *at = n;
+        // (Of an error that was taken by what asked for it.)
+        state.raised_in.clear();
+        if n > 1
             && let Err(e) = crate::core::cancel::step().await
         {
             return Ok(Err(stopped(e)));
         }
         ctx.learn(database, state, stmt, vars).await;
         match stmt {
-            PlStmt::Null => {}
+            PlStmt::Null | PlStmt::Line(..) => {}
             // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.
             PlStmt::JavaScript { function, .. } => {
                 return Ok(Err(("0A000".into(), format!("javascript function {function}() can only run as a trigger"))));
@@ -1530,7 +1570,10 @@ async fn run_statements(
                     return Ok(Err(e));
                 }
             }
-            PlStmt::Reraise => return Ok(Err(plpgsql_statements::raise_again(vars))),
+            PlStmt::Reraise => {
+                plpgsql_context::again(state, ctx, vars);
+                return Ok(Err(plpgsql_statements::raise_again(vars)));
+            }
             PlStmt::Assert { condition, message } => {
                 let rows = (new.as_ref(), old.as_ref());
                 let ran = plpgsql_statements::assert(database, state, ctx, condition, message.as_deref(), rows, vars);
@@ -1862,7 +1905,11 @@ async fn run_statements(
                     }
                     found = match Box::pin(query_for_body(database, state, text)).await? {
                         Ok(found) => found,
-                        Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(text))))),
+                        Err(e) => {
+                            let failure = failure_of(state, e, triggers::is_utility(first_word(text)));
+                            plpgsql_context::of_text(state, &failure.0, text);
+                            return Ok(Err(failure));
+                        }
                     };
                 }
                 let last = run.texts.last().map(String::as_str).unwrap_or_default();
@@ -2025,6 +2072,8 @@ async fn run_handled_block(
     // failing with it.
     state.statement_failed = false;
     state.statement_error = None;
+    let context = std::mem::take(&mut state.raised_in).join("\n");
+    ctx.placed.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(name) = &savepoint {
         for sql in [format!("ROLLBACK TO SAVEPOINT {name}"), format!("RELEASE SAVEPOINT {name}")] {
             if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &sql)).await? {
@@ -2038,7 +2087,8 @@ async fn run_handled_block(
     state.statement_failed = false;
     state.statement_error = None;
     state.error_in_batch = batch_error;
-    let (said, fields, text) = plpgsql_statements::told_to_handler(database, &code, message).await;
+    let (said, mut fields, text) = plpgsql_statements::told_to_handler(database, &code, message).await;
+    fields.push((b'W', context));
     let taken = plpgsql_statements::take(vars, &code, &said, fields, text);
     let ran = Box::pin(run_statements(database, state, ctx, stmts, new, old, vars)).await?;
     plpgsql_statements::untake(vars, taken);
@@ -2413,7 +2463,7 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 /// wrote them, whatever runs the block. Outside a transaction it is one of
 /// its own: a block that failed kept what it had written before the error.
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
-    let block = match triggers::parse_plpgsql(body) {
+    let block = match triggers::parse_to_run(body) {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -2458,9 +2508,10 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         new_table: None,
         disabled: false,
     };
-    let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default() };
+    let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default(), routine: None, placed: Default::default() };
     let mut vars = plpgsql_statements::first_variables();
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, &ctx, &block.declarations, (None, None), &mut vars)).await? {
+        plpgsql_context::of_body(state, &ctx, plpgsql_context::DECLARING);
         return Ok(Err(e));
     }
     let mut new_row = None;
@@ -2468,7 +2519,10 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         Ok(Some(Returned::Row(Some(_)))) => Ok(Err(("42804".into(), "RETURN cannot have a parameter in a DO block".into()))),
         Ok(Some(Returned::Leave { exit, .. })) => Ok(Err(plpgsql_statements::outside_a_loop(exit))),
         Ok(_) => Ok(Ok(())),
-        Err(e) => Ok(Err(e)),
+        Err(e) => {
+            plpgsql_context::of_body(state, &ctx, "");
+            Ok(Err(e))
+        }
     }
 }
 
@@ -2487,8 +2541,9 @@ fn stopped(reason: crate::core::row::error::EvalError) -> Failure {
     (super::sqlstate_for(reason.as_str()).to_string(), reason.as_str().to_string())
 }
 
-/// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
-const MAX_FUNCTION_DEPTH: u32 = 64;
+/// The deepest functions call each other whatever the stack is, which may end
+/// them before (PostgreSQL stops at its stack depth alone).
+const MAX_FUNCTION_DEPTH: u32 = 400;
 /// The deepest triggers fire each other whatever the stack is. It is the
 /// stack that ends a chain, after some 350 firings on a worker's 32 MB.
 const MAX_FIRING_DEPTH: u32 = 1000;
@@ -2515,7 +2570,7 @@ pub(super) async fn run_function(
     if too_deep(depth) {
         return Ok(Err(("54001".into(), "stack depth limit exceeded: PL/pgSQL functions call each other too deep".into())));
     }
-    let block = match triggers::parse_plpgsql(&routine.body) {
+    let block = match triggers::parse_to_run(&routine.body) {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -2548,6 +2603,8 @@ pub(super) async fn run_function(
         returned: returned.as_ref(),
         conflict: block.conflict,
         seen: Default::default(),
+        routine: Some(routine),
+        placed: Default::default(),
     };
     // Each parameter, by its name and by its position, at its type.
     let mut vars = plpgsql_statements::first_variables();
@@ -2568,7 +2625,7 @@ pub(super) async fn run_function(
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
             vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
         }
-        vars.push((format!("${}", n + 1), ty, value));
+        vars.push((format!("${}", routine.declared_place(n) + 1), ty, value));
     }
     let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
     vars.push((plpgsql_statements::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
@@ -2585,23 +2642,35 @@ pub(super) async fn run_function(
             return refused.map(|refused| refused.map(|_| None));
         }
     };
-    vars.extend(returned.iter().flat_map(|returned| returned.variables()));
+    // (`OUT` parameters are declared with the body's own variables.)
+    if routine.declared.is_empty() {
+        vars.extend(returned.iter().flat_map(|returned| returned.variables()));
+    }
     let around = policy_paths::enter_body(state);
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
     let run = trigger_whole::apart(run_function_body(database, &mut *named.state, routine, &ctx, &block, vars, depth));
-    let ran = plpgsql_statements::keeping(Box::pin(run)).await;
+    let run = Box::pin(crate::core::rql::statement_snapshot::outside(ctx.volatile, run));
+    let ran = plpgsql_statements::keeping(run).await;
+    if let Ok(Err(_)) = &ran {
+        plpgsql_context::of_body(named.state, &ctx, "");
+    }
     drop(named);
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
+    // (Asked now: `ctx` borrows the rows, which `finish` takes.)
+    let place = returned.is_some().then(|| plpgsql_context::place(&ctx, ""));
     let Some(returned) = returned else { return ran };
     if let Err(e) = ran? {
         return Ok(Err(e));
     }
     Ok(match returned.finish() {
         Some(json) => Ok(Some(json)),
-        None => Err(("2F005".into(), format!("control reached end of function without RETURN (function {})", routine.name))),
+        None => {
+            state.raised_in = place.into_iter().collect();
+            Err(("2F005".into(), "control reached end of function without RETURN".into()))
+        }
     })
 }
 
@@ -2614,7 +2683,19 @@ async fn run_function_body(
     mut vars: Vec<(String, String, Option<String>)>,
     depth: (u32, u32),
 ) -> io::Result<Result<Option<String>, Failure>> {
+    let outputs = routine.out_variables();
+    let declared: Vec<(String, String, Option<String>)> = outputs
+        .iter()
+        .filter(|(name, _)| !routine.arg_names.contains(name))
+        .map(|(name, ty)| (name.clone(), ty.clone(), None))
+        .collect();
+    if !declared.is_empty()
+        && let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &declared, (None, None), &mut vars)).await?
+    {
+        return Ok(Err(e));
+    }
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &block.declarations, (None, None), &mut vars)).await? {
+        plpgsql_context::of_body(state, ctx, plpgsql_context::DECLARING);
         return Ok(Err(e));
     }
     let mut new_row = None;
@@ -2625,12 +2706,17 @@ async fn run_function_body(
     match ran {
         Ok(Some(Returned::Value(v))) => Ok(Ok(if void { None } else { v })),
         Ok(Some(Returned::Leave { exit, .. })) => Ok(Err(plpgsql_statements::outside_a_loop(exit))),
+        Ok(_) if !outputs.is_empty() && ctx.returned.is_some() => {
+            Ok(Box::pin(returned_rows::ended(database, state, ctx, &vars)).await?.map(|()| None))
+        }
+        // The value of its one `OUT` parameter.
+        Ok(_) if let [(name, _)] = outputs.as_slice() => {
+            let value = vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n.eq_ignore_ascii_case(name));
+            Ok(Ok(value.and_then(|v| v.2.clone())))
+        }
         // (Whether it returned a row it owes is asked by its caller.)
         Ok(_) if void || ctx.returned.is_some() => Ok(Ok(None)),
-        Ok(_) => Ok(Err((
-            "2F005".into(),
-            format!("control reached end of function without RETURN (function {})", routine.name),
-        ))),
+        Ok(_) => Ok(Err(("2F005".into(), "control reached end of function without RETURN".into()))),
         Err(e) => Ok(Err(e)),
     }
 }
@@ -2961,23 +3047,25 @@ async fn fire_body(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default() };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default(), routine: None, placed: Default::default() };
     let mut vars = plpgsql_statements::first_variables();
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, &ctx, &block.declarations, (new.as_ref(), old.as_ref()), &mut vars)).await? {
+        plpgsql_context::of_body(state, &ctx, plpgsql_context::DECLARING);
         return Ok(Err(e));
     }
     let mut new_row = new;
     let returned = match OWNS_BLOCK.scope(false, Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &old, &mut vars))).await? {
         Ok(r) => r,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => {
+            plpgsql_context::of_body(state, &ctx, "");
+            return Ok(Err(e));
+        }
     };
     Ok(Ok(match (trigger.timing, trigger.row_level, returned) {
         (Timing::Before | Timing::Instead, true, Some(Returned::Row(row))) => row,
         (Timing::Before | Timing::Instead, true, _) => {
-            return Ok(Err((
-                "2F005".into(),
-                format!("control reached end of trigger procedure without RETURN: {}()", trigger.function),
-            )));
+            plpgsql_context::of_body(state, &ctx, "");
+            return Ok(Err(("2F005".into(), "control reached end of trigger procedure without RETURN".into())));
         }
         _ => new_row.or(old),
     }))
@@ -3066,6 +3154,11 @@ fn javascript_value(
     }
 }
 
+/// The table of a trigger as its session writes it, where it is temporary.
+fn table_shown(table: &str) -> &str {
+    crate::core::rql::temp_views::shown_name(table).unwrap_or(table)
+}
+
 /// Runs a `LANGUAGE javascript` trigger function over the row, as
 /// [`fire_one`] runs a PL/pgSQL one. What it returns is the row: a member
 /// for a column gives the column's value, a column it does not name keeps
@@ -3092,7 +3185,7 @@ fn fire_javascript(
         old: given(&old),
         op: event.word(),
         name: &trigger.name,
-        table: &trigger.table,
+        table: table_shown(&trigger.table),
         when: when_word(trigger.timing),
         level: if trigger.row_level { "ROW" } else { "STATEMENT" },
         args: &trigger.args,
@@ -3173,7 +3266,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: Default::default(), seen: Default::default() };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: Default::default(), seen: Default::default(), routine: None, placed: Default::default() };
     // A constant kept without an offset was a UTC session's.
     let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
     let text = match substitute(&when, &ctx, new, old, &[]) {
@@ -3219,7 +3312,7 @@ async fn triggers_for(
         if routine.language != "plpgsql" {
             return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql or javascript", routine.name)));
         }
-        let mut block = triggers::parse_plpgsql(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
+        let mut block = triggers::parse_to_run(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
         block.settings = routine.settings;
         out.push((trigger, block));
     }

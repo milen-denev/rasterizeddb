@@ -104,10 +104,12 @@ where
                     .await
                     .map(|()| None);
                 }
-                // Without the case: 1.2.9 kept a quoted name in lowercase.
-                if !existing.return_type.eq_ignore_ascii_case(&routine.return_type) {
-                    return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await.map(|()| None);
+                if let Some((code, message)) = functions::not_a_replacement(existing, &routine) {
+                    return fail_statement(state, stream, code, &message).await.map(|()| None);
                 }
+            }
+            if let Some((code, message)) = Box::pin(refused_parameters(database, state, &routine)).await? {
+                return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
             // Each setting with its value, and one the session would not take
             // refused here.
@@ -137,17 +139,20 @@ where
                 && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
                 && let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body).or_else(|| {
                     (!routine.returns_set).then(|| crate::core::rql::plpgsql_conditions::set_returned(&block.body)).flatten()
+                }).or_else(|| {
+                    let outputs = !routine.out_variables().is_empty();
+                    outputs.then(|| crate::core::rql::plpgsql_conditions::value_returned(&block.body)).flatten()
                 })
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
-            // So are the items its GET DIAGNOSTICS names. (Any other body
-            // that does not parse is kept: what the reader here calls a syntax
-            // error may be one it does not know, and is said when it is run.)
+            // So are its options, its cursors' arguments and the like. (Any
+            // other body that does not parse is kept: what the reader here
+            // calls a syntax error may be one it does not know, and is said
+            // when it is run.)
             if routine.language == "plpgsql"
                 && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
-                && let Err((code, message)) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
-                && (message.starts_with("diagnostics item ") || message.starts_with("unrecognized GET DIAGNOSTICS item "))
+                && let Some((code, message)) = crate::core::rql::triggers::refused_where_written(&routine)
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
@@ -179,6 +184,12 @@ where
                     return fail_statement(state, stream, code, &e).await.map(|()| None);
                 }
                 crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
+            }
+            if existing.is_some()
+                && routine.kind == RoutineKind::Function
+                && let Err((code, message)) = super::routine_users::drop_left(database, state, &routine, false).await?
+            {
+                return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
             if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
@@ -293,6 +304,38 @@ where
             Ok(Some("CALL"))
         }
     }
+}
+
+/// What PostgreSQL finds in the parameters of `routine` by its types: a
+/// default that is no value of its parameter's. And an `OUT` parameter that is
+/// a row beside others, which this engine has no column for.
+async fn refused_parameters(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &functions::Routine,
+) -> io::Result<Option<super::trigger_exec::Failure>> {
+    let is_a_row = |ty: &str| ty == "record" || crate::core::rql::expr::cast_target(ty).is_none() && database.schema_view(ty).is_some();
+    let outputs = routine.out_columns();
+    let of_a_row = outputs.iter().find(|(mode, _, ty)| is_a_row(ty) && (outputs.len() > 1 || *mode == 'b' || ty == "record"));
+    if let Some((_, name, _)) = of_a_row {
+        return Ok(Some(("0A000".into(), format!("OUT parameter \"{name}\": a row is supported as the one OUT parameter of a table's type alone"))));
+    }
+    let first = routine.arg_types.len().saturating_sub(routine.arg_defaults.len());
+    for (default, ty) in routine.arg_defaults.iter().zip(routine.arg_types.iter().skip(first)) {
+        // (A constant alone: anything else is worked out by each call.)
+        let bytes = default.as_bytes();
+        if bytes.first() != Some(&b'\'') || crate::core::sql_scan::string_literal_end(bytes, 0, false) != bytes.len() {
+            continue;
+        }
+        let cast = match functions::cast_as(routine, default, ty) {
+            Ok(cast) => cast,
+            Err((code, message)) => return Ok(Some((code.to_string(), message))),
+        };
+        if let Err(e) = Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// Writes that the routine kept under `key` in the ACL is `SECURITY DEFINER`,

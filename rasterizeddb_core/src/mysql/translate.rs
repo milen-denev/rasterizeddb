@@ -5551,7 +5551,7 @@ fn with_mysql_catalog_views(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
                  table_catalog, table_schema, table_name, constraint_type, is_deferrable, initially_deferred, enforced, \
                  nulls_distinct FROM information_schema.table_constraints WHERE NOT (constraint_type = 'CHECK' AND \
                  (substring(constraint_name, 1, 12) IN ('mysql_enum__', 'mysql_range_') OR substring(constraint_name, 1, 11) IN ('mysql_set__', 'mysql_bit__') \
-                 OR right(constraint_name, 9) = '_not_null')))"
+                 OR constraint_name IN (SELECT conname FROM pg_constraint WHERE contype = 'n'))))"
                     .to_string(),
             ),
             // Every key's columns, a foreign key's with what it references

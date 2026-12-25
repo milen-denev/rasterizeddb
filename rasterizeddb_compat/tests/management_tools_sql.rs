@@ -102,10 +102,10 @@ async fn dbeavers_constraint_query_answers() {
         .collect();
     found.sort();
     let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["stock_n", "stock_pkey"]);
-    let check = found[0].1.as_deref().expect("the check's text");
+    assert_eq!(names, ["stock_id_not_null", "stock_n", "stock_pkey"]);
+    let check = found[1].1.as_deref().expect("the check's text");
     assert!(check.contains("n > 0") && !check.contains("CHECK"), "{check}");
-    assert_eq!(found[1].1, None);
+    assert_eq!((&found[0].1, &found[2].1), (&None, &None));
 }
 
 /// Mutation caught: a join in parentheses left unread after a WITH, as in
