@@ -139,7 +139,7 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
     // Over the extended protocol, a join of catalogue relations is described
     // before its rows (it was NoData, then DataRows).
     let described = c
-        .query("SELECT t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1", &[&20i64])
+        .query("SELECT t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1", &[&20u32])
         .await
         .expect("extended catalogue join");
     assert_eq!(described.len(), 1);
