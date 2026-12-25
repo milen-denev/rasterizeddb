@@ -352,3 +352,31 @@ async fn a_default_privilege_of_a_schema_is_kept_apart() {
     ])
     .await;
 }
+
+/// A cast, `max`, `greatest` and a function's value, not a column alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enum_expression_chooses_the_function_of_its_type() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok', 'happy')", &[]),
+        ("create domain dmood as mood check (value <> 'sad')", &[]),
+        ("create function fm(mood) returns text language sql as 'select ''mood'''", &[]),
+        ("create function fm(text) returns text language sql as 'select ''text'''", &[]),
+        ("create table em(m mood, d dmood, t text)", &[]),
+        ("insert into em values ('ok', 'happy', 'x')", &[]),
+        ("insert into em values ('ok', 'sad', 'x')", &["!23514"]),
+        ("select fm(m), fm(d), fm(t), fm('ok'), fm('ok'::mood) from em", &["mood,mood,text,text,mood"]),
+        ("select fm(coalesce(m, 'sad')), fm(case when t = 'x' then m else 'sad' end), fm(greatest(m, 'ok')), fm(nullif(m, 'sad')) from em", &["mood,mood,mood,mood"]),
+        ("select fm((select m from em)), fm(max(m)), fm(min(m)) from em", &["mood,mood,mood"]),
+        ("create function gm() returns mood language sql as $$select 'ok'::mood$$", &[]),
+        ("select fm(gm())", &["mood"]),
+        ("select fm(x) from (select m as x from em) s", &["mood"]),
+        ("with c as (select max(m) as x from em) select fm(x) from c", &["mood"]),
+        ("select fm(x) from (select d as x from em union all select m from em) s", &["mood", "mood"]),
+        ("select t from em where fm(greatest(m, 'ok')) = 'mood'", &["x"]),
+        ("create function hm(x mood) returns text language plpgsql as $$ begin return fm(x); end $$", &[]),
+        ("select hm('ok')", &["mood"]),
+        ("create function hs(x mood) returns text language sql as $$ select fm(x) $$", &[]),
+        ("select hs('ok')", &["mood"]),
+    ])
+    .await;
+}

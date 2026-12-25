@@ -624,6 +624,30 @@ pub(super) async fn resolved(
     Ok(Some(format!("{}{written}{}", &text[..call.span.start], &text[call.span.end..])))
 }
 
+/// `sql`, before its enum types are written as they are kept, with the calls
+/// that an enum type tells apart in it: after that a label is a plain text,
+/// but for a column's. `None` where there is none; what cannot be told here is
+/// told, or refused, when the other calls are.
+pub(crate) async fn told_by_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<String> {
+    if database.types.is_empty() || !functions::may_complete_calls(database, sql) || super::stored_calls::is_declaration(sql) {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let calls = functions::outermost_or_nested_calls(sql, &|name: &str| database.functions.holds(name));
+    for call in calls {
+        if seen.contains(&call.name) {
+            continue;
+        }
+        let found = functions::load(database, Some(&call.name), tx).await.ok()?;
+        let of_an_enum = |r: &Routine| printed(&r.arg_types).iter().any(|ty| category(ty) == 'E' || ty == "anyenum");
+        if told_by_type(&found) && found.iter().any(of_an_enum) {
+            return Box::pin(functions::named_calls(database, sql, tx)).await.ok().flatten();
+        }
+        seen.push(call.name);
+    }
+    None
+}
+
 /// `name` as a statement writes it.
 fn written_name(name: &str) -> String {
     let plain = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.starts_with(|c: char| c.is_ascii_digit());
@@ -729,7 +753,7 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         return untold();
     }
     // What tells its type by itself needs no table.
-    let mut types: Vec<Option<String>> = values.iter().map(|v| by_itself(&text[v.clone()])).collect();
+    let mut types: Vec<Option<String>> = values.iter().map(|v| of_a_label(&text[v.clone()]).or_else(|| by_itself(&text[v.clone()]))).collect();
     if types.iter().all(Option::is_some) {
         return types.into_iter().flatten().collect();
     }
@@ -739,7 +763,11 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         let (start, end) = (value.start.wrapping_add_signed(moved), value.end.wrapping_add_signed(moved));
         let of_argument = typing.arguments.iter().find(|(span, ty)| span.start == start && span.end == end && ty.is_some());
         let of_column = typing.columns.iter().find(|(span, _)| span.start == start && span.end == end).map(|(_, ty)| ty.clone());
-        types[n] = match of_argument.and_then(|(_, ty)| ty.clone()).or(of_column) {
+        let told = match of_argument.and_then(|(_, ty)| ty.clone()).or(of_column) {
+            Some(ty) => Some(ty),
+            None => returned_by(database, &text[value.clone()], tx).await,
+        };
+        types[n] = match told {
             Some(ty) => Some(ty),
             None => {
                 let mut columns: Vec<(std::ops::Range<usize>, String)> = typing
@@ -755,6 +783,39 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         };
     }
     types.into_iter().map(|ty| ty.unwrap_or_else(|| UNKNOWN.to_string())).collect()
+}
+
+/// The enum type `value` is held to, where a body has been put in with it
+/// (`domains::checked`): its cast is to the text a label is kept as.
+fn of_a_label(value: &str) -> Option<String> {
+    let mut value = value.trim();
+    loop {
+        let open = "__rdb_domain_value".len();
+        let rest = value.strip_prefix("__rdb_domain_value")?;
+        if !rest.starts_with('(') || crate::core::sql_scan::matching_close(value, open)? + 1 != value.len() {
+            return None;
+        }
+        let given = crate::core::sql_scan::split_top_level(&value[open + 1..value.len() - 1], b',');
+        let label = format!("'{}", crate::core::rql::user_types::CONSTRAINT_PREFIX);
+        if given.iter().skip(3).any(|check| check.trim_start().starts_with(&label)) {
+            return Some(given.get(1)?.trim().strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'"));
+        }
+        // (A domain over one.)
+        value = given.first()?.trim();
+    }
+}
+
+/// The type the function returns that `value` is one call of: an enum's
+/// function was described as the text it is kept as.
+async fn returned_by(database: &Arc<Database>, value: &str, tx: Option<TxId>) -> Option<String> {
+    let value = value.trim();
+    let calls = functions::outermost_or_nested_calls(value, &|name: &str| database.functions.holds(name));
+    let call = calls.iter().find(|call| call.span == (0..value.len()))?;
+    let found = functions::load(database, Some(&call.name), tx).await.ok()?;
+    let mut of_it = found.iter().filter(|r| r.kind == RoutineKind::Function && r.takes(call.args.len()));
+    let (Some(routine), None) = (of_it.next(), of_it.next()) else { return None };
+    let given = printed(std::slice::from_ref(&routine.return_type)).pop()?;
+    (category(&given) == 'E').then_some(given)
 }
 
 /// The type of an expression that reads no column, where it says it.

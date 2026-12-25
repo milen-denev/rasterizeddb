@@ -16569,6 +16569,12 @@ where
         }
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     }
+    // The functions an enum type tells apart, while it is still written.
+    let with_told_calls = Box::pin(crate::core::rql::overloads::told_by_enums(database, stmt, state.current_tx())).await;
+    if with_told_calls.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_told_calls.as_deref().unwrap_or(stmt);
     // Enum types (`user_types`): a column, a cast and an `ORDER BY` of one
     // in their stored form, read in this statement's transaction so a type
     // the block created is seen.
