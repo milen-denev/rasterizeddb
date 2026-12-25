@@ -67,22 +67,27 @@ fn data_row(body: &[u8]) -> Vec<Option<String>> {
 }
 
 /// Runs a simple query and reads its reply to `ReadyForQuery`: the rows, or
-/// the first error (its fields, NUL-separated).
+/// the first error (its fields, NUL-separated). Read while the statement runs,
+/// as a client does: a reply longer than the pipe holds waited for ever.
 pub(super) async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
-    Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql))
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let mut rows = Vec::new();
-    let mut error = None;
-    loop {
-        let (kind, body) = frame(&mut s.client).await;
-        match kind {
-            b'D' => rows.push(data_row(&body)),
-            b'E' if error.is_none() => error = Some(String::from_utf8_lossy(&body).to_string()),
-            b'Z' => return error.map_or(Ok(rows), Err),
-            _ => {}
+    let Session { state, server, client } = s;
+    let run = async {
+        Box::pin(handle_simple_query(db, state, server, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let read = async {
+        let mut rows = Vec::new();
+        let mut error = None;
+        loop {
+            let (kind, body) = frame(client).await;
+            match kind {
+                b'D' => rows.push(data_row(&body)),
+                b'E' if error.is_none() => error = Some(String::from_utf8_lossy(&body).to_string()),
+                b'Z' => return error.map_or(Ok(rows), Err),
+                _ => {}
+            }
         }
-    }
+    };
+    tokio::join!(run, read).1
 }
 
 pub(super) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> Rows {

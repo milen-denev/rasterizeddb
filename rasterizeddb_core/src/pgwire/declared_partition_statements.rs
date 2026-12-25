@@ -4772,9 +4772,10 @@ where
         drop_kept(database, state.current_tx(), &temps).await;
         return finish(database, state, stream, own_block, Err(failure), &[]).await;
     }
-    // A query in the `RETURNING` of each reads as before the first of them.
+    // A query in the `RETURNING` of each reads as before the first of them,
+    // but for a function's that is to see the rows written before each.
     let several = statements.texts.len() > 1;
-    let opened = statements.texts.first().filter(|_| several);
+    let opened = statements.texts.first().filter(|_| several && !statements.goes.returning);
     let opened = opened.and_then(|first| super::trigger_exec::open_returning_mark(database, state, first, None));
     let (mark, began) = opened.unzip();
     // The triggers and the foreign keys' actions of all of them, once each has

@@ -1492,6 +1492,9 @@ async fn a_volatile_function_sees_the_rows_of_other_partitions_and_parts() {
             Some(&["1,29", "2,58", "3,114", "4,224", "11,442", "12,883", "13,1763", "14,3521"]),
         ),
         ("DELETE FROM p WHERE id IN (3, 13, 14) RETURNING id, fp()", Some(&["3,7", "13,6", "14,5"])),
+        ("INSERT INTO p VALUES (5, 1), (15, 1), (6, 1) RETURNING id, fp()", Some(&["5,6", "15,7", "6,8"])),
+        ("DELETE FROM p WHERE id = 5 RETURNING id, fp()", Some(&["5,7"])),
+        ("DELETE FROM p WHERE id IN (6, 15) RETURNING id, (SELECT count(*) FROM p)", Some(&["6,7", "15,7"])),
         ("CREATE TABLE w (id INT PRIMARY KEY, n INT)", None),
         ("CREATE FUNCTION fw() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM w'", None),
         (

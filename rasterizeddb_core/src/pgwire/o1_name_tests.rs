@@ -183,6 +183,11 @@ async fn a_function_is_told_wherever_it_is_called() {
         ("select x.a from wt x join wt y on wf(x.m) = 'mood' and x.a = y.a order by 1", &["1", "2"]),
         ("select wf(m), count(*) from wt group by wf(m) having wf(max(m)) = 'mood'", &["mood,2"]),
         ("select wf(mode() within group (order by m)), wf(enum_first(null::mood)), wf(coalesce(wg('ok'), 'sad')) from wt", &["mood,mood,mood"]),
+        (
+            "select wf(percentile_disc(0.5) within group (order by m desc)), wf(mode() within group (order by v)), \
+             wf(mode() within group (order by a)) from wt",
+            &["mood,text,int"],
+        ),
         ("with r as (select wg(m) from wt) select wf(wg) from r", &["mood", "mood"]),
         ("update wt set b = wf(m) where wf(m) = 'mood' and a = 2", &[]),
         ("select b from wt where a = 2", &["mood"]),

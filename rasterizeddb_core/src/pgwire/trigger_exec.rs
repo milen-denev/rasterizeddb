@@ -5304,7 +5304,8 @@ async fn fresh<F: std::future::Future>(fut: F) -> F::Output {
 async fn under_or_now<F: std::future::Future>(began: Option<crate::core::mvcc::Visibility>, fut: F) -> F::Output {
     match began {
         Some(_) => crate::core::rql::statement_snapshot::under(began, fut).await,
-        None => fresh(fut).await,
+        // (Nor under the one the write's other partitions are returned as of.)
+        None => returning_as_of(None, fresh(fut)).await,
     }
 }
 

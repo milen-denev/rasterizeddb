@@ -2491,7 +2491,21 @@ impl<'a> Pass<'a> {
                 }
                 let nothing = || self.void_of(&name, types.len());
                 let of_a_cast = || self.enum_of_a_cast(&name, &arguments);
-                prim.ty = wire_types::of_call(&name, &types).or_else(nothing).or_else(of_a_cast);
+                // `mode()` and `percentile_disc(f)` over an enum, as
+                // `sql_scan::within_group` writes them: what is sorted first.
+                let of_a_sort = || {
+                    let key = types.first().copied().flatten().filter(|ty| wire_types::is_enum(*ty));
+                    let key = key.filter(|_| self.noted.is_some() && order < c)?;
+                    match (name.as_str(), self.commas(from, order).get(1)) {
+                        ("mode", None) => Some(key),
+                        ("percentile_disc", Some((f, _))) => {
+                            let several = self.is(*f, "array") || (self.toks[*f] == Tok::Other && self.text(*f).starts_with('\''));
+                            Some(if several { key | ARRAY } else { key })
+                        }
+                        _ => None,
+                    }
+                };
+                prim.ty = wire_types::of_call(&name, &types).or_else(nothing).or_else(of_a_cast).or_else(of_a_sort);
             }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
             "max" | "min" | "greatest" | "least" => {
