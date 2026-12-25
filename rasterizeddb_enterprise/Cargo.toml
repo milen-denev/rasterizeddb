@@ -83,7 +83,7 @@ ml-dsa = "0.1"
 # The end-to-end test (tests/ledger_embedded.rs): the engine in-process, with
 # this crate's hooks installed the way an application installs them.
 rasterizeddb_embedded = { path = "../rasterizeddb_embedded" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tempfile = "3"
 
 [[bin]]

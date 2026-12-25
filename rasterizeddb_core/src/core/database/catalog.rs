@@ -1111,11 +1111,12 @@ impl DatabaseCatalog {
         // Its replication stops first: its links end, and the listener's
         // router stops serving it with the name gone from the map below.
         database.stop_replication();
-        drop(database);
 
         // Out of the map first: a session that resolves the name after this
         // point must not be handed files that are about to be unlinked.
         self.databases.remove(name);
+        database.let_go_of_tables();
+        drop(database);
         // What it ran is kept by its name, which another customer may be
         // given next. No session of it is left to add to that.
         forget_statements(name);

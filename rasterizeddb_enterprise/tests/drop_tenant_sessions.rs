@@ -43,6 +43,15 @@ async fn a_dropped_customers_sessions_end_first() {
     operator.query("DROP TENANT acme").await.expect("dropped, though its sessions are open");
     assert!(began.elapsed() < std::time::Duration::from_secs(4), "it took {:?}", began.elapsed());
     assert!(!data.join("acme").exists(), "its directory is gone");
+    // Its files are closed, though its clients still hold their connections:
+    // one left open keeps its room on the disk.
+    #[cfg(target_os = "linux")]
+    {
+        let gone = data.canonicalize().unwrap().join("acme");
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|e| std::fs::read_link(e.path()).ok());
+        let open: Vec<_> = open.filter(|to| to.starts_with(&gone)).collect();
+        assert!(open.is_empty(), "{open:?}");
+    }
     let e = idle.query("SELECT id FROM t", &[]).await.map(|_| ()).expect_err("its session has ended").to_string();
     assert!(e.contains("57P01"), "{e}");
     let e = blocked.query("COMMIT").await.map(|_| ()).expect_err("its block has ended").to_string();

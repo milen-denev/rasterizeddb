@@ -1404,7 +1404,11 @@ pub async fn expand(
             // A view's query may hold a `WITH` in a derived table.
             return Ok(changed.then(|| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text)));
         }
-        let missing: Vec<String> = refs.iter().map(|r| r.name.clone()).filter(|n| !cache.contains_key(n)).collect();
+        // Each once, however often it is named: what it adds to `most` below
+        // grew with the text that is held to it.
+        let mut missing: Vec<String> = refs.iter().map(|r| r.name.clone()).filter(|n| !cache.contains_key(n)).collect();
+        missing.sort_unstable();
+        missing.dedup();
         if !missing.is_empty() {
             let found = load(database, Some(&missing), tx).await.map_err(|e| refusal("XX000", e))?;
             for name in missing {

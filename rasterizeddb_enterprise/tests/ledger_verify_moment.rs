@@ -28,6 +28,9 @@ async fn intact(c: &Client, when: &str) {
     assert!(said.iter().any(|l| l.starts_with("OK")) && !said.iter().any(wrong), "{when}: {said:#?}");
 }
 
+/// One engine runs in a process at a time: each test holds this to its end.
+static ENGINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn open(data: &std::path::Path) -> Embedded {
     // Once for a process, which runs every test here.
     static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -41,6 +44,7 @@ async fn connect(db: &Embedded, database: &str) -> Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn beside_writers_and_an_open_transaction() {
+    let _turn = ENGINE.lock().await;
     let root = tempfile::tempdir().unwrap();
     let db = open(&root.path().join("data")).await;
     let admin = db.connect().await.unwrap();
@@ -83,6 +87,7 @@ async fn beside_writers_and_an_open_transaction() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branches_and_a_name_used_again() {
+    let _turn = ENGINE.lock().await;
     let root = tempfile::tempdir().unwrap();
     let db = open(&root.path().join("data")).await;
     let admin = db.connect().await.unwrap();
@@ -113,6 +118,7 @@ async fn branches_and_a_name_used_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_column_added_keeps_the_history() {
+    let _turn = ENGINE.lock().await;
     let root = tempfile::tempdir().unwrap();
     let db = open(&root.path().join("data")).await;
     let admin = db.connect().await.unwrap();

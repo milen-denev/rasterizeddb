@@ -3354,6 +3354,15 @@ impl Database {
         Self::start_one_replication(database, None)
     }
 
+    /// Lets go of its tables, whose files then close: the database was
+    /// dropped, with no session left. A native connection whose session was
+    /// ended keeps the database itself until its client goes, and the files
+    /// kept their room on the disk until then.
+    pub(crate) fn let_go_of_tables(&self) {
+        self.table_slots.clear();
+        self.partitioned_tables.clear();
+    }
+
     /// Stops `database`'s replication: its links end, and it takes no more
     /// records. Its files stay, positions and all.
     pub fn stop_replication(&self) {
