@@ -21321,6 +21321,20 @@ fn generated_inputs(
         .collect();
     let mut values: Vec<(String, String)> = assignments.clone();
     let mut supplied_defaults: Vec<(String, String)> = Vec::new();
+    // `nextval`, `random()` written for a column an expression reads: computed
+    // here once, and the value goes into the statement. Computed again by the
+    // row writer, the row held another than its generated column was made of.
+    for (name, value) in values.iter_mut().filter(|(_, value)| gives_anew(value)) {
+        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+        let Some(field) = field.filter(|f| read.iter().any(|r| r.eq_ignore_ascii_case(&f.name))) else { continue };
+        match crate::core::rql::column_default::evaluate(value, &field.db_type, database.id) {
+            Ok(literal) => {
+                supplied_defaults.push((field.name.clone(), literal.clone()));
+                *value = literal;
+            }
+            Err(reason) => return Some(Err(reason)),
+        }
+    }
     for field in fields.iter().filter(|f| !f.is_deleted) {
         if values
             .iter()
@@ -21356,7 +21370,7 @@ fn generated_inputs(
                 continue;
             }
             *literal = crate::core::value_codec::written_epoch_literal(&field.literal_type(), literal)
-                .unwrap_or_else(|| crate::core::rql::generated::as_stored(literal, field));
+                .unwrap_or_else(|| typed_number(crate::core::rql::generated::as_stored(literal, field), field));
         }
     }
 
@@ -21451,26 +21465,17 @@ fn with_generated_values(
         return None;
     }
     // A column the statement wrote as `DEFAULT` and that is supplied here (a
-    // generated column, or a default an expression read) is taken out of the
-    // statement first. Appended beside the written `DEFAULT`, the column was
-    // named twice and the row builder kept the first: a generated column
-    // given `DEFAULT` stored 0 or NULL instead of its expression's value.
-    let written_default: Vec<String> = supplied_defaults
-        .iter()
-        .filter(|(name, _)| {
-            crate::core::rql::lexer_ir::assignments_of_insert(&row_data.query)
-                .unwrap_or_default()
-                .iter()
-                .any(|(c, v)| c.eq_ignore_ascii_case(name) && v.trim().eq_ignore_ascii_case("DEFAULT"))
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    let base = if written_default.is_empty() {
-        Some(row_data.query.clone())
-    } else {
-        crate::core::rql::lexer_ir::without_insert_assignments(&row_data.query, &written_default)
+    // generated column, or a default an expression read), or with a value
+    // computed above, has its new value in that one's place. Appended beside
+    // it, the column was named twice and the row builder kept the first: a
+    // generated column given `DEFAULT` stored 0 or NULL instead of its
+    // expression's value.
+    let written = crate::core::rql::lexer_ir::assignments_of_insert(&row_data.query).unwrap_or_default();
+    let rewritten = match supplied_defaults.iter().any(|(name, _)| written.iter().any(|(c, _)| c.eq_ignore_ascii_case(name))) {
+        true => crate::core::rql::lexer_ir::with_insert_values(&row_data.query, &supplied_defaults),
+        false => append_insert_values(&row_data.query, &supplied_defaults),
     };
-    let rewritten = match base.and_then(|base| append_insert_values(&base, &supplied_defaults)) {
+    let rewritten = match rewritten {
         Some(sql) => sql,
         None => {
             return Some(Err(format!(
@@ -22172,15 +22177,44 @@ fn stored_type_name(field: &crate::core::row::schema::SchemaField) -> Option<Str
     use crate::core::db_type::DbType;
     Some(match field.db_type {
         DbType::DECIMAL => match field.scale {
-            Some(scale) if scale <= crate::core::value_codec::DECIMAL_SCALE => format!("NUMERIC(38, {scale})"),
-            _ => return None,
+            // PostgreSQL's largest precision: the column has checked its own.
+            Some(scale) => format!("NUMERIC(1000, {scale})"),
+            None => "NUMERIC".to_string(),
         },
         DbType::I16 => "SMALLINT".to_string(),
         DbType::I32 => "INTEGER".to_string(),
         DbType::I64 => "BIGINT".to_string(),
         DbType::F32 => "REAL".to_string(),
+        DbType::F64 => "DOUBLE PRECISION".to_string(),
         _ => return None,
     })
+}
+
+/// Whether the written `value` is another one each time it is computed.
+fn gives_anew(value: &str) -> bool {
+    value.contains('(') && !crate::core::rql::expr::is_one_literal(value) && crate::core::rql::generated::differs_by_row(value)
+}
+
+/// `stored`, a value as `field` stores it (`generated::as_stored`), saying
+/// the type of the column where that is a number's. Bare, the 7 of a NUMERIC
+/// or a FLOAT8 column was an integer to the expression (`n / 2` was 3), a
+/// BIGINT's was one of 32 bits, and a quoted 7.25 was read as an integer
+/// beside another.
+fn typed_number(stored: String, field: &crate::core::row::schema::SchemaField) -> String {
+    use crate::core::rql::expr;
+    let Some(ty) = stored_type_name(field) else { return stored };
+    let text = stored.trim();
+    if field.db_type == crate::core::db_type::DbType::I32 && text.bytes().all(|b| b.is_ascii_digit()) {
+        return stored;
+    }
+    let typed = format!("CAST(({text}) AS {ty})");
+    // One that is no number is left for the insert to refuse in its own words.
+    if text.starts_with('\'')
+        && expr::parse(&typed, &[]).and_then(|e| expr::eval(&e, &crate::core::row::row::Row::default(), &[])).is_err()
+    {
+        return stored;
+    }
+    typed
 }
 
 /// What a client is told of a statement that panicked. The storage layer's
@@ -22312,6 +22346,13 @@ fn recompute_generated_in_update(
             }
         })
         .collect();
+    // Assigned a value that is another one each time it is computed: a second
+    // `nextval` beside the column's own was a number the row does not hold.
+    let anew: Vec<&str> = inputs
+        .iter()
+        .filter(|(_, value)| gives_anew(value))
+        .map(|(name, _)| name.as_str())
+        .collect();
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.to_vec();
     // Outside UTC, for a column that is or reads a date or time: the column is
     // computed under UTC, as an INSERT computes it, from what the session
@@ -22348,13 +22389,19 @@ fn recompute_generated_in_update(
             None => g.current(Some(database))?,
         };
         let zoned = elsewhere && (is_dated(field) || reads_dated(&current, schema));
-        let mut substituted = substitute_columns(&current, if zoned { &zoned_inputs } else { &inputs })?;
+        let of_new_row =
+            !anew.is_empty() && expression_columns(&current, &schema.fields).iter().any(|r| anew.iter().any(|a| r.eq_ignore_ascii_case(a)));
+        let mut substituted = match of_new_row {
+            true => current.to_string(),
+            false => substitute_columns(&current, if zoned { &zoned_inputs } else { &inputs })?,
+        };
         // The vector of a text that is assigned as it was (an upsert that
         // writes every column) is kept: dropped, the row was out of reach of
         // a search by meaning until it had been embedded again.
         if let Some((base, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(&g.column)
             && crate::core::search::is_own_companion(&g.column, &g.expression)
             && let Some((_, assigned)) = inputs.iter().find(|(name, _)| name.eq_ignore_ascii_case(base))
+            && !of_new_row
         {
             use crate::core::rql::views::quote_ident;
             substituted = format!(
@@ -22385,6 +22432,8 @@ fn recompute_generated_in_update(
             crate::core::rql::expr::Expr::Cast(Box::new(expression), field.db_type.clone())
         };
         let expression = if zoned { crate::core::rql::expr::under_utc(expression) } else { expression };
+        // (After the columns it reads: they are among the plan's already.)
+        let expression = if of_new_row { crate::core::rql::expr::over_new_row(expression) } else { expression };
 
         plan.expressions.retain(|(wo, _)| *wo != write_order);
         plan.expressions.push((write_order, expression));

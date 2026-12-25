@@ -377,6 +377,8 @@ pub static MORE: &[More] = &[
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
+    // Its argument, evaluated over the row an `UPDATE` makes (`expr::of_new_row`).
+    nullable("__RDB_OF_NEW_ROW", (1, 1), as_first, |a| Ok(a[0].clone())),
     f("__RDB_OBJECT_AGG", (4, 4), |_| DbType::JSONTEXT, |a| object_agg(a, false)),
     f("__RDB_OBJECT_AGG_B", (4, 4), jsonb_, |a| object_agg(a, true)),
     f("__RDB_REGRESSION", (3, 3), f64_, regression),
@@ -466,6 +468,11 @@ pub fn record_value_fields(index: u16) -> Option<usize> {
 /// Whether this is `__rdb_in_zone(x, 'zone')`.
 pub fn is_in_zone(index: u16) -> bool {
     MORE[index as usize].name == "__RDB_IN_ZONE"
+}
+
+/// Whether this is `__rdb_of_new_row(x)`.
+pub fn is_of_new_row(index: u16) -> bool {
+    MORE[index as usize].name == "__RDB_OF_NEW_ROW"
 }
 
 pub fn eval(index: u16, args: &[Value]) -> Result<Value, String> {
