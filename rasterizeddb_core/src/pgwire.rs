@@ -5845,6 +5845,8 @@ async fn hold_locks(
     let locked = lock_set::locked_relations(&fold_core_statement(stmt));
     let read = fold_core_statement(plain).into_owned();
     let read = temp_tables::rewrite(&state.temp_tables, &read).unwrap_or(read);
+    // (Asked before the statement's own are written out.)
+    let read = session_values::relations_written_out(&read).unwrap_or(read);
     if let Some((code, message)) = privilege_statements::check(database, state, &read).await {
         return Ok(Err((code.to_string(), message)));
     }
@@ -12050,7 +12052,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     for call in crate::core::rql::lock_set::called_in_lists(&stmt).map_err(|problem| ("42601", problem))? {
         if database.has_table(&call.name)
             && !(call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
-            && !session_values::answers_call(&call.routine)
+            && !(call.plain && session_values::answers_call(&call.routine))
             && !crate::core::rql::catalog_views::is_catalog_view(&call.name)
             && crate::core::rql::functions::calls_no_routine(database, &call.routine)
         {
@@ -13459,6 +13461,7 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    let checked = stmt;
     // Only whether there is one from here on: what is below takes the
     // session whole.
     let calls_as = calls_as.map(|_| ());
@@ -13574,6 +13577,13 @@ where
     } else {
         stmt
     };
+    // What the bodies and the views' queries call, now that they are in it.
+    if calls_as.is_some()
+        && !std::ptr::eq(stmt, checked)
+        && let Some((code, message)) = Box::pin(privilege_statements::bodies_refusal(database, state.current_tx(), stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();

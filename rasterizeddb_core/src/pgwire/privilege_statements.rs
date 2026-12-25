@@ -889,6 +889,9 @@ pub(super) async fn declaration_refusal(
     if state.principal.may_administer() {
         return None;
     }
+    // (As they are before it runs; a body's are put in after that.)
+    let written = session_values::relations_written_out(stmt);
+    let stmt = written.as_deref().unwrap_or(stmt);
     if let Some(refusal) = declared_reads_refusal(database, state, resolved, None, stmt).await {
         return Some(refusal);
     }
@@ -1588,7 +1591,10 @@ async fn check_reading(
 }
 
 /// The refusal of `stmt` where it names a relation as no name is written, or
-/// calls a table (`FROM t()`), which PostgreSQL looks up as a function.
+/// calls a table (`FROM t()`), which PostgreSQL looks up as a function. The
+/// calls that read the session are written out of a statement before it is
+/// asked for (`session_values::relations_written_out`): one that is in `stmt`
+/// is read as any other.
 async fn called_table_refusal(
     database: &Arc<Database>,
     stmt: &str,
@@ -1605,7 +1611,6 @@ async fn called_table_refusal(
             || (call.plain
                 && crate::core::rql::table_functions::is_row_function(&call.name)
                 && crate::core::rql::table_functions::computes(&call.text))
-            || (call.first && session_values::answers_call(&call.routine))
         {
             continue;
         }
@@ -1621,6 +1626,37 @@ async fn called_table_refusal(
         }
     }
     None
+}
+
+/// [`called_table_refusal`] of `stmt` with the bodies of its SECURITY DEFINER
+/// functions, or the queries of its views, put in, which the check before
+/// that did not see; of the queries in its expressions, if it is a
+/// declaration.
+pub(super) async fn bodies_refusal(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    if !crate::core::rql::lock_set::is_declaration(stmt) {
+        return called_table_refusal(database, stmt, tx).await;
+    }
+    for query in crate::core::rql::lock_set::declared_queries(stmt).0 {
+        if let Some(refusal) = called_table_refusal(database, &query, tx).await {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// [`called_table_refusal`] of `text`, a policy's expression in a statement,
+/// into which the session's values are put after this.
+pub(crate) async fn policy_calls_refusal(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    text: &str,
+) -> Option<(&'static str, String)> {
+    let written = session_values::relations_written_out(text);
+    called_table_refusal(database, written.as_deref().unwrap_or(text), tx).await
 }
 
 /// The first name in `stmt` that holds a blank other than a space and may be

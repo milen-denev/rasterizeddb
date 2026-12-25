@@ -1056,6 +1056,10 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
         // New text: the rewrites every statement's text gets.
         text = crate::pgwire::rewrite_statement_text(database, &text)?.into_owned();
     }
+    // With every body in it, a SECURITY DEFINER function's too.
+    if let Some(refusal) = privilege_statements::policy_calls_refusal(database, tx, &text).await {
+        return Err(refusal);
+    }
     let out = condition(&text)?;
     whole(&out)?;
     Ok(out)

@@ -1597,9 +1597,6 @@ pub(crate) struct Called {
     /// An unquoted name with no qualifier, or that of the engine's own
     /// functions: what the readers of those take.
     pub plain: bool,
-    /// Straight after its `FROM` or `JOIN`, where a value of the session is
-    /// put for it.
-    pub first: bool,
 }
 
 /// What the relation lists of a query or a write call. An error, PostgreSQL's
@@ -1652,14 +1649,12 @@ fn called(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], f: Foun
     let name_text = &sql[spans[f.start].start..spans[last].end];
     let open = spans.get(last + 1).map_or(spans[last].end, |span| span.start);
     let blank = sql[spans[last].end..open].bytes().all(|c| c.is_ascii_whitespace());
-    let after = f.start.checked_sub(1).map(|i| &toks[i]);
     let end = f.next.checked_sub(1).and_then(|i| spans.get(i)).map_or(sql.len(), |span| span.end);
     Called {
         // (With a comment before its parenthesis it is no call to the rest.)
         head: if blank { format!("{name_text}()") } else { name_text.to_string() },
         text: sql.get(spans[last].start..end).unwrap_or_default().to_string(),
         plain,
-        first: plain && blank && after.is_some_and(|t| is_kw(t, "FROM") || is_kw(t, "JOIN")),
         routine: if quoted { f.name.clone() } else { f.name.to_ascii_lowercase() },
         name: f.name,
     }

@@ -2209,8 +2209,8 @@ async fn a_relation_is_read_by_a_name_and_not_as_a_function() {
 }
 
 /// A table that has the name of one of the engine's functions is no more
-/// called than another is, by a quoted name or with arguments
-/// the function does not take.
+/// called than another is: in a function's body, by a quoted name, or with
+/// arguments the function does not take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_with_a_functions_name_is_not_called() {
     let db = db().await;
@@ -2220,8 +2220,21 @@ async fn a_table_with_a_functions_name_is_not_called() {
     for table in ["version", "unnest", "json_each", "json_table", "ts_stat", "generate_subscripts"] {
         ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v TEXT)")).await;
     }
+    ok(&db, &mut s, "INSERT INTO version (id, v) VALUES (1, 'b')").await;
     act_as(&mut s, Some("reader"));
+    let body = "(SELECT v FROM version())";
+    for (name, rest) in [
+        ("sql_body", format!("LANGUAGE sql AS $$ {body} $$")),
+        ("sql_owned", format!("LANGUAGE sql SECURITY DEFINER AS $$ {body} $$")),
+        ("pl_owned", format!("LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN {body}; END $$")),
+    ] {
+        ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS text {rest}")).await;
+        let e = refused(&db, &mut s, &format!("SELECT {name}()")).await;
+        assert!(e.contains("42883"), "{name}: {e}");
+    }
     for from in [
+        "\"version\"()",
+        "public.version()",
         "\"unnest\"()",
         "\"json_each\"('{}')",
         "json_table()",
@@ -2240,6 +2253,9 @@ async fn a_table_with_a_functions_name_is_not_called() {
     ] {
         assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {from}")).await, rows, "{from}");
     }
+    // The function is the one a declaration's query calls as well.
+    let made = send(&db, &mut s, "CREATE TABLE made (id INT PRIMARY KEY, a TEXT DEFAULT (SELECT version FROM version()))").await;
+    assert!(!made.as_ref().is_err_and(|e| e.contains("42883")), "{made:?}");
 }
 
 /// A statement that has been run often is asked for as the first time was,

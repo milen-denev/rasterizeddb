@@ -166,7 +166,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if refusal.is_none()
         && (views::table_ddl(sql).is_some() || crate::core::rql::declared_partitions::parse_statement(sql).is_some())
     {
-        refusal = privilege_statements::check(database, state, sql).await;
+        let written = session_values::relations_written_out(sql);
+        refusal = privilege_statements::check(database, state, written.as_deref().unwrap_or(sql)).await;
     }
     state.view_internal = was_internal;
     refusal
