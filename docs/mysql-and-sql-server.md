@@ -351,12 +351,17 @@ its anchor being level 0, is error 530 and its statement writes nothing.
 `OPTION (MAXRECURSION n)` sets another number for its statement alone, from 1
 to 32767, and 0 for none; above that is error 310. The number is the
 statement's: it holds for the views it reads, and in the view itself `OPTION`
-is error 156. Three things differ:
+is error 156. What only asks for a query's columns (`SET FMTONLY ON`,
+`sp_describe_first_result_set`, a view's in `sys.columns` and
+`INFORMATION_SCHEMA.COLUMNS`) is not held to it. Four things differ:
 
 - the engine ends every recursion past 10,000 levels with an error, also under
   `MAXRECURSION 0` or a number above it;
 - a recursive CTE is made whole before the query reads it, so a `TOP` does not
   stop one that goes on past the limit;
+- it is made whole to tell a query's columns too, where SQL Server runs
+  nothing: that takes its time, and one past the engine's 10,000 levels has no
+  description, and its view's columns are listed as `nvarchar`;
 - a front-end node in front of a cluster of 1.2.9 or older has no such limit
   there, only the engine's: upgrade the shards first.
 

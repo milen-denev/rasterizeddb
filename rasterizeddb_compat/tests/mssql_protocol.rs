@@ -5750,6 +5750,54 @@ async fn tiberius_a_recursion_stops_at_its_limit() {
     assert_eq!(pg.query_one(own, &[]).await.unwrap().get::<_, i64>(0), 1200);
 }
 
+/// A query's columns are told however deep it recurses, as SQL Server runs
+/// nothing for them. Mutations: a view's columns read under the last
+/// statement's limit were listed as nvarchar; described, the query was 530;
+/// the limit left off for the statement after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_recursions_columns_are_told_past_its_limit() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let view = |name: &str, n: u32| {
+        format!("CREATE VIEW {name} AS WITH c AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {n}) SELECT i FROM c")
+    };
+    batch(&mut c, &view("rec_deep", 150)).await.unwrap();
+    batch(&mut c, &view("rec_low", 5)).await.unwrap();
+    let listed = [
+        "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ('rec_deep', 'rec_low')",
+        "SELECT TYPE_NAME(c.system_type_id) FROM sys.columns c \
+         WHERE c.object_id IN (OBJECT_ID('dbo.rec_deep'), OBJECT_ID('dbo.rec_low'))",
+    ];
+    let int = || Some("int".to_string());
+    for sql in listed {
+        for before in ["SELECT 1", "SELECT 1 OPTION (MAXRECURSION 3)"] {
+            batch(&mut c, before).await.unwrap();
+            let r = batch(&mut c, sql).await.unwrap();
+            assert_eq!(texts(&r[0]), [int(), int()], "{before}; {sql}");
+            // In a transaction each read has a savepoint of its own.
+            let r = batch(&mut c, &format!("BEGIN TRAN; {before}; {sql}; COMMIT")).await.unwrap();
+            assert_eq!(texts(r.iter().rfind(|rows| !rows.is_empty()).unwrap()), [int(), int()], "{before}; {sql}");
+            let e = batch(&mut c, "SELECT COUNT(*) FROM rec_deep").await.unwrap_err();
+            assert_eq!(number(&e), Some(530), "{e}");
+        }
+    }
+    // Read again within a batch, before the statement that recurses.
+    let sql = format!("CREATE TABLE rec_after (a INT); {}; SELECT COUNT(*) FROM rec_deep", listed[0]);
+    let e = batch(&mut c, &sql).await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+
+    let r = batch(&mut c, "EXEC sp_describe_first_result_set N'SELECT i FROM rec_deep'").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>("name"), Some("i"));
+    assert_eq!(r[0][0].get::<&str, _>("system_type_name"), Some("int"));
+    let r = batch(&mut c, "SET FMTONLY ON; SELECT i FROM rec_deep; SET FMTONLY OFF").await.unwrap();
+    assert_eq!(r.iter().map(|rows| rows.len()).sum::<usize>(), 0);
+    let e = batch(&mut c, "SELECT COUNT(*) FROM rec_deep").await.unwrap_err();
+    assert_eq!(number(&e), Some(530), "{e}");
+    // An option that is none is refused there too.
+    let e = batch(&mut c, "EXEC sp_describe_first_result_set N'SELECT i FROM rec_deep OPTION (MAXRECURSION 32768)'").await.unwrap_err();
+    assert_eq!(number(&e), Some(310), "{e}");
+}
+
 /// What drivers and tools SET at connect is taken; a name that is no option
 /// is 195 and a value the engine does not work by is refused, where both
 /// were passed over.

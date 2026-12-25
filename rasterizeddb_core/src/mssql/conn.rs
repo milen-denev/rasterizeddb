@@ -1663,6 +1663,8 @@ impl Session {
 
     /// Before the statement translated last runs: tells the engine's session
     /// how deep it may recurse, when that is not what the last one had.
+    /// A read for the columns alone has no limit (`u32::MAX`): SQL Server runs
+    /// nothing to describe a query, the engine a recursive CTE.
     async fn limit_recursion(&mut self) -> Result<(), PgNotice> {
         let levels = *self.recursion_levels.get_mut();
         self.bridge().limit_recursion(levels).await
@@ -3793,6 +3795,7 @@ impl Session {
                 }
                 let translated = match translated {
                     Ok(mut f) if self.fmtonly && f.kind == Kind::Query => {
+                        *self.recursion_levels.get_mut() = u32::MAX;
                         if let Some(last) = f.statements.last_mut() {
                             // LIMIT 0 on the query itself keeps its columns'
                             // declared types (a derived table loses their
@@ -4388,6 +4391,7 @@ impl Session {
         if forward.kind != Kind::Query {
             return Err(TsqlError::unsupported("describing a statement that writes"));
         }
+        *self.recursion_levels.get_mut() = u32::MAX;
         let query = no_rows(forward.statements.last().map(String::as_str).unwrap_or_default());
         let bound = bound_values(Some(&ctx));
         let (fields, _) = self.fetch_guarded(&query, &bound).await.map_err(|e| self.engine_error(&e))?;
@@ -6242,6 +6246,9 @@ impl Session {
                 }
             }
         }
+        // Stopped by the last statement's limit, a view kept text for the type
+        // of each column. Put back after: that statement may be still to run.
+        let levels = std::mem::replace(self.recursion_levels.get_mut(), u32::MAX);
         for row in rows {
             let mut row = row.into_iter().map(Option::unwrap_or_default);
             let (Some(name), Some(stored), Some(columns)) = (row.next(), row.next(), row.next()) else { continue };
@@ -6265,6 +6272,7 @@ impl Session {
             });
             x.views.push(catalog::ViewInfo { name, columns, definition });
         }
+        *self.recursion_levels.get_mut() = levels;
     }
 
     /// One read, savepoint-guarded in a transaction: with `system` of the
