@@ -6472,3 +6472,73 @@ async fn tiberius_set_options_are_answered_honestly() {
     }
     assert_eq!(batch(&mut c, "SELECT 1").await.unwrap()[0][0].get::<i32, _>(0), Some(1));
 }
+
+/// UPDATE and DELETE over a join write the joined rows alone, however the
+/// FROM is written; one that cannot be written so is refused and writes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Pj (Id int PRIMARY KEY, V int); INSERT INTO Pj VALUES (1, 1), (2, 2), (3, 3), (4, 4); \
+         CREATE TABLE Pn (I int PRIMARY KEY); INSERT INTO Pn VALUES (2)",
+    )
+    .await
+    .unwrap();
+    for (sql, values) in [
+        ("UPDATE Pj SET V = 30 FROM Pn JOIN Pj ON Pj.Id = Pn.I", [1, 30, 3, 4]),
+        ("UPDATE a SET V = 40 FROM Pn CROSS JOIN dbo.Pj a WHERE a.Id = Pn.I", [1, 40, 3, 4]),
+        ("UPDATE Pj SET V = 50 FROM Pj JOIN (SELECT I FROM Pn) x ON Pj.Id = x.I", [1, 50, 3, 4]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), values, "{sql}");
+    }
+    for (sql, expected) in [
+        ("UPDATE a SET V = 0 FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I", 40000),
+        ("UPDATE Pj SET Pn.V = 0 FROM Pj JOIN Pn ON Pj.Id = Pn.I", 4104),
+        ("DELETE FROM Pj JOIN Pn ON Pj.Id = Pn.I", 102),
+        ("DELETE FROM Pj, Pn WHERE Pj.Id = Pn.I", 102),
+        ("DELETE FROM Pj WHER Id = 1", 102),
+        ("DELETE a FROM Pj a TABLESAMPLE (1 PERCENT)", 40000),
+        ("DELETE TOP (1) Pj FROM Pj JOIN Pn ON Pj.Id = Pn.I", 40000),
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(expected), "{sql}: {e}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), [1, 50, 3, 4], "{sql}");
+    }
+    for (sql, ids) in [
+        ("DELETE a FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I WHERE Pn.I IS NULL AND a.Id = 3", vec![1, 2, 4]),
+        ("DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I)", vec![1, 4]),
+        ("DELETE dbo.Pj FROM Pn JOIN dbo.Pj ON Pj.Id = Pn.I + 2", vec![1]),
+        ("DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = a.Id) x", vec![1]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), ids, "{sql}");
+    }
+    // The rows an OPENJSON answers: none for an empty array.
+    batch(
+        &mut c,
+        "CREATE TABLE Po (Id int PRIMARY KEY, J nvarchar(max)); INSERT INTO Po VALUES (1, N'[1, 2]'), (2, N'[]'), (3, N'[3]')",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "DELETE o FROM Po o CROSS APPLY OPENJSON(o.J) j").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT Id FROM Po").await.unwrap()[0]), [2]);
+    // By a key of two columns.
+    batch(
+        &mut c,
+        "CREATE TABLE Pl (O int NOT NULL, N int NOT NULL, PRIMARY KEY (O, N)); INSERT INTO Pl VALUES (1, 1), (1, 2), (2, 1), (3, 1); \
+         INSERT INTO Pn VALUES (1)",
+    )
+    .await
+    .unwrap();
+    for (sql, left) in [
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 2", vec![11, 12, 31]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I IS NULL", vec![11, 12]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 1 AND l.N = 2", vec![11]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), left, "{sql}");
+    }
+}
