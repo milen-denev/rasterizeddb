@@ -10971,7 +10971,12 @@ where
         undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table)).or_else(|| {
             // A statement it does not read (a `WITH`, an `EXECUTE`).
             let function = function.filter(|f| !f.builtin && !database.functions.may_hold(&f.name))?;
-            undefined_names::undefined_call(&state.error_text, &function.name, false)
+            // (One a function's body calls is not in the text; its code is the
+            // same.)
+            undefined_names::undefined_call(&state.error_text, &function.name, false).or_else(|| {
+                let called = message.contains("function '") || whole.contains("function '");
+                called.then(|| ("42883", format!("function {} does not exist", function.name)))
+            })
         })
     });
     // `FROM f(1)`, read as a relation `f`.
@@ -21035,7 +21040,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `undefined_function`: no operator between the two types. Decided before
     // the "does not exist" branches below, which the names of the types could
     // otherwise steer.
-    if has("operator does not exist") || (has("function ") && has(") does not exist")) {
+    // (A function by its name alone, where its arguments' types are not known.)
+    if has("operator does not exist")
+        || (has("function ") && has(") does not exist"))
+        || (raw.starts_with("function ") && raw.ends_with(" does not exist"))
+    {
         return "42883";
     }
     // `undefined_table`: `DROP TABLE a, missing` names a table that is not

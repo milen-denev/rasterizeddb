@@ -483,7 +483,9 @@ async fn a_copy_of_a_query_fails_as_the_query() {
     let mut s = session(&db);
     q(&db, &mut s, "create table t (a int)").await.unwrap();
     for (sql, code) in [
-        ("copy (select nosuch(a) from t) to stdout", "42883"),
+        ("copy (select nosuch(a) from t) to stdout", "42883\0Mfunction nosuch(integer) does not exist"),
+        ("copy (select a from t where nosuch(a)) to stdout", "42883\0Mfunction nosuch(integer) does not exist"),
+        ("do $$ begin perform nosuch(a) from t; end $$", "42883\0Mfunction nosuch"),
         ("copy (select nosuch from t) to stdout", "42703"),
         ("copy (select 1 from nosuch) to stdout", "42P01"),
     ] {
