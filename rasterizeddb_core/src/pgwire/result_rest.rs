@@ -86,10 +86,20 @@ impl Rest {
 
     /// Chunk `i`, counted from 0; `None` past the last.
     pub(crate) fn chunk(&self, i: usize) -> Option<Result<Vec<u8>, String>> {
-        let (at, len) = *self.chunks.lock().unwrap_or_else(PoisonError::into_inner).get(i)?;
+        let len = self.chunks.lock().unwrap_or_else(PoisonError::into_inner).get(i)?.1;
+        self.part(i, 0, len)
+    }
+
+    /// The `len` bytes of chunk `i` from `from` on; `None` where it has not so
+    /// many.
+    pub(crate) fn part(&self, i: usize, from: u64, len: usize) -> Option<Result<Vec<u8>, String>> {
+        let (at, whole) = *self.chunks.lock().unwrap_or_else(PoisonError::into_inner).get(i)?;
+        if from + len as u64 > whole as u64 {
+            return None;
+        }
         let kept = self.file.get()?.as_ref()?;
         let mut bytes = vec![0u8; len];
-        Some(match read_at(&kept.file, &mut bytes, at) {
+        Some(match read_at(&kept.file, &mut bytes, at + from) {
             Ok(()) => Ok(bytes),
             Err(e) => Err(format!("could not read a temporary file: {e}")),
         })

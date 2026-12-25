@@ -9,8 +9,7 @@
 
 use super::*;
 use crate::core::rql::functions::{self, CallByRow, RowsOf};
-use crate::core::rql::kept_rows::{self, Kept};
-use std::collections::HashMap;
+use crate::core::rql::kept_rows::Kept;
 
 /// What a statement whose views are written out says of a role that does not
 /// administer. Such a view is read with its owner's rights and policies: the
@@ -24,13 +23,6 @@ pub(in crate::pgwire) struct OfViews<'a> {
     pub(in crate::pgwire) reader: &'a str,
     pub(in crate::pgwire) marks: &'a crate::core::rql::view_marks::Marks,
 }
-
-type Answers = HashMap<String, Option<String>>;
-
-/// The most different arguments one call is run for, and the most their rows
-/// may take.
-const MOST_RUNS: usize = 100_000;
-const MOST_BYTES: usize = 256 << 20;
 
 /// `stmt` with such calls run and their rows in their places, which are kept
 /// until the second part of the answer is dropped; `None` when it has none.
@@ -71,7 +63,7 @@ pub(in crate::pgwire) async fn run_by_row(
             }
         }
         let rows = match Box::pin(answers_of(database, state, current, &call, of_views)).await? {
-            Ok(answers) => Kept::new(answers),
+            Ok(rows) => rows,
             Err(e) => return Ok(Err(e)),
         };
         let next = match call.put_in(current, &rows.key) {
@@ -96,8 +88,8 @@ async fn answers_of(
     sql: &str,
     call: &CallByRow,
     of_views: Option<&OfViews<'_>>,
-) -> io::Result<Result<Answers, Failure>> {
-    let Some(rows) = call.rows() else { return Ok(Ok(Answers::new())) };
+) -> io::Result<Result<Kept, Failure>> {
+    let Some(rows) = call.rows() else { return Ok(Ok(Kept::none_yet(database))) };
     if functions::unsteady(database, &call.call.routine.body, state.current_tx()).await {
         return Ok(Err(refused(call, "its body gives another answer each time it is run")));
     }
@@ -122,7 +114,7 @@ async fn answers_of(
     let columns: Vec<String> =
         rows.columns.iter().map(|(name, _)| name.clone()).chain(["ordinality".to_string()]).collect();
     let Some((query, outermost)) =
-        crate::core::rql::select_sets::arguments_query(sql, &call.call.span, &arguments, &columns, MOST_RUNS + 1)
+        crate::core::rql::select_sets::arguments_query(sql, &call.call.span, &arguments, &columns)
     else {
         return Ok(Err(refused(call, "what it is beside cannot be read by itself")));
     };
@@ -163,20 +155,20 @@ async fn run_each(
     query: &str,
     outermost: bool,
     of_views: Option<&OfViews<'_>>,
-) -> io::Result<Result<Answers, Failure>> {
+) -> io::Result<Result<Kept, Failure>> {
     // (Said with the statement's answer: `notice::hold`. What this query has
     // to say, the statement says.)
     let _notices = crate::core::notice::hold();
     let said = crate::core::notice::kept();
     let read = match of_views {
-        None => Box::pin(query_resolved_as_caller(database, state, query, &[])).await?,
+        None => Box::pin(HeldWire::of_query(database, state, query, true)).await?,
         Some(views) => match Box::pin(read_of_views(database, state, query, views)).await? {
             Ok(read) => read,
             Err(refusal) => return Ok(Err(refusal)),
         },
     };
     crate::core::notice::forget_since(said);
-    let found = match read {
+    let mut found = match read {
         Ok(found) => found,
         Err(message) => {
             let e = failure(message);
@@ -185,13 +177,13 @@ async fn run_each(
             return Ok(Err(if around { refused(call, "what it is beside cannot be read by itself") } else { e }));
         }
     };
-    if found.rows.len() > MOST_RUNS {
-        let message = format!("function {} would be run for more than {MOST_RUNS} different arguments", call.call.routine.name);
-        return Ok(Err(("54000".to_string(), message)));
-    }
-    let mut answers = Answers::with_capacity(found.rows.len());
-    let mut bytes = 0usize;
-    for row in &found.rows {
+    let kept = Kept::none_yet(database);
+    loop {
+        let row = match found.next_row() {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(Ok(kept)),
+            Err(e) => return Ok(Err(failure(e))),
+        };
         if let Err(e) = crate::core::cancel::step().await {
             return Ok(Err(stopped(e)));
         }
@@ -200,14 +192,10 @@ async fn run_each(
             Ok(answer) => answer,
             Err(e) => return Ok(Err(e)),
         };
-        let key = kept_rows::arguments(row.iter().map(Option::as_deref));
-        bytes += key.len() + answer.as_ref().map_or(0, String::len);
-        if bytes > MOST_BYTES {
-            return Ok(Err(("54000".to_string(), "the rows a PL/pgSQL function returns take too much memory".to_string())));
+        if let Err(e) = kept.answer(&row, answer.as_deref()) {
+            return Ok(Err(failure(e)));
         }
-        answers.insert(key, answer);
     }
-    Ok(Ok(answers))
 }
 
 /// `query`, cut out of a statement whose views are written out, for a role
@@ -221,14 +209,14 @@ pub(super) async fn read_of_views(
     state: &mut SessionState,
     query: &str,
     views: &OfViews<'_>,
-) -> io::Result<Result<Result<Rows, String>, Failure>> {
+) -> io::Result<Result<Result<HeldWire, String>, Failure>> {
     let put_in = match crate::pgwire::put_in_view_calls(database, state, query, Some(views.reader), views.marks).await {
         Ok(text) => text,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let asked = crate::pgwire::view_locks::Asked::of(state);
     let query = put_in.as_deref().unwrap_or(query);
-    let ran = Box::pin(query_resolved_as_caller(database, &mut *asked.state, query, &[])).await;
+    let ran = Box::pin(HeldWire::of_query(database, &mut *asked.state, query, true)).await;
     drop(asked);
     let ran = ran?;
     // A REVOKE that was waited for: no body is given what was read.

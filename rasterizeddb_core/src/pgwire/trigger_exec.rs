@@ -404,8 +404,9 @@ pub(super) fn wire_onward<'a>(
     // Nobody keeps the reply: what is read of it is charged to no one.
     let was_held = state.reply_held.take();
     let before = super::told_keys::body_begins(state, sql, client_text);
-    let ran =
-        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    let zone = state.zone;
+    let run = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false)));
+    let ran = super::function_settings::in_zone(zone, run).await;
     super::told_keys::body_ends(state, before);
     state.reply_held = was_held;
     state.native_capture = was_capturing;

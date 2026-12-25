@@ -2742,7 +2742,8 @@ pub(crate) struct RunByValue {
     pub(crate) routine: Routine,
     /// The body as it was declared.
     pub(crate) body: String,
-    /// Whether it is run only for what it tells the client.
+    /// Whether it is run only for what it tells the client: it is described
+    /// put in.
     pub(crate) may_be_put_in: bool,
 }
 

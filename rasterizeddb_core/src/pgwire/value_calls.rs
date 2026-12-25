@@ -22,10 +22,11 @@ use crate::core::rql::run_once;
 use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
 use std::ops::Range;
 
-/// The most the kept values of a statement may take.
-const MOST_BYTES: usize = 256 << 20;
+/// The most the values may take that are written into a statement's text.
+const MOST_WRITTEN: usize = 256 << 20;
 
-/// How often a statement's query is read for the arguments it comes to.
+/// How often a statement's query is read for the arguments it comes to,
+/// but for those that did not fit into one reading.
 const MOST_READS: usize = 100;
 
 fn role_of(state: &SessionState) -> Option<String> {
@@ -34,21 +35,6 @@ fn role_of(state: &SessionState) -> Option<String> {
 
 fn refusal((code, message): (&'static str, String)) -> Failure {
     (code.to_string(), message)
-}
-
-fn too_many(name: &str) -> Failure {
-    ("54000".to_string(), format!("function {name} would be run for more than {} rows of one statement", kept_rows::MOST_ASKED))
-}
-
-fn too_large() -> Failure {
-    ("54000".to_string(), "the values the functions of a statement return take too much memory".to_string())
-}
-
-/// Whether `failure`, a limit of this file, leaves the statement to be done
-/// with its functions put in: they are run only for what they tell the client,
-/// and it is told what they said so far.
-fn left_to_put_in(failure: &Failure, runs: &[RunByValue]) -> bool {
-    failure.0 == "54000" && runs.iter().all(|run| run.may_be_put_in)
 }
 
 /// Whether the function of `call` is run for its value by [`run_by_item`]
@@ -331,11 +317,7 @@ pub(in crate::pgwire) async fn run_by_item(
     if own_block && !matches!(ran, Ok(Ok(Some(_)))) {
         let _ = Box::pin(crate::pgwire::end_own_block(database, state, false)).await;
     }
-    let ran = match ran? {
-        Err(e) if left_to_put_in(&e, &runs) => return Ok(Ok(None)),
-        ran => ran,
-    };
-    Ok(ran.map(|ran| ran.map(|(text, kept)| (text, kept, own_block))))
+    Ok(ran?.map(|ran| ran.map(|(text, kept)| (text, kept, own_block))))
 }
 
 /// `None` where a column's type cannot be written again.
@@ -345,28 +327,35 @@ async fn rows_of_items(
     query: &ByItem,
     runs: &[RunByValue],
 ) -> io::Result<Result<Option<(String, Kept)>, Failure>> {
-    let read = match Box::pin(query_resolved_as_caller(database, state, &query.read, &[])).await? {
+    let mut read = match Box::pin(HeldWire::of_query(database, state, &query.read, true)).await? {
         Ok(read) => read,
         Err(message) => return Ok(Err(failure(message))),
     };
     let arguments: usize = query.calls.iter().map(|(run, _)| runs[*run].routine.arg_types.len()).sum();
-    let Some(own) = read.names.len().checked_sub(arguments) else { return Ok(Ok(None)) };
-    let call_of = |column: usize| (0..query.calls.len()).find(|&n| read.names[column] == stand_in(n));
+    let (names, own_types) = read.columns();
+    let Some(own) = names.len().checked_sub(arguments) else { return Ok(Ok(None)) };
+    let call_of = |column: usize| (0..query.calls.len()).find(|&n| names[column] == stand_in(n));
     let of_columns: Vec<Option<usize>> = (0..own).map(call_of).collect();
     let mut types = Vec::with_capacity(own);
     for (column, call) in of_columns.iter().enumerate() {
-        match written_type(read.types[column]) {
+        match written_type(own_types[column]) {
             Some(ty) => types.push(ty),
             None if call.is_some() => types.push("text"),
             None => return Ok(Ok(None)),
         }
     }
-    if read.rows.len() > kept_rows::MOST_ASKED {
-        return Ok(Err(too_many(&runs[query.calls[0].0].routine.name)));
-    }
-    let mut values = std::collections::HashMap::with_capacity(read.rows.len() * own);
+    // A node that replicates sends the text of a write, which has to have the
+    // values in it.
+    let sent = !query.before.is_empty() && database.replication.is_active();
+    let kept = Kept::of_rows(database, own);
+    let mut count = 0usize;
     let mut bytes = 0usize;
-    for (n, mut row) in read.rows.into_iter().enumerate() {
+    loop {
+        let row = match read.next_row() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(e) => return Ok(Err(failure(e))),
+        };
         if let Err(e) = crate::core::cancel::step().await {
             return Ok(Err(stopped(e)));
         }
@@ -382,24 +371,20 @@ async fn rows_of_items(
                 Err(e) => return Ok(Err(e)),
             }
         }
+        let mut values: Vec<Option<&str>> = Vec::with_capacity(own);
         for (column, call) in of_columns.iter().enumerate() {
-            let value = match call {
-                Some(call) => given[*call].clone(),
-                None => row[column].take(),
-            };
-            bytes += 64 + value.as_ref().map_or(0, String::len);
-            let place = [(n + 1).to_string(), column.to_string()];
-            values.insert(kept_rows::arguments(place.iter().map(|at| Some(at.as_str()))), value);
+            values.push(call.map_or(&row[column], |call| &given[call]).as_deref());
         }
-        if bytes > MOST_BYTES {
-            return Ok(Err(too_large()));
+        bytes += values.iter().map(|value| 64 + value.map_or(0, str::len)).sum::<usize>();
+        if sent && bytes > MOST_WRITTEN {
+            let message = "the values the functions of a replicated write return take too much memory".to_string();
+            return Ok(Err(("54000".to_string(), message)));
         }
+        if let Err(e) = kept.add_row(values.into_iter()) {
+            return Ok(Err(failure(e)));
+        }
+        count += 1;
     }
-    let count = values.len().checked_div(own).unwrap_or(0);
-    let kept = Kept::new(values);
-    // A node that replicates sends the text of a write, which has to have the
-    // values in it.
-    let sent = !query.before.is_empty() && database.replication.is_active();
     let mut rows: Vec<String> = Vec::new();
     let written = if sent { count.max(1) } else { 1 };
     for row in 0..written {
@@ -407,13 +392,15 @@ async fn rows_of_items(
         for (column, call) in of_columns.iter().enumerate() {
             let value = match sent {
                 false => format!("__rdb_kept_rows('{}', rdb_rows__.n, {column})", kept.key),
-                true => {
-                    let place = [(row + 1).to_string(), column.to_string()];
-                    literal(&kept.answered(&place.map(Some)), None)
-                }
+                // (No row: the columns alone.)
+                true if count == 0 => "NULL".to_string(),
+                true => match kept.of_row(row + 1, column) {
+                    Ok(value) => literal(&value, None),
+                    Err(e) => return Ok(Err(failure(e))),
+                },
             };
             let (value, name) = match call {
-                None => (format!("CAST({value} AS {})", types[column]), read.names[column].clone()),
+                None => (format!("CAST({value} AS {})", types[column]), names[column].clone()),
                 Some(call) => {
                     let (run, name) = &query.calls[*call];
                     let routine = &runs[*run].routine;
@@ -558,7 +545,7 @@ pub(in crate::pgwire) async fn run_by_value(
         }
     }
     let mut standing: Vec<Standing> = Vec::new();
-    let text = match with_kept(stmt, &runs, &mut standing) {
+    let text = match with_kept(database, stmt, &runs, &mut standing) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
@@ -581,23 +568,21 @@ pub(in crate::pgwire) async fn run_by_value(
             return Ok(Err(refusal(e)));
         }
     }
-    match found? {
-        Err(e) if left_to_put_in(&e, &runs) => return Ok(Ok(None)),
-        Err(e) => return Ok(Err(e)),
-        Ok(()) => {}
+    if let Err(e) = found? {
+        return Ok(Err(e));
     }
     for one in &mut standing {
         one.kept.again(true);
     }
-    Ok(with_kept(stmt, &runs, &mut standing).map(|text| Some((text, standing.into_iter().map(|one| one.kept).collect()))))
+    Ok(with_kept(database, stmt, &runs, &mut standing).map(|text| Some((text, standing.into_iter().map(|one| one.kept).collect()))))
 }
 
 /// `stmt` asking `standing` for the values, which gets one for each function
 /// and depth that is not in it yet.
-fn with_kept(stmt: &str, runs: &[RunByValue], standing: &mut Vec<Standing>) -> Result<String, Failure> {
+fn with_kept(database: &Arc<Database>, stmt: &str, runs: &[RunByValue], standing: &mut Vec<Standing>) -> Result<String, Failure> {
     let mut given = |run: usize, depth: usize, arguments: &[String]| {
         let at = standing.iter().position(|one| one.run == run && one.depth == depth).unwrap_or_else(|| {
-            standing.push(Standing { run, depth, kept: Kept::asking() });
+            standing.push(Standing { run, depth, kept: Kept::asking(database) });
             standing.len() - 1
         });
         let arguments: String = arguments.iter().map(|argument| format!(", {argument}")).collect();
@@ -616,9 +601,8 @@ async fn find_values(
     standing: &mut Vec<Standing>,
     of_views: Option<&OfViews<'_>>,
 ) -> io::Result<Result<(), Failure>> {
-    let mut bytes = 0usize;
-    let mut done = 0usize;
-    for _ in 0..MOST_READS {
+    let mut reads = 0;
+    while reads < MOST_READS {
         // What the query itself has to say, the statement says.
         let said = crate::core::notice::kept();
         let read = match of_views {
@@ -638,8 +622,8 @@ async fn find_values(
         crate::core::notice::forget_since(said);
         // One in another's arguments first, and then as they are written: what
         // the others are asked for may turn on it, as in a CASE.
-        let asked = standing.iter().map(|one| one.kept.asked()).enumerate().filter(|(_, sets)| !sets.is_empty());
-        let Some((at, sets)) = asked.min_by_key(|(at, _)| (standing[*at].depth, *at)) else {
+        let asked = standing.iter().map(|one| one.kept.asked()).enumerate().filter(|(_, (sets, _))| !sets.is_empty());
+        let Some((at, (sets, more))) = asked.min_by_key(|(at, _)| (standing[*at].depth, *at)) else {
             return Ok(read.map_err(failure));
         };
         // (An error of the query may come of what is not known: it is read
@@ -651,18 +635,15 @@ async fn find_values(
                 return Ok(read.map_err(failure));
             }
         }
-        done += sets.len();
+        reads += usize::from(!more);
         let run = &runs[standing[at].run];
-        if done > kept_rows::MOST_ASKED {
-            return Ok(Err(too_many(&run.routine.name)));
-        }
-        if let Err(e) = Box::pin(answer_all(database, state, run, &standing[at].kept, sets, &mut bytes)).await? {
+        if let Err(e) = Box::pin(answer_all(database, state, run, &standing[at].kept, sets)).await? {
             return Ok(Err(e));
         }
         for one in standing.iter_mut() {
             one.kept.again(false);
         }
-        query = match with_kept(stmt, runs, standing) {
+        query = match with_kept(database, stmt, runs, standing) {
             Ok(text) => match reading(&text) {
                 Some(query) => query,
                 None => return Ok(Err(("XX000".into(), "a statement's query was not found again".into()))),
@@ -680,7 +661,6 @@ async fn answer_all(
     run: &RunByValue,
     kept: &Kept,
     sets: Vec<Vec<Option<String>>>,
-    bytes: &mut usize,
 ) -> io::Result<Result<(), Failure>> {
     for set in sets {
         if let Err(e) = crate::core::cancel::step().await {
@@ -704,11 +684,9 @@ async fn answer_all(
             }
             Err(e) => return Ok(Err(e)),
         };
-        *bytes += 64 + set.iter().chain([&value]).map(|text| text.as_ref().map_or(0, String::len)).sum::<usize>();
-        if *bytes > MOST_BYTES {
-            return Ok(Err(too_large()));
+        if let Err(e) = kept.answer(&set, value.as_deref()) {
+            return Ok(Err(failure(e)));
         }
-        kept.answer(&set, value);
     }
     Ok(Ok(()))
 }

@@ -207,3 +207,48 @@ async fn the_prepared_statements_are_listed() {
     .await;
 }
 
+/// A function's values are kept for as many sets of arguments as a statement comes to: they are noted some at a time (`kept_rows`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functions_run_for_any_number_of_rows() {
+    agree(&[
+        ("create table t (id int primary key, a int)", &[]),
+        ("insert into t select n, n % 7 from generate_series(1, 3000) n", &[]),
+        ("create function g(x int) returns int language plpgsql as $$ declare r int := 0; begin for i in 1..2 loop r := r + x; end loop; return r; end $$", &[]),
+        ("create function h(x text) returns text language plpgsql as $$ begin for i in 1..1 loop null; end loop; return x || x; end $$", &[]),
+        ("create function rows_of(x int) returns table (n int) language plpgsql as $$ begin for i in 1..2 loop n := x + i; return next; end loop; end $$", &[]),
+        ("select count(*), sum(g(id)) from t", &["3000,9003000"]),
+        ("select count(*) from t where g(id) % 4 = 0 and g(a) < 5", &["643"]),
+        ("select sum(length(h(repeat('x', id % 50) || id))) from t", &["168786"]),
+        ("select max(g(g(id))) from t", &["12000"]),
+        ("select count(*), sum(n) from t, rows_of(t.id)", &["6000,9012000"]),
+        ("create table seen (n int)", &[]),
+        ("create function w(x int) returns int language plpgsql as $$ begin insert into seen values (x); return x + 1; end $$", &[]),
+        ("create table made (id int, v int)", &[]),
+        ("insert into made select id, w(id) from t", &[]),
+        ("select count(*), sum(v - id), max(v) from made", &["3000,3000,3001"]),
+        ("select count(*), count(distinct n) from seen", &["3000,3000"]),
+    ])
+    .await;
+}
+
+/// What a function has to say is told once for each time it is run, however
+/// often the statement's query is read for its arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_functions_notices_come_once_for_each_run() {
+    use super::feature_round_tests::db;
+    use super::owner_tests::{ok, session};
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "create table t (id int primary key)",
+        "insert into t select n from generate_series(1, 2000) n",
+        "create function g(x int) returns int language plpgsql as $$ declare r int := 0; begin for i in 1..2 loop r := r + x; end loop; raise notice 'of %', x; return r; end $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let mut said = super::r14_undo_tests::notices(&db, &mut s, "select sum(g(id)) from t").await;
+    assert_eq!(said.len(), 2000);
+    said.sort();
+    said.dedup();
+    assert_eq!(said.len(), 2000);
+}
