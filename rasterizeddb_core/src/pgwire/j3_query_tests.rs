@@ -142,3 +142,41 @@ async fn a_with_before_any_query() {
     )
     .await;
 }
+
+/// `MERGE … USING a JOIN b`, whose tables' columns are read by their names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_reads_a_join() {
+    let (db, mut s) = with_tables().await;
+    ok(&db, &mut s, "INSERT INTO la VALUES (3, 30)").await;
+    ok(&db, &mut s, "CREATE TABLE mt (k INT PRIMARY KEY, y INT)").await;
+    ok(&db, &mut s, "INSERT INTO mt VALUES (1, 0)").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            (
+                "MERGE INTO mt USING la LEFT JOIN lb USING (id) ON mt.k = la.id WHEN MATCHED THEN UPDATE SET y = lb.v \
+                 WHEN NOT MATCHED THEN INSERT (k, y) VALUES (id, la.v) RETURNING merge_action(), *",
+                &["UPDATE,1,10,100,1,100", "INSERT,2,20,200,2,20", "INSERT,3,30,NULL,3,30"],
+            ),
+            (
+                "MERGE INTO mt t USING (la a JOIN lb b ON a.id = b.id) ON t.k = a.id WHEN MATCHED AND b.v > 100 THEN DELETE \
+                 WHEN MATCHED THEN UPDATE SET y = (SELECT max(la.v) FROM la) + b.v RETURNING k, a.v + b.v",
+                &["1,110", "2,220"],
+            ),
+            ("MERGE INTO mt USING (SELECT 3 AS n) ON k = n WHEN MATCHED THEN UPDATE SET y = n RETURNING y", &["3"]),
+            ("SELECT k, y FROM mt ORDER BY k", &["1,130", "3,3"]),
+        ],
+    )
+    .await;
+    all_refused(
+        &db,
+        &mut s,
+        &[(
+            "MERGE INTO mt USING la JOIN lb ON la.id = lb.id ON k = la.id WHEN MATCHED THEN UPDATE SET y = v",
+            "42702",
+            "column reference \"v\" is ambiguous",
+        )],
+    )
+    .await;
+}

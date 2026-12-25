@@ -210,7 +210,11 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
     if source.is_empty() {
         return Err(syntax("expected a source"));
     }
-    let source_alias = source_alias(&source).ok_or_else(|| ("42601", "the MERGE source needs an alias here".to_string()))?;
+    let source_alias = source_alias(&source).ok_or_else(|| {
+        // One with a table whose columns are not known where it is read
+        // (`rql::merge_join`).
+        ("0A000", "the source of this MERGE needs a name: write it as a subquery, USING (SELECT …) AS s".to_string())
+    })?;
     let first_when = crate::core::rql::join::find_outside_case(text, "WHEN", on).ok_or_else(|| syntax("expected WHEN"))?;
     let on_cond = text[on + 2..first_when].trim().to_string();
     let returning_at = find_keyword(text, "RETURNING", first_when);

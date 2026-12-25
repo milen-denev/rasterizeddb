@@ -35,11 +35,11 @@ pub(super) fn written(name: &str) -> &str {
 type Edit = (usize, usize, String);
 /// The columns, under the names they have now, of the relations that start at
 /// these tokens.
-type Known = HashMap<usize, Vec<Column>>;
+pub(super) type Known = HashMap<usize, Vec<Column>>;
 
-enum Stop {
-    /// PostgreSQL's 42702.
-    Refused(String),
+pub(super) enum Stop {
+    /// PostgreSQL's refusal, mostly 42702.
+    Refused(&'static str, String),
     Unsure,
 }
 
@@ -81,7 +81,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
 }
 
 fn may_have_one(sql: &str) -> bool {
-    super::item_names::holds_named_query(sql.as_bytes()) || several_arrays(sql)
+    super::item_names::holds_named_query(sql.as_bytes()) || several_arrays(sql) || super::merge_join::may_be_one(sql)
 }
 
 /// Whether `unnest(` of more than one argument may be in the text, not yet
@@ -97,14 +97,17 @@ fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Result<Option<String>, (&'st
         let next = {
             let current = out.as_deref().unwrap_or(sql);
             let Some(text) = Text::new(current) else { break };
-            if text.is(0, "MERGE") {
-                break;
-            }
             let reader = Reader::new(text, columns_of);
-            match one_round(&reader) {
+            let round = match super::merge_join::may_be_one(current).then(|| super::merge_join::edits(&reader, columns_of)) {
+                Some(Ok(edits)) if edits.is_empty() && reader.is(0, "MERGE") => break,
+                Some(Ok(edits)) if edits.is_empty() => one_round(&reader),
+                Some(edits) => edits,
+                None => one_round(&reader),
+            };
+            match round {
                 Ok(edits) if edits.is_empty() => break,
                 Ok(edits) => with_edits(current, edits),
-                Err(Stop::Refused(message)) => return Err(("42702", message)),
+                Err(Stop::Refused(code, message)) => return Err((code, message)),
                 Err(Stop::Unsure) => break,
             }
         };
@@ -352,7 +355,7 @@ fn inside(r: &Reader<'_>, (mut lo, mut hi): (usize, usize), columns: &[Column], 
     if n == columns.len() { Ok(edits) } else { Err(Stop::Unsure) }
 }
 
-fn is_star(r: &Reader<'_>, l: usize, h: usize) -> bool {
+pub(super) fn is_star(r: &Reader<'_>, l: usize, h: usize) -> bool {
     r.kind(h - 1) == Some(Kind::Star) && (h - l == 1 || (h - l >= 3 && r.kind(h - 2) == Some(Kind::Dot)))
 }
 
@@ -368,7 +371,7 @@ fn columns_shown(x: &Relation, known: &Known) -> Result<Vec<(String, Column)>, S
 }
 
 /// The columns a bare `*` shows of the `FROM` list in `from`.
-fn star(r: &Reader<'_>, relations: &[Relation], from: (usize, usize), known: &Known) -> Result<Vec<(String, Column)>, Stop> {
+pub(super) fn star(r: &Reader<'_>, relations: &[Relation], from: (usize, usize), known: &Known) -> Result<Vec<(String, Column)>, Stop> {
     if r.find(from.0, from.1, &["USING", "NATURAL"]).is_some() {
         return merged_star(r, from, known).ok_or(Stop::Unsure);
     }
@@ -491,7 +494,7 @@ fn outside(r: &Reader<'_>, scopes: &[Scope], known: &Known) -> Result<Vec<Edit>,
                 Some(Kind::Word | Kind::Quoted) => {
                     let Some(name) = r.name(i).filter(|n| names.contains(&n.as_str())) else { continue };
                     if let Some(message) = read_as_either(r, scope, &mine, known, i, &name, starred)? {
-                        return Err(Stop::Refused(message));
+                        return Err(Stop::Refused("42702", message));
                     }
                 }
                 _ => {}
@@ -516,7 +519,7 @@ fn is_item(r: &Reader<'_>, i: usize) -> bool {
 /// Refuses a `USING` or a `NATURAL` join on one of `names`.
 fn merges(r: &Reader<'_>, scope: &Scope, mine: &[&Relation], known: &Known, names: &[&str]) -> Result<(), Stop> {
     let Some((lo, hi)) = scope.from else { return Ok(()) };
-    let refused = |name: &str, side: &str| Stop::Refused(format!("common column name \"{name}\" appears more than once in {side} table"));
+    let refused = |name: &str, side: &str| Stop::Refused("42702", format!("common column name \"{name}\" appears more than once in {side} table"));
     let twice = |x: &Relation, name: &str| known.get(&x.start).is_some_and(|c| c.iter().filter(|c| c.key == name).count() > 1);
     let mut at = lo;
     while let Some(i) = r.find(at, hi, &["USING", "NATURAL"]) {
@@ -631,7 +634,7 @@ fn sorts_alone(r: &Reader<'_>, scope: &Scope, i: usize) -> bool {
 
 /// Whether the bare name at `i` is where a value stands: not an alias, a type
 /// or a word of the grammar.
-fn stands_as_a_column(r: &Reader<'_>, i: usize) -> bool {
+pub(super) fn stands_as_a_column(r: &Reader<'_>, i: usize) -> bool {
     // `date '2024-01-01'`, `year => 2024`, `extract(year FROM d)`.
     let next = r.text(i + 1);
     if next.starts_with('\'') || (next == "=" && r.text(i + 2) == ">") || (next == ":" && r.text(i + 2) == "=") {
@@ -658,8 +661,16 @@ fn stands_as_a_column(r: &Reader<'_>, i: usize) -> bool {
 }
 
 #[cfg(test)]
+pub(super) use tests::rewritten as rewritten_for_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`rewrite`] over the tables of these tests.
+    pub(in crate::core::rql) fn rewritten(sql: &str) -> Result<Option<String>, (&'static str, String)> {
+        rewrite(sql, &columns)
+    }
 
     fn columns(name: &str) -> Option<Vec<Column>> {
         let names: &[&str] = match name {
