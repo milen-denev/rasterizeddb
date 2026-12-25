@@ -1617,6 +1617,34 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
     }
 }
 
+/// The element type an array expression is written with where its value
+/// carries none, a NULL or an empty array: [`typed_array_element`]'s, or that
+/// of an argument of a `COALESCE` (what an `ARRAY(SELECT …)` is read as).
+pub(crate) fn told_array_element(expr: &Expr) -> Option<DbType> {
+    match expr {
+        Expr::Coalesce(args) => args.iter().find_map(told_array_element),
+        other => typed_array_element(other).map(DbType::from_byte),
+    }
+}
+
+/// What a NULL constant in the place of an expression is described as. A
+/// statement that runs marks its cells NULL by the type; one described with
+/// its subqueries unread (`rights::left_unread`) sends none, and is told the
+/// type the expression has.
+pub(crate) fn null_constant_type(expr: &Expr) -> DbType {
+    if !crate::core::rights::left_unread() || matches!(expr, Expr::Null) {
+        DbType::NULL
+    } else if yields_timestamp(expr) {
+        DbType::TIMESTAMP
+    } else if yields_json_text(expr) {
+        DbType::JSONTEXT
+    } else if let Some(element) = typed_array_element(expr) {
+        DbType::ARRAYOF(element)
+    } else {
+        static_type(expr)
+    }
+}
+
 /// The inside of `ARRAY[…]` when `text` is exactly one, else `None`.
 pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
     let t = text.trim();

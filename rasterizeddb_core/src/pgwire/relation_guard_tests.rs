@@ -820,6 +820,169 @@ async fn the_catalogues_describe_a_view_without_reading_rows() {
     }
 }
 
+/// Every shape of view a subquery stands in is listed with the columns and
+/// types it has, from the text alone: with rows and with none, for the
+/// superuser and for a role that may read none of the tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogues_type_a_views_subqueries_by_their_text() {
+    use super::feature_round_tests::ok as cells;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["looker"]).await;
+    for sql in [
+        "CREATE TABLE cdt (id INT PRIMARY KEY, n INT)",
+        "CREATE TABLE cdk (k INT PRIMARY KEY, i INT, b BIGINT, d NUMERIC, f DOUBLE PRECISION, t TEXT, o BOOLEAN, \
+         a DATE, w TIMESTAMP, z TIMESTAMPTZ, u UUID, j JSONB)",
+        "INSERT INTO cdk VALUES (1, 2, 3, 4.5, 5.5, 'day', true, '2026-01-02', '2026-01-02 03:04:05', \
+         '2026-01-02 03:04:05+00', '00000000-0000-0000-0000-000000000001', '{\"a\": 1}')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    // Each view's query and its columns; a type is told by how it begins.
+    let views: &[(&str, &[(&str, &str)])] = &[
+        // A count that is a subquery.
+        ("SELECT id FROM cdt ORDER BY id LIMIT (SELECT i FROM cdk WHERE k = 1)", &[("id", "integer")]),
+        ("SELECT id FROM cdt ORDER BY id OFFSET (SELECT i FROM cdk WHERE k = 1)", &[("id", "integer")]),
+        ("SELECT id, n FROM cdt ORDER BY id LIMIT (SELECT max(i) FROM cdk) OFFSET (SELECT min(i) FROM cdk)", &[("id", "integer"), ("n", "integer")]),
+        ("SELECT t.id, k.t FROM cdt t JOIN cdk k ON k.k = t.id ORDER BY t.id LIMIT (SELECT max(i) FROM cdk)", &[("id", "integer"), ("t", "text")]),
+        ("SELECT id FROM cdt UNION ALL SELECT k FROM cdk ORDER BY 1 LIMIT (SELECT max(i) FROM cdk)", &[("id", "integer")]),
+        // A series, by its bounds.
+        (
+            "SELECT d FROM generate_series((SELECT min(z) FROM cdk), (SELECT max(z) FROM cdk), interval '1 day') AS d",
+            &[("d", "timestamp with time zone")],
+        ),
+        (
+            "SELECT d FROM generate_series((SELECT min(w) FROM cdk), (SELECT max(w) FROM cdk), interval '1 day') AS d",
+            &[("d", "timestamp without time zone")],
+        ),
+        ("SELECT g FROM generate_series(1, (SELECT max(b) FROM cdk)) AS g", &[("g", "bigint")]),
+        ("SELECT g FROM generate_series(1, (SELECT max(d) FROM cdk)) AS g", &[("g", "numeric")]),
+        ("SELECT g FROM generate_series(1, (SELECT max(i) FROM cdk)) AS g", &[("g", "integer")]),
+        // A subquery that is an item, by the column it reads.
+        (
+            "SELECT id, (SELECT i FROM cdk WHERE k = 1) AS i, (SELECT b FROM cdk WHERE k = 1) AS b, (SELECT d FROM cdk WHERE k = 1) AS d, \
+             (SELECT f FROM cdk WHERE k = 1) AS f, (SELECT t FROM cdk WHERE k = 1) AS t, (SELECT o FROM cdk WHERE k = 1) AS o, \
+             (SELECT a FROM cdk WHERE k = 1) AS a, (SELECT w FROM cdk WHERE k = 1) AS w, (SELECT z FROM cdk WHERE k = 1) AS z, \
+             (SELECT u FROM cdk WHERE k = 1) AS u, (SELECT j FROM cdk WHERE k = 1) AS j FROM cdt",
+            &[
+                ("id", "integer"),
+                ("i", "integer"),
+                ("b", "bigint"),
+                ("d", "numeric"),
+                ("f", "double precision"),
+                ("t", "text"),
+                ("o", "boolean"),
+                ("a", "date"),
+                ("w", "timestamp"),
+                ("z", "timestamp"),
+                ("u", "uuid"),
+                ("j", "json"),
+            ],
+        ),
+        ("SELECT id, (SELECT b FROM cdk WHERE k = 1) FROM cdt", &[("id", "integer"), ("b", "bigint")]),
+        ("SELECT (SELECT f FROM cdk WHERE k = 1) AS f, (SELECT count(*) FROM cdk) AS c", &[("f", "double precision"), ("c", "bigint")]),
+        // An operand.
+        (
+            "SELECT id, COALESCE((SELECT max(b) FROM cdk), 0) AS c, CASE WHEN id > 1 THEN (SELECT max(d) FROM cdk) END AS e, \
+             (SELECT max(b) FROM cdk) + 1 AS p, (SELECT max(f) FROM cdk) * 2 AS q, (SELECT count(*) FROM cdk) > 0 AS r FROM cdt",
+            &[("id", "integer"), ("c", "bigint"), ("e", "numeric"), ("p", "bigint"), ("q", "double precision"), ("r", "boolean")],
+        ),
+        ("SELECT id, upper((SELECT t FROM cdk WHERE k = 1)) AS x, abs((SELECT b FROM cdk WHERE k = 1)) AS y FROM cdt", &[("id", "integer"), ("x", "text"), ("y", "bigint")]),
+        ("SELECT id, date_trunc((SELECT t FROM cdk WHERE k = 1), now()) AS x FROM cdt", &[("id", "integer"), ("x", "timestamp")]),
+        // Arrays and documents.
+        ("SELECT id, ARRAY(SELECT i FROM cdk) AS x FROM cdt", &[("id", "integer"), ("x", "ARRAY")]),
+        ("SELECT v FROM unnest(ARRAY(SELECT b FROM cdk)) AS v", &[("v", "bigint")]),
+        ("SELECT id, (SELECT json_agg(i) FROM cdk) AS x FROM cdt", &[("id", "integer"), ("x", "json")]),
+        // Conditions.
+        ("SELECT id, n FROM cdt WHERE id IN (SELECT i FROM cdk)", &[("id", "integer"), ("n", "integer")]),
+        ("SELECT id FROM cdt WHERE EXISTS (SELECT 1 FROM cdk WHERE i > 3)", &[("id", "integer")]),
+        ("SELECT id, EXISTS (SELECT 1 FROM cdk) AS x FROM cdt", &[("id", "integer"), ("x", "boolean")]),
+        ("SELECT id FROM cdt WHERE n > (SELECT avg(d) FROM cdk)", &[("id", "integer")]),
+        // Grouped.
+        (
+            "SELECT n, count(*) AS c, (SELECT max(b) FROM cdk) AS m FROM cdt GROUP BY n HAVING count(*) > (SELECT min(i) FROM cdk)",
+            &[("n", "integer"), ("c", "bigint"), ("m", "bigint")],
+        ),
+        (
+            "SELECT t.n, count(*) AS c, (SELECT max(d) FROM cdk) AS m FROM cdt t JOIN cdk k ON k.k = t.id GROUP BY t.n",
+            &[("n", "integer"), ("c", "bigint"), ("m", "numeric")],
+        ),
+        // The rows of a FROM item.
+        ("SELECT x, y FROM (VALUES ((SELECT max(b) FROM cdk), 'a')) AS v(x, y)", &[("x", "bigint"), ("y", "text")]),
+        ("SELECT q.m FROM (SELECT (SELECT max(d) FROM cdk) AS m FROM cdt) q", &[("m", "numeric")]),
+        ("SELECT t.id, l.m FROM cdt t CROSS JOIN LATERAL (SELECT (SELECT max(b) FROM cdk) AS m) l", &[("id", "integer"), ("m", "bigint")]),
+        // Branches, the wider type of the two.
+        ("SELECT n AS x FROM cdt UNION ALL SELECT (SELECT max(b) FROM cdk)", &[("x", "bigint")]),
+        ("SELECT (SELECT max(d) FROM cdk) AS x UNION ALL SELECT n FROM cdt", &[("x", "numeric")]),
+        // A WITH, read by a subquery and holding one.
+        ("WITH w AS (SELECT b FROM cdk) SELECT id, (SELECT max(b) FROM w) AS m FROM cdt", &[("id", "integer"), ("m", "bigint")]),
+        ("WITH w AS (SELECT (SELECT max(d) FROM cdk) AS m) SELECT m FROM w", &[("m", "numeric")]),
+    ];
+    for (at, (query, _)) in views.iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE VIEW cdtv_{at} AS {query}")).await;
+        ok(&db, &mut s, &format!("CREATE VIEW cdtn_{at} AS SELECT * FROM cdtv_{at}")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON cdtv_{at}, cdtn_{at} TO looker")).await;
+    }
+    let mut wrong = Vec::new();
+    for rows in [true, false] {
+        act_as(&mut s, None);
+        if !rows {
+            ok(&db, &mut s, "DELETE FROM cdk").await;
+        }
+        for role in [None, Some("looker")] {
+            act_as(&mut s, role);
+            for (at, (query, columns)) in views.iter().enumerate() {
+                // The view, and one that reads it.
+                for view in [format!("cdtv_{at}"), format!("cdtn_{at}")] {
+                    let listed = cells(
+                        &db,
+                        &mut s,
+                        &format!("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '{view}' ORDER BY ordinal_position"),
+                    )
+                    .await;
+                    let right = listed.len() == columns.len()
+                        && listed.iter().zip(*columns).all(|(told, (name, ty))| {
+                            told[0].as_deref() == Some(*name) && told[1].as_deref().is_some_and(|t| t.starts_with(ty))
+                        });
+                    if !right {
+                        wrong.push(format!("{view} for {role:?}, rows: {rows}: {query}: {listed:?}"));
+                    }
+                    let attributes = cells(
+                        &db,
+                        &mut s,
+                        &format!("SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = '{view}' AND a.attnum > 0"),
+                    )
+                    .await;
+                    if attributes.len() != columns.len() {
+                        wrong.push(format!("{view} for {role:?}, rows: {rows}: {query}: {attributes:?} in pg_attribute"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A describe by the text opens no table of an `IN (SELECT …)`, which the
+/// role that lists the columns may not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_describe_by_the_text_runs_no_subquery() {
+    use crate::core::db_type::DbType;
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["CREATE TABLE dbt (id INT PRIMARY KEY)", "CREATE TABLE dbk (x INT)", "INSERT INTO dbk VALUES (1), (2)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    // Two rows, which the subquery run as one value refuses.
+    for (sql, ty) in [
+        ("SELECT id FROM dbt WHERE id IN (SELECT x FROM dbk)", DbType::I32),
+        ("SELECT (SELECT x FROM dbk) AS id FROM dbt", DbType::I32),
+        ("SELECT string_agg(id::text, (SELECT x::text FROM dbk)) AS id FROM dbt", DbType::STRING),
+    ] {
+        assert_eq!(describe_by_text(&db, sql).await, Some(vec![("id".to_string(), ty)]), "{sql}");
+    }
+}
+
 /// The error of `sql`, which must fail. Bounded: a `COPY … FROM STDIN` that
 /// is not refused waits for its rows.
 async fn refused_soon(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {

@@ -1579,7 +1579,7 @@ async fn column_types(
 /// [`cte::sql_type_name`](crate::core::rql::cte::sql_type_name)'s, which
 /// declares a column: `DOUBLE` and `ARRAY` declare one, and no cast takes
 /// either (`type "double" does not exist`).
-fn cast_type_name(ty: &crate::core::db_type::DbType) -> Option<String> {
+pub(crate) fn cast_type_name(ty: &crate::core::db_type::DbType) -> Option<String> {
     use crate::core::db_type::DbType;
     match ty {
         DbType::F64 => Some("DOUBLE PRECISION".to_string()),

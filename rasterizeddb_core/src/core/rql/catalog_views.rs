@@ -1838,7 +1838,7 @@ async fn build(
             // with none of its subqueries run: a type is no answer about rows.
             for view in view_defs.iter().filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized) {
                 let select = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&view.name));
-                let Ok(Some((fields, true))) = crate::core::rights::by_text(Box::pin(crate::pgwire::describe_query(database, &select))).await else {
+                let Some(fields) = Box::pin(crate::pgwire::describe_by_text(database, &select)).await else {
                     continue;
                 };
                 for (position, (column, db_type)) in fields.iter().enumerate() {

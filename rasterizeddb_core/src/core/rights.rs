@@ -396,7 +396,16 @@ tokio::task_local! {
     /// a scan's workers are given tables already opened.
     static OPENS: Option<Opens>;
     /// Set while a query is described by its text alone ([`by_text`]).
-    static BY_TEXT: ();
+    static BY_TEXT: ByText;
+}
+
+/// How a query is described by its text alone ([`by_text`]).
+struct ByText {
+    /// Whether a subquery that stands where the grammar takes only a constant
+    /// is written as one of its type ([`stands_in`]).
+    constants: bool,
+    /// Whether a subquery was left unread.
+    left: StdArc<AtomicBool>,
 }
 
 fn armed() -> bool {
@@ -416,9 +425,24 @@ pub(crate) fn left_unread() -> bool {
 
 /// Runs `fut`, a describe that answers no subquery, whoever asks: each is
 /// typed by its text, as one [`left_unread`] is. For the catalogues, which
-/// tell every role the columns of every view.
-pub(crate) fn by_text<F: Future>(fut: F) -> impl Future<Output = F::Output> {
-    BY_TEXT.scope((), fut)
+/// tell every role the columns of every view
+/// (`pgwire::describe_by_text`). `left` is set when there was one; with
+/// `constants` it may be written as a constant ([`stands_in`]).
+pub(crate) fn by_text<F: Future>(constants: bool, left: StdArc<AtomicBool>, fut: F) -> impl Future<Output = F::Output> {
+    BY_TEXT.scope(ByText { constants, left }, fut)
+}
+
+/// Whether a subquery left unread is written as some constant of its type
+/// where it is an operand, not as a NULL: the second attempt at a query that
+/// the first could not describe, some arguments being read as the text is
+/// (`string_agg(s, (SELECT …))`, `doc ->> (SELECT …)`).
+pub(crate) fn stands_in() -> bool {
+    BY_TEXT.try_with(|by| by.constants).unwrap_or(false)
+}
+
+/// Notes that a subquery was left unread, for [`by_text`]'s caller.
+pub(crate) fn note_left() {
+    let _ = BY_TEXT.try_with(|by| by.left.store(true, Ordering::Relaxed));
 }
 
 /// Whether what runs here is described by its text alone ([`by_text`]).

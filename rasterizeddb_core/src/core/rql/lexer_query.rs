@@ -2956,7 +2956,7 @@ fn parse_select_query(
             let row = crate::core::row::row::Row::default();
             let (bytes, db_type) = match crate::core::rql::expr::eval(expr, &row, &[])? {
                 crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
-                crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
+                crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::rql::expr::null_constant_type(expr)),
             };
             let label = label.clone();
             select_items[position] = SelectItem::Literal { bytes, db_type, label };

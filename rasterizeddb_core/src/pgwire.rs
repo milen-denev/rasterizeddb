@@ -7501,6 +7501,26 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
     Some(names)
 }
 
+/// The columns of `query` by its text alone: no subquery of it is run, so
+/// the answer is the same whatever the rows and whoever asks
+/// (`rights::by_text`). A second time with constants of their types in the
+/// subqueries' places, where NULLs could not be described.
+pub(crate) async fn describe_by_text(database: &Arc<Database>, query: &str) -> Option<Vec<(String, DbType)>> {
+    let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for constants in [false, true] {
+        if constants && !left.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let described = crate::core::rights::by_text(constants, left.clone(), Box::pin(describe_query(database, query))).await;
+        if let Ok(Some((fields, true))) = described
+            && !fields.is_empty()
+        {
+            return Some(fields);
+        }
+    }
+    None
+}
+
 pub(crate) async fn describe_query(
     database: &Arc<Database>,
     query: &str,
@@ -8127,10 +8147,11 @@ async fn scalar_subqueries_as_typed_nulls(
                 && crate::core::rql::expr::matching_paren(item, 5) == Some(item.len() - 1)
         });
         let ty = if counts {
-            Some("BIGINT")
+            Some("BIGINT".to_string())
         } else {
             match Box::pin(describe_resolved(database, &found.inner_sql, relations)).await? {
-                Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
+                // (As a cast names it: `DOUBLE` and `ARRAY` are no cast's.)
+                Some((fields, true)) if fields.len() == 1 => crate::core::rql::lateral::cast_type_name(&fields[0].1),
                 _ => None,
             }
         };
@@ -8501,6 +8522,45 @@ pub(crate) fn without_where(sql: &str) -> Option<String> {
     Some(format!("{} {}", sql[..at].trim_end(), &sql[end..]).trim_end().to_string())
 }
 
+/// `sql` without the clauses that only choose and order its rows: its select
+/// list, `FROM`, `GROUP BY` and `WINDOW`, of the first branch of a set
+/// operation. For a describe that left a subquery of one of them unread
+/// (`rights::left_unread`): what stands for it may be nothing the clause can
+/// hold. `None` when there is none to drop.
+fn without_row_choice(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let first = crate::core::rql::join::first_branch(sql);
+    let sql: &str = &first;
+    let from = find_keyword(sql, "FROM", 0)?;
+    let mut clauses: Vec<(usize, bool)> = [
+        ("WHERE", false),
+        ("GROUP", true),
+        ("HAVING", false),
+        ("WINDOW", true),
+        ("ORDER", false),
+        ("LIMIT", false),
+        ("OFFSET", false),
+        ("FETCH", false),
+        ("FOR", false),
+    ]
+    .iter()
+    .filter_map(|(word, kept)| find_keyword(sql, word, from).map(|at| (at, *kept)))
+    .collect();
+    clauses.sort_unstable();
+    if clauses.iter().all(|(_, kept)| *kept) {
+        return None;
+    }
+    let mut out = sql[..clauses[0].0].trim_end().to_string();
+    for (k, (at, kept)) in clauses.iter().enumerate() {
+        if *kept {
+            let end = clauses.get(k + 1).map_or(sql.len(), |next| next.0);
+            out.push(' ');
+            out.push_str(sql[*at..end].trim_end());
+        }
+    }
+    Some(out)
+}
+
 fn describe_without_predicate(sql: &str) -> Option<String> {
     let at = crate::core::rql::join::find_keyword(sql, "WHERE", 0)?;
     Some(sql[..at].trim_end().to_string())
@@ -8833,6 +8893,12 @@ async fn describe_resolved(
                     Some(reduced) => crate::core::rql::join::plan_statement(&reduced, &schema_of),
                     None => Err(e),
                 });
+                let planned = planned.or_else(|e| {
+                    match crate::core::rights::left_unread().then(|| without_row_choice(&first)).flatten() {
+                        Some(reduced) => crate::core::rql::join::plan_statement(&reduced, &schema_of),
+                        None => Err(e),
+                    }
+                });
                 return Ok(
                     match planned {
                         Ok(plan) => Some((
@@ -8876,7 +8942,16 @@ async fn describe_resolved(
                 (None, Some(t)) => t.schema().fields.clone(),
                 (None, None) => return Ok(None),
             };
-            let parsed = match row_fetch_from_select_query(&purpose, &table_fields) {
+            let reduced = |query: String| {
+                QueryPurpose::QueryRows(crate::core::rql::lexer_s1::QueryRowsData { table_name: qr.table_name.clone(), query })
+            };
+            let parsed = row_fetch_from_select_query(&purpose, &table_fields).or_else(|e| {
+                match crate::core::rights::left_unread().then(|| without_row_choice(&qr.query)).flatten() {
+                    Some(query) => row_fetch_from_select_query(&reduced(query), &table_fields),
+                    None => Err(e),
+                }
+            });
+            let parsed = match parsed {
                 Ok(p) => p,
                 // The predicate defeated the parser, but a `RowDescription`
                 // does not depend on it: which columns come back is decided by
@@ -8889,17 +8964,10 @@ async fn describe_resolved(
                 // correctly, and it used to be answered with `NoData`, so every
                 // row came back under no resolvable column names.
                 Err(_) => match describe_without_predicate(&qr.query) {
-                    Some(reduced) => {
-                        let purpose =
-                            QueryPurpose::QueryRows(crate::core::rql::lexer_s1::QueryRowsData {
-                                table_name: qr.table_name.clone(),
-                                query: reduced,
-                            });
-                        match row_fetch_from_select_query(&purpose, &table_fields) {
-                            Ok(p) => p,
-                            Err(_) => return Ok(None),
-                        }
-                    }
+                    Some(query) => match row_fetch_from_select_query(&reduced(query), &table_fields) {
+                        Ok(p) => p,
+                        Err(_) => return Ok(None),
+                    },
                     None => return Ok(None),
                 },
             };

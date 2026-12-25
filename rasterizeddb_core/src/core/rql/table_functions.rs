@@ -361,6 +361,14 @@ fn constant(text: &str, what: &str) -> Result<Value, String> {
     }
 }
 
+/// The type of an argument whose value is NULL, as it is written: `CAST(NULL
+/// AS bigint)` is a bigint. `None` where nothing tells it, or it is text,
+/// which a bare NULL is taken for too.
+fn null_type(text: &str) -> Option<DbType> {
+    let expr = crate::core::rql::expr::parse(text, &[]).ok()?;
+    Some(crate::core::rql::expr::static_type(&expr)).filter(|t| !matches!(t, DbType::STRING | DbType::NULL))
+}
+
 fn literal_of(value: &Value) -> Result<String, String> {
     match value {
         Value::Null => Ok("NULL".to_string()),
@@ -473,8 +481,27 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         return Err(format!("function generate_series({} arguments) does not exist", args.len()));
     }
     let values: Vec<Value> = args.iter().map(|a| constant(a, "generate_series")).collect::<Result<_, _>>()?;
+    // `timestamp` written as such (or a date, which PostgreSQL widens to
+    // `timestamptz`): what the column is declared as.
+    let without_zone =
+        |start: &DbType| !args[0].to_ascii_lowercase().contains("tz") && *start != DbType::DATE && !args[0].to_ascii_lowercase().contains("with time zone");
+    // No rows, and the column the types of the arguments give it.
     if values.iter().any(Value::is_null) {
-        return Ok(Computed { columns: vec![(alias.to_string(), DbType::I32, "INTEGER".into())], rows: Vec::new() });
+        let types: Vec<Option<DbType>> =
+            values.iter().zip(args).map(|(v, a)| v.db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(a))).collect();
+        let any = |t: DbType| types.contains(&Some(t));
+        let (ty, sql) = if let Some(bound) =
+            types[..2].iter().flatten().find(|t| matches!(t, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE))
+        {
+            (DbType::DATETIME, if without_zone(types[0].as_ref().unwrap_or(bound)) { "TIMESTAMP" } else { "TIMESTAMPTZ" })
+        } else if any(DbType::DECIMAL) {
+            (DbType::DECIMAL, "NUMERIC")
+        } else if any(DbType::I64) {
+            (DbType::I64, "BIGINT")
+        } else {
+            (DbType::I32, "INTEGER")
+        };
+        return Ok(Computed { columns: vec![(alias.to_string(), ty, sql.into())], rows: Vec::new() });
     }
     let ty = |v: &Value| v.db_type().cloned().unwrap_or(DbType::NULL);
     let integer = |t: &DbType| matches!(t, DbType::I16 | DbType::I32 | DbType::I64);
@@ -581,9 +608,7 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             }
         };
         let (mut v, stop) = (midnight(&values[0])?, midnight(&values[1])?);
-        // `timestamp` written as such (or a date, which PostgreSQL widens to
-        // `timestamptz`): what the column is declared as.
-        let without_zone = !args[0].to_ascii_lowercase().contains("tz") && start_t != DbType::DATE && !args[0].to_ascii_lowercase().contains("with time zone");
+        let without_zone = without_zone(&start_t);
         let mut rows = Vec::new();
         let mut room = crate::core::large_memory::Growth::default();
         loop {
@@ -657,8 +682,8 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             let bare = e.starts_with('\'') && crate::core::sql_scan::string_literal_end(e.as_bytes(), 0, false) == e.len();
             if bare {
                 untyped.push((elements.len(), crate::core::rql::expr::as_text(&v)));
-            } else if let Some(t) = v.db_type() {
-                types.push(t.clone());
+            } else if let Some(t) = v.db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(e)) {
+                types.push(t);
             }
             if let Value::Data { bytes, db_type: DbType::DECIMAL } = &v {
                 scale = scale.max(crate::core::rql::expr::decimal_value_as_pgnum(bytes)?.s);
@@ -690,12 +715,13 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
     // expression. Its elements are of the type its cast gave it, which the
     // array's header carries; text when it has none.
     let value = constant(trimmed, "unnest")?;
+    let told = || crate::core::rql::expr::parse(trimmed, &[]).ok().and_then(|e| crate::core::rql::expr::told_array_element(&e));
     let (text, ty) = match &value {
         // A typed NULL (`CAST(NULL AS smallint[])`, what a `LATERAL` item is
         // described with): no elements, of the type the cast names. As text
         // the item's columns were described text, and its real rows'
         // integers then compared as text with an integer column.
-        Value::Null => (None, null_array_element(trimmed).unwrap_or(DbType::STRING)),
+        Value::Null => (None, null_array_element(trimmed).or_else(told).unwrap_or(DbType::STRING)),
         // An array with no elements carries no element type: the cast names
         // it (`'{}'::inet[]`). As text, `unnest('{}'::inet[]) AS x WHERE x <<=
         // net` was refused ("operator <<= does not apply to a STRING value"),
@@ -705,9 +731,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             Some(crate::core::value_codec::format_array(bytes).unwrap_or_default()),
             crate::core::value_codec::array_element_type(bytes)
                 .or_else(|| cast_array_element(trimmed))
+                .or_else(told)
                 .unwrap_or(DbType::STRING),
         ),
-        other => (Some(crate::core::rql::expr::as_text(other)), DbType::STRING),
+        other => (Some(crate::core::rql::expr::as_text(other)), told().unwrap_or(DbType::STRING)),
     };
     // `false`: a `timestamptz` element is one (`DATETIME`); a `timestamp`
     // one is its own type.
@@ -1138,7 +1165,11 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
         .collect::<Result<_, _>>()?;
     let mut columns = Vec::new();
     for c in 0..width {
-        let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].db_type().cloned()).collect();
+        let types: Vec<DbType> = evaluated
+            .iter()
+            .zip(rows)
+            .filter_map(|(r, written)| r[c].db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(&written[c])))
+            .collect();
         let ty = unify(&types);
         // A `real` beside a `double precision` is widened as a value: read
         // back from its text, 0.1 was 0.1 and not 0.10000000149011612.

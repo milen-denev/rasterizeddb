@@ -791,19 +791,21 @@ pub(crate) async fn item_subqueries_as_values(
         let current = text.as_deref().unwrap_or(item);
         let Some(found) = subquery::find_scalar_subquery(current) else { break };
         let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        if rows.is_empty() && crate::core::rights::left_unread() {
+            let ty = unread_type(&found.inner_sql, current, database).await?;
+            text = Some(format!("{}{}{}", &current[..found.start], null_of(ty.as_ref()), &current[found.end..]));
+            continue;
+        }
         let document = cte::document_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let exact = !cte::blank_padded_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let zoned = cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten();
         let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned.unwrap_or(false))?;
         let cell = rows.first().and_then(|r| r.columns.first());
         // No row, or a NULL: the type the subquery's item is declared with.
-        let mut ty = cell
+        let ty = cell
             .map(|c| c.column_type.clone())
             .filter(|t| *t != DbType::NULL && literal != "NULL")
             .or_else(|| cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten());
-        if ty.is_none() && crate::core::rights::left_unread() {
-            ty = described_type(&found.inner_sql, database).await;
-        }
         if ty == Some(DbType::BOOL) && literal != "NULL" {
             literal = if matches!(literal.as_str(), "0" | "false") { "false" } else { "true" }.to_string();
         }
@@ -960,6 +962,7 @@ async fn run_subquery_for(
     need: SubqueryNeed,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
     if crate::core::rights::reads_nothing() {
+        crate::core::rights::note_left();
         return Ok(Vec::new());
     }
     let grouped = match need {
@@ -984,6 +987,225 @@ fn described_type<'a>(
     Box::pin(async move {
         let (mut fields, _) = crate::pgwire::describe_query(database, query).await.ok()??;
         if fields.len() == 1 { fields.pop().map(|(_, ty)| ty) } else { None }
+    })
+}
+
+/// The type of the scalar subquery `inner` of `text`, which a describe left
+/// unread: what its own select list describes, an array with the type of its
+/// elements where it aggregates one. `None` when its text does not tell.
+/// `Err` when it reads a relation there is none of yet, one that `text`'s own
+/// `WITH` makes above all: `describe_query` types it over that one's columns.
+fn unread_type<'a>(
+    inner: &'a str,
+    text: &'a str,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<crate::core::db_type::DbType>, String>> + Send + 'a>> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::{cte, views};
+    Box::pin(async move {
+        let refused = |name: &str| format!("the subquery reads \"{name}\", which is no relation yet");
+        let own = views::cte_names(inner);
+        let reads: Vec<String> = crate::core::rql::lock_set::relation_references(inner)
+            .into_iter()
+            .map(|r| r.name)
+            .filter(|n| !own.contains(&n.to_ascii_lowercase()))
+            .collect();
+        if crate::core::sql_scan::contains_ignore_ascii_case(text, b"with") {
+            let made = views::cte_names(text);
+            if let Some(name) = reads.iter().find(|n| made.contains(&n.to_ascii_lowercase())) {
+                return Err(refused(name));
+            }
+        }
+        let ty = match described_type(inner, database).await {
+            Some(ty) => Some(ty),
+            None => cte::declared_item_types(inner, database).first().cloned().flatten(),
+        };
+        match ty {
+            None => match reads.iter().find(|n| {
+                database.schema_view(n).is_none()
+                    && !database.views.contains(n)
+                    && crate::core::rql::catalog_views::synthetic_schema(n).is_none()
+            }) {
+                Some(name) => Err(refused(name)),
+                None => Ok(None),
+            },
+            Some(DbType::ARRAY) => Ok(Some(match aggregated_argument(inner) {
+                Some(argument) => match described_type(&argument, database).await {
+                    Some(element) if !matches!(element, DbType::ARRAY | DbType::ARRAYOF(_) | DbType::STRING) => {
+                        DbType::ARRAYOF(element.to_byte())
+                    }
+                    _ => DbType::ARRAY,
+                },
+                None => DbType::ARRAY,
+            })),
+            ty => Ok(ty),
+        }
+    })
+}
+
+/// `SELECT array_agg(x …) FROM …` as `SELECT x FROM …`, whose type is that of
+/// the array's elements; `None` for any other query.
+fn aggregated_argument(query: &str) -> Option<String> {
+    use crate::core::rql::lexer_query::{leading_word, split_alias};
+    let from = crate::core::rql::join::find_keyword(query, "FROM", 0)?;
+    let (item, _) = split_alias(crate::core::rql::cte::select_list_of(query)?.trim());
+    let item = item.trim();
+    let open = item.find('(')?;
+    if !item[..open].trim().eq_ignore_ascii_case("array_agg")
+        || crate::core::rql::expr::matching_paren(item, open) != Some(item.len() - 1)
+    {
+        return None;
+    }
+    let (argument, _, _) = crate::core::rql::aggregate::split_call_arguments(&item[open + 1..item.len() - 1]).ok()?;
+    let argument = leading_word(argument, "DISTINCT").unwrap_or(argument);
+    Some(format!("SELECT {argument} {}", &query[from..]))
+}
+
+/// A NULL of the type `ty`, where a cast names it.
+fn null_of(ty: Option<&crate::core::db_type::DbType>) -> String {
+    use crate::core::db_type::DbType;
+    let name = match ty {
+        // The widest integers have no cast; PostgreSQL's type for them does.
+        Some(DbType::I128 | DbType::U128) => Some("NUMERIC".to_string()),
+        Some(ty) => crate::core::rql::lateral::cast_type_name(ty),
+        None => None,
+    };
+    name.map_or_else(|| "NULL".to_string(), |name| format!("CAST(NULL AS {name})"))
+}
+
+/// Some constant of the type `ty`, written as a subquery's value of it is
+/// where the statement runs ([`substitute_in_subqueries`]). The text is one
+/// that a date's field, a document's key and a separator may all be.
+fn constant_of(ty: Option<&crate::core::db_type::DbType>) -> &'static str {
+    use crate::core::db_type::DbType;
+    match ty {
+        Some(
+            DbType::I8
+            | DbType::I16
+            | DbType::I32
+            | DbType::I64
+            | DbType::I128
+            | DbType::U8
+            | DbType::U16
+            | DbType::U32
+            | DbType::U64
+            | DbType::U128,
+        ) => "1",
+        Some(DbType::DECIMAL) => "1.5",
+        Some(DbType::F32) => "'1.5'::real",
+        Some(DbType::F64) => "'1.5'::float8",
+        Some(DbType::BOOL) => "true",
+        Some(DbType::UUID) => "'00000000-0000-0000-0000-000000000000'",
+        Some(DbType::DATETIME) => "'2000-01-01 00:00:00+00'::timestamptz",
+        Some(DbType::TIMESTAMP) => "'2000-01-01 00:00:00'::timestamp",
+        Some(DbType::DATE) => "'2000-01-01'::date",
+        Some(DbType::TIME) => "'00:00:00'::time",
+        Some(DbType::INTERVAL) => "'1 day'::interval",
+        Some(DbType::JSON | DbType::JSONB | DbType::JSONTEXT | DbType::ARRAY | DbType::ARRAYOF(_)) => "'{}'",
+        Some(DbType::STRING | DbType::BPCHAR(_) | DbType::CHAR) => "'day'",
+        _ => "NULL",
+    }
+}
+
+/// Where in its `SELECT` a subquery stands, for what a describe writes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    /// In the select list, or a key of `GROUP BY` or `ORDER BY`, which may
+    /// have to be an item of that list.
+    Item,
+    /// An argument of a `FROM` item, whose columns it types.
+    Argument,
+    /// In a condition, which types no column.
+    Condition,
+    /// The count of a `LIMIT`, an `OFFSET` or a `FETCH`.
+    Count,
+}
+
+/// Where the subquery at `at` stands in `select`, the `SELECT` around it.
+fn stands(select: &str, at: usize) -> Stands {
+    use crate::core::rql::join::find_keyword;
+    let mut words = select[..at].trim_end().rsplit(|c: char| c.is_whitespace());
+    let last = words.next().unwrap_or("");
+    let is = |word: &str, of: &[&str]| of.iter().any(|w| word.eq_ignore_ascii_case(w));
+    if is(last, &["LIMIT", "OFFSET"])
+        || is(last, &["FIRST", "NEXT"]) && words.find(|w| !w.is_empty()).is_some_and(|w| is(w, &["FETCH"]))
+    {
+        return Stands::Count;
+    }
+    // The last of `words` before it, at the `SELECT`'s own level.
+    let nearest = |words: &[&'static str]| -> Option<&'static str> {
+        let mut found: Option<(usize, &'static str)> = None;
+        for word in words {
+            let mut from = 0usize;
+            while let Some(p) = find_keyword(select, word, from).filter(|p| *p < at) {
+                found = found.max(Some((p, *word)));
+                from = p + word.len();
+            }
+        }
+        found.map(|(_, word)| word)
+    };
+    match nearest(&["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH"]) {
+        None | Some("GROUP" | "ORDER" | "WINDOW") => Stands::Item,
+        Some("FROM") if nearest(&["FROM", "JOIN", "ON"]) != Some("ON") => Stands::Argument,
+        _ => Stands::Condition,
+    }
+}
+
+/// What a describe writes for the scalar subquery `found` of `text`, which
+/// it did not run: a NULL of the type the subquery's own select list
+/// describes, under the name its item has. A count is 1, as no NULL is one,
+/// and in a condition the NULL is bare, as a typed document's is compared
+/// with nothing there. `Err` as [`unread_type`] says.
+fn unread_scalar<'a>(
+    text: &'a str,
+    found: &'a crate::core::rql::subquery::InSubquery,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    use crate::core::rql::join::find_keyword;
+    Box::pin(async move {
+        let around = select_around(text, found.start, found.end);
+        let (at, past) = (found.start - around.start, found.end - around.start);
+        let around = &text[around];
+        let place = stands(around, at);
+        let constants = crate::core::rights::stands_in();
+        match place {
+            Stands::Count => return Ok("1".to_string()),
+            Stands::Condition if !constants => return Ok("NULL".to_string()),
+            _ => {}
+        }
+        let ty = unread_type(&found.inner_sql, text, database).await?;
+        let null = null_of(ty.as_ref());
+        match place {
+            Stands::Argument => return Ok(null),
+            Stands::Condition => return Ok(constant_of(ty.as_ref()).to_string()),
+            _ => {}
+        }
+        // The branch of a set operation it stands in.
+        let end = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|w| find_keyword(&around[past..], w, 0)).min();
+        let branch = &around[..end.map_or(around.len(), |e| past + e)];
+        // With no FROM, in parentheses: a branch of constants takes a bare
+        // `CAST(NULL AS …)` for a NULL of any type (`set_ops::constant_branch`).
+        let whole = if find_keyword(branch, "FROM", 0).is_none() && null != "NULL" { format!("({null})") } else { null.clone() };
+        let named = |label: &str| format!("{whole} AS \"{}\"", label.replace('"', "\"\""));
+        if let Some(label) = scalar_subquery_label(around, at, past, &found.inner_sql) {
+            return Ok(named(&label));
+        }
+        if aliased_select_item(around, at, past) {
+            return Ok(whole);
+        }
+        // A whole item that no FROM or comma follows: named as the value it
+        // is where the statement runs.
+        let in_list = !["FROM", "WHERE", "GROUP", "ORDER"].iter().any(|w| find_keyword(around, w, 0).is_some_and(|p| p < at));
+        let before = around[..at].trim_end();
+        let opens = before.ends_with(',')
+            || before.rsplit(|c: char| c.is_whitespace()).next().is_some_and(|w| ["SELECT", "DISTINCT", "ALL"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+        let closes = ["UNION", "INTERSECT", "EXCEPT", "WHERE", "ORDER", "LIMIT", "OFFSET"]
+            .iter()
+            .any(|w| crate::core::sql_scan::starts_with_keyword(around[past..].trim_start(), w));
+        if in_list && opens && closes {
+            return Ok(named(&crate::core::rql::join::pg_column_name(constant_of(ty.as_ref()))));
+        }
+        Ok(if constants { constant_of(ty.as_ref()).to_string() } else { whole })
     })
 }
 
@@ -1908,6 +2130,10 @@ async fn outer_first_rows(
 ) -> Option<Vec<crate::core::row::row::Row>> {
     use crate::core::db_type::DbType;
     use crate::core::rql::join::find_keyword;
+    // A describe that runs no subquery opens none of its tables either.
+    if crate::core::rights::reads_nothing() {
+        return None;
+    }
     // (A test's tables are small.)
     const LEAST_INNER: u64 = if cfg!(test) { 1_000 } else { 200_000 };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3384,6 +3610,12 @@ pub async fn substitute_in_subqueries(
         };
         // Two rows are enough to raise "more than one row".
         let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        // A describe that left it unread: by its text.
+        if rows.is_empty() && crate::core::rights::left_unread() {
+            let value = unread_scalar(&current, &found, database).await?;
+            current.replace_range(found.start..found.end, &value);
+            continue;
+        }
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
             .first()
             .copied()
@@ -3421,19 +3653,8 @@ pub async fn substitute_in_subqueries(
         // search on a fresh install) failed "text = integer".
         // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
-        // (A describe that left it unread asks of the SELECT it stands in, a
-        // derived table's or a view's: the type is told by nothing else.)
-        let around = match crate::core::rights::left_unread() {
-            true => select_around(&current, found.start, found.end),
-            false => 0..current.len(),
-        };
-        let (at, past) = (found.start - around.start, found.end - around.start);
-        let around = &current[around];
-        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(around, at) {
-            let mut ty = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten();
-            if ty.is_none() && crate::core::rights::left_unread() {
-                ty = described_type(&found.inner_sql, database).await;
-            }
+        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
+            let ty = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten();
             ty.and_then(|t| crate::core::rql::cte::sql_type_name(&t)).map_or(literal, |name| format!("CAST(NULL AS {name})"))
         } else {
             literal
@@ -3482,7 +3703,7 @@ pub async fn substitute_in_subqueries(
         } else {
             literal
         };
-        let literal = match scalar_subquery_label(around, at, past, &found.inner_sql) {
+        let literal = match scalar_subquery_label(&current, found.start, found.end, &found.inner_sql) {
             Some(label) => format!("{} AS \"{}\"", typed(literal), label.replace('"', "\"\"")),
             None if aliased_select_item(&current, found.start, found.end) => typed(literal),
             None => literal,
