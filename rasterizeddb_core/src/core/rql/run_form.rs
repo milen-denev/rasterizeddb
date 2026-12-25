@@ -67,6 +67,8 @@ pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
             None => output_width(last),
         }?;
         let (outputs, returns) = match routine.table_columns().ok().flatten() {
+            // (Of a composite type it may be given as its fields.)
+            Some(columns) if columns.len() == 1 && crate::core::rql::expr::cast_target(&columns[0].1).is_none() => return None,
             Some(columns) if columns.len() == 1 => (1, columns[0].1.clone()),
             Some(columns) => (columns.len(), "record".to_string()),
             None if crate::core::rql::expr::cast_target(&routine.return_type).is_some() => (1, routine.returns().to_string()),

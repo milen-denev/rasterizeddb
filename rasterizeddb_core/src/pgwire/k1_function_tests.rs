@@ -257,6 +257,8 @@ async fn a_body_answers_the_declared_columns() {
         ("create function wret() returns table (a int, b int) language sql as 'insert into w values (1, 2) returning a, b, a'", &["!42P13"]),
         ("create function lst() returns setof int language sql as '((values (1), (2)))'", &[]),
         ("select * from lst()", &["1", "2"]),
+        // (The row itself, given as its fields.)
+        ("create function wrow() returns table (r w) language sql as 'select 1, 2'", &[]),
         ("create function rec(int default 4, int default 5) returns record language sql as 'select $1, $2'", &[]),
         ("select * from rec(1) as t(x int, y int)", &["1,5"]),
         ("select x + y from rec() as t(x int, y int)", &["9"]),
