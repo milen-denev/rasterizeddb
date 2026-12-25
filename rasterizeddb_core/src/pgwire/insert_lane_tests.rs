@@ -270,6 +270,166 @@ async fn what_a_table_declares_holds_for_every_row() {
     alike(&db, &mut s, &statements).await;
 }
 
+/// The rows of a `VALUES` stored together (`executor::insert_together`) are
+/// what each tuple stored by itself, in the tables and statements the lane
+/// leaves alone; and as many go that way as each statement here says.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_of_a_values_are_stored_together_alike() {
+    let _g = SWITCH.lock().await;
+    let _on = OnAgain;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    source(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+        "INSERT INTO parent SELECT g FROM generate_series(0, 20) g",
+        "CREATE TABLE pair (x INTEGER, y INTEGER, PRIMARY KEY (x, y))",
+        "INSERT INTO pair SELECT g, g + 1 FROM generate_series(0, 39) g",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    const ALL: u64 = ROWS as u64;
+    // The table `t`, what is written into it, and how many rows go together.
+    let shapes: &[(&str, &[(&str, u64)])] = &[
+        ("(a INTEGER REFERENCES parent (id))", &[
+            ("SELECT id % 20 FROM src ORDER BY id", ALL),
+            ("SELECT nullif(id % 20, 7) FROM src ORDER BY id", ALL),
+            ("SELECT id FROM src ORDER BY id", 0),
+            ("VALUES (1), (2), (3), (4), (5), (6), (7), (8), (NULL)", 9),
+            ("VALUES (1), (2), (3)", 0),
+        ]),
+        ("(id SERIAL, a INTEGER DEFAULT 5 REFERENCES parent (id), b TEXT)", &[
+            ("(b) SELECT s FROM src ORDER BY id", ALL),
+            ("(a) SELECT id FROM src ORDER BY id", 0),
+            ("(b) SELECT s FROM src ORDER BY id", ALL),
+        ]),
+        ("(a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES pair (x, y))", &[
+            ("SELECT id, id + 1 FROM src ORDER BY id", ALL),
+            ("SELECT id, id + id / 30 + 1 FROM src ORDER BY id", 0),
+        ]),
+        ("(a INTEGER PRIMARY KEY, b INTEGER REFERENCES t (a))", &[
+            ("SELECT id, id FROM src ORDER BY id", ALL),
+            ("SELECT id + 100, 139 - id FROM src ORDER BY id", ALL),
+            ("SELECT id + 200, id + 201 FROM src ORDER BY id", ALL),
+        ]),
+        ("(a INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)", &[
+            ("SELECT id % 20 FROM src ORDER BY id", ALL),
+            ("SELECT id FROM src ORDER BY id", ALL),
+        ]),
+        ("(a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c TEXT, d TEXT GENERATED ALWAYS AS (upper(c)) STORED)", &[
+            ("(a, c) SELECT id, s FROM src ORDER BY id", ALL),
+            ("(c) SELECT s FROM src ORDER BY id", ALL),
+            ("(a, b) SELECT id, id FROM src ORDER BY id", 0),
+        ]),
+        ("(id SERIAL PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (100 / (a - 20)) STORED)", &[
+            ("(a) SELECT id FROM src WHERE id > 20 ORDER BY id", 19),
+        ]),
+        ("(a INTEGER PRIMARY KEY, b TEXT)", &[
+            ("SELECT id, s FROM src ORDER BY id RETURNING a, b, a * 2 AS c", ALL),
+            ("SELECT id + 100, s FROM src ORDER BY id RETURNING *", ALL),
+            ("SELECT id + 200, s FROM src ORDER BY id RETURNING (SELECT count(*) FROM t)", 0),
+            ("SELECT id + 300, s FROM src ORDER BY id RETURNING random() < 2", 0),
+            // (Ended by the list, once the rows were there: none is counted.)
+            ("SELECT id + 400, s FROM src ORDER BY id RETURNING 1 / (a - 420)", 0),
+            ("SELECT id + 500, s FROM src ORDER BY id RETURNING nowhere", 0),
+            ("SELECT id + 20, s FROM src ORDER BY id RETURNING a", 0),
+        ]),
+        ("(a INTEGER PRIMARY KEY, b TEXT, id SERIAL)", &[
+            ("(a, b) SELECT id, s FROM src ORDER BY id ON CONFLICT DO NOTHING", ALL),
+            ("(a, b) SELECT id + 20, s FROM src ORDER BY id ON CONFLICT DO NOTHING", 0),
+            ("(a, b) SELECT id + 40, s FROM src ORDER BY id ON CONFLICT (a) DO NOTHING RETURNING a, id", 0),
+            ("(a, b) SELECT id + 100, s FROM src ORDER BY id ON CONFLICT (a) DO NOTHING RETURNING a, id", ALL),
+            ("(a, b) SELECT 200 + id % 30, s FROM src ORDER BY id ON CONFLICT DO NOTHING", 0),
+            ("(a, b) SELECT id + 300, s FROM src ORDER BY id ON CONFLICT (a) DO UPDATE SET b = 'x'", 0),
+            ("(a, b) SELECT id + 400, s FROM src ORDER BY id", ALL),
+        ]),
+        // The numbers drawn for rows then written alone are theirs.
+        ("(id SERIAL, a INTEGER CHECK (a <> 25), b INTEGER UNIQUE DEFERRABLE)", &[
+            ("(a) SELECT id FROM src ORDER BY id", 0),
+            ("(a) SELECT id FROM src WHERE id < 20 ORDER BY id", 20),
+            ("(b) SELECT id FROM src ORDER BY id", ALL),
+            ("(b) SELECT 100 + id % 30 FROM src ORDER BY id", 0),
+        ]),
+        ("(a INTEGER PRIMARY KEY, b TEXT) PARTITION BY HASH (a) PARTITIONS 4", &[
+            ("SELECT id, s FROM src ORDER BY id", ALL),
+            ("SELECT id + 100, s FROM src ORDER BY id RETURNING a", 0),
+            ("SELECT nullif(id, 30) + 200, s FROM src ORDER BY id", 0),
+        ]),
+        ("(a INTEGER PRIMARY KEY, b INTEGER REFERENCES t (a)) PARTITION BY HASH (a) PARTITIONS 4", &[
+            ("SELECT id, id FROM src ORDER BY id", 0),
+            ("SELECT id + 100, id + 101 FROM src ORDER BY id", 0),
+        ]),
+        ("(id SERIAL, a INTEGER NOT NULL, b INTEGER REFERENCES parent (id), c INTEGER GENERATED ALWAYS AS (a + 1) STORED) PARTITION BY HASH (a) PARTITIONS 4", &[
+            ("(a, b) SELECT id, id % 20 FROM src ORDER BY id", ALL),
+            ("(a, b) SELECT id, id FROM src ORDER BY id", 0),
+        ]),
+    ];
+    let took = || crate::core::rql::insert_lane::TOGETHER.load(Ordering::Relaxed);
+    for (definition, inserts) in shapes {
+        let columns = "SELECT * FROM t ORDER BY 1, 2";
+        // (A table of one column has no second.)
+        let columns = if definition.contains(", ") { columns } else { "SELECT * FROM t ORDER BY 1" };
+        let mut statements = owned(&["DROP TABLE IF EXISTS t", &format!("CREATE TABLE t {definition}")]);
+        for (insert, _) in *inserts {
+            statements.push(format!("INSERT INTO t {insert}"));
+            statements.push(columns.to_string());
+        }
+        // Answered alike, and then once more to count each.
+        alike(&db, &mut s, &statements).await;
+        for sql in &statements[..2] {
+            pg(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (insert, taken) in *inserts {
+            let before = took();
+            let _ = pg(&db, &mut s, &format!("INSERT INTO t {insert}")).await;
+            assert_eq!(took() - before, *taken, "{definition}: {insert}");
+        }
+    }
+
+    // Rows that clash in a part of a hash partitioned table only.
+    let statements = owned(&[
+        "DROP TABLE IF EXISTS t",
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT, id SERIAL) PARTITION BY HASH (a) PARTITIONS 4",
+        "INSERT INTO t VALUES (7, 'there', 1000)",
+        "INSERT INTO t (a, b) SELECT id, s FROM src ORDER BY id ON CONFLICT DO NOTHING",
+        "SELECT * FROM t ORDER BY a",
+        "INSERT INTO t (a, b) SELECT id + 39, s FROM src ORDER BY id",
+        "SELECT a, b FROM t ORDER BY a",
+        "BEGIN",
+        "INSERT INTO t (a, b) SELECT id + 100, s FROM src",
+        "SAVEPOINT one",
+        "INSERT INTO t (a, b) SELECT id + 200, s FROM src",
+        "SELECT count(*) FROM t",
+        "ROLLBACK TO one",
+        "SELECT count(*) FROM t",
+        "COMMIT",
+        "SELECT a, b FROM t ORDER BY a",
+        // More than are taken at once, and a refusal in a later piece.
+        "INSERT INTO t (a, b) SELECT g, g::text FROM generate_series(1000, 5000) g",
+        "SELECT count(*), sum(a), count(DISTINCT id) FROM t",
+        "INSERT INTO t (a, b) SELECT g, g::text FROM generate_series(8500, 4500, -1) g",
+        "SELECT count(*), sum(a), max(a) FROM t",
+    ]);
+    let before = took();
+    alike(&db, &mut s, &statements).await;
+    assert!(took() - before >= 2 * ALL + 4001, "{}", took() - before);
+
+    // The parts of a range partitioned table, written by its name.
+    let statements = owned(&[
+        "DROP TABLE IF EXISTS p",
+        "CREATE TABLE p (a INTEGER, b TEXT) PARTITION BY RANGE (a)",
+        "CREATE TABLE p_low PARTITION OF p FOR VALUES FROM (0) TO (20)",
+        "CREATE TABLE p_high PARTITION OF p FOR VALUES FROM (20) TO (39)",
+        "INSERT INTO p SELECT id, s FROM src WHERE id < 39 ORDER BY id",
+        "INSERT INTO p SELECT id, s FROM src ORDER BY id",
+        "SELECT * FROM p ORDER BY a, b",
+        "SELECT * FROM p_low ORDER BY a, b",
+    ]);
+    let before = took();
+    alike(&db, &mut s, &statements).await;
+    assert!(took() - before >= 39, "{}", took() - before);
+}
+
 /// The rows are the block's: a savepoint and a rollback take them back, and
 /// an index answers for those that stay.
 #[tokio::test(flavor = "multi_thread")]

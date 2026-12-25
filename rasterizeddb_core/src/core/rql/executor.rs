@@ -20789,6 +20789,9 @@ pub(crate) struct InsertPieces {
     seen_bytes: u64,
     /// The defaults that are one value for the whole statement.
     kept_defaults: crate::core::rql::table_defaults::Kept,
+    /// The last pieces whose rows could not be stored together
+    /// ([`insert_together`]).
+    apart: u32,
 }
 
 tokio::task_local! {
@@ -22722,6 +22725,314 @@ async fn insert_values_batch(
     response
 }
 
+/// The tuples of a statement whose rows [`insert_together`] stores at once,
+/// and the bytes of their text it stops at.
+const TOGETHER_ROWS: usize = 1024;
+const TOGETHER_BYTES: usize = 4 * 1024 * 1024;
+/// Fewer are written one by one.
+const TOGETHER_FROM: usize = 8;
+
+/// What [`insert_together`] did.
+struct Together {
+    /// Which of the statement's tuples are written.
+    done: Vec<bool>,
+    /// The rows it made and did not write, by their tuple: written alone,
+    /// those have the numbers drawn for them.
+    made: std::collections::HashMap<usize, Box<crate::core::row::row::RowWrite>>,
+    /// How many are written, and the `RETURNING` rows of them.
+    count: u64,
+    returned: Vec<u8>,
+    /// An error met after rows were written, which ends the statement.
+    failed: Option<Vec<u8>>,
+}
+
+/// The row of one tuple as [`insert_row_resolved`] would write it, held to
+/// all it is held to there; `None` when it is to be written, or refused, by
+/// that. One refused after it was made is left in `made`.
+async fn row_to_store(
+    row_data: &crate::core::rql::lexer_s1::InsertRowData,
+    schema: &crate::core::row::schema::TableSchema,
+    bound: Option<&crate::core::rql::declared_partitions::RowBound>,
+    made: &mut Vec<crate::core::row::row::RowWrite>,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Option<()> {
+    let identity = match identity_insert_rewrite(row_data, Some(schema)) {
+        Some(rewritten) => Some(rewritten.ok()?),
+        None => None,
+    };
+    let row_data = identity.as_ref().unwrap_or(row_data);
+    let generated = match generated_inputs(row_data, Some(schema), database, tx) {
+        Some(inputs) => match with_generated_values(row_data, Some(schema), database, inputs.ok()?, &[]) {
+            Some(rewritten) => Some(rewritten.ok()?),
+            None => None,
+        },
+        None => None,
+    };
+    let row_data = generated.as_ref().unwrap_or(row_data);
+    let table_name = &row_data.table_name;
+    let assignments = crate::core::rql::lexer_ir::assignments_of_insert(&row_data.query)?;
+    check_not_null(table_name, &schema.fields, &assignments, &schema.defaults, &schema.generated, true).ok()?;
+    let row = crate::core::rql::lexer_ir::insert_row_text(
+        &row_data.query,
+        &schema.fields,
+        &schema.defaults,
+        &schema.type_modifiers,
+        database.id,
+    );
+    let Some(row) = row else {
+        let _ = crate::core::rql::lexer_ir::take_refusal();
+        return None;
+    };
+    made.push(row);
+    let row = made.last()?;
+    if !schema.foreign_keys.is_empty() {
+        let stored;
+        let checked: &[(String, String)] = if foreign_key_values_need_the_row(schema, &assignments) {
+            stored = foreign_key_values_of_row(schema, &assignments, row).ok()?;
+            &stored
+        } else {
+            &assignments
+        };
+        Box::pin(check_foreign_keys_of(database, Some(schema), table_name, checked, tx)).await.ok()?;
+    }
+    check_constraints_hold(table_name, schema, &row.columns_writing_data, database.id).ok()?;
+    if let Some(bound) = bound {
+        bound.hold(&row.columns_writing_data).ok()?;
+    }
+    Some(())
+}
+
+/// The tuples of one `VALUES` stored many at a time, as the insert lane
+/// stores rows (`rql::insert_lane`), where each would be written by three
+/// writes and three log records of its own. Each row is made and checked as
+/// [`insert_row_resolved`] does it. From the first one that is refused, or
+/// that may clash with another, on, none is written here: the tuples not
+/// `done` are written one by one, and say why.
+///
+/// `None` when nothing is tried. Off with `RDB_INSERT_LANE=0`. (Its type is
+/// hidden, as a row's checks run queries.)
+fn insert_together<'a>(
+    row_data: &'a crate::core::rql::lexer_s1::InsertRowData,
+    statements: &'a [String],
+    target: &'a crate::core::database::Relation,
+    bound: Option<&'a crate::core::rql::declared_partitions::RowBound>,
+    apart: &'a mut u32,
+    database: &'a Arc<Database>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Together>> + Send + 'a>> {
+    use crate::core::database::Relation;
+    use crate::core::rql::insert_lane;
+    Box::pin(async move {
+        if !insert_lane::enabled()
+            || statements.len() < TOGETHER_FROM
+            || *apart >= insert_lane::GIVE_UP
+            || row_data.on_conflict_update.is_some()
+            || !insert_lane::stores_rows_only(database, tx)
+        {
+            return None;
+        }
+        let schema = target.schema();
+        let name = schema.name.as_str();
+        if !insert_lane::holds_batches(schema)
+            || crate::core::rql::privileges::is_kept_there(name)
+            || database.declared_partitions.contains(name)
+        {
+            return None;
+        }
+        // Rows made here and not written keep their numbers, but not those
+        // a generated column's text was made with.
+        let keeps = schema.generated.is_empty();
+        let may_clash = row_data.on_conflict_do_nothing || insert_lane::parted(schema);
+        if !keeps
+            && may_clash
+            && (insert_lane::numbered(schema)
+                || crate::core::sql_scan::contains_ignore_ascii_case(&row_data.query, b"nextval"))
+        {
+            return None;
+        }
+        let returning = crate::core::rql::lexer_ir::returning_split(&statements[0]).map(|(_, list)| list);
+        if let Some(list) = returning {
+            // Worked out after all the rows are written, and in their order:
+            // nothing in it may see which of them are.
+            let resolved = crate::core::rql::lexer_ir::returning_columns(&statements[0], &schema.fields);
+            if matches!(target, Relation::Partitioned(_))
+                || holds_query(list)
+                || !calls_answer_alike(list)
+                || !matches!(resolved, Some(Ok(_)))
+            {
+                return None;
+            }
+        }
+        if let Relation::Partitioned(pt) = target
+            && (pt.check().is_err() || crate::core::notice::tracing_partitions())
+        {
+            return None;
+        }
+
+        let mut out = Together {
+            done: vec![false; statements.len()],
+            made: Default::default(),
+            count: 0,
+            returned: Vec::new(),
+            failed: None,
+        };
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut from = 0;
+        while from < statements.len() {
+            let mut bytes = 0;
+            let count = statements[from..]
+                .iter()
+                .take(TOGETHER_ROWS)
+                .take_while(|statement| {
+                    let fits = bytes < TOGETHER_BYTES;
+                    bytes += statement.len();
+                    fits
+                })
+                .count();
+            // What the rows' checks put off until the statement ends is put
+            // off again by those written alone.
+            let deferred_at = deferred_mark();
+            let mut rows = Vec::with_capacity(count);
+            let mut whole = true;
+            for (at, statement) in statements[from..from + count].iter().enumerate() {
+                if at % 64 == 0 {
+                    tokio::task::consume_budget().await;
+                    if crate::core::cancel::tripped().is_some() || crate::core::cancel::out_of_memory().is_some() {
+                        whole = false;
+                        break;
+                    }
+                }
+                let tuple = crate::core::rql::lexer_s1::InsertRowData {
+                    table_name: row_data.table_name.clone(),
+                    query: statement.clone(),
+                    on_conflict_do_nothing: row_data.on_conflict_do_nothing,
+                    on_conflict_update: None,
+                    on_conflict_target: row_data.on_conflict_target.clone(),
+                };
+                if row_to_store(&tuple, schema, bound, &mut rows, database, tx).await.is_none() {
+                    whole = false;
+                    break;
+                }
+            }
+            // (Rows of some partitions may be written and those of others not,
+            // whose checks could not be told apart to be taken back.)
+            whole &= matches!(target, Relation::Plain(_)) || deferred_mark() == deferred_at;
+            if !whole {
+                take_back_deferred(deferred_at);
+                if keeps {
+                    out.made.extend(rows.into_iter().enumerate().map(|(at, row)| (from + at, Box::new(row))));
+                }
+                *apart += 1;
+                break;
+            }
+            let mut written = 0;
+            match target {
+                Relation::Plain(table) => {
+                    let shown: Option<Vec<_>> = returning.map(|_| rows.iter().map(row_as_written).collect());
+                    match insert_lane::append_routed(table, rows, tx).await {
+                        Ok(()) => {
+                            out.done[from..from + count].fill(true);
+                            written = count;
+                        }
+                        Err(rows) if keeps => {
+                            out.made.extend(rows.into_iter().enumerate().map(|(at, row)| (from + at, Box::new(row))));
+                        }
+                        Err(_) => {}
+                    }
+                    if let Some(shown) = shown.filter(|_| written > 0) {
+                        let built =
+                            Box::pin(returning_rows_for_write(table, &statements[from], shown, None, &[], database, tx)).await;
+                        let held = match built {
+                            Ok(rows) => {
+                                for row in rows.iter().flatten() {
+                                    row.extend_serialized(&mut out.returned);
+                                }
+                                room.reach(out.returned.capacity() as u64)
+                            }
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = held {
+                            out.failed = Some(ddl_error(&e));
+                            return Some(out);
+                        }
+                    }
+                }
+                Relation::Partitioned(pt) => {
+                    for (point, places, rows) in rows_by_partition(pt, rows, from) {
+                        // A partition is opened, or made, when its rows are due.
+                        let stored = match pt.partition_for_point(point).await {
+                            Ok(table) => insert_lane::append_routed(&table, rows, tx).await,
+                            Err(_) => Err(rows),
+                        };
+                        match stored {
+                            Ok(()) => {
+                                written += places.len();
+                                for at in places {
+                                    out.done[at] = true;
+                                }
+                            }
+                            Err(rows) if keeps => out.made.extend(places.into_iter().zip(rows.into_iter().map(Box::new))),
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            out.count += written as u64;
+            insert_lane::TOGETHER.fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+            if written < count {
+                take_back_deferred(deferred_at);
+                *apart += 1;
+                break;
+            }
+            *apart = 0;
+            from += count;
+        }
+        Some(out)
+    })
+}
+
+/// `rows`, those of the tuples from `first` on, by the partition of `pt`
+/// each goes to: a point of it, the tuples' places and their rows. One that
+/// cannot be routed, or was routed by a layout since replaced, is refused by
+/// the partition it reaches.
+fn rows_by_partition(
+    pt: &crate::core::partition::table::PartitionedTable,
+    rows: Vec<crate::core::row::row::RowWrite>,
+    first: usize,
+) -> Vec<(u64, Vec<usize>, Vec<crate::core::row::row::RowWrite>)> {
+    let Ok(epoch) = pt.epoch() else { return Vec::new() };
+    let mut places: std::collections::HashMap<u32, usize> = Default::default();
+    let mut out: Vec<(u64, Vec<usize>, Vec<crate::core::row::row::RowWrite>)> = Vec::new();
+    for (at, row) in rows.into_iter().enumerate() {
+        let Ok(point) = pt.point_of_write(&row) else { continue };
+        let place = *places.entry(epoch.map.pid_of(point)).or_insert_with(|| {
+            out.push((point, Vec::new(), Vec::new()));
+            out.len() - 1
+        });
+        out[place].1.push(first + at);
+        out[place].2.push(row);
+    }
+    out
+}
+
+/// `row`, about to be written, as `RETURNING` reads one.
+fn row_as_written(row: &crate::core::row::row::RowWrite) -> crate::core::row::row::Row {
+    crate::core::row::row::Row {
+        position: 0,
+        columns: row
+            .columns_writing_data
+            .iter()
+            .map(|c| crate::core::row::row::Column {
+                schema_id: crate::core::row::row::schema_id_of(c.write_order as u64),
+                data: c.data.clone(),
+                column_type: c.column_type.clone(),
+            })
+            .collect(),
+        length: 0,
+    }
+}
+
 /// The per-tuple half of [`insert_values_batch`]. `several`: the statement
 /// has more than one tuple, here or in the pieces beside this one.
 #[allow(clippy::too_many_arguments)]
@@ -22767,17 +23078,44 @@ async fn insert_values_tuples(
     // The replies of the rows since the first one held, a held row's a `None`.
     let mut after: Vec<Option<Vec<u8>>> = Vec::new();
     any_returning |= held.as_ref().is_some_and(|h| h.returning.is_some());
-    let mut statements = statements.into_iter();
+    let mut together = match target.as_ref() {
+        Some(target) => {
+            insert_together(row_data, &statements, target, bound.as_deref(), &mut pieces.apart, database, tx).await
+        }
+        None => None,
+    };
+    if let Some(failed) = together.as_mut().and_then(|t| t.failed.take()) {
+        return Some(failed);
+    }
+    if let Some(together) = together.as_mut().filter(|t| t.count > 0) {
+        // (A row that `RETURNING` tells of is not counted beside it.)
+        if crate::core::rql::lexer_ir::returning_split(&statements[0]).is_some() {
+            any_returning = true;
+            returned_a_row = true;
+            returned = std::mem::take(&mut together.returned);
+            given = returned.len() as u64;
+            if let Err(e) = room.reach(given.max(returned.capacity() as u64)) {
+                return Some(ddl_error(&e));
+            }
+        } else {
+            inserted = together.count;
+        }
+    }
+    let mut statements = statements.into_iter().enumerate();
     // How many were begun: the place of the one that fails is told.
     let mut begun = 0usize;
     // Rows to be written once more, each alone (`HeldUpserts::vanished`).
     let mut again: Vec<String> = Vec::new();
     loop {
+        // Its row, if it is made already.
+        let mut made = None;
         let (stmt, alone) = match again.pop() {
             Some(stmt) => (stmt, true),
             None => match statements.next() {
-                Some(stmt) => {
-                    begun += 1;
+                Some((at, _)) if together.as_ref().is_some_and(|t| t.done[at]) => continue,
+                Some((at, stmt)) => {
+                    begun = at + 1;
+                    made = together.as_mut().and_then(|t| t.made.remove(&at));
                     (stmt, false)
                 }
                 None => {
@@ -22847,6 +23185,7 @@ async fn insert_values_tuples(
                 target.clone(),
                 bound.as_deref(),
                 &mut pieces.kept_defaults,
+                made.take(),
                 if alone { None } else { held.as_mut() },
                 depth,
                 tx,
@@ -36610,6 +36949,8 @@ async fn insert_row_resolved(
     target: Option<crate::core::database::Relation>,
     bound: Option<&crate::core::rql::declared_partitions::RowBound>,
     kept: &mut crate::core::rql::table_defaults::Kept,
+    // The row this tuple makes, where [`insert_together`] made it.
+    made: Option<Box<crate::core::row::row::RowWrite>>,
     held: Option<&mut HeldUpserts>,
     depth: usize,
     tx: TxId,
@@ -36812,7 +37153,7 @@ async fn insert_row_resolved(
     //
     // `early_row` is the row when the check had to encode it to read a key
     // (`Some(None)`: it was refused). Boxed, as it is held across the check.
-    let mut early_row: Option<Option<Box<crate::core::row::row::RowWrite>>> = None;
+    let mut early_row: Option<Option<Box<crate::core::row::row::RowWrite>>> = made.map(Some);
     // A violation found, reported only once the row is known to be one the
     // insert would write: PostgreSQL checks a key after the row is in, so a
     // CHECK (before it) or a uniqueness violation (at it) is the error
@@ -36838,14 +37179,16 @@ async fn insert_row_resolved(
             // off it. The row written below is that same row.
             let stored;
             let checked: &[(String, String)] = if foreign_key_values_need_the_row(&table.schema, assignments) {
-                let row = crate::core::rql::lexer_ir::insert_row_with_defaults(
-                    &query,
-                    &schema.fields,
-                    &schema.defaults,
-                    &schema.type_modifiers,
-                    database.id,
-                )
-                .map(Box::new);
+                let row = early_row.take().unwrap_or_else(|| {
+                    crate::core::rql::lexer_ir::insert_row_with_defaults(
+                        &query,
+                        &schema.fields,
+                        &schema.defaults,
+                        &schema.type_modifiers,
+                        database.id,
+                    )
+                    .map(Box::new)
+                });
                 let read = row.as_deref().map(|row| foreign_key_values_of_row(&table.schema, assignments, row));
                 early_row = Some(row);
                 match read {
@@ -36939,19 +37282,7 @@ async fn insert_row_resolved(
         // order instead returned NULL for `RETURNING id AS k`, whose
         // item is a computed echo with a synthetic write order, and
         // for any expression.
-        let returned_row = returning.as_ref().map(|_| crate::core::row::row::Row {
-            position: 0,
-            columns: insert_row
-                .columns_writing_data
-                .iter()
-                .map(|c| crate::core::row::row::Column {
-                    schema_id: crate::core::row::row::schema_id_of(c.write_order as u64),
-                    data: c.data.clone(),
-                    column_type: c.column_type.clone(),
-                })
-                .collect(),
-            length: 0,
-        });
+        let returned_row = returning.as_ref().map(|_| row_as_written(&insert_row));
 
         // Another node's row says how far that one counted.
         if !table.schema.defaults.is_empty() && database.replication.is_applying(tx) {
@@ -38032,7 +38363,7 @@ async fn execute_with_need_inner(
                 Err(e) => return ddl_error(&e),
             };
             let mut kept_defaults = crate::core::rql::table_defaults::Kept::default();
-            Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), &mut kept_defaults, None, depth, tx)).await
+            Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), &mut kept_defaults, None, None, depth, tx)).await
         }
         QueryPurpose::UpdateRow(_) => {
             if let QueryPurpose::UpdateRow(sql) = &query

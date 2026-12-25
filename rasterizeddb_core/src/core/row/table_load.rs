@@ -32,6 +32,11 @@ impl Packed {
     pub(crate) fn len(&self) -> usize {
         self.lengths.len()
     }
+
+    /// The rows, for one to write alone; empty when they were not kept.
+    pub(crate) fn into_rows(self) -> Vec<RowWrite> {
+        self.rows
+    }
 }
 
 /// What became of a batch.
@@ -48,7 +53,13 @@ impl<S: StorageIO> Table<S> {
     /// a ledger table or a vault, whose rows are stamped and chained one by
     /// one, nor on a partition a range guard keeps.
     pub(crate) fn takes_batches(&self) -> bool {
-        !self.schema.special.is_special() && !self.schema.is_immutable && self.data().is_ok_and(|d| d.guard.is_none())
+        self.takes_routed_batches() && self.data().is_ok_and(|d| d.guard.is_none())
+    }
+
+    /// The same for one who routes each row himself: a partition's range
+    /// guard is asked about every row of the batch ([`Self::pack`]).
+    pub(crate) fn takes_routed_batches(&self) -> bool {
+        !self.schema.special.is_special() && !self.schema.is_immutable
     }
 
     /// `rows` encoded as [`Self::insert_row_in_txn`] would store them;
@@ -60,6 +71,9 @@ impl<S: StorageIO> Table<S> {
         let mut rows = rows;
         for row in &mut rows {
             self.hold_text_lengths(row, |_| true, true)?;
+            if let Some(guard) = d.guard.as_ref() {
+                guard.check_insert(row).map_err(|e| e.to_string())?;
+            }
             if row.columns_writing_data.iter().any(crate::core::row::row_pointer::is_wide_numeric_write) {
                 crate::core::rql::wide_numeric::note_stored(d.io_rows.get_location()).map_err(|e| e.to_string())?;
             }
@@ -115,7 +129,11 @@ impl<S: StorageIO> Table<S> {
         let _watch = self.enter_write().await?;
         let ticket = gate::ticket(&self.gate, self.family()).await?;
         let _gate = self.compaction_gate.read().await;
-        crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert, &self.schema.name)?;
+        crate::core::shard_hooks::check_stamp(
+            d.guard.as_ref().and_then(|g| g.stamped_range()),
+            crate::core::shard_hooks::StampOp::Insert,
+            &self.schema.name,
+        )?;
         self.note_write(written_by);
         // Something started to read written rows since they were packed. Asked
         // once the transaction counts as a writer: a new replication slot
