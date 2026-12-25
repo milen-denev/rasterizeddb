@@ -4485,6 +4485,20 @@ mod tests {
     }
 
     #[test]
+    fn what_a_call_is_planned_by_is_kept() {
+        let mut planning = Planning::default();
+        for (word, value) in [("COST", "0.5"), ("ROWS", "7"), ("PARALLEL", "Restricted"), ("LEAKPROOF", "")] {
+            planning.set(word, value).unwrap();
+        }
+        assert_eq!(planning.code(), "C0.5R7PRL");
+        assert_eq!(Planning::read(&format!("si{}", planning.code())), planning);
+        planning.set("COST", "100").unwrap();
+        planning.set("LEAKPROOF", "NOT").unwrap();
+        assert_eq!(planning.code(), "R7PR");
+        assert_eq!(planning.set("ROWS", "0").unwrap_err().0, "22023");
+    }
+
+    #[test]
     fn a_calls_named_arguments_go_to_their_parameters() {
         let found = [create("CREATE PROCEDURE p(a int, b text, \"My C\" int) LANGUAGE sql AS 'SELECT 1'")];
         let call = |args: &[&str]| {
