@@ -177,6 +177,9 @@ pub(super) async fn handle_command<S>(database: &Arc<Database>, state: &mut Sess
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // No statement of the text's loop, which begins with this: what a query of
+    // the command answers would be the failure of the statement before it.
+    state.statement_failed = false;
     let ran = run_command(database, state, stream, query).await?;
     if let Err((code, message)) = ran {
         fail_statement(state, stream, code, &message).await?;

@@ -799,7 +799,8 @@ async fn what_a_slot_function_cannot_do_is_refused() {
     for (sql, code) in [
         ("CREATE VIEW v AS SELECT * FROM pg_logical_slot_peek_changes('sf_not', NULL, NULL)", "0A000"),
         ("SELECT pg_drop_replication_slot('sf_not') WHERE false", "0A000"),
-        ("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots", "0A000"),
+        ("SELECT pg_drop_replication_slot(note) FROM ev", "0A000"),
+        ("SELECT pg_drop_replication_slot(slot_name), 1 FROM pg_replication_slots", "0A000"),
         ("SELECT * FROM pg_create_logical_replication_slot('sf_more', 'test_decoding') LIMIT 0", "0A000"),
         ("SELECT * FROM pg_create_logical_replication_slot('sf_more', 'test_decoding', false, true)", "0A000"),
         ("SELECT * FROM ROWS FROM (pg_logical_slot_get_changes('sf_not', NULL, NULL), generate_series(1, 2))", "0A000"),
@@ -808,6 +809,15 @@ async fn what_a_slot_function_cannot_do_is_refused() {
         assert!(e.contains(code), "{sql}: {e}");
     }
     assert!(crate::core::cdc::slot(db.id, "sf_more").is_none());
+    // Those the slots' own table lists are dropped, after a statement that
+    // failed too.
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('sf_listed', 'test_decoding')").await;
+    q(&db, &mut s, "SELECT 1 / 0").await.expect_err("22012");
+    let listed = "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'sf_listed'";
+    assert_eq!(show(ok(&db, &mut s, listed).await), [""]);
+    assert!(crate::core::cdc::slot(db.id, "sf_listed").is_none());
+    assert_eq!(show(ok(&db, &mut s, listed).await), [""; 0]);
+    assert!(crate::core::cdc::slot(db.id, "sf_not").is_some());
     ok(&db, &mut s, "CREATE ROLE sf_reader LOGIN").await;
     ok(&db, &mut s, "SET ROLE sf_reader").await;
     for tail in ["", " WHERE true"] {
