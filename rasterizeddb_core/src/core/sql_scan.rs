@@ -3154,7 +3154,8 @@ fn quantifiers_apart(sql: &str) -> Option<String> {
 /// tighter than `IS`, and `IS` tighter than `NOT`: read from the word before
 /// it, `y IS NULL` was the pattern, or the statement was refused. A `NOT`
 /// before a tested group is written over the test, `NOT ((a = 1) IS NULL)`.
-/// `None` when there is none.
+/// `x ISNULL` and `x NOTNULL` are written `x IS NULL` and `x IS NOT NULL`:
+/// few readers know the short words. `None` when there is none.
 pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     /// What one parenthesis, or one `CASE`, holds.
     #[derive(Default)]
@@ -3215,7 +3216,8 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     let is = |(from, to): (usize, usize), word: &str| bytes[from..to].eq_ignore_ascii_case(word.as_bytes());
 
     let mut levels: Vec<Level> = vec![Level::default()];
-    let mut put: Vec<(usize, char)> = Vec::new();
+    // What goes in at a place, and how much of the text there it replaces.
+    let mut put: Vec<(usize, &str, usize)> = Vec::new();
     // Where the last token ended.
     let mut last = 0usize;
     let mut i = 0usize;
@@ -3333,7 +3335,9 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
                     level.between = true;
                 } else if is(word, "ALL") && level.start.is_none() {
                     // `SELECT ALL a`, `UNION ALL`.
-                } else if is(word, "IS") || is(word, "ISNULL") || is(word, "NOTNULL") {
+                } else if is(word, "IS")
+                    || (is(word, "ISNULL") || is(word, "NOTNULL")) && bytes.get(word_after(i).0) != Some(&b'(')
+                {
                     let test = if is(word, "IS") {
                         let mut next = word_after(i);
                         if is(next, "NOT") {
@@ -3355,18 +3359,24 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
                     if let (Some(end), Some(start)) = (test, level.start) {
                         let group = level.negated && bytes[start] == b'(' && matching_close(sql, start).is_some_and(|close| close + 1 == last);
                         if level.compares {
-                            put.push((start, '('));
-                            put.push((last, ')'));
+                            put.push((start, "(", 0));
+                            put.push((last, ")", 0));
+                        }
+                        if !is(word, "IS") {
+                            let glued = if last == from { " " } else { "" };
+                            put.push((from, glued, 0));
+                            put.push((from, if is(word, "ISNULL") { "IS NULL" } else { "IS NOT NULL" }, i - from));
                         }
                         if level.negated && (level.compares || group) {
-                            put.push((start, '('));
-                            put.push((end, ')'));
+                            put.push((start, "(", 0));
+                            put.push((end, ")", 0));
                             level.negated = false;
                         }
                         level.compares = false;
                         i = end;
                     }
                 } else {
+                    // Here too a function called `isnull(…)`.
                     level.start.get_or_insert(from);
                 }
             }
@@ -3380,13 +3390,13 @@ pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
     if put.is_empty() {
         return None;
     }
-    put.sort_by_key(|(at, _)| *at);
-    let mut out = String::with_capacity(sql.len() + put.len());
+    put.sort_by_key(|(at, ..)| *at);
+    let mut out = String::with_capacity(sql.len() + 5 * put.len());
     let mut copied = 0usize;
-    for (at, c) in put {
+    for (at, text, replaced) in put {
         out.push_str(&sql[copied..at]);
-        out.push(c);
-        copied = at;
+        out.push_str(text);
+        copied = at + replaced;
     }
     out.push_str(&sql[copied..]);
     Some(out)
@@ -10948,7 +10958,9 @@ mod multibyte_text_tests {
             ("SELECT a, m BETWEEN 1 AND 2 IS NULL FROM t", "SELECT a, (m BETWEEN 1 AND 2) IS NULL FROM t"),
             ("SELECT 1 WHERE a = 1 AND b IN (1, 2) IS UNKNOWN OR c", "SELECT 1 WHERE a = 1 AND (b IN (1, 2)) IS UNKNOWN OR c"),
             ("SELECT a = CASE WHEN b = 1 IS NULL THEN 1 END IS NULL", "SELECT (a = CASE WHEN (b = 1) IS NULL THEN 1 END) IS NULL"),
-            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) ISNULL WHERE (x ~ 'é') IS NULL"),
+            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) IS NULL WHERE (x ~ 'é') IS NULL"),
+            ("SELECT id isnull, a.n NotNull FROM t WHERE NOT x = 1 NOTNULL", "SELECT id IS NULL, a.n IS NOT NULL FROM t WHERE NOT ((x = 1) IS NOT NULL)"),
+            ("SELECT count(*)ISNULL, 'é'ISNULL", "SELECT count(*) IS NULL, 'é' IS NULL"),
             ("SELECT a <= /* IS */ b -- IS NULL\n IS NULL", "SELECT (a <= /* IS */ b) -- IS NULL\n IS NULL"),
             ("SELECT NOT (1 = 1) IS NULL", "SELECT NOT ((1 = 1) IS NULL)"),
             ("CREATE TABLE c (a text CHECK (a LIKE 'x%' IS NOT FALSE))", "CREATE TABLE c (a text CHECK ((a LIKE 'x%') IS NOT FALSE))"),
@@ -10964,6 +10976,8 @@ mod multibyte_text_tests {
             "COMMENT ON COLUMN t.c IS NULL",
             "SELECT m BETWEEN 1 AND 2 AND b IS NULL FROM t WHERE a = b OR c IS NULL",
             "SELECT $$ a = b IS NULL $$",
+            "CREATE FUNCTION isnull(int) RETURNS boolean",
+            "SELECT isnull(a, 0), t.isnull, 1 AS notnull, \"isnull\" FROM t",
         ] {
             assert_eq!(super::tested_conditions_grouped(sql), None, "{sql}");
         }
