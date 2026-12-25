@@ -33,7 +33,7 @@ use crate::core::{
         lexer_s1::recognize_query_purpose,
     },
 };
-use crate::pg_params::{BoundParam, inline_params};
+use crate::pg_params::BoundParam;
 
 mod param_infer;
 mod view_statements;
@@ -6724,6 +6724,17 @@ where
     stream.write_all(&out).await
 }
 
+/// `with` given what tells a function of `database` by the types a call gives,
+/// for the values put into `sql`; none where no such call is in it.
+fn told_by_type<T>(database: &Database, sql: &str, with: impl FnOnce(Option<crate::pg_params::Told<'_>>) -> T) -> T {
+    use crate::core::rql::functions::{may_be_told_by_type, may_complete_calls};
+    let told = |name: &str| may_be_told_by_type(database, name);
+    match may_complete_calls(database, sql) {
+        true => with(Some(&told)),
+        false => with(None),
+    }
+}
+
 /// A description, as [`describe_for_wire`] gives it, or why it was stopped.
 type Described = Result<Option<(statement_intern::Fields, bool)>, crate::core::cancel::CancelReason>;
 
@@ -6749,7 +6760,7 @@ async fn description_now(
     let stood_in = || {
         state.statements.get(stmt_name).is_some_and(|s| {
             let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
-            crate::pg_params::statement_describe_text(sql, oids).is_some()
+            crate::pg_params::statement_describe_text(sql, oids, None).is_some()
         })
     };
     if matches!(described, Ok(None)) && kind == b'S' && bound.is_empty() && stood_in() {
@@ -6796,14 +6807,14 @@ async fn description_with(
             b'S' => state.statements.get(stmt_name).and_then(|s| {
                 let oids = s.inferred_oids.as_deref().unwrap_or(&s.param_oids);
                 match stand_ins {
-                    true => crate::pg_params::statement_describe_text(sql, oids),
+                    true => told_by_type(database, sql, |told| crate::pg_params::statement_describe_text(sql, oids, told)),
                     false => crate::pg_params::statement_select_items_text(sql, oids),
                 }
             }),
             _ => None,
         }
     } else {
-        inline_params(sql, bound).ok()
+        told_by_type(database, sql, |told| crate::pg_params::inline_params_told(sql, bound, told)).ok()
     };
     let query: &str = inlined.as_deref().unwrap_or(sql);
     // What the answer is remembered under: the inlined text, unless the
@@ -6867,7 +6878,7 @@ async fn describe_in_session(
         Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
             .sql_prepared
             .get(&name)
-            .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
+            .and_then(|p| told_by_type(database, &p.body, |told| sql_prepare::bind(&name, p, &args, told)).ok()),
         _ => None,
     };
     let query = bound.as_deref().unwrap_or(query);
@@ -7948,7 +7959,10 @@ where
     };
     let (inlined, _held, params) = match large {
         Some((text, held, stand_ins)) => (Ok(text), held, stand_ins),
-        None => (inline_params(query, &params), Vec::new(), params),
+        None => {
+            let inlined = told_by_type(database, query, |told| crate::pg_params::inline_params_told(query, &params, told));
+            (inlined, Vec::new(), params)
+        }
     };
     let query = match inlined {
         Ok(q) => q,
@@ -15994,7 +16008,7 @@ where
             return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
         }
         let text = match sql_prepare::parse(execute) {
-            Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => bound_statement(state, &name, &args),
+            Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => bound_statement(database, state, &name, &args),
             Some(Err(e)) => Err(("42601", e)),
             _ => Err(("42601", "syntax error in EXPLAIN EXECUTE".to_string())),
         };
@@ -23851,9 +23865,9 @@ fn set_config_call(stmt: &str) -> Option<(String, String, bool)> {
 }
 
 /// The statement `EXECUTE name(args)` runs.
-fn bound_statement(state: &SessionState, name: &str, args: &[String]) -> Result<String, (&'static str, String)> {
+fn bound_statement(database: &Database, state: &SessionState, name: &str, args: &[String]) -> Result<String, (&'static str, String)> {
     match state.sql_prepared.get(name) {
-        Some(prepared) => sql_prepare::bind(name, prepared, args),
+        Some(prepared) => told_by_type(database, &prepared.body, |told| sql_prepare::bind(name, prepared, args, told)),
         None => Err(("26000", format!("prepared statement \"{name}\" does not exist"))),
     }
 }
@@ -23920,7 +23934,7 @@ where
             if crate::core::stack_limit::low_for_a_statement() {
                 return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
             }
-            let text = match bound_statement(state, &name, &args) {
+            let text = match bound_statement(database, state, &name, &args) {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };

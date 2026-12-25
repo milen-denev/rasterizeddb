@@ -2456,7 +2456,8 @@ impl<'a> Pass<'a> {
                     }
                 }
                 let nothing = || (self.table)(&format!("{}{} {name}", wire_types::A_VOID, types.len())).and_then(|found| found.first()?.1);
-                prim.ty = wire_types::of_call(&name, &types).or_else(nothing);
+                let of_a_cast = || self.enum_of_a_cast(&name, &arguments);
+                prim.ty = wire_types::of_call(&name, &types).or_else(nothing).or_else(of_a_cast);
             }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
             "max" | "min" | "greatest" | "least" => {
@@ -2480,6 +2481,8 @@ impl<'a> Pass<'a> {
                 }
             }
             "first_value" | "last_value" | "nth_value" | "lag" | "lead" | "any_value" => prim.ty = ty,
+            // A parameter of a function whose body was put in.
+            "__rdb_domain_value" => prim.ty = self.domain_of_call(&name, &arguments),
             "array_agg" | "json_agg" | "jsonb_agg" if gathers => {
                 if let (Some(ty), Some([Item::Prim(p)])) = (ty, arguments.first_mut().map(|a| a.as_mut_slice())) {
                     self.by_position(p, ty)?;
@@ -2555,6 +2558,20 @@ impl<'a> Pass<'a> {
             prim.renamed = true;
         }
         Ok((prim, i.min(hi)))
+    }
+
+    /// The enum type of the cast that `domains` wrote as a call of `name`, for
+    /// the functions told by the types they are given.
+    fn enum_of_a_cast(&self, name: &str, arguments: &[Vec<Item>]) -> Option<usize> {
+        if name != "__rdb_domain_value" || self.noted.is_none() {
+            return None;
+        }
+        let Kind::Literal(told) = &single(arguments.get(1)?)?.kind else { return None };
+        let own = match told.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => told.clone(),
+        };
+        (self.table)(&format!("{}{own}", wire_types::A_TYPE))?.first()?.1
     }
 
     /// The domain a call of `name` answers, which PostgreSQL gives up for the

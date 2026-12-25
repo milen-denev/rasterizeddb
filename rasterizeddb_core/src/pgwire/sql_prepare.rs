@@ -131,8 +131,8 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
 
 /// `prepared`'s statement with `args` in for its parameters: 42P02 for a
 /// `$n` past the arguments, 42601 for a count that differs from what it
-/// declared.
-pub(crate) fn bind(name: &str, prepared: &Prepared, args: &[String]) -> Result<String, (&'static str, String)> {
+/// declared. What is given to a function `told` of keeps its type.
+pub(crate) fn bind(name: &str, prepared: &Prepared, args: &[String], told: Option<crate::pg_params::Told<'_>>) -> Result<String, (&'static str, String)> {
     if !prepared.types.is_empty() && args.len() != prepared.types.len() {
         return Err((
             "42601",
@@ -157,6 +157,7 @@ pub(crate) fn bind(name: &str, prepared: &Prepared, args: &[String]) -> Result<S
                     return Err(("42P02", format!("there is no parameter ${n}")));
                 };
                 out.push_str(&body[copied..i]);
+                let told_by_it = told.is_some_and(|told| crate::pg_params::call_around(&out).is_some_and(told));
                 match prepared.types.get(n - 1) {
                     // A row count reads a bare number: `LIMIT CAST(8 AS
                     // bigint)` was cut at its first space and refused.
@@ -166,7 +167,7 @@ pub(crate) fn bind(name: &str, prepared: &Prepared, args: &[String]) -> Result<S
                     // operand such as a JSON key (`doc -> $1 ->> 'k'`) reads
                     // a literal, not `CAST('0' AS text)`, which it refused as
                     // "neither a column nor a value".
-                    Some(ty) if is_text_type(ty) && is_string_literal(arg) => out.push_str(arg.trim()),
+                    Some(ty) if is_text_type(ty) && is_string_literal(arg) && !told_by_it => out.push_str(arg.trim()),
                     Some(ty) => out.push_str(&format!("CAST({arg} AS {ty})")),
                     None => out.push_str(&format!("({arg})")),
                 }
@@ -231,18 +232,18 @@ mod tests {
             _kept: None,
         };
         assert_eq!(
-            bind("p", &p, &["5".into(), "8".into(), "2".into()]).unwrap(),
+            bind("p", &p, &["5".into(), "8".into(), "2".into()], None).unwrap(),
             "SELECT id FROM t WHERE n < CAST(5 AS bigint) ORDER BY id LIMIT 8 OFFSET 2"
         );
         // Not a bare integer: the cast stays, and the planner says why.
         assert_eq!(
-            bind("p", &p, &["5".into(), "'8'".into(), "2".into()]).unwrap(),
+            bind("p", &p, &["5".into(), "'8'".into(), "2".into()], None).unwrap(),
             "SELECT id FROM t WHERE n < CAST(5 AS bigint) ORDER BY id LIMIT CAST('8' AS bigint) OFFSET 2"
         );
         // A column whose name ends in "limit" is not the keyword.
         let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into(), _kept: None };
         assert_eq!(after_row_count_keyword("WHERE ratelimit "), false);
-        assert_eq!(bind("q", &q, &["3".into()]).unwrap(), "SELECT * FROM t WHERE ratelimit = CAST(3 AS int)");
+        assert_eq!(bind("q", &q, &["3".into()], None).unwrap(), "SELECT * FROM t WHERE ratelimit = CAST(3 AS int)");
     }
 
     #[test]
@@ -302,17 +303,20 @@ mod tests {
     #[test]
     fn arguments_go_in_for_their_parameters() {
         let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into(), _kept: None };
-        assert_eq!(bind("p", &p, &["4".into(), "'x'".into()]).unwrap(), "SELECT CAST(4 AS int) + 1, '$1', 'x'");
+        assert_eq!(bind("p", &p, &["4".into(), "'x'".into()], None).unwrap(), "SELECT CAST(4 AS int) + 1, '$1', 'x'");
         // A string for a text parameter goes in as written, so an operand
         // that reads a literal (a JSON key) takes it; anything else is cast.
         let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into(), _kept: None };
         assert_eq!(
-            bind("k", &key, &["'0'".into(), "'abc'".into()]).unwrap(),
+            bind("k", &key, &["'0'".into(), "'abc'".into()], None).unwrap(),
             "SELECT d -> '0' ->> 'k', CAST('abc' AS varchar(2))"
         );
-        assert_eq!(bind("k", &key, &["upper('a')".into(), "'x'".into()]).unwrap(), "SELECT d -> CAST(upper('a') AS text) ->> 'k', CAST('x' AS varchar(2))");
-        assert_eq!(bind("p", &p, &["4".into()]).unwrap_err().0, "42601");
+        assert_eq!(bind("k", &key, &["upper('a')".into(), "'x'".into()], None).unwrap(), "SELECT d -> CAST(upper('a') AS text) ->> 'k', CAST('x' AS varchar(2))");
+        assert_eq!(bind("p", &p, &["4".into()], None).unwrap_err().0, "42601");
+        // One of two functions of a name is called by the type.
+        let call = Prepared { types: vec!["text".into()], body: "SELECT f($1), g($1)".into(), _kept: None };
+        assert_eq!(bind("c", &call, &["'x'".into()], Some(&|name: &str| name == "f")).unwrap(), "SELECT f(CAST('x' AS text)), g('x')");
         let untyped = Prepared { types: vec![], body: "SELECT $2".into(), _kept: None };
-        assert_eq!(bind("u", &untyped, &["1".into()]).unwrap_err().0, "42P02");
+        assert_eq!(bind("u", &untyped, &["1".into()], None).unwrap_err().0, "42P02");
     }
 }

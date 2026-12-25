@@ -652,7 +652,7 @@ where
     }
 
     let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
-    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
+    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[], None) {
         return fail_statement(state, stream, code, &message).await;
     }
 

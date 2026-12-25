@@ -13,7 +13,7 @@ use super::{SessionState, param_infer, trigger_exec};
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::set_aside::{SetAside, enabled};
-use crate::pg_params::{BoundParam, OID_BPCHAR, OID_BYTEA, OID_TEXT, OID_VARCHAR, inline_params};
+use crate::pg_params::{BoundParam, OID_BPCHAR, OID_BYTEA, OID_TEXT, OID_VARCHAR};
 
 /// Below this a value's text costs no more than setting the value aside: about
 /// 0.1 ms per kilobyte, so a mail of 60 KB took 6 ms as text.
@@ -310,7 +310,7 @@ pub(super) async fn set_aside(
     // A `bytea` is what each of these is: cast to it, it is the same value,
     // which the cast would read, and write out as text again.
     let sql = without_casts(sql, |n| n.checked_sub(1).and_then(|at| params.get(at)).is_some_and(large));
-    let text = inline_params(&sql, &replaced).ok()?;
+    let text = told_by_type(database, &sql, |told| crate::pg_params::inline_params_told(&sql, &replaced, told)).ok()?;
     if crate::core::column_crypto::touches(database, &text)
         || trigger_exec::triggered_write(database, state, &text).await.is_some()
         || (!state.principal.may_administer()

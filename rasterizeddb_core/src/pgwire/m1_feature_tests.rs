@@ -89,6 +89,11 @@ async fn what_a_function_raises_is_told_for_each_run() {
         assert_eq!(got.len(), told.len(), "{sql}: {got:?}");
         assert!(got.iter().zip(told).all(|(got, told)| got.ends_with(told)), "{sql}: {got:?}");
     }
+    // In the order of the rows.
+    for sql in ["select sum(says(g)) from generate_series(1, 9) g", "select says(g * 2) from generate_series(1, 9) g"] {
+        let got: Vec<u32> = notices(&db, &mut s, sql).await.iter().map(|n| n.rsplit('s').next().unwrap().parse().unwrap()).collect();
+        assert!(got.len() == 9 && got.is_sorted(), "{sql}: {got:?}");
+    }
     // For more rows than a function is run for, it is put in as before.
     let rows = q(&db, &mut s, "select count(says(g)), sum(says(g)) from generate_series(1, 100002) g").await.unwrap();
     assert_eq!(rows, [[Some("100002".to_string()), Some("5000250003".to_string())]]);
@@ -265,6 +270,71 @@ async fn a_body_that_begins_atomic_is_one_statement() {
         ("select * from bt(3)", &["3"]),
         ("rollback", &[]),
         ("select ba(4)", &["!42883"]),
+    ])
+    .await;
+}
+
+/// A function of a name is told by the enum type an argument is cast to, one
+/// with defaults from one without, and a polymorphic one by a text cast to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_the_type_a_cast_names() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table t(m mood, x text)", &[]),
+        ("insert into t values ('ok', 'z')", &[]),
+        ("create function f(text) returns text language sql as $$ select 'text ' || $1 $$", &[]),
+        ("create function f(mood) returns text language sql as $$ select 'mood ' || $1 $$", &[]),
+        ("select f('ok'::mood), f(cast('ok' as mood)), f('ok'), f(m), f(x) from t", &["mood ok,mood ok,text ok,mood ok,text z"]),
+        ("select f((select 'ok'::mood)), f(coalesce(m, 'sad')), f(m::mood) from t", &["mood ok,mood ok,mood ok"]),
+        ("prepare a as select f($1::mood)", &[]),
+        ("execute a('ok')", &["mood ok"]),
+        ("create view v as select f('ok'::mood) a, f(m) b, f(x) c from t", &[]),
+        ("select * from v", &["mood ok,mood ok,text z"]),
+        ("create function in_a_body() returns text language sql as $$ select f('ok'::mood) || f('ok') $$", &[]),
+        ("select in_a_body()", &["mood oktext ok"]),
+        ("create function of_a_parameter(a mood) returns text language sql as $$ select f(a) || f($1) $$", &[]),
+        ("select of_a_parameter('ok'), of_a_parameter(m) from t", &["mood okmood ok,mood okmood ok"]),
+        ("create function of_a_variable() returns text language plpgsql as $$ declare m mood := 'ok'; r text; begin r := f(m); return r || f('sad'::mood); end $$", &[]),
+        ("select of_a_variable()", &["mood okmood sad"]),
+        ("update t set x = f('sad'::mood)", &[]),
+        ("select count(*) from t where x = f('sad'::mood)", &["1"]),
+        ("create function g(a mood, b int default 1) returns text language plpgsql as $$ begin return a || ' ' || b; end $$", &[]),
+        ("create function g(a text) returns text language plpgsql as $$ begin return 't ' || a; end $$", &[]),
+        ("select g('ok'), g('ok'::mood), g('ok'::mood, 3), g(m), g(m, 2) from t", &["t ok,ok 1,ok 3,ok 1,ok 2"]),
+        ("create function h(a int, b int default 1) returns text language sql as $$ select 'i ' || a $$", &[]),
+        ("create function h(a text) returns text language sql as $$ select 't ' || a $$", &[]),
+        ("select h('ok'), h(5), h(5, 6)", &["t ok,i 5,i 5"]),
+        ("create function pair(anyelement, anyelement) returns anyarray language sql as $$ select array[$1, $2] $$", &[]),
+        ("prepare p(text) as select pair($1, 'q'), pair($1::text, 'q')", &[]),
+        ("execute p('z')", &["{z,q},{z,q}"]),
+        ("select pair('q', 'ok'::mood)", &["!22P02"]),
+    ])
+    .await;
+}
+
+/// The enum types and domains that the body of a function names are its own:
+/// their values are ordered by their labels there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_uses_enum_types_and_domains() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create domain dt as text check (value <> '')", &[]),
+        ("create table t(m mood)", &[]),
+        ("insert into t values ('sad'), ('ok')", &[]),
+        ("create function a() returns text language sql as $$ select ('ok'::mood)::text $$", &[]),
+        ("create function b() returns mood language sql as $$ select 'ok'::mood $$", &[]),
+        ("create function c() returns boolean language sql as $$ select 'ok'::mood > 'sad'::mood $$", &[]),
+        ("create function d() returns text language sql as $$ select 'ok'::dt $$", &[]),
+        ("select a(), b(), c(), d()", &["ok,ok,t,ok"]),
+        ("create function e(m mood) returns boolean language sql as $$ select m > 'sad' $$", &[]),
+        ("select e('ok'), e('sad')", &["t,f"]),
+        ("select m, e(m) from t order by m desc", &["ok,t", "sad,f"]),
+        ("create function f() returns mood language sql as $$ select max(m) from t $$", &[]),
+        ("create function g() returns setof mood language sql as $$ select m from t order by m desc $$", &[]),
+        ("select f()", &["ok"]),
+        ("select * from g()", &["ok", "sad"]),
+        ("create function h() returns text language sql as $$ select ''::dt $$", &[]),
+        ("select h()", &["!23514"]),
     ])
     .await;
 }

@@ -106,7 +106,17 @@ pub fn oid_to_db_type(oid: i32) -> Option<DbType> {
 /// bodies, and comments are left alone, so a statement that merely *mentions*
 /// `$1` in text is not corrupted.
 pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String> {
-    inline_params_where(sql, params, false, true)
+    inline_params_where(sql, params, false, true, None)
+}
+
+/// Whether what is given to the function of a name tells which one is called.
+pub(crate) type Told<'a> = &'a dyn Fn(&str) -> bool;
+
+/// [`inline_params`], for a statement that may call a function told by the
+/// types it is given, `told` of its name: a value given to one is written with
+/// its type, or `f($1::text)` would call another `f`.
+pub(crate) fn inline_params_told(sql: &str, params: &[BoundParam], told: Option<Told<'_>>) -> Result<String, String> {
+    inline_params_where(sql, params, false, true, told)
 }
 
 /// The text a `Describe` of the *statement* reads, with its parameters'
@@ -122,7 +132,7 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 /// inlined as a value of its type (`statement_stand_in`), the way Bind
 /// inlines one. `None` when a parameter's type has no stand-in: then
 /// [`statement_select_items_text`].
-pub fn statement_describe_text(sql: &str, oids: &[i32]) -> Option<String> {
+pub(crate) fn statement_describe_text(sql: &str, oids: &[i32], told: Option<Told<'_>>) -> Option<String> {
     if oids.is_empty() {
         return None;
     }
@@ -130,7 +140,7 @@ pub fn statement_describe_text(sql: &str, oids: &[i32]) -> Option<String> {
         .iter()
         .map(|&oid| statement_stand_in(oid).map(|v| BoundParam { value: Some(v.as_bytes().to_vec()), format: 0, oid }))
         .collect::<Option<_>>()?;
-    let out = inline_params_where(sql, &values, false, true).ok()?;
+    let out = inline_params_where(sql, &values, false, true, told).ok()?;
     (out != sql).then_some(out)
 }
 
@@ -143,7 +153,7 @@ pub fn statement_select_items_text(sql: &str, oids: &[i32]) -> Option<String> {
         return None;
     }
     let nulls: Vec<BoundParam> = oids.iter().map(|&oid| BoundParam { value: None, format: 0, oid }).collect();
-    let out = inline_params_where(sql, &nulls, true, true).ok()?;
+    let out = inline_params_where(sql, &nulls, true, true, None).ok()?;
     (out != sql).then_some(out)
 }
 
@@ -184,7 +194,13 @@ fn statement_stand_in(oid: i32) -> Option<&'static str> {
     })
 }
 
-fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool, type_select_items: bool) -> Result<String, String> {
+fn inline_params_where(
+    sql: &str,
+    params: &[BoundParam],
+    select_items_only: bool,
+    type_select_items: bool,
+    told: Option<Told<'_>>,
+) -> Result<String, String> {
     let bytes = sql.as_bytes();
     if params.is_empty() || memchr::memchr(b'$', bytes).is_none() {
         return Ok(sql.to_string());
@@ -533,8 +549,9 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                         Some(cast) => select_item_cast(cast),
                         None => select_item_oid_type(params[n - 1].oid),
                     };
-                    if let Some(ty) = ty.filter(|t| !matches!(*t, "text" | "varchar" | "oid"))
-                        && places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty)
+                    let told_by_it = ty.is_some() && told.is_some_and(|told| call_around(&sql[..placeholder_at]).is_some_and(told));
+                    if let Some(ty) = ty.filter(|t| told_by_it || !matches!(*t, "text" | "varchar" | "oid"))
+                        && (told_by_it || places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty))
                     {
                         if ty == "boolean" && matches!(&out[value_at..], "1" | "0") {
                             let word = if &out[value_at..] == "1" { "true" } else { "false" };
@@ -1417,13 +1434,36 @@ fn is_a_call_argument(before: &str) -> bool {
         }
         i += 1;
     }
-    let Some(&at) = open.last() else { return false };
+    open.last().is_some_and(|at| called_at(before, *at).is_some())
+}
+
+/// The function whose argument follows `before`, read back from its end: a
+/// statement of many rows is not read whole for each of its values.
+pub(crate) fn call_around(before: &str) -> Option<&str> {
+    let (mut closed, mut quote) = (0usize, None);
+    for (at, b) in before.bytes().enumerate().rev() {
+        match b {
+            _ if quote.is_some() => quote = quote.filter(|q| *q != b),
+            b'\'' | b'"' => quote = Some(b),
+            b')' => closed += 1,
+            b'(' if closed > 0 => closed -= 1,
+            b'(' => return called_at(before, at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name before the parenthesis at `at`, unless it is a keyword's.
+fn called_at(before: &str, at: usize) -> Option<&str> {
+    let bytes = before.as_bytes();
     let start = bytes[..at].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
     let name = &before[start..at];
-    !name.is_empty()
+    let called = !name.is_empty()
         && !["VALUES", "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "WHERE", "AS", "SELECT", "WHEN", "THEN", "ELSE", "ROW", "CAST"]
             .iter()
-            .any(|k| name.eq_ignore_ascii_case(k))
+            .any(|k| name.eq_ignore_ascii_case(k));
+    called.then_some(name)
 }
 
 /// The engine's name for a floating-point type, `None` for any other.
@@ -2419,6 +2459,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_tells_a_function_keeps_its_type() {
+        let told = |name: &str| name.eq_ignore_ascii_case("f");
+        let one = |sql: &str, p: BoundParam| inline_params_told(sql, &[p], Some(&told)).unwrap();
+        assert_eq!(one("SELECT f($1::text, 'q')", text(0, "z")), "SELECT f('z'::text, 'q')");
+        assert_eq!(one("SELECT F(1, $1::varchar)", text(OID_TEXT, "a)b")), "SELECT F(1, 'a)b'::varchar)");
+        // (The type may be the one the client was told, not one it gave.)
+        assert_eq!(one("SELECT f($1)", text(OID_TEXT, "z")), "SELECT f('z')");
+        assert_eq!(one("SELECT f($1)", text(0, "z")), "SELECT f('z')");
+        assert_eq!(one("SELECT id FROM t WHERE f($1::bigint) = 'x'", text(0, "5")), "SELECT id FROM t WHERE f(5::bigint) = 'x'");
+        assert_eq!(one("SELECT g($1::text), f(g($1::text))", text(0, "z")), "SELECT g('z'), f(g('z'))");
+        assert_eq!(call_around("SELECT f(g(1), 'a('"), Some("f"));
+        assert_eq!(call_around("INSERT INTO t VALUES (f(1), "), None);
+    }
+
     /// A placeholder that is a whole select item takes its parameter's type,
     /// as PostgreSQL types it, and a statement describe is told the same
     /// (protocheck cache seed 22: `$1 AS c1` described text, sent int4).
@@ -3255,7 +3310,7 @@ mod inline_reference {
             // The reference predates select-item typing (`select_item`),
             // which `a_select_item_placeholder_is_its_parameters_type` covers.
             assert_eq!(
-                super::inline_params_where(&sql, p, false, false),
+                super::inline_params_where(&sql, p, false, false, None),
                 inline_params_reference(&sql, p),
                 "statement: {:?}",
                 sql
