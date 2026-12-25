@@ -686,6 +686,8 @@ struct Call {
     name: String,
     args: Vec<String>,
     at: Vec<usize>,
+    /// Written `public.f(…)`: never the engine's own function.
+    in_public: bool,
 }
 
 /// After the name of a call: it is of the routine, not of the engine's own
@@ -739,7 +741,8 @@ async fn may_be_either(database: &Arc<Database>, sql: &str) -> bool {
 
 /// `sql` with a mark on each call of a routine that has a name of the
 /// engine's and that one of `writers`, the roles whose text it is, owns, or
-/// a superuser (module comment); `None` when there is none.
+/// a superuser (module comment), or that is written `public.f(…)`; `None`
+/// when there is none.
 pub(crate) async fn marked_for(database: &Arc<Database>, sql: &str, writers: &[String], tx: Option<TxId>) -> Result<Option<String>, String> {
     if writers.is_empty() || !may_call_a_routine(database, sql).await {
         return Ok(None);
@@ -757,7 +760,7 @@ pub(crate) async fn marked_for(database: &Arc<Database>, sql: &str, writers: &[S
         };
         let key = crate::core::rql::routine_rights::key_for(&rows, routine);
         let own = crate::core::rql::privileges::owner_of(&rows, &key).is_some_and(|owner| writers.iter().any(|w| w == owner));
-        if own || is_everyones(database, &rows, routine, tx).await {
+        if call.in_public || own || is_everyones(database, &rows, routine, tx).await {
             put.push((name_end(sql, &call), OF_ITS_WRITER.to_string()));
         }
     }
@@ -791,7 +794,7 @@ pub(crate) async fn marked_for_owner_of(
 pub(crate) struct Called {
     pub(crate) name: String,
     pub(crate) args: usize,
-    /// It has a mark ([`marked_for`]).
+    /// It has a mark ([`marked_for`]), or is written `public.f(…)`.
     of_its_writer: bool,
 }
 
@@ -827,7 +830,7 @@ async fn of_routines(database: &Arc<Database>, found: Vec<Call>, tx: Option<TxId
         let (name, of_its_writer) = unmarked(&written);
         if is_engines(name) {
             let routines = load(database, Some(name), tx).await.map_err(|e| ("XX000", e))?;
-            let called = Called { name: name.to_string(), args: call.args.len(), of_its_writer };
+            let called = Called { name: name.to_string(), args: call.args.len(), of_its_writer: of_its_writer || call.in_public };
             if called_function(database, &routines, &called, &rows, tx).await.is_none() {
                 continue;
             }
@@ -852,7 +855,7 @@ pub(crate) fn called_with(database: &Database, sql: &str) -> Vec<Called> {
     let known = |n: &str| is_known(database, n);
     let called = |c: Call| {
         let (name, of_its_writer) = unmarked(&c.name);
-        Called { name: name.to_string(), args: c.args.len(), of_its_writer }
+        Called { name: name.to_string(), args: c.args.len(), of_its_writer: of_its_writer || c.in_public }
     };
     let mut out: Vec<Called> = calls_in(sql, &known).into_iter().map(called).collect();
     out.sort();
@@ -1083,8 +1086,9 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                 .filter(|a| !a.is_empty())
                 .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a.to_string()))
                 .unzip();
+            let in_public = qualified_by.as_ref().is_some_and(|(_, q)| q == "public");
             let span_start = qualified_by.map_or(start, |(q, _)| q);
-            out.push(Call { span: span_start..close + 1, name: word, args, at });
+            out.push(Call { span: span_start..close + 1, name: word, args, at, in_public });
             continue;
         }
         i += 1;
@@ -1798,7 +1802,7 @@ async fn inline_marked(
             .map(|c| {
                 let (name, mark) = marked(&c.name).map_or_else(|| (c.name.clone(), None), |(name, mark)| (name, Some(mark)));
                 let name = unmarked(&name).0.to_string();
-                (Call { span: c.span.clone(), name, args: c.args.clone(), at: c.at.clone() }, mark)
+                (Call { span: c.span.clone(), name, args: c.args.clone(), at: c.at.clone(), in_public: c.in_public }, mark)
             })
             .collect();
         if calls.is_empty() {
@@ -2078,6 +2082,7 @@ mod tests {
     fn calls_are_found_outside_literals() {
         let names = |n: &str| n == "f";
         let calls = calls_in("SELECT f(1, (2)), 'f(3)', t.f(4), public.f(5), \"f\"(6) FROM x", &names);
+        assert_eq!(calls.iter().map(|c| c.in_public).collect::<Vec<_>>(), [false, true, false]);
         let found: Vec<(String, Vec<String>)> = calls.into_iter().map(|c| (c.name, c.args)).collect();
         assert_eq!(found, [("f".into(), vec!["1".into(), "(2)".into()]), ("f".into(), vec!["5".into()]), ("f".into(), vec!["6".into()])]);
     }

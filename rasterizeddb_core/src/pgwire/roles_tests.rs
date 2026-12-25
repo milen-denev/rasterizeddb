@@ -4044,6 +4044,7 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
     for sql in [
         "CREATE FUNCTION ann_owned() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lower('ABC') $$",
         "CREATE FUNCTION ann_block() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ DECLARE v text; BEGIN v := lower('ABC'); RETURN v; END $$",
+        "CREATE FUNCTION ann_named() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT public.lower('ABC') $$",
         "CREATE VIEW ann_view AS SELECT lower('ABC') AS v",
         "CREATE TABLE ann_rows (id INT PRIMARY KEY, v TEXT, d TEXT DEFAULT lower('ABC'))",
         "CREATE FUNCTION ann_fired() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := lower(NEW.v); RETURN NEW; END $$",
@@ -4067,6 +4068,8 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         for (sql, answer) in [
             ("SELECT lower('ABC')", own),
             ("SELECT initials('ABC')", "made"),
+            ("SELECT public.lower('ABC')", "eves"),
+            ("SELECT ann_named()", "eves"),
             ("SELECT * FROM search('hi')", "1"),
             ("SELECT filter('q')", "made"),
             ("SELECT count(*) FILTER (WHERE n > 5) FROM (SELECT 1 AS n) s", "0"),
