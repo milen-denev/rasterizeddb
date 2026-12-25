@@ -3298,6 +3298,9 @@ pub(crate) struct LoginSettings {
     synchronous_commit: Option<bool>,
     idle_in_transaction: Option<Duration>,
     idle_session: Option<Duration>,
+    /// `cte::RECURSION_PARAMETER`; a front end's port has one of its own
+    /// (`proxied::recursion_default`).
+    recursion_levels: Option<u32>,
 }
 
 fn startup_login_settings(parameters: &HashMap<String, String>) -> LoginSettings {
@@ -3308,6 +3311,7 @@ fn startup_login_settings(parameters: &HashMap<String, String>) -> LoginSettings
         synchronous_commit: startup_setting(parameters, "synchronous_commit", crate::parse_synchronous_commit),
         idle_in_transaction: idle("idle_in_transaction_session_timeout"),
         idle_session: idle("idle_session_timeout"),
+        recursion_levels: startup_setting(parameters, crate::core::rql::cte::RECURSION_PARAMETER, |v| v.trim().parse().ok()),
     }
 }
 
@@ -4596,6 +4600,8 @@ struct SessionState {
     front_end: bool,
     /// `rdb.lenient_booleans` (`statement_clock::BOOLEANS_PARAMETER`).
     lenient_booleans: bool,
+    /// `rdb.recursion_levels` (`cte::RECURSION_PARAMETER`), as `zone`.
+    recursion_levels: Option<u32>,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -5245,6 +5251,7 @@ impl SessionState {
             zone: Default::default(),
             front_end: false,
             lenient_booleans: false,
+            recursion_levels: None,
             native: false,
             error_text: String::new(),
             failing_row: None,
@@ -5336,8 +5343,12 @@ impl SessionState {
     }
 
     /// Takes the session's zone from its settings, or from its login, and
-    /// from its settings whether it runs for a MySQL or SQL Server client.
+    /// from its settings whether it runs for a MySQL or SQL Server client,
+    /// and how deep its statements may recurse.
     fn read_zone(&mut self) {
+        let levels = self.settings.get(crate::core::rql::cte::RECURSION_PARAMETER);
+        let levels = levels.and_then(|v| v.trim_matches('\'').parse().ok());
+        self.recursion_levels = levels.or(self.startup_settings.5.recursion_levels);
         let login = self.startup_settings.4.unwrap_or_default();
         let was = (self.zone, self.front_end, self.lenient_booleans);
         self.zone = match self.settings.get("timezone") {
@@ -5366,6 +5377,7 @@ impl SessionState {
                 self.zone,
                 crate::core::statement_clock::session_front_end(),
                 crate::core::rql::aggregate::booleans_are_numbers(),
+                self.recursion_levels,
             );
         }
     }
@@ -12159,6 +12171,7 @@ where
             .finishing(writes || nested)
             .held_to_limit(limit_holds(state, stmt))
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
+            .with_recursion_levels(state.recursion_levels)
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
         if let Some(bytes) = state.statement_memory {
@@ -20304,6 +20317,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let has = |needle: &str| m.contains(needle);
     let has_raw = |needle: &str| raw.contains(needle);
 
+    // `program_limit_exceeded`: a recursion past what its session allows.
+    if has(crate::core::rql::cte::RECURSION_STOPPED) {
+        return "54000";
+    }
     // A write refused at commit because its transaction id could not be
     // reserved (`TransactionManager::check_ids_reserved`). Decided first: the
     // message quotes an operating-system error, whose words could steer the
@@ -24914,6 +24931,15 @@ where
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         };
+        // It ends statements, so one it cannot be read from is refused. (The
+        // empty string is what a `RESET` leaves.)
+        if key == crate::core::rql::cte::RECURSION_PARAMETER
+            && let Some(v) = value.as_deref().filter(|v| !v.is_empty() && v.parse::<u32>().is_err())
+        {
+            let message = format!("invalid value for parameter \"{key}\": \"{v}\" (use a number of levels)");
+            fail_statement(state, stream, "22023", &message).await?;
+            return Ok(true);
+        }
         match value {
             Some(v) => {
                 state.settings.insert(key, v);

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rclite::Arc;
 use tokio::io::AsyncWriteExt;
@@ -42,6 +42,10 @@ const SERVER_NAME: &str = "rasterizeddb";
 const TOO_MANY_CONNECTIONS: &str =
     "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
+
+/// The levels a recursive CTE fills with no `MAXRECURSION`: the anchor's and
+/// 100 more.
+const DEFAULT_LEVELS: u32 = 101;
 
 /// T-SQL's SET options that are accepted and change nothing here. Any name
 /// not known at all is error 195 (`Session::set_option`).
@@ -116,7 +120,7 @@ enum BatchEnd {
 /// table the batch only ALTERs is compiled as it was, so not deferred).
 fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
     match e.number {
-        102 | 156 | 170 | 191 | 195 | 402 | 4121 => BatchEnd::Compile,
+        102 | 156 | 170 | 191 | 195 | 310 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
         // A `WAITFOR` whose time is none (class 15): a batch with one is
@@ -662,6 +666,12 @@ struct Session {
     /// The statement being forwarded's verb (`INSERT`, `UPDATE`, …), as a
     /// constraint violation's message names it ([`Session::engine_error`]).
     verb: &'static str,
+    /// The levels the statement translated last may recurse
+    /// (`translate::recursion_levels`), or SQL Server's default: what the
+    /// engine's session is told before it runs ([`Session::limit_recursion`]).
+    recursion_levels: AtomicU32,
+    /// Those of the MERGE under way, for the statements it is run as.
+    merge_levels: Option<u32>,
     /// The current database's name as CREATE DATABASE declared it
     /// (`Shared::database_names`); empty until read.
     database_shown: String,
@@ -803,6 +813,8 @@ pub(crate) async fn serve_connection(
         server_cursors: HashMap::new(),
         statement_at: 0,
         bulk_target: None,
+        recursion_levels: AtomicU32::new(DEFAULT_LEVELS),
+        merge_levels: None,
         conn_id,
         login_shown,
         bound_numbers: Vec::new(),
@@ -1315,6 +1327,16 @@ async fn room_to_read(database: &str, text: &str) -> Result<Option<crate::core::
 
 /// A PostgreSQL error in SQL Server's numbering; the PostgreSQL code is kept.
 fn error_from_engine(n: &PgNotice) -> TsqlError {
+    // Past its MAXRECURSION (`Session::limit_recursion`), which does not
+    // count the anchor's level.
+    if let Some(levels) = crate::core::rql::cte::recursion_stopped_after(&n.message) {
+        let message = format!(
+            "The statement terminated. The maximum recursion {} has been exhausted before statement completion. (SQLSTATE {})",
+            levels.saturating_sub(1),
+            n.code
+        );
+        return TsqlError::new(530, message);
+    }
     let (number, class): (i32, u8) = match n.code.as_str() {
         "23505" => (2627, 14),
         "23502" => (515, 16),
@@ -1629,7 +1651,21 @@ impl Session {
         params: Option<&ParamCtx>,
         pass: impl FnOnce(Vec<Token>, &dyn Env) -> Result<T, TsqlError>,
     ) -> Result<T, TsqlError> {
+        // The statement's own, else its MERGE's: no later one keeps it.
+        // A view is made of its query, not of its rows, which the engine may
+        // read for their columns: how deep is for its readers to say.
+        let view = (kw(&tokens, 0, "CREATE") || kw(&tokens, 0, "ALTER")) && tokens.iter().take(4).any(|t| t.is_word("VIEW"));
+        let levels = translate::recursion_levels(&tokens)?.or(self.merge_levels);
+        let levels = levels.unwrap_or(if view { u32::MAX } else { DEFAULT_LEVELS });
+        self.recursion_levels.store(levels, Ordering::Relaxed);
         self.reading(tokens.len() * 4, || pass(tokens, &Scope { s: self, params }))
+    }
+
+    /// Before the statement translated last runs: tells the engine's session
+    /// how deep it may recurse, when that is not what the last one had.
+    async fn limit_recursion(&mut self) -> Result<(), PgNotice> {
+        let levels = *self.recursion_levels.get_mut();
+        self.bridge().limit_recursion(levels).await
     }
 
     /// The tokens of a client's batch, refused when it nests too deep.
@@ -1930,7 +1966,8 @@ impl Session {
         self.last_error = None;
         self.error_number = 0;
         if !self.bridge().in_block() {
-            let _ = self.silent("RESET ALL").await;
+            let done = self.silent("RESET ALL").await.is_ok();
+            self.bridge().settings_reset(done, "tds");
             let _ = self.bridge().tell_the_cluster().await;
             let login_db = resolve_database(&self.shared, &self.login_shown);
             let old = self.bridge().database_name.clone();
@@ -2159,6 +2196,9 @@ impl Session {
         params: &[(i16, Option<Vec<u8>>, u32)],
         system: bool,
     ) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>, String), PgNotice> {
+        if !system {
+            self.limit_recursion().await?;
+        }
         let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             debug_assert!(params.is_empty(), "a catalogue statement carries its values as literals");
@@ -2261,6 +2301,9 @@ impl Session {
         extra: Option<&(String, Vec<String>)>,
     ) -> io::Result<Outcome> {
         let oids = self.declared_oids(params);
+        if let Err(refused) = self.limit_recursion().await {
+            return Ok(Outcome::Failed(refused, false));
+        }
         {
             let b = self.bridge.as_mut().unwrap();
             if params.is_empty() {
@@ -6605,6 +6648,7 @@ impl Session {
         tokens: &[Token],
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
+        let levels = translate::recursion_levels(tokens)?;
         let m = super::merge::parse(tokens)?;
         let database = self.bridge().database.clone();
         if !database.has_table(&m.target_name) {
@@ -6624,7 +6668,9 @@ impl Session {
         })
         .await
         .map_err(|e| self.engine_error(&e))?;
+        self.merge_levels = levels;
         let r = self.merge_steps(&m, pk.as_deref(), params).await;
+        self.merge_levels = None;
         let end = match (&r, outer) {
             (Ok(_), true) => "RELEASE SAVEPOINT rdb_tds_merge",
             (Ok(_), false) => "COMMIT",
@@ -7676,6 +7722,17 @@ mod inline_tests {
         assert_eq!(duplicate_values("Key (a, f)=(it's, 1) already exists.").as_deref(), Some("it's, 1"));
         assert_eq!(duplicate_values("Key (a)=(x, y) already exists.").as_deref(), Some("x, y"));
         assert_eq!(duplicate_values("Key (a)=(1) is not present in table \"p\"."), None);
+    }
+
+    /// SQL Server's 530 names its MAXRECURSION, the engine the levels.
+    #[test]
+    fn a_recursion_past_its_limit_is_530() {
+        let of = |message: &str| error_from_engine(&PgNotice { code: "54000".into(), message: message.into(), ..Default::default() });
+        let e = of("the WITH clause 'a' failed: recursion stopped by rdb.recursion_levels after 101 levels: the WITH clause 'c' has rows past them");
+        assert_eq!((e.number, e.class), (530, 16));
+        assert!(e.message.starts_with("The statement terminated. The maximum recursion 100 has been exhausted before statement completion."), "{}", e.message);
+        assert_eq!(of("another limit").number, 50000);
+        assert_eq!(crate::pgwire::proxied::recursion_default(Some("tds")), Some(DEFAULT_LEVELS));
     }
 
     /// A value is written as a quoted literal whose text is exactly the

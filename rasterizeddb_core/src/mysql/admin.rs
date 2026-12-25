@@ -686,6 +686,7 @@ pub(crate) fn initial_variables(tls: bool, port: u16, max_connections: usize) ->
         ("collation_connection", s("utf8mb4_bin")),
         ("collation_database", s("utf8mb4_bin")),
         ("collation_server", s("utf8mb4_bin")),
+        ("cte_max_recursion_depth", i(1000)),
         // What this server has not is off or empty, never an unknown
         // variable (1193) a tool stops at.
         ("basedir", s("")),

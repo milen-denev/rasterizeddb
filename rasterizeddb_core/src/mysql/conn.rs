@@ -1236,7 +1236,18 @@ impl Session {
         if limit.is_some() {
             self.bridge().limit_statements(limit);
         }
-        Ok(())
+        let depth = self.recursion_depth();
+        self.bridge().limit_recursion(depth).await.map_err(|n| results::error_from_engine(&n))
+    }
+
+    /// `cte_max_recursion_depth`: the levels a recursive CTE may fill, the
+    /// first its non-recursive part's, which is how the engine counts too
+    /// (`cte::RECURSION_PARAMETER`).
+    fn recursion_depth(&self) -> u32 {
+        match self.vars.get("cte_max_recursion_depth") {
+            Some(Value::Int(n)) => (*n).clamp(0, i64::from(u32::MAX)) as u32,
+            _ => 1000,
+        }
     }
 
     /// The server stops: what MySQL says before it closes a connection, so a
@@ -1480,7 +1491,8 @@ impl Session {
         self.deferred_fks.clear();
         self.next_isolation = None;
         self.next_read_only = None;
-        let _ = self.silent("RESET ALL").await;
+        let done = self.silent("RESET ALL").await.is_ok();
+        self.bridge().settings_reset(done, "mysql");
         let _ = self.bridge().tell_the_cluster().await;
         self.bridge().limit_statements(None);
     }
@@ -3085,6 +3097,14 @@ impl Session {
                         self.bridge().limit_statements(Some(ms));
                         self.vars.insert(name, Value::Int(ms as i64));
                     }
+                    "cte_max_recursion_depth" => {
+                        let depth = value.text().and_then(|t| t.trim().parse::<i64>().ok());
+                        let depth = depth.ok_or_else(|| wrong_value(&name, &value))?;
+                        // MySQL's own range.
+                        let depth = depth.clamp(0, i64::from(u32::MAX));
+                        self.bridge().limit_recursion(depth as u32).await.map_err(engine_error)?;
+                        self.vars.insert(name, Value::Int(depth));
+                    }
                     "innodb_lock_wait_timeout" => {
                         let s = value
                             .text()
@@ -3729,7 +3749,10 @@ impl Session {
             end: Some(self.registered.end.clone()),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
-            Ok(b) => Ok(b),
+            Ok(mut b) => {
+                b.limit_recursion(self.recursion_depth()).await.map_err(|n| results::error_from_engine(&n))?;
+                Ok(b)
+            }
             Err(OpenRefused::NoDatabase) => Err(super::databases::unknown(database)),
             // Not admitted there: another database's roles are another
             // set of accounts (`proxied::login_for`).

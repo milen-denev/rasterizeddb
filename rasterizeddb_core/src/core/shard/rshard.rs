@@ -2057,20 +2057,24 @@ fn partial_of(id: u32, part: Result<PartReply, String>) -> Result<Vec<u8>, Resul
 }
 
 /// What the parts of `s`'s statement on the other shards are opened with: its
-/// zone, whether it runs for a MySQL or SQL Server client, and whether it may
-/// sum a boolean. A part read by other rules would answer for other rows. A
-/// shard of an older release passes over the last two.
+/// zone, whether it runs for a MySQL or SQL Server client, whether it may sum
+/// a boolean, and how deep it may recurse. A part read by other rules would
+/// answer for other rows. A shard of an older release passes over the last
+/// three.
 fn reads_as(s: &VSession) -> Vec<(String, String)> {
     let Some(session) = crate::core::cancel::session_by_pid(s.bridge.pid) else {
         return Vec::new();
     };
-    let (zone, front_end, booleans) = *session.read_by.lock().unwrap_or_else(|e| e.into_inner());
+    let (zone, front_end, booleans, levels) = *session.read_by.lock().unwrap_or_else(|e| e.into_inner());
     let mut params = vec![("timezone".to_string(), zone.name())];
     if front_end {
         params.push((crate::core::statement_clock::FRONT_END_PARAMETER.to_string(), "on".to_string()));
     }
     if booleans {
         params.push((crate::core::statement_clock::BOOLEANS_PARAMETER.to_string(), "on".to_string()));
+    }
+    if let Some(levels) = levels {
+        params.push((crate::core::rql::cte::RECURSION_PARAMETER.to_string(), levels.to_string()));
     }
     params
 }

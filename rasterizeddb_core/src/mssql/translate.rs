@@ -1883,18 +1883,27 @@ fn recursive_with(mut tokens: Vec<Token>) -> Vec<Token> {
     tokens
 }
 
-/// Refuses `OPTION (MAXRECURSION n)` below SQL Server's default of 100, a
-/// recursion the client wants stopped early: the engine has its own limit
-/// (`cte::RECURSIVE_ITERATION_LIMIT`) and would go on past `n` and keep every
-/// row. From 100 on, and at 0, the option asks for room, which there is.
-fn recursion_stop(tokens: &[Token]) -> Result<(), TsqlError> {
-    let Some(option) = find_top(tokens, 0, &["OPTION"]) else { return Ok(()) };
-    let Some(at) = (option + 1..tokens.len()).find(|&k| tokens[k].is_word("MAXRECURSION")) else { return Ok(()) };
+/// The levels the statement `tokens` lets a recursive CTE fill by its `OPTION
+/// (MAXRECURSION n)`, as the engine counts them (`cte::RECURSION_PARAMETER`):
+/// n past the anchor's own, and for 0 every one the engine goes to. `None`
+/// when it says nothing. Of any statement: the CTE may be a view's.
+pub(crate) fn recursion_levels(tokens: &[Token]) -> Result<Option<u32>, TsqlError> {
+    let Some(at) = tokens.iter().rposition(|t| t.is_word("MAXRECURSION")) else { return Ok(None) };
+    let option = find_top(tokens, 0, &["OPTION"]).filter(|&o| tokens.get(o + 1).is_some_and(|t| t.is_op("(")));
+    let hint = option.is_some_and(|o| o + 1 < at && matching_paren(tokens, o + 1).is_some_and(|close| at < close));
+    if !hint || !(tokens[at - 1].is_op("(") || tokens[at - 1].is_op(",")) {
+        return Ok(None);
+    }
     match tokens.get(at + 1).map(|t| &t.tok) {
-        Some(Tok::Num(n)) if n.parse::<u32>().is_ok_and(|n| (1..100).contains(&n)) => {
-            Err(TsqlError::unsupported(format!("MAXRECURSION {n} (a limit under 100)")))
-        }
-        _ => Ok(()),
+        Some(Tok::Num(n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => match n.parse::<u32>() {
+            Ok(0) => Ok(Some(u32::MAX)),
+            Ok(n) if n <= 32767 => Ok(Some(n + 1)),
+            _ => {
+                let message = format!("The value {n} specified for the MAXRECURSION option exceeds the allowed maximum of 32767.");
+                Err(TsqlError { class: 15, ..TsqlError::new(310, message) })
+            }
+        },
+        _ => Err(TsqlError::syntax("MAXRECURSION takes a number from 0 to 32767")),
     }
 }
 
@@ -10321,9 +10330,6 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
         }),
         "WITH" => {
             let tokens = recursive_with(tokens);
-            if kw(&tokens, 1, "RECURSIVE") {
-                recursion_stop(&tokens)?;
-            }
             let main = find_top(&tokens, 1, &["SELECT", "INSERT", "UPDATE", "DELETE"]);
             let kind = match main.and_then(|m| tokens[m].upper()).as_deref() {
                 Some("SELECT") => Kind::Query,
@@ -10496,6 +10502,11 @@ fn rewrite_create_view(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<For
         if !(t.is_op(",") || ["WITH", "SCHEMABINDING", "VIEW_METADATA"].iter().any(|w| t.is_word(w))) {
             return Err(TsqlError::unsupported(format!("CREATE VIEW … WITH {}", render_text(std::slice::from_ref(t)))));
         }
+    }
+    // T-SQL has no hints there: the limit is that of the statement reading
+    // the view.
+    if find_top(&tokens, body_at, &["OPTION"]).is_some_and(|o| tokens.get(o + 1).is_some_and(|t| t.is_op("("))) {
+        return Err(TsqlError::new(156, "Incorrect syntax near the keyword 'OPTION'."));
     }
     if columns.is_empty() {
         columns = view_column_names(&tokens[body_at..]);
@@ -11350,11 +11361,37 @@ mod tests {
         ] {
             assert!(!tr(&e, sql).contains("RECURSIVE"), "{sql}");
         }
-        // An early stop there is none of is refused, not dropped.
-        for option in ["MAXRECURSION 10", "MAXDOP 1, MAXRECURSION 99"] {
-            let sql = format!("{own} INSERT INTO t SELECT n FROM c OPTION ({option})");
-            assert_eq!(translate(&sql, lex(&sql).unwrap(), &e).unwrap_err().number, 40000, "{sql}");
+        // The option goes with the session (`recursion_levels`), not the text.
+        let got = tr(&e, &format!("{own} INSERT INTO t SELECT n FROM c OPTION (MAXDOP 1, MAXRECURSION 10)"));
+        assert!(got.starts_with("WITH RECURSIVE ") && !got.contains("OPTION") && !got.contains("MAXRECURSION"), "{got}");
+        // A view's own statement has none.
+        let sql = format!("CREATE VIEW v AS {own} SELECT n FROM c OPTION (MAXRECURSION 10)");
+        assert_eq!(translate(&sql, lex(&sql).unwrap(), &e).unwrap_err().number, 156);
+    }
+
+    /// Mutations: the anchor's level left out (n for n + 1), a column of the
+    /// name taken for the option, a subquery's text read as the statement's.
+    #[test]
+    fn a_statement_says_how_deep_it_recurses() {
+        let of = |sql: &str| recursion_levels(&lex(sql).unwrap());
+        for (sql, levels) in [
+            ("SELECT n FROM v", None),
+            ("SELECT n FROM v OPTION (MAXDOP 1)", None),
+            ("SELECT maxrecursion FROM v OPTION (RECOMPILE)", None),
+            ("SELECT n AS maxrecursion FROM v", None),
+            ("SELECT n FROM v OPTION (MAXRECURSION 1)", Some(2)),
+            ("SELECT n FROM v OPTION (MAXDOP 1, MAXRECURSION 100);", Some(101)),
+            ("UPDATE t SET a = 1 FROM v OPTION (maxrecursion 32767)", Some(32768)),
+            ("DELETE FROM t WHERE a IN (SELECT n FROM v) OPTION (MAXRECURSION 5, RECOMPILE)", Some(6)),
+            ("SELECT n FROM v OPTION (MAXRECURSION 0)", Some(u32::MAX)),
+        ] {
+            assert_eq!(of(sql).unwrap(), levels, "{sql}");
         }
+        for (n, number) in [("32768", 310), ("99999999999999999999", 310), ("-1", 102), ("1.5", 102), ("@n", 102)] {
+            let e = of(&format!("SELECT n FROM v OPTION (MAXRECURSION {n})")).unwrap_err();
+            assert_eq!(e.number, number, "{n}: {}", e.message);
+        }
+        assert!(of("SELECT 1 OPTION (MAXRECURSION 40000)").unwrap_err().message.contains("40000"));
     }
 
     /// Mutation: without `no_deferral` the clause was dropped and the key
