@@ -4624,6 +4624,13 @@ async fn build_table_as(
     if statement.columns.len() > labels.len() {
         return Err("too many column names were specified".to_string());
     }
+    // A length or a precision that the query's text says a value has
+    // (`x::numeric(5,1)`), which its rows do not.
+    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
+    let lengths = match told {
+        Some(told) => told,
+        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
+    };
     // The statement's list names the leading columns; the rest keep theirs.
     // (A stand-in for a name's capitals is the query's alone, `case_marks`.)
     let names: Vec<std::borrow::Cow<'_, str>> = labels
@@ -4631,7 +4638,16 @@ async fn build_table_as(
         .enumerate()
         .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
-    let names: Vec<&str> = names.iter().map(|n| &**n).collect();
+    let mut names: Vec<&str> = names.iter().map(|n| &**n).collect();
+    // `5::oid` is `oid`, which the engine names after its own type.
+    for (index, name) in names.iter_mut().enumerate().skip(statement.columns.len()) {
+        if matches!(*name, "int8" | "varchar" | "text")
+            && let Some(own) = lengths.get(index).copied().flatten().and_then(|(oid, _)| crate::core::rql::wire_types::cast_name_of(oid))
+        {
+            *name = own;
+        }
+    }
+    let names = names;
     for (index, name) in names.iter().enumerate() {
         if names[..index].contains(name) {
             return Err(format!("column \"{name}\" specified more than once"));
@@ -4664,13 +4680,6 @@ async fn build_table_as(
         }
     }
     drop(telling);
-    // A length or a precision that the query's text says a value has
-    // (`x::numeric(5,1)`), which its rows do not.
-    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
-    let lengths = match told {
-        Some(told) => told,
-        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
-    };
     for (column, length) in columns.iter_mut().zip(lengths) {
         if let Some(sql_type) = length.and_then(|length| crate::core::rql::wire_types::with_length(&column.sql_type, length)) {
             column.sql_type = sql_type;

@@ -503,6 +503,10 @@ mod tests {
                 "INSERT INTO s (c) VALUES ('a'::regclass::oid) ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = 'a'::regclass::text",
             ),
             ("CREATE TABLE n AS SELECT c, 'a'::regclass FROM s", "CREATE TABLE n AS SELECT c, 'a'::regclass::oid AS \"regclass\" FROM s"),
+            (
+                "CREATE TABLE n AS SELECT o::regtype AS t, count(*) FROM s GROUP BY o::regtype",
+                "CREATE TABLE n AS SELECT o::regtype::oid AS t, count(*) FROM s GROUP BY o::regtype::oid",
+            ),
         ] {
             assert_eq!(read(sql), wanted, "{sql}");
         }

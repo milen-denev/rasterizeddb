@@ -462,6 +462,16 @@ impl Pass<'_> {
                 for k in 0..outputs.list.len() {
                     self.reg_number(&outputs.list[k]);
                 }
+                // Its groups are by the oids then, too.
+                if let Some(group) = self.find(list.1, order, "group", Some("by")) {
+                    let end = self.first_of(group + 2, order, &[("having", None), ("window", None)]);
+                    for (a, b) in self.commas(group + 2, end) {
+                        let key = self.bytes(a, b);
+                        if self.is_a_cast(&key) {
+                            self.edits.push(Edit::After(key.end, "::oid".to_string()));
+                        }
+                    }
+                }
                 Ok(())
             }
             Out::Shown => self.reg_shown(list, order, hi, outputs),

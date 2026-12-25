@@ -1613,7 +1613,8 @@ async fn column_types(
     let typmod = |column: &str| {
         let view = database.schema_view(relation)?;
         let name = column.trim_matches('"');
-        view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?.text_typmod()
+        let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?.clone();
+        field.text_typmod()
     };
     let element = |column: &str| match typmod(column) {
         Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::element_db_type(code),
@@ -1629,8 +1630,8 @@ async fn column_types(
             {
                 return Ok(format!("{name}[]"));
             }
-            // (Its blanks count for nothing beside a `character(n)`, as a
-            // text's do.)
+            // (Its blanks count for nothing beside a `character(n)`; those of a
+            // text do.)
             if *ty == crate::core::db_type::DbType::STRING && matches!(typmod(column), Some(TextTypmod::Varchar(_))) {
                 return Ok("VARCHAR".to_string());
             }

@@ -313,3 +313,53 @@ async fn a_varying_text_beside_a_padded_one() {
     )
     .await;
 }
+
+/// A table made of a query keeps the object identifiers it has, those out of
+/// the catalogue too; and a view over the catalogue is described without
+/// asking for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_of_object_identifiers() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TABLE rr (id INT PRIMARY KEY, c REGCLASS, o OID, w TEXT)",
+        "INSERT INTO rr VALUES (1, 'rr', 23, 'int4'), (2, NULL, 25, 'text')",
+        "CREATE VIEW vv AS SELECT c.relname, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace",
+        "CREATE TABLE t1 AS SELECT 'rr'::regclass",
+        "CREATE TABLE t2 AS SELECT oid::regclass AS c, relname FROM pg_class WHERE relname = 'rr'",
+        "CREATE TABLE t3 AS SELECT attrelid::regclass, atttypid::regtype FROM pg_attribute WHERE attrelid = 'rr'::regclass AND attname = 'w'",
+        "CREATE TABLE t4 AS SELECT o::regtype AS t, count(*) FROM rr GROUP BY o::regtype",
+        "CREATE TABLE t5 AS SELECT 5::oid, 'x'::name",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT * FROM t1", &["rr"]),
+            ("SELECT * FROM t2", &["rr,rr"]),
+            ("SELECT * FROM t3", &["rr,text"]),
+            ("SELECT * FROM t4 ORDER BY t", &["integer,1", "text,1"]),
+            (
+                "SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attrelid IN ('t1'::regclass, 't2'::regclass, 't3'::regclass, 't4'::regclass, 't5'::regclass) AND attnum > 0 \
+                 ORDER BY attrelid::regclass::text, attnum",
+                &[
+                    "t1,regclass,regclass",
+                    "t2,c,regclass",
+                    "t2,relname,name",
+                    "t3,attrelid,regclass",
+                    "t3,atttypid,regtype",
+                    "t4,t,regtype",
+                    "t4,count,bigint",
+                    "t5,oid,oid",
+                    "t5,name,name",
+                ],
+            ),
+            ("SELECT oid::regclass::oid = 'rr'::regclass::oid FROM pg_class WHERE relname = 'rr'", &["t"]),
+            ("SELECT nspname FROM vv WHERE relname = 'rr'", &["public"]),
+            ("SELECT w::regtype FROM rr ORDER BY id", &["integer", "text"]),
+        ],
+    )
+    .await;
+}

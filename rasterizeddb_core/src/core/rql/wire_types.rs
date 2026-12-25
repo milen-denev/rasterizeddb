@@ -344,7 +344,12 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
 /// The name of `ty`, a type of the catalogues, for a column that has only a
 /// cast's (an array's is its elements').
 pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
-    match oid(ty) {
+    cast_name_of(oid(ty))
+}
+
+/// The same of the type with the oid `id`.
+pub(crate) fn cast_name_of(id: i32) -> Option<&'static str> {
+    match id {
         OID => Some("oid"),
         XID => Some("xid"),
         CID => Some("cid"),

@@ -3517,7 +3517,16 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
         }
         // (A `regclass` cast on the way is the name already.)
-        RegclassName | RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        RegclassName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        // Nor is a text the type's own name: `int4` is `integer`.
+        RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => {
+            let text = s(0);
+            let named = match crate::core::rql::reg_casts::type_oid(&text) {
+                0 => None,
+                oid => crate::core::rql::catalog_model::format_type(oid, None),
+            };
+            text_value(named.unwrap_or(text))
+        }
         RegclassName => text_value(crate::core::rql::catalog_model::regclass_name(int_of(&args[0], "the relation's oid")?)),
         // An oid no type has is shown as the number, as PostgreSQL shows it.
         RegtypeName => {
