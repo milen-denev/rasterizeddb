@@ -447,7 +447,7 @@ pub(super) fn take(vars: &mut Vars, code: &str, message: &str, fields: notice::F
         (TAKEN_MESSAGE.to_string(), message),
     ];
     // Each field, an empty one too: it hides that of a handler around it.
-    for field in *b"DHcndts" {
+    for field in *b"DHcndtsW" {
         let value = fields.iter().find(|(f, _)| *f == field).map(|(_, v)| v.clone()).unwrap_or_default();
         taken.push((format!("#{}", field as char), value));
     }
@@ -522,6 +522,11 @@ fn taken<'v>(vars: &'v Vars, name: &str) -> Option<&'v str> {
     vars.iter().rfind(|(n, _, _)| n == name).and_then(|(_, _, value)| value.as_deref())
 }
 
+/// Where the error the innermost handler took was raised.
+pub(super) fn context_taken(vars: &Vars) -> &str {
+    taken(vars, "#W").unwrap_or("")
+}
+
 /// `RAISE` alone: the error the innermost handler took, as it was.
 pub(super) fn raise_again(vars: &Vars) -> Failure {
     let (Some(code), Some(message)) = (taken(vars, TAKEN_CODE), taken(vars, TAKEN_MESSAGE)) else {
@@ -562,6 +567,7 @@ pub(super) async fn diagnostics(
             },
             "RETURNED_SQLSTATE" => (taken(vars, TAKEN_CODE).unwrap_or("").to_string(), 25),
             "MESSAGE_TEXT" => (taken(vars, TAKEN_MESSAGE).unwrap_or("").to_string(), 25),
+            "PG_EXCEPTION_CONTEXT" => (context_taken(vars).to_string(), 25),
             other => {
                 let field = field_of(other).map(|f| format!("#{}", f as char));
                 let kept = field.and_then(|f| taken(vars, &f)).unwrap_or("");
@@ -728,7 +734,7 @@ pub(in crate::pgwire) fn run_procedure<'a>(
         if too_deep(depth) {
             return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
         }
-        let block = match triggers::parse_plpgsql(&routine.body) {
+        let block = match triggers::parse_to_run(&routine.body) {
             Ok(block) => block,
             Err((code, message)) => return Ok(Err((code.to_string(), message))),
         };
@@ -787,6 +793,8 @@ async fn procedure_body(
         returned: None,
         conflict: block.conflict,
         seen: Default::default(),
+        routine: Some(routine),
+        placed: Default::default(),
     };
     // Each parameter by its position and by its name, which is the one the
     // body sets; `places` is where each ends up.
@@ -839,12 +847,16 @@ async fn procedure_body(
     let run = Box::pin(trigger_whole::apart(async {
         let state = &mut *named.state;
         if let Err(e) = declare(database, state, &ctx, &block.declarations, (None, None), &mut vars).await? {
+            super::plpgsql_context::of_body(state, &ctx, super::plpgsql_context::DECLARING);
             return Ok(Err(e));
         }
         let mut new_row = None;
         run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars).await
     }));
     let ran = keeping(FUNCTION_DEPTH.scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(ends, run))).await;
+    if let Ok(Err(_)) = &ran {
+        super::plpgsql_context::of_body(named.state, &ctx, "");
+    }
     drop(named);
     policy_paths::leave_body(state, around);
     super::super::function_settings::leave(state, settings);

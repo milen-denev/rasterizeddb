@@ -4605,6 +4605,9 @@ struct SessionState {
     /// Where in its data the error of a COPY is (`copy::place`), until the
     /// client is told.
     copy_place: Option<String>,
+    /// Where in the bodies that ran the error under way was raised, the
+    /// innermost first (`plpgsql_context`), until the client is told.
+    raised_in: Vec<String>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -5236,6 +5239,7 @@ impl SessionState {
             error_text: String::new(),
             failing_row: None,
             copy_place: None,
+            raised_in: Vec::new(),
             key_settled: None,
             body_text: None,
             error_base: Some(0),
@@ -10982,7 +10986,12 @@ where
         _ => None,
     };
     // (Not with an error of a statement run for the COPY.)
-    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() { state.copy_place.take() } else { None };
+    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        let places: Vec<String> = state.copy_place.take().into_iter().chain(state.raised_in.drain(..)).collect();
+        (!places.is_empty()).then(|| places.join("\n"))
+    } else {
+        None
+    };
     let temporary = shown.is_some() || table.as_ref().is_some_and(|(_, temporary)| *temporary);
     let schema = if temporary { crate::core::rql::own_temporaries::SCHEMA } else { "public" };
     let table = table.as_ref().map(|(table, _)| table.as_str());
@@ -11905,6 +11914,10 @@ where
     state.error_text.clear();
     state.failing_row = None;
     state.key_settled = None;
+    // (What undoes a body that failed is a statement too.)
+    if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        state.raised_in.clear();
+    }
     // A schema change is known by its words from here on. An error's place is
     // still told in what the client wrote.
     let commented = stmt;
@@ -12856,6 +12869,7 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
     state.statement_sqlstate = None;
     state.error_text.clear();
     state.failing_row = None;
+    state.raised_in.clear();
     state.error_text.push_str(query);
     crate::idle_trim::express_statement();
     PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

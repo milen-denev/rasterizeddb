@@ -2566,9 +2566,11 @@ source) all run now and are no longer gaps. What is still missing:
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
+  DIAGNOSTICS` with every item but `PG_CONTEXT`
   (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
-  sends neither with the error),
+  sends neither with the error; `PG_EXCEPTION_CONTEXT` ends at the function
+  that asks), an error's CONTEXT with its function, line and statement (not of a
+  function run as one expression, nor the expression's own text),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns.
   PL/pgSQL's cursors work as in PostgreSQL: `DECLARE c [NO SCROLL] CURSOR

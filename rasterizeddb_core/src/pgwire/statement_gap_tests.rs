@@ -616,3 +616,67 @@ async fn a_text_that_is_no_document_is_refused_as_postgresql_does() {
     ])
     .await;
 }
+
+/// The CONTEXT `sql` fails with, `-` for none.
+async fn context(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    match q(db, s, sql).await {
+        Ok(rows) => format!("no error: {rows:?}"),
+        Err(error) => error.split('\0').find_map(|f| f.strip_prefix('W')).unwrap_or("-").to_string(),
+    }
+}
+
+/// Breaks when an error in PL/pgSQL does not tell its function, line and
+/// statement, or keeps the place of one that was handled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_tells_where_in_plpgsql_it_was_raised() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ii (a int PRIMARY KEY)",
+        "INSERT INTO ii VALUES (1)",
+        "CREATE FUNCTION g1() RETURNS int LANGUAGE plpgsql AS $$\nDECLARE x int; r record;\nBEGIN\n  /* a\n     b */\n  \
+         FOR r IN SELECT 1/(a-1) AS z FROM ii LOOP\n    NULL;\n  END LOOP;\n  RETURN 1;\nEND $$",
+        "CREATE FUNCTION g2() RETURNS SETOF int LANGUAGE plpgsql AS $$\nBEGIN\n  RETURN QUERY SELECT 1/(a-1) FROM ii;\nEND $$",
+        "CREATE PROCEDURE g3(n int, t text) LANGUAGE plpgsql AS $$\nBEGIN\n  RAISE EXCEPTION 'p';\nEND $$",
+        "CREATE FUNCTION g6(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM a FROM ii; END $$",
+        "CREATE FUNCTION g7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE c text; BEGIN\n CALL g3(1, 'a'); RETURN 1;\n\
+         EXCEPTION WHEN OTHERS THEN GET STACKED DIAGNOSTICS c = PG_EXCEPTION_CONTEXT; RETURN c; END $$",
+        "CREATE TABLE tg (a int)",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN\n RAISE EXCEPTION 'no %', NEW.a; END $$",
+        "CREATE TRIGGER tg1 BEFORE INSERT ON tg FOR EACH ROW EXECUTE FUNCTION tf()",
+    ] {
+        said(q(&db, &mut s, sql).await);
+    }
+    let block = "PL/pgSQL function inline_code_block line";
+    for (sql, told) in [
+        ("SELECT g1()", "PL/pgSQL function g1() line 6 at FOR over SELECT rows".to_string()),
+        ("SELECT * FROM g2()", "SQL statement \"SELECT 1/(a-1) FROM ii\"\nPL/pgSQL function g2() line 3 at RETURN QUERY".to_string()),
+        ("CALL g3(1, 'a')", "PL/pgSQL function g3(integer,text) line 3 at RAISE".to_string()),
+        ("SELECT g6(1)", "PL/pgSQL function g6(integer)".to_string()),
+        ("INSERT INTO tg VALUES (1)", "PL/pgSQL function tf() line 2 at RAISE".to_string()),
+        (
+            "DO $$ BEGIN\n CALL g3(1, 'a'); END $$",
+            format!("PL/pgSQL function g3(integer,text) line 3 at RAISE\nSQL statement \"CALL g3(1, 'a')\"\n{block} 2 at CALL"),
+        ),
+        ("DO $$ BEGIN\n EXECUTE 'INSERT INTO ii VALUES (1)'; END $$", format!("SQL statement \"INSERT INTO ii VALUES (1)\"\n{block} 2 at EXECUTE")),
+        (
+            "DO $$ DECLARE x int; BEGIN\n EXECUTE 'SELECT 1/(a-1) FROM ii' INTO x; END $$",
+            format!("SQL statement \"SELECT 1/(a-1) FROM ii\"\n{block} 2 at EXECUTE"),
+        ),
+        ("DO $$ DECLARE x int; BEGIN\n <<l>>\n FOR i IN 1..3 LOOP\n  x := 1/(i-2);\n END LOOP; END $$", format!("{block} 4 at assignment")),
+        ("DO $$ DECLARE x int := 0; BEGIN\n CASE x WHEN 1 THEN NULL; END CASE; END $$", format!("{block} 2 at CASE")),
+        ("DO $$ BEGIN\n PERFORM a FROM ii WHERE nosuch = 1; END $$", format!("{block} 2 at PERFORM")),
+        (
+            "DO $$ BEGIN\n BEGIN\n  RAISE EXCEPTION 'a';\n EXCEPTION WHEN OTHERS THEN\n  RAISE EXCEPTION 'b';\n END; END $$",
+            format!("{block} 5 at RAISE"),
+        ),
+        ("DO $$ BEGIN\n BEGIN\n  RAISE EXCEPTION 'a';\n EXCEPTION WHEN OTHERS THEN\n  RAISE;\n END; END $$", format!("{block} 3 at RAISE")),
+        ("SELECT 1/0", "-".to_string()),
+        ("SELECT '{a'::json", "JSON data, line 1: {a".to_string()),
+    ] {
+        assert_eq!(context(&db, &mut s, sql).await, told, "{sql}");
+    }
+    let taken = "PL/pgSQL function g3(integer,text) line 3 at RAISE\nSQL statement \"CALL g3(1, 'a')\"\nPL/pgSQL function g7() line 2 at CALL";
+    assert_eq!(one(&db, &mut s, "SELECT g7()").await, taken);
+    assert_eq!(one(&db, &mut s, "SELECT g6(1)").await, "!2F005 control reached end of function without RETURN");
+}
