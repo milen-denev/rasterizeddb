@@ -6336,6 +6336,13 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
     )
     .await
     .unwrap();
+    batch(
+        &mut c,
+        "CREATE VIEW Cqv AS SELECT Id, D AS x, CAST(F / 2 AS int) AS half, CAST(1 AS bit) AS flag, \
+         CAST(9007199254740993 AS bigint) AS big, 'abc' AS word FROM Cq",
+    )
+    .await
+    .unwrap();
     const VARS: &str = "DECLARE @d decimal(10, 0) = 5; DECLARE @f float = 7; DECLARE @m decimal(10, 0) = -5; DECLARE @g float = -7; ";
     for (sql, want) in [
         ("SELECT CAST(@d / 2 AS int)", 2),
@@ -6347,6 +6354,15 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
         ("SELECT CAST(x AS int) FROM (SELECT @f / 2 AS x) q", 3),
         ("SELECT CAST(SUM(F) / 2 AS int) FROM Cq WHERE Id = 1", 1),
         ("SELECT CAST(N'7' AS int)", 7),
+        // Through a CTE, a view (whose columns are not known), and with no
+        // digit or bit lost there.
+        ("WITH a AS (SELECT D AS x FROM Cq WHERE Id = 1), b AS (SELECT * FROM a) SELECT CAST(x AS int) FROM b", 2),
+        ("SELECT CAST(x AS int) FROM Cqv WHERE Id = 2", -2),
+        ("SELECT CAST(half AS int) FROM Cqv WHERE Id = 1", 1),
+        ("SELECT CAST(flag AS int) FROM Cqv WHERE Id = 1", 1),
+        ("SELECT CASE WHEN CAST(big AS bigint) = 9007199254740993 THEN 1 ELSE 0 END FROM Cqv WHERE Id = 1", 1),
+        ("SELECT ISNULL(TRY_CAST(word AS int), -1) FROM Cqv WHERE Id = 1", -1),
+        ("SELECT COUNT(*) FROM Cqv WHERE CAST(x AS int) = 2", 1),
         ("SELECT Id FROM Cq WHERE Id = CAST(@d / 2 AS int)", 2),
         ("SELECT LEN(LEFT('abcde', @d / 2))", 2),
         ("SELECT LEN(SUBSTRING('abcde', 1, @f / 2))", 3),
@@ -6364,6 +6380,8 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
         ("UPDATE Cq SET N = 1; UPDATE Cq SET N += @d / 2", [3, 3]),
         ("UPDATE q SET N = s.x FROM Cq q JOIN (SELECT 1 AS k, @f / 2 AS x) s ON q.Id >= s.k", [3, 3]),
         ("MERGE Cq AS t USING (SELECT 1 AS k, @d / 2 AS x) AS s ON t.Id >= s.k WHEN MATCHED THEN UPDATE SET N = s.x;", [2, 2]),
+        ("UPDATE t SET N = v.x FROM Cq t JOIN Cqv v ON v.Id = t.Id", [2, -2]),
+        ("WITH s AS (SELECT Id AS k, F AS x FROM Cq) UPDATE t SET N = s.x FROM Cq t JOIN s ON s.k = t.Id", [3, -3]),
         ("DELETE FROM Cq; INSERT INTO Cq (Id, N) VALUES (1, @d / 2), (2, @g / 2)", [2, -3]),
         ("DELETE FROM Cq; INSERT INTO Cq (Id, N) SELECT 1, @d / 2 UNION ALL SELECT 2, @m / 2", [2, -2]),
         ("DELETE FROM Cq; INSERT INTO Cq (Id, N) SELECT value, @f / 2 FROM GENERATE_SERIES(1, 2)", [3, 3]),
@@ -6375,6 +6393,9 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
     c.execute("UPDATE Cq SET N = @P1 / 2, B = @P1", &[&7.9f64]).await.unwrap();
     let r = batch(&mut c, "SELECT CAST(N AS int) FROM Cq; SELECT CAST(B AS int) FROM Cq").await.unwrap();
     assert_eq!((int(&r[0]), int(&r[1])), (vec![3, 3], vec![7, 7]));
+    c.execute("UPDATE Cq SET N = @P1 / 2", &[&None::<f64>]).await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM Cq WHERE N IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
 }
 
 /// A variable beside a column of the list and its GROUP BY, in a window

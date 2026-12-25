@@ -16,9 +16,11 @@
 //! columns added together are refused by the engine rather than guessed at.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rclite::Arc;
 
+mod whole;
 pub(crate) mod with_write;
 
 use super::catalog::{self, Extras};
@@ -886,118 +888,20 @@ fn variable_alone(tokens: &[Token], cx: &Cx) -> Option<Token> {
     Some(out)
 }
 
-/// The relations a value reads its columns of, as [`from_relations`] has them.
-type Relations = [(String, Option<String>)];
-
 /// A value stored in a column, which gives a variable alone its type. `whole`:
-/// the column's is a whole-number type ([`cut`]).
-fn stored_value(tokens: Vec<Token>, whole: bool, relations: &Relations, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
+/// the column's is a whole-number type ([`whole::cut`]).
+fn stored_value(tokens: Vec<Token>, whole: bool, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
     let value = match variable_alone(&tokens, cx) {
         Some(value) => vec![value],
         None => tokens,
     };
-    let value = if whole && may_be_fraction(&value, relations, true, cx.env) { cut(value) } else { value };
-    rewrite_expr(value, cx)
+    rewrite_expr(if whole { whole_value(value, cx.level.as_ref(), cx.env) } else { value }, cx)
 }
 
-/// `value` as a whole number, cut toward zero as SQL Server converts one: the
-/// engine rounds, and `SET n = @d / 2` over 5 stored 3 in an int.
-fn cut(value: Vec<Token>) -> Vec<Token> {
-    let mut open = Token::op("(");
-    open.space = false;
-    let mut out = vec![Token::word("__rdb_cut"), open];
-    out.extend(value);
-    out.push(Token::op(")"));
-    out
-}
-
-/// Whether `name` is a parameter or variable declared a decimal, money, a
-/// float or a real.
-fn declared_fraction(name: &str, env: &dyn Env) -> bool {
-    env.declared_type(name).and_then(|ty| number_type(&ty)).is_some_and(|(_, oid)| matches!(oid, 1700 | 700 | 701))
-}
-
-/// Whether the column (`c`, `t.c`) is of a type with fractions; `None` when
-/// it is of no table known (a derived table's, a view's).
-fn column_has_fractions(column: &[Token], relations: &Relations, env: &dyn Env) -> Option<bool> {
-    use crate::core::db_type::DbType as D;
-    let fraction = |t: &D| matches!(t, D::DECIMAL | D::F32 | D::F64);
-    let name = column.last()?.ident()?.to_lowercase();
-    let qualifier = column.len().checked_sub(3).and_then(|k| column[k].ident()).map(str::to_lowercase);
-    let (mut found, mut unknown) = (false, false);
-    for (_, table) in relations.iter().filter(|(label, _)| qualifier.as_ref().is_none_or(|q| q == label)) {
-        let Some(view) = table.as_deref().and_then(|t| env.database().schema_view(&name_key(t))) else {
-            unknown = true;
-            continue;
-        };
-        if let Some(f) = view.schema().fields.iter().find(|f| !f.is_deleted && f.name == name) {
-            if fraction(&f.db_type) {
-                return Some(true);
-            }
-            found = true;
-        }
-    }
-    if found {
-        Some(false)
-    } else if unknown {
-        None
-    } else {
-        column_type(column, env).map(|t| fraction(&t))
-    }
-}
-
-/// Whether the value of `tokens` may be a number that is not whole, by what it
-/// is computed from. `unknown`: a column no table is known of counts as one
-/// ([`cut`] leaves a value of another type as it is).
-fn may_be_fraction(tokens: &[Token], relations: &Relations, unknown: bool, env: &dyn Env) -> bool {
-    const WORDS: &[&str] = &[
-        "CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "NOT", "NULL", "IS", "IN", "BETWEEN", "LIKE", "ESCAPE", "AS",
-        "DISTINCT", "EXISTS", "DEFAULT", "SELECT", "TOP", "ALL", "ANY", "SOME", "BY", "ASC", "DESC", "COLLATE", "PARTITION",
-        "CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER",
-    ];
-    let mut i = 0;
-    while i < tokens.len() {
-        let t = &tokens[i];
-        let close = if tokens.get(i + 1).is_some_and(|p| p.is_op("(")) { matching_paren(tokens, i + 1) } else { None };
-        match (&t.tok, close) {
-            (Tok::Num(n), _) if n.contains(['.', 'e', 'E']) => return true,
-            (Tok::UserVar(name), _) if declared_fraction(name, env) => return true,
-            (Tok::Word(word), Some(close)) => match word.to_ascii_uppercase().as_str() {
-                // A whole number, text or a time, whatever it is made of.
-                "COUNT" | "COUNT_BIG" | "LEN" | "DATALENGTH" | "CHARINDEX" | "PATINDEX" | "ASCII" | "UNICODE" | "DATEDIFF"
-                | "DATEDIFF_BIG" | "DATEPART" | "DATENAME" | "DATEADD" | "YEAR" | "MONTH" | "DAY" | "ROW_NUMBER" | "RANK"
-                | "DENSE_RANK" | "NTILE" | "OVER" | "OBJECT_ID" | "SCOPE_IDENTITY" | "IDENT_CURRENT" | "LEFT" | "RIGHT"
-                | "SUBSTRING" | "REPLACE" | "LTRIM" | "RTRIM" | "TRIM" | "UPPER" | "LOWER" | "CONCAT" | "STUFF" => i = close,
-                "RAND" | "SQRT" | "EXP" | "LOG" | "LOG10" | "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATN2" => return true,
-                call @ ("CAST" | "TRY_CAST" | "CONVERT" | "TRY_CONVERT") => {
-                    let inner = &tokens[i + 2..close];
-                    let ty = if call.ends_with("CAST") {
-                        find_top(inner, 0, &["AS"]).map(|at| inner[at + 1..].to_vec())
-                    } else {
-                        split_commas(inner).into_iter().next()
-                    };
-                    if ty.and_then(|ty| number_type(&ty)).is_some_and(|(_, oid)| matches!(oid, 1700 | 700 | 701)) {
-                        return true;
-                    }
-                    i = close;
-                }
-                _ => {}
-            },
-            (Tok::Word(_) | Tok::Quoted(_), None) => {
-                let start = i;
-                while tokens.get(i + 1).is_some_and(|d| d.is_op(".")) && tokens.get(i + 2).is_some_and(|c| c.ident().is_some()) {
-                    i += 2;
-                }
-                let word = start == i && (is_clause_word(t) || WORDS.iter().any(|w| t.is_word(w)));
-                if !word && column_has_fractions(&tokens[start..=i], relations, env).unwrap_or(unknown) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
+/// `value`, its columns read of `level`, as a whole-number column takes it.
+fn whole_value(value: Vec<Token>, level: Option<&Rc<whole::Level>>, env: &dyn Env) -> Vec<Token> {
+    let sort = whole::sort_of(&value, level, env);
+    whole::cut(value, sort)
 }
 
 /// Whether each of the `count` columns an INSERT into `table` writes, those
@@ -1030,7 +934,7 @@ fn whole_columns(table: &str, named: &[String], count: usize, env: &dyn Env) -> 
 }
 
 /// The rows of an INSERT's VALUES, each value a whole-number column takes cut
-/// to one ([`cut`]).
+/// to one ([`whole::cut`]).
 fn cut_rows(rows: Vec<Token>, table: &str, named: &[String], env: &dyn Env) -> Vec<Token> {
     let mut whole: Option<(usize, Vec<bool>)> = None;
     let mut out = Vec::with_capacity(rows.len());
@@ -1052,8 +956,7 @@ fn cut_rows(rows: Vec<Token>, table: &str, named: &[String], env: &dyn Env) -> V
             if k > 0 {
                 out.push(Token::op(","));
             }
-            let fraction = whole.get(k) == Some(&true) && may_be_fraction(&value, &[], true, env);
-            out.extend(if fraction { cut(value) } else { value });
+            out.extend(if whole.get(k) == Some(&true) { whole_value(value, None, env) } else { value });
         }
         out.push(row[row.len() - 1].clone());
     }
@@ -1061,19 +964,21 @@ fn cut_rows(rows: Vec<Token>, table: &str, named: &[String], env: &dyn Env) -> V
 }
 
 /// The query of an INSERT … SELECT, each value a whole-number column takes cut
-/// to one ([`cut`]): in its list, or over its rows where the list's values
+/// to one ([`whole::cut`]): in its list, or over its rows where the list's values
 /// decide which rows there are (DISTINCT, GROUP BY, UNION).
 ///
 /// As it is with a `*`, and where such rows are read with a subquery, which
 /// the engine may answer otherwise inside a derived table.
-fn cut_selected(select: Vec<Token>, table: &str, named: &[String], env: &dyn Env) -> Vec<Token> {
+fn cut_selected(select: Vec<Token>, table: &str, named: &[String], cx: &Cx) -> Vec<Token> {
     if select.len() > 2 && select[0].is_op("(") && matching_paren(&select, 0) == Some(select.len() - 1) {
-        return wrap(cut_selected(select[1..select.len() - 1].to_vec(), table, named, env));
+        return wrap(cut_selected(select[1..select.len() - 1].to_vec(), table, named, cx));
     }
     let Some(at) = find_top(&select, 0, &["SELECT"]).filter(|at| *at == 0 || kw(&select, 0, "WITH")) else { return select };
     let mut by_rows = find_top(&select, at, &["GROUP"]).is_some();
     let mut first: Option<(usize, usize)> = None;
-    let mut cuts: Vec<bool> = Vec::new();
+    let mut cuts: Vec<whole::Sort> = Vec::new();
+    let behind = (at > 0).then(|| whole::Level::of_query(&select, cx.level.as_ref()));
+    let around = behind.as_ref().or(cx.level.as_ref());
     let mut from = at;
     loop {
         if !kw(&select, from, "SELECT") {
@@ -1097,11 +1002,13 @@ fn cut_selected(select: Vec<Token>, table: &str, named: &[String], env: &dyn Env
         if items.iter().any(|item| item.last().is_none_or(|t| t.is_op("*"))) {
             return select;
         }
-        let whole = whole_columns(table, named, items.len(), env);
-        let relations = from_relations(&select, end);
-        cuts.resize(cuts.len().max(items.len()), false);
+        let whole = whole_columns(table, named, items.len(), cx.env);
+        let level = whole::Level::of_from(&select, end, Vec::new(), around);
+        cuts.resize(cuts.len().max(items.len()), whole::Sort::Null);
         for (k, item) in items.iter().enumerate() {
-            cuts[k] |= whole.get(k) == Some(&true) && may_be_fraction(&item_alias(item).0, &relations, true, env);
+            if whole.get(k) == Some(&true) {
+                cuts[k] = cuts[k].with(whole::sort_of(&item_alias(item).0, Some(&level), cx.env));
+            }
         }
         first.get_or_insert((i, end));
         match find_top(&select, end, &["UNION", "EXCEPT", "INTERSECT"]) {
@@ -1112,19 +1019,19 @@ fn cut_selected(select: Vec<Token>, table: &str, named: &[String], env: &dyn Env
             None => break,
         }
     }
-    let Some((i, end)) = first.filter(|_| cuts.contains(&true)) else { return select };
+    let Some((i, end)) = first.filter(|_| cuts.iter().any(|c| c.cuts())) else { return select };
     if !by_rows {
         let mut out = select[..i].to_vec();
         for (k, item) in split_commas(&select[i..end]).into_iter().enumerate() {
             if k > 0 {
                 out.push(Token::op(","));
             }
-            if !cuts[k] {
+            if !cuts[k].cuts() {
                 out.extend(item);
                 continue;
             }
             let (value, alias) = item_alias(&item);
-            out.extend(cut(value));
+            out.extend(whole::cut(value, cuts[k]));
             if let Some(alias) = alias {
                 out.extend([Token::word("AS"), Token::new(Tok::Quoted(alias))]);
             }
@@ -1140,12 +1047,12 @@ fn cut_selected(select: Vec<Token>, table: &str, named: &[String], env: &dyn Env
     let mut out = select[..at].to_vec();
     out.push(Token::word("SELECT"));
     let mut names = Vec::new();
-    for (k, cuts) in cuts.iter().enumerate() {
+    for (k, sort) in cuts.iter().enumerate() {
         if k > 0 {
             out.push(Token::op(","));
             names.push(Token::op(","));
         }
-        out.extend(if *cuts { cut(vec![column(k)]) } else { vec![column(k)] });
+        out.extend(whole::cut(vec![column(k)], *sort));
         names.push(column(k));
     }
     out.push(Token::word("FROM"));
@@ -1233,7 +1140,7 @@ fn reads_an_int(function: &str, place: usize) -> bool {
 /// as an `int` cut to one: the engine's functions round it, or take no other
 /// number. `None` when there is none.
 fn int_arguments(function: &str, inner: &[Token], cx: &Cx) -> Option<Vec<Token>> {
-    let wide = |a: &[Token]| may_be_fraction(a, &cx.relations, false, cx.env);
+    let wide = |a: &[Token]| whole::sort_of(a, cx.level.as_ref(), cx.env).has_fractions();
     let args = split_commas(inner);
     if !args.iter().enumerate().any(|(k, a)| reads_an_int(function, k) && wide(a)) {
         return None;
@@ -1247,7 +1154,7 @@ fn int_arguments(function: &str, inner: &[Token], cx: &Cx) -> Option<Vec<Token>>
             out.extend(a);
             continue;
         }
-        // Still to be rewritten, which cuts the value (`cut`).
+        // Still to be rewritten, which cuts the value (`whole::cut`).
         out.extend([Token::word("CAST"), Token::op("(")]);
         out.extend(a);
         out.extend([Token::word("AS"), Token::word("int"), Token::op(")")]);
@@ -1418,6 +1325,8 @@ pub(crate) struct Cx<'a> {
     /// (`ISNULL(@f, '') = ''`).
     in_call: bool,
     type_read: bool,
+    /// What the columns of the query being rewritten are read of.
+    level: Option<Rc<whole::Level>>,
 }
 
 impl<'a> Cx<'a> {
@@ -1440,6 +1349,7 @@ impl<'a> Cx<'a> {
             relations: Vec::new(),
             in_call: false,
             type_read: false,
+            level: None,
         }
     }
 
@@ -3526,20 +3436,27 @@ fn binary_to_text(value: &str, target_type: &[Token], style: Option<u32>, target
 /// `TRY_CAST(v AS t)` / `TRY_CONVERT(t, v)`: NULL where the cast would
 /// fail. Guarded by whether `v`'s text reads as a `t`
 /// (`pg_input_is_valid`), so a value converted from another type is judged
-/// by its text (a number cut before it is, [`cut`]).
-fn try_cast(value: &[Token], target: &str) -> Vec<Token> {
-    let v = render_text(value);
-    vec![Token::raw(format!(
-        "CASE WHEN pg_input_is_valid(CAST(({v}) AS text), {}) THEN CAST(({v}) AS {target}) END",
-        sql_str(target)
-    ))]
+/// by its text. One to a whole-number type is cut first, as `sort` says
+/// ([`whole::cut`]); of an unknown type it may be a text that is no number.
+fn try_cast(value: Vec<Token>, target: &str, sort: whole::Sort) -> Vec<Token> {
+    let written = render_text(&value);
+    let cut = render_text(&whole::cut(value, sort));
+    let cast = format!("CASE WHEN pg_input_is_valid(CAST(({cut}) AS text), {}) THEN CAST(({cut}) AS {target}) END", sql_str(target));
+    vec![Token::raw(if sort == whole::Sort::Unknown {
+        format!("CASE WHEN pg_input_is_valid(replace(replace(CAST(({written}) AS text), 'true', '1'), 'false', '0'), 'numeric') THEN {cast} END")
+    } else {
+        cast
+    })]
 }
 
-/// `value`, translated of `written`, as a cast to `target` takes it: cut where
-/// that is a whole-number type ([`cut`]).
-fn cut_for_cast(written: &[Token], value: Vec<Token>, target: &str, cx: &Cx) -> Vec<Token> {
-    let whole = matches!(target, "utinyint" | "smallint" | "integer" | "bigint");
-    if whole && may_be_fraction(written, &cx.relations, !cx.relations.is_empty(), cx.env) { cut(value) } else { value }
+/// What `written`, cast to `target`, is as far as the cast has to cut it: a
+/// value of another type than the whole-number ones is not.
+fn cast_sort(written: &[Token], target: &str, cx: &Cx) -> whole::Sort {
+    if matches!(target, "utinyint" | "smallint" | "integer" | "bigint") {
+        whole::sort_of(written, cx.level.as_ref(), cx.env)
+    } else {
+        whole::Sort::Other
+    }
 }
 
 fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<Token>>, TsqlError> {
@@ -4128,11 +4045,13 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             let form = byte_form(&inner[..at], cx);
             let value = rewrite_expr(inner[..at].to_vec(), cx)?;
             let target = map_type(&cast_type(&inner[at + 1..]))?;
-            let value = cut_for_cast(&inner[..at], value, &target, cx);
-            if upper == "CAST" && let Some(sql) = binary_cast(&value, form, &inner[at + 1..], None, &target) {
+            let sort = cast_sort(&inner[..at], &target, cx);
+            if upper == "TRY_CAST" {
+                return Ok(Some(try_cast(value, &target, sort)));
+            }
+            let value = whole::cut(value, sort);
+            if let Some(sql) = binary_cast(&value, form, &inner[at + 1..], None, &target) {
                 vec![Token::raw(sql)]
-            } else if upper == "TRY_CAST" {
-                try_cast(&value, &target)
             } else {
                 let mut out = vec![Token::raw("CAST"), Token::op("(")];
                 out[1].space = false;
@@ -4151,7 +4070,9 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             }
             let target = map_type(&cast_type(&r[0]))?;
             let form = byte_form(&r[1], cx);
-            let value = cut_for_cast(&r[1], rewrite_expr(r[1].clone(), cx)?, &target, cx);
+            let written = rewrite_expr(r[1].clone(), cx)?;
+            let sort = cast_sort(&r[1], &target, cx);
+            let value = whole::cut(written.clone(), sort);
             let style = r.get(2).and_then(|s| render_text(s).parse::<u32>().ok());
             if upper == "CONVERT" && let Some(sql) = binary_cast(&value, form, &r[0], style, &target) {
                 return Ok(Some(vec![Token::raw(sql)]));
@@ -4179,7 +4100,7 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 ts.push(Token::raw("::timestamp"));
                 call("to_char", vec![ts, vec![literal_str(p)]])
             } else if upper == "TRY_CONVERT" {
-                try_cast(&value, &target)
+                try_cast(written, &target, sort)
             } else {
                 let mut out = vec![Token::raw("CAST"), Token::op("(")];
                 out[1].space = false;
@@ -6200,12 +6121,15 @@ fn rewrite_select(
     crate::core::cancel::text_read(tokens.len() * 8);
     // A query has its own select list, wherever it sits.
     let outer = std::mem::replace(&mut cx.past_select_list, false);
+    let level = whole::Level::of_query(&tokens, cx.level.as_ref());
+    let outer_level = cx.level.replace(level);
     let r = match find_top(&tokens, 1, &["FOR"]) {
         Some(f) if kw(&tokens, f + 1, "JSON") => for_json(tokens, f, cx, name_items),
         Some(f) if kw(&tokens, f + 1, "XML") => for_xml(tokens, f, cx, name_items),
         _ => rewrite_select_inner(sql, tokens, cx, name_items),
     };
     cx.past_select_list = outer;
+    cx.level = outer_level;
     r
 }
 
@@ -6952,6 +6876,7 @@ fn rewrite_select_inner(
                     direction.push(body.pop().unwrap());
                 }
                 let mut probe = Cx::new(cx.env);
+                probe.level = cx.level.clone();
                 let as_listed = blanks_as_numbers(body.clone(), &probe);
                 probe.type_read = !as_listed.iter().any(blank);
                 let text = render_text(&rewrite_expr(as_listed, &mut probe)?);
@@ -8854,7 +8779,7 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
             let mut known = Vec::new();
             for (k, v) in split_commas(&row[1..row.len() - 1]).into_iter().enumerate() {
                 known.push(known_text(&v, cx.env));
-                vals.push(render_text(&stored_value(v, whole.get(k) == Some(&true), &[], cx)?));
+                vals.push(render_text(&stored_value(v, whole.get(k) == Some(&true), cx)?));
             }
             rows.push(vals);
             texts.push(known);
@@ -8918,7 +8843,7 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
         if let Some((c, _)) = hit {
             return Err(tick_refused(c, "INSERT … SELECT"));
         }
-        let select = cut_selected(tokens[j..].to_vec(), &table, &explicit_columns, cx.env);
+        let select = cut_selected(tokens[j..].to_vec(), &table, &explicit_columns, cx);
         out.extend(rewrite_select(sql, select, cx, false)?);
     }
     let database = cx.env.database().clone();
@@ -9250,6 +9175,8 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         tick_relations.push((target_name.clone(), Some(target_name.clone())));
     }
     let scope = tick_scope(&tick_relations, cx);
+    let written = vec![(target_name.clone(), target_name.clone())];
+    cx.level = Some(whole::Level::of_from(&tokens, from_at.unwrap_or(tokens.len()), written, cx.level.as_ref()));
     // `UPDATE a SET … FROM t a JOIN b ON …`: the target is an alias.
     let mut table = target_name.clone();
     let mut alias: Option<String> = None;
@@ -9346,7 +9273,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         if part[eq].is_op("+=") || part[eq].is_op("-=") {
             // Another relation may have a column of that name.
             let own = alias.as_ref().unwrap_or(&table);
-            let fraction = whole && may_be_fraction(&value, &tick_relations, true, cx.env);
+            let sort = if whole { whole::sort_of(&value, cx.level.as_ref(), cx.env) } else { whole::Sort::Whole };
             let mut sum = vec![Token::raw(if from_items.is_empty() {
                 ident_sql(name)
             } else {
@@ -9354,9 +9281,9 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
             })];
             sum.push(Token::op(if part[eq].is_op("+=") { "+" } else { "-" }));
             sum.extend(wrap(rewrite_expr(value, cx)?));
-            out.extend(if fraction { cut(sum) } else { sum });
+            out.extend(whole::cut(sum, sort));
         } else {
-            out.extend(stored_value(value, whole, &tick_relations, cx)?);
+            out.extend(stored_value(value, whole, cx)?);
         }
     }
     if top.is_some() && !from_items.is_empty() {
@@ -9442,10 +9369,13 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         .filter(|t| t.ident().is_some() && !is_clause_word(t) && !t.is_word("OUTPUT"))
         .and_then(|t| t.ident())
         .map(str::to_lowercase);
+    let mut written = vec![(target.clone(), target.clone())];
     if let Some(a) = own_alias {
-        tick_relations.push((a, Some(target.clone())));
+        tick_relations.push((a.clone(), Some(target.clone())));
+        written = vec![(a, target.clone())];
     }
     let scope = tick_scope(&tick_relations, cx);
+    cx.level = Some(whole::Level::of_from(&tokens, from_at.unwrap_or(tokens.len()), written, cx.level.as_ref()));
     let mut table = target.clone();
     let mut alias: Option<String> = None;
     let mut using: Vec<Vec<Token>> = Vec::new();
@@ -11187,7 +11117,7 @@ fn rewrite_merge_insert(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         for (k, &p) in picks.iter().enumerate() {
             let v = row.get(p).cloned().ok_or_else(merge_refused)?;
             known.push(known_text(&v, cx.env));
-            vals.push(render_text(&stored_value(v, whole.get(k) == Some(&true), &[], cx)?));
+            vals.push(render_text(&stored_value(v, whole.get(k) == Some(&true), cx)?));
         }
         value_rows.push(vals);
         value_texts.push(known);
@@ -11459,6 +11389,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             };
             let makes = kind == Kind::Query && main.is_some_and(|m| find_top(&tokens, m + 1, &["INTO"]).is_some());
             let tokens = if makes { typed_parameters(tokens, cx.env, false)? } else { tokens };
+            cx.level = Some(whole::Level::of_query(&tokens, None));
             Ok(Forward {
                 statements: vec![render_text(&rewrite_expr(tokens, cx)?)],
                 kind,
@@ -11938,11 +11869,11 @@ mod tests {
             ("SELECT CASE WHEN a = @f THEN @f ELSE 0 END FROM t", "SELECT CASE WHEN a = 5 THEN '5'::float8 ELSE 0 END FROM t"),
             ("SELECT TOP (@big) a FROM t", "SELECT a FROM t LIMIT 5000000"),
             ("SELECT a FROM t ORDER BY a OFFSET (@big - 1) ROWS", "SELECT a FROM t ORDER BY a NULLS FIRST OFFSET (5000000 - 1)"),
-            ("SELECT LEFT(a, @f) FROM t", "SELECT left(a, CAST(__rdb_cut('5'::float8) AS integer)) FROM t"),
-            ("SELECT LEFT(a, @n / 2) FROM t", "SELECT left(a, CAST(__rdb_cut(5::numeric / 2) AS integer)) FROM t"),
+            ("SELECT LEFT(a, @f) FROM t", "SELECT left(a, CAST(trunc('5'::float8) AS integer)) FROM t"),
+            ("SELECT LEFT(a, @n / 2) FROM t", "SELECT left(a, CAST(trunc(5::numeric / 2) AS integer)) FROM t"),
             ("SELECT LEFT(a, @i / 2) FROM t", "SELECT LEFT(a, 5 / 2) FROM t"),
-            ("SELECT CAST(@n / 2 AS int)", "SELECT CAST(__rdb_cut(5::numeric / 2) AS integer)"),
-            ("SELECT CONVERT(bigint, 2.7)", "SELECT CAST(__rdb_cut(2.7) AS bigint)"),
+            ("SELECT CAST(@n / 2 AS int)", "SELECT CAST(trunc(5::numeric / 2) AS integer)"),
+            ("SELECT CONVERT(bigint, 2.7)", "SELECT CAST(trunc(2.7) AS bigint)"),
             ("SELECT CAST(@i / 2 AS int)", "SELECT CAST(5 / 2 AS integer)"),
             ("SELECT CAST(@f AS varchar(9))", "SELECT CAST('5'::float8 AS varchar(9))"),
             ("SELECT NTILE(@big) OVER (ORDER BY a) FROM t", "SELECT NTILE(5000000) OVER (ORDER BY a NULLS FIRST) FROM t"),
@@ -11972,20 +11903,82 @@ mod tests {
         let e = env_with_tables();
         let got = |sql: &str| squashed(&tr(&e, sql));
         for (sql, want) in [
-            ("UPDATE d SET v = @n / 2", "updatedsetv=__rdb_cut(5::numeric/2)"),
-            ("UPDATE d SET v += @f / 2", "updatedsetv=__rdb_cut(v+('5'::float8/2))"),
+            ("UPDATE d SET v = @n / 2", "updatedsetv=trunc(5::numeric/2)"),
+            ("UPDATE d SET v += @f / 2", "updatedsetv=trunc(v+('5'::float8/2))"),
             ("UPDATE d SET v = @i / 2, email = @n / 2", "updatedsetv=5/2,email=5::numeric/2"),
             ("UPDATE d SET v = v + 1", "updatedsetv=v+1"),
-            ("INSERT INTO heap VALUES (@i, 5), (1, @n / 2)", "insertintoheapvalues(5,5),(1,__rdb_cut(5::numeric/2))"),
-            ("INSERT INTO heap (v, id) VALUES (2.7, DEFAULT)", "insertintoheap(v,id)values(__rdb_cut(2.7),default)"),
-            ("INSERT INTO heap SELECT id, @n / 2 FROM d", "insertintoheapselectid,__rdb_cut(5::numeric/2)fromd"),
+            ("INSERT INTO heap VALUES (@i, 5), (1, @n / 2)", "insertintoheapvalues(5,5),(1,trunc(5::numeric/2))"),
+            ("INSERT INTO heap (v, id) VALUES (2.7, DEFAULT)", "insertintoheap(v,id)values(trunc(2.7),default)"),
+            ("INSERT INTO heap SELECT id, @n / 2 FROM d", "insertintoheapselectid,trunc(5::numeric/2)fromd"),
             ("INSERT INTO heap SELECT id, v FROM d", "insertintoheapselectid,vfromd"),
             (
                 "INSERT INTO heap SELECT DISTINCT id, @n / 2 FROM d",
-                "insertintoheapselectrdb_v0,__rdb_cut(rdb_v1)from(selectdistinctid,5::numeric/2fromd)asrdb_rows(rdb_v0,rdb_v1)",
+                "insertintoheapselectrdb_v0,trunc(rdb_v1)from(selectdistinctid,5::numeric/2fromd)asrdb_rows(rdb_v0,rdb_v1)",
             ),
         ] {
             assert_eq!(got(sql), want, "{sql}");
+        }
+    }
+
+    /// What a value is gets read through what it is a column of; where that
+    /// is not known, the cut goes through the value's text. Mutations: a
+    /// table's column read for a CTE's or a derived table's of that name;
+    /// `trunc` of a bigint, whose digits past 2^53 it loses.
+    #[test]
+    fn a_cut_follows_a_column_to_its_query() {
+        let e = env_with_tables();
+        let got = |sql: &str| squashed(&tr(&e, sql));
+        let through_text = |v: &str| format!("trunc(cast(replace(replace(cast(({v})astext),'true','1'),'false','0')asnumeric))");
+        let cast = |v: &str| format!("cast({v}asinteger)");
+        for (sql, want) in [
+            // Known whole, or a text: bare.
+            ("SELECT CAST(v AS int) FROM d", cast("v")),
+            ("SELECT CAST(email AS int) FROM d", cast("email")),
+            ("SELECT CAST(q.v AS int) FROM (SELECT v FROM d) q", cast("q.v")),
+            ("SELECT CAST(q.v AS int) FROM (SELECT * FROM d) q", cast("q.v")),
+            ("SELECT CAST(x AS int) FROM (VALUES (1), (2)) q(x)", cast("x")),
+            ("SELECT CAST(COUNT(*) AS int) FROM d", "::integer".to_string()),
+            ("SELECT CAST(CASE WHEN v > 2.5 THEN 1 ELSE 0 END AS int) FROM d", cast("casewhenv>2.5then1else0end")),
+            // Known to have a fraction.
+            ("SELECT CAST(q.v AS int) FROM (SELECT v / 2.0 AS v FROM d) q", cast("trunc(q.v)")),
+            ("SELECT CAST(q.v AS int) FROM (SELECT v FROM d UNION ALL SELECT 2.5) q", cast("trunc(q.v)")),
+            ("SELECT CAST(x AS int) FROM (VALUES (1), (2.5)) q(x)", cast("trunc(x)")),
+            ("WITH d AS (SELECT 2.5 AS v) SELECT CAST(v AS int) FROM d", cast("trunc(v)")),
+            ("WITH a (v) AS (SELECT 2.5), b AS (SELECT * FROM a) SELECT CAST(b.v AS int) FROM b", cast("trunc(b.v)")),
+            ("SELECT id FROM d WHERE CAST(v * 1.5 AS int) = 3", cast("trunc(v*1.5)")),
+            ("SELECT CAST((SELECT v FROM (SELECT 2.5 AS v) q) AS int) FROM d", "castastrunc".to_string()),
+            // Not known: a view's, a table's that is not there.
+            ("SELECT CAST(s.x AS int) FROM some_view s", cast(&through_text("s.x"))),
+            ("SELECT CAST(AVG(v + 1) AS int) FROM d", cast(&through_text("avg(v+1)"))),
+            // A NULL parameter has no type.
+            ("UPDATE d SET v = @nul / 2", format!("setv={}", through_text("null::float8/2"))),
+            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},1from", through_text("s.x"))),
+        ] {
+            let got = got(sql);
+            // A subquery's text is its own matter: only that it is cut.
+            if want == "castastrunc" {
+                assert!(got.contains("cast(trunc(") && got.ends_with("asinteger)fromd"), "{sql}: {got}");
+            } else {
+                assert!(got.contains(&want), "{sql}: {got} has no {want}");
+            }
+            assert!(!got.contains("__rdb_"), "{sql}: {got}");
+        }
+        // A text that is no number is NULL, not an error.
+        let tried = got("SELECT TRY_CAST(s.x AS int) FROM some_view s");
+        assert!(tried.contains("casewhenpg_input_is_valid(replace(") && tried.contains("'numeric')thencasewhen"), "{tried}");
+        assert!(!got("SELECT TRY_CAST(email AS int) FROM d").contains("trunc"));
+    }
+
+    /// A definition is kept, dumped and read by older releases.
+    #[test]
+    fn a_stored_definition_cuts_with_public_functions() {
+        let e = env_with_tables();
+        for sql in [
+            "CREATE VIEW w AS SELECT CAST(v / 2.0 AS int) AS half, CAST(s.x AS int) AS x FROM d, some_view s",
+            "CREATE TABLE made (a INT DEFAULT (CAST(2.7 AS int)), b DECIMAL(9, 2), CHECK (CAST(b AS int) > 1))",
+        ] {
+            let got = tr(&e, sql);
+            assert!(got.contains("trunc(") && !got.contains("__rdb_cut"), "{sql}: {got}");
         }
     }
 
@@ -12376,12 +12369,12 @@ mod tests {
         let e = env_with_tables();
         let got = |sql: &str| squashed(&tr(&e, &format!("WITH n AS (SELECT 1 AS i) {sql}")));
         for (sql, end) in [
-            ("INSERT d (id) SELECT i FROM n OPTION (MAXDOP 1)", "insertintod(id)select__rdb_cut(i)fromn"),
+            ("INSERT d (id) SELECT i FROM n OPTION (MAXDOP 1)", "insertintod(id)selectifromn"),
             (
                 "UPDATE a SET a.v = n.i FROM d a JOIN n ON a.id = n.i WHERE n.i > 0",
-                "updatedasasetv=__rdb_cut(n.i)fromnwhere(a.id=n.i)and(n.i>0)",
+                "updatedasasetv=n.ifromnwhere(a.id=n.i)and(n.i>0)",
             ),
-            ("UPDATE d SET v += n.i FROM n JOIN d ON d.id = n.i", "updatedsetv=__rdb_cut(d.v+(n.i))fromnwhere(d.id=n.i)"),
+            ("UPDATE d SET v += n.i FROM n JOIN d ON d.id = n.i", "updatedsetv=d.v+(n.i)fromnwhere(d.id=n.i)"),
             ("DELETE a FROM d a JOIN n ON a.id = n.i", "deletefromdasausingnwhere(a.id=n.i)"),
             (
                 "DELETE a FROM d a LEFT JOIN n ON a.id = n.i WHERE n.i IS NULL",
@@ -12413,7 +12406,7 @@ mod tests {
         assert_eq!(refusal(&e, "UPDATE d SET v = 1 FROM (d JOIN two ON d.id = two.a) AS x"), 102);
         // A CTE's name is not the table's.
         let sql = squashed(&tr(&e, "WITH d AS (SELECT 7 AS id) INSERT INTO heap (id) SELECT id FROM d"));
-        assert!(sql.starts_with("withd__withas(") && sql.ends_with("select__rdb_cut(id)fromd__withasd"), "{sql}");
+        assert!(sql.starts_with("withd__withas(") && sql.ends_with("selectidfromd__withasd"), "{sql}");
         for (sql, number) in [
             ("INSERT INTO n SELECT 1", 40000),
             ("INSERT INTO d EXEC p", 156),
@@ -12436,7 +12429,7 @@ mod tests {
         assert!(sql.contains("rdb_row_key1") && !sql.contains("d.email") && !sql.contains("d.v"), "{sql}");
         // Renamed and computed columns, read as the CTE has them.
         let sql = got("WITH c (k, old, new) AS (SELECT id, v, v + 1 FROM d) UPDATE c SET old = new WHERE k = 2");
-        assert!(sql.contains("updatedasrdb_targetsetv=__rdb_cut(rdb_rows.rdb_value1)fromrdb_rowswhere(rdb_target.id=rdb_rows.rdb_key1)"), "{sql}");
+        assert!(sql.contains("updatedasrdb_targetsetv=rdb_rows.rdb_value1fromrdb_rowswhere(rdb_target.id=rdb_rows.rdb_key1)"), "{sql}");
         // What reads no column is assigned as it stands.
         assert!(got("WITH c AS (SELECT * FROM d) UPDATE c SET v = NULL").contains("setv=nullfromrdb_rows"));
         // A key of two columns; one CTE over another.

@@ -40,13 +40,13 @@ fn names(t: &Token, name: &str) -> bool {
 
 /// Where a statement's CTEs stand (name, column list's parentheses, query's
 /// parentheses), and the statement behind them.
-struct Spans {
+pub(super) struct Spans {
     recursive: bool,
-    definitions: Vec<(usize, Option<(usize, usize)>, (usize, usize))>,
-    main: usize,
+    pub(super) definitions: Vec<(usize, Option<(usize, usize)>, (usize, usize))>,
+    pub(super) main: usize,
 }
 
-fn spans(tokens: &[Token]) -> Option<Spans> {
+pub(super) fn spans(tokens: &[Token]) -> Option<Spans> {
     if !kw(tokens, 0, "WITH") {
         return None;
     }
@@ -909,7 +909,9 @@ pub(super) fn rewrite(sql: &str, tokens: &[Token], cx: &mut Cx) -> Result<Forwar
         let write = Write::read(&with.main)?;
         write_table(&mut with, at, write, cx.env)?;
     }
-    let before = render_text(&rewrite_expr(with.tokens(), cx)?);
+    let ctes = with.tokens();
+    cx.level = Some(whole::Level::of_query(&ctes, None));
+    let before = render_text(&rewrite_expr(ctes, cx)?);
     // What a CTE computes is no column of the answer, nor its locks the
     // statement's.
     cx.tick_outputs.clear();
