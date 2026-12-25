@@ -284,7 +284,7 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
 
 /// Whether `stmt` is an `UPDATE` or `DELETE` of a partitioned table that
 /// reads a relation besides the rows it writes (a subquery's, a `FROM` or
-/// `USING` table, the parent again), or a `WITH` with such a write beside
+/// `USING` table, the parent again, a function's), or a `WITH` with such a write beside
 /// its others: run a partition at a time, all of it
 /// has to read as of one moment, before any partition was written.
 pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
@@ -301,7 +301,22 @@ pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &s
         return true;
     }
     let refs = lock_set::relation_references(stmt);
-    (starts("UPDATE") || starts("DELETE")) && refs.len() > 1 && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
+    (starts("UPDATE") || starts("DELETE"))
+        && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
+        && (refs.len() > 1 || calls_one_that_reads(database, stmt).await)
+}
+
+/// Whether `stmt` calls a function that reads a table as of the statement's
+/// start: one that is not `VOLATILE`.
+async fn calls_one_that_reads(database: &Arc<Database>, stmt: &str) -> bool {
+    use crate::core::rql::functions;
+    for name in functions::called_routines(database, stmt) {
+        let loaded = Box::pin(functions::load(database, Some(&name), None)).await.unwrap_or_default();
+        if loaded.iter().any(|r| r.volatility != 'v' && crate::core::sql_scan::contains_ignore_ascii_case(&r.body, b"from")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Takes `mode` on `name`, a parent, for the statement, as every statement
