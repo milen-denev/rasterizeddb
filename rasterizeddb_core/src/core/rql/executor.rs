@@ -978,6 +978,32 @@ fn compared_at(sql: &str, start: usize, end: usize, listed: bool) -> bool {
         || before.ends_with(['=', '<', '>']) && (listed || crate::pg_params::compared_in_a_where(before))
 }
 
+/// `cte::characters_told` of the subquery `query`, whose answer is `rows`, as
+/// two lists. A text of a join, a view or a derived table, whose type that
+/// does not tell, is what the query's text says.
+async fn padded_columns(query: &str, rows: &[crate::core::row::row::Row], database: &Arc<Database>, tx: TxId) -> (Vec<bool>, Vec<bool>) {
+    use crate::core::db_type::DbType;
+    let mut told = crate::core::rql::cte::characters_told(query, database);
+    let width = rows.first().map_or(0, |r| r.columns.len());
+    let is_text = |at: usize| {
+        let value = rows.iter().find_map(|r| r.columns.get(at).filter(|c| c.column_type != DbType::NULL));
+        value.is_some_and(|c| matches!(c.column_type, DbType::STRING | DbType::BPCHAR(_)))
+    };
+    let unsaid = (0..width).any(|at| told.get(at).copied().flatten().is_none() && is_text(at));
+    if unsaid {
+        let types = Box::pin(crate::core::rql::wire_types::all_lengths(database, query, Some(tx))).await;
+        if types.len() == width {
+            use crate::core::rql::wire_types::{BPCHAR, VARCHAR};
+            told.resize(width, None);
+            for (told, ty) in told.iter_mut().zip(types) {
+                *told = told.or(ty.map(|(oid, _)| (matches!(oid, BPCHAR | VARCHAR), oid == BPCHAR)));
+            }
+        }
+    }
+    let told = told.into_iter().map(Option::unwrap_or_default);
+    told.unzip()
+}
+
 /// The value of a subquery whose column is a `character(n)`, as a constant of
 /// that type; `None` for any other. One that is shown has its blanks in it
 /// already (`__rdb_shown`).
@@ -985,6 +1011,7 @@ fn character_scalar<'a>(
     inner: &'a str,
     cell: &'a crate::core::row::row::Column,
     database: &'a Arc<Database>,
+    tx: TxId,
 ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
     Box::pin(async move {
         use crate::core::db_type::DbType;
@@ -995,12 +1022,18 @@ fn character_scalar<'a>(
         }
         let declared = crate::core::rql::cte::declared_item_fields_among(inner, database, &[]).into_iter().next().flatten();
         let written = || crate::core::rql::set_ops::branch_bpchar_widths(inner, database).into_iter().next().flatten();
+        // A column of a derived table, a view or a join, by the text's types.
+        let told = match (&cell.column_type, &declared) {
+            (DbType::STRING, None) => crate::core::rql::wire_types::all_lengths(database, inner, Some(tx)).await.first().copied().flatten(),
+            _ => None,
+        };
         let length = match (&cell.column_type, declared) {
             (DbType::BPCHAR(n), _) => u32::from(*n),
             (_, Some(field)) => match field.text_typmod() {
                 Some(TextTypmod::Bpchar(n)) => n,
                 _ => return None,
             },
+            _ if let Some((crate::core::rql::wire_types::BPCHAR, typmod)) = told => u32::try_from(typmod - 4).unwrap_or(0),
             // An expression: described only where it may be one.
             _ if [&b"char"[..], b"join", b"coalesce", b"case", b"greatest", b"least", b"nullif"]
                 .iter()
@@ -4262,15 +4295,13 @@ pub async fn substitute_in_subqueries(
             let mut spec = spec?;
             crate::core::rql::collation_given::exists_on_keys(&current, &mut spec, database);
             let rows = run_subquery(&spec.inner_sql, database, tx).await?;
-            for (at, padded) in crate::core::rql::cte::character_columns(&spec.inner_sql, database).into_iter().enumerate() {
-                if padded && spec.outer_refs.get(at).is_some_and(|r| reads_varying(&current, clause.start, r, database)) {
+            let (padded, character) = padded_columns(&spec.inner_sql, &rows, database, tx).await;
+            for (at, character) in character.into_iter().enumerate() {
+                if character && spec.outer_refs.get(at).is_some_and(|r| reads_varying(&current, clause.start, r, database)) {
                     spec.outer_refs[at] = format!("rtrim({})", spec.outer_refs[at]);
                 }
             }
-            let exact: Vec<bool> = crate::core::rql::cte::blank_padded_columns(&spec.inner_sql, database)
-                .into_iter()
-                .map(|padded| !padded)
-                .collect();
+            let exact: Vec<bool> = padded.into_iter().map(|padded| !padded).collect();
             let predicate = subquery::multi_exists_predicate(
                 &spec,
                 &rows,
@@ -4360,13 +4391,10 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .unwrap_or(false);
-        let exact = !crate::core::rql::cte::blank_padded_columns(&found.inner_sql, database)
-            .first()
-            .copied()
-            .unwrap_or(false);
+        let (padded, character) = padded_columns(&found.inner_sql, &rows, database, tx).await;
+        let exact = padded.first() != Some(&true);
         let mut found = found;
-        if !exact
-            && crate::core::rql::cte::character_columns(&found.inner_sql, database).first() == Some(&true)
+        if character.first() == Some(&true)
             && reads_varying(&current, found.start, &found.operand, database)
         {
             found.operand = format!("rtrim({})", found.operand);
@@ -4398,10 +4426,7 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .unwrap_or(false);
-        let exact = !crate::core::rql::cte::blank_padded_columns(&found.inner_sql, database)
-            .first()
-            .copied()
-            .unwrap_or(false);
+        let exact = padded_columns(&found.inner_sql, &rows, database, tx).await.0.first() != Some(&true);
         let zoned_item = zoned_scalar(
             &rows,
             crate::core::rql::cte::zoned_timestamp_items(&found.inner_sql, database)
@@ -4547,7 +4572,7 @@ pub async fn substitute_in_subqueries(
                 if matches!(place, subquery::ValuePlace::Inside | subquery::ValuePlace::Element | subquery::ValuePlace::BesideConstant)
                     || place == subquery::ValuePlace::Whole && compared_at(&current, found.start, found.end, listed) =>
             {
-                character_scalar(&found.inner_sql, cell, database).await
+                character_scalar(&found.inner_sql, cell, database, tx).await
             }
             _ => None,
         };
@@ -4785,13 +4810,10 @@ pub async fn substitute_in_subqueries(
         // false for `IN` and true for `NOT IN`, whatever the operand holds.
         if let Some((open, arity)) = subquery::row_in_operand(&current, &found) {
             let documents = crate::core::rql::cte::document_columns(&found.inner_sql, database);
-            let exact: Vec<bool> = crate::core::rql::cte::blank_padded_columns(&found.inner_sql, database)
-                .into_iter()
-                .map(|padded| !padded)
-                .collect();
+            let (padded, character) = padded_columns(&found.inner_sql, &rows, database, tx).await;
+            let exact: Vec<bool> = padded.into_iter().map(|padded| !padded).collect();
             // Each `character varying` of the row beside a `character(n)`, as
             // one alone below.
-            let character = crate::core::rql::cte::character_columns(&found.inner_sql, database);
             let mut trimmed: Vec<(usize, usize)> = Vec::new();
             if let Some(close) = character.contains(&true).then(|| crate::core::sql_scan::matching_close(&current, open)).flatten() {
                 for (i, item) in crate::core::sql_scan::split_top_level(&current[open + 1..close], b',').into_iter().enumerate() {
@@ -4821,10 +4843,8 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .unwrap_or(false);
-        let exact = !crate::core::rql::cte::blank_padded_columns(&found.inner_sql, database)
-            .first()
-            .copied()
-            .unwrap_or(false);
+        let (padded, character) = padded_columns(&found.inner_sql, &rows, database, tx).await;
+        let exact = padded.first() != Some(&true);
         // `real IN (SELECT numeric …)` is `real = ANY (…)`, the scalar
         // operator, which compares in double precision; written as a list of
         // plain numbers it would take the list's common type, real. Its
@@ -4844,8 +4864,7 @@ pub async fn substitute_in_subqueries(
         // its trailing spaces are not part of it. As untyped literals they
         // were compared with it exactly, and `b IN (SELECT k …)` missed 'ab  '.
         // (Those of a `character varying` keep theirs.)
-        let character = !exact && crate::core::rql::cte::character_columns(&found.inner_sql, database).first() == Some(&true);
-        let operand = if character { varying_in_operand(&current, &found, database) } else { None };
+        let operand = if character.first() == Some(&true) { varying_in_operand(&current, &found, database) } else { None };
         current = format!(
             "{}{}{}",
             &current[..start],

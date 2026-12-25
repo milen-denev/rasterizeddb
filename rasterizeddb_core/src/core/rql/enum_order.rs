@@ -2958,11 +2958,12 @@ fn refused(message: Option<String>) -> Read<()> {
     }
 }
 
-/// [`wire_types::no_common`] of a statement that is read.
+/// [`wire_types::no_assignment`] of a statement that is read.
 fn no_assignment(column: &str, to: Option<usize>, from: Option<usize>) -> Read<()> {
     wire_types::no_assignment(column, to, from).map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
 }
 
+/// [`wire_types::no_common`] of one.
 fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usize) -> &'static str) -> Read<()> {
     wire_types::no_common(what, types, place).map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
 }

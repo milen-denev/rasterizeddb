@@ -3613,15 +3613,13 @@ fn declared_types_among(
 /// trailing spaces kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '`
 /// for `'ab'`).
 pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
-    columns_of_characters(query, database, true)
+    characters_told(query, database).into_iter().map(|told| told.is_some_and(|(padded, _)| padded)).collect()
 }
 
-/// Whether each output column of `query`, by position, is a `character(n)`.
-pub(crate) fn character_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
-    columns_of_characters(query, database, false)
-}
-
-fn columns_of_characters(query: &str, database: &Arc<Database>, varying: bool) -> Vec<bool> {
+/// [`blank_padded_columns`], and beside each whether it is a `character(n)`
+/// itself; `None` for a column whose type is not told here (a join's, a
+/// view's, a derived table's).
+pub(crate) fn characters_told(query: &str, database: &Arc<Database>) -> Vec<Option<(bool, bool)>> {
     use crate::core::rql::type_modifier::TextTypmod;
     let Some(list) = select_list_of(query) else {
         return Vec::new();
@@ -3649,15 +3647,12 @@ fn columns_of_characters(query: &str, database: &Arc<Database>, varying: bool) -
         .into_iter()
         .enumerate()
         .map(|(at, f)| match f {
-            Some(f) => {
-                f.db_type == DbType::STRING
-                    && match f.text_typmod() {
-                        Some(TextTypmod::Bpchar(_)) => true,
-                        Some(TextTypmod::Varchar(_)) => varying,
-                        _ => false,
-                    }
-            }
-            None => written.get(at).is_some_and(Option::is_some),
+            Some(f) => Some(match f.text_typmod() {
+                Some(TextTypmod::Bpchar(_)) if f.db_type == DbType::STRING => (true, true),
+                Some(TextTypmod::Varchar(_)) if f.db_type == DbType::STRING => (true, false),
+                _ => (false, false),
+            }),
+            None => written.get(at).copied().flatten().map(|_| (true, true)),
         })
         .collect()
 }
@@ -4649,9 +4644,18 @@ async fn build_table_as(
         .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
     let mut names: Vec<&str> = names.iter().map(|n| &**n).collect();
-    // `5::oid` is `oid`, which the engine names after its own type.
+    // `5::oid` is `oid`, which the engine names after its own type. A column's
+    // own name, and an alias, stand: `SELECT relname AS text`.
+    let items = select_list_of(query).map(|list| crate::core::rql::lexer_ct::split_definitions(without_set_quantifier(list))).unwrap_or_default();
+    let of_a_cast = |index: usize| {
+        items.len() == labels.len() && items.get(index).is_some_and(|item| {
+            let item = item.trim();
+            split_alias(item).1.is_none() && implicit_alias(item).is_none() && bare_column(item).is_none() && !item.ends_with(".*")
+        })
+    };
     for (index, name) in names.iter_mut().enumerate().skip(statement.columns.len()) {
         if matches!(*name, "int8" | "varchar" | "text")
+            && of_a_cast(index)
             && let Some(own) = lengths.get(index).copied().flatten().and_then(|(oid, _)| crate::core::rql::wire_types::cast_name_of(oid))
         {
             *name = own;

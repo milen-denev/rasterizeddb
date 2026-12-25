@@ -164,7 +164,7 @@ This release keeps the databases of different customers on one server further ap
 - **`time[]` beside `interval[]` in a `UNION`, `coalesce` or `CASE` is an `interval[]`**, and an `inet[]` cast to `text[]` keeps each address's length (`10.0.0.1/32`), as in PostgreSQL. A `time` beside a `date` or a timestamp reports `42846`, and `unnest(a)::text` is headed `unnest`.
 - **An enum column takes no `text`, and a `time` no `date`, without a cast** (`42804`), as in PostgreSQL: `UPDATE t SET mood = name`, `INSERT INTO t (moods) VALUES (ARRAY['ok'::text])`, `a time DEFAULT current_date`. Constants in quotes are read as the column's type as before.
 - `ON CONFLICT … DO UPDATE SET j = excluded.b` stores a `jsonb` in a `json` or a text column as `jsonb` writes it.
-- The blanks a `varchar` ends in count for nothing beside a `character(n)` in a row comparison, in `IS [NOT] DISTINCT FROM`, and in a subquery that reads the outer row, as they did in `=` already.
+- The blanks a `varchar` ends in count for nothing beside a `character(n)` in a row comparison, in `IS [NOT] DISTINCT FROM`, and in a subquery that reads the outer row, a join, a view or a derived table, as they did in `=` already.
 - `CREATE TABLE … AS` keeps `regclass`, `regtype` and their kin when they are read from the catalogue (`SELECT oid::regclass FROM pg_class`) or grouped by, and names a column of `5::oid` `oid`; `oid::regclass::oid` works over the catalogue.
 - A view that joins `pg_class` or another catalogue is described without asking for its own columns again (54001 before).
 - A text column cast to `regtype` gives the type's own name: `'int4'` is `integer`.

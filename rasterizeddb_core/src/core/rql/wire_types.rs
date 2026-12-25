@@ -61,8 +61,8 @@ const REGROLE: i32 = 4096;
 const REGCONFIG: i32 = 3734;
 const REGDICTIONARY: i32 = 3769;
 const REGCOLLATION: i32 = 4191;
-const BPCHAR: i32 = 1042;
-const VARCHAR: i32 = 1043;
+pub(crate) const BPCHAR: i32 = 1042;
+pub(crate) const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
 
 /// The array types that matter here, each with its element's.
