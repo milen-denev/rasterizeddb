@@ -163,7 +163,8 @@ pub enum FrameBound {
     Preceding(u64),
     CurrentRow,
     Following(u64),
-    /// `INTERVAL '7 days' PRECEDING`, of a `RANGE` over dates or timestamps.
+    /// `INTERVAL '7 days' PRECEDING`, of a `RANGE` over dates, timestamps,
+    /// times or intervals.
     PrecedingBy(Interval),
     FollowingBy(Interval),
     UnboundedFollowing,
@@ -948,15 +949,25 @@ fn build(
         return Err("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string());
     }
     for bound in [frame.start, frame.end] {
-        // An interval moves a date or a timestamp, a number any other key.
+        // An interval moves a date, a timestamp, a time or another interval, a
+        // number any other key.
         let key = order_by.first().map(|(f, _, _)| f).filter(|_| frame.mode == FrameMode::Range);
-        let dated = key.is_some_and(|f| matches!(f.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP));
+        let dated = key.is_some_and(|f| {
+            matches!(f.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::INTERVAL)
+        });
         if let Some(key) = key.filter(|_| bound.is_number() && dated || bound.is_interval() && !dated) {
             return Err(format!(
                 "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {}",
                 key_type_name(key),
                 if bound.is_interval() { "interval" } else { "integer" }
             ));
+        }
+        // (`1 day -1 hour`: of a time of day the hour alone moves it.)
+        if let FrameBound::PrecedingBy(span) | FrameBound::FollowingBy(span) = bound
+            && span.micros < 0
+            && key.is_some_and(|f| f.db_type == DbType::TIME)
+        {
+            return Err("22013: invalid preceding or following size in window function".to_string());
         }
         if bound.is_interval() && frame.mode != FrameMode::Range {
             let mode = if frame.mode == FrameMode::Rows { "ROWS" } else { "GROUPS" };
@@ -2059,6 +2070,9 @@ enum RangeKey {
     Float(f64),
     /// `true` for a `timestamptz`, whose days are those of the session's zone.
     Time(i64, bool),
+    /// An interval as it sorts, or (`true`) a time of day, which passes no
+    /// midnight: one below the first is below every key.
+    Span(i128, bool),
 }
 
 impl RangeKey {
@@ -2068,13 +2082,17 @@ impl RangeKey {
             RangeKey::Exact(v, s) => RangeKey::Exact(v.saturating_add(delta.saturating_mul(10i128.saturating_pow(s))), s),
             RangeKey::Float(f) => RangeKey::Float(f + delta as f64),
             // (An interval moves these.)
-            RangeKey::Time(..) => self,
+            RangeKey::Time(..) | RangeKey::Span(..) => self,
         }
     }
 
     /// A time moved by `span`, or back by it. Past the last a timestamp can
     /// be, it is past every key.
     fn moved(self, span: Interval, back: bool) -> RangeKey {
+        if let RangeKey::Span(at, of_day) = self {
+            let by = if of_day { i128::from(span.micros) } else { crate::core::pg_types::interval_sort_key(span) };
+            return RangeKey::Span(if back { at - by } else { at + by }, of_day);
+        }
         let RangeKey::Time(us, zoned) = self else { return self };
         let end = if back { i64::MIN } else { i64::MAX };
         let zone = if zoned { crate::core::session_zone::current() } else { Default::default() };
@@ -2088,6 +2106,7 @@ impl RangeKey {
         match (self, other) {
             (RangeKey::Exact(a, _), RangeKey::Exact(b, _)) => a.cmp(b),
             (RangeKey::Time(a, _), RangeKey::Time(b, _)) => a.cmp(b),
+            (RangeKey::Span(a, _), RangeKey::Span(b, _)) => a.cmp(b),
             // NaN is above every number and equal to itself, as it sorts.
             (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
             _ => std::cmp::Ordering::Equal,
@@ -2132,6 +2151,8 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
             let zoned = field.db_type == DbType::DATETIME && !field.without_time_zone;
             RangeKey::Time(i64::from_le_bytes(x.try_into().expect("eight")), zoned)
         }),
+        DbType::TIME => b.get(..8).map(|x| RangeKey::Span(i64::from_be_bytes(x.try_into().expect("eight")).into(), true)),
+        DbType::INTERVAL => crate::core::pg_types::decode_interval(b).map(|span| RangeKey::Span(crate::core::pg_types::interval_sort_key(span), false)),
         DbType::F32 => b.get(..4).map(|x| RangeKey::Float(f32::from_le_bytes(x.try_into().expect("four")) as f64)),
         DbType::F64 => b.get(..8).map(|x| RangeKey::Float(f64::from_le_bytes(x.try_into().expect("eight")))),
         DbType::DECIMAL => {
