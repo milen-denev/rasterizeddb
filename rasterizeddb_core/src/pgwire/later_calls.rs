@@ -57,9 +57,9 @@ pub(super) fn may_read(database: &Arc<Database>, routine: &Routine, written: Opt
 
 /// Whether `text` calls a function that has to be run for each row of a write
 /// of `written`, at the row's turn: it reads the table, or where `acting` it
-/// writes something. Not beside what is to read as of the statement's start.
+/// shows how often it is run ([`shows_how_often`]). Not beside what is to read as of the statement's start.
 async fn to_be_run(database: &Arc<Database>, state: &SessionState, text: &str, written: &str, acting: bool) -> bool {
-    use crate::core::rql::{functions, run_once};
+    use crate::core::rql::functions;
     if asks(text) {
         return false;
     }
@@ -73,11 +73,19 @@ async fn to_be_run(database: &Arc<Database>, state: &SessionState, text: &str, w
             }
             if routine.volatility == 'v' && !is_put_in(routine) {
                 found |= (reads && may_read(database, routine, Some(written)))
-                    || (acting && Box::pin(run_once::may_act(database, &routine.body, state.current_tx())).await);
+                    || (acting && Box::pin(shows_how_often(database, routine, state)).await);
             }
         }
     }
     found
+}
+
+/// Whether it shows how often `routine` is run: it writes, tells the client
+/// something, or gives another answer each time.
+async fn shows_how_often(database: &Arc<Database>, routine: &Routine, state: &SessionState) -> bool {
+    use crate::core::rql::{functions, run_once};
+    let tx = state.current_tx();
+    functions::unsteady(database, &routine.body, tx).await || run_once::may_act(database, &routine.body, tx).await
 }
 
 /// The parts of a plain query: its list, what it reads, and all from its

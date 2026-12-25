@@ -4315,6 +4315,8 @@ async fn fire_write(
             lockable = key.is_some();
             // The rows, and how many of each there are where that is known.
             let mut rows: Vec<(Vec<Option<String>>, Option<usize>)> = Vec::new();
+            // Those with others like them that are given other values.
+            let mut given_apart: std::collections::HashSet<usize> = std::collections::HashSet::new();
             // The types of what the SELECT gave, the SET list's after the row's.
             let types: Vec<u32>;
             let wrote = |row: &[Option<String>]| {
@@ -4373,9 +4375,11 @@ async fn fire_write(
                     };
                     // Rows equal in every column are written together, and a
                     // row joined to several is written once.
+                    // (Not those that are given different values.)
+                    let told_by = if target.joined.is_none() { fields.len() + set.len() } else { fields.len() };
                     let mut at: std::collections::HashMap<Vec<Option<String>>, usize> = std::collections::HashMap::new();
                     for row in found {
-                        let held: Vec<Option<String>> = row.iter().take(fields.len()).cloned().collect();
+                        let held: Vec<Option<String>> = row.iter().take(told_by).cloned().collect();
                         match at.get(&held) {
                             Some(&i) => {
                                 if let Some(copies) = &mut rows[i].1 {
@@ -4388,6 +4392,14 @@ async fn fire_write(
                             }
                         }
                     }
+                    if told_by > fields.len() {
+                        let mut first: std::collections::HashMap<&[Option<String>], usize> = std::collections::HashMap::new();
+                        for (i, (row, _)) in rows.iter().enumerate() {
+                            if let Some(before) = first.insert(row.get(..fields.len()).unwrap_or_default(), i) {
+                                given_apart.extend([before, i]);
+                            }
+                        }
+                    }
                 }
             }
             let assigned = list.columns();
@@ -4397,21 +4409,15 @@ async fn fire_write(
             let apart_each = !each.is_empty()
                 || !in_turn.is_empty()
                 || condition.is_some()
-                || (returns_each && !schema.special.is_column_only());
+                || returns_each;
             let mut one_by_one: Vec<(&Vec<Option<String>>, Option<usize>, bool)> = Vec::with_capacity(rows.len());
-            for (row, copies) in &rows {
+            for (i, (row, copies)) in rows.iter().enumerate() {
                 match copies.filter(|n| *n > 1 && apart_each) {
                     Some(n) => one_by_one.extend(std::iter::repeat_n((row, Some(1), true), n)),
-                    None => one_by_one.push((row, *copies, false)),
+                    None => one_by_one.push((row, *copies, given_apart.contains(&i))),
                 }
             }
             for (row, copies, one_of) in one_by_one {
-                if one_of && schema.special.is_column_only() {
-                    return Ok(Err((
-                        "0A000".into(),
-                        format!("table \"{table}\" is column-only and needs a primary key to change rows that hold the same values differently"),
-                    )));
-                }
                 let old: Values = fields.iter().zip(row.iter()).map(|(f, v)| (f.name.clone(), v.clone())).collect();
                 // Another part of the `WITH` wrote it: that one's stands.
                 if apart && fired.wrote(table, &key_match(schema, fields, &old)) {
@@ -4579,7 +4585,7 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 };
                 differ |= made.as_ref().is_some_and(|first| *first != row);
-                if differ && (schema.special.is_column_only() || moves.is_some()) {
+                if differ && moves.is_some() {
                     return Ok(Err((
                         "0A000".into(),
                         format!("table \"{table}\" needs a primary key for its triggers to change rows that hold the same values differently"),
@@ -4652,7 +4658,7 @@ async fn fire_write(
         let unnamed = one_of
             || (schema.unique_keys.iter().all(|k| k.is_deleted || k.columns.iter().any(|c| null(c)))
                 && fields.iter().all(|f| !f.is_unique || null(&f.name)));
-        let limited = copies.filter(|_| !lockable && unnamed && !schema.special.is_column_only());
+        let limited = copies.filter(|_| !lockable && unnamed && (one_of || !schema.special.is_column_only()));
         if limited.is_some() && let Some(was) = &old && !unwritten.is_empty() {
             unwritten.remove(&held(was));
         }

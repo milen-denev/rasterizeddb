@@ -81,3 +81,42 @@ async fn a_fraction_beside_a_function_is_rounded() {
     ])
     .await;
 }
+
+/// Rows of a table without a key that are equal each take a value of a
+/// sequence, whatever the write returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_alike_are_given_values_of_their_own() {
+    answers(&[
+        ("create sequence sq", &[]),
+        ("create table k (a int, v bigint)", &[]),
+        ("insert into k values (1, 0), (1, 0), (2, 0)", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin perform nextval('sq'); return currval('sq'); end $$", &[]),
+        ("update k set v = w(v) returning a, v", &["1,1", "1,2", "2,3"]),
+        ("update k set v = 0", &[]),
+        ("update k set v = (select nextval('sq') + k.a), a = a + 1 returning a, v, old.v", &["2,5,0", "2,6,0", "3,8,0"]),
+        ("select a, v from k order by 1, 2", &["2,5", "2,6", "3,8"]),
+    ])
+    .await;
+}
+
+/// The same in a table that is kept by column alone.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_alike_of_a_column_only_table() {
+    answers(&[
+        ("create sequence sq", &[]),
+        ("create table k (a int, v bigint) using column_only", &[]),
+        ("insert into k values (1, 0), (1, 0), (2, 0), (2, 0), (2, 0)", &[]),
+        ("create function s() returns bigint language sql as 'select sum(v) from k'", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin perform nextval('sq'); return currval('sq'); end $$", &[]),
+        ("update k set v = w(v) returning a, v", &["1,1", "1,2", "2,3", "2,4", "2,5"]),
+        ("update k set v = 0", &[]),
+        ("update k set v = s() + 1 where a = 1 returning a, v", &["1,1", "1,2"]),
+        ("update k set v = 0", &[]),
+        ("update k set v = (select nextval('sq') + k.a), a = a + 1 where a = 2 returning a, v, old.v", &["3,8,0", "3,9,0", "3,10,0"]),
+        ("select a, v from k order by 1, 2", &["1,0", "1,0", "3,8", "3,9", "3,10"]),
+        ("delete from k where (select nextval('sq') + k.a) % 2 = 0", &[]),
+        ("select a, v from k order by 1, 2", &["1,0", "3,9"]),
+    ])
+    .await;
+}

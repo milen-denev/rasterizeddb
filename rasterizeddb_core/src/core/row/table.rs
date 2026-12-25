@@ -622,10 +622,16 @@ tokio::task_local! {
 }
 
 /// Runs `write`, an `UPDATE` or `DELETE` that names its rows by all their
-/// values: no more than `rows` of those it finds in the row files are written.
-/// Equal rows a statement gives different values are written one by one.
+/// values: no more than `rows` of those it finds are written. Equal rows a
+/// statement gives different values are written one by one.
 pub(crate) fn at_most<F: std::future::Future>(rows: u64, write: F) -> impl std::future::Future<Output = F::Output> {
     AT_MOST.scope(rows, write)
+}
+
+/// The most rows the statement may write, inside [`at_most`].
+#[cfg(feature = "columnar")]
+pub(crate) fn most_written() -> Option<u64> {
+    AT_MOST.try_with(|rows| *rows).ok()
 }
 
 /// What a column-only table refuses `what` with (0A000 on the wire: the
@@ -712,9 +718,12 @@ pub async fn delete_rows_routed(
         if let Some(taken) = taken.as_mut().filter(|t| !t.chosen) {
             Box::pin(taken.write(&**table, deleted_by, u64::MAX)).await?;
         }
-        n += table
-            .delete_rows_stamping(where_clause, query_row_fetch.clone(), limit, deleted_by, Some(seen.clone()), collect.as_deref_mut())
-            .await?;
+        let waiting =
+            table.delete_rows_stamping(where_clause, query_row_fetch.clone(), limit, deleted_by, Some(seen.clone()), collect.as_deref_mut());
+        n += match most_written() {
+            Some(most) => Box::pin(at_most(most.saturating_sub(n), waiting)).await?,
+            None => waiting.await?,
+        };
         while let Some(taken) = taken.as_mut().filter(|t| t.more()) {
             let first = table.data()?.ids.handed_out();
             let here = table.slots_from_here().await?;
