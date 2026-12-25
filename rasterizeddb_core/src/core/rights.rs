@@ -417,16 +417,19 @@ impl Opens {
         let mut parents = None;
         if !met(bits) {
             let read = self.parents(&key).await?;
-            for parent in above(&read, &key) {
-                bits |= rights.bits(&parent) & (ALL | HELD) | self.of_role(&acl, &parent, need);
+            // What allows a parent allows its partitions.
+            let mut wanted = above(&read, &key);
+            for parent in &wanted {
+                bits |= rights.bits(parent) & (ALL | HELD) | self.of_role(&acl, parent, need);
                 if met(bits) {
                     break;
                 }
             }
+            if !met(bits) {
+                wanted.push(key.clone());
+                bits |= self.lends(&acl, &wanted, need).await?;
+            }
             parents = Some(read);
-        }
-        if !met(bits) {
-            bits |= self.lends(&acl, &key, need).await?;
         }
         if !met(bits) {
             return Ok(Some(Why::NotAsked));
@@ -509,9 +512,10 @@ impl Opens {
     }
 
     /// What the views the statement reads and the functions it calls lend of
-    /// `name`: their owners' rights were asked with the statement, and only
-    /// which relations they reach is read here.
-    async fn lends(&self, acl: &[AclRow], name: &str, need: Need) -> Result<u8, String> {
+    /// a relation, by any name of `wanted` (its own, its parents'): their
+    /// owners' rights were asked with the statement, and only which
+    /// relations they reach is read here.
+    async fn lends(&self, acl: &[AclRow], wanted: &[String], need: Need) -> Result<u8, String> {
         use crate::core::rql::{functions, lock_set, views};
         struct Text {
             sql: String,
@@ -547,7 +551,10 @@ impl Opens {
                 named.extend(lock_set::named_words(&text.sql).into_iter().map(|w| (w.name, text.bits | READ | LOCK)));
             }
             if text.itself {
-                out |= named.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).fold(0, |bits, (_, b)| bits | b);
+                out |= named
+                    .iter()
+                    .filter(|(n, _)| wanted.iter().any(|w| n.eq_ignore_ascii_case(w)))
+                    .fold(0, |bits, (_, b)| bits | b);
                 if need.met_by(out, self.engine_text) {
                     return Ok(out);
                 }

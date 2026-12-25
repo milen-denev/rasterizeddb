@@ -357,3 +357,43 @@ async fn a_partition_made_by_the_statement_is_opened() {
     assert_eq!(ok(&db, &mut s, "SELECT v FROM made_ev").await, 1603);
     assert_eq!(ok(&db, &mut s, "SELECT v FROM made_ev WHERE ts >= '2026-05-01'").await, 801);
 }
+
+/// A view and a function over a partitioned table lend its partitions too,
+/// whether their owner is a superuser or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lent_parent_opens_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    for (owner, t) in [(None, "lent_a"), (Some("maker"), "lent_b")] {
+        act_as(&mut s, owner);
+        for sql in [
+            format!("CREATE TABLE {t} (id INT, at DATE) PARTITION BY RANGE (at)"),
+            format!("CREATE TABLE {t}_25 PARTITION OF {t} FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')"),
+            format!("CREATE TABLE {t}_26 PARTITION OF {t} FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"),
+            format!("INSERT INTO {t} VALUES (1, '2025-05-05'), (2, '2026-05-05')"),
+            format!("CREATE VIEW {t}_v AS SELECT id, at FROM {t}"),
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {t}_v TO app"),
+            format!("CREATE FUNCTION {t}_f() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM {t}'"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        act_as(&mut s, Some("app"));
+        for (sql, rows) in [
+            (format!("SELECT * FROM {t}_v"), 2),
+            (format!("SELECT id FROM {t}_v WHERE at < '2026-01-01'"), 1),
+            (format!("SELECT {t}_f()"), 1),
+            (format!("INSERT INTO {t}_v VALUES (3, '2025-06-06')"), 0),
+            (format!("UPDATE {t}_v SET id = 4 WHERE id = 3"), 0),
+            (format!("DELETE FROM {t}_v WHERE id = 4"), 0),
+            (format!("SELECT * FROM {t}_v"), 2),
+        ] {
+            assert_eq!(ok(&db, &mut s, &sql).await, rows, "{sql}");
+        }
+        for sql in [format!("SELECT * FROM {t}"), format!("SELECT * FROM {t}_25")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+}
