@@ -2461,3 +2461,24 @@ async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_c").fetch_all(&mut c).await.unwrap();
     assert_eq!(ids, [1]);
 }
+
+/// `UPDATE t AS x … ORDER BY x.id LIMIT n` and its DELETE write the first
+/// rows of that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_limited_write_under_an_alias_takes_its_rows() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE lw (id INT PRIMARY KEY, a INT, v INT)").await.unwrap();
+    c.execute("INSERT INTO lw VALUES (1, 0, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0)").await.unwrap();
+    for (sql, count, values) in [
+        ("UPDATE lw AS x SET x.v = 9 WHERE x.a = 1 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 0, 9]),
+        ("UPDATE lw x SET v = 7 WHERE a = 1 AND v = 0 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 7, 9]),
+        ("UPDATE lw AS x SET x.v = 8 WHERE x.a = 1 ORDER BY x.id LIMIT 2", 2, vec![0, 8, 8, 9]),
+        ("DELETE FROM lw AS x ORDER BY x.id DESC LIMIT 1", 1, vec![0, 8, 8]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), count, "{sql}");
+        let v: Vec<i32> = sqlx::query_scalar("SELECT v FROM lw ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(v, values, "{sql}");
+    }
+}

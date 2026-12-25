@@ -2532,9 +2532,12 @@ fn no_table(table: &str) -> MyError {
 }
 
 /// `… ORDER BY … LIMIT n` on an UPDATE or DELETE, which the engine has no
-/// form of: the rows are chosen by primary key in a subquery.
+/// form of: the rows are chosen by primary key in a subquery. The subquery
+/// calls the table what `relation` (`t AS x`) does: read without it, `x.a`
+/// was the outer row's, and any row was taken for the first.
 fn limited_by_key(
     tokens: &[Token],
+    relation: &[Token],
     table: &str,
     where_at: Option<usize>,
     tail_at: usize,
@@ -2546,9 +2549,13 @@ fn limited_by_key(
             "UPDATE or DELETE with LIMIT on a table without a primary key",
         ));
     };
-    let key = ident_sql(&key);
+    let label = relations_of(relation).into_iter().next().map(|(_, label)| label);
+    let (key, named) = match label.filter(|label| *label != *table) {
+        Some(label) => (format!("{}.{}", ident_sql(&label), ident_sql(&key)), format!(" AS {}", ident_sql(&label))),
+        None => (ident_sql(&key), String::new()),
+    };
     let mut sub = vec![Token::raw(format!(
-        "{key} IN (SELECT {key} FROM {}",
+        "{key} IN (SELECT {key} FROM {}{named}",
         ident_sql(table)
     ))];
     // `where_at` is the condition's first token, past its WHERE: the keyword
@@ -2699,6 +2706,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         }
         conditions.push(limited_by_key(
             &tokens,
+            target,
             &table,
             where_at.map(|w| w + 1),
             t,
@@ -3124,6 +3132,7 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         out.push(Token::word("WHERE"));
         out.extend(limited_by_key(
             &tokens,
+            &tokens[i + 1..head_end],
             &table,
             where_at.map(|w| w + 1),
             t,
@@ -5717,6 +5726,30 @@ mod tests {
             tr(&e, "DELETE a FROM a JOIN b ON a.id = b.id WHERE b.z = 1"),
             "DELETE FROM a USING b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// Mutation: a subquery that calls the table by its name alone reads
+    /// `x.a` off the row outside it, and takes whichever row comes first.
+    #[test]
+    fn a_limited_write_keeps_its_alias() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("CREATE TABLE a (id INT PRIMARY KEY, x INT)").unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        for (sql, expected) in [
+            (
+                "UPDATE a AS z SET z.x = 9 WHERE z.x = 1 ORDER BY z.id DESC LIMIT 1",
+                "UPDATE a AS z SET x = 9 WHERE (z.id IN (SELECT z.id FROM a AS z WHERE z.x = 1 ORDER BY z.id DESC",
+            ),
+            ("UPDATE a z SET x = 9 LIMIT 2", "UPDATE a z SET x = 9 WHERE (z.id IN (SELECT z.id FROM a AS z LIMIT 2"),
+            ("DELETE FROM a AS z ORDER BY z.id DESC LIMIT 1", "DELETE FROM a AS z WHERE z.id IN (SELECT z.id FROM a AS z ORDER BY z.id DESC"),
+            ("DELETE z FROM a z WHERE z.x = 1 LIMIT 1", "DELETE FROM a z WHERE z.id IN (SELECT z.id FROM a AS z WHERE z.x = 1 LIMIT 1"),
+            ("DELETE FROM a WHERE a.x = 1 LIMIT 1", "DELETE FROM a WHERE id IN (SELECT id FROM a WHERE a.x = 1 LIMIT 1"),
+        ] {
+            let got = tr(&e, sql);
+            assert!(got.starts_with(expected), "{sql}: {got}");
+        }
     }
 
     /// Every join of a multi-table write is a condition of it.
