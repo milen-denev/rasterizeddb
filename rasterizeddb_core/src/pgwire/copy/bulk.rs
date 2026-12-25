@@ -824,7 +824,7 @@ impl Lane {
         // would have written them (`Lane::sent_on`); any other table's by
         // the statements, as before.
         let sent_on = database.replication.is_active();
-        if copy.format == Format::Csv && copy.escape != copy.quote {
+        if copy.format == Format::Csv && (copy.escape != copy.quote || copy.forces_nulls()) {
             return None;
         }
         // The text is cut at them.

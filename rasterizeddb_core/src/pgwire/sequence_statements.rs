@@ -34,10 +34,11 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[
         .map(|name| ("42501", format!("must be owner of sequence {name}")))
 }
 
-/// The refusal of an `OWNED BY` a column of a table that is another's, whose
-/// `DROP TABLE` would take the sequence with it (PostgreSQL's 55000). `sequence`
+/// The refusal of an `OWNED BY` a column that is not there, or one of a table
+/// that is another's, whose `DROP TABLE` would take the sequence with it
+/// (PostgreSQL's 55000). `sequence`
 /// is the one altered, `None` for one the session's role makes now. A
-/// superuser's, which restores a dump, is not asked.
+/// superuser's, which restores a dump, is not asked whose it is.
 async fn link_refusal(
     database: &Arc<Database>,
     state: &SessionState,
@@ -45,11 +46,19 @@ async fn link_refusal(
     owned_by: Option<&str>,
 ) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
-    let (table, _) = owned_by?.rsplit_once('.')?;
+    let (table, column) = owned_by?.rsplit_once('.')?;
+    let table = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
+    // A session's temporary table is its own.
+    let temporary = state.temp_tables.iter().find(|t| t.name.eq_ignore_ascii_case(table) || t.real == table);
+    match database.schema_view(temporary.map_or(table, |t| t.real.as_str())) {
+        Some(view) if view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column.trim_matches('"'))) => {}
+        Some(_) => return Some(("42703", format!("column \"{column}\" of relation \"{table}\" does not exist"))),
+        None if database.views.contains(table) => return Some(("42809", format!("sequence cannot be owned by relation \"{table}\""))),
+        None => return Some(("42P01", format!("relation \"{table}\" does not exist"))),
+    }
     if state.principal.may_administer() || !state.role_rights() {
         return None;
     }
-    let table = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
     let rows = match privileges::load_shared(database, state.current_tx()).await {
         Ok(rows) => rows,
         Err(e) => return Some(privileges::unreadable("privilege", &e)),
@@ -58,10 +67,7 @@ async fn link_refusal(
         Some(name) => privileges::owner_of(&rows, name),
         None => Some(state.principal.name.as_str()),
     };
-    // A session's temporary table is its own; one that is not there is not
-    // looked for here.
-    let own = state.temp_tables.iter().any(|t| t.name.eq_ignore_ascii_case(table) || t.real == table);
-    let same = own || !database.has_table(table) || privileges::owner_of(&rows, table) == owner;
+    let same = temporary.is_some() || privileges::owner_of(&rows, table) == owner;
     (!same).then(|| ("55000", "sequence must have same owner as table it is linked to".to_string()))
 }
 

@@ -62,9 +62,38 @@ pub(crate) struct Copy {
     /// Columns `FORCE_QUOTE` names (`*` is every column).
     pub force_quote: Vec<String>,
     pub force_quote_all: bool,
+    /// Columns `FORCE_NULL` and `FORCE_NOT_NULL` name (`*` is every column).
+    pub force_null: Vec<String>,
+    pub force_not_null: Vec<String>,
+    /// Both for each column the copy fills: [`Copy::placed`].
+    pub forced: Vec<(bool, bool)>,
     /// `(FORMAT crdb)`: the table as one column file (docs/crdb-files.md),
     /// not as rows, and what else was asked of it.
     pub crdb: Option<CrdbOptions>,
+}
+
+impl Copy {
+    /// This copy with its `FORCE_NULL` and `FORCE_NOT_NULL` by the positions
+    /// of `columns`, those it fills in `table`.
+    fn placed(&self, database: &Arc<Database>, table: &str, columns: &[(String, i64)]) -> Result<Copy, Refusal> {
+        for (option, names) in [("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)] {
+            for name in names.iter().filter(|n| *n != "*") {
+                if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)) {
+                    if database.has_table(table) {
+                        target_columns(database, table, std::slice::from_ref(name))?;
+                    }
+                    return Err(refuse("42P10", format!("{option} column \"{name}\" not referenced by COPY")));
+                }
+            }
+        }
+        let holds = |names: &[String], column: &str| names.iter().any(|n| n == "*" || n.eq_ignore_ascii_case(column));
+        let forced = columns.iter().map(|(c, _)| (holds(&self.force_null, c), holds(&self.force_not_null, c))).collect();
+        Ok(Copy { forced, ..self.clone() })
+    }
+
+    fn forces_nulls(&self) -> bool {
+        !(self.force_null.is_empty() && self.force_not_null.is_empty())
+    }
 }
 
 /// The options of `COPY … (FORMAT crdb)`: those of `EXPORT CRDB` for `TO`,
@@ -221,6 +250,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         escape: b'"',
         force_quote: Vec::new(),
         force_quote_all: false,
+        force_null: Vec::new(),
+        force_not_null: Vec::new(),
+        forced: Vec::new(),
         crdb: None,
     };
     let rest = sql[4..].trim_start();
@@ -389,7 +421,17 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                             .collect();
                     }
                 }
-                "FORCE_NOT_NULL" | "FORCE_NULL" | "FREEZE" => {}
+                "FORCE_NOT_NULL" | "FORCE_NULL" => {
+                    if !matches!(first.map(String::as_str), Some("(" | "*")) {
+                        return Err(refuse("22023", format!("argument to option \"{}\" must be a list of column names", option.to_ascii_lowercase())));
+                    }
+                    let names = value.iter().filter(|v| !matches!(v.as_str(), "(" | ")" | ",")).map(|v| name_of(v)).collect();
+                    match option == "FORCE_NULL" {
+                        true => copy.force_null = names,
+                        false => copy.force_not_null = names,
+                    }
+                }
+                "FREEZE" => {}
                 other => {
                     return Err(refuse(
                         "42601",
@@ -434,23 +476,30 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     }
                 }
                 "FORCE" => {
-                    // `FORCE QUOTE cols` / `FORCE NOT NULL cols`.
-                    let quote = is(toks.get(i), "QUOTE");
-                    while i < toks.len()
-                        && !matches!(
-                            toks[i].to_ascii_uppercase().as_str(),
-                            "CSV" | "HEADER" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "BINARY"
-                        )
-                        || is(toks.get(i), "QUOTE")
-                        || is(toks.get(i), "NOT")
-                    {
-                        if quote && toks[i] == "*" {
-                            copy.force_quote_all = true;
-                        }
+                    // `FORCE QUOTE cols`, `FORCE NOT NULL cols`, `FORCE NULL cols`.
+                    let not = is(toks.get(i), "NOT");
+                    i += usize::from(not);
+                    let quote = !not && is(toks.get(i), "QUOTE");
+                    if !quote && !is(toks.get(i), "NULL") {
+                        return Err(refuse("42601", format!("syntax error at or near \"{}\"", toks.get(i).map_or("FORCE", String::as_str))));
+                    }
+                    i += 1;
+                    let mut names = Vec::new();
+                    while let Some(name) = toks.get(i) {
+                        names.push(name_of(name));
                         i += 1;
-                        if i >= toks.len() {
+                        if toks.get(i).map(String::as_str) != Some(",") {
                             break;
                         }
+                        i += 1;
+                    }
+                    match (quote, not) {
+                        (true, _) => {
+                            copy.force_quote_all = names.iter().any(|n| n == "*");
+                            copy.force_quote = names;
+                        }
+                        (_, true) => copy.force_not_null = names,
+                        _ => copy.force_null = names,
                     }
                 }
                 "WHERE" => return Err(refuse("0A000", "COPY FROM … WHERE is not supported here")),
@@ -498,6 +547,17 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         }
         if !null_set {
             copy.null = String::new();
+        }
+    }
+    for (option, names) in [("FORCE_NOT_NULL", &copy.force_not_null), ("FORCE_NULL", &copy.force_null)] {
+        if names.is_empty() {
+            continue;
+        }
+        if copy.format != Format::Csv {
+            return Err(refuse("0A000", format!("COPY {option} requires CSV mode")));
+        }
+        if !copy.from {
+            return Err(refuse("22023", format!("COPY {option} cannot be used with COPY TO")));
         }
     }
     if copy.format == Format::Binary && (delimiter_set || null_set || copy.header) {
@@ -772,7 +832,7 @@ fn csv_rows(
                     break 'records;
                 }
                 // The last record, with no line end.
-                fields.push(csv_field(field, quoted, copy)?);
+                fields.push(csv_field(field, quoted, copy, fields.len())?);
                 rows.push(fields);
                 at = buf.len();
                 ends.push(at);
@@ -814,7 +874,7 @@ fn csv_rows(
                 continue;
             }
             if b == copy.delimiter {
-                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
+                fields.push(csv_field(std::mem::take(&mut field), quoted, copy, fields.len())?);
                 // One more follows.
                 most.takes(rows.len(), fields.len() + 1)?;
                 quoted = false;
@@ -837,7 +897,7 @@ fn csv_rows(
                         false => break 'records,
                     }
                 }
-                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
+                fields.push(csv_field(std::mem::take(&mut field), quoted, copy, fields.len())?);
                 rows.push(fields);
                 at = next;
                 ends.push(at);
@@ -850,12 +910,18 @@ fn csv_rows(
     Ok((rows, at, false))
 }
 
-fn csv_field(bytes: Vec<u8>, quoted: bool, copy: &Copy) -> Result<Option<String>, Refusal> {
+/// The field at position `at` of its record.
+fn csv_field(bytes: Vec<u8>, quoted: bool, copy: &Copy, at: usize) -> Result<Option<String>, Refusal> {
     let text = String::from_utf8(bytes)
         .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-    // An unquoted field equal to the NULL string is NULL; a quoted one never.
-    if !quoted && text == copy.null {
-        return Ok(None);
+    // An unquoted field equal to the NULL string is NULL and a quoted one is
+    // not, unless the column is forced the other way.
+    if text == copy.null {
+        let (null, not_null) = copy.forced.get(at).copied().unwrap_or_default();
+        let is_null = if quoted { null } else { !not_null };
+        if is_null {
+            return Ok(None);
+        }
     }
     Ok(Some(text))
 }
@@ -1129,6 +1195,16 @@ where
     let columns = match of_view.map_or_else(|| target_columns(database, &real, &copy.columns), Ok) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
+    };
+    let placed;
+    let copy = if copy.forces_nulls() {
+        placed = match copy.placed(database, &real, &columns) {
+            Ok(placed) => placed,
+            Err(e) => return Ok(Err(e)),
+        };
+        &placed
+    } else {
+        copy
     };
     // The rows go to the table in batches of the engine's own, which no
     // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
@@ -2508,6 +2584,30 @@ mod tests {
 
     fn p(sql: &str) -> Copy {
         parse_copy(sql).unwrap().unwrap()
+    }
+
+    /// Taken and not followed: the fields were read as without them.
+    #[test]
+    fn forced_nulls_are_read() {
+        let old = p("COPY t FROM STDIN CSV NULL 'N' FORCE NOT NULL a, b FORCE NULL c HEADER");
+        assert_eq!((old.force_not_null.join(","), old.force_null.join(","), old.header), ("a,b".into(), "c".into(), true));
+        let quoted = p("COPY t TO STDOUT CSV FORCE QUOTE a, b HEADER");
+        assert_eq!((quoted.force_quote.join(","), quoted.header), ("a,b".into(), true));
+        assert!(p("COPY t TO STDOUT CSV FORCE QUOTE *").force_quote_all);
+        let mut c = p("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (b), FORCE_NOT_NULL (a), NULL 'N')");
+        assert_eq!((c.force_not_null.join(","), c.force_null.join(",")), ("a".into(), "b".into()));
+        // `a`, `b`, and one of neither.
+        c.forced = vec![(false, true), (true, false), (false, false)];
+        let (rows, _, _) = csv_rows(b"N,N,N\n\"N\",\"N\",\"N\"\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
+        let n = || Some("N".to_string());
+        assert_eq!(rows, [vec![n(), None, None], vec![n(), None, n()]]);
+        for (sql, code) in [
+            ("COPY t FROM STDIN (FORCE_NULL (a))", "0A000"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_NOT_NULL (a))", "22023"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL a)", "22023"),
+        ] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
+        }
     }
 
     /// A schema-qualified quoted name, as `pg_dump` writes a table named by

@@ -206,6 +206,11 @@ This release keeps the databases of different customers on one server further ap
 - `make_interval(days := 3)`: `:=` names an argument as `=>` does, for PostgreSQL's functions and your own.
 - `bit '1010'` and `bit(3) '1010'` can be written, and a quoted constant in `mod()` and `round()` takes the type of the value beside it.
 
+### `COPY` and sequences
+
+- **`COPY … FROM` follows `FORCE_NULL` and `FORCE_NOT_NULL`** in CSV, in the older spelling too (`CSV FORCE NOT NULL a, b`), and `COPY … TO` follows `CSV FORCE QUOTE a, b`. They were accepted and did nothing, so a quoted null string was stored as text. If you load files with `FORCE_NULL`, look at the rows loaded earlier.
+- A sequence `OWNED BY` a table or a column that does not exist is refused (`42P01`, `42703`), and one owned by a view (`42809`). It was made.
+
 ### Triggers
 
 - **`ALTER TABLE … DISABLE TRIGGER` and `ENABLE TRIGGER` take effect**, for one trigger, `ALL` or `USER`. They were accepted and did nothing: a script that switches triggers off, as `pg_dump --disable-triggers` writes, now loads without firing them. `ALTER TABLE … INHERIT` is refused (`0A000`); it did nothing either.

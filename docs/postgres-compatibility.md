@@ -1902,6 +1902,9 @@ line, as in PostgreSQL: `COPY t, line 2, column a: "x"`. The line is left out
 where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
+`FORCE_NULL` and `FORCE_NOT_NULL` read the null string as PostgreSQL does; up to
+1.2.9 they were taken and not followed. `ON_ERROR`, `REJECT_LIMIT` (42601) and a
+`WHERE` (0A000) are refused.
 
 In the text format a line feed behind a backslash is one of the value, and a
 `\.` that is not alone on its line is refused (22P04). In a CSV file a line of
