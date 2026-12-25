@@ -493,7 +493,10 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                     let ty = match consumed_cast {
                         Some(cast) if places.insert => select_item_cast(cast).filter(|t| *t != "text" && *t != "varchar"),
                         Some(cast) => select_item_cast(cast),
-                        None => select_item_oid_type(params[n - 1].oid),
+                        None => {
+                            let oid = params[n - 1].oid;
+                            select_item_oid_type(oid).or_else(|| made_column_type(oid).filter(|_| places.makes_table(sql)))
+                        }
                     };
                     let literal = &out[value_at..];
                     if ty == Some("boolean") && matches!(literal, "1" | "0") {
@@ -622,12 +625,24 @@ struct Places {
     /// The start of the last row read, and what it is: the rows after it in
     /// one `VALUES` are read back to it, not to the first.
     row: Option<(usize, Place)>,
+    /// The statement makes a table of a query, once asked.
+    makes: Option<bool>,
 }
 
 impl Places {
     fn of(sql: &str) -> Places {
         let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
-        Places { insert: head.len() > 6 && head[..6].eq_ignore_ascii_case(b"INSERT"), row: None }
+        Places { insert: head.len() > 6 && head[..6].eq_ignore_ascii_case(b"INSERT"), row: None, makes: None }
+    }
+
+    /// Whether the statement makes a table of its query's columns
+    /// (`CREATE TABLE … AS`, `SELECT … INTO`).
+    fn makes_table(&mut self, sql: &str) -> bool {
+        *self.makes.get_or_insert_with(|| {
+            let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
+            let is = |w: &str| head.len() > w.len() && head[..w.len()].eq_ignore_ascii_case(w.as_bytes());
+            is("CREATE") || ((is("SELECT") || is("WITH")) && crate::core::rql::join::find_keyword(sql, "INTO", 0).is_some())
+        })
     }
 
     /// Whether `literal`, a value of type `ty` standing between `before` and
@@ -835,7 +850,7 @@ fn writes_rows(before: &[u8]) -> bool {
     !(before.is_empty()
         || before.ends_with(b"(")
         || before.ends_with(b"*/")
-        || ["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "FOR"].into_iter().any(|w| ends_with_word(before, w)))
+        || ["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "FOR", "AS"].into_iter().any(|w| ends_with_word(before, w)))
 }
 
 /// Whether the comparison operator that begins `after` has a constant's text
@@ -1033,6 +1048,18 @@ fn select_item_cast(cast: &str) -> Option<&'static str> {
         "tstzrange" => "tstzrange",
         "daterange" => "daterange",
         "tsvector" => "tsvector",
+        _ => return None,
+    })
+}
+
+/// The types [`select_item_oid_type`] leaves to the value, which a table made
+/// of the item must be told: `CREATE TABLE t AS SELECT $1` with a parameter
+/// declared `varchar` made a `text` column, with an `oid` an integer.
+fn made_column_type(oid: i32) -> Option<&'static str> {
+    Some(match oid {
+        OID_VARCHAR => "varchar",
+        OID_OID => "oid",
+        OID_NAME => "name",
         _ => return None,
     })
 }
@@ -2450,6 +2477,19 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
         assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
+    #[test]
+    fn a_table_made_of_a_parameter_has_its_declared_type() {
+        let one = |sql: &str, p: BoundParam| inline_params(sql, &[p]).unwrap();
+        assert_eq!(one("CREATE TABLE t AS SELECT $1 AS c", text(OID_VARCHAR, "5")), "CREATE TABLE t AS SELECT '5'::varchar AS c");
+        assert_eq!(one("CREATE TABLE t AS SELECT $1 AS c", null(OID_NAME)), "CREATE TABLE t AS SELECT NULL::name AS c");
+        assert_eq!(one("SELECT $1 AS c INTO t", text(OID_OID, "5")), "SELECT 5::oid AS c INTO t");
+        // A read is described and typed as before.
+        assert_eq!(one("SELECT $1 AS c", text(OID_VARCHAR, "5")), "SELECT '5' AS c");
+        // A VALUES of a CREATE TABLE is a query's, not an INSERT's.
+        assert_eq!(one("CREATE TABLE t AS VALUES ($1)", text(OID_INT8, "5")), "CREATE TABLE t AS VALUES (5::bigint)");
+        assert_eq!(one("CREATE TABLE t (c) AS VALUES ($1)", null(OID_DATE)), "CREATE TABLE t (c) AS VALUES (NULL::date)");
     }
 
     #[test]

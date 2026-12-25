@@ -82,6 +82,7 @@ switched to this one.
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
 | multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
+| `CREATE TABLE t [AS] SELECT …` | `CREATE TABLE … AS`; a `?` that is a column has the type it was bound with |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
 | `SQL_CALC_FOUND_ROWS` + `FOUND_ROWS()` | a count of the query without its `LIMIT` |
@@ -242,7 +243,8 @@ protocol.
 **Refused** (an error, never a different answer): stored functions, triggers
 and events (they would run inside the engine's queries), generated columns,
 `UPDATE`/`DELETE … LIMIT` on a table without a primary key, `SPATIAL` indexes,
-full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE/SELECT`,
+full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE`, a
+column list in front of `CREATE TABLE … SELECT`,
 `XOR`, `LOAD DATA … SET`, a `REPLACE` that leaves columns out (MySQL resets
 them to their defaults), `SELECT @v = @v + …` over more than one row (MySQL
 folds it row by row; use `GROUP_CONCAT` or `SUM`), and
@@ -493,6 +495,8 @@ Server's answer or is refused (0A000), never one to the microsecond:
   …)`, EF Core's form, is exact), `ISNULL`/`COALESCE` and other expressions
   over the column, the column in an `IN (SELECT …)`, INSERT … SELECT into
   one, nanosecond date parts.
+A parameter or variable with a seventh digit that `SELECT … INTO` would make
+a column of is refused as well: the new column would not keep it.
 PostgreSQL clients read the microsecond. Every time column is sent at
 scale 7. Tables made before this build keep microseconds until made again.
 
@@ -549,6 +553,9 @@ a filtered index that is not unique is built over every row.
   from a table, a subquery, `VALUES` or the CTEs of a `WITH` in front, which
   its conditions may read too: run atomically as statements the
   engine has; a target row matched twice is error 8672.
+- **A parameter or variable that is a column** of `SELECT … INTO`, or of a
+  `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
+  `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`

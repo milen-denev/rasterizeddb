@@ -234,6 +234,8 @@ struct Var {
     ansi: bool,
     /// The declared type, for converting assigned values.
     numeric: bool,
+    /// The type as declared (`translate::type_tokens`).
+    declared: StdArc<[Token]>,
 }
 
 /// The parameters of an `sp_executesql` (or prepared) statement.
@@ -470,8 +472,9 @@ impl NameCache {
 /// A declared parameter: its name (without @), whether it is a string, the
 /// engine type sent for it (0: inferred), and whether it is a number.
 /// A parameter: name, string, engine oid, numeric, and single-byte text
-/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR).
-type Decl = (String, bool, u32, bool, bool);
+/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR),
+/// and its type as declared (`translate::type_tokens`).
+type Decl = (String, bool, u32, bool, bool, StdArc<[Token]>);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -1196,6 +1199,11 @@ impl Env for Scope<'_> {
             tds::ParamValue::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
         })
     }
+    fn declared_type(&self, name: &str) -> Option<StdArc<[Token]>> {
+        let of_params = self.params.and_then(|p| p.decls.iter().find(|d| d.0 == name));
+        let ty = of_params.map(|d| &d.5).or_else(|| self.s.vars.get(name).map(|v| &v.declared))?;
+        (!ty.is_empty()).then(|| ty.clone())
+    }
     fn param(&self, name: &str) -> Option<ParamSlot> {
         let p = self.params?;
         let k = p.decls.iter().position(|d| d.0 == name)?;
@@ -1514,6 +1522,7 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             )));
         };
         let ty = part.get(1).and_then(|t| t.upper()).unwrap_or_default();
+        let declared = translate::type_tokens(&part[1 + usize::from(kw(&part, 1, "AS"))..]);
         let string = matches!(
             ty.as_str(),
             "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "TEXT" | "NTEXT" | "SYSNAME" | "XML"
@@ -1527,7 +1536,7 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
         );
         let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
-        out.push((name.clone(), string, oid, number, ansi));
+        out.push((name.clone(), string, oid, number, ansi, declared));
     }
     Ok(out)
 }
@@ -3949,6 +3958,7 @@ impl Session {
                     string,
                     numeric,
                     ansi: matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT"),
+                    declared: translate::type_tokens(part.get(k..).unwrap_or_default()),
                 },
             );
             if let Some(eq) = part.iter().position(|t| t.is_op("=")) {
@@ -6599,6 +6609,7 @@ impl Session {
                     string,
                     numeric,
                     ansi,
+                    declared: p.declared.clone(),
                 },
             );
             if let Err(e) = self.assign(&p.name, values[k].take().unwrap_or(Value::Null)) {
@@ -6765,7 +6776,8 @@ impl Session {
             if let Some(p) = params {
                 p.used.lock().clear();
             }
-            let forward = self.translated(query, params, |t, env| translate::translate("", t, env))?;
+            let forward =
+                self.translated(query, params, |t, env| translate::translate("", translate::typed_parameters(t, env, true)?, env))?;
             let bound = bound_values(params);
             let table = ident_sql(&self.temp_name(table));
             for sql in forward.statements {
@@ -6802,6 +6814,7 @@ impl Session {
                 copy.extend(cols.iter().cloned());
                 copy.push(Token::op(")"));
             }
+            let copy = self.translated(copy, params, |t, env| translate::typed_parameters(t, env, true))?;
             self.exec_tsql(copy, params).await?;
             copied = Some(self.temp_name(&tmp));
             source.push(Token::new(Tok::Quoted(tmp)));
@@ -6900,9 +6913,15 @@ impl Session {
                 "There are fewer columns in the INSERT statement than values specified in the VALUES clause.",
             ));
         }
+        // The columns that keep a seventh digit, which is written beside them:
+        // the engine rounds the value to the microsecond.
+        let ticks = translate::tick_columns(&Scope { s: self, params }, &m.target_name);
+        let ticks: Vec<usize> =
+            (0..columns.len()).filter(|&k| ticks.iter().any(|(c, _)| c.eq_ignore_ascii_case(&columns[k]))).collect();
         let cols = columns
             .iter()
             .map(|c| ident_sql(c))
+            .chain(ticks.iter().map(|&k| ident_sql(&translate::tick_column(&columns[k]))))
             .collect::<Vec<_>>()
             .join(", ");
         let per = (30_000 / columns.len().max(1)).max(1);
@@ -6918,6 +6937,9 @@ impl Session {
                         fields[k].type_oid,
                     ));
                     slots.push(format!("${}", bound.len()));
+                }
+                for &k in &ticks {
+                    slots.push(format!("CAST(__rdb_t7_digit({}) AS smallint)", slots[k]));
                 }
                 values.push(format!("({})", slots.join(", ")));
             }

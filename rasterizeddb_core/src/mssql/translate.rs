@@ -25,7 +25,7 @@ use super::catalog::{self, Extras};
 use super::lex::{Tok, Token, matching_paren, split_commas};
 use crate::core::database::Database;
 use crate::sqlcompat::{
-    call, find_top, ident_sql, kw, literal_str, quote_ident, render_text, wrap,
+    Given, call, find_top, ident_sql, kw, literal_str, quote_ident, render_text, wrap,
 };
 
 /// A local variable's, or a function's, value.
@@ -139,6 +139,11 @@ pub(crate) trait Env {
         false
     }
     fn param(&self, name: &str) -> Option<ParamSlot>;
+    /// The type parameter or variable `name` was declared with
+    /// ([`type_tokens`]).
+    fn declared_type(&self, _name: &str) -> Option<std::sync::Arc<[Token]>> {
+        None
+    }
     fn system(&self, name: &str) -> Option<Value>;
     fn function(&self, name: &str) -> Option<Value>;
     /// The database's stored procedures: (name, definition).
@@ -753,6 +758,105 @@ pub(crate) fn map_type(tokens: &[Token]) -> Result<String, TsqlError> {
         "UNIQUEIDENTIFIER" => "uuid".into(),
         "TIMESTAMP" | "ROWVERSION" => return Err(TsqlError::unsupported("rowversion columns")),
         other => return Err(TsqlError::unsupported(format!("the {other} type"))),
+    })
+}
+
+/// A declaration's type, `tokens` from its name on: the name and what is in
+/// parentheses after it, and not a default or OUTPUT.
+pub(crate) fn type_tokens(tokens: &[Token]) -> std::sync::Arc<[Token]> {
+    let end = match tokens.get(1) {
+        Some(t) if t.is_op("(") => matching_paren(tokens, 1).map_or(tokens.len(), |close| close + 1),
+        _ => tokens.len().min(1),
+    };
+    tokens[..end].into()
+}
+
+/// `tokens`, a query a table is made from, with each parameter and variable
+/// that is a column of it cast to its declared type
+/// ([`crate::sqlcompat::typed_outputs`]): the engine reads the value as a
+/// literal, so an int's column was text, and a NULL's always.
+///
+/// The engine keeps a time to the microsecond, and a column made here has no
+/// companion for the seventh digit. A value that has one stays its text in a
+/// MERGE's own copy (`copy`), which writes and compares it whole; a table the
+/// client asked for is refused.
+pub(crate) fn typed_parameters(tokens: Vec<Token>, env: &dyn Env, copy: bool) -> Result<Vec<Token>, TsqlError> {
+    let mut finer = None;
+    let typed = crate::sqlcompat::typed_outputs(tokens.clone(), true, |t, given| typed_parameter(t, given, env, false, &mut finer));
+    match finer {
+        None => Ok(typed),
+        Some(_) if copy => {
+            Ok(crate::sqlcompat::typed_outputs(tokens, true, |t, given| typed_parameter(t, given, env, true, &mut finer)))
+        }
+        Some(name) => Err(TsqlError::unsupported(format!(
+            "SELECT … INTO of @{name}, a time whose seventh digit the new column would not keep (CAST it to one of six digits)"
+        ))),
+    }
+}
+
+/// `CAST(@p AS <its declared type>)` for [`typed_parameters`]; `None` leaves
+/// it as it is. `finer` is given the name of a time with a seventh digit;
+/// `as_text` casts every type that keeps one to text, so that the branches
+/// of a UNION agree.
+fn typed_parameter(t: &Token, given: Given, env: &dyn Env, as_text: bool, finer: &mut Option<String>) -> Option<Vec<Token>> {
+    let Tok::UserVar(name) = &t.tok else { return None };
+    let ty = env.declared_type(name)?;
+    // A type the engine does not have: as before.
+    map_type(&ty).ok()?;
+    let kind = ty.first()?.ident()?.to_ascii_uppercase();
+    let number = matches!(
+        kind.as_str(),
+        "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "DECIMAL" | "NUMERIC" | "DEC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
+    );
+    // Beside a column a string or a bit is of the column's type
+    // (`ISNULL(created, @text)`, `ISNULL(n, @bit)`), as the literal is; a
+    // cast one was refused there.
+    let takes_the_others = matches!(
+        kind.as_str(),
+        "BIT" | "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "CHARACTER" | "TEXT" | "NTEXT" | "SYSNAME" | "XML"
+    );
+    match given {
+        // What `+` means of a string is read from the parameter itself.
+        Given::Operand if !number => return None,
+        Given::Part if takes_the_others => return None,
+        _ => {}
+    }
+    let text = env.param_text(name).unwrap_or_else(|| env.variable(name).and_then(|v| v.text()));
+    let keeps = keeps_ticks(&ty);
+    if keeps && text.as_deref().is_some_and(has_seventh_digit) {
+        *finer = Some(name.clone());
+    }
+    let max = || [Token::op("("), Token::word("max"), Token::op(")")];
+    let mut target = if keeps && as_text { vec![Token::word("nvarchar")] } else { ty.to_vec() };
+    // No length written: a CAST would cut the value to 30.
+    if target.len() == 1
+        && (keeps && as_text || matches!(kind.as_str(), "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "CHARACTER" | "BINARY" | "VARBINARY"))
+    {
+        target.extend(max());
+    }
+    // A string that reads as a number is sent as one (`007` was 7).
+    let binary = matches!(kind.as_str(), "BINARY" | "VARBINARY" | "IMAGE");
+    let value = match text {
+        Some(text) if !number && !binary && crate::pg_params::is_numeric_literal(&text) => literal_str(&text),
+        _ => t.clone(),
+    };
+    let mut open = Token::op("(");
+    open.space = false;
+    let mut out = vec![Token::word("CAST"), open, value, Token::word("AS")];
+    out[0].space = t.space;
+    out.extend(target);
+    out.push(Token::op(")"));
+    for part in &mut out {
+        part.span = t.span;
+    }
+    Some(out)
+}
+
+/// Whether a time's text has a seventh fractional digit that is not 0.
+fn has_seventh_digit(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(_, fraction)| {
+        let digits = fraction.as_bytes();
+        digits.len() > 6 && digits[..7].iter().all(u8::is_ascii_digit) && digits[6] != b'0'
     })
 }
 
@@ -7810,7 +7914,7 @@ fn keeps_ticks(ty: &[Token]) -> bool {
 }
 
 /// A time column's 100 ns digit companion.
-fn tick_column(column: &str) -> String {
+pub(crate) fn tick_column(column: &str) -> String {
     format!("{}{}", crate::core::rql::nullable::TICK_DIGIT_PREFIX, column)
 }
 
@@ -10540,7 +10644,9 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
     match head.as_str() {
         "SELECT" => {
             // SELECT … INTO t FROM …
-            if let Some(into) = find_top(&tokens, 1, &["INTO"]) {
+            let into = find_top(&tokens, 1, &["INTO"]);
+            let tokens = if into.is_some() { typed_parameters(tokens, cx.env, false)? } else { tokens };
+            if let Some(into) = into.and_then(|_| find_top(&tokens, 1, &["INTO"])) {
                 let (table, after) = table_name_at(&tokens, into + 1)
                     .ok_or_else(|| TsqlError::syntax("INTO needs a table"))?;
                 let mut select = tokens[..into].to_vec();
@@ -10603,6 +10709,8 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 Some("SELECT") => Kind::Query,
                 _ => Kind::Write,
             };
+            let makes = kind == Kind::Query && main.is_some_and(|m| find_top(&tokens, m + 1, &["INTO"]).is_some());
+            let tokens = if makes { typed_parameters(tokens, cx.env, false)? } else { tokens };
             Ok(Forward {
                 statements: vec![render_text(&rewrite_expr(tokens, cx)?)],
                 kind,
@@ -10959,6 +11067,25 @@ mod tests {
                 _ => None,
             }
         }
+        fn declared_type(&self, name: &str) -> Option<std::sync::Arc<[Token]>> {
+            let ty = match name {
+                "p0" => "int",
+                "p1" | "digits" => "nvarchar(20)",
+                "n" => "decimal(9, 2)",
+                "none" | "finer" => "datetime2",
+                "s" => "varchar",
+                _ => return None,
+            };
+            Some(type_tokens(&lex(ty).unwrap()))
+        }
+        fn param_text(&self, name: &str) -> Option<Option<String>> {
+            match name {
+                "digits" => Some(Some("007".into())),
+                "none" => Some(None),
+                "finer" => Some(Some("2024-01-01 10:00:00.1234567".into())),
+                _ => None,
+            }
+        }
         fn param(&self, name: &str) -> Option<ParamSlot> {
             match name {
                 "p0" => Some(ParamSlot {
@@ -11005,6 +11132,54 @@ mod tests {
 
     fn tr(e: &TestEnv, sql: &str) -> String {
         tr_named(e, sql).replace(r#" AS "?column?""#, "")
+    }
+
+    /// A parameter that is a column of the table a query makes has its
+    /// declared type there, and is as it was where a condition reads it.
+    #[test]
+    fn a_made_table_has_its_parameters_declared_types() {
+        let e = env();
+        let spaces = |s: &str| s.replace(' ', "");
+        let typed = |sql: &str, copy: bool| typed_parameters(lex(sql).unwrap(), &e, copy).map(|t| spaces(&render_text(&t)));
+        for (sql, want) in [
+            ("SELECT @p0 AS k", "SELECT CAST(@p0 AS int) AS k"),
+            ("SELECT @p0 + 1 AS k, @digits AS s", "SELECT CAST(@p0 AS int) + 1 AS k, CAST('007' AS nvarchar(20)) AS s"),
+            // What `+` means of a string is read from the parameter.
+            ("SELECT @p1 + 'x' AS s", "SELECT @p1 + 'x' AS s"),
+            ("SELECT @s AS s, @n AS n", "SELECT CAST(@s AS varchar(max)) AS s, CAST(@n AS decimal(9, 2)) AS n"),
+            (
+                "SELECT * FROM (VALUES (1, @p0), (@p0, 2)) AS v(a, b)",
+                "SELECT * FROM (VALUES (1, CAST(@p0 AS int)), (CAST(@p0 AS int), 2)) AS v(a, b)",
+            ),
+            (
+                "WITH n AS (SELECT @p0 AS i WHERE @p0 > 1 UNION ALL SELECT i + 1 FROM n WHERE i < @p0) SELECT * FROM n",
+                "WITH n AS (SELECT CAST(@p0 AS int) AS i WHERE @p0 > 1 UNION ALL SELECT i + 1 FROM n WHERE i < @p0) SELECT * FROM n",
+            ),
+            (
+                "SELECT TOP (@p0) CASE WHEN a = @p0 THEN @p0 ELSE 0 END AS c, ISNULL(@none, x) AS d, LEFT(b, @p0) AS l FROM t",
+                "SELECT TOP (@p0) CASE WHEN a = @p0 THEN CAST(@p0 AS int) ELSE 0 END AS c, ISNULL(CAST(@none AS datetime2), x) AS d, LEFT(b, @p0) AS l FROM t",
+            ),
+            // An `=` names the column.
+            ("SELECT k = @p1, d = @none FROM t", "SELECT k = CAST(@p1 AS nvarchar(20)), d = CAST(@none AS datetime2) FROM t"),
+            // Beside a column a string is of the column's type.
+            (
+                "SELECT ISNULL(d, @digits) AS a, CASE WHEN x = 1 THEN d ELSE @p1 END AS b, (@p1) AS c FROM t",
+                "SELECT ISNULL(d, @digits) AS a, CASE WHEN x = 1 THEN d ELSE @p1 END AS b, (CAST(@p1 AS nvarchar(20))) AS c FROM t",
+            ),
+            ("SELECT CAST(@p0 AS bigint) AS k, a IN (@p0) AS i FROM t", "SELECT CAST(@p0 AS bigint) AS k, a IN (@p0) AS i FROM t"),
+        ] {
+            assert_eq!(typed(sql, false).unwrap(), spaces(want), "{sql}");
+        }
+        // A time's seventh digit: whole in a copy, as text in every branch;
+        // refused where the table is the client's.
+        assert_eq!(
+            typed("SELECT @finer AS d UNION ALL SELECT @none", true).unwrap(),
+            spaces("SELECT CAST(@finer AS nvarchar(max)) AS d UNION ALL SELECT CAST(@none AS nvarchar(max))")
+        );
+        assert!(typed("SELECT @finer AS d", false).unwrap_err().message.contains("seventh digit"));
+        assert!(typed("SELECT a FROM t WHERE d = @finer", false).is_ok());
+        assert_eq!(tr(&e, "SELECT @p0 AS k INTO made"), "CREATE TABLE made AS SELECT CAST($1 AS integer) AS k");
+        assert_eq!(tr(&e, "SELECT @p0 AS k"), "SELECT $1 AS k");
     }
 
     /// The statements before the declared names are recorded.

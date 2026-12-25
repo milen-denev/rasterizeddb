@@ -5735,14 +5735,19 @@ async fn tiberius_a_recursion_stops_at_its_limit() {
         let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
         assert_eq!(number(&e), Some(530), "{e}");
     }
-    let merge = "MERGE INTO rec_row AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
-                 WHEN MATCHED THEN UPDATE SET a = t.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.i)";
+    // (A MERGE sets no column its ON reads: another one.)
+    batch(&mut c, "CREATE TABLE rec_merge (a INT, b INT); INSERT INTO rec_merge VALUES (1, 0), (2, 0)").await.unwrap();
+    let merge = "MERGE INTO rec_merge AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
+                 WHEN MATCHED THEN UPDATE SET b = s.i WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.i, 0)";
     let e = batch(&mut c, &format!("{merge};")).await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
-    let count = "SELECT count(*) FROM rec_row";
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 2);
+    // Its rows, and what it set of the two that were there.
+    let held = "SELECT count(*), sum(b) FROM rec_merge";
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (2, 0));
     batch(&mut c, &format!("{merge} OPTION (MAXRECURSION 149);")).await.unwrap();
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 150);
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (150, 3));
     let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
 
@@ -6068,6 +6073,94 @@ async fn tiberius_with_in_front_of_a_merge() {
     let r = batch(&mut c, "SELECT V FROM Wm WHERE Id = 2 SELECT COUNT(*) FROM sys.tables WHERE name LIKE '%rdb_merge%'").await.unwrap();
     assert_eq!((int(&r[0]), int(&r[1])), (vec![30], vec![0]));
     let e = batch(&mut c, "WITH n AS (SELECT Id FROM Wm) MERGE n USING Wm ON n.Id = Wm.Id WHEN MATCHED THEN DELETE;").await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
+}
+
+/// A parameter or a variable that is a column of the table a query makes has
+/// its declared type there, a NULL too: a MERGE's sources and CTEs, each a
+/// table filled first, and SELECT INTO. It was text (`s.k + 1`: 50000).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_parameter_keeps_its_type_in_a_made_table() {
+    let s = start();
+    let pg = postgres(&s).await;
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Mp (Id int PRIMARY KEY, V int); INSERT INTO Mp VALUES (1, 10), (2, 20)").await.unwrap();
+    let mut want = 20;
+    for source in [
+        "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (VALUES (@P1)) AS s(k) ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (SELECT @P1 AS k UNION ALL SELECT @P1 + 40) AS s ON t.Id = s.k + 1",
+        "WITH n AS (SELECT @P1 AS i) MERGE Mp AS t USING (SELECT i + 1 AS k FROM n) AS s ON t.Id = s.k",
+    ] {
+        let sql = format!("{source} WHEN MATCHED THEN UPDATE SET V = V + @P2;");
+        let n = c.execute(sql.as_str(), &[&1i32, &5i32]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(n.total(), 1, "{sql}");
+        want += 5;
+        let r = batch(&mut c, "SELECT V FROM Mp WHERE Id = 2").await.unwrap();
+        assert_eq!(int(&r[0]), [want], "{sql}");
+    }
+    // A NULL is one of its type: it matches nothing, and fails nothing.
+    let n = c
+        .execute(
+            "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1 WHEN MATCHED THEN UPDATE SET V = 0;",
+            &[&Option::<i32>::None],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n.total(), 0);
+
+    let names = ["i", "b", "s", "d", "n", "t", "u", "vb", "bi"];
+    let types = "@i int, @b bigint, @s smallint, @d decimal(9, 2), @n nvarchar(20), @t datetime2, @u uniqueidentifier, @vb varbinary(8), @bi bit";
+    let values = [
+        ("5", "6", "7", "1.50", "N'007'", "'2024-01-02 03:04:05.5'", "'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "0x0102", "1"),
+        ("NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"),
+    ];
+    let list = names.map(|n| format!("@{n} AS {n}")).join(", ");
+    let made = [
+        "integer",
+        "bigint",
+        "smallint",
+        "numeric(9,2)",
+        "character varying(20)",
+        "timestamp without time zone",
+        "uuid",
+        "bytea",
+        "boolean",
+    ];
+    for (k, v) in values.iter().enumerate() {
+        let v = [v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8];
+        let given = names.iter().zip(v).map(|(n, v)| format!("@{n} = {v}")).collect::<Vec<_>>().join(", ");
+        let declared = types
+            .split(", @")
+            .zip(v)
+            .map(|(d, v)| format!("DECLARE @{} = {v};", d.trim_start_matches('@')))
+            .collect::<String>();
+        for (table, sql) in [
+            (format!("mp_param{k}"), format!("EXEC sp_executesql N'SELECT {list} INTO mp_param{k}', N'{types}', {given}")),
+            (format!("mp_var{k}"), format!("{declared} SELECT {list} INTO mp_var{k}")),
+        ] {
+            batch(&mut c, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let columns = format!(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attnum > 0 AND NOT attisdropped AND attrelid = '{table}'::regclass ORDER BY attnum"
+            );
+            let got: Vec<String> = pg.query(columns.as_str(), &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+            assert_eq!(got, made, "{table}");
+        }
+    }
+    let r = batch(&mut c, "SELECT n FROM mp_param0; SELECT COUNT(*) FROM mp_param1 WHERE i IS NULL AND t IS NULL AND vb IS NULL").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("007".to_string())]);
+    assert_eq!(int(&r[1]), [1]);
+
+    // A seventh digit: kept by a MERGE, and refused where the new table's
+    // column would not have it.
+    let finer = "DECLARE @t datetime2 = '2024-01-01 10:00:00.1234567';";
+    batch(&mut c, "CREATE TABLE Mt (Id int PRIMARY KEY, T datetime2)").await.unwrap();
+    let sql = format!("{finer} MERGE Mt AS m USING (SELECT 1 AS k, @t AS t) AS s ON m.Id = s.k WHEN NOT MATCHED THEN INSERT (Id, T) VALUES (s.k, s.t);");
+    batch(&mut c, &sql).await.unwrap();
+    let r = batch(&mut c, "SELECT CONVERT(varchar(30), T, 121) FROM Mt").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("2024-01-01 10:00:00.1234567".to_string())]);
+    let e = batch(&mut c, &format!("{finer} SELECT @t AS t INTO mp_finer")).await.unwrap_err();
     assert_eq!(number(&e), Some(40000), "{e}");
 }
 
