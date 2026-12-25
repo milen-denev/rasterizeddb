@@ -2494,9 +2494,12 @@ pub(crate) async fn build_model(
             tuples,
         });
     }
+    // (One whose referenced table was dropped went with it.)
+    let there: Vec<i64> = rels.iter().map(|r| r.oid).collect();
     for (table, kept) in Box::pin(crate::core::rql::unenforced::load(database, tx)).await {
         let Some(rel) = rels.iter_mut().find(|r| r.name == table) else { continue };
-        rel.constraints.extend(unenforced_constraint(&table, &kept.name, &kept.definition, &rel.columns));
+        let row = unenforced_constraint(&table, &kept.name, &kept.definition, &rel.columns);
+        rel.constraints.extend(row.filter(|c| c.contype != "f" || there.contains(&c.foreign_table)));
     }
     // A foreign key's referenced column, by the parent's numbering.
     let parents: HashMap<i64, Vec<(String, i64)>> = rels
