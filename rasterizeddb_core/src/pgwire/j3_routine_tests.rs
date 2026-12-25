@@ -188,6 +188,9 @@ async fn a_strict_function_is_not_asked_for_null() {
         ("select sw from sw(1)", &["4"]),
         ("create function sp(a int) returns setof int language sql strict as '(select 1) union all (select 2)'", &[]),
         ("select sp from sp(1) order by sp", &["1", "2"]),
+        ("select t.id, x from t, sw(t.id) as x order by 1", &["1,4", "2,4", "3,4"]),
+        ("create function sv() returns setof int language sql as '(values (1), (2))'", &[]),
+        ("select sv + 1 from sv() order by 1", &["2", "3"]),
         ("create function loose(a int) returns int language sql as 'select 1'", &[]),
         ("select loose(null)", &["1"]),
         ("alter function loose(int) strict", &[]),
@@ -322,6 +325,11 @@ async fn a_name_is_told_by_its_blocks_label() {
         ("create function k(int) returns text language plpgsql as $$ declare x alias for y; y int := 1; begin return x; end $$", &["!42704"]),
         ("create function k(int) returns text language plpgsql as $$ declare y int := 1; x alias for y; z alias for x; begin return z; end $$", &[]),
         ("select k(0)", &["1"]),
+        // What a trigger's function reads, and the columns it returns, are there too.
+        ("create function tr() returns trigger language plpgsql as $$ declare n alias for new; op alias for tg_op; begin n.id := n.id + length(op); return n; end $$", &[]),
+        ("create function tr2() returns trigger language plpgsql as $$ declare n alias for nope; begin return n; end $$", &["!42704"]),
+        ("create function rt(a int) returns table (b int) language plpgsql as $$ declare x alias for b; begin x := a; return next; end $$", &[]),
+        ("select * from rt(5)", &["5"]),
         ("create function f2(a int) returns int language plpgsql as $$ begin return f2.a * 2; end $$", &[]),
         ("select f2(id) from t order by id", &["2", "4"]),
     ])
