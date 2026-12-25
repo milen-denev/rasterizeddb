@@ -336,6 +336,60 @@ async fn a_name_is_told_by_its_blocks_label() {
     .await;
 }
 
+/// What is written through an alias or a quoted name is what is read by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_name_is_one_variable_wherever_it_stands() {
+    agree(&[
+        ("create table t (id int, v text)", &[]),
+        ("insert into t values (1, 'a'), (2, 'b')", &[]),
+        ("create function f1(a int) returns int language plpgsql as $$ declare \"C d\" alias for a; begin \"C d\" := 7; return a; end $$", &[]),
+        ("select f1(1)", &["7"]),
+        ("create function f2(int) returns int language plpgsql as $$ declare \"C d\" alias for $1; \"E\" alias for \"C d\"; begin \"E\" = \"C d\" + 1; return $1 * 10 + \"E\"; end $$", &[]),
+        ("select f2(1)", &["22"]),
+        ("create function f3(a int, out b int, inout c int) language plpgsql as $$ declare \"B\" alias for b; \"C\" alias for c; begin \"B\" := a + \"C\"; \"C\" := 9; end $$", &[]),
+        ("select * from f3(1, 2)", &["3,9"]),
+        ("create function f3o(a int, out b int) language plpgsql as $$ declare \"B\" alias for $2; begin \"B\" := a + 1; end $$", &[]),
+        ("select f3o(1)", &["2"]),
+        // Names of other cases are other variables.
+        ("create function f4() returns text language plpgsql as $$ declare \"My Var\" int := 1; \"my var\" int := 2; \"A\" int := 3; a int := 4; begin \"My Var\" := 10; \"A\" := 30; select 5 into \"my var\"; return \"My Var\" || ',' || \"my var\" || ',' || \"A\" || ',' || a || ',' || \"a\"; end $$", &[]),
+        ("select f4()", &["10,5,30,4,4"]),
+        ("create function f5() returns text language plpgsql as $$ declare \"X y\" int; \"Z,z\" text; \"N n\" int; begin select id, v into \"X y\", \"Z,z\" from t where id = 2; get diagnostics \"N n\" = row_count; execute 'select 5, $1' into \"X y\", \"Z,z\" using \"Z,z\" || '!'; return \"X y\" || \"Z,z\" || \"N n\"; end $$", &[]),
+        ("select f5()", &["5b!1"]),
+        ("create function f6() returns text language plpgsql as $$ declare \"S\" int := 0; \"I i\" int := 100; \"R r\" record; begin for \"I i\" in 1..3 loop \"S\" := \"S\" + \"I i\"; end loop; for \"R r\" in select id, v from t order by id loop \"S\" := \"S\" + \"R r\".id; end loop; for \"I i\" in select id from t order by id loop \"S\" := \"S\" + 100 * \"I i\"; end loop; \"R r\".v := 'q'; return \"S\" || ',' || \"I i\" || ',' || \"R r\".v; end $$", &[]),
+        ("select f6()", &["309,2,q"]),
+        ("create function f7() returns text language plpgsql as $$ declare \"C c\" cursor for select id from t order by id; \"N n\" int; \"R\" int; begin open \"C c\"; fetch \"C c\" into \"N n\"; close \"C c\"; insert into t values (3, 'c') returning id into \"R\"; return \"N n\" || ',' || \"R\"; end $$", &[]),
+        ("select f7()", &["1,3"]),
+        ("create function f8() returns text language plpgsql as $$ declare a int[] := '{1,2,3}'; \"A a\" alias for a; begin \"A a\"[2] := 20; return a::text || \"A a\"[2]; end $$", &[]),
+        ("select f8()", &["{1,20,3}20"]),
+        ("create function f9() returns text language plpgsql as $$ declare r record; \"R\" alias for r; k t; \"K\" alias for k; begin select 1 as id, 'z' as v into \"R\"; \"R\".v := 'y'; select * into \"K\" from t where id = 1; \"K\".id := 5; return r.v || k.v || k.id; end $$", &[]),
+        ("select f9()", &["ya5"]),
+        ("create function f10() returns text language plpgsql as $$ <<\"Bl k\">> declare \"V v\" int := 1; begin declare \"V v\" int := 2; begin \"Bl k\".\"V v\" := 9; return \"Bl k\".\"V v\" || ',' || \"V v\"; end; end $$", &[]),
+        ("select f10()", &["9,2"]),
+        ("create function f11(\"Aa\" int) returns int language plpgsql as $$ declare \"X x\" alias for \"Aa\"; begin \"X x\" := 3; return \"Aa\"; end $$", &[]),
+        ("select f11(1)", &["3"]),
+        ("create function f12(\"Aa\" int) returns int language plpgsql as $$ begin return \"Aa\" + 1; end $$", &[]),
+        ("select f12(id) from t order by id", &["2", "3", "4"]),
+        ("create procedure p(inout \"Aa\" int, out b int) language plpgsql as $$ begin \"Aa\" := \"Aa\" + 1; b := 5; end $$", &[]),
+        ("create function f13() returns text language plpgsql as $$ declare \"Va r\" int := 1; w int; \"W\" alias for w; begin call p(\"Va r\", \"W\"); return \"Va r\" || ',' || w; end $$", &[]),
+        ("select f13()", &["2,5"]),
+        // In a statement that reads a table, and the columns a write names.
+        ("create function f14() returns int language plpgsql as $$ declare \"Q q\" int := 2; r int; begin update t set v = \"Q q\" where id = \"Q q\"; select id into r from t where v = \"Q q\"::text; return r; end $$", &[]),
+        ("select f14()", &["2"]),
+        ("create function f15(a int) returns int language plpgsql as $$ declare id alias for a; begin insert into t (id, v) values (id, 'ins'); return (select count(*) from t where t.id = f15.a); end $$", &[]),
+        ("select f15(41)", &["1"]),
+        // An alias is there for what follows it.
+        ("create function f16(x int, y int) returns int language plpgsql as $$ declare k int := x; x alias for y; begin x := 5; return k * 10 + y; end $$", &[]),
+        ("select f16(1, 2)", &["15"]),
+        ("create function f17(a int) returns int language plpgsql as $$ declare a alias for $1; b int := 4; \"a\" alias for b; begin return a; end $$", &["!42601"]),
+        ("create function f17(a int) returns int language plpgsql as $$ declare \"C d\" alias for \"A\"; begin return a; end $$", &["!42704"]),
+        ("create function tr() returns trigger language plpgsql as $$ declare \"N n\" alias for new; begin \"N n\".v := \"N n\".v || '+'; select 99 into \"N n\".id; return \"N n\"; end $$", &[]),
+        ("create trigger t_u before update on t for each row execute function tr()", &[]),
+        ("update t set id = id where id = 1", &[]),
+        ("select * from t where id = 99", &["99,a+"]),
+    ])
+    .await;
+}
+
 /// A name that is a variable and a column is refused, or is what the option says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn variable_conflict_says_which_a_name_is() {

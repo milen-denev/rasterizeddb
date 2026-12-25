@@ -1269,6 +1269,35 @@ impl<'a> Text<'a> {
         found > 0 && found == times
     }
 
+    /// Puts the name `word` at `at`, a variable's too, where it belongs in
+    /// `found`.
+    fn told_beside(&self, at: usize, word: String, columns: Columns<'_>, found: &mut Beside) {
+        let place = (self.spans[at].clone(), word.clone());
+        if self.names_a_target(at) {
+            found.columns.push(place);
+            return;
+        }
+        if !self.reads_a_value(at) {
+            return;
+        }
+        let owner = self.owner(&word, at, columns);
+        // (An item that is the variable alone has no name once its value
+        // stands there.)
+        let named = !matches!(owner, Owner::Nobody) || (1..self.toks.len()).any(|i| self.kw(i - 1, "AS") && self.key(i).as_ref() == Some(&word));
+        if named && (self.means_an_output(at, &word, columns) || self.orders_by_an_output(at, &word)) {
+            found.columns.push(place);
+            return;
+        }
+        match owner {
+            Owner::Column(item) if self.has(item, &word, columns) == Some(true) => found.either.push(place),
+            Owner::Merged(..) => found.either.push(place),
+            Owner::Unsure if self.is_of_both(at, &word, columns) => found.either.push(place),
+            Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
+            Owner::Nobody => found.free.push(place),
+            Owner::Row(_) => {}
+        }
+    }
+
     fn reads_relations(&self) -> bool {
         self.items().next().is_some()
     }
@@ -1622,6 +1651,8 @@ pub(crate) struct Beside {
     pub either: Vec<(Range<usize>, String)>,
     /// Those of a relation whose columns are not known.
     pub unsure: Vec<(Range<usize>, String)>,
+    /// Those that no column there has.
+    pub free: Vec<(Range<usize>, String)>,
 }
 
 /// The names in `sql`, a statement of a PL/pgSQL body, that are a variable
@@ -1641,27 +1672,31 @@ pub(crate) fn beside_columns(sql: &str, is_variable: &dyn Fn(&str) -> bool, colu
         {
             continue;
         }
-        let place = (text.spans[at].clone(), word.clone());
-        if text.names_a_target(at) {
-            found.columns.push(place);
-        } else if !text.reads_a_value(at) {
+        text.told_beside(at, word, columns, &mut found);
+    }
+    found
+}
+
+/// What the quoted names of a PL/pgSQL statement mean that a variable, a row
+/// or a block of its body has. `named` answers whether one does, by the name
+/// and whether a `.` follows it. (What is `free` can only be the body's.)
+pub(crate) fn quoted_beside(sql: &str, named: &dyn Fn(&str, bool) -> bool, columns: Columns<'_>) -> Beside {
+    let text = Text::new(sql);
+    let mut found = Beside::default();
+    for at in 0..text.toks.len() {
+        if !matches!(text.toks[at], Tok::Word { quoted: true, .. }) || text.after_dot(at) {
             continue;
-        } else {
-            let owner = text.owner(&word, at, columns);
-            // (An item that is the variable alone has no name once its value
-            // stands there.)
-            let named = !matches!(owner, Owner::Nobody) || (1..text.toks.len()).any(|i| text.kw(i - 1, "AS") && text.key(i).as_ref() == Some(&word));
-            if named && (text.means_an_output(at, &word, columns) || text.orders_by_an_output(at, &word)) {
-                found.columns.push(place);
-                continue;
-            }
-            match owner {
-                Owner::Column(item) if text.has(item, &word, columns) == Some(true) => found.either.push(place),
-                Owner::Merged(..) => found.either.push(place),
-                Owner::Unsure if text.is_of_both(at, &word, columns) => found.either.push(place),
-                Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
-                Owner::Row(_) | Owner::Nobody => {}
-            }
+        }
+        let Some(word) = text.key(at) else { continue };
+        let qualifies = text.punct(at + 1, '.');
+        if !named(&word, qualifies) {
+            continue;
+        }
+        let of_cursor = at > 1 && text.kw(at - 1, "OF") && text.kw(at - 2, "CURRENT");
+        if of_cursor || qualifies && !text.has_label(&word) {
+            found.free.push((text.spans[at].clone(), word));
+        } else if !qualifies {
+            text.told_beside(at, word, columns, &mut found);
         }
     }
     found
@@ -1993,6 +2028,25 @@ mod tests {
             let found = beside_columns(sql, &|w| ["id", "v", "n"].contains(&w), &tables);
             let got = [&found.columns, &found.either, &found.unsure].map(|l| names(l)).join(" / ");
             assert_eq!(got, want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_variable_is_told_from_a_column() {
+        for (sql, want) in [
+            ("\"N n\" + 1", "0"),
+            ("SELECT \"N n\", \"v\" FROM s WHERE id = \"N n\"", "7 36"),
+            ("SELECT s.v AS \"N n\" FROM s ORDER BY \"N n\"", ""),
+            ("INSERT INTO s (\"v\") VALUES (\"N n\")", "28"),
+            ("SELECT \"N n\" FROM nosuch", ""),
+            ("\"R\".a + t.\"R\"", "0"),
+            ("SELECT \"R\".id FROM s \"R\"", ""),
+            ("DELETE FROM s WHERE CURRENT OF \"N n\"", "31"),
+            ("'a'::\"N n\" || f(\"N n\" => 1)", ""),
+        ] {
+            let named = |w: &str, qualifies: bool| if qualifies { w == "R" } else { ["N n", "v"].contains(&w) };
+            let free: Vec<String> = quoted_beside(sql, &named, &tables).free.iter().map(|(at, _)| at.start.to_string()).collect();
+            assert_eq!(free.join(" "), want, "{sql}");
         }
     }
 

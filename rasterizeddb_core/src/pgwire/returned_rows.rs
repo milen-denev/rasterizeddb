@@ -95,7 +95,7 @@ impl<'a> ReturnedRows<'a> {
     /// The row those variables hold.
     fn of_variables(&self, vars: &Vars) -> Vec<Option<String>> {
         let value = |name: &String| {
-            vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n.eq_ignore_ascii_case(name)).and_then(|v| v.2.clone())
+            plpgsql_statements::output_of(vars, name).and_then(|at| vars[at].2.clone())
         };
         self.rows.columns.iter().map(|(name, _)| value(name)).collect()
     }

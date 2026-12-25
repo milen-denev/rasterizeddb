@@ -1,7 +1,7 @@
 //! Reading PL/pgSQL's cursors: `c CURSOR (a int) FOR SELECT …`, `OPEN`,
 //! `FETCH`, `MOVE` and `CLOSE`. They are run by `pgwire::plpgsql_cursors`.
 
-use crate::core::rql::triggers::{PlStmt, Refusal, head, keyword_at, name_of};
+use crate::core::rql::triggers::{PlStmt, Refusal, head, keyword_at, name_of, target_name, target_names};
 use crate::core::sql_scan::{matching_close, quoted_end, split_top_level};
 
 /// Between the parts of a bound cursor's declaration, which stands where a
@@ -121,10 +121,7 @@ fn named(text: &str) -> Result<(String, &str), Refusal> {
         return Err(near(text));
     }
     // (`block.c` keeps its block.)
-    let name = match name.contains('.') {
-        true => name.to_ascii_lowercase(),
-        false => name_of(name),
-    };
+    let name = target_name(name).unwrap_or_else(|| name_of(name));
     Ok((name, text[end..].trim_start()))
 }
 
@@ -154,10 +151,7 @@ pub(crate) fn fetch(item: &str, moving: bool) -> Result<PlStmt, Refusal> {
     let mut targets = Vec::new();
     if !moving {
         let into = keyword_at(text, "INTO").ok_or_else(|| near(""))?;
-        targets = text[into + 4..].split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-        if targets.is_empty() || targets.iter().any(|t| !t.contains('"') && t.contains(char::is_whitespace)) {
-            return Err(("42601", format!("FETCH … INTO names no variable: {item}")));
-        }
+        targets = target_names(&text[into + 4..]).ok_or_else(|| ("42601", format!("FETCH … INTO names no variable: {item}")))?;
         text = text[..into].trim_end();
     }
     let from = ["FROM", "IN"].iter().filter_map(|w| Some((keyword_at(text, w)?, w.len()))).min();
@@ -347,6 +341,7 @@ mod tests {
         assert_eq!(read("MOVE FORWARD ALL IN c"), "FORWARD ALL  c ");
         assert_eq!(read("MOVE n + 1 FROM c"), "FORWARD n + 1 c ");
         assert_eq!(read("FETCH BACKWARD FROM \"C\" INTO r"), "BACKWARD  C r");
+        assert_eq!(read("FETCH \"C c\" INTO \"N, n\", R.\"X y\""), "NEXT  C c N, n,r.X y");
         assert_eq!(read("FETCH ALL FROM c INTO r"), "0A000 FETCH statement cannot return multiple rows");
         assert_eq!(read("FETCH NEXT c INTO r"), "42601 expected FROM or IN at or near \"c\"");
     }

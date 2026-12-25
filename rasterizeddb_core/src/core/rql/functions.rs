@@ -2086,6 +2086,15 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
     if routine.language != "plpgsql" || routine.body.trim_start().starts_with('#') {
         return;
     }
+    // (A parameter read by its quoted name, in a body that is put in and not
+    // run: the names there are the caller's.)
+    if routine.declared.is_empty() && plpgsql_return_expression(&routine.body).is_some() {
+        let places = super::plpgsql_inline::quoted_among(&routine.body, &routine.arg_names);
+        if !places.is_empty() {
+            let edits = places.into_iter().map(|(at, n)| (at, format!("${}", n + 1))).collect();
+            routine.body = crate::core::sql_scan::put_in(&routine.body, edits);
+        }
+    }
     let expression = plpgsql_return_expression(&routine.body);
     if expression.is_none() && super::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_none() {
         return;
@@ -2115,6 +2124,16 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
     };
 }
 
+/// `plpgsql_inline::as_expression` of `routine`; `None` where its body names
+/// a parameter in quotes too, which only running it tells from a column.
+fn computed_expression(routine: &Routine) -> Option<String> {
+    use super::plpgsql_inline::{as_expression, quotes_one_of};
+    if quotes_one_of(&routine.body, &routine.arg_names) {
+        return None;
+    }
+    as_expression(&routine.body, &routine.return_type)
+}
+
 /// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
 /// in where it is called, spelled as `rewrite_statement_text` leaves a
 /// statement. Any other is kept as it is.
@@ -2128,7 +2147,7 @@ pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> 
     let body = match routine.language.as_str() {
         "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
         "plpgsql" => plpgsql_return_expression(&routine.body)
-            .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
+            .or_else(|| computed_expression(routine))
             .map(|expression| format!("SELECT {expression}")),
         _ => None,
     };
@@ -3600,7 +3619,7 @@ pub(super) fn body_of(routine: &Routine) -> Result<String, Refusal> {
         }
         // (An `OUT` parameter is a variable, which only running it has.)
         _ => match Some(routine).filter(|r| r.declared.is_empty()).and_then(|r| {
-            plpgsql_return_expression(&r.body).or_else(|| crate::core::rql::plpgsql_inline::as_expression(&r.body, &r.return_type))
+            plpgsql_return_expression(&r.body).or_else(|| computed_expression(r))
         }) {
             Some(expression) => format!("SELECT {expression}"),
             None if routine.return_type == "trigger" => {

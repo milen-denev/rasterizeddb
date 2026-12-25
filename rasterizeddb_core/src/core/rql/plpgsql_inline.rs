@@ -45,6 +45,11 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     }
     let mut scope = Scope { values: Vec::new(), types: Vec::new(), fixed: Vec::new() };
     let mut written = 0usize;
+    // Read by a quoted name, which nothing is put in the place of here.
+    let names: Vec<String> = block.declarations.iter().map(|(name, ..)| name.clone()).collect();
+    if names.iter().any(|name| simple_name(name).is_none()) || quotes_one_of(body, &names) {
+        return None;
+    }
     for (name, ty, init) in &block.declarations {
         if name == crate::core::rql::plpgsql_statements::LABEL || crate::core::rql::plpgsql_cursors::is_bound(ty) {
             return None;
@@ -54,7 +59,7 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
         if not_null || is_row(name, ty, body) {
             return None;
         }
-        let name = name.to_ascii_lowercase();
+        let name = name.clone();
         let ty = &crate::core::rql::type_modifier::without_bit_length(ty).to_string();
         if constant {
             scope.fixed.push(name.clone());
@@ -209,11 +214,65 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
     }
 }
 
-/// A variable's name as an assignment writes it: one identifier, lowercase.
+/// A variable's name as an assignment writes it: one identifier, lowercase
+/// (one with a capital was quoted).
 fn simple_name(target: &str) -> Option<String> {
     let t = target.trim();
-    (!t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !t.starts_with(|c: char| c.is_ascii_digit()))
-        .then(|| t.to_ascii_lowercase())
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    (!t.is_empty() && t.chars().all(plain) && !t.starts_with(|c: char| c.is_ascii_digit())).then(|| t.to_string())
+}
+
+/// The quoted names in `body` that are one of `names` and that only a
+/// variable has: where they stand, and which. In a statement that reads or
+/// writes a table one is taken for a column's.
+pub(crate) fn quoted_among(body: &str, names: &[String]) -> Vec<(std::ops::Range<usize>, usize)> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, quoted_end, same_stored_name, skip_comment, skip_quoted};
+    let mut found = Vec::new();
+    if names.is_empty() || !body.contains('"') {
+        return found;
+    }
+    let bytes = body.as_bytes();
+    // The statement's own, until its end tells whether it reads a table.
+    let mut own = Vec::new();
+    let (mut from, mut i) = (0, 0);
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b';' {
+            let reads = ["FROM", "UPDATE", "RETURNING", "MERGE"].iter().any(|w| contains_ignore_ascii_case(&body[from..i], w.as_bytes()));
+            if !reads {
+                found.append(&mut own);
+            }
+            own.clear();
+            i += 1;
+            from = i;
+            continue;
+        }
+        if bytes[i] != b'"' {
+            i = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)).map_or(i + 1, |end| end.clamp(i + 1, bytes.len()));
+            continue;
+        }
+        let start = i;
+        i = quoted_end(bytes, i, b'"').clamp(start + 1, bytes.len());
+        let (before, after) = (body[..start].trim_end(), body[i..].trim_start());
+        // Part of a longer name, a type, an alias, an argument's name or what
+        // an assignment writes.
+        let alias = before.len() < start
+            && before.len() >= 2
+            && before.as_bytes()[before.len() - 2..].eq_ignore_ascii_case(b"AS")
+            && !before.as_bytes()[..before.len() - 2].last().is_some_and(|b| is_identifier_byte(*b));
+        if alias || before.ends_with('.') || before.ends_with("::") || after.starts_with(['.', '(']) || after.starts_with("=>") || after.starts_with(":=") {
+            continue;
+        }
+        let name = crate::core::rql::triggers::name_of(&body[start..i]);
+        if let Some(n) = names.iter().position(|n| !n.is_empty() && same_stored_name(n, &name)) {
+            own.push((start..i, n));
+        }
+    }
+    found
+}
+
+/// Whether `body` reads one of the variables `names` by a quoted name.
+pub(crate) fn quotes_one_of(body: &str, names: &[String]) -> bool {
+    !quoted_among(body, names).is_empty()
 }
 
 /// `SELECT a, b FROM …` (its `INTO` taken off) as one scalar subquery per
@@ -334,6 +393,22 @@ mod tests {
         // The word in a string is no `FOUND`; a constant is read as any other.
         let e = as_expression("DECLARE c CONSTANT int := 2; BEGIN CASE abs(x) WHEN c THEN RETURN 'not found'; ELSE RETURN 'y'; END CASE; END", "text");
         assert_eq!(e.as_deref(), Some("(CASE WHEN ((abs(x)) IN (CAST((2) AS int))) THEN ('not found') ELSE ('y') END)"));
+    }
+
+    #[test]
+    fn a_quoted_name_is_left_to_be_run() {
+        for body in [
+            "DECLARE \"D\" int := 2; BEGIN \"D\" := 3; RETURN \"D\"; END",
+            "DECLARE d int := 2; BEGIN d := 3; RETURN \"d\"; END",
+            "BEGIN \"A\" := 3; RETURN a; END",
+        ] {
+            assert_eq!(as_expression(body, "int"), None, "{body}");
+        }
+        assert_eq!(as_expression("DECLARE d int := 2; BEGIN \"d\" := 3; RETURN d; END", "int").as_deref(), Some("(CAST((3) AS int))"));
+        let names = ["Aa".to_string(), "b".to_string()];
+        let places = |text: &str| super::quoted_among(text, &names).into_iter().map(|(at, n)| (at.start, n)).collect::<Vec<_>>();
+        assert_eq!(places("RETURN \"Aa\" + \"b\" + \"aa\" + t.\"b\" + 1::\"b\" || '\"b\"'"), [(7, 0), (14, 1)]);
+        assert_eq!(places("SELECT \"b\" INTO c FROM t; RETURN \"b\""), [(33, 1)]);
     }
 
     /// Each statement read takes a copy of the values before it: many long

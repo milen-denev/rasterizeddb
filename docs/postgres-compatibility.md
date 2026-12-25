@@ -2623,8 +2623,9 @@ source) all run now and are no longer gaps. What is still missing:
   parameters written `f.a`, and `WHEN query_canceled`, which takes a statement
   stopped by its `statement_timeout`, not one stopped by a limit the server
   holds the session to. Refused (0A000): a cursor over a write with
-  `RETURNING`, a cursor argument that is a row, and an `ALIAS FOR` in a nested
-  block. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
+  `RETURNING`, a cursor argument that is a row, an `ALIAS FOR` in a nested
+  block, and one for a variable that a block or a loop inside the body declares
+  again. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
   `CREATE FUNCTION`, `CREATE PROCEDURE` and `ALTER FUNCTION` take `SET name TO
   value`, `SET name FROM CURRENT` and `RESET`; the value holds for the call and
   goes back after it, on an error too. `COST`, `ROWS`, `PARALLEL` and
