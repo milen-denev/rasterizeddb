@@ -3476,3 +3476,41 @@ async fn a_definers_sequence_calls_are_its_owners() {
         assert!(e.contains("permission denied for sequence"), "{sql}: {e}");
     }
 }
+
+/// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
+/// who may read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequences_value_is_told_to_who_may_read_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["none", "some"]).await;
+    for sql in [
+        "CREATE SEQUENCE told_s",
+        "SELECT nextval('told_s'), nextval('told_s')",
+        "CREATE TABLE told_t (id SERIAL PRIMARY KEY, a INT)",
+        "INSERT INTO told_t (a) VALUES (1)",
+        "GRANT USAGE ON SEQUENCE told_s TO some",
+        "GRANT SELECT ON told_t TO some",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (role, superuser, shown) in [("rasterized", true, true), ("some", false, true), ("none", false, false)] {
+        act_as(&mut s, (!superuser).then_some(role));
+        for (sequence, value) in [("told_s", "2"), ("told_t_id_seq", "1")] {
+            let viewer = crate::core::cancel::Viewer { user: role.to_string(), superuser };
+            let ask = format!("SELECT coalesce(last_value::text, 'hidden') FROM pg_sequences WHERE sequencename = '{sequence}'");
+            let got = crate::core::cancel::VIEWER.scope(viewer, first_cell(&db, &mut s, &ask)).await;
+            assert_eq!(got.as_deref(), Some(if shown { value } else { "hidden" }), "{role} {sequence}");
+        }
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "SET synchronize_seqscans TO off").await;
+    for sequence in ["told_s", "told_t_id_seq"] {
+        let ask = format!("SELECT last_value, is_called FROM public.{sequence}");
+        act_as(&mut s, Some("some"));
+        ok(&db, &mut s, &ask).await;
+        act_as(&mut s, Some("none"));
+        let e = refused(&db, &mut s, &ask).await;
+        assert!(e.contains(&format!("permission denied for sequence {sequence}")), "{e}");
+    }
+}

@@ -1898,7 +1898,20 @@ async fn build(
         }
         "sequences" | "pg_sequences" => {
             let mut rows = Vec::new();
+            // The value a sequence is at is NULL to who may not read it, as in
+            // PostgreSQL.
+            let asked = match crate::core::cancel::viewer().filter(|who| view == "pg_sequences" && !who.superuser) {
+                Some(who) => Some((
+                    who.user,
+                    crate::core::rql::privileges::load_shared(database, view_tx).await?,
+                    crate::core::rql::sequence_catalog::implicit_sequences(database),
+                )),
+                None => None,
+            };
             for seq in &sequences {
+                let last = seq.last.filter(|_| {
+                    asked.as_ref().is_none_or(|(role, acl, columns)| crate::core::rql::sequence_rights::told(acl, role, &seq.name, columns))
+                });
                 rows.push(match view {
                     "sequences" => format!(
                         "INSERT INTO {} (sequence_catalog, sequence_schema, sequence_name, data_type, start_value, \
@@ -1929,7 +1942,7 @@ async fn build(
                         seq.increment,
                         if seq.cycle { "TRUE" } else { "FALSE" },
                         seq.cache,
-                        seq.last.map_or("NULL".to_string(), |v| v.to_string())
+                        last.map_or("NULL".to_string(), |v| v.to_string())
                     ),
                 });
             }

@@ -52,6 +52,21 @@ fn of_table(rows: &[AclRow], role: &str, func: &str, table: &str) -> bool {
     needs.iter().any(|p| privileges::allows(rows, role, table, p))
 }
 
+/// Whether `role` may be told the value sequence `name` is at, as `currval`
+/// and a read of the sequence are asked: USAGE or SELECT on it, or SELECT on
+/// the table whose column's it is (`columns`,
+/// `sequence_catalog::implicit_sequences`).
+pub(crate) fn told(rows: &[AclRow], role: &str, name: &str, columns: &[(String, String, String)]) -> bool {
+    let of = columns.iter().find(|(s, _, _)| s == name);
+    allowed(rows, role, "currval", name, || of.map(|(_, table, _)| table.clone()))
+        // (One `ADD COLUMN … SERIAL` made has the owner its table has.)
+        || of.is_some_and(|(_, table, column)| {
+            sequence::sequence_name(table, column) == name
+                && privileges::owner_of(rows, name) == privileges::owner_of(rows, table)
+                && of_table(rows, role, "currval", table)
+        })
+}
+
 /// Who a statement's sequence calls are asked of.
 pub struct Asked {
     database: Arc<Database>,
