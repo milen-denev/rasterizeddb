@@ -2791,9 +2791,12 @@ fn named_objects(stmt: &str) -> Option<Named> {
     }
 }
 
-/// The table a `CREATE [UNIQUE] INDEX` is on; `None` when it cannot be read.
-fn indexed_table(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<String> {
-    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at};
+/// The table a `CREATE [UNIQUE] INDEX` is on, by the name it is kept under
+/// (`sql_scan::SPACE_IN_NAME`); `None` when it cannot be read. What a block
+/// locks for the statement (`block_ddl::targets`) is read here too: read
+/// another way, it locked a table nobody had been asked about.
+pub(crate) fn indexed_table(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, is_kw, name_at};
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
     let word = |i: usize| matches!(toks.get(i), Some(Tok::Word { .. }));
     let mut at = if kw(1, "UNIQUE") { 3 } else { 2 };
@@ -2816,13 +2819,14 @@ fn indexed_table(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<String>
     if !kw(at, "ON") {
         return None;
     }
-    let (name, _, next) = relation_span_at(toks, at + 1)?;
-    (toks.get(next) == Some(&Tok::Punct('(')) || kw(next, "USING")).then_some(name)
+    let (name, _, next, _) = name_at(toks, at + 1)?;
+    (toks.get(next) == Some(&Tok::Punct('(')) || kw(next, "USING")).then(|| name.replace(' ', crate::core::sql_scan::SPACE_IN_NAME))
 }
 
-/// The indexes a `DROP INDEX` names; `None` when it cannot be read.
-fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<String>> {
-    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at};
+/// The indexes a `DROP INDEX` names, as [`indexed_table`] names a table;
+/// `None` when it cannot be read.
+pub(crate) fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<String>> {
+    use crate::core::rql::lock_set::{Tok, is_kw, name_at};
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
     let mut at = 2;
     if kw(at, "CONCURRENTLY") {
@@ -2833,8 +2837,8 @@ fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<S
     }
     let mut names = Vec::new();
     loop {
-        let (name, _, next) = relation_span_at(toks, at)?;
-        names.push(name);
+        let (name, _, next, _) = name_at(toks, at)?;
+        names.push(name.replace(' ', crate::core::sql_scan::SPACE_IN_NAME));
         at = next;
         if toks.get(at) != Some(&Tok::Punct(',')) {
             break;
@@ -4119,9 +4123,14 @@ mod tests {
             assert_eq!(on(sql).as_deref(), Some("sec"), "{sql}");
         }
         assert_eq!(on("CREATE INDEX i sec (v)"), None);
+        assert_eq!(on("CREATE INDEX i /* ON a */ ON sec (v) -- ON b").as_deref(), Some("sec"));
+        assert_eq!(on("CREATE INDEX \"x ON a y\" ON sec (v)").as_deref(), Some("sec"));
+        assert_eq!(on("CREATE INDEX i ON \"my sec\" (v)").as_deref(), Some("my_0x20_sec"));
+        assert_eq!(on("CREATE INDEX i ON values (v)").as_deref(), Some("values"));
         let dropped = |sql: &str| dropped_indexes(&tokens_spanned(sql).0);
         assert_eq!(dropped("DROP INDEX CONCURRENTLY IF EXISTS a, public.\"B\" CASCADE;").unwrap(), ["a", "B"]);
         assert_eq!(dropped("DROP INDEX\"a\"").unwrap(), ["a"]);
+        assert_eq!(dropped("DROP INDEX a /* , b */, \"c,d,e f\"").unwrap(), ["a", "c,d,e_0x20_f"]);
         assert_eq!(dropped("DROP INDEX a b"), None);
     }
 

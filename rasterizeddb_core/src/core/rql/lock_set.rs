@@ -409,7 +409,7 @@ pub(crate) fn skip_alias(toks: &[Tok<'_>], i: usize) -> usize {
 
 /// [`relation_span_at`] where nothing but a name may stand: a reserved word
 /// there is one (`FROM order`), folded, and the last of the answer says so.
-fn name_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize, bool)> {
+pub(crate) fn name_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize, bool)> {
     let word = |i: usize| matches!(toks.get(i), Some(t @ Tok::Word { quoted, .. }) if *quoted || !reserved(t));
     while is_any(toks, i, &["ONLY", "LATERAL"]) && (word(i + 1) || is_any(toks, i + 1, &["ONLY", "LATERAL"])) {
         i += 1;

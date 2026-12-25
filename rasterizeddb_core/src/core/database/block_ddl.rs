@@ -332,6 +332,7 @@ pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
 /// declares (an index). A partitioned table's are always its schema files
 /// ([`Database::block_ddl_prepare`]).
 pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, FileSet)>, Vec<String>)> {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned, word_text};
     let words: Vec<&str> = sql.split_whitespace().collect();
     let upper = |i: usize| words.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     let name_at = |i: usize| -> Option<String> {
@@ -394,12 +395,9 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
             if sql.to_ascii_uppercase().contains(" USING PARTITION") {
                 return None;
             }
-            let on = words.iter().position(|w| w.eq_ignore_ascii_case("ON"))?;
-            let mut i = on + 1;
-            if upper(i) == "ONLY" {
-                i += 1;
-            }
-            let name = name_at(i)?;
+            // The table its owner was asked about: a comment or a quoted name
+            // may hold an ON of its own.
+            let name = crate::pgwire::privilege_statements::indexed_table(&tokens_spanned(sql).0)?;
             if database.relation(&name).is_none() {
                 // The statement refuses it (42P01) and changes nothing.
                 return Some((Vec::new(), Vec::new()));
@@ -411,24 +409,8 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
         // index names are database-wide, so each table is found by the
         // declaration that names it.
         ("DROP", "INDEX") => {
-            let mut i = 2;
-            if upper(i) == "CONCURRENTLY" {
-                i += 1;
-            }
-            if upper(i) == "IF" && upper(i + 1) == "EXISTS" {
-                i += 2;
-            }
-            let rest = words.get(i..)?.join(" ");
-            let rest = rest.trim().trim_end_matches(';').trim_end();
             let mut existing: Vec<(String, FileSet)> = Vec::new();
-            for raw in rest.split(',') {
-                let mut raw = raw.trim();
-                for tail in [" CASCADE", " RESTRICT"] {
-                    if raw.len() > tail.len() && raw.as_bytes()[raw.len() - tail.len()..].eq_ignore_ascii_case(tail.as_bytes()) {
-                        raw = raw[..raw.len() - tail.len()].trim_end();
-                    }
-                }
-                let index = crate::core::sql_scan::bare_name(raw);
+            for index in crate::pgwire::privilege_statements::dropped_indexes(&tokens_spanned(sql).0)? {
                 if let Some(table) = database.index_owner(&index) {
                     if !existing.iter().any(|(t, _)| *t == table) {
                         existing.push((table, FileSet::Schema));
@@ -452,14 +434,20 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
             if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
                 return None;
             }
-            // A foreign key's referenced table holds its side of the key.
-            for (n, w) in words.iter().enumerate() {
-                if w.eq_ignore_ascii_case("REFERENCES") {
-                    if let Some(parent) = name_at(n + 1) {
-                        if !existing.iter().any(|(t, _)| *t == parent) {
-                            existing.push((parent, FileSet::Whole));
-                        }
-                    }
+            // A foreign key's referenced table holds its side of the key. By
+            // tokens, as the right to it is asked
+            // (`privilege_statements::references_refusal`): a string may hold
+            // the word, and what follows it there names no table.
+            let (toks, _) = tokens_spanned(sql);
+            for at in (0..toks.len()).filter(|at| is_kw(&toks[*at], "REFERENCES")) {
+                let mut i = at + 1;
+                while toks.get(i + 1) == Some(&Tok::Punct('.')) {
+                    i += 2;
+                }
+                let Some(Tok::Word { text, quoted }) = toks.get(i) else { continue };
+                let parent = word_text(text, *quoted).replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+                if !existing.iter().any(|(t, _)| *t == parent) {
+                    existing.push((parent, FileSet::Whole));
                 }
             }
             Some((existing, Vec::new()))

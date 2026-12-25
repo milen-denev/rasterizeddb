@@ -775,9 +775,29 @@ async fn a_blocks_index_is_asked_about_before_its_table_is_locked() {
         "CREATE TEMP TABLE passing (id INT PRIMARY KEY, n INT)",
         "CREATE INDEX passing_n ON passing (n)",
         "DROP INDEX passing_n",
+        "CREATE INDEX mine_k ON mine (n)",
         "COMMIT",
     ] {
         ok(&db, &mut s, sql).await;
+    }
+    // What a comment, a quoted name or a string says of a table locks none:
+    // each of these would wait for the holder, and end as 55P03.
+    for sql in [
+        "CREATE INDEX mine_c /* ON theirs */ ON mine (n)",
+        "CREATE INDEX \"x ON theirs y\" ON mine (n)",
+        "DROP INDEX /* , theirs_n, */ mine_k",
+        "ALTER TABLE mine ADD COLUMN c TEXT DEFAULT 'see REFERENCES theirs now'",
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, sql).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        // Its own table was kept aside, and is as it was.
+        for made in ["mine_c", "x_0x20_ON_0x20_theirs_0x20_y"] {
+            assert_eq!(db.index_owner(made), None, "{sql}");
+        }
+        assert_eq!(db.index_owner("mine_k").as_deref(), Some("mine"), "{sql}");
+        let view = db.schema_view("mine").unwrap();
+        assert!(!view.schema().fields.iter().any(|f| !f.is_deleted && f.name == "c"), "{sql}");
     }
     ok(&db, &mut holder, "ROLLBACK").await;
 }
