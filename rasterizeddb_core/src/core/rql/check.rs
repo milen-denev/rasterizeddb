@@ -855,6 +855,7 @@ pub fn bare_regex_calls(text: &str) -> String {
 /// Where the operand ending just before `at` starts: a name, a string
 /// literal, a parenthesised group or a call, with any `::type` cast.
 fn operand_before(text: &str, at: usize) -> Option<usize> {
+    crate::core::stack_limit::must();
     let bytes = text.as_bytes();
     let mut i = at;
     while i > 0 && bytes[i - 1].is_ascii_whitespace() {
@@ -918,6 +919,7 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
 /// `start`, moved back over `x || ` chains before it: `||` binds as tightly
 /// as `~` and from the left, so `s || 'x' ~ p` is `(s || 'x') ~ p`.
 fn with_concat_before(text: &str, start: usize) -> usize {
+    crate::core::stack_limit::must();
     let before = text[..start].trim_end();
     match before.strip_suffix("||") {
         Some(rest) if !rest.ends_with('|') => operand_before(text, rest.len()).unwrap_or(start),

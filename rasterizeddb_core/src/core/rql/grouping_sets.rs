@@ -49,6 +49,7 @@ fn parenthesised(text: &str, open: usize) -> Option<(&str, usize)> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
+                    crate::core::cancel::text_read(i - open);
                     return Some((&text[open + 1..i], i + 1));
                 }
             }
@@ -56,7 +57,12 @@ fn parenthesised(text: &str, open: usize) -> Option<(&str, usize)> {
         }
         i += 1;
     }
+    crate::core::cancel::text_read(bytes.len().saturating_sub(open));
     None
+}
+
+fn too_many() -> Refusal {
+    ("54000", format!("more than {MAX_SETS} grouping sets"))
 }
 
 /// A set's items: `(a, b)` as `[a, b]`, `()` as none, `a` as `[a]`.
@@ -75,8 +81,17 @@ fn set_items(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Ends the statement when `sets` sets of the items of `element` are more
+/// than a statement's text may become (`most`).
+fn room_for(element: &str, groups: &[Vec<String>], sets: usize, most: usize) {
+    let items: usize = groups.iter().map(Vec::len).sum();
+    let set = element.len() + items * std::mem::size_of::<String>();
+    crate::core::stack_limit::must_fit_text(most, set.saturating_mul(sets) / 2);
+}
+
 /// The grouping sets one element of a `GROUP BY` list stands for.
-fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
+fn element_sets(element: &str, most: usize) -> Result<Vec<Vec<String>>, Refusal> {
+    crate::core::stack_limit::must();
     let e = element.trim();
     let upper = e.to_ascii_uppercase();
     let call = |word: &str| -> Option<&str> {
@@ -94,11 +109,18 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
             .into_iter()
             .map(|s| s.trim().to_string())
             .collect();
+        if items.len() >= MAX_SETS {
+            return Err(too_many());
+        }
         // `ROLLUP (a, (b, c))`: each item may itself be a composite.
         let groups: Vec<Vec<String>> = items.iter().map(|i| set_items(i)).collect();
+        room_for(element, &groups, groups.len() + 1, most);
         return Ok((0..=groups.len())
             .rev()
-            .map(|n| groups[..n].concat())
+            .map(|n| {
+                crate::core::cancel::text_read(element.len());
+                groups[..n].concat()
+            })
             .collect());
     }
     if let Some(inner) = call("CUBE") {
@@ -110,6 +132,7 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
             return Err(("54000", "CUBE is limited to 8 elements here".to_string()));
         }
         let n = groups.len();
+        room_for(element, &groups, 1 << n, most);
         // Largest sets first, as PostgreSQL orders them.
         let mut masks: Vec<u32> = (0..(1u32 << n)).collect();
         masks.sort_by_key(|m| std::cmp::Reverse(m.count_ones()));
@@ -134,9 +157,12 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
             let item = item.trim();
             let u = item.to_ascii_uppercase();
             if u.starts_with("ROLLUP") || u.starts_with("CUBE") || u.starts_with("GROUPING") {
-                out.extend(element_sets(item)?);
+                out.extend(element_sets(item, most)?);
             } else {
                 out.push(set_items(item));
+            }
+            if out.len() > MAX_SETS {
+                return Err(too_many());
             }
         }
         return Ok(out);
@@ -192,6 +218,7 @@ fn nulls_for(text: &str, absent: &[&str]) -> String {
             i += 1;
             continue;
         }
+        crate::core::cancel::text_read(absent.len() * 16);
         // A key that is an expression, as written.
         let whole = absent.iter().find(|k| {
             !crate::core::rql::window_join::is_bare_reference(k)
@@ -242,6 +269,12 @@ fn nulls_for(text: &str, absent: &[&str]) -> String {
 /// query of an `INSERT` or a `CREATE TABLE AS`), as the `UNION ALL` of its
 /// sets' queries; `None` when there is none.
 pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
+    rewrite_within(sql, crate::core::stack_limit::most_text(sql.len()))
+}
+
+/// [`rewrite_statement`]. `most`: how long the client's whole statement may
+/// become, one for every level: each writes the levels inside it once per set.
+fn rewrite_within(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
     if !concerns(sql) {
         return None;
     }
@@ -264,8 +297,10 @@ pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
             i += 1;
             continue;
         }
-        match rewrite_statement(inner) {
+        match rewrite_within(inner, most) {
             Some(Ok(rewritten)) => {
+                crate::core::cancel::text_read(text.len());
+                crate::core::stack_limit::must_fit_text(most, text.len() + rewritten.len());
                 text.replace_range(i + 1..end - 1, &rewritten);
                 changed = true;
                 i += rewritten.len() + 2;
@@ -277,7 +312,7 @@ pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
     // Then the query that stands outside any: after `WITH …`, `INSERT INTO
     // …` or `CREATE TABLE … AS`, or the whole statement.
     let start = find_keyword(&text, "SELECT", 0);
-    match start.map(|at| (at, rewrite_arms(&text[at..]))) {
+    match start.map(|at| (at, rewrite_arms(&text[at..], most))) {
         Some((at, Some(Ok(rewritten)))) => {
             text.truncate(at);
             text.push_str(&rewritten);
@@ -317,13 +352,14 @@ fn find_window(sql: &str) -> bool {
 
 /// [`rewrite_query`] over each arm of a set operation, an arm that becomes
 /// several queries standing as one.
-fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
+fn rewrite_arms(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     let t = sql.trim().trim_end_matches(';').trim_end();
     let next = |from: usize| {
         ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(t, k, from).map(|at| (at, k.len()))).min()
     };
     if next(0).is_none() {
-        return rewrite_query(t);
+        return rewrite_query(t, most);
     }
     let mut out = String::new();
     let mut changed = false;
@@ -336,8 +372,9 @@ fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
             Some(_) => arm.len(),
             None => ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().filter_map(|k| find_keyword(arm, k, 0)).min().unwrap_or(arm.len()),
         };
-        match rewrite_query(&arm[..cut]) {
+        match rewrite_query(&arm[..cut], most) {
             Some(Ok(rewritten)) => {
+                crate::core::stack_limit::must_fit_text(most, out.len() + rewritten.len());
                 changed = true;
                 out.push_str(&format!("SELECT * FROM ({rewritten}) __grouping_sets "));
             }
@@ -363,14 +400,15 @@ fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
 
 /// One query as the `UNION ALL` of its grouping sets' queries; `None` when
 /// its `GROUP BY` has none of them.
-fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
+fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     if !concerns(sql) {
         return None;
     }
     let t = sql.trim().trim_end_matches(';').trim_end();
     if let Some(over_groups) = super::grouped_select::rewrite(t) {
         // Its grouping sets are in the derived table now.
-        return Some(rewrite_statement(&over_groups).unwrap_or(Ok(over_groups)));
+        return Some(rewrite_within(&over_groups, most).unwrap_or(Ok(over_groups)));
     }
     if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
         || find_keyword(t, "UNION", 0).is_some()
@@ -410,15 +448,20 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
     // The cross product of every element's sets.
     let mut sets: Vec<Vec<String>> = vec![Vec::new()];
     for element in &elements {
-        let options = match element_sets(element) {
+        let options = match element_sets(element, most) {
             Ok(o) => o,
             Err(e) => return Some(Err(e)),
         };
+        // Before they are made: two elements of 256 sets are 65,536.
+        if sets.len().saturating_mul(options.len()) > MAX_SETS {
+            return Some(Err(too_many()));
+        }
         let mut next = Vec::with_capacity(sets.len() * options.len());
         for base in &sets {
             for option in &options {
                 let mut set = base.clone();
                 for item in option {
+                    crate::core::cancel::text_read(set.len() * 16);
                     if !set.iter().any(|s| same_key(s, item)) {
                         set.push(item.clone());
                     }
@@ -426,18 +469,13 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
                 next.push(set);
             }
         }
-        if next.len() > MAX_SETS {
-            return Some(Err((
-                "54000",
-                format!("more than {MAX_SETS} grouping sets"),
-            )));
-        }
         sets = next;
     }
     // Every key any set names.
     let mut keys: Vec<String> = Vec::new();
     for set in &sets {
         for item in set {
+            crate::core::cancel::text_read(keys.len() * 16);
             if !keys.iter().any(|k| same_key(k, item)) {
                 keys.push(item.clone());
             }
@@ -453,8 +491,12 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
     let tail = rest[having_end..].trim();
     let body = t[from..group].trim();
     let mut branches = Vec::with_capacity(sets.len());
+    let mut written = 0usize;
     for set in &sets {
-        let grouped = |e: &str| set.iter().any(|s| same_key(s, e));
+        let grouped = |e: &str| {
+            crate::core::cancel::text_read(set.len() * 16);
+            set.iter().any(|s| same_key(s, e))
+        };
         // The keys this set does not group by: NULL wherever an expression
         // reads one (`coalesce(g, 'all')`).
         let absent: Vec<&str> = keys.iter().map(String::as_str).filter(|k| !grouped(k)).collect();
@@ -482,6 +524,7 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
             .iter()
             .map(|item| {
                 let (expr, alias) = crate::core::rql::lexer_query::split_alias(item.trim());
+                crate::core::cancel::text_read(keys.len() * 16);
                 let is_key = keys.iter().any(|k| same_key(k, expr));
                 if is_key && !grouped(expr) {
                     let name = alias
@@ -506,6 +549,11 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
             .collect();
         let having = if having.is_empty() { String::new() } else { format!(" {}", rewrite(having)) };
         let list = selected.join(", ");
+        // Every branch holds the whole FROM and WHERE.
+        let keyed: usize = set.iter().map(|k| k.len() + 2).sum();
+        written = written.saturating_add(list.len() + body.len() + keyed + having.len());
+        crate::core::stack_limit::must_fit_text(most, written);
+        crate::core::cancel::text_read(body.len());
         branches.push(if !set.is_empty() {
             format!("SELECT {list} {body} GROUP BY {}{having}", set.join(", "))
         } else if super::distinct_on::calls_an_aggregate(&list) {
@@ -546,6 +594,32 @@ mod tests {
             "SELECT * FROM (SELECT a FROM t GROUP BY a UNION ALL SELECT max(CASE WHEN FALSE THEN a END) AS \"a\" FROM t) __grouping_sets UNION SELECT 5 ORDER BY 1"
         );
         assert!(rewrite_statement("SELECT rollup FROM (SELECT cube FROM t) q UNION SELECT 1").is_none());
+    }
+
+    #[test]
+    fn more_sets_than_are_answered_are_refused_before_they_are_made() {
+        let keys = |n: usize| vec!["a"; n].join(",");
+        for spec in [
+            format!("ROLLUP({})", keys(5_000)),
+            format!("ROLLUP({})", keys(256)),
+            format!("GROUPING SETS (ROLLUP({}), ROLLUP({}))", keys(200), keys(200)),
+            format!("ROLLUP({}), ROLLUP({})", keys(200), keys(200)),
+        ] {
+            let refusal = rewrite_statement(&format!("SELECT a FROM t GROUP BY {spec}")).unwrap().unwrap_err();
+            assert_eq!(refusal, too_many(), "{}", &spec[..20]);
+        }
+        assert_eq!(element_sets(&format!("ROLLUP({})", keys(255)), usize::MAX).unwrap().len(), MAX_SETS);
+    }
+
+    /// Each level writes the one inside it once per set: one bound for all.
+    #[test]
+    fn levels_of_sets_share_one_bound() {
+        let inner = "SELECT a, b, c FROM t GROUP BY CUBE(a, b, c)";
+        let nested = format!("SELECT a FROM ({inner}) q GROUP BY CUBE(a, b, c)");
+        assert!(rewrite_within(inner, 4_000).unwrap().is_ok());
+        assert!(rewrite_within(&nested, 1 << 20).unwrap().is_ok());
+        let ended = std::panic::catch_unwind(|| rewrite_within(&nested, 4_000)).unwrap_err();
+        assert!(crate::core::stack_limit::said(&*ended).is_some_and(|m| m.starts_with("54000")));
     }
 
     #[test]

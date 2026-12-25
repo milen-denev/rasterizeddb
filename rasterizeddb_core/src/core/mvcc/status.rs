@@ -22,8 +22,8 @@ use cacheguard::CacheGuard;
 
 use parking_lot::Mutex;
 
-use super::transaction::{TxId, TxOutcome};
-use crate::core::wal::Wal;
+use super::transaction::{FROZEN_TX, TxId, TxOutcome};
+use crate::core::wal::{Held, LateWrites, Wal};
 
 /// Bit patterns. `InProgress` is zero so a freshly extended file reads as
 /// "started but unfinished", which is the safe reading of a torn write: such a
@@ -240,7 +240,9 @@ impl Drop for Bitmap {
 }
 
 pub struct StatusLog {
-    inner: Mutex<Inner>,
+    /// Shared with the log, whose checkpoint writes what is staged here
+    /// before it drops the records of it ([`LateWrites`]).
+    inner: Arc<Mutex<Inner>>,
     /// Transactions found prepared (code `0b11`) at open: a two-phase
     /// commit's first phase, decided by its coordinator later
     /// (sharding-plan.md B5). The manager keeps them running.
@@ -419,6 +421,70 @@ struct Inner {
     persist_step: TxId,
 }
 
+impl Inner {
+    /// Writes the staged ranges through sequence `durable` into the file.
+    /// Returns whether there were any.
+    fn write_staged(&mut self, durable: u64) -> io::Result<bool> {
+        // Sequence order. Two ranges can share a byte — four transactions share
+        // every byte — so writing an older snapshot after a newer one would put
+        // the byte back the way it was and lose the outcome recorded in it.
+        self.staged.sort_by_key(|s| s.seq);
+        let ready = self.staged.iter().take_while(|s| s.seq <= durable).count();
+        if ready == 0 {
+            return Ok(false);
+        }
+
+        let batch: Vec<Staged> = self.staged.drain(..ready).collect();
+        let mut rest = batch.into_iter();
+        while let Some(s) = rest.next() {
+            let file = self.file.as_mut().expect("staged only when there is a file");
+            let written = file
+                .seek(SeekFrom::Start(s.low as u64))
+                .and_then(|_| file.write_all(&s.bytes));
+            if let Err(e) = written {
+                // Put back what did not go out. Dropping it would leave the
+                // file missing outcomes that only the log still has, and the
+                // next checkpoint would discard the log over the top of them.
+                self.staged.push(s);
+                self.staged.extend(rest);
+                self.staged.sort_by_key(|s| s.seq);
+                return Err(e);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl LateWrites for Mutex<Inner> {
+    fn land<'a>(&'a self, wal: &Wal) -> io::Result<Box<dyn Held + 'a>> {
+        let mut inner = self.lock();
+        let its = inner.wal.as_ref().is_some_and(|(own, _)| std::ptr::eq(Arc::as_ptr(own), wal));
+        if its && let Some(last) = inner.staged.iter().map(|s| s.seq).max() {
+            if last > wal.durable_through() {
+                wal.commit_through(last)?;
+            }
+            inner.write_staged(u64::MAX)?;
+        }
+        Ok(Box::new(inner))
+    }
+}
+
+impl Drop for StatusLog {
+    /// Nobody else can write what is staged into the file, and the next
+    /// checkpoint of the log drops the records of it.
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        if inner.staged.is_empty() {
+            return;
+        }
+        let Some((wal, _)) = inner.wal.clone() else { return };
+        let landed = wal.sync_pending().and_then(|()| inner.write_staged(wal.durable_through()));
+        if let Err(e) = landed {
+            log::warn!("transaction outcomes stay in the log only, their file could not be written: {e}");
+        }
+    }
+}
+
 /// A range of the bitmap that has been logged but not yet copied to the file.
 struct Staged {
     /// Sequence of the commit marker covering these bytes.
@@ -488,7 +554,7 @@ impl StatusLog {
             settle: false,
             version: std::sync::atomic::AtomicU64::new(0),
             id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 file: Some(file),
                 path: Some(path),
                 highest,
@@ -500,7 +566,7 @@ impl StatusLog {
                 persisted_below: 0,
                 persisted_forgotten: 0,
                 persist_step: SIDECAR_PERSIST_STEP,
-            }),
+            })),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
         })
@@ -529,7 +595,7 @@ impl StatusLog {
             settle,
             version: std::sync::atomic::AtomicU64::new(0),
             id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 file: None,
                 path: None,
                 highest: 0,
@@ -541,7 +607,7 @@ impl StatusLog {
                 persisted_below: 0,
                 persisted_forgotten: 0,
                 persist_step: SIDECAR_PERSIST_STEP,
-            }),
+            })),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
         }
@@ -958,38 +1024,8 @@ impl StatusLog {
     fn apply_durable(&self, wal: &Wal) -> io::Result<()> {
         let durable = wal.durable_through();
         let mut inner = self.inner.lock();
-        if inner.staged.is_empty() {
+        if !inner.write_staged(durable)? {
             return Ok(());
-        }
-
-        // Sequence order. Two ranges can share a byte — four transactions share
-        // every byte — so writing an older snapshot after a newer one would put
-        // the byte back the way it was and lose the outcome recorded in it.
-        inner.staged.sort_by_key(|s| s.seq);
-        let ready = inner.staged.iter().take_while(|s| s.seq <= durable).count();
-        if ready == 0 {
-            return Ok(());
-        }
-
-        let batch: Vec<Staged> = inner.staged.drain(..ready).collect();
-        let mut rest = batch.into_iter();
-        while let Some(s) = rest.next() {
-            let file = inner
-                .file
-                .as_mut()
-                .expect("staged only when there is a file");
-            let written = file
-                .seek(SeekFrom::Start(s.low as u64))
-                .and_then(|_| file.write_all(&s.bytes));
-            if let Err(e) = written {
-                // Put back what did not go out. Dropping it would leave the
-                // file missing outcomes that only the log still has, and the
-                // next checkpoint would discard the log over the top of them.
-                inner.staged.push(s);
-                inner.staged.extend(rest);
-                inner.staged.sort_by_key(|s| s.seq);
-                return Err(e);
-            }
         }
         // As in `stage`: a sidecar rewrite may have been waiting on these.
         self.persist_sidecar(&mut inner);
@@ -1026,6 +1062,8 @@ impl StatusLog {
         };
         let file_id = crate::core::wal::file_id_for_name(name);
         wal.register_file(file_id, path)?;
+        let late: Arc<dyn LateWrites> = self.inner.clone();
+        wal.land_before_checkpoints(Arc::downgrade(&late));
         inner.wal = Some((wal, file_id));
         Ok(())
     }
@@ -1654,9 +1692,9 @@ impl Chunk {
 /// horizon is further held at or below the oldest live snapshot's `xmin` — see
 /// `TransactionManager::settle_bound` — though outcomes do not need that.
 ///
-/// The 2-bit codes are kept exactly — an id still marked in progress by a run
-/// that crashed answers `InProgress` as it did before — so settling changes no
-/// answer at all, only where it comes from.
+/// The 2-bit codes are kept exactly. Settling changes one answer only: an id
+/// still marked in progress by a run that crashed answers `Aborted`
+/// (`settled_outcome`).
 #[derive(Clone, Debug)]
 struct Settled {
     /// A multiple of [`BLOCK_IDS`].
@@ -1745,12 +1783,12 @@ impl Settled {
         let within = tx & (BLOCK_IDS - 1);
         if block.dense {
             let byte = chunk.dense[block.start as usize + (within / ENTRIES_PER_BYTE) as usize];
-            return decode(byte >> ((within % ENTRIES_PER_BYTE) * 2));
+            return settled_outcome(tx, byte >> ((within % ENTRIES_PER_BYTE) * 2));
         }
         let range = block.start as usize..block.start as usize + block.len as usize;
         match chunk.offsets[range.clone()].binary_search(&(within as u16)) {
             Err(_) => TxOutcome::Committed,
-            Ok(i) => decode(chunk.codes[range.start + i]),
+            Ok(i) => settled_outcome(tx, chunk.codes[range.start + i]),
         }
     }
 
@@ -1797,6 +1835,19 @@ impl Settled {
     fn heap_bytes(&self) -> usize {
         self.chunks.capacity() * 8 + self.chunks.iter().map(|c| c.heap_bytes()).sum::<usize>()
     }
+}
+
+/// The outcome of an id below the settled horizon, where every one is final: a
+/// transaction still marked in progress there was running when the server
+/// stopped hard, and is over without a commit. Taken for a running one, every
+/// write to a row it had touched waited for it without end, restarts included.
+/// A prepared one has a code of its own.
+#[inline]
+fn settled_outcome(tx: TxId, code: u8) -> TxOutcome {
+    if tx > FROZEN_TX && code & 0b11 == BITS_IN_PROGRESS {
+        return TxOutcome::Aborted;
+    }
+    decode(code)
 }
 
 #[inline]
@@ -2068,7 +2119,7 @@ impl StatusLog {
             settle: true,
             version: std::sync::atomic::AtomicU64::new(0),
             id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 file: Some(file),
                 path: Some(path),
                 highest,
@@ -2080,7 +2131,7 @@ impl StatusLog {
                 persisted_below: below,
                 persisted_forgotten: settled_forgotten,
                 persist_step: SIDECAR_PERSIST_STEP,
-            }),
+            })),
             dirty_bytes: AtomicUsize::new(0).into(),
             last_revocation: std::sync::atomic::AtomicU64::new(0),
         })
@@ -2582,6 +2633,91 @@ mod tests {
         );
     }
 
+    /// A checkpoint drops the records of outcomes that are not in the file
+    /// yet, so it writes them there first. It synced the file without them,
+    /// and a power cut soon after took back an acknowledged commit.
+    #[test]
+    fn a_checkpoint_keeps_the_outcomes_it_drops_the_records_of() {
+        for synced in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("status");
+            let log = StatusLog::open(&path).expect("open");
+            let wal = std::sync::Arc::new(Wal::open(dir.path().join("test.wal")).expect("wal"));
+            log.attach_wal(wal.clone()).unwrap();
+            log.record(7, TxOutcome::Committed);
+            log.flush_deferred().expect("deferred");
+            assert!(log.log_commit_ahead(9).expect("ahead").is_some());
+            if synced {
+                wal.sync_pending().expect("sync");
+            }
+            assert!(wal.checkpoint().expect("checkpoint"));
+            assert_eq!(wal.bytes_since_checkpoint(), 0, "the log was not cut, so this proves nothing");
+            // The machine stops here: the file as the checkpoint left it.
+            let kept = dir.path().join("kept");
+            std::fs::copy(&path, &kept).expect("copy");
+            let after = StatusLog::open(&kept).expect("reopen");
+            assert_eq!(after.outcome(7), TxOutcome::Committed, "synced: {synced}");
+            assert_eq!(after.outcome(9), TxOutcome::Committed, "synced: {synced}");
+        }
+    }
+
+    /// The same for a database closed before the checkpoint, as at a stop.
+    #[test]
+    fn a_closed_log_leaves_its_outcomes_in_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let log = StatusLog::open(&path).expect("open");
+        let wal = std::sync::Arc::new(Wal::open(dir.path().join("test.wal")).expect("wal"));
+        log.attach_wal(wal.clone()).unwrap();
+        log.record(7, TxOutcome::Committed);
+        log.flush_deferred().expect("deferred");
+        drop(log);
+        assert!(wal.checkpoint().expect("checkpoint"));
+        assert_eq!(StatusLog::open(&path).expect("reopen").outcome(7), TxOutcome::Committed);
+    }
+
+    /// Commits and checkpoints at once: whenever a checkpoint has cut the
+    /// log, every outcome recorded before it began is in the file.
+    #[test]
+    fn checkpoints_at_once_with_commits_lose_no_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let log = StatusLog::open(&path).expect("open");
+        let wal = std::sync::Arc::new(Wal::open(dir.path().join("test.wal")).expect("wal"));
+        log.attach_wal(wal.clone()).unwrap();
+        let logged = std::sync::atomic::AtomicU64::new(0);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in 1..3000u64 {
+                    log.record(id, TxOutcome::Committed);
+                    log.flush_deferred().expect("deferred");
+                    logged.store(id, Ordering::Release);
+                    if id % 5 == 0 {
+                        wal.sync_pending().expect("sync");
+                        std::thread::yield_now();
+                        log.apply_staged().expect("apply");
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut cuts = 0;
+            while !done.load(Ordering::Acquire) || cuts == 0 {
+                let through = logged.load(Ordering::Acquire);
+                if !wal.checkpoint().expect("checkpoint") {
+                    continue;
+                }
+                cuts += 1;
+                let bytes = std::fs::read(&path).expect("read");
+                for id in 1..=through {
+                    let byte = bytes.get((id / ENTRIES_PER_BYTE) as usize).copied().unwrap_or(0);
+                    let bits = (byte >> ((id % ENTRIES_PER_BYTE) * 2)) & 0b11;
+                    assert_eq!(bits, BITS_COMMITTED, "{id} of {through} is in neither the file nor the log");
+                }
+            }
+        });
+    }
+
     /// `flush` is the durable variant: the bytes are in the file by the time it
     /// returns, with no second call needed.
     #[test]
@@ -2690,11 +2826,48 @@ mod tests {
         (0..upto).map(|id| log.outcome(id)).collect()
     }
 
+    /// What `plain`, a log that settles nothing, says of `id`, as one settled
+    /// below `below` says it: a crashed transaction there is over.
+    fn as_settled(plain: &StatusLog, id: TxId, below: TxId) -> TxOutcome {
+        match plain.outcome(id) {
+            TxOutcome::InProgress if id > FROZEN_TX && id < below => TxOutcome::Aborted,
+            outcome => outcome,
+        }
+    }
+
+    fn answers_settled(plain: &StatusLog, upto: TxId, below: TxId) -> Vec<TxOutcome> {
+        (0..upto).map(|id| as_settled(plain, id, below)).collect()
+    }
+
+    /// A server stopped hard while a transaction was open and more than a
+    /// block of ids had passed it: the transaction is over, also for a
+    /// sidecar an older version wrote.
+    #[test]
+    fn a_transaction_cut_off_by_a_crash_is_over_once_settled() {
+        use crate::core::mvcc::transaction::TransactionManager;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tx.status");
+        let m = TransactionManager::new(StatusLog::open_with(&path, true).unwrap());
+        let cut_off = m.begin();
+        for _ in 0..BLOCK_IDS + 10 {
+            let tx = m.begin();
+            m.commit(tx);
+        }
+        m.flush().unwrap();
+        drop(m);
+        for _ in 0..2 {
+            let m = TransactionManager::new(StatusLog::open_with(&path, true).unwrap());
+            assert_eq!(m.outcome(cut_off), TxOutcome::Aborted);
+            assert!(!m.unfinished(cut_off));
+        }
+    }
+
     fn first_difference(a: &[TxOutcome], b: &[TxOutcome]) -> Option<(usize, TxOutcome, TxOutcome)> {
         a.iter().zip(b.iter()).enumerate().find(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, *x, *y))
     }
 
-    /// Settling changes where an answer comes from and never the answer:
+    /// Settling changes where an answer comes from and never the answer (but
+    /// `as_settled`):
     /// across random histories, runs that crash with ids in progress, and
     /// settle-on and settle-off opens interleaved on one file, every outcome
     /// and every resumed id counter agrees with the plain bitmap.
@@ -2717,7 +2890,7 @@ mod tests {
                 }
                 let upto = next_id + 64;
                 assert_eq!(
-                    first_difference(&answers(&log, upto), &answers(&plain, upto)),
+                    first_difference(&answers(&log, upto), &answers_settled(&plain, upto, log.settled_below())),
                     None,
                     "round {} run {} settle {} below {}",
                     round,
@@ -2740,7 +2913,7 @@ mod tests {
                     // Up to what was recorded: past it the live map has grown
                     // in whole chunks and the file has not, which is not
                     // settling's doing.
-                    first_difference(&answers(&log, next_id), &answers(&plain, next_id)),
+                    first_difference(&answers(&log, next_id), &answers_settled(&plain, next_id, log.settled_below())),
                     None,
                     "after run {} (settle {}, below {})",
                     run,
@@ -2805,13 +2978,13 @@ mod tests {
         let path = dir.path().join("tx.status");
         let mut rng = 7u64;
         let end = random_run(&StatusLog::open_with(&path, false).unwrap(), 2, 9_000, &mut rng, true);
-        let expected = answers(&StatusLog::open_with(&path, false).unwrap(), end + 8);
+        let plain = StatusLog::open_with(&path, false).unwrap();
 
         // A stray temporary from a conversion that died before its rename.
         std::fs::write(sidecar_path(&path).with_extension("settled.tmp"), b"RDBSETL1garbage").unwrap();
         let log = StatusLog::open_with(&path, true).unwrap();
         assert!(log.settled_below() > 0);
-        assert_eq!(answers(&log, end + 8), expected);
+        assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
         drop(log);
 
         // A sidecar torn mid-write, and one with a flipped byte.
@@ -2826,7 +2999,7 @@ mod tests {
             let mut f = File::open(&path).unwrap();
             assert!(read_sidecar(&path, &mut f).is_none());
             let log = StatusLog::open_with(&path, true).unwrap();
-            assert_eq!(answers(&log, end + 8), expected);
+            assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
         }
 
         // A sidecar beside a different status file — restored, replaced — is
@@ -2858,7 +3031,7 @@ mod tests {
         let path = dir.path().join("tx.status");
         let mut rng = 11u64;
         let end = random_run(&StatusLog::open_with(&path, false).unwrap(), 2, 9_000, &mut rng, false);
-        let expected = answers(&StatusLog::open_with(&path, false).unwrap(), end + 8);
+        let plain = StatusLog::open_with(&path, false).unwrap();
         let settled = StatusLog::open_with(&path, true).unwrap();
         let below = settled.settled_below();
         assert!(below > 400);
@@ -2877,7 +3050,7 @@ mod tests {
 
         let log = StatusLog::open_with(&path, true).unwrap();
         assert_eq!(log.settled_below(), below);
-        assert_eq!(answers(&log, end + 8), expected);
+        assert_eq!(answers(&log, end + 8), answers_settled(&plain, end + 8, log.settled_below()));
     }
 
     /// The format a future build may rewrite the file in is refused, with or
@@ -3261,7 +3434,7 @@ mod tests {
                     .map(|_| xorshift(&mut rng) % (next + 64))
                     .chain(on.settled_below().saturating_sub(4)..on.settled_below() + 4);
                 for id in probe {
-                    assert_eq!(on.outcome(id), off.outcome(id), "round {} step {} id {}", round, step, id);
+                    assert_eq!(on.outcome(id), as_settled(&off, id, on.settled_below()), "round {} step {} id {}", round, step, id);
                 }
                 // Now and then, a crash: whatever was not flushed is gone, open
                 // transactions with it, and both reopen from their files.
@@ -3274,7 +3447,7 @@ mod tests {
                     next = on.highest_recorded().max(1) + 1;
                     open.clear();
                     for id in 0..next + 64 {
-                        assert_eq!(on.outcome(id), off.outcome(id), "after a crash, id {}", id);
+                        assert_eq!(on.outcome(id), as_settled(&off, id, on.settled_below()), "after a crash, id {}", id);
                     }
                 }
             }

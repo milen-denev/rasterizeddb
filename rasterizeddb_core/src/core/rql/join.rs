@@ -2986,6 +2986,7 @@ pub(crate) fn split_top_level_commas(text: &str) -> Vec<String> {
 /// Accepts `FROM a [AS] x JOIN b [AS] y ON x.c = y.d [JOIN …]`, with `INNER`,
 /// `LEFT [OUTER]`, `RIGHT [OUTER]`, `FULL [OUTER]` and `CROSS` joins.
 pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> {
+    crate::core::stack_limit::check()?;
 
     // `FROM a, b` is a cross join written the old way. Each top-level comma
     // starts a new relation that pairs with everything before it; the parts
@@ -3558,6 +3559,7 @@ pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
     // at the same positions (only ASCII letters change), without a copy of
     // the statement and a `memcmp` at every position. A statement's dispatch
     // calls this a dozen times or more.
+    crate::core::cancel::text_read(sql.len().saturating_sub(start));
     let bytes = sql.as_bytes();
     let kw = keyword.as_bytes();
     // Most calls ask for a clause the statement does not have. The scan can
@@ -3769,12 +3771,23 @@ fn union_pieces(sql: &str) -> Option<(Vec<String>, usize, String, Vec<SetOp>)> {
     let mut ops: Vec<SetOp> = Vec::new();
     let mut last_distinct: Option<usize> = None;
     let mut rest = sql;
+    // Where each operator stands next, kept until it is passed: looked for
+    // again at every branch, the one that is nowhere was looked for to the
+    // end of the statement each time.
+    let mut words = [("UNION", SetKind::Union), ("INTERSECT", SetKind::Intersect), ("EXCEPT", SetKind::Except)]
+        .map(|(word, kind)| (find_keyword(sql, word, 0), word, kind));
 
     loop {
+        let from = sql.len() - rest.len();
+        for (at, word, _) in &mut words {
+            if at.is_some_and(|at| at < from) {
+                *at = find_keyword(rest, word, 0).map(|at| from + at);
+            }
+        }
         // The first top-level set operator of any kind.
-        let next = [("UNION", SetKind::Union), ("INTERSECT", SetKind::Intersect), ("EXCEPT", SetKind::Except)]
-            .into_iter()
-            .filter_map(|(word, kind)| find_keyword(rest, word, 0).map(|at| (at, word, kind)))
+        let next = words
+            .iter()
+            .filter_map(|(at, word, kind)| at.map(|at| (at - from, *word, *kind)))
             .min_by_key(|(at, _, _)| *at);
         let Some((at, word, kind)) = next else {
             branches.push(rest.trim().to_string());
@@ -3784,10 +3797,16 @@ fn union_pieces(sql: &str) -> Option<(Vec<String>, usize, String, Vec<SetOp>)> {
         let after = rest[at + word.len()..].trim_start();
         // `ALL` keeps duplicates; its absence means distinct. (`DISTINCT`
         // says so explicitly.)
-        let (all, after) = match (find_keyword(after, "ALL", 0), find_keyword(after, "DISTINCT", 0)) {
-            (Some(0), _) => (true, &after["ALL".len()..]),
-            (_, Some(0)) => (false, &after["DISTINCT".len()..]),
-            _ => (false, after),
+        let opens = |word: &str| {
+            after.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+                && after.as_bytes().get(word.len()).is_none_or(|n| n.is_ascii_whitespace() || *n == b'(')
+        };
+        let (all, after) = if opens("ALL") {
+            (true, &after["ALL".len()..])
+        } else if opens("DISTINCT") {
+            (false, &after["DISTINCT".len()..])
+        } else {
+            (false, after)
         };
         if kind == SetKind::Union && !all {
             last_distinct = Some(branches.len());
@@ -4445,6 +4464,7 @@ fn without_untrue_branches(conjunct: &str) -> Option<String> {
 /// `FALSE`, `NULL`, `1 = 0`, `'a' = 'b'`, `5 IS NULL`, or an `AND` with one
 /// of them.
 fn never_true(branch: &str) -> bool {
+    crate::core::stack_limit::must();
     let text = strip_enclosing_parens(branch);
     if split_top_level_or(text).len() > 1 || is_disjunction(text) {
         return false;
@@ -7744,6 +7764,15 @@ pub(crate) fn pg_column_name(text: &str) -> String {
 /// call, 1 for a fallback such as `case` or a cast's type name. A cast or a
 /// `CASE` keeps its operand's name only when that is a strong one.
 fn figure_column_name(text: &str) -> Option<(String, u8)> {
+    figure_name_of(text, false)
+}
+
+/// [`figure_column_name`]; `single` when `text` is known to be one operand
+/// ([`is_single_operand`]). What a cast of one operand casts is one too:
+/// asked again at each cast of `x::a::b::c …`, the time grew with the cube of
+/// their number.
+fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
+    crate::core::stack_limit::must();
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -7752,7 +7781,7 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
     if text.starts_with('(')
         && crate::core::rql::expr::matching_paren(text, 0) == Some(text.len() - 1)
     {
-        return figure_column_name(&text[1..text.len() - 1]);
+        return figure_name_of(&text[1..text.len() - 1], false);
     }
     // `ARRAY[…]` is named `array`, as PostgreSQL's `FigureColname` names it.
     if crate::core::rql::expr::array_constructor_body(text).is_some() {
@@ -7760,7 +7789,7 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
     }
     if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
         // `a + b::int` casts `b` alone, so the item is the sum and unnamed.
-        if !is_single_operand(operand) {
+        if !single && !is_single_operand(operand) {
             return None;
         }
         // `(n)::int BETWEEN 2 AND 4` is a comparison of the cast, not a cast:
@@ -7774,7 +7803,7 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         if !type_like || operator_word {
             return None;
         }
-        return cast_name(figure_column_name(operand), type_name);
+        return cast_name(figure_name_of(operand, true), type_name);
     }
     let upper = text.to_ascii_uppercase();
     if upper.starts_with("CASE")
@@ -7835,6 +7864,7 @@ fn cast_name(operand: Option<(String, u8)>, type_name: &str) -> Option<(String, 
 /// Whether `text` is one operand — a name, a constant, a call, a
 /// parenthesised group or a cast of one — rather than operators over several.
 fn is_single_operand(text: &str) -> bool {
+    crate::core::stack_limit::must();
     let text = text.trim();
     if text.is_empty() {
         return false;
@@ -10207,5 +10237,73 @@ mod replace_qualified_tests {
         assert_eq!(r(r#""d"."cc" + "dd"."c" + "x"."d"."c""#), r#""d"."cc" + "dd"."c" + "x"."d"."c""#);
         assert_eq!(r(r#"'"d"."c"' || d.c"#), r#"'"d"."c"' || d__c"#);
         assert_eq!(r(r#""é"."c" || "d"."c""#), r#""é"."c" || d__c"#);
+    }
+}
+
+#[cfg(test)]
+mod long_statement_readers {
+    use super::*;
+
+    /// `union_pieces` as it was, looking for every word again at each branch.
+    fn reference(sql: &str) -> Vec<(String, Option<(SetKind, bool)>)> {
+        let (mut out, mut rest) = (Vec::new(), sql);
+        loop {
+            let next = [("UNION", SetKind::Union), ("INTERSECT", SetKind::Intersect), ("EXCEPT", SetKind::Except)]
+                .into_iter()
+                .filter_map(|(word, kind)| find_keyword(rest, word, 0).map(|at| (at, word, kind)))
+                .min_by_key(|(at, _, _)| *at);
+            let Some((at, word, kind)) = next else {
+                out.push((rest.trim().to_string(), None));
+                return out;
+            };
+            let after = rest[at + word.len()..].trim_start();
+            let (all, tail) = match (find_keyword(after, "ALL", 0), find_keyword(after, "DISTINCT", 0)) {
+                (Some(0), _) => (true, &after["ALL".len()..]),
+                (_, Some(0)) => (false, &after["DISTINCT".len()..]),
+                _ => (false, after),
+            };
+            out.push((rest[..at].trim().to_string(), Some((kind, all))));
+            rest = tail;
+        }
+    }
+
+    #[test]
+    fn the_branches_are_those_of_the_reader_that_looked_again() {
+        let joins = [
+            " UNION ", " union all ", " UNION ALL(", " UNION DISTINCT ", " INTERSECT ", " INTERSECT ALL ", " EXCEPT ",
+            " EXCEPT\nALL\n", ") UNION (", " UNION allies ", " UNION ALL UNION ", " UNION é ", "",
+        ];
+        let parts = ["SELECT 1", "SELECT 'a UNION b'", "(SELECT 1 EXCEPT SELECT 2)", "SELECT \"union\" FROM t", "SELECT 'é'", ""];
+        // Every pair of operators around every part, by counting.
+        for n in 0..joins.len() * joins.len() * parts.len() {
+            let (a, b, p) = (n % joins.len(), n / joins.len() % joins.len(), n / joins.len() / joins.len());
+            let sql = format!("{}{}{}{}SELECT 9", parts[(p + 1) % parts.len()], joins[a], parts[p], joins[b]);
+            let was = reference(&sql);
+            let Some((branches, prefix, _, ops)) = union_pieces(&sql) else {
+                assert_eq!(was.len(), 1, "{sql:?}");
+                continue;
+            };
+            let expected: Vec<String> = was.iter().map(|(b, _)| unwrap_parentheses(b).to_string()).collect();
+            assert_eq!(branches, expected, "{sql:?}");
+            let was_ops: Vec<(SetKind, bool)> = was.iter().filter_map(|(_, op)| *op).collect();
+            assert_eq!(ops.iter().map(|op| (op.kind, op.all)).collect::<Vec<_>>(), was_ops, "{sql:?}");
+            let last = was_ops.iter().rposition(|(kind, all)| *kind == SetKind::Union && !all);
+            assert_eq!(prefix, last.map_or(0, |at| at + 2), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_casts_keeps_its_name() {
+        for (text, name) in [
+            ("a::int::text", "a"),
+            ("1::int::text", "text"),
+            ("(a)::int::text", "a"),
+            ("f(x)::int::text", "f"),
+            ("a + b::int::text", "?column?"),
+            ("(a + b)::int::text", "text"),
+            ("(a::int + 1)::text::int", "int4"),
+        ] {
+            assert_eq!(pg_column_name(text), name, "{text}");
+        }
     }
 }

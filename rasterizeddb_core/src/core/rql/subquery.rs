@@ -210,6 +210,7 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
     }
     // Back to the clause the comma is in, at its own depth.
     let bytes = before.as_bytes();
+    let walked = |to: usize| crate::core::cancel::text_read(bytes.len() - to);
     let mut depth = 0i32;
     let mut i = bytes.len();
     while i > 0 {
@@ -218,6 +219,7 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
             b')' => depth += 1,
             b'(' => {
                 if depth == 0 {
+                    walked(i);
                     return false;
                 }
                 depth -= 1;
@@ -235,15 +237,22 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
                 let end = bytes[i..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(bytes.len(), |e| i + e);
                 let word = before[i..end].to_ascii_uppercase();
                 match word.as_str() {
-                    "FROM" | "JOIN" => return true,
+                    "FROM" | "JOIN" => {
+                        walked(i);
+                        return true;
+                    }
                     "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
-                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
+                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => {
+                        walked(i);
+                        return false;
+                    }
                     _ => {}
                 }
             }
             _ => {}
         }
     }
+    walked(0);
     false
 }
 
@@ -299,6 +308,7 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
     if !may_hold(sql, b"SELECT") {
         return None;
     }
+    crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
     let upper = sql.to_ascii_uppercase();
 
@@ -349,7 +359,9 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // `DELETE … USING (SELECT …) s` names a derived source the
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
-                let derived_table = (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
+                // Asked for a SELECT alone: a tuple of a long VALUES list is
+                // none, and the look back is as long as the list.
+                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
                     && word_before_previous != "DISTINCT")
                     || after_comma_in_from_list(sql, open);
                 // A parenthesised branch of a `UNION` is a query of its own,
@@ -363,8 +375,8 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                     || (matches!(previous_word.as_str(), "ALL" | "DISTINCT") && set_word(&word_before_previous));
                 let is_select = crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT")
                     && !matches!(previous_word.as_str(), "IN" | "EXISTS")
-                    && !derived_table
-                    && !union_branch;
+                    && !union_branch
+                    && !derived_table();
 
                 let mut d = 1usize;
                 let mut m = i + 1;
@@ -2706,6 +2718,18 @@ mod tests {
         let found = find_in_subquery(sql).expect("should find the subquery");
         assert_eq!(found.inner_sql, "SELECT y FROM u WHERE (z = 1 OR z = 2)");
         assert!(sql[found.end..].starts_with(" AND w = 3"));
+    }
+
+    #[test]
+    fn a_subquery_after_a_comma_is_a_value_but_in_a_from_list() {
+        for (sql, value) in [
+            ("INSERT INTO t VALUES (1), (2), ((SELECT 1))", true),
+            ("SELECT (1), (SELECT 1)", true),
+            ("SELECT a FROM t, (SELECT 1) AS x", false),
+            ("SELECT a FROM t, u WHERE a IN (1, (SELECT 1))", true),
+        ] {
+            assert_eq!(find_scalar_subquery(sql).is_some(), value, "{sql}");
+        }
     }
 
     #[test]

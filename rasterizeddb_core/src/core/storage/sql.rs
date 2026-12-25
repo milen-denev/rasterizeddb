@@ -4,7 +4,9 @@
 //! STORAGE ADD LOCATION '/mnt/disk2'
 //! STORAGE ADD LOCATION '/mnt/disk3' WITH (ROLE = 'primary', WEIGHT = 2)
 //! STORAGE ADD LOCATION '/mnt/backup' WITH (ROLE = 'backup')
+//! STORAGE ADD LOCATION '/mnt/disk2'          -- again: confirms one from before 1.2.10 (shared servers)
 //! STORAGE DROP LOCATION '/mnt/disk3'
+//! STORAGE DROP LOCATION '/mnt/other' FORCE   -- one that waits to be confirmed, with the tables recorded there
 //! STORAGE ENABLE LOCATION '/mnt/disk2'
 //! STORAGE DISABLE LOCATION '/mnt/disk2'      -- drain: keeps its tables, takes no new ones
 //! STORAGE ALTER LOCATION '/mnt/disk2' SET ROLE = 'backup'
@@ -422,6 +424,10 @@ fn add_location(
     }
 
     let pool = pool(database)?;
+    // One that is there already and waits for the operator's word.
+    if let Some(lines) = pool.confirm_location(&path)? {
+        return Ok(lines);
+    }
     let added = pool.add_location(&path, role, weight, enabled)?;
 
     let mut lines = vec![format!(
@@ -446,11 +452,19 @@ fn add_location(
     Ok(lines)
 }
 
-/// `STORAGE DROP LOCATION '<path>'`
+/// `STORAGE DROP LOCATION '<path>' [FORCE]`
 fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
-    let removed = pool(database)?.drop_location(&path)?;
-    Ok(vec![format!("{} is no longer a storage location", removed)])
+    let force = tokens.last().is_some_and(|word| word.eq_ignore_ascii_case("FORCE")) && tokens.len() > 3;
+    let (removed, let_go) = pool(database)?.drop_location_as(&path, force)?;
+    let mut lines = vec![format!("{} is no longer a storage location", removed)];
+    if force && !let_go.is_empty() {
+        lines.push(format!(
+            "table(s) recorded there are this database's no longer: {}. No file was deleted",
+            let_go.join(", ")
+        ));
+    }
+    Ok(lines)
 }
 
 /// `STORAGE ENABLE|DISABLE LOCATION '<path>'`
@@ -584,6 +598,36 @@ fn set(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, Strin
     }
 }
 
+/// `text` with this database's directories named as a customer may name them:
+/// its own is `disk` (see [`own_directory`]), another is `location <n>`.
+pub(crate) fn without_paths(text: &str, database: &Arc<Database>) -> String {
+    match pool(database) {
+        Ok(pool) => {
+            let mut paths = pool.all_paths();
+            for waiting in pool.unconfirmed() {
+                if !paths.contains(&waiting.path) {
+                    paths.push(waiting.path);
+                }
+            }
+            masked(text, &paths)
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
+/// [`without_paths`] over `paths`, the database's own first.
+pub(super) fn masked(text: &str, paths: &[String]) -> String {
+    let mut paths: Vec<(usize, &String)> = paths.iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
+    // The longest first: one may begin another.
+    paths.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
+    let mut out = text.to_string();
+    for (n, path) in paths {
+        let name = if n == 0 { "disk".to_string() } else { format!("location {n}") };
+        out = out.replace(path.as_str(), &name);
+    }
+    out
+}
+
 /// `STORAGE PLACE TABLE <name> AT '<path>'`
 /// `disk` (or `file:`, `default`): this database's own directory, by name
 /// rather than by path (a tenant never sees the server's paths). Anything
@@ -601,6 +645,9 @@ fn own_directory(target: String, database: &Arc<Database>) -> String {
 
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
+    if let Some(why) = super::table_name_refusal(&table, true) {
+        return Err(why);
+    }
     let target = own_directory(target, database);
     let pool = pool(database)?;
     let backend = super::TableBackend::parse(&target);
@@ -640,6 +687,12 @@ fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String
     // not exist would otherwise surface as a table that will not open.
     if let super::TableBackend::KeyValue(store) = &backend {
         check_kv_store(database, store)?;
+    }
+
+    if let super::TableBackend::Directory(path) = &backend
+        && !pool.takes_tables(path)
+    {
+        return Err(format!("{path} takes no new tables until the operator confirms it with STORAGE ADD LOCATION"));
     }
 
     pool.pin_backend(&table, &backend)?;
@@ -709,6 +762,9 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
             .to_string());
     }
     let (table, target) = table_and_path(tokens, "TO")?;
+    if let Some(why) = super::table_name_refusal(&table, false) {
+        return Err(why);
+    }
     let target = own_directory(target, database);
     let destination = super::TableBackend::parse(&target);
     database
@@ -897,7 +953,7 @@ fn summary(pool: &StorageManager, database: &Arc<Database>) -> Vec<String> {
             _ => "free space unknown".to_string(),
         };
         lines.push(format!(
-            "{}{}: {}, weight {}, {} table(s), {}{}",
+            "{}{}: {}, weight {}, {} table(s), {}{}{}",
             report.location.path,
             if report.is_root {
                 " (database directory)"
@@ -913,6 +969,15 @@ fn summary(pool: &StorageManager, database: &Arc<Database>) -> Vec<String> {
             } else {
                 ", disabled"
             },
+            if report.location.confirmed { "" } else { ", not confirmed by the operator: takes no new tables" },
+        ));
+    }
+    let used = pool.all_paths();
+    for waiting in pool.unconfirmed().iter().filter(|l| !used.contains(&l.path)) {
+        lines.push(format!(
+            "{}: {}, not confirmed by the operator and not used (STORAGE ADD LOCATION confirms it)",
+            waiting.path,
+            waiting.role.as_str()
         ));
     }
     // Listed beside the directories, because "where are this database's bytes"
@@ -947,6 +1012,10 @@ enum Structured {
 
 fn structured_kind(sql: &str) -> Option<Structured> {
     let sql = for_database(sql).map_or(sql, |(rest, _)| rest);
+    // The rest is for what may be one: a long text is not copied to tell.
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "SHOW") {
+        return None;
+    }
     let upper = sql
         .trim()
         .trim_end_matches(';')
@@ -1042,13 +1111,14 @@ fn stats_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
 
     let primaries = reports
         .iter()
-        .filter(|r| r.location.role == LocationRole::Primary && r.location.enabled)
+        .filter(|r| r.location.role == LocationRole::Primary && r.location.takes_new())
         .count();
     let backups = reports
         .iter()
-        .filter(|r| r.location.role == LocationRole::Backup && r.location.enabled)
+        .filter(|r| r.location.role == LocationRole::Backup && r.location.takes_new())
         .count();
-    let disabled = reports.iter().filter(|r| !r.location.enabled).count();
+    let disabled = reports.iter().filter(|r| !r.location.takes_new()).count();
+    let unconfirmed = pool.unconfirmed().len();
 
     // Summed over the primaries only, and once per filesystem. Free space on a
     // backup is not space a new table can be created in; and two directories on
@@ -1072,7 +1142,7 @@ fn stats_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
         .sum();
     let tight = reports
         .iter()
-        .filter(|r| r.location.role == LocationRole::Primary && r.location.enabled)
+        .filter(|r| r.location.role == LocationRole::Primary && r.location.takes_new())
         .filter(|r| {
             r.available_bytes
                 .is_some_and(|free| free < pool.min_free_bytes())
@@ -1143,6 +1213,13 @@ fn stats_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
         pool.would_place().unwrap_or_default(),
         "where a table created now would go",
     );
+    if unconfirmed > 0 {
+        push(
+            "unconfirmed",
+            unconfirmed.to_string(),
+            "locations that wait for the operator's STORAGE ADD LOCATION",
+        );
+    }
     out
 }
 
@@ -1156,7 +1233,7 @@ fn location_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
                 Cell::Text(report.location.path.clone()),
                 Cell::Text(report.location.role.as_str().to_string()),
                 Cell::Number(report.location.weight as u64),
-                Cell::Flag(report.location.enabled),
+                Cell::Flag(report.location.takes_new()),
                 Cell::Flag(report.is_root),
                 Cell::Number(tables),
                 // Unknown free space is reported as zero here rather than as
@@ -1177,16 +1254,22 @@ fn location_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
 /// on it.
 #[cfg(feature = "kv_storage")]
 fn store_rows(database: &Arc<Database>) -> Vec<Row> {
+    // A directory store's endpoint is a path of the server.
+    let paths = crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    );
     database
         .kv
         .list()
         .into_iter()
         .map(|store| {
             let tables = super::kv_sql::tables_on(database, &store.name).len() as u64;
+            let endpoint = if !paths && store.kind == "dir" { String::new() } else { store.endpoint };
             structured_row(&[
                 Cell::Text(store.name),
                 Cell::Text(store.kind),
-                Cell::Text(store.endpoint),
+                Cell::Text(endpoint),
                 Cell::Text(store.region),
                 Cell::Text(store.bucket),
                 Cell::Text(store.prefix),

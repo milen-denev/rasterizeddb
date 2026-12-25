@@ -21,6 +21,7 @@
 //! The security floor (roles plan R0) holds underneath in every build; this
 //! only refuses more.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rasterizeddb_core::core::policy_hooks::{ProcessSurface, SessionContext, TenancyPolicy, TenantLimits};
@@ -216,12 +217,14 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+        // As the engine reads it: a comment ahead of the CREATE hid it.
+        let texts = crate::gate::readings(stmt);
         // A locked shard takes no database outside its list, whoever asks:
         // the operator too (a shard deployed for one client).
-        if let Some(db) = crate::admission::database_made_by(stmt)
-            && !crate::admission::current().admits(&db)
-        {
-            return Err(crate::admission::refusal(&db));
+        for db in texts.iter().filter_map(|text| crate::admission::database_made_by(text)) {
+            if !crate::admission::current().admits(&db) {
+                return Err(crate::admission::refusal(&db));
+            }
         }
         if self.is_process_admin(ctx) {
             return Ok(());
@@ -230,10 +233,11 @@ impl TenancyPolicy for StrictTenancy {
         // The operator's superuser defines a database's stores in it (no
         // customer is a superuser: the deny-list refuses making one), so a
         // STORAGE statement of a superuser is held to the features only.
-        if ctx.superuser && crate::gate::statement_words(stmt).next().is_some_and(|w| w.eq_ignore_ascii_case("STORAGE")) {
-            return crate::gate::check(&[], allowed, stmt);
+        let storage = |text: &Cow<'_, str>| crate::gate::statement_words(text).next().is_some_and(|w| w.eq_ignore_ascii_case("STORAGE"));
+        if ctx.superuser && texts.iter().all(storage) {
+            return crate::gate::check_readings(&[], allowed, &texts);
         }
-        crate::gate::check(&self.deny, allowed, stmt)
+        crate::gate::check_readings(&self.deny, allowed, &texts)
     }
 }
 
@@ -323,6 +327,7 @@ mod tests {
         assert!(p.may_use(&op, ProcessSurface::StoragePaths).is_ok());
         assert!(p.check_statement(&op, "BACKUP NOW").is_err(), "the deny-list holds it to STORAGE");
         assert!(p.check_statement(&op, "STANDBY FOLLOW x").is_err());
+        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- */ STORAGE ADD").is_err(), "STORAGE to one reader only");
         assert!(p.may_use(&op, ProcessSurface::SetConfig).is_err(), "nothing else process-wide");
         assert!(p.check_statement(&customer, add).unwrap_err().starts_with("42501: STORAGE ADD"));
         assert!(p.check_statement(&customer, "storage drop store kv_disk").is_err());
@@ -362,8 +367,9 @@ mod tests {
         p.rewrite_statement(&op, "ALTER TENANT plain SET FEATURES (backup = on)").unwrap().unwrap();
         assert!(p.backs_up("plain"), "switched on: in from the next cut");
         assert!(p.check_statement(&SessionContext { role: "o", database: "plain", protocol: "pgwire", superuser: false }, "SELECT 1").is_ok(), "no statement is gated by it");
-        // A past point needs the add-on; a copy of now does not.
-        let e = p.rewrite_statement(&op, "RESTORE TENANT paid AS x AT '2026-11-28T10:00:00Z'").unwrap();
+        // A past point needs the add-on; a copy of now does not. The point is
+        // from after the tenant was made, which is now.
+        let e = p.rewrite_statement(&op, "RESTORE TENANT paid AS x AT '2099-01-01T00:00:00Z'").unwrap();
         assert!(e.is_ok(), "{e:?}");
         p.rewrite_statement(&op, "CREATE TENANT cheap OWNER o PASSWORD 'p'").unwrap().unwrap();
         let e = p.rewrite_statement(&op, "RESTORE TENANT cheap AS y AT '2026-11-28T10:00:00Z'").unwrap().unwrap_err();
@@ -385,7 +391,7 @@ mod tests {
         assert!(!p.checks_statements(), "open, no deny-list: off the statement path");
         set_for_this_test(Some(State::parse(&["locked", "acme"]).unwrap()));
         assert!(p.checks_statements(), "a lock puts the check on the path");
-        for s in ["CREATE DATABASE globex", "create branch dev FROM acme", "STANDBY FOLLOW DATABASE globex FROM S3 PREFIX 'shard1/'"] {
+        for s in ["CREATE DATABASE globex", "/* /* */ CREATE/**/DATABASE globex", "create branch dev FROM acme", "STANDBY FOLLOW DATABASE globex FROM S3 PREFIX 'shard1/'"] {
             let e = p.check_statement(&op, s).unwrap_err();
             assert!(e.starts_with("42501: ") && e.contains("locked"), "{s}: {e}");
         }

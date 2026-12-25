@@ -112,12 +112,15 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
     // down read as "no anchors".
     for (table, _) in &req.tables {
         if let Ok(policy) = g.policy(table) {
-            anchor::add_sinks(store_key, &policy.anchors);
+            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
         }
     }
     lines.extend(anchor::verify_lines(store_key, &read));
     for (table, rows) in &req.tables {
         let policy = g.policy(table)?;
+        if let Some(why) = unapproved(&policy) {
+            lines.push(format!("WARNING   {}: {why}", table.name));
+        }
         // Every row the chain says was inserted, and whether it was deleted.
         let mut chained: HashMap<i64, (u32, store::Hash, bool)> = HashMap::new();
         for e in &read.entries {
@@ -202,6 +205,13 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
+}
+
+/// What of `policy` is left alone because the operator has not approved it
+/// (`crate::server_names`).
+fn unapproved(policy: &policy::LedgerPolicy) -> Option<String> {
+    let left = policy.anchors.len() - crate::server_names::sinks(policy).len();
+    (left > 0).then(|| format!("{left} anchor(s) it names are not written: the operator of this server has not approved them"))
 }
 
 /// A provider URI as shown: never a PIN or a secret parameter.
@@ -378,11 +388,14 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
         let c = chain.lock();
         (c.seq, c.head, c.path.clone())
     };
+    // The paths, sinks and providers are the server's: a tenant sees that
+    // they are there, not where.
+    let held = crate::server_names::held();
     let mut lines = vec![format!(
         "chain: {} entries, head {}, at {}",
         seq,
         store::hex(&head),
-        path.map_or_else(|| "memory".to_string(), |p| p.display().to_string())
+        path.map_or_else(|| "memory".to_string(), |p| if held { "disk".to_string() } else { p.display().to_string() })
     )];
     if store::same_device(store_key) == Some(true) {
         lines.push("WARNING: the chain is on the same device as the data".to_string());
@@ -401,14 +414,25 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
             p.drop_idle_us / 1_000_000,
             p.hash.name(),
             if p.versioned { ", versioned" } else { "" },
-            if p.anchors.is_empty() { String::new() } else { format!(", anchors {}", p.anchors.join(" ")) },
+            if p.anchors.is_empty() {
+                String::new()
+            } else if held {
+                format!(", anchors {}", p.anchors.len())
+            } else {
+                format!(", anchors {}", p.anchors.join(" "))
+            },
             if p.holds.is_empty() {
                 String::new()
             } else {
                 format!(", holds {}", p.holds.keys().cloned().collect::<Vec<_>>().join(" "))
             },
-            p.key_provider.as_ref().map_or_else(String::new, |k| format!(", key provider {}", redact_provider(k))),
+            p.key_provider.as_ref().map_or_else(String::new, |k| {
+                format!(", key provider {}", if held { format!("{}:…", k.split(':').next().unwrap_or("")) } else { redact_provider(k) })
+            }),
         ));
+        if let Some(why) = unapproved(&p) {
+            lines.push(format!("WARNING: {}: {why}", table.name));
+        }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
 }
@@ -466,7 +490,10 @@ fn alter(
             let sink = quoted(w.get(6))?;
             clauses::parse(SpecialTable::Ledger, &format!("NO DELETE UNTIL 0 SECONDS AFTER INSERT ANCHOR TO '{sink}'"))
                 .map_err(|e| format!("42601: {e}"))?;
-            (format!("v1\nanchor {sink}\n"), format!("anchor {sink} added"))
+            // A path or a bucket of the server's: the operator's to name.
+            // Added again by the operator, one recorded before is approved.
+            let mark = crate::server_names::record_mark(current.id)?;
+            (format!("v1\nanchor {sink}\n{mark}"), format!("anchor {sink} added"))
         }
         _ => {
             return Err("42601: ALTER LEDGER TABLE takes SET RETENTION, SET NO DROP UNTIL … IDLE, SET LEGAL HOLD, \

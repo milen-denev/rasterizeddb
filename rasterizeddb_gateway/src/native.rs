@@ -34,14 +34,69 @@ use rasterizeddb_router::{KeyFamily, KeyValue};
 
 use crate::config::{AuthMode, UserRoutingMode};
 use crate::hooks::{Pin, RouteWatch};
+use crate::login_keys::{self, KeysFrom};
+use crate::pg;
 use crate::scram;
-use crate::state::Shared;
+use crate::state::{Identity, Shared};
 
 /// The native error frame: `3 ‖ message` (`core::database::error_response`).
 fn error(message: &str) -> Vec<u8> {
     let mut v = vec![3u8];
     v.extend_from_slice(message.as_bytes());
     v
+}
+
+/// What a connection's client has not read of its answers yet, all of them
+/// together, in its database's part of the memory for them
+/// (`database_reply_memory`).
+struct Unread(Mutex<(usize, pg::Held)>);
+
+/// An answer that takes no more than the error said in its place.
+const SMALL: usize = 512;
+
+impl Unread {
+    fn new(held: pg::Held) -> Arc<Unread> {
+        Arc::new(Unread(Mutex::new((0, held))))
+    }
+
+    /// `bytes`, counted until they are written to the client; `None` when
+    /// there is no memory for them. One no longer than the error that would
+    /// stand in for it is always given: a write's.
+    fn answer(self: &Arc<Self>, bytes: Vec<u8>) -> Option<Answer> {
+        {
+            let mut unread = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let all = unread.0 + bytes.len();
+            if !unread.1.hold(all) {
+                return (bytes.len() <= SMALL).then_some(Answer { bytes, of: None });
+            }
+            unread.0 = all;
+        }
+        Some(Answer { bytes, of: Some(self.clone()) })
+    }
+}
+
+/// An answer on its way to the client. rastcp drops it once it is written, or
+/// with the connection.
+struct Answer {
+    bytes: Vec<u8>,
+    of: Option<Arc<Unread>>,
+}
+
+impl AsRef<[u8]> for Answer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(of) = &self.of {
+            let mut unread = of.0.lock().unwrap_or_else(|e| e.into_inner());
+            let rest = unread.0.saturating_sub(self.bytes.len());
+            unread.0 = rest;
+            unread.1.hold(rest);
+        }
+    }
 }
 
 /// The shard of a request's `route=` option, if it has one.
@@ -177,16 +232,6 @@ impl Links {
     }
 }
 
-/// Where a login lives: its route's shard, or the home shard.
-fn keys_shard(shared: &Shared, database: &str, role: &str) -> u32 {
-    if shared.cfg.user_routing != UserRoutingMode::Off
-        && let Pin::Shard(s) | Pin::Paused(s) = shared.hooks.user_routing.pin(database, role)
-    {
-        return s;
-    }
-    shared.home(&shared.map.local())
-}
-
 // --------------------------------------------------------------- login
 
 const C_HELLO: u8 = 0x01;
@@ -260,16 +305,22 @@ impl NativeScram {
     }
 
     async fn keys(&self, database: &str, role: &str) -> Result<AuthKeys, String> {
-        if let Some(k) = self.shared.auth.get(database, role) {
-            return Ok(k);
+        let from = KeysFrom::of(&self.shared, &self.shared.map.local(), database, role);
+        from.read(&self.shared, self.ask(&from)).await
+    }
+
+    /// What each of the shards `from` names answers.
+    async fn ask(&self, from: &KeysFrom) -> Vec<Result<AuthKeys, String>> {
+        let mut calls = Vec::with_capacity(from.shards.len());
+        for &id in &from.shards {
+            calls.push(self.ask_shard(id, &from.ask));
         }
-        let shard = keys_shard(&self.shared, database, role);
-        let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
-        match self.links.call(&self.shared, shard, &req, None).await? {
-            Response::AuthKeys(k) => {
-                self.shared.auth.put(database, role, k.clone());
-                Ok(k)
-            }
+        login_keys::all(calls).await
+    }
+
+    async fn ask_shard(&self, shard: u32, req: &[u8]) -> Result<AuthKeys, String> {
+        match self.links.call(&self.shared, shard, req, None).await? {
+            Response::AuthKeys(k) => Ok(k),
             Response::Refused(r) => Err(format!("{}: {}", r.sqlstate_str(), r.message)),
             other => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
         }
@@ -285,24 +336,31 @@ impl NativeScram {
             return Err(Self::refuse(channel, &user).await);
         }
         let database = named.unwrap_or_else(|| self.default_database.clone());
-        // The firewall, as soon as the hello names the database: before any
-        // key is fetched or SCRAM begins (firewall.rs).
+        // The same for every name, so said before any is looked up: its time
+        // says nothing about them.
+        channel.send(&[S_SASL]).await?;
+        // Before the keys are read: a drop of the database from here on ends
+        // the connection.
+        let since = self.shared.ended.now();
+        // The firewall. Only a database with a rule refuses anyone, so a
+        // refusal said here would tell that it exists: the exchange goes on,
+        // and fails as with a wrong password whatever the client proves.
         #[cfg(feature = "firewall")]
-        if !crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native") {
-            return Err(Self::say_no(channel, &format!("28000: {}", crate::firewall::refusal(&database))).await);
-        }
-        let keys = match self.keys(&database, &user).await {
+        let admitted = crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native");
+        #[cfg(not(feature = "firewall"))]
+        let admitted = true;
+        let keys = self.keys(&database, &user).await;
+        let client_first = read_text(channel, C_SASL_INITIAL).await?;
+        let keys = match keys {
             Ok(k) => k,
             Err(e) => return Err(Self::say_no(channel, &format!("08006: the shard cannot be reached to authenticate: {e}")).await),
         };
-        let verifier = if keys.found && keys.can_login {
-            scram::Verifier { iterations: keys.iterations, salt: keys.salt.clone(), stored_key: keys.stored_key, server_key: keys.server_key, real: true }
+        let verifier = if keys.found && keys.can_login && !self.shared.cfg.hides_operator(&database, &user) {
+            scram::Verifier { iterations: keys.iterations, salt: keys.salt.clone(), stored_key: keys.stored_key, server_key: keys.server_key, real: admitted }
         } else {
-            scram::Verifier::fake(&user, &self.shared.secret)
+            scram::Verifier::fake(&database, &user, &self.shared.salt_secret)
         };
-        channel.send(&[S_SASL]).await?;
         let binding: [u8; 32] = *channel.channel_binding();
-        let client_first = read_text(channel, C_SASL_INITIAL).await?;
         let (ex, server_first) = match scram::server_first_exporter(&client_first, &verifier, &scram::nonce()) {
             Ok(v) => v,
             Err(e) => return Err(Self::say_no(channel, &e).await),
@@ -316,6 +374,10 @@ impl NativeScram {
             self.shared.auth.forget(&database, &user);
             return Err(Self::refuse(channel, &user).await);
         };
+        // For the session, which rastcp opens with the principal alone.
+        if let Some(client) = channel.peer().socket_addr() {
+            self.shared.proven.keep(client, Identity { role_epoch: keys.role_epoch, since });
+        }
         let mut m = vec![S_OK];
         m.extend_from_slice(server_final.as_bytes());
         channel.send(&m).await?;
@@ -386,12 +448,19 @@ struct Inner {
     watched: AtomicBool,
     /// Closes the client's connection (a drained route).
     closer: rastcp::server::ConnectionCloser,
+    /// The `role_epoch` of the keys the login was proven against, where its
+    /// shard is asked for it again (`Shared::checks_identity`).
+    epoch: Option<u64>,
+    /// Ends the watch for a drop of the database.
+    drop_stop: Arc<tokio::sync::Notify>,
     /// Ends the firewall's watch of this connection.
     #[cfg(feature = "firewall")]
     fw_stop: Arc<tokio::sync::Notify>,
     /// The connection's place in its database's count (limits.rs); `None`
     /// when the database held its cap (the connection is closed).
     slot: Option<crate::limits::SessionSlot>,
+    /// Its answers the client has not read.
+    unread: Arc<Unread>,
 }
 
 /// One client connection (rastcp's `run_with_session`).
@@ -402,6 +471,7 @@ impl Drop for NativeConn {
         // rastcp drops a session only once its last request has finished.
         let inner = self.0.clone();
         inner.gone.store(true, Ordering::Release);
+        inner.drop_stop.notify_one();
         #[cfg(feature = "firewall")]
         inner.fw_stop.notify_one();
         if inner.watched.load(Ordering::Acquire) {
@@ -515,14 +585,58 @@ impl Inner {
             let Some(me) = weak.upgrade() else { return };
             let who = ip.map(|i| crate::firewall::normalise(i).to_string()).unwrap_or_default();
             log::info!("firewall: closed a native connection of database {database:?} from {who}: a rule changed");
-            let message = format!("28000: terminating connection: {}", crate::firewall::refusal(&database));
-            let sessions = match std::mem::replace(&mut *me.phase.lock().await, Phase::Closed(message)) {
-                Phase::Open { sessions, .. } => sessions,
-                _ => HashMap::new(),
-            };
-            me.close_sessions(sessions).await;
-            me.closer.close();
+            me.cut(format!("28000: terminating connection: {}", crate::firewall::refusal(&database))).await;
         });
+    }
+
+    /// Until the database is dropped after the login (`since`), which ends
+    /// the connection at once: the name may be another customer's next.
+    fn watch_drop(this: &Arc<Self>, since: u64) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to watch on: closed rather than left unwatched.
+            this.closer.close();
+            return;
+        };
+        let (weak, stop, shared, database) = (Arc::downgrade(this), this.drop_stop.clone(), this.shared.clone(), this.database.clone());
+        rt.spawn(async move {
+            tokio::select! {
+                _ = shared.ended.until_over(&database, since) => {}
+                _ = stop.notified() => return,
+            }
+            if let Some(me) = weak.upgrade() {
+                me.cut(format!("57P01: {}", crate::state::ended_message(&database))).await;
+            }
+        });
+    }
+
+    /// Ends the connection now, an open block rolled back with its sessions;
+    /// a request that still comes is answered `message`.
+    async fn cut(&self, message: String) {
+        let sessions = match std::mem::replace(&mut *self.phase.lock().await, Phase::Closed(message)) {
+            Phase::Open { sessions, .. } => sessions,
+            _ => HashMap::new(),
+        };
+        self.close_sessions(sessions).await;
+        self.closer.close();
+    }
+
+    /// Whether the role on `shard`, where a session was just opened (which
+    /// keeps its database from being dropped), still has the keys the login
+    /// was proven against. In a database dropped and made again the role of
+    /// the same name has others.
+    async fn login_stands(&self, shard: u32, epoch: u64) -> Result<bool, String> {
+        let req = Request::AuthFetch { database: self.database.clone(), role: self.role.clone() }.encode();
+        match self.links.call(&self.shared, shard, &req, None).await? {
+            Response::AuthKeys(k) => Ok(k.found && k.can_login && k.role_epoch == epoch),
+            Response::Refused(r) => Err(format!("{}: {}", r.sqlstate_str(), r.message)),
+            _ => Err("XX000: unexpected reply from the shard".to_string()),
+        }
+    }
+
+    /// Closes `session` on `shard`, waiting for that a few seconds at most.
+    async fn close_in_time(&self, shard: u32, session: u64) {
+        let close = Request::CloseSession { session }.encode();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.links.call(&self.shared, shard, &close, None)).await;
     }
 
     async fn close_sessions(&self, sessions: HashMap<u32, u64>) {
@@ -550,7 +664,7 @@ impl Inner {
         }
     }
 
-    async fn request(self: &Arc<Self>, req: Vec<u8>) -> Vec<u8> {
+    async fn request(self: &Arc<Self>, req: Vec<u8>) -> Answer {
         let in_block = self.in_block.load(Ordering::Acquire);
         // A shard held for its restart (`state::Holds`): work that starts
         // outside a block waits for the release, and is counted while it
@@ -579,7 +693,13 @@ impl Inner {
                 block.take();
             }
         }
-        answer
+        self.unread.answer(answer).unwrap_or_else(|| Answer {
+            bytes: error(&format!(
+                "53200: the gateway's memory for answers that clients of database \"{}\" have not read yet is in use; the statement ran, its answer is not kept: read the others, or fetch large values in parts",
+                self.database
+            )),
+            of: None,
+        })
     }
 
     /// One request's answer; `Err` (the error to give, if it is not sent
@@ -642,6 +762,31 @@ impl Inner {
                         Err(e) => return Ok(error(&e)),
                     }
                     sessions.insert(shard, id);
+                    // Checked on the shard whose keys they were.
+                    if let Some(epoch) = self.epoch
+                        && shard == pinned.unwrap_or_else(|| self.shared.home(&self.shared.map.local()))
+                    {
+                        let refused = match self.login_stands(shard, epoch).await {
+                            Ok(true) => None,
+                            Ok(false) => Some(format!("57P01: {}", crate::state::ended_message(&self.database))),
+                            // Not known: no session, and the next request
+                            // asks again.
+                            Err(e) => {
+                                sessions.remove(&shard);
+                                self.close_sessions(HashMap::from([(shard, id)])).await;
+                                return Ok(error(&e));
+                            }
+                        };
+                        if let Some(message) = refused {
+                            self.shared.auth.forget(&self.database, &self.role);
+                            let open = std::mem::take(sessions);
+                            *phase = Phase::Closed(message.clone());
+                            drop(phase);
+                            self.close_sessions(open).await;
+                            self.closer.close();
+                            return Ok(error(&message));
+                        }
+                    }
                     id
                 }
             };
@@ -650,16 +795,38 @@ impl Inner {
         };
         let map_epoch = self.shared.map.epoch();
         let native = Request::Native { session, map_epoch, bytes: req }.encode();
-        let call = self.links.call(&self.shared, shard, &native, Some((&self.database, 1)));
-        let answered = match self.shared.cfg.shard_statement_timeout {
-            None => Some(call.await),
-            Some(limit) => tokio::time::timeout(limit, call).await.ok(),
+        // Nobody reads the client's socket while its request runs. For one
+        // that left the session is closed there, which ends a query at once
+        // and lets a write finish within its limits; that is waited for, so
+        // that the turn is given back when it is over.
+        let mut left = false;
+        let answered = {
+            let mut answer = std::pin::pin!(async {
+                let call = self.links.call(&self.shared, shard, &native, Some((&self.database, 1)));
+                match self.shared.cfg.shard_statement_timeout {
+                    None => Some(call.await),
+                    Some(limit) => tokio::time::timeout(limit, call).await.ok(),
+                }
+            });
+            let first = tokio::select! {
+                biased;
+                answered = answer.as_mut() => Some(answered),
+                _ = client_left() => None,
+            };
+            match first {
+                Some(answered) => answered,
+                None => {
+                    left = true;
+                    let (answered, _) = tokio::join!(answer, self.close_in_time(shard, session));
+                    answered
+                }
+            }
         };
-        let Some(answered) = answered else {
-            // No answer in time (`shard_statement_timeout_secs`): the
-            // session is closed there and forgotten here, so the turn is
-            // given back; the next request opens a new one. An open block
-            // on it rolls back with it.
+        let Some(answered) = answered.filter(|_| !left) else {
+            // No answer in time (`shard_statement_timeout_secs`), or nobody
+            // to give it to: the session is closed there and forgotten here,
+            // so the turn is given back; the next request opens a new one.
+            // An open block on it rolls back with it.
             let limit = self.shared.cfg.shard_statement_timeout.unwrap_or_default().as_secs();
             if let Phase::Open { sessions, .. } = &mut *self.phase.lock().await
                 && sessions.get(&shard) == Some(&session)
@@ -671,12 +838,18 @@ impl Inner {
             {
                 w.transaction(false);
             }
-            let close = Request::CloseSession { session }.encode();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.links.call(&self.shared, shard, &close, None)).await;
-            log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
+            if left {
+                log::debug!("database {}: a client left while shard {shard} ran its request; the native session was closed", self.database);
+            } else {
+                self.close_in_time(shard, session).await;
+                log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
+            }
             self.inflight.fetch_sub(1, Ordering::AcqRel);
             self.idle.notify_waiters();
-            return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)")));
+            if left {
+                return Ok(error("57014: canceling statement because the client closed the connection"));
+            }
+            return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs); a write in it may still take effect")));
         };
         let answer = match answered {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
@@ -704,6 +877,18 @@ impl Inner {
         self.inflight.fetch_sub(1, Ordering::AcqRel);
         self.idle.notify_waiters();
         Ok(answer)
+    }
+}
+
+/// Returns once the client of the request being handled has closed its
+/// connection; asked about once a second.
+async fn client_left() {
+    let Some(probe) = rastcp::peer::current() else { return std::future::pending().await };
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if probe.gone() {
+            return;
+        }
     }
 }
 
@@ -773,6 +958,16 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             let slot = shared.hooks.limits.of(&database).session().ok();
             let over = slot.is_none();
             let phase = if over { Phase::Closed(format!("53300: {}", crate::limits::too_many_sessions(&database))) } else { phase };
+            // Whose keys the login was proven against. Under trust, nobody's.
+            let who = if scram { info.peer.socket_addr().and_then(|a| shared.proven.take(a)) } else { None };
+            let checks = shared.checks_identity();
+            let phase = if checks && who.is_none() { Phase::Closed("28000: this login is no longer valid; reconnect".to_string()) } else { phase };
+            let since = who.map_or_else(|| shared.ended.now(), |w| w.since);
+            let unread = pg::Held::new(&shared.large).lasting();
+            let unread = match &slot {
+                Some(slot) => unread.sharing(slot.limit().replies()),
+                None => unread,
+            };
             let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
@@ -789,9 +984,12 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 gone_notify: tokio::sync::Notify::new(),
                 watched: AtomicBool::new(false),
                 closer,
+                epoch: who.filter(|_| checks).map(|w| w.role_epoch),
+                drop_stop: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(feature = "firewall")]
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
                 slot,
+                unread: Unread::new(unread),
             });
             #[cfg(feature = "firewall")]
             if refused {
@@ -799,6 +997,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             } else {
                 Inner::watch_firewall(&inner, ip, fw_rx);
             }
+            Inner::watch_drop(&inner, since);
             NativeConn(inner)
         }
     };
@@ -820,6 +1019,43 @@ mod tests {
         assert_eq!(statement_text(b"\x02binary"), None);
         assert_eq!(statement_text(b"\x01SIMPLE"), None, "no statement after the options");
         assert!(matches!(crate::session::local_of("show gateway;"), crate::session::Local::ShowGateway));
+    }
+
+    /// Answers count from when they are here until they are dropped, a
+    /// connection's together, and one there is no memory for is not kept.
+    #[test]
+    fn unread_answers_are_counted_in_their_databases_part() {
+        const MIB: usize = 1 << 20;
+        let memory = pg::LargeMemory::new(64 * MIB, Duration::ZERO);
+        let share = Arc::new(pg::Share::new(4 * MIB));
+        let connection = || Unread::new(pg::Held::new(&memory).sharing(&share).lasting());
+        let (a, b) = (connection(), connection());
+
+        let small = a.answer(vec![4; 100]).unwrap();
+        assert_eq!((small.as_ref().len(), share.used()), (100, 0), "an ordinary one takes nothing");
+        let first = a.answer(vec![4; MIB]).unwrap();
+        let second = a.answer(vec![4; MIB]).unwrap();
+        assert_eq!(share.used(), 2 * MIB + 100);
+        assert!(b.answer(vec![4; 3 * MIB]).is_none(), "the database's clients hold too much");
+        assert!(b.answer(vec![4; 100]).is_some(), "an ordinary answer is given all the same");
+        assert_eq!(share.used(), 2 * MIB + 100, "the refused one holds nothing");
+        let third = a.answer(vec![4; 2 * MIB - 100]).unwrap();
+        assert!(a.answer(vec![4; 4096]).is_none(), "all of it is in use");
+        assert!(a.answer(vec![4; 40]).is_some(), "a write is told that it was done");
+        assert_eq!(share.used(), 4 * MIB, "and that one is not counted");
+        drop(third);
+        assert_eq!(share.used(), 2 * MIB + 100);
+
+        drop(first);
+        assert_eq!(share.used(), MIB + 100);
+        assert!(b.answer(vec![4; 2 * MIB]).is_some());
+        drop((second, small));
+        assert_eq!(share.used(), 0);
+        // Many small ones that nobody reads count as a large one does.
+        let many: Vec<Answer> = (0..64).map(|_| a.answer(vec![4; 4096]).unwrap()).collect();
+        assert_eq!(share.used(), 64 * 4096);
+        drop(many);
+        assert_eq!(share.used(), 0);
     }
 
     #[test]

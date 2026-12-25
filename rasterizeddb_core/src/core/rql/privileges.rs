@@ -834,6 +834,39 @@ pub fn is_protected_catalog(name: &str) -> bool {
             || !crate::core::rql::pg_functions::more::MORE.iter().any(|m| m.name.eq_ignore_ascii_case(&name)))
 }
 
+/// What `search::sql` writes a client's `search(…)` as: their first argument
+/// names lexicons by their ids.
+const SEARCH_CALLS: [&str; 4] = ["__rdb_search_match", "__rdb_search_score", "__rdb_search_highlight", "__rdb_search_snippet"];
+
+/// The refusal for a statement, as the client sent it, that calls one of
+/// [`SEARCH_CALLS`] by hand, where customers share the server. Asked where a
+/// statement arrives and nowhere after: from there on the engine writes them
+/// itself, for lexicons it looked up in the statement's own database
+/// (`search::sql::rewrite_query`).
+pub fn hand_written_search(sql: &str) -> Option<Refusal> {
+    if crate::core::policy_hooks::installed() { calls_search_by_hand(sql).map(catalog_denied) } else { None }
+}
+
+/// A dump restores a view as it is stored, with the calls in it: a `CREATE`
+/// is let through, and an id of another run or server finds nothing.
+fn calls_search_by_hand(sql: &str) -> Option<&'static str> {
+    use crate::core::rql::lock_set::Tok;
+    let has = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, name.as_bytes());
+    if !has("__rdb_search_") {
+        return None;
+    }
+    let (toks, _) = crate::core::rql::lock_set::tokens_spanned(sql);
+    toks.split(|t| *t == Tok::Punct(';')).find_map(|stmt| match stmt.first() {
+        Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("CREATE") => None,
+        // Its body is one string to the tokens.
+        Some(Tok::Word { text, .. }) if text.eq_ignore_ascii_case("DO") => SEARCH_CALLS.into_iter().find(|n| has(n)),
+        _ => stmt.windows(2).find_map(|w| match w {
+            [Tok::Word { text, .. }, Tok::Punct('(')] => SEARCH_CALLS.into_iter().find(|n| text.eq_ignore_ascii_case(n)),
+            _ => None,
+        }),
+    })
+}
+
 /// The cheap first test of [`catalog_refusal`]: a statement without the
 /// bytes `__rdb_` or `rdb_roles` names no catalogue, and is not scanned.
 pub fn may_name_catalog(sql: &str) -> bool {
@@ -1595,6 +1628,31 @@ pub fn may_grant(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_call_written_by_hand_is_found() {
+        for sql in [
+            "SELECT __rdb_search_match('k|1|1|1|0.5|100|e:-:11', 'x', body, NULL) FROM t",
+            "select id from t where \"__rdb_search_score\" ('k', 'x', body) > 0",
+            "CREATE TABLE a (id int); SELECT __RDB_SEARCH_SNIPPET('k', 'x', 0, body, 5, '<', '>') FROM t",
+            "DO 'BEGIN PERFORM __rdb_search_highlight(''k'', ''x'', 0, ''a'', , ); END'",
+        ] {
+            assert!(calls_search_by_hand(sql).is_some(), "{sql}");
+        }
+        for sql in [
+            "SELECT search(body, 'x') FROM t",
+            "SELECT '__rdb_search_match(' FROM t",
+            // A dump's: a view as it is stored, a companion column.
+            "CREATE VIEW v AS SELECT id FROM t WHERE __rdb_search_match('k', 'x', body, __st_body) = TRUE",
+            "ALTER TABLE t ADD COLUMN __st_body bytea GENERATED ALWAYS AS (__rdb_search_terms(body)) STORED",
+        ] {
+            assert_eq!(calls_search_by_hand(sql), None, "{sql}");
+        }
+        // Asked only where customers share the server.
+        if !crate::core::policy_hooks::installed() {
+            assert_eq!(hand_written_search("SELECT __rdb_search_match('k', 'x', body)"), None);
+        }
+    }
 
     #[test]
     fn the_role_mask_leaves_show_columns_alone() {

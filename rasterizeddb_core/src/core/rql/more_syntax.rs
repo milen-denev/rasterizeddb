@@ -40,6 +40,8 @@ struct Token {
 struct Text<'a> {
     sql: &'a str,
     tokens: Vec<Token>,
+    /// How long the statement may become (`stack_limit::most_text`).
+    most: usize,
 }
 
 fn tokenize(sql: &str) -> Vec<Token> {
@@ -128,7 +130,7 @@ const ENDS: &[&str] = &[
 
 impl<'a> Text<'a> {
     fn of(sql: &'a str) -> Text<'a> {
-        Text { sql, tokens: tokenize(sql) }
+        Text { sql, tokens: tokenize(sql), most: usize::MAX }
     }
 
     fn text(&self, i: usize) -> &'a str {
@@ -201,6 +203,7 @@ impl<'a> Text<'a> {
     /// The first token of the primary (a name, a literal, a call, a group,
     /// with its casts and subscripts) whose last is `last`.
     fn primary_back(&self, last: usize) -> Option<usize> {
+        crate::core::stack_limit::must();
         let mut i = last;
         loop {
             match self.kind(i)? {
@@ -274,6 +277,7 @@ impl<'a> Text<'a> {
     }
 
     fn primary_end(&self, first: usize) -> Option<usize> {
+        crate::core::stack_limit::must();
         let mut i = first;
         match self.kind(i)? {
             Kind::Open => i = self.close(i)? + 1,
@@ -369,8 +373,11 @@ fn rewrite_but(sql: &str, kept: &[&str]) -> Option<String> {
     // One at a time, from the start: what a spelling becomes may be inside
     // another. Each replacement takes its spelling away, so this ends; the
     // bound is against one that would not.
+    let most = crate::core::stack_limit::most_text(sql.len());
     for _ in 0..4096 {
-        let Some((from, to, with)) = next_edit(&text, kept) else { break };
+        crate::core::cancel::text_read(text.len());
+        let Some((from, to, with)) = next_edit(&text, kept, most) else { break };
+        crate::core::stack_limit::must_fit_text(most, text.len() + with.len());
         text.replace_range(from..to, &with);
         changed = true;
     }
@@ -459,8 +466,8 @@ fn may_have_one(sql: &str) -> bool {
     false
 }
 
-fn next_edit(sql: &str, kept: &[&str]) -> Option<Edit> {
-    let t = Text::of(sql);
+fn next_edit(sql: &str, kept: &[&str], most: usize) -> Option<Edit> {
+    let t = Text { most, ..Text::of(sql) };
     if let Some(edit) = standalone_values(&t) {
         return Some(edit);
     }
@@ -637,6 +644,7 @@ fn between(t: &Text, at: usize) -> Option<Edit> {
     }
     let high_end = t.right_operand(low_end + 1, true)?;
     let (x, a, b) = (t.between(first, value_end + 1), t.between(at + 2, low_end), t.between(low_end + 1, high_end));
+    crate::core::stack_limit::must_fit_text(t.most, t.sql.len() + 2 * (x.len() + a.len() + b.len()));
     let either = format!("({x} BETWEEN {a} AND {b} OR {x} BETWEEN {b} AND {a})");
     Some((
         t.tokens[first].start,
@@ -989,10 +997,19 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
         if name.starts_with("percentile") {
             // Over an array of fractions, an array of answers.
             let list = fractions(inside)?;
+            let each = keys.len() + tail.len() + name.len() + 32;
+            crate::core::stack_limit::must_fit_text(t.most, list.len().saturating_mul(each).saturating_add(t.sql.len()));
             let each: Vec<String> =
                 list.iter().map(|f| format!("{name}({f}) WITHIN GROUP (ORDER BY {keys}){tail}")).collect();
             return done(end, format!("ARRAY[{}]", each.join(", ")));
         }
+        // More than PostgreSQL lets a call have; each key is written again
+        // for every one after it.
+        if args.len() > 100 {
+            return None;
+        }
+        let written = args.len().saturating_mul(keys.len() + inside.len() + 40 * args.len());
+        crate::core::stack_limit::must_fit_text(t.most, written.saturating_add(t.sql.len()));
         return hypothetical(name, &args, keys, &tail).and_then(|with| done(end, with));
     }
     let (tail, end) = tail(t, close + 1);

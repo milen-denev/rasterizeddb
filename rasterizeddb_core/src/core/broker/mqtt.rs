@@ -50,8 +50,10 @@ use crate::core::listen::{self, Listeners, Sock, SocketSpec};
 const EXCHANGE: &str = "amq.mqtt";
 /// Topic aliases a client may set (CONNACK's Topic Alias Maximum).
 const TOPIC_ALIAS_MAX: u16 = 64;
-/// The largest packet before CONNECT has been accepted.
-const PRE_CONNECT_PACKET: usize = 1 << 20;
+/// The largest packet before CONNECT has been accepted: a will's payload of
+/// the most the protocol takes (64 KB), and as much again for the names, the
+/// password and the properties. Nobody has logged in yet, so no more is kept.
+const PRE_CONNECT_PACKET: usize = 128 << 10;
 const RETAINED: &str = "$mqtt.retained";
 const HDR_QOS: &[u8] = b"mqtt-q";
 const HDR_PROPS: &[u8] = b"mqtt-p";
@@ -460,7 +462,7 @@ struct Conn {
     /// The database the connection works on: the default one's until its
     /// CONNECT names another.
     t: Arc<Tenant>,
-    _session: Option<crate::core::database::catalog::SessionGuard>,
+    _session: listen::Attached,
     id: u64,
     version: u8,
     client: String,
@@ -483,6 +485,8 @@ struct Conn {
     receive_max: u16,
     aliases: HashMap<u16, String>,
     waiting: Vec<Waiting>,
+    /// Room for the packet being received.
+    receiving: crate::core::receive::Receiving,
     connected: bool,
     /// Who the connection is and what it may use (`acl`): publishing needs
     /// PUBLISH on `amq.mqtt`, subscribing BIND on it, and a persistent
@@ -497,7 +501,7 @@ impl Conn {
         let id = shared.next_conn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Conn {
             t: shared.default.clone(),
-            _session: None,
+            _session: listen::Attached::default(),
             shared,
             id,
             version: 4,
@@ -518,6 +522,7 @@ impl Conn {
             receive_max: 64,
             aliases: HashMap::new(),
             waiting: Vec::new(),
+            receiving: Default::default(),
             connected: false,
             access: Access::new("", false),
         }
@@ -555,6 +560,7 @@ impl Conn {
                 }
             }
             buf.drain(..at);
+            self.receiving.shrink(&mut buf, 16 * 1024);
             self.release_waiting(&mut out);
             while let Ok(f) = self.push_rx.try_recv() {
                 if self.push(&f, &mut out) {
@@ -566,12 +572,13 @@ impl Conn {
                 sock.write_all(&out).await?;
                 out.clear();
             }
-            if buf.capacity() - buf.len() < 4096 {
-                buf.reserve(16 * 1024);
-            }
+            let more = if buf.capacity() - buf.len() < 4096 { 16 * 1024 } else { 0 };
+            self.receiving
+                .reserve_in(&self.t.database.name, &mut buf, more)
+                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
             let wait = self.wait_future();
             tokio::select! {
-                r = sock.read_buf(&mut buf) => {
+                r = self.receiving.wait(sock.read_buf(&mut buf)) => {
                     if r? == 0 {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed without DISCONNECT"));
                     }
@@ -781,6 +788,7 @@ impl Conn {
                 }
             }
         } else {
+            listen::logged_in();
             self.access = Access::unrestricted("");
         }
         if self.access.refresh(&self.t.database, &self.shared.main).await.is_err() {
@@ -942,6 +950,24 @@ impl Conn {
         if qos == 2 && !self.qos2_in.insert(id) {
             // Sent again before PUBREL: stored already.
             packet(out, PUBREC << 4, &id.to_be_bytes());
+            return Ok(());
+        }
+        // No room: "quota exceeded" (v5), and not stored. MQTT 3.1.1 can only
+        // acknowledge, which would lose the message, so the client is let go
+        // with it unanswered and sends it again.
+        if let Err(e) = self.t.broker.takes_messages() {
+            self.qos2_in.remove(&id);
+            if qos == 0 {
+                return Ok(());
+            }
+            if self.version != 5 {
+                log::warn!("mqtt: closing {}'s connection: {}", self.client, e.message);
+                return Err(End::Protocol("the database takes no more messages"));
+            }
+            let mut b = id.to_be_bytes().to_vec();
+            b.push(0x97);
+            let kind = if qos == 1 { PUBACK } else { PUBREC };
+            packet(out, kind << 4, &b);
             return Ok(());
         }
         let targets = self.store(&topic, qos, retain, &props, payload, expiry);

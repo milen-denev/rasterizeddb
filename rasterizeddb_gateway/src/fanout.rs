@@ -507,7 +507,10 @@ impl Session {
             return Ok(None);
         };
         let start = self.out.len();
-        let outcome = self.broadcast_run(conn, &one.text.clone(), small, merge, gather, Some(&one)).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.broadcast_run(conn, &one.text.clone(), small, merge, gather, Some(&one)).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the ParseComplete.
             let mut at = start;
@@ -520,11 +523,9 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -536,7 +537,10 @@ impl Session {
             return Ok(None);
         };
         let start = self.out.len();
-        let outcome = self.gather_run_with(conn, &one.text.clone(), tables, Some(&one)).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.gather_run_with(conn, &one.text.clone(), tables, Some(&one)).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the ParseComplete.
             let mut at = start;
@@ -549,11 +553,9 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -1083,7 +1085,8 @@ impl Session {
     /// Sync`), as any shard can run it: the client's statement under the
     /// unnamed name, parsed in the batch itself. `None` for any other batch.
     fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
-        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).collect();
+        // One more than the longest that fits: a batch may hold millions.
+        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
         if !matches!(tags.as_slice(), [b'P', b'B', b'E', b'S'] | [b'P', b'B', b'D', b'E', b'S'] | [b'B', b'E', b'S'] | [b'B', b'D', b'E', b'S']) {
             return None;
@@ -1098,11 +1101,18 @@ impl Session {
             },
             None => {
                 let st = self.statements.get(&bind.statement)?;
-                (st.text.to_string(), st.parse.clone())
+                (st.text.to_string(), st.parse(&bind.statement))
             }
         };
         let types = pg::parse_types(&parse_msg).unwrap_or_default();
         Some(OneStatement { parse, bind, describe, text, types })
+    }
+
+    /// Whether the client's own Parse succeeded in a batch answered from
+    /// `start` of `out` on: with the batch, or before what failed in it.
+    fn parse_was_taken(&self, outcome: &Outcome, start: usize) -> bool {
+        matches!(outcome, Outcome::Done { error: false })
+            || self.out.get(start..).is_some_and(|answer| pg::messages(answer).any(|(t, _)| t == b'1'))
     }
 
     /// COMMIT or ROLLBACK sent with the extended protocol, under two-phase
@@ -1115,16 +1125,13 @@ impl Session {
             return None;
         }
         // COMMIT AND CHAIN opens another block: the shard's to do.
-        let one = self.one_statement(batch).filter(|one| !one.text.to_ascii_lowercase().contains("chain"))?;
+        let one = self.one_statement(batch).filter(|one| !crate::session::says_chain(&one.text))?;
         let crate::session::Local::End { commit } = crate::session::local_of(&one.text) else {
             return None;
         };
         if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.keep_statement(p).is_some()
         {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
             self.out.extend_from_slice(&[b'1', 0, 0, 0, 4]);
         }
         self.out.extend_from_slice(&[b'2', 0, 0, 0, 4]);
@@ -1162,7 +1169,10 @@ impl Session {
             vs.parsed.remove("");
         }
         let start = self.out.len();
-        let outcome = self.fan_out(conn, &norm, merge, writes).await?;
+        self.unasked_parse = one.parse.is_none();
+        let outcome = self.fan_out(conn, &norm, merge, writes).await;
+        self.unasked_parse = false;
+        let outcome = outcome?;
         if one.parse.is_none() {
             // The client sent no Parse: drop the first ParseComplete.
             let mut at = start;
@@ -1175,12 +1185,10 @@ impl Session {
                 at += 1 + len;
             }
         } else if let Some(p) = &one.parse
-            && let Some((name, text)) = pg::parse_parse(p)
+            && self.parse_was_taken(&outcome, start)
         {
             // Known here from now on; a later Bind re-parses it where it goes.
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.keep_statement(p);
         }
         Ok(Some(outcome))
     }
@@ -1194,7 +1202,8 @@ impl Session {
     /// The client gets the replies its own messages ask for. `None` when the
     /// batch is not one of these, for the caller to answer as before.
     pub(crate) async fn split_extended<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &[u8]) -> io::Result<Option<Outcome>> {
-        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).collect();
+        // One more than the longest that fits: a batch may hold millions.
+        let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
         let shape_ok = matches!(tags.as_slice(), [b'P', b'B', b'E', b'S'] | [b'P', b'B', b'D', b'E', b'S'] | [b'B', b'E', b'S'] | [b'B', b'D', b'E', b'S']);
         if !shape_ok {
@@ -1213,7 +1222,7 @@ impl Session {
                 _ => return Ok(None),
             },
             None => match self.statements.get(&bind.statement) {
-                Some(st) => (st.text.to_string(), st.parse.clone()),
+                Some(st) => (st.text.to_string(), st.parse(&bind.statement)),
                 None => return Ok(None),
             },
         };
@@ -1357,12 +1366,8 @@ impl Session {
         }
         // The client's statement is known here from now on; no shard has it
         // under its name, so a later Bind parses it again where it goes.
-        if let Some(p) = parse
-            && let Some((name, text)) = pg::parse_parse(p)
-        {
-            self.generation += 1;
-            let generation = self.generation;
-            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.to_vec(), generation));
+        if let Some(p) = parse {
+            self.keep_statement(p);
         }
 
         let mut out = Vec::new();
@@ -1727,8 +1732,8 @@ impl Session {
         if !crate::session::begins_with_word(text, &["show"]) {
             return Ok(None);
         }
-        let up = text.trim().trim_end_matches(';').trim().to_ascii_uppercase();
-        let up = up.split_whitespace().collect::<Vec<_>>().join(" ");
+        // None of them has more than four words.
+        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 5).join(" ").to_ascii_uppercase();
         let kind = match up.as_str() {
             "SHOW TABLES" => 0,
             "SHOW STORAGE LOCATIONS" | "SHOW STORAGE PLACEMENTS" | "SHOW SHARD LOAD" => 1,
@@ -1934,8 +1939,8 @@ impl Session {
         if !crate::session::begins_with_word(text, &["show", "rebalance"]) {
             return Ok(None);
         }
-        let up = text.trim().trim_end_matches(';').trim().to_ascii_uppercase();
-        let words: Vec<&str> = up.split_whitespace().collect();
+        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 6).join(" ").to_ascii_uppercase();
+        let words: Vec<&str> = up.split(' ').collect();
         let max_moves = match words.as_slice() {
             ["SHOW", "REBALANCE", "PLAN"] | ["SHOW", "REBALANCE", "STATUS"] | ["REBALANCE", "CLUSTER"] => None,
             ["REBALANCE", "CLUSTER", "MAX", "MOVES", n] => match n.parse::<usize>() {
@@ -2174,6 +2179,10 @@ fn query_message(sql: &str) -> Vec<u8> {
 /// apart without a parser.
 fn tail_words(t: &str) -> Option<(usize, Vec<(String, usize)>)> {
     let start = t.rfind([')', '\'', '"']).map_or(0, |i| i + 1);
+    // Nobody writes so much behind the last of them: not worth its words.
+    if t.len() - start > 64 << 10 {
+        return None;
+    }
     let mut words = Vec::new();
     let mut at = start;
     for w in t[start..].split_whitespace() {
@@ -2274,7 +2283,7 @@ pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
     if t.contains(';') {
         return None;
     }
-    let up: Vec<String> = t.split_whitespace().take(4).map(|w| w.to_ascii_uppercase()).collect();
+    let up: Vec<String> = crate::session::first_words(t, 4).iter().map(|w| w.to_ascii_uppercase()).collect();
     let w = |i: usize| up.get(i).map(String::as_str).unwrap_or("");
     match (w(0), w(1)) {
         ("CREATE" | "ALTER" | "DROP", "ROLE" | "USER" | "GROUP") => Some(RoleKind::Role),

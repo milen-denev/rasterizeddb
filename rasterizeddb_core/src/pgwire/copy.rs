@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
+    SessionState, fail_statement, read_frame_body, send_command_complete, refuse_message,
     send_message, sqlstate_for,
 };
 use crate::core::database::Database;
@@ -953,6 +953,10 @@ where
     if !stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) || !bulk::enabled() {
         return Ok(None);
     }
+    // Below the write floor the statement path refuses it.
+    if crate::core::write_floor::is_low() {
+        return Ok(None);
+    }
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     if !(kw(0, "INSERT") && kw(1, "INTO")) {
@@ -1211,6 +1215,12 @@ where
                 true
             }
         };
+        // Asked as the rows come, as each INSERT asks: a load may be longer
+        // than what is left of the disk, or of the database's limit.
+        if failure.is_none() && crate::core::write_floor::is_low() {
+            let refusal = crate::core::write_floor::refusal();
+            failure = Some(("53100", refusal.trim_start_matches("53100: ").to_string()));
+        }
         #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
         if let Some(lane) = &mut lane
             && failure.is_none()
@@ -1846,7 +1856,7 @@ where
             if state.transaction.is_some() {
                 fail_statement(state, stream, code, &message).await
             } else {
-                send_error_response(stream, code, &message).await
+                refuse_message(&mut state.error_in_batch, stream, code, &message).await
             }
         }
     }

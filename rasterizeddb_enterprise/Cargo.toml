@@ -34,7 +34,8 @@ cryptoki = { version = "0.10", optional = true }
 ml-kem = { version = "0.2", features = ["deterministic"], optional = true }
 # TPM 2.0 sealed keys (feature `tpm`): the system's TSS2 libraries (libtss2-esys).
 tss-esapi = { version = "7", optional = true }
-# S3 anchors run the core's S3 client on a small runtime of their own.
+# S3 anchors run the core's S3 client on a small runtime of their own; a
+# vault operation steps off the caller's runtime (vault::off_worker).
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
 
 # Locked, unswappable pages for keys on Windows (crypto/secure.rs).
@@ -70,7 +71,8 @@ fips = ["encryption", "aws-lc-rs/fips", "rasterizeddb_core/fips"]
 # be unsealed only by the TPM that sealed it. Links the system TSS2 libraries.
 tpm = ["encryption", "dep:tss-esapi"]
 # Secret vaults (plan §4): a Key Vault replacement on ledger tables.
-vault = ["ledger", "encryption"]
+# tokio, so a wait on a key service leaves the runtime's workers.
+vault = ["ledger", "encryption", "dep:tokio"]
 # Post-quantum options: the hybrid ML-KEM-768 + X25519 key provider
 # (`mlkem:<key file>`) and ML-DSA-65 anchor signatures (plan §4.5).
 pqc = ["encryption", "dep:ml-kem"]

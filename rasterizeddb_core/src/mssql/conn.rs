@@ -22,7 +22,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
 use crate::pgwire::proxied::{
-    BridgeOptions, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
+    BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
 };
 use crate::sqlcompat::{Tok, Token, find_top, ident_sql, kw, split_commas};
@@ -34,6 +34,8 @@ use super::translate::{self, Env, Forward, Kind, ParamSlot, Stmt, TsqlError, Val
 use super::{MsAuth, MsTls, Shared};
 
 const SERVER_NAME: &str = "rasterizeddb";
+const TOO_MANY_CONNECTIONS: &str =
+    "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
 
 /// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
@@ -262,6 +264,8 @@ struct ParamCtx {
 struct Prepared {
     sql: String,
     decls: Vec<Decl>,
+    /// Its place among what the session keeps, where that is counted.
+    _kept: Option<StdArc<crate::core::kept::Kept>>,
 }
 
 /// What ends with a batch, a piece of dynamic SQL or a procedure.
@@ -351,6 +355,8 @@ struct Session {
     creating: Option<String>,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
+    /// What its prepared handles take, where that has a limit.
+    kept: crate::core::kept::Account,
     next_handle: i32,
     /// Inside an RPC: statement results end with DONEINPROC.
     in_rpc: bool,
@@ -363,6 +369,9 @@ struct Session {
     state_told: (bool, u8),
     state_seq: u32,
     try_depth: usize,
+    /// The statements about to run are the client's batch itself, not a
+    /// block's or a procedure's: the session's own time limit is for each.
+    outermost: bool,
     peer_watch: Option<StdArc<crate::pgwire::PeerWatch>>,
     /// @@NESTLEVEL: how deep in procedure calls.
     nest_level: u32,
@@ -425,6 +434,8 @@ pub(crate) async fn serve_connection(
     peer: String,
     shared: StdArc<Shared>,
     over_limit: bool,
+    // Held until it has.
+    logging_in: (crate::pgwire::proxied::LoggingIn, crate::core::arrivals::Arrival),
 ) -> io::Result<()> {
     #[cfg(unix)]
     let watch = {
@@ -437,20 +448,47 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
-    let deadline = shared.config.limits.handshake_timeout;
-    let started = tokio::time::timeout(deadline, handshake(&mut wire, &shared, over_limit)).await;
+    let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
+    let login = crate::core::arrivals::FROM
+        .scope(crate::core::arrivals::address_of(&peer), handshake(&mut wire, &shared, over_limit));
+    let started = tokio::time::timeout(deadline, login).await;
     let (login_packet, login) = match started {
         Ok(Ok(Some(done))) => done,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => return Err(e),
         Err(_) => return Ok(()),
     };
+    // Logged in. Under a policy its session takes one of the port's places
+    // when it opens (`tenant_limits::open`). Without one the count at accept
+    // was of every connection, and `over_limit` was the whole answer.
+    drop(logging_in);
+    if crate::pgwire::proxied::node_is_full(
+        shared.active.load(Ordering::Acquire),
+        shared.logging_in.load(Ordering::Acquire),
+        shared.config.limits.max_connections,
+    ) {
+        let out = wire.reply();
+        tds::message(out, true, 17809, 1, 14, TOO_MANY_CONNECTIONS, SERVER_NAME, 1);
+        tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
+        return wire.send(tds::PT_REPLY).await;
+    }
     // The database a recovered session was in, else the login's.
     let asked = login_packet
         .recovery
         .as_ref()
         .and_then(|r| r.database.clone())
-        .filter(|d| shared.catalog.get(&resolve_database(&shared, d)).is_some())
+        .filter(|d| {
+            // One the login may not see is passed over as one that is gone.
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &login.user,
+                database: &login.database,
+                protocol: "tds",
+                superuser: login.superuser,
+            };
+            let name = resolve_database(&shared, d);
+            shared.catalog.get(&name).is_some()
+                && crate::core::policy_hooks::tenancy().may_see_database(&ctx, &name)
+        })
         .unwrap_or_else(|| login_packet.database.clone());
     let database = resolve_database(&shared, &asked).to_string();
     let shown = if asked.is_empty() { database.clone() } else { asked.clone() };
@@ -484,10 +522,12 @@ pub(crate) async fn serve_connection(
         creating: None,
         error_number: 0,
         prepared: HashMap::new(),
+        kept: Default::default(),
         next_handle: 1,
         in_rpc: false,
         last_done: None,
         try_depth: 0,
+        outermost: false,
         peer_watch: watch,
         nest_level: 0,
         return_value: None,
@@ -565,6 +605,7 @@ pub(crate) async fn serve_connection(
         }
     }
     let result = session.request_loop().await;
+    session.wire.stop_listening();
     session.drop_temps_at_close().await;
     if let Some(bridge) = session.bridge.take() {
         bridge.terminate().await;
@@ -657,7 +698,7 @@ async fn handshake(
         refuse(
             wire,
             17809,
-            "Could not connect because the maximum number of user connections has already been reached.",
+            TOO_MANY_CONNECTIONS,
         );
         wire.send(tds::PT_REPLY).await?;
         return Ok(None);
@@ -681,7 +722,18 @@ async fn handshake(
         return Ok(None);
     }
     let database_name = resolve_database(shared, &login.database).to_string();
-    let Some(database) = shared.catalog.get(&database_name) else {
+    // Under a tenancy policy an unknown database is refused as a wrong
+    // password is, after the same work: before login nobody is told which
+    // customers this server has. The role is then looked up in the default
+    // database and whatever that finds is not taken. (A front-end node
+    // checks no password itself, so it has no such answer to give.)
+    let quiet = crate::core::policy_hooks::installed() && crate::pgwire::proxied::upstream().is_none();
+    let found = shared.catalog.get(&database_name);
+    let exists = found.is_some();
+    let looked_in = found.or_else(|| {
+        if quiet { shared.catalog.get(shared.catalog.default_name()) } else { None }
+    });
+    let Some(database) = looked_in else {
         refuse(
             wire,
             4060,
@@ -705,7 +757,7 @@ async fn handshake(
     let principal = match method {
         // As the named role, with its attributes (`auth::trust_login`).
         MsAuth::Trust => match crate::auth::trust_login(&database, &login.user, Some(&shared.config.bootstrap_user)).await {
-            Ok(superuser) => ProxiedLogin {
+            Ok(superuser) if exists => ProxiedLogin {
                 user: login.user.clone(),
                 superuser,
                 authenticated: false,
@@ -714,7 +766,7 @@ async fn handshake(
                 bootstrap_user: Some(shared.config.bootstrap_user.clone()),
                 upstream_password: None,
             },
-            Err(_) => {
+            _ => {
                 refuse(wire, 18456, &format!("Login failed for user '{}'.", login.user));
                 wire.send(tds::PT_REPLY).await?;
                 return Ok(None);
@@ -732,13 +784,17 @@ async fn handshake(
             upstream_password: Some(crate::pgwire::proxied::Secret(login.password.clone())),
         },
         MsAuth::Password => {
-            let role = crate::auth::lookup_role(&database, &login.user).await;
-            let verifier = role
-                .as_ref()
-                .and_then(|r| r.verifier.clone())
-                .unwrap_or(crate::auth::Verifier::Plain(String::new()));
+            let role = crate::auth::lookup_role(&database, &login.user).await.filter(|_| exists);
+            let verifier = role.as_ref().and_then(|r| r.verifier.clone());
             let may = role.as_ref().is_some_and(|r| r.can_login);
-            if !may || !crate::auth::verify_password(&verifier, &login.user, &login.password) {
+            // The password first, whatever the role is: a refusal that
+            // skipped it came back sooner. A role with no password is not
+            // one with an empty password: nothing logs in as it.
+            let blocking = tokio::runtime::Handle::current();
+            let proven =
+                crate::auth::check_password(&blocking, &database_name, verifier.clone(), &login.user, &login.password)
+                    .await;
+            if !proven || !may {
                 refuse(
                     wire,
                     18456,
@@ -748,7 +804,7 @@ async fn handshake(
                 return Ok(None);
             }
             // RD3: an md5 verifier's login is warned about.
-            crate::auth::warn_if_md5_login(Some(&verifier), &login.user, &database_name, "tds");
+            crate::auth::warn_if_md5_login(verifier.as_ref(), &login.user, &database_name, "tds");
             ProxiedLogin {
                 user: login.user.clone(),
                 superuser: role.as_ref().map(|r| r.is_superuser).unwrap_or(false),
@@ -827,7 +883,9 @@ impl Env for Scope<'_> {
     fn databases(&self) -> Vec<String> {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &self.s.login.user,
-            database: self.database_name(),
+            // The catalogue's name for it, not the one it was declared with
+            // (`database_name`), which the policy does not know.
+            database: &self.s.bridge.as_ref().unwrap().database_name,
             protocol: "tds",
             superuser: self.s.login.superuser,
         };
@@ -940,6 +998,20 @@ impl Env for Scope<'_> {
     }
 }
 
+/// Room to read a long batch (`large_memory::text_need`), held while it is
+/// taken apart: the engine asks for its own once the statement is sent.
+async fn room_to_read(text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
+    use crate::core::large_memory::{room_for_text, text_need_by};
+    let need = text_need_by(text.as_bytes(), lex::skip);
+    if need == 0 {
+        return Ok(None);
+    }
+    match Box::pin(room_for_text(text.len() as u64, need)).await {
+        Ok(room) => Ok(Some(room)),
+        Err(e) => Err(error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() })),
+    }
+}
+
 /// A PostgreSQL error in SQL Server's numbering; the PostgreSQL code is kept.
 fn error_from_engine(n: &PgNotice) -> TsqlError {
     let (number, class): (i32, u8) = match n.code.as_str() {
@@ -961,6 +1033,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "40001" | "40P01" => (1205, 13),
         "55P03" => (1222, 16),
         "57014" => (3980, 16),
+        "54001" => (191, 15),
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
@@ -1130,9 +1203,129 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
     Ok(out)
 }
 
+/// The engine session's next message. The client is listened to meanwhile:
+/// its attention, or its leaving, cancels what runs. Read only when the
+/// request was over, an attention cancelled nothing.
+async fn answer<'a>(bridge: &'a mut PgBridge, wire: &mut Wire) -> io::Result<Frame<'a>> {
+    if !bridge.ready() {
+        let (pid, key) = (bridge.pid, bridge.key);
+        let filled = bridge.fill();
+        tokio::pin!(filled);
+        loop {
+            let listening = wire.listening();
+            tokio::select! {
+                biased;
+                done = &mut filled => {
+                    done?;
+                    break;
+                }
+                stop = wire.heard(), if listening => {
+                    if stop {
+                        crate::pgwire::proxied::cancel(pid, key);
+                    }
+                }
+            }
+        }
+    }
+    bridge.take()
+}
+
+/// Waits `span`, or with none only lets the thread's other tasks run.
+async fn pause(span: std::time::Duration) {
+    if span.is_zero() {
+        tokio::task::yield_now().await;
+    } else {
+        tokio::time::sleep(span).await;
+    }
+}
+
 impl Session {
     fn bridge(&mut self) -> &mut PgBridge {
         self.bridge.as_mut().expect("an open session has a bridge")
+    }
+
+    /// A batch or an RPC begins ([`PgBridge::begin_whole`]). A client that
+    /// asked to stop already is not listened to again, so it is told here.
+    fn begin_whole(&mut self) -> bool {
+        let began = self.bridge().begin_whole();
+        if began && self.wire.stop_asked() {
+            let bridge = self.bridge();
+            crate::pgwire::proxied::cancel(bridge.pid, bridge.key);
+        }
+        began
+    }
+
+    /// Before each statement of a batch, so on every turn of a loop: the
+    /// error when the batch must stop. No TRY handles it ([`Self::stopped`]).
+    async fn step(&mut self) -> Result<(), TsqlError> {
+        if self.bridge().step_due() { self.wait_a_turn(std::time::Duration::ZERO).await } else { Ok(()) }
+    }
+
+    /// Waits up to `span`, listening to the client; the error when the batch
+    /// must stop.
+    async fn wait_a_turn(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
+        let listening = self.wire.listening();
+        let stop = tokio::select! {
+            biased;
+            stop = self.wire.heard(), if listening => stop,
+            _ = pause(span) => false,
+        };
+        let bridge = self.bridge();
+        if stop {
+            crate::pgwire::proxied::cancel(bridge.pid, bridge.key);
+        }
+        bridge.look().map_err(|n| error_from_engine(&n))
+    }
+
+    /// `WAITFOR DELAY`: a wait that ends with the batch.
+    async fn wait(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
+        let end = std::time::Instant::now() + span;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.wait_a_turn(left.min(crate::core::cancel::SLEEP_SLICE)).await?;
+        }
+    }
+
+    /// The error that stopped the batch, if one did: its limit, the client's
+    /// attention, or its leaving. Nothing more of the batch runs.
+    fn stopped(&mut self) -> Option<TsqlError> {
+        self.bridge().over().map(|n| error_from_engine(&n))
+    }
+
+    /// Runs `read`, a pass over about `bytes` bytes of a client's text, as
+    /// the statement it is part of ([`PgBridge::reading`]).
+    fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> Result<T, TsqlError>) -> Result<T, TsqlError> {
+        match &self.bridge {
+            Some(b) => b.reading(bytes, read).map_err(|n| error_from_engine(&n))?,
+            None => read(),
+        }
+    }
+
+    /// `pass` over `tokens` under the statement's signal, with what the
+    /// session knows.
+    fn translated<T>(
+        &self,
+        tokens: Vec<Token>,
+        params: Option<&ParamCtx>,
+        pass: impl FnOnce(Vec<Token>, &dyn Env) -> Result<T, TsqlError>,
+    ) -> Result<T, TsqlError> {
+        self.reading(tokens.len() * 4, || pass(tokens, &Scope { s: self, params }))
+    }
+
+    /// The tokens of a client's batch, refused when it nests too deep.
+    fn tokens_of(&self, text: &str) -> Result<Vec<Token>, TsqlError> {
+        self.reading(text.len(), || match lex::refuse_nesting(text) {
+            Some((_, message)) => Err(TsqlError::new(191, message)),
+            None => lex::lex(text).map_err(|e| TsqlError::syntax(e.0)),
+        })
+    }
+
+    /// The statements of a batch ([`translate::parse_batch`]).
+    fn statements_of(&self, tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
+        self.reading(tokens.len() * 4, || translate::parse_batch(tokens))
     }
 
     fn bridge_options(&self, database: &str) -> BridgeOptions {
@@ -1146,6 +1339,7 @@ impl Session {
             lenient_booleans: false,
             implicit_assignment: true,
             room_given: false,
+            port: Some("tds"),
         }
     }
 
@@ -1239,10 +1433,14 @@ impl Session {
     async fn open(&mut self, database: &str) -> Result<(), TsqlError> {
         let options = self.bridge_options(database);
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
-            Ok(b) => {
+            Ok(mut b) => {
                 // What this database made of the login (its own role's
                 // attributes), for this front end's own checks.
                 self.login = b.login.clone();
+                self.wire.receiving.of(database);
+                if let Some(old) = self.bridge.as_mut() {
+                    b.go_on_from(old);
+                }
                 if let Some(old) = self.bridge.replace(b) {
                     old.terminate().await;
                 }
@@ -1268,6 +1466,10 @@ impl Session {
                     self.login.user
                 ),
             )),
+            // Its database's or its role's connection limit.
+            Err(OpenRefused::Io(e)) if e.kind() == io::ErrorKind::ResourceBusy => {
+                Err(TsqlError::new(17809, format!("{TOO_MANY_CONNECTIONS} ({e})")))
+            }
             Err(OpenRefused::Io(e)) => Err(TsqlError::new(50000, e.to_string())),
         }
     }
@@ -1291,6 +1493,17 @@ impl Session {
                 tds::env_change_bytes(self.wire.reply(), 18, &[], &[]);
             }
             match message.kind {
+                // Read off unseen, for want of memory: the statement fails,
+                // and the session and its transaction go on.
+                kind if let Some(why) = message.refused => {
+                    self.in_rpc = false;
+                    if kind == tds::PT_BULK {
+                        self.bulk_target = None;
+                    }
+                    self.error_token(&TsqlError::new(701, why));
+                    self.statement_done(tds::DONE_ERROR, 0, 0);
+                    self.final_done();
+                }
                 tds::PT_SQL_BATCH => self.sql_batch(&message).await?,
                 tds::PT_RPC => self.rpc(&message).await?,
                 tds::PT_TM => self.transaction_manager(&message).await?,
@@ -1375,6 +1588,13 @@ impl Session {
     }
 
     fn error_token(&mut self, e: &TsqlError) {
+        // A client that sent an attention is answered by its
+        // acknowledgement, as SQL Server answers it, not by an error.
+        if self.wire.attention_buffered() && self.bridge.as_ref().is_some_and(|b| b.was_stopped()) {
+            self.last_error = Some(e.clone());
+            self.error_number = e.number;
+            return;
+        }
         tds::message(
             self.wire.reply(),
             true,
@@ -1481,7 +1701,7 @@ impl Session {
     /// catalogue guard lets it through (`PgBridge::system_query`). Never
     /// `system` for a client's text.
     async fn silent_as(&mut self, sql: &str, system: bool) -> Result<String, PgNotice> {
-        let b = self.bridge();
+        let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             b.system_query(sql);
         } else {
@@ -1490,11 +1710,14 @@ impl Session {
         let mut error = None;
         let mut tag = String::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match answer(b, &mut self.wire).await {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'C' => {
@@ -1548,7 +1771,7 @@ impl Session {
         params: &[(i16, Option<Vec<u8>>, u32)],
         system: bool,
     ) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>, String), PgNotice> {
-        let b = self.bridge();
+        let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             debug_assert!(params.is_empty(), "a catalogue statement carries its values as literals");
             b.system_query(sql);
@@ -1569,11 +1792,14 @@ impl Session {
         let mut rows = Vec::new();
         let mut tag = String::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match answer(b, &mut self.wire).await {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
@@ -1669,9 +1895,17 @@ impl Session {
         let mut encode_error: Option<String> = None;
         let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
         let mut parsed = false;
+        // The session ended after its error: nothing runs in it again.
+        let mut ended = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
-            let frame = b.next().await?;
+            let frame = match answer(b, &mut self.wire).await {
+                Err(_) if error.is_some() => {
+                    ended = true;
+                    break;
+                }
+                read => read?,
+            };
             match frame.tag {
                 b'1' => parsed = true,
                 b'T' => {
@@ -1811,7 +2045,7 @@ impl Session {
                 _ => {}
             }
         }
-        if retyped && !parsed && error.is_some() {
+        if retyped && !parsed && error.is_some() && !ended {
             // The numbers' types refused at Parse: nothing ran, and the
             // statement runs with its values untyped, as before.
             let numbers = std::mem::take(&mut self.bound_numbers);
@@ -1827,11 +2061,14 @@ impl Session {
             // a plain read, no volatile call. Logged, as each such shape is
             // a describe gap to close.
             let rerun = is_plain_select(sql) && !calls_volatile(sql);
+            let shown = crate::core::redact::in_database(&self.bridge.as_ref().unwrap().database_name, || {
+                crate::core::redact::for_log(sql)
+            });
             if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
-                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", crate::core::redact::for_log(&sql));
+                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", shown);
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
-            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", crate::core::redact::for_log(&sql));
+            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", shown);
             return Ok(Outcome::Failed(
                 PgNotice {
                     code: "0A000".into(),
@@ -2225,7 +2462,12 @@ impl Session {
         let text = tds::utf16_text(&message.payload[r.pos..]);
         log::debug!("T-SQL batch: {text}");
         self.in_rpc = false;
-        self.batch(&text, None).await?;
+        let whole = self.begin_whole();
+        let ran = self.batch(&text, None).await;
+        if whole {
+            self.bridge().end_whole();
+        }
+        ran?;
         self.final_done();
         Ok(())
     }
@@ -2235,15 +2477,23 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        let tokens = match lex::lex(text) {
-            Ok(t) => t,
+        let room = match room_to_read(text).await {
+            Ok(room) => room,
             Err(e) => {
-                let e = TsqlError::syntax(e.0);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
                 return Ok(Flow::Abort);
             }
         };
+        let tokens = match self.tokens_of(text) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_token(&e);
+                self.statement_done(tds::DONE_ERROR, 0, 0);
+                return Ok(Flow::Abort);
+            }
+        };
+        drop(room);
         self.refresh_routines_for(text).await;
         if let Some(r) = self.procedure_ddl(text, &tokens).await {
             return Ok(match r {
@@ -2258,7 +2508,7 @@ impl Session {
                 }
             });
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => {
                 self.error_token(&e);
@@ -2274,6 +2524,7 @@ impl Session {
             owns_temps: params.is_some(),
             ..Default::default()
         });
+        self.outermost = true;
         let r = self.run_list(text, &stmts, params).await;
         self.end_scope().await;
         let flow = match r {
@@ -2345,6 +2596,8 @@ impl Session {
         if !self.bridge().in_block() {
             return;
         }
+        // Kept or undone whole, also when the batch was stopped.
+        let _ = self.bridge().over();
         let undo = self.batch_compile_error;
         if undo {
             // DDL the batch ran is gone with it.
@@ -2388,13 +2641,32 @@ impl Session {
         Box<dyn std::future::Future<Output = io::Result<Result<Flow, TsqlError>>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let outermost = std::mem::take(&mut self.outermost);
             for s in stmts {
+                if outermost {
+                    self.bridge().begin_statement();
+                }
                 match self.run(text, s, params).await? {
                     Ok(Flow::Next) => {}
                     Ok(flow) => return Ok(Ok(flow)),
                     Err(e) => {
                         if self.try_depth > 0 {
                             return Ok(Err(e));
+                        }
+                        // Stopped: what ran before stays, as after an
+                        // attention in SQL Server, and nothing after it runs.
+                        if let Some(stop) = self.stopped() {
+                            if e.state != 0 {
+                                self.error_token(&stop);
+                                self.statement_done(tds::DONE_ERROR, 0, 0);
+                            }
+                            let failed = self.bridge().status == b'E';
+                            if failed || (self.xact_abort && self.bridge().in_block()) {
+                                self.batch = None;
+                                let _ = self.silent("ROLLBACK").await;
+                                self.sync_transaction(false);
+                            }
+                            return Ok(Ok(Flow::Abort));
                         }
                         // State 0: written already, where it happened.
                         if e.state != 0 {
@@ -2449,6 +2721,9 @@ impl Session {
         Box<dyn std::future::Future<Output = io::Result<Result<Flow, TsqlError>>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let Err(e) = self.step().await {
+                return Ok(Err(e));
+            }
             match stmt {
                 Stmt::Simple(tokens) => self.simple(text, tokens, params).await,
                 Stmt::Block(body) => self.run_list(text, body, params).await,
@@ -2502,6 +2777,11 @@ impl Session {
                     match r {
                         Ok(flow) => Ok(Ok(flow)),
                         Err(e) => {
+                            // What stops the batch is no error a CATCH
+                            // handles.
+                            if let Some(stop) = self.stopped() {
+                                return Ok(Err(stop));
+                            }
                             self.last_error = Some(e.clone());
                             self.error_number = e.number;
                             self.run_list(text, catch, params).await
@@ -2528,7 +2808,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::condition_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::condition_query(t, env))?;
         let bound = bound_values(params);
         let (_, rows) = self
             .fetch(&sql, &bound)
@@ -2588,7 +2868,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::value_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::value_query(t, env))?;
         let bound = bound_values(params);
         let (oids, rows) = self
             .fetch(&sql, &bound)
@@ -2833,9 +3113,11 @@ impl Session {
                     ("DELAY", Some(d)) => {
                         let parts: Vec<f64> = d.split(':').filter_map(|p| p.parse().ok()).collect();
                         let secs = parts.iter().fold(0.0, |acc, p| acc * 60.0 + p);
-                        tokio::time::sleep(std::time::Duration::from_secs_f64(secs.min(3600.0)))
-                            .await;
-                        Ok(Flow::Next)
+                        if secs >= 0.0 {
+                            self.wait(std::time::Duration::from_secs_f64(secs.min(3600.0))).await.map(|_| Flow::Next)
+                        } else {
+                            Err(TsqlError::new(148, format!("Incorrect time syntax in time string '{d}' used with WAITFOR.")))
+                        }
                     }
                     _ => Err(TsqlError::unsupported("WAITFOR other than DELAY")),
                 }
@@ -2878,7 +3160,7 @@ impl Session {
                 self.current_text.clear();
                 self.current_text.push_str(text);
                 let translated =
-                    translate::translate(text, tokens.to_vec(), &Scope { s: self, params });
+                    self.translated(tokens.to_vec(), params, |t, env| translate::translate(text, t, env));
                 match &translated {
                     Ok(f) => log::debug!(
                         "T-SQL {:?} -> {:?}",
@@ -3009,7 +3291,7 @@ impl Session {
             p.used.lock().clear();
         }
         let Some((sql, names, accumulates)) =
-            translate::assignment_select(text, tokens, &Scope { s: self, params })?
+            self.translated(tokens.to_vec(), params, |t, env| translate::assignment_select(text, &t, env))?
         else {
             return Err(TsqlError::syntax("an assignment SELECT was expected"));
         };
@@ -3123,11 +3405,23 @@ impl Session {
                 "USE inside a transaction is not supported: COMMIT or ROLLBACK first.",
             ));
         }
-        if self.shared.catalog.get(db).is_none() {
+        // One the policy hides is answered as one that is not there, under the
+        // name the client gave: `master` is the operator's database, and
+        // another spelling of a customer's name would come back as it is.
+        let visible = {
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &self.login.user,
+                database: &self.login.database,
+                protocol: "tds",
+                superuser: self.login.superuser,
+            };
+            crate::core::policy_hooks::tenancy().may_see_database(&ctx, db)
+        };
+        if !visible || self.shared.catalog.get(db).is_none() {
             return Err(TsqlError::new(
                 911,
                 format!(
-                    "Database '{db}' does not exist. Make sure that the name is entered correctly."
+                    "Database '{shown}' does not exist. Make sure that the name is entered correctly."
                 ),
             ));
         }
@@ -3411,7 +3705,10 @@ impl Session {
                     .or_else(|| named.iter().find(|(n, _)| n.as_deref() == Some("script")).map(|(_, v)| v))
                     .and_then(|v| v.text())
                     .unwrap_or_default();
-                let statements = translate::names_from_script(&script, &Scope { s: self, params: None })?;
+                let statements = {
+                    let me = &*self;
+                    me.reading(script.len(), || translate::names_from_script(&script, &Scope { s: me, params: None }))?
+                };
                 for sql in &statements {
                     self.silent_as(sql, true).await.map_err(|e| self.engine_error(&e))?;
                 }
@@ -3514,7 +3811,21 @@ impl Session {
                         .filter(|t| *t >= 0)
                         .map(|t| std::time::Duration::from_millis(t as u64));
                     let shared = matches!(mode.as_str(), "shared" | "intentshared");
-                    super::applock::get(db, &resource, self.conn_id, owner, shared, timeout).await
+                    // In short waits, between which the batch may be stopped.
+                    let started = std::time::Instant::now();
+                    let mut waited = false;
+                    loop {
+                        let slice = crate::core::cancel::SLEEP_SLICE;
+                        let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
+                        let wait = left.map_or(slice, |l| l.min(slice));
+                        let got = super::applock::get(db, &resource, self.conn_id, owner, shared, Some(wait)).await;
+                        if got == -1 && left.is_none_or(|l| l > wait) {
+                            waited = true;
+                            self.wait_a_turn(std::time::Duration::ZERO).await?;
+                            continue;
+                        }
+                        break if got == 0 && waited { 1 } else { got };
+                    }
                 };
                 if let Some(var) = status_var {
                     self.assign(&var, Value::Int(status as i64))?;
@@ -3552,14 +3863,16 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
+        let room = room_to_read(sql).await?;
+        let tokens = self.tokens_of(sql)?;
+        drop(room);
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             r?;
             self.statement_done(0, 0, 0);
             return Ok(Flow::Next);
         }
-        let stmts = translate::parse_batch(&tokens)?;
+        let stmts = self.statements_of(&tokens)?;
         let owned = sql.to_string();
         self.scopes.push(LocalScope {
             owns_temps: true,
@@ -3623,7 +3936,12 @@ impl Session {
             };
             let more = r.remaining() > 0 && matches!(r.buf[r.pos], 0x80 | 0xff);
             self.rpc_outputs.clear();
-            let (status, failed) = self.call(&proc_name, params).await?;
+            let whole = self.begin_whole();
+            let called = self.call(&proc_name, params).await;
+            if whole {
+                self.bridge().end_whole();
+            }
+            let (status, failed) = called?;
             tds::return_status(self.wire.reply(), status);
             for (ordinal, name, oid, value) in std::mem::take(&mut self.rpc_outputs) {
                 let bytes = match value {
@@ -3682,8 +4000,21 @@ impl Session {
             "sp_prepare" | "sp_prepexec" => {
                 let decl = text(params.get(1));
                 let sql = text(params.get(2));
-                match parse_declarations(&decl) {
-                    Ok(decls) => {
+                // A handle handed in is one this statement replaces: a driver
+                // sends it instead of an sp_unprepare.
+                if let Some(old) = int(params.first()) {
+                    self.prepared.remove(&old);
+                }
+                let database = self.bridge().database_name.clone();
+                let read = parse_declarations(&decl).and_then(|decls| {
+                    let bytes = crate::core::kept::statement_bytes(sql.len() + decl.len(), decls.len());
+                    match self.kept.keep(&database, bytes, true) {
+                        Ok(kept) => Ok((decls, kept.map(StdArc::new))),
+                        Err(full) => Err(TsqlError::new(701, full.message())),
+                    }
+                });
+                match read {
+                    Ok((decls, kept)) => {
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         self.prepared.insert(
@@ -3691,6 +4022,7 @@ impl Session {
                             Prepared {
                                 sql: sql.clone(),
                                 decls: decls.clone(),
+                                _kept: kept,
                             },
                         );
                         let r = if name == "sp_prepexec" {
@@ -3809,10 +4141,15 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        let tokens = match lex::lex(sql) {
-            Ok(t) => t,
-            Err(e) => return Ok(Err(TsqlError::syntax(e.0))),
+        let room = match room_to_read(sql).await {
+            Ok(room) => room,
+            Err(e) => return Ok(Err(e)),
         };
+        let tokens = match self.tokens_of(sql) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        drop(room);
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             if r.is_ok() {
@@ -3820,7 +4157,7 @@ impl Session {
             }
             return Ok(r);
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
         };
@@ -3828,6 +4165,7 @@ impl Session {
             owns_temps: true,
             ..Default::default()
         });
+        self.outermost = true;
         let r = self.run_list(sql, &stmts, Some(&ctx)).await;
         self.end_scope().await;
         match r? {
@@ -3950,12 +4288,21 @@ impl Session {
         for c in scope.local_cursors {
             self.cursors.remove(&c);
         }
+        // Dropped when the batch was stopped too: no part of it any more.
+        if !scope.drop.is_empty() {
+            let _ = self.bridge().over();
+        }
         for t in scope.drop {
             if let Err(e) = self
                 .silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
                 .await
             {
                 log::debug!("dropping {t} at the end of its scope: {}", e.message);
+                // A cancel came while it was dropped: it goes with the
+                // connection.
+                if !self.session_temps.contains(&t) {
+                    self.session_temps.push(t);
+                }
             }
         }
     }
@@ -4026,14 +4373,7 @@ impl Session {
 
     /// Translates T-SQL and runs it without answering the client.
     async fn run_quietly(&mut self, tokens: Vec<Token>) -> Result<(), TsqlError> {
-        let forward = translate::translate(
-            "",
-            tokens,
-            &Scope {
-                s: self,
-                params: None,
-            },
-        )?;
+        let forward = self.translated(tokens, None, |t, env| translate::translate("", t, env))?;
         for sql in forward.statements {
             self.silent_guarded(&sql)
                 .await
@@ -4238,7 +4578,7 @@ impl Session {
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
-                let forward = translate::translate("", select, &Scope { s: self, params })?;
+                let forward = self.translated(select, params, |t, env| translate::translate("", t, env))?;
                 let sql = forward
                     .statements
                     .last()
@@ -4462,7 +4802,7 @@ impl Session {
         def: ProcDef,
     ) -> Result<(), TsqlError> {
         // A body that does not parse is refused now, as SQL Server does.
-        translate::parse_batch(&tokens[def.body_start..])?;
+        self.statements_of(&tokens[def.body_start..])?;
         // Kept as CREATE PROCEDURE …, however it was made.
         let proc_at = match def.mode {
             routines::Mode::Create => 1,
@@ -4682,7 +5022,7 @@ impl Session {
                     owns_temps: true,
                     ..Default::default()
                 });
-                let r = match translate::parse_batch(&tokens[def.body_start..]) {
+                let r = match self.statements_of(&tokens[def.body_start..]) {
                     Ok(stmts) => self.run_list(&definition, &stmts, None).await,
                     Err(e) => Ok(Err(e)),
                 };
@@ -4736,7 +5076,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let forward = translate::translate("", tokens, &Scope { s: self, params })?;
+        let forward = self.translated(tokens, params, |t, env| translate::translate("", t, env))?;
         let bound = bound_values(params);
         let mut last = (Vec::new(), Vec::new(), 0);
         for sql in forward.statements {

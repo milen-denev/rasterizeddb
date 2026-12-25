@@ -138,7 +138,7 @@ where
                             crate::core::rql::views::quote_ident(column)
                         );
                         if let Err(e) = super::view_statements::run_internal_ddl(database, state, &sql).await? {
-                            return send_error_response(stream, sqlstate_for(&e), &e).await;
+                            return refuse_message(&mut state.error_in_batch, stream, sqlstate_for(&e), &e).await;
                         }
                     }
                 }

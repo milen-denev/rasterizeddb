@@ -55,7 +55,9 @@ pub struct EnterpriseConfig {
     /// Anchor sinks every ledger chain is anchored to (`ledger_anchor
     /// s3://bucket/prefix`, `ledger_anchor dir:/mnt/worm`).
     pub ledger_anchors: Vec<String>,
-    /// Vault key providers by name (`vault_key name provider-uri`).
+    /// Vault key providers by name (`vault_key name provider-uri`): under
+    /// strict tenant mode, the ones a customer's vault may open though no
+    /// operator's statement named them (`crate::server_names`).
     pub vault_keys: Vec<(String, String)>,
     /// Statements no customer may run (`deny_statement WORDS…`).
     pub deny_statements: Vec<crate::gate::DenyRule>,

@@ -192,7 +192,8 @@ async fn execute_join_with(
             // With the statement: logged bare, Nextcloud's install left 89 of
             // these (`relation 'pg_class' does not exist`) that a retry then
             // answered, and nothing to find the statement by.
-            error!("Cannot plan join: {}: {}", e, crate::core::redact::for_log(sql));
+            let shown = crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(sql));
+            error!("Cannot plan join: {}: {}", e, shown);
             return error(&e);
         }
     };
@@ -977,6 +978,8 @@ async fn run_subquery_scaled(
     need: SubqueryNeed,
     normalize: bool,
 ) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table in the subquery's own `FROM` — `(SELECT …) t`,
     // `(VALUES …) t(x)` — or a correlated scalar subquery in it, is
     // materialised here as the top level materialises
@@ -1361,6 +1364,8 @@ async fn run_subquery_serialized(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     let folded = fold_where_constants_checked(sql)?;
     let sql = folded.as_str();
     // Its own subqueries resolved first, as [`run_subquery_scaled_body`]
@@ -1467,8 +1472,7 @@ pub(crate) async fn run_statement_affected(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<u64, String> {
-    let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse {}", sql_literal(sql)))?;
-    let response = Box::pin(execute_with_context(purpose, database.clone(), 0, tx)).await;
+    let response = crate::core::stack_limit::caught(answer_of(sql, database, tx)).await?;
     match response.first() {
         Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
         Some(0) if response.len() >= 9 => {
@@ -1491,16 +1495,22 @@ pub(crate) async fn run_statement(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<(), String> {
+    // An unwind is an error here: the callers drop what they made on one.
+    let response = crate::core::stack_limit::caught(answer_of(sql, database, tx)).await?;
+    match response.first() {
+        Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The engine's answer to `sql`, read and run.
+async fn answer_of(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<Vec<u8>, String> {
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse {}", sql_literal(sql)))?;
     // Runs inside the caller's transaction. Opening a fresh one made a CTE's
     // writes a *different* transaction from the statement they belong to, which
     // then collided with it — "could not serialize access due to concurrent
     // update", from a statement racing only itself.
-    let response = Box::pin(execute_with_context(purpose, database.clone(), 0, tx)).await;
-    match response.first() {
-        Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
-        _ => Ok(()),
-    }
+    Ok(Box::pin(execute_with_context(purpose, database.clone(), 0, tx)).await)
 }
 
 /// The relation names and aliases the outer `FROM` clause introduces, used to
@@ -6458,7 +6468,8 @@ where
                         let table_name = table.name().to_string();
                         let schema = table.shell().schema.fields.clone();
                         let mut family_versions = 0u64;
-                        for version in plan.versions {
+                        for (n, version) in plan.versions.into_iter().enumerate() {
+                            fill_goes_on(n)?;
                             let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                             for id in [version.xmin, version.xmax] {
                                 if id != crate::core::mvcc::transaction::NO_TX
@@ -6474,6 +6485,7 @@ where
                                 .await
                                 .map_err(|e| format!("could not rewrite a row of '{}': {}", table_name, e))?;
                         }
+                        fill_goes_on(0)?;
                         Ok(family_versions > 0)
                     }
                 },
@@ -6527,6 +6539,7 @@ where
                     let schema = table.schema.fields.clone();
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
+                        fill_goes_on(n)?;
                         let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                         for id in [version.xmin, version.xmax] {
                             if id != crate::core::mvcc::transaction::NO_TX
@@ -6545,6 +6558,7 @@ where
                             crate::core::database::rewrite::point(&database, "mid_fill")?;
                         }
                     }
+                    fill_goes_on(0)?;
                     Ok(family_versions > 0)
                 }
             },
@@ -6579,6 +6593,12 @@ where
         }
     }
     Ok(())
+}
+
+/// Whether a rewrite's fill goes on, asked before its `n`th row and once
+/// after the last: a default that heard the statement's end left a NULL.
+fn fill_goes_on(n: usize) -> Result<(), String> {
+    if n % 256 == 0 { crate::core::cancel::go_on() } else { Ok(()) }
 }
 
 /// One version's row under the rewritten schema: its values by name, and for
@@ -10035,6 +10055,8 @@ async fn delete_using_join(
     // A batch of rows to a statement, as `UPDATE … FROM` writes them and for
     // the same reason: a statement per row paid a log sync per row.
     let batching = returning.is_none() && !join_write_per_row_only(table);
+    // No batch's write is the statement's last (`Database::may_commit_ahead`).
+    database.transactions.forbid_in_place(tx);
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         if !batching || chunk.len() < 2 {
             deleted +=
@@ -16825,14 +16847,20 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             }
         }
     };
+    // Said without the server's paths to a session that may not name them.
+    let paths = crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    );
+    let said = |text: String| if paths { text } else { crate::core::storage::sql::without_paths(&text, database) };
     // `STORAGE MOVE PARTITION`: a reshape (docs/partitioning.md §6.2), local
     // to this node like every STORAGE statement.
     if let Some(parsed) = crate::core::partition::reshape::parse_move(sql) {
         return match Box::pin(run_reshape(parsed, database)).await {
-            Ok(summary) => crate::core::storage::sql::text_result(&[summary]),
+            Ok(summary) => crate::core::storage::sql::text_result(&[said(summary)]),
             Err(e) => {
                 error!("storage statement failed: {}", e);
-                ddl_error(&e)
+                ddl_error(&said(e))
             }
         };
     }
@@ -16843,18 +16871,18 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             Ok(rows) => rows,
             Err(e) => {
                 error!("storage statement failed: {}", e);
-                ddl_error(&e)
+                ddl_error(&said(e))
             }
         };
     }
     match crate::core::storage::sql::execute(sql, database).await {
         Ok(lines) => {
             info!("storage: {}", lines.join("; "));
-            crate::core::storage::sql::text_result(&lines)
+            crate::core::storage::sql::text_result(&lines.into_iter().map(said).collect::<Vec<_>>())
         }
         Err(e) => {
             error!("storage statement failed: {}", e);
-            ddl_error(&e)
+            ddl_error(&said(e))
         }
     }
 }
@@ -16950,7 +16978,8 @@ async fn convert_rows(
                     let table_name = table.name().to_string();
                     let schema = table.shell().schema.fields.clone();
                     let mut family_versions = 0u64;
-                    for version in plan.versions {
+                    for (n, version) in plan.versions.into_iter().enumerate() {
+                        fill_goes_on(n)?;
                         let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
                         for id in [version.xmin, version.xmax] {
                             if id != crate::core::mvcc::transaction::NO_TX
@@ -16966,6 +16995,7 @@ async fn convert_rows(
                             .await
                             .map_err(|e| format!("could not convert a row of '{}': {}", table_name, e))?;
                     }
+                    fill_goes_on(0)?;
                     Ok(family_versions > 0)
                 }
             },
@@ -17982,11 +18012,12 @@ fn fold_serialized(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("a fold worker panicked".to_string())))
+                .map(|h| h.join().unwrap_or_else(|p| Err(crate::core::stack_limit::said(&*p).unwrap_or("a fold worker panicked").to_string())))
                 .collect()
         });
     for part in folded {
         folder.merge(part?);
+        folder.settle()?;
     }
     folder.finish_into(out)
 }
@@ -18091,11 +18122,12 @@ fn folded_cells<'p>(
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("a fold worker panicked".to_string())))
+            .map(|h| h.join().unwrap_or_else(|p| Err(crate::core::stack_limit::said(&*p).unwrap_or("a fold worker panicked").to_string())))
             .collect()
     });
     for part in folded {
         folder.merge(part?);
+        folder.settle()?;
     }
     Ok(Some(folder))
 }
@@ -20353,6 +20385,7 @@ fn retypes_to_text(detail: &str) -> bool {
 /// the column's own indexes. Each node runs them for itself from the
 /// statement that declared the column, so none is replicated on its own.
 async fn run_search_statements(statements: Vec<String>, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
+    let _unbroken = crate::core::cancel::unbroken();
     let mut last = ddl_ok(0);
     for statement in statements {
         let head = statement.trim_start().get(..12).unwrap_or("").to_ascii_uppercase();
@@ -20400,6 +20433,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         // companion (`collation::add_column_statements`).
         return match crate::core::rql::collation::add_column_statements(sql) {
             Some(Ok(statements)) => {
+                let _unbroken = crate::core::cancel::unbroken();
                 let mut last = Vec::new();
                 for statement in statements {
                     last = Box::pin(execute_alter_table(&statement, database, tx)).await;
@@ -20571,6 +20605,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         if let Err(e) = run_subquery(&format!("SELECT ({value}) FROM {table}"), database, tx).await {
             return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
         }
+        // The companion gone, the column is retyped.
+        let _unbroken = crate::core::cancel::unbroken();
         let drop = format!("ALTER TABLE {table} DROP COLUMN \"{}\"", companion.replace('"', "\"\""));
         let dropped = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&drop, database, tx))).await;
         if dropped.first() != Some(&0) {
@@ -20616,6 +20652,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         }
     }
 
+    // An action that fails after another is undone below, by hand.
+    let _unbroken = (plans.len() > 1).then(crate::core::cancel::unbroken);
     let mut result = ddl_ok(0);
     // Set while an `ADD COLUMN IF NOT EXISTS` found its column: the
     // constraints written on it are part of that definition, and go with it.
@@ -26506,10 +26544,13 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             };
             let response = match caught {
                 Ok(response) => response,
-                Err(_) => {
-                    error!("statement panicked; its transaction {} is aborted", tx);
-                    ddl_error("internal error: the statement panicked and was rolled back")
-                }
+                Err(payload) => match crate::core::stack_limit::said(&*payload) {
+                    Some(message) => ddl_error(message),
+                    None => {
+                        error!("statement panicked; its transaction {} is aborted", tx);
+                        ddl_error("internal error: the statement panicked and was rolled back")
+                    }
+                },
             };
             (response, blocker)
         };
@@ -28104,6 +28145,9 @@ async fn execute_with_need_inner(
     tx: TxId,
     need: SubqueryNeed,
 ) -> Vec<u8> {
+    if crate::core::stack_limit::low() {
+        return ddl_error(crate::core::stack_limit::MESSAGE);
+    }
     // A writing statement's foreign keys onto its own table are checked at
     // its end, once all its rows are in (`statement_foreign_keys`): the
     // statement runs again under that scope, which the statements it runs
@@ -28340,7 +28384,8 @@ async fn execute_with_need_inner(
         // against the store, which has its own per-key atomicity.
         #[cfg(feature = "kv_cache")]
         QueryPurpose::KvCache(sql) => {
-            return crate::core::kv_cache::sql::execute(sql, &database.kv_cache).await;
+            let admin = crate::core::policy_hooks::session_is_process_admin(&database.name);
+            return crate::core::kv_cache::sql::execute(sql, &database.kv_cache, admin).await;
         }
         // The broker: no table, no transaction. Who may run its DDL was
         // decided by the session's guard (`pgwire::catalogue_guard`).
@@ -29382,6 +29427,16 @@ async fn execute_with_need_inner(
                                 {
                                     untruncated.push((name.clone(), why));
                                 }
+                            }
+                            // One table that cannot be compacted does not
+                            // keep a bare VACUUM FULL from the others.
+                            Err(e) if request.table_name.is_none() => {
+                                error!("VACUUM FULL failed for {}: {}", name, e);
+                                crate::core::notice::push(
+                                    "WARNING",
+                                    "01000",
+                                    format!("VACUUM FULL skipped table \"{name}\": {e}"),
+                                );
                             }
                             Err(e) => {
                                 error!("VACUUM FULL failed for {}: {}", name, e);

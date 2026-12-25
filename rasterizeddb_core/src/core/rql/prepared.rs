@@ -129,6 +129,7 @@ impl RoutePlan {
     /// equalities is not read here; the caller checks the plan against
     /// `route_where` on observed executions before keeping it.
     pub fn derive(uid: u64, key: &[(u32, DbType, &str)], columns: &[String]) -> Option<Self> {
+        crate::core::stack_limit::must();
         Some(Self { uid, slots: key_slots(key, columns)? })
     }
 
@@ -839,6 +840,7 @@ impl WhereTemplate {
     /// be rendered only with each tied value holding the literal it was
     /// derived with.
     pub fn derive_tied(where_clause: &str, literals: &[String]) -> Option<(Self, Vec<bool>)> {
+        crate::core::stack_limit::must();
         let tokens = literal_tokens(where_clause)?;
         let mut spots: Vec<(usize, usize)> = Vec::with_capacity(literals.len());
         let mut tied = vec![false; literals.len()];

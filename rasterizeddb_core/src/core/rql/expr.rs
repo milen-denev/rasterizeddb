@@ -326,6 +326,7 @@ fn strip_trailing_spaces(expr: &mut Expr) {
 /// (`type_modifier::TextTypmod`), and a string compared with it is read the
 /// same way, as PostgreSQL's `bpchar` comparison reads both sides.
 pub fn yields_bpchar(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         // A legacy `CHAR` is `character(1)` too (`value_codec::legacy_char_text`).
@@ -400,6 +401,7 @@ fn blank_pad_text_branches<'a>(branches: impl Iterator<Item = &'a mut Expr>) {
 /// shown at (`DbType::BPCHAR`), when it has one: a column declared so, or a
 /// cast to the type.
 pub fn bpchar_width(expr: &Expr) -> Option<u32> {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         Expr::Column(f) if f.db_type == DbType::STRING => match f.text_typmod() {
@@ -697,6 +699,7 @@ pub(crate) fn matching_paren(text: &str, open: usize) -> Option<usize> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
+                        crate::core::cancel::text_read(i - open);
                         return Some(i);
                     }
                 }
@@ -705,6 +708,7 @@ pub(crate) fn matching_paren(text: &str, open: usize) -> Option<usize> {
         }
         i += 1;
     }
+    crate::core::cancel::text_read(bytes.len().saturating_sub(open));
     None
 }
 
@@ -958,6 +962,167 @@ pub(crate) fn cast_text_micros(text: &str, target: &str) -> Option<i64> {
     }
 }
 
+/// `l op r` as the expression it is, `text` being what was written. `lt` is
+/// the type of `l` where the caller knows it, and that of the result after: a
+/// chain asks it at every link, and asking the tree goes down all of it.
+fn arith_of(l: Expr, lt: &mut Option<DbType>, op: ArithOp, r: Expr, text: &str) -> Result<Expr, String> {
+    let (l, r) = (date_operand(l), date_operand(r));
+    // Kept for arithmetic and calls alone: what is done to a constant or
+    // `CURRENT_DATE` here can change its type.
+    let known = lt.take().filter(|_| matches!(l, Expr::Arith(..) | Expr::Call(..)));
+    // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
+    if matches!(op, ArithOp::Sub) {
+        let document = match &known {
+            Some(t) => *t == DbType::JSONB,
+            None => static_type(&l) == DbType::JSONB,
+        };
+        if document {
+            let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
+            *lt = Some(DbType::JSONB);
+            return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
+        }
+    }
+    let l = untyped_as_number(l, &r)?;
+    let r = match &known {
+        Some(t) if matches!(r, Expr::Literal { db_type: DbType::STRING, .. }) => untyped_as(r, t)?,
+        _ => untyped_as_number(r, &l)?,
+    };
+    if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
+        return exact;
+    }
+    let made = fold_float_literal_into_decimal(Expr::Arith(Box::new(l), op, Box::new(r)));
+    if let (Some(t), Expr::Arith(_, _, r)) = (known, &made) {
+        *lt = Some(arith_type(t, op, static_type(r)));
+    }
+    Ok(made)
+}
+
+/// The last operators of an expression that are one kind and group left to
+/// right: `||`, or `+` and `-`, or `*`, `/` and `%`. [`parse`] splits at the
+/// last one and reads what is left of it again, so a chain of them took time
+/// by the square of its length; here the text is gone over once, and the
+/// tree is the same.
+struct Chain {
+    /// Each operator's place and its length, in order; `None` is `||`.
+    links: Vec<(usize, usize, Option<ArithOp>)>,
+}
+
+impl Chain {
+    /// Fewer operators than this are split one by one: a short expression,
+    /// which nearly every one is, pays for counting them and nothing else.
+    const LONG: usize = 16;
+
+    fn of(text: &str) -> Option<Chain> {
+        let bytes = text.as_bytes();
+        if bytes.len() < 2 * Self::LONG || is_one_literal(text) {
+            return None;
+        }
+        let operator = |b: &&u8| matches!(**b, b'+' | b'-' | b'*' | b'/' | b'%' | b'|');
+        if bytes.iter().filter(operator).take(Self::LONG).count() < Self::LONG {
+            return None;
+        }
+        let nesting = Nesting::of(text);
+        let path = |i: usize| matches!(bytes[i], b'-' | b'#') && bytes.get(i + 1) == Some(&b'>');
+        // Of one precedence with `||`, so that only the `||`s after the last
+        // of them are its chain.
+        let mut other: Option<usize> = None;
+        // A path over an array (`a #> ARRAY[…]`) takes all before it.
+        let mut hash_path: Option<usize> = None;
+        let mut concats: Vec<usize> = Vec::new();
+        let (mut sums, mut products) = (Vec::new(), Vec::new());
+        // Whether what stands before a byte, blanks aside, ends an operand.
+        let mut operand = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let before = operand;
+            if !b.is_ascii_whitespace() {
+                operand = b.is_ascii_alphanumeric() || matches!(b, b'_' | b')' | b']' | b'"' | b'\'' | b'.');
+            }
+            if !nesting.top_level(i) {
+                i += 1;
+                continue;
+            }
+            match b {
+                b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                    concats.push(i);
+                    i += 2;
+                    continue;
+                }
+                b'-' | b'#' if path(i) => {
+                    other = Some(i);
+                    if b == b'#' {
+                        hash_path = Some(i);
+                    }
+                }
+                b'+' | b'-' if before && !in_exponent(bytes, i) => {
+                    sums.push((i, 1, Some(if b == b'+' { ArithOp::Add } else { ArithOp::Sub })));
+                }
+                b'*' | b'/' | b'%' if before => {
+                    let op = match b {
+                        b'*' => ArithOp::Mul,
+                        b'/' => ArithOp::Div,
+                        _ => ArithOp::Rem,
+                    };
+                    products.push((i, 1, Some(op)));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let looser = [top_level_structural(text), top_level_bitwise(text)].into_iter().flatten().map(|(at, _)| at).max();
+        let mut links: Vec<(usize, usize, Option<ArithOp>)> = if concats.is_empty() {
+            // A prefix `~` takes the arithmetic after it.
+            if looser.is_some() || text.starts_with('~') {
+                return None;
+            }
+            let all = if sums.is_empty() { products } else { sums };
+            all.into_iter().filter(|(at, ..)| hash_path.is_none_or(|p| p < *at)).collect()
+        } else {
+            let after = looser.max(other);
+            concats.into_iter().filter(|at| after.is_none_or(|o| o < *at)).map(|at| (at, 2, None)).collect()
+        };
+        // An operand that is missing is told by the step that finds it so:
+        // the chain is what follows it.
+        let mut end = text.len();
+        let mut missing = 0usize;
+        for (k, (at, len, _)) in links.iter().enumerate().rev() {
+            if text[at + len..end].trim().is_empty() {
+                missing = k + 1;
+                break;
+            }
+            end = *at;
+        }
+        if missing == 0 && !links.is_empty() && text[..end].trim().is_empty() {
+            missing = 1;
+        }
+        links.drain(..missing);
+        (links.len() > 1).then_some(Chain { links })
+    }
+
+    fn parse(self, text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+        // Made in a loop, let go of level by level.
+        crate::core::stack_limit::spare(self.links.len())?;
+        let mut made = parse(&text[..self.links[0].0], schema)?;
+        let mut its_type = Some(static_type(&made));
+        for (k, (at, len, op)) in self.links.iter().enumerate() {
+            let end = self.links.get(k + 1).map_or(text.len(), |next| next.0);
+            let right = parse(&text[at + len..end], schema)?;
+            made = match op {
+                None => Expr::Concat(Box::new(made), Box::new(right)),
+                Some(op) => {
+                    let made = arith_of(made, &mut its_type, *op, right, text[..end].trim_end())?;
+                    if its_type.is_none() && matches!(made, Expr::Arith(..)) {
+                        its_type = Some(static_type(&made));
+                    }
+                    made
+                }
+            };
+        }
+        Ok(made)
+    }
+}
+
 /// Position of a top-level `::`, if the expression ends in a cast.
 fn top_level_cast(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
@@ -1004,6 +1169,7 @@ impl Nesting {
         if is_one_literal(text) {
             return Nesting { place: Vec::new(), keywords: Vec::new() };
         }
+        crate::core::cancel::text_read(text.len());
         let bytes = text.as_bytes();
         let mut place = vec![QUOTED; bytes.len()];
         let at_level = |level: u32| if level == 0 { TOP } else { NESTED };
@@ -1377,6 +1543,7 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
 /// The element type code of an array expression that keeps one: a typed
 /// array column, or a slice of one (`a[2:3]`). `None` for any other.
 pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         Expr::Column(f) if f.db_type == DbType::ARRAY => match f.text_typmod() {
@@ -1536,6 +1703,7 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 }
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    crate::core::stack_limit::check()?;
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
     // ended stops here. What takes this for no expression is stopped before
@@ -1595,6 +1763,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         }
         let args = elements.iter().map(|e| parse(e, schema)).collect::<Result<Vec<_>, _>>()?;
         return Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args));
+    }
+
+    // Many operators of one kind in a row are split at once: each step below
+    // takes off the last one and reads all that is left again.
+    if let Some(chain) = Chain::of(text) {
+        return chain.parse(text, schema);
     }
 
     // `&`, `|`, `#`, `<<` and `>>` are PostgreSQL's "other operators", one
@@ -1812,18 +1986,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             if rhs.is_empty() {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
-            let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
-            // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
-            if matches!(op, ArithOp::Sub) && static_type(&l) == DbType::JSONB {
-                let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
-                return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
-            }
-            let l = untyped_as_number(l, &r)?;
-            let r = untyped_as_number(r, &l)?;
-            if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
-                return exact;
-            }
-            return Ok(fold_float_literal_into_decimal(Expr::Arith(Box::new(l), op, Box::new(r))));
+            let (l, r) = (parse(lhs, schema)?, parse(rhs, schema)?);
+            return arith_of(l, &mut None, op, r, text);
         }
 
         // `^` binds tighter than `*` and looser than a unary sign, and groups
@@ -2855,6 +3019,7 @@ fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 }
 
 fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    crate::core::stack_limit::check()?;
     let end = case_block_end(text).ok_or_else(|| "CASE has no END".to_string())?;
     if text[end..].trim() != "" {
         return Err("trailing text after END".to_string());
@@ -2951,6 +3116,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 /// Parses a boolean condition: comparisons joined by `AND`/`OR`, with
 /// parentheses for grouping. `OR` binds loosest, so it is split first.
 pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
+    crate::core::stack_limit::check()?;
     let text = text.trim();
     // `s ~ 'x'`, `!~`, `~*`, `!~*`: the `regexp_like` calls they mean, as a
     // WHERE lowers them; the condition grammar reads no `~`.
@@ -3491,6 +3657,7 @@ fn split_on_keyword(text: &str, keyword: &str) -> Option<Vec<String>> {
 /// Two-valued, like [`eval_condition`]: a comparison with NULL is false, so
 /// `AND`/`OR` see plain booleans.
 pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
     Ok(match cond {
         Cond::Not(_) => eval_cond_3vl(cond, row, schema)? == Some(true),
         Cond::Cmp(c) => eval_condition(c, row, schema)?,
@@ -3521,6 +3688,7 @@ pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool,
 /// it is FALSE, so `x > 0` and `x IS NULL OR x > 0` both pass a NULL `x`,
 /// where [`eval_cond`]'s two values read the first as FALSE.
 pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<Option<bool>, String> {
+    crate::core::stack_limit::check()?;
     Ok(match cond {
         Cond::Not(inner) => eval_cond_3vl(inner, row, schema)?.map(|b| !b),
         Cond::Cmp(c) => eval_condition_3vl(c, row, schema)?,
@@ -3550,6 +3718,7 @@ pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<O
 }
 
 pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, String> {
+    crate::core::stack_limit::check()?;
     use crate::core::rql::join::find_keyword;
 
     let text = text.trim();
@@ -3700,7 +3869,10 @@ fn text_against_number(left: &Expr, op: &str, right: &Expr) -> Result<(), String
 /// Whether `message` is a value's input error: a constant that is not a value
 /// of the type it is read as (22P02), or one past its range (22003).
 pub(crate) fn is_input_error(message: &str) -> bool {
-    message.starts_with("invalid input syntax for type ")
+    message == crate::core::stack_limit::MESSAGE
+        || message == crate::core::large_memory::NO_ROOM
+        || message == crate::core::large_memory::TOO_LONG
+        || message.starts_with("invalid input syntax for type ")
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
 }
@@ -3809,6 +3981,7 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
 /// that may be a date or a time (`a + interval '1 hour'` reads as `bigint`
 /// there, and its literal is a timestamp): those keep comparing as before.
 fn certain_type(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     let number = |t: DbType| {
         matches!(
             t,
@@ -3892,6 +4065,7 @@ fn bytea_operands(lhs: &Expr, a: &Value, rhs: &Expr, b: &Value) -> Option<(Vec<u
 }
 
 pub fn yields_timestamp(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(f) => f.literal_type() == DbType::TIMESTAMP,
         Expr::Cast(_, db_type) => *db_type == DbType::TIMESTAMP,
@@ -4059,6 +4233,7 @@ pub fn trailing_cast(text: &str) -> Option<(&str, &str)> {
 pub fn cond_columns(cond: &Cond) -> Vec<SchemaField> {
     let mut out: Vec<SchemaField> = Vec::new();
     fn walk(cond: &Cond, out: &mut Vec<SchemaField>) {
+        crate::core::stack_limit::must();
         match cond {
             Cond::Cmp(c) => {
                 for field in condition_columns(c) {
@@ -4106,6 +4281,7 @@ pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<cra
 
 pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
     fn walk(expr: &Expr, out: &mut Vec<SchemaField>) {
+        crate::core::stack_limit::must();
         match expr {
             Expr::Column(field) => {
                 if !out.iter().any(|f| f.name == field.name) {
@@ -4158,6 +4334,7 @@ pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
             }
             Expr::Case { whens, otherwise } => {
                 fn walk_cond(cond: &Cond, out: &mut Vec<SchemaField>) {
+                    crate::core::stack_limit::must();
                     match cond {
                         Cond::Cmp(c) => {
                             walk(&c.left, out);
@@ -4239,6 +4416,7 @@ fn unify_literal_types(args: &mut [Expr]) {
 }
 
 pub fn static_type(expr: &Expr) -> DbType {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Truth(_) => DbType::BOOL,
         Expr::Null => DbType::STRING,
@@ -4283,25 +4461,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::TypmodCast { value, .. } => static_type(value),
         // Each side typed once: the guards asked up to three times a side,
         // recursively, and a chain of `||` grew as three to its length.
-        Expr::Concat(lhs, rhs) => {
-            let (lt, rt) = (static_type(lhs), static_type(rhs));
-            // `concat_is_jsonb` over the two types already taken.
-            let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
-            if (lt == DbType::JSONB && (rt == DbType::JSONB || unknown(rhs))) || (rt == DbType::JSONB && unknown(lhs)) {
-                DbType::JSONB
-            } else if lt == DbType::TSVECTOR && rt == DbType::TSVECTOR {
-                DbType::TSVECTOR
-            } else if lt == DbType::ARRAY || rt == DbType::ARRAY {
-                DbType::ARRAY
-            } else if (lt == DbType::BYTEA || matches!(**lhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (rt == DbType::BYTEA || matches!(**rhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (lt == DbType::BYTEA || rt == DbType::BYTEA)
-            {
-                DbType::BYTEA
-            } else {
-                DbType::STRING
-            }
-        }
+        Expr::Concat(lhs, rhs) => concat_type(lhs, &static_type(lhs), rhs, &static_type(rhs)),
         Expr::Call(TextFunc::ColumnSize | TextFunc::RelationSize, _) => DbType::I64,
         Expr::Call(TextFunc::Btrim | TextFunc::Ltrim | TextFunc::Rtrim, args)
             if args.len() == 2 && static_type(&args[0]) == DbType::BYTEA =>
@@ -4373,103 +4533,114 @@ pub fn static_type(expr: &Expr) -> DbType {
         // then a NUMERIC on either side a NUMERIC, and everything else is
         // done in i64.
         Expr::Arith(lhs, op, rhs) => {
-            // Each operand typed once. The tests below ask an operand's type
-            // up to fifteen times, and asking recursed: a product nested three
-            // deep (TPC-H Q1's `price * (1 - discount) * (1 + tax)`) was typed
-            // thousands of times a value, 68% of the query.
-            let (lt, rt) = (static_type(lhs), static_type(rhs));
-            let ty = |e: &Expr| {
-                if std::ptr::eq(e, &**lhs) {
-                    lt.clone()
-                } else if std::ptr::eq(e, &**rhs) {
-                    rt.clone()
-                } else {
-                    static_type(e)
-                }
-            };
-            if crate::core::rql::pg_functions::is_range(&ty(lhs)) {
-                return ty(lhs);
-            }
-            // `vector op vector` is a vector, `halfvec op halfvec` a
-            // halfvec (`vector_arith`).
-            if ty(lhs) == DbType::VECTOR || ty(rhs) == DbType::VECTOR {
-                return DbType::VECTOR;
-            }
-            if ty(lhs) == DbType::HALFVEC || ty(rhs) == DbType::HALFVEC {
-                return DbType::HALFVEC;
-            }
-            let timestamp = |e: &Expr| matches!(ty(e), DbType::DATETIME);
-            // The same ranks as `wider_integer`, unsigned types one up.
-            let rank = |e: &Expr| match ty(e) {
-                DbType::I8 | DbType::U8 => 1,
-                DbType::I16 => 2,
-                DbType::I32 | DbType::U16 => 3,
-                _ => 4,
-            };
-            // An integer literal carries PostgreSQL's own type — `int4` when it
-            // fits, `int8` when it does not — so the plain ranks give
-            // PostgreSQL's answer: `counter - 1` over an `int4` stays `int4`,
-            // `smallint * 2` is `int4`, and `n * 3000000000` is `int8`. A
-            // literal used to take the other operand's rank whatever its
-            // value, which described that last product as `int4`; `eval`
-            // computed it in `int8`, and the row went out as its low four
-            // bytes.
-            let date = |e: &Expr| matches!(ty(e), DbType::DATE);
-            if date(lhs) || date(rhs) {
-                // Mirrors `date_arith`, and PostgreSQL's operators: a day
-                // count moves a date and leaves a date, two dates differ by a
-                // day count, and an interval or a time of day makes it a
-                // timestamp.
-                let other = if date(lhs) { ty(rhs) } else { ty(lhs) };
-                return match other {
-                    DbType::DATE => DbType::I32,
-                    DbType::DATETIME if matches!(op, ArithOp::Sub) => DbType::INTERVAL,
-                    DbType::DATETIME | DbType::INTERVAL => DbType::DATETIME,
-                    DbType::TIME if matches!(op, ArithOp::Add) || date(lhs) => DbType::DATETIME,
-                    // `date + timetz`: a `timestamptz` (not a `timestamp`:
-                    // `yields_timestamp` answers false for it).
-                    DbType::TIMETZ if matches!(op, ArithOp::Add) => DbType::DATETIME,
-                    _ => DbType::DATE,
-                };
-            }
-            // A time of day moved by an interval is a time of day; two of them
-            // differ by an interval (`time_pl_interval`, `time_mi_time`).
-            let time = |e: &Expr| matches!(ty(e), DbType::TIME);
-            if time(lhs) || time(rhs) {
-                return if time(lhs) && time(rhs) { DbType::INTERVAL } else { DbType::TIME };
-            }
-            if timestamp(lhs) && timestamp(rhs) && matches!(op, ArithOp::Sub) {
-                // The difference of two instants is a span, not a bigint. It
-                // was described as `int8` before the type existed, and a client
-                // asking to decode a duration refused the column.
-                DbType::INTERVAL
-            } else if timestamp(lhs) || timestamp(rhs) {
-                DbType::DATETIME
-            } else if matches!(ty(lhs), DbType::INTERVAL) && matches!(ty(rhs), DbType::INTERVAL) {
-                DbType::INTERVAL
-            } else if (matches!(ty(lhs), DbType::INTERVAL) || matches!(ty(rhs), DbType::INTERVAL))
-                && matches!(op, ArithOp::Mul | ArithOp::Div)
-            {
-                DbType::INTERVAL
-            } else if matches!(ty(lhs), DbType::F32) && matches!(ty(rhs), DbType::F32) {
-                // `real op real` is `real`, as PostgreSQL's `float4pl` and
-                // its siblings are; a `real` with anything else is double.
-                DbType::F32
-            } else if matches!(ty(lhs), DbType::F32 | DbType::F64)
-                || matches!(ty(rhs), DbType::F32 | DbType::F64)
-            {
-                DbType::F64
-            } else if matches!(ty(lhs), DbType::DECIMAL) || matches!(ty(rhs), DbType::DECIMAL) {
-                DbType::DECIMAL
-            } else {
-                // Mirrors `wider_integer`: the result keeps the wider operand's
-                // type rather than widening everything to `bigint`.
-                match rank(lhs).max(rank(rhs)) {
-                    1 | 2 => DbType::I16,
-                    3 => DbType::I32,
-                    _ => DbType::I64,
-                }
-            }
+            // Each operand typed once. The tests of the two ask an operand's
+            // type up to fifteen times, and asking recursed: a product nested
+            // three deep (TPC-H Q1's `price * (1 - discount) * (1 + tax)`) was
+            // typed thousands of times a value, 68% of the query.
+            arith_type(static_type(lhs), *op, static_type(rhs))
+        }
+    }
+}
+
+/// The [`static_type`] of `lhs || rhs`, whose sides are of the types `lt` and
+/// `rt`.
+fn concat_type(lhs: &Expr, lt: &DbType, rhs: &Expr, rt: &DbType) -> DbType {
+    let written = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
+    if concat_is_jsonb(lhs, lt, rhs, rt) {
+        DbType::JSONB
+    } else if *lt == DbType::TSVECTOR && *rt == DbType::TSVECTOR {
+        DbType::TSVECTOR
+    } else if *lt == DbType::ARRAY || *rt == DbType::ARRAY {
+        DbType::ARRAY
+    } else if (*lt == DbType::BYTEA || written(lhs))
+        && (*rt == DbType::BYTEA || written(rhs))
+        && (*lt == DbType::BYTEA || *rt == DbType::BYTEA)
+    {
+        DbType::BYTEA
+    } else {
+        DbType::STRING
+    }
+}
+
+/// The [`static_type`] of `l op r`, whose sides are of the types `lt` and
+/// `rt`.
+fn arith_type(lt: DbType, op: ArithOp, rt: DbType) -> DbType {
+    if crate::core::rql::pg_functions::is_range(&lt) {
+        return lt;
+    }
+    let either = |t: DbType| lt == t || rt == t;
+    // `vector op vector` is a vector, `halfvec op halfvec` a halfvec
+    // (`vector_arith`).
+    if either(DbType::VECTOR) {
+        return DbType::VECTOR;
+    }
+    if either(DbType::HALFVEC) {
+        return DbType::HALFVEC;
+    }
+    let timestamp = |t: &DbType| matches!(t, DbType::DATETIME);
+    // The same ranks as `wider_integer`, unsigned types one up.
+    let rank = |t: &DbType| match t {
+        DbType::I8 | DbType::U8 => 1,
+        DbType::I16 => 2,
+        DbType::I32 | DbType::U16 => 3,
+        _ => 4,
+    };
+    // An integer literal carries PostgreSQL's own type — `int4` when it
+    // fits, `int8` when it does not — so the plain ranks give PostgreSQL's
+    // answer: `counter - 1` over an `int4` stays `int4`, `smallint * 2` is
+    // `int4`, and `n * 3000000000` is `int8`. A literal used to take the
+    // other operand's rank whatever its value, which described that last
+    // product as `int4`; `eval` computed it in `int8`, and the row went out
+    // as its low four bytes.
+    let date = |t: &DbType| matches!(t, DbType::DATE);
+    if date(&lt) || date(&rt) {
+        // Mirrors `date_arith`, and PostgreSQL's operators: a day count moves
+        // a date and leaves a date, two dates differ by a day count, and an
+        // interval or a time of day makes it a timestamp.
+        let other = if date(&lt) { &rt } else { &lt };
+        return match other {
+            DbType::DATE => DbType::I32,
+            DbType::DATETIME if matches!(op, ArithOp::Sub) => DbType::INTERVAL,
+            DbType::DATETIME | DbType::INTERVAL => DbType::DATETIME,
+            DbType::TIME if matches!(op, ArithOp::Add) || date(&lt) => DbType::DATETIME,
+            // `date + timetz`: a `timestamptz` (not a `timestamp`:
+            // `yields_timestamp` answers false for it).
+            DbType::TIMETZ if matches!(op, ArithOp::Add) => DbType::DATETIME,
+            _ => DbType::DATE,
+        };
+    }
+    // A time of day moved by an interval is a time of day; two of them differ
+    // by an interval (`time_pl_interval`, `time_mi_time`).
+    let time = |t: &DbType| matches!(t, DbType::TIME);
+    if time(&lt) || time(&rt) {
+        return if time(&lt) && time(&rt) { DbType::INTERVAL } else { DbType::TIME };
+    }
+    if timestamp(&lt) && timestamp(&rt) && matches!(op, ArithOp::Sub) {
+        // The difference of two instants is a span, not a bigint. It was
+        // described as `int8` before the type existed, and a client asking to
+        // decode a duration refused the column.
+        DbType::INTERVAL
+    } else if timestamp(&lt) || timestamp(&rt) {
+        DbType::DATETIME
+    } else if matches!((&lt, &rt), (DbType::INTERVAL, DbType::INTERVAL)) {
+        DbType::INTERVAL
+    } else if either(DbType::INTERVAL) && matches!(op, ArithOp::Mul | ArithOp::Div) {
+        DbType::INTERVAL
+    } else if matches!((&lt, &rt), (DbType::F32, DbType::F32)) {
+        // `real op real` is `real`, as PostgreSQL's `float4pl` and its
+        // siblings are; a `real` with anything else is double.
+        DbType::F32
+    } else if matches!(lt, DbType::F32 | DbType::F64) || matches!(rt, DbType::F32 | DbType::F64) {
+        DbType::F64
+    } else if either(DbType::DECIMAL) {
+        DbType::DECIMAL
+    } else {
+        // Mirrors `wider_integer`: the result keeps the wider operand's type
+        // rather than widening everything to `bigint`.
+        match rank(&lt).max(rank(&rt)) {
+            1 | 2 => DbType::I16,
+            3 => DbType::I32,
+            _ => DbType::I64,
         }
     }
 }
@@ -4488,6 +4659,7 @@ pub fn static_type(expr: &Expr) -> DbType {
 /// A product is computed at the engine scale, so its places stop there. A
 /// constant's places are those its value needs, so `1.50` counts as `1.5`.
 pub fn display_scale(expr: &Expr) -> Option<u32> {
+    crate::core::stack_limit::must();
     use crate::core::value_codec::DECIMAL_SCALE;
     let integer = |t: &DbType| {
         matches!(
@@ -5005,10 +5177,12 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
 /// literal: `SET doc = doc || '{"b":1}'` stored a document with text trailing
 /// it, which read back as the old document, and `SET doc = '{"a":1}' ||
 /// '{"b":1}'` stored text no document reader could open.
-pub(crate) fn concat_is_jsonb(lhs: &Expr, rhs: &Expr) -> bool {
+///
+/// `lt` and `rt` are the [`static_type`]s of the two.
+fn concat_is_jsonb(lhs: &Expr, lt: &DbType, rhs: &Expr, rt: &DbType) -> bool {
     let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
-    let document = |e: &Expr| static_type(e) == DbType::JSONB;
-    (document(lhs) && (document(rhs) || unknown(rhs))) || (document(rhs) && unknown(lhs))
+    let document = |t: &DbType| *t == DbType::JSONB;
+    (document(lt) && (document(rt) || unknown(rhs))) || (document(rt) && unknown(lhs))
 }
 
 /// An operand of `jsonb ||` as an encoded document: a document as it is, a
@@ -5304,6 +5478,10 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
                 None => vec![' '],
             };
             let length = length.clamp(0, i64::from(crate::core::rql::type_modifier::MAX_TEXT_LENGTH)) as usize;
+            // The text made, and the characters both are taken from.
+            let filled: usize = fill.iter().map(|c| c.len_utf8()).sum();
+            let padded = text.len() + if fill.is_empty() { 0 } else { (length / fill.len() + 1).saturating_mul(filled) };
+            let _room = crate::core::large_memory::room_for_value(padded as u64, 4 * (text.len() + fill.len()) as u64)?;
             let chars: Vec<char> = text.chars().collect();
             if chars.len() >= length || fill.is_empty() {
                 string(chars.iter().take(length).collect())
@@ -5359,7 +5537,17 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Value::Null);
             }
-            string(as_text(&args[0]).replace(&as_text(&args[1]), &as_text(&args[2])))
+            let (text, from, to) = (as_text(&args[0]), as_text(&args[1]), as_text(&args[2]));
+            // Counted only where the answer could be a large one.
+            let most = (text.len() + 1).saturating_mul(to.len().max(1));
+            let _room = if to.len() > from.len() && most >= crate::core::large_memory::LARGE {
+                crate::core::cancel::long_work(text.len())?;
+                let whole = text.len() + text.matches(from.as_str()).count().saturating_mul(to.len() - from.len());
+                crate::core::large_memory::room_for_value(whole as u64, 0)?
+            } else {
+                None
+            };
+            string(text.replace(from.as_str(), &to))
         }
         // A timestamp floored to a unit, which is what a `GROUP BY` over time
         // buckets on. Microseconds since the epoch, so truncation is integer
@@ -5417,7 +5605,7 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             return Err(crate::core::text_search::Config::read(&as_text(&args[0])).expect_err("just looked up"));
         }
         TextFunc::ToTsVector => Value::Data {
-            bytes: crate::core::text_search::to_tsvector(&as_text(&args[0]), &as_text(&args[1])).into_bytes(),
+            bytes: crate::core::text_search::to_tsvector_asking(&as_text(&args[0]), &as_text(&args[1]))?.into_bytes(),
             db_type: DbType::TSVECTOR,
         },
         TextFunc::ToTsQuery => {
@@ -5841,6 +6029,7 @@ fn empty_query_notice(query: String) -> String {
 /// Whether an expression is a `tsquery`, which is held as its text: a call
 /// that makes one, or two joined with `||`.
 pub(crate) fn is_tsquery(e: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match e {
         Expr::Call(
             TextFunc::ToTsQuery | TextFunc::PlainToTsQuery | TextFunc::PhraseToTsQuery | TextFunc::WebsearchToTsQuery,
@@ -6432,6 +6621,7 @@ fn numeric_literal_arith(lhs: &Expr, a: &Value, op: ArithOp, rhs: &Expr, b: &Val
 /// integer at run time, and a float literal against an integer is float
 /// arithmetic — converting it there would change the answer's type.
 fn always_decimal(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(field) => field.db_type == DbType::DECIMAL,
         Expr::Literal { db_type, .. } => *db_type == DbType::DECIMAL,
@@ -6896,6 +7086,7 @@ pub(crate) const PAST_38_DIGITS: &str = "the value of a NUMERIC expression needs
 /// [`pg_numeric`] asks it of every arithmetic node on every row, and
 /// `static_type` re-derives each operand's type several times over.
 pub(crate) fn integer_typed(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -6931,6 +7122,7 @@ pub(crate) fn pg_numeric(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<Option<Option<crate::core::rql::wide_numeric::AnyNum>>, String> {
+    crate::core::stack_limit::check()?;
     use crate::core::rql::pg_numeric::{self as pgn, PgNum};
     use crate::core::rql::wide_numeric::AnyNum;
     let integer = |t: &DbType| {
@@ -6963,6 +7155,7 @@ pub(crate) fn pg_numeric(
             value @ Value::Data { .. } if integer(&field.db_type) => whole(value),
             _ => None,
         },
+        Expr::Arith(l, ..) if matches!(**l, Expr::Arith(..)) => pg_numeric_chain(expr, row, schema)?,
         // Integer arithmetic is the engine's own, with PostgreSQL's integer
         // division: `(i / 2) * 1.5` halves `i` as an integer first.
         Expr::Arith(..) | Expr::Mod(..) if integer_typed(expr) => whole(eval(expr, row, schema)?),
@@ -7146,6 +7339,55 @@ pub(crate) fn pg_numeric(
     })
 }
 
+/// [`pg_numeric`] of arithmetic over arithmetic, `a op b op c …`, from the
+/// left. Its beginning is the engine's integer arithmetic for as far as every
+/// operand is an integer: found once here, where asking it at each operator
+/// took time by the square of the chain's length, for each row.
+fn pg_numeric_chain(
+    expr: &Expr,
+    row: &Row,
+    schema: &[SchemaField],
+) -> Result<Option<Option<crate::core::rql::wide_numeric::AnyNum>>, String> {
+    use crate::core::rql::wide_numeric::AnyNum;
+    // Each operator, the last one first: what it makes, itself and its right
+    // side.
+    let mut links: smallvec::SmallVec<[(&Expr, ArithOp, &Expr); 8]> = smallvec::SmallVec::new();
+    let mut first = expr;
+    while let Expr::Arith(l, op, r) = first {
+        links.push((first, *op, &**r));
+        first = l;
+    }
+    links.reverse();
+    let mut whole = 0usize;
+    if integer_typed(first) {
+        while whole < links.len() && integer_typed(links[whole].2) {
+            whole += 1;
+        }
+    }
+    let mut made = match whole {
+        0 => pg_numeric(first, row, schema)?,
+        n => match eval(links[n - 1].0, row, schema)? {
+            Value::Null => Some(None),
+            value => as_i64(&value).map(|v| Some(AnyNum::N(crate::core::rql::pg_numeric::PgNum::int(v as i128)))),
+        },
+    };
+    for (_, op, right) in links[whole..].iter() {
+        let b = pg_numeric(right, row, schema)?;
+        made = match (made, b) {
+            (Some(Some(a)), Some(Some(b))) => Some(Some(match op {
+                ArithOp::Add => a.add(&b)?,
+                ArithOp::Sub => a.sub(&b)?,
+                ArithOp::Mul => a.mul(&b)?,
+                ArithOp::Div => a.div(&b)?,
+                ArithOp::Rem => a.rem(&b)?,
+            })),
+            (Some(_), Some(_)) => Some(None),
+            _ => None,
+        };
+    }
+    Ok(made)
+}
+
 /// [`eval_output`] with [`output_is_wide`] already decided.
 pub(crate) fn eval_output_planned(expr: &Expr, wide: bool, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
     if wide {
@@ -7233,6 +7475,7 @@ fn numeric_product_or_quotient(expr: &Expr) -> bool {
 fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
     let _ = schema;
     fn wide_cond(cond: &Cond) -> bool {
+        crate::core::stack_limit::must();
         match cond {
             Cond::Cmp(c) => wide(&c.left) || c.right.as_deref().is_some_and(wide),
             Cond::And(parts) | Cond::Or(parts) => parts.iter().any(wide_cond),
@@ -7240,6 +7483,7 @@ fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
         }
     }
     fn wide(expr: &Expr) -> bool {
+        crate::core::stack_limit::must();
         match expr {
             Expr::Column(f) => {
                 f.db_type == DbType::DECIMAL && f.scale.is_some_and(|s| s > crate::core::value_codec::DECIMAL_SCALE)
@@ -7278,6 +7522,7 @@ fn exact_numeric(
     schema: &[SchemaField],
     places: u32,
 ) -> Result<Option<Option<ExactNumber>>, String> {
+    crate::core::stack_limit::check()?;
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -8133,7 +8378,12 @@ fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
     if matches!(other, Expr::Literal { db_type: DbType::STRING, .. }) {
         return Ok(expr);
     }
-    let target = match static_type(other) {
+    untyped_as(expr, &static_type(other))
+}
+
+/// [`untyped_as_number`] for a quoted literal beside a value of type `other`.
+fn untyped_as(expr: Expr, other: &DbType) -> Result<Expr, String> {
+    let target = match other {
         DbType::I8 | DbType::I16 | DbType::U8 => "smallint",
         DbType::I32 | DbType::U16 => "integer",
         DbType::I64 | DbType::U32 | DbType::U64 => "bigint",
@@ -8587,6 +8837,7 @@ fn top_level_power(text: &str) -> Option<usize> {
 /// travels as the `STRING` it is stored as; this is what says otherwise, for
 /// `pg_typeof` and a describe.
 pub(crate) fn yields_json_text(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(field) => field.json_text,
         Expr::JsonPath { column, as_text, .. } => column.json_text && !as_text,
@@ -9365,7 +9616,135 @@ fn distance_over<'a>(
     Some(crate::core::rql::pg_functions::distance_between(metric, (a, at), (b, bt)).map(Some))
 }
 
+/// `a || b || c …`, from the left. What each `||` does goes by the types of
+/// its two sides, which are carried along: asked of the tree at every one, a
+/// long chain took time by the square of its length, for each row.
+fn eval_concat(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    // A NUMERIC operand is its text at its display scale, as `::text`
+    // gives it (`pg_numeric`): `'x' || (2.50 * 2)` is 'x5.00', and
+    // `'x' || a` over a NUMERIC(10,2) 2.50 'x2.50', where the
+    // engine-scale value's own text gave 'x5' and 'x2.5'.
+    let operand = |e: &Expr, its_type: &DbType| -> Result<Value, String> {
+        if *its_type == DbType::DECIMAL {
+            if let Some(v) = pg_numeric(e, row, schema)? {
+                return Ok(match v {
+                    None => Value::Null,
+                    Some(v) => Value::Data { bytes: v.to_text().into_bytes(), db_type: DbType::STRING },
+                });
+            }
+        }
+        eval(e, row, schema)
+    };
+    // The chain's `||`s from the last to the first, and what it begins with.
+    let mut links: smallvec::SmallVec<[(&Expr, &Expr); 8]> = smallvec::SmallVec::new();
+    let mut first = expr;
+    while let Expr::Concat(lhs, rhs) = first {
+        links.push((&**lhs, &**rhs));
+        first = lhs;
+    }
+    let mut lt = static_type(first);
+    let mut a = operand(first, &lt)?;
+    let mut a_query = is_tsquery(first);
+    for (k, (lhs, rhs)) in links.into_iter().rev().enumerate() {
+        let rt = static_type(rhs);
+        let b = operand(rhs, &rt)?;
+        let queries = a_query && is_tsquery(rhs);
+        a = concat_values((lhs, a, &lt), (rhs, b, &rt), queries, k > 0)?;
+        lt = concat_type(lhs, &lt, rhs, &rt);
+        a_query = queries;
+    }
+    Ok(a)
+}
+
+/// `lhs || rhs`, each with its value and its [`static_type`]; `queries` says
+/// that both are a `tsquery`, and `joined` that `a` was made here, so that a
+/// text it is needs no look whether it is one.
+fn concat_values(
+    (lhs, a, lt): (&Expr, Value, &DbType),
+    (rhs, b, rt): (&Expr, Value, &DbType),
+    queries: bool,
+    joined: bool,
+) -> Result<Value, String> {
+    // `s := s || s` doubles a value at every turn.
+    let bytes_of = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() as u64 } else { 0 };
+    let _room = crate::core::large_memory::room_for_value(bytes_of(&a) + bytes_of(&b), 0)?;
+    let array_side = |t: &DbType, v: &Value| *t == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. });
+    let (a_array, b_array) = (array_side(lt, &a), array_side(rt, &b));
+    // Strict in NULL, as PostgreSQL is: a NULL operand makes the whole
+    // expression NULL rather than silently vanishing from the result.
+    if a_array || b_array {
+        return concat_arrays((lhs, a, a_array), (rhs, b, b_array));
+    }
+    if a.is_null() || b.is_null() {
+        return Ok(Value::Null);
+    }
+    if *lt == DbType::TSVECTOR && *rt == DbType::TSVECTOR {
+        return Ok(Value::Data {
+            bytes: crate::core::text_search::concat_tsvectors(&as_text(&a), &as_text(&b))?.into_bytes(),
+            db_type: DbType::TSVECTOR,
+        });
+    }
+    if queries {
+        return Ok(Value::Data {
+            bytes: crate::core::text_search::either_tsquery(&as_text(&a), &as_text(&b))?.into_bytes(),
+            db_type: DbType::STRING,
+        });
+    }
+    if concat_is_jsonb(lhs, lt, rhs, rt) {
+        return Ok(Value::Data {
+            bytes: crate::core::jsonb::concat(&as_jsonb(a)?, &as_jsonb(b)?)?,
+            db_type: DbType::JSONB,
+        });
+    }
+    if let Some((x, y)) = bytea_operands(lhs, &a, rhs, &b) {
+        // `bytea || bytea` is the bytes of both, a `bytea`. It was
+        // their raw bytes as text: the client read control
+        // characters (`'\x0102'::bytea || '\x03'::bytea` showed as
+        // nothing) where PostgreSQL answers `\x010203`.
+        let mut bytes = x;
+        bytes.extend_from_slice(&y);
+        return Ok(Value::Data { bytes, db_type: DbType::BYTEA });
+    }
+    // A timestamp's text has the `+00` its `cast` to text has,
+    // except a `timestamp` (without time zone) one's
+    // (`yields_timestamp`).
+    // A boolean is its cast to text, 'true' or 'false', as
+    // PostgreSQL's `anynonarray || text` casts it (`concat()`, by
+    // contrast, uses the output function: 't'). Through `as_text`
+    // it was the stored byte, so `'x' || f` read back as 'x'.
+    let text_of = |e: &Expr, v: &Value| {
+        if let Value::Data { bytes, db_type: DbType::BOOL } = v {
+            return bool_text(bytes).to_string();
+        }
+        // A `bytea` beside text is its text, `\x` and hex, as
+        // its cast to text is.
+        if let Value::Data { bytes, db_type: DbType::BYTEA } = v {
+            let mut hex = String::with_capacity(2 + bytes.len() * 2);
+            hex.push_str("\\x");
+            for b in bytes {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            return hex;
+        }
+        let mut text = as_text(v);
+        if matches!(v, Value::Data { db_type: DbType::DATETIME, .. }) && !yields_timestamp(e) {
+            text.push_str("+00");
+        }
+        text
+    };
+    let right = text_of(rhs, &b);
+    // Added to the left side's own memory where it is text: a copy of all so
+    // far at every `||` is the square again.
+    let mut bytes = match a {
+        Value::Data { bytes, db_type: DbType::STRING } if joined || std::str::from_utf8(&bytes).is_ok() => bytes,
+        a => text_of(lhs, &a).into_bytes(),
+    };
+    bytes.extend_from_slice(right.as_bytes());
+    Ok(Value::Data { bytes, db_type: DbType::STRING })
+}
+
 pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    crate::core::stack_limit::check()?;
     Ok(match expr {
         Expr::Null => Value::Null,
         Expr::Literal { bytes, db_type } => Value::Data {
@@ -9419,93 +9798,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             };
             path_value(&document, steps, *as_text, json_text)?
         }
-        Expr::Concat(lhs, rhs) => {
-            // A NUMERIC operand is its text at its display scale, as `::text`
-            // gives it (`pg_numeric`): `'x' || (2.50 * 2)` is 'x5.00', and
-            // `'x' || a` over a NUMERIC(10,2) 2.50 'x2.50', where the
-            // engine-scale value's own text gave 'x5' and 'x2.5'.
-            let operand = |e: &Expr| -> Result<Value, String> {
-                if static_type(e) == DbType::DECIMAL {
-                    if let Some(v) = pg_numeric(e, row, schema)? {
-                        return Ok(match v {
-                            None => Value::Null,
-                            Some(v) => Value::Data { bytes: v.to_text().into_bytes(), db_type: DbType::STRING },
-                        });
-                    }
-                }
-                eval(e, row, schema)
-            };
-            let a = operand(lhs)?;
-            let b = operand(rhs)?;
-            let array_side = |e: &Expr, v: &Value| {
-                static_type(e) == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. })
-            };
-            let (a_array, b_array) = (array_side(lhs, &a), array_side(rhs, &b));
-            // Strict in NULL, as PostgreSQL is: a NULL operand makes the whole
-            // expression NULL rather than silently vanishing from the result.
-            if a_array || b_array {
-                concat_arrays((lhs, a, a_array), (rhs, b, b_array))?
-            } else if a.is_null() || b.is_null() {
-                Value::Null
-            } else if static_type(lhs) == DbType::TSVECTOR && static_type(rhs) == DbType::TSVECTOR {
-                Value::Data {
-                    bytes: crate::core::text_search::concat_tsvectors(&as_text(&a), &as_text(&b))?.into_bytes(),
-                    db_type: DbType::TSVECTOR,
-                }
-            } else if is_tsquery(lhs) && is_tsquery(rhs) {
-                Value::Data {
-                    bytes: crate::core::text_search::either_tsquery(&as_text(&a), &as_text(&b))?.into_bytes(),
-                    db_type: DbType::STRING,
-                }
-            } else if concat_is_jsonb(lhs, rhs) {
-                Value::Data {
-                    bytes: crate::core::jsonb::concat(&as_jsonb(a)?, &as_jsonb(b)?)?,
-                    db_type: DbType::JSONB,
-                }
-            } else if let Some((x, y)) = bytea_operands(lhs, &a, rhs, &b) {
-                // `bytea || bytea` is the bytes of both, a `bytea`. It was
-                // their raw bytes as text: the client read control
-                // characters (`'\x0102'::bytea || '\x03'::bytea` showed as
-                // nothing) where PostgreSQL answers `\x010203`.
-                let mut bytes = x;
-                bytes.extend_from_slice(&y);
-                Value::Data { bytes, db_type: DbType::BYTEA }
-            } else {
-                // A timestamp's text has the `+00` its `cast` to text has,
-                // except a `timestamp` (without time zone) one's
-                // (`yields_timestamp`).
-                // A boolean is its cast to text, 'true' or 'false', as
-                // PostgreSQL's `anynonarray || text` casts it (`concat()`, by
-                // contrast, uses the output function: 't'). Through `as_text`
-                // it was the stored byte, so `'x' || f` read back as 'x'.
-                let text_of = |e: &Expr, v: &Value| {
-                    if let Value::Data { bytes, db_type: DbType::BOOL } = v {
-                        return bool_text(bytes).to_string();
-                    }
-                    // A `bytea` beside text is its text, `\x` and hex, as
-                    // its cast to text is.
-                    if let Value::Data { bytes, db_type: DbType::BYTEA } = v {
-                        let mut hex = String::with_capacity(2 + bytes.len() * 2);
-                        hex.push_str("\\x");
-                        for b in bytes {
-                            hex.push_str(&format!("{b:02x}"));
-                        }
-                        return hex;
-                    }
-                    let mut text = as_text(v);
-                    if matches!(v, Value::Data { db_type: DbType::DATETIME, .. }) && !yields_timestamp(e) {
-                        text.push_str("+00");
-                    }
-                    text
-                };
-                let mut text = text_of(lhs, &a);
-                text.push_str(&text_of(rhs, &b));
-                Value::Data {
-                    bytes: text.into_bytes(),
-                    db_type: DbType::STRING,
-                }
-            }
-        }
+        Expr::Concat(..) => return eval_concat(expr, row, schema),
         Expr::Call(func, args) => {
             if let Some(answer) = distance_in_place(func, args, row, schema) {
                 return answer;
@@ -9995,6 +10288,7 @@ pub fn eval_condition(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
     // A comparison with NULL is unknown, which is not true.
     Ok(eval_condition_3vl(condition, row, schema)? == Some(true))
 }
@@ -10006,6 +10300,7 @@ pub fn eval_condition_3vl(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<Option<bool>, String> {
+    crate::core::stack_limit::check()?;
     // A NUMERIC with more places than the engine's, compared exactly: read
     // through the engine it was refused for the places past nine, so `CASE
     // WHEN a > 1` failed on a NUMERIC(20,12) value with digits there.
@@ -10557,6 +10852,112 @@ mod tests {
         let text = (0..40).fold("s".to_string(), |acc, _| format!("({acc} || s)"));
         assert_eq!(static_type(&parse(&text, &schema).unwrap()), DbType::STRING);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// A chain read in one pass is the tree that splitting it operator by
+    /// operator makes: written with its grouping in parentheses, it is split
+    /// so.
+    #[test]
+    fn a_long_chain_is_the_tree_it_was() {
+        let schema = vec![
+            field("n", DbType::I32, 0),
+            field("s", DbType::STRING, 1),
+            field("d", DbType::DECIMAL, 2),
+            field("t", DbType::DATETIME, 3),
+            field("doc", DbType::JSONB, 4),
+        ];
+        let grouped = |first: &str, links: &[String]| {
+            links.iter().fold(first.to_string(), |made, link| format!("({made}{link})"))
+        };
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            ("n", vec![" + 1", "-2", " + n * 3 / 2", " - -4", " + (n - 1)", "+ 1e-3", " - length(s || 'a+b')"]),
+            ("n", vec![" * 2", "/3", " % (n + 7)", " * -n", " * 2 ^ 2"]),
+            ("d", vec![" + 1.50", " - '2'", " + n", " - CASE WHEN n > 1 THEN n + 1 ELSE 2 - n END"]),
+            ("1.5", vec![" + 2.25", " - 1e15", " + 0.000000000001"]),
+            ("'3'", vec![" + n", " + '4'"]),
+            ("t", vec![" + interval '1 day'", " - interval '2 hours'"]),
+            ("doc", vec![" - 'a'", " - 'b+c'"]),
+            ("doc->>'k'", vec![" || 'a'", "||n + 1", " || (s || '||')", " || \"s\"", " || n::text"]),
+            ("1 & 3", vec![" || 'x'", " || s"]),
+            ("'a' || doc->>'k'", vec![" || 'x'", " || s"]),
+            ("ARRAY[1]", vec![" || ARRAY[2, 3]", " || 4"]),
+            ("CASE WHEN n = 1 THEN 'a' || s ELSE 'b' END", vec![" || CASE WHEN n = 2 THEN 'c' END", " || s"]),
+        ];
+        for (first, parts) in cases {
+            let links: Vec<String> = parts.iter().cycle().take(40).map(|p| p.to_string()).collect();
+            let text = format!("{first}{}", links.concat());
+            assert!(Chain::of(&text).is_some(), "{text}");
+            // The parentheses are no part of what an error quotes, and there
+            // is none here.
+            let tree = |text: &str| format!("{:?}", parse(text, &schema).unwrap());
+            assert_eq!(tree(&text), tree(&grouped(first, &links)), "{text}");
+        }
+        // Not a chain, or not all of one: read step by step as before.
+        let bits = format!("n{}", " & 1".repeat(20));
+        assert!(Chain::of(&bits).is_none());
+        assert!(parse(&bits, &schema).is_ok());
+        assert!(Chain::of(&format!("n{} | 2", " + 1".repeat(20))).is_none());
+        assert!(Chain::of(&format!("'{}'", " + 1".repeat(20))).is_none());
+        assert!(Chain::of("n + 1 + 2").is_none());
+        // Of one with an operand missing, what follows the gap is the chain.
+        let rest = |text: &str| Chain::of(text).map_or(0, |c| c.links.len());
+        for (wrong, links) in [
+            (format!("n{} +", " + 1".repeat(20)), 0),
+            (format!("|| s{}", " || s".repeat(20)), 20),
+            (format!("s || {}", "|| s ".repeat(20)), 20),
+        ] {
+            assert_eq!(rest(&wrong), links, "{wrong}");
+            assert!(parse(&wrong, &schema).is_err(), "{wrong}");
+        }
+        // The operators after a path over an array are the chain.
+        let after = Chain::of(&format!("n + doc #> ARRAY['a']{}", " + 1".repeat(20))).unwrap();
+        assert_eq!(after.links.len(), 20);
+    }
+
+    /// Reading and running a chain takes time by its length: these took
+    /// minutes when each operator read all before it again.
+    #[test]
+    fn a_long_chain_is_read_and_run_in_one_pass() {
+        let schema = vec![field("n", DbType::I32, 0), field("s", DbType::STRING, 1), field("d", DbType::DECIMAL, 2)];
+        let nothing = Row { position: 0, length: 0, columns: Default::default() };
+        let done = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+            let started = std::time::Instant::now();
+            const LINKS: usize = 5000;
+            for (first, link) in [("n", "+abs(n)"), ("n", "-1"), ("d", "-1"), ("'a'", "||'b'"), ("s", "||upper('b')")] {
+                let text = format!("{first}{}", link.repeat(LINKS));
+                let read = parse(&text, &schema).unwrap();
+                static_type(&read);
+                if first == "'a'" {
+                    for _ in 0..50 {
+                        let Value::Data { bytes, .. } = eval(&read, &nothing, &schema).unwrap() else { panic!("no text") };
+                        assert_eq!(bytes.len(), LINKS + 1);
+                    }
+                }
+            }
+            started.elapsed()
+        });
+        let took = done.unwrap().join().unwrap();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    /// Each link of a chain of `||` goes by the types of its own two sides.
+    #[test]
+    fn a_concatenation_chain_answers_from_the_left() {
+        let nothing = Row { position: 0, length: 0, columns: Default::default() };
+        let text = |sql: &str| as_text(&eval(&parse(sql, &[]).unwrap(), &nothing, &[]).unwrap());
+        assert_eq!(text("'a' || 1 || TRUE || 2.50 || 'b'"), "a1true2.50b");
+        assert_eq!(text("'{\"a\":1}'::jsonb || '{\"b\":2}' || '{\"a\":3}'"), text("'{\"a\":3,\"b\":2}'::jsonb"));
+        assert!(eval(&parse("'a' || NULL || 'b'", &[]).unwrap(), &nothing, &[]).unwrap().is_null());
+        for sql in ["1.50 + 1 - 2 * 3", "7 / 2 + 1.5 - 1", "7 - 1 - 2 + 0.25"] {
+            let made = parse(sql, &[]).unwrap();
+            let whole = pg_numeric(&made, &nothing, &[]).unwrap().unwrap().unwrap().to_text();
+            let want = match sql {
+                "1.50 + 1 - 2 * 3" => "-3.50",
+                "7 / 2 + 1.5 - 1" => "3.5",
+                _ => "4.25",
+            };
+            assert_eq!(whole, want, "{sql}");
+        }
     }
 
     /// Each name in [`FUNCTIONS`] reaches the call dispatch: a wrong argument

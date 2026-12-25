@@ -448,6 +448,82 @@ fn eviction_keeps_the_store_under_its_bound() {
     assert!(refused > 0);
 }
 
+/// Where customers share the server, `maxmemory` bounds a database's sixteen
+/// stores together: `SELECT n` is not another whole bound.
+#[test]
+fn numbered_stores_share_one_bound() {
+    let _settings = OwnedSettings::take();
+    let bound = 16 * 1024 * 1024;
+    super::set_max_memory(bound);
+    let held = |handle: &KvCacheHandle| -> usize {
+        (0..super::DATABASES).filter_map(|d| handle.existing(d)).map(|s| s.stats().used).sum()
+    };
+    let value = "x".repeat(512);
+    let fill = |handle: &KvCacheHandle| {
+        for d in 0..super::DATABASES {
+            for i in 0..10_000 {
+                run(handle.db(d), &["SET", &format!("k{i}"), &value]);
+            }
+        }
+    };
+
+    super::set_eviction_policy(EvictionPolicy::NoEviction);
+    let shared = KvCacheHandle::build(None, true);
+    fill(&shared);
+    assert!(held(&shared) <= bound + 64 * 1024, "{} held under a bound of {bound}", held(&shared));
+    // Emptying one store gives its room to the others.
+    for d in 0..super::DATABASES {
+        shared.db(d).flush();
+    }
+    assert_eq!(held(&shared), 0);
+    assert_eq!(run(shared.db(9), &["SET", "k", &value]), ok());
+
+    // An evicting policy lets every store take keys, and still holds less
+    // than twice the bound.
+    super::set_eviction_policy(EvictionPolicy::AllKeysLru);
+    let evicting = KvCacheHandle::build(None, true);
+    fill(&evicting);
+    assert!(held(&evicting) <= bound * 2, "{} held under a bound of {bound}", held(&evicting));
+    assert_eq!(run(evicting.db(15), &["SET", "last", &value]), ok());
+    // One value larger than a stripe's share is taken while the whole has
+    // room for it, and not past that.
+    let roomy = KvCacheHandle::build(None, true);
+    assert_eq!(run(roomy.db(0), &["SET", "big", &"x".repeat(12 << 20)]), ok());
+    assert!(is_error(&run(roomy.db(1), &["SET", "big", &"x".repeat(12 << 20)]), "OOM"));
+
+    // A server without the policy is as it was.
+    super::set_eviction_policy(EvictionPolicy::NoEviction);
+    let apart = KvCacheHandle::build(None, false);
+    fill(&apart);
+    assert!(held(&apart) > bound * 4);
+}
+
+/// Every database's stores have a ceiling together where customers share the
+/// server: each had its own bound, and a few databases the whole memory.
+#[test]
+fn stores_of_every_database_have_a_ceiling_together() {
+    let _settings = OwnedSettings::take();
+    let before = super::store::everyone();
+    let (one, two) = (KvCacheHandle::build(None, true), KvCacheHandle::build(None, true));
+    let big = "x".repeat(20 << 20);
+    for handle in [&one, &two] {
+        assert_eq!(run(handle.db(3), &["SET", "big", &big]), ok());
+    }
+    let held = super::store::everyone() - before;
+    assert!((40 << 20..41 << 20).contains(&held), "{held}");
+    {
+        let store = two.db(0);
+        let shard = store.cell_at(0).lock.read();
+        assert!(shard.fits_everyone(1 << 20, before + (42 << 20)));
+        assert!(!shard.fits_everyone(1 << 20, before + (40 << 20)), "the two are past it together");
+        let new = KvCacheHandle::build(None, true);
+        assert!(new.db(0).cell_at(0).lock.read().fits_everyone(1 << 20, before + (40 << 20)), "one that has nothing");
+    }
+    // One that is dropped gives its part back.
+    drop((one, two));
+    assert_eq!(super::store::everyone(), before);
+}
+
 /// The store's settings (`maxmemory`, the eviction policy) are process-wide,
 /// and every test here runs a store under them. A test that changes them
 /// takes this for writing, through [`OwnedSettings`]; every other test takes
@@ -616,11 +692,11 @@ async fn sql_binary_values_round_trip() {
     let handle = KvCacheHandle::new(None);
     let key = "x'00ff'";
     let value = [0xfe, 0x00, 0x80, 0x27];
-    let set = super::sql::execute(&format!("KV SET {key} x'fe008027'"), &handle).await;
+    let set = super::sql::execute(&format!("KV SET {key} x'fe008027'"), &handle, true).await;
     assert_eq!(set[0], 2, "{:?}", String::from_utf8_lossy(&set));
-    let text = super::sql::execute(&format!("KV GET {key}"), &handle).await;
+    let text = super::sql::execute(&format!("KV GET {key}"), &handle, true).await;
     assert_eq!(text[0], 3, "text mode refuses bytes that are not UTF-8");
-    let got = super::sql::execute(&format!("KV BINARY GET {key}"), &handle).await;
+    let got = super::sql::execute(&format!("KV BINARY GET {key}"), &handle, true).await;
     assert_eq!(got[0], 2, "{:?}", String::from_utf8_lossy(&got));
     // One row, one cell: its bytes and then its type tag, `bytea`.
     let tag = crate::core::db_type::DbType::BYTEA.to_byte();
@@ -630,8 +706,46 @@ async fn sql_binary_values_round_trip() {
     );
     // The key really is the two bytes: a text key of the same spelling is
     // another key.
-    let other = super::sql::execute("KV EXISTS '00ff'", &handle).await;
+    let other = super::sql::execute("KV EXISTS '00ff'", &handle, true).await;
     assert!(other.ends_with(&[&0i64.to_le_bytes()[..], &[crate::core::db_type::DbType::I64.to_byte()]].concat()));
+}
+
+/// A session that does not administer the process is refused by the command
+/// the reader makes of the text, not by how the text spells it.
+#[tokio::test]
+async fn sql_administers_only_for_an_administrator() {
+    let _settings = OwnedSettings::take();
+    let handle = KvCacheHandle::new(None);
+    super::set_max_memory(64 << 20);
+    for sql in [
+        "KV CONFIG SET maxmemory 0",
+        "KV 'CONFIG' SET maxmemory 0",
+        "KV x'434f4e464947' SET maxmemory 0",
+        "KV BINARY CONFIG SET maxmemory 0",
+        "KV BINARY 'config' 'set' maxmemory 0",
+        "KV config resetstat",
+        "KV 'FLUSHALL'",
+        "KV x'53415645'",
+        "KV BINARY BGSAVE",
+    ] {
+        let answer = super::sql::execute(sql, &handle, false).await;
+        assert_eq!(answer[0], 3, "{sql} ran");
+        let said = String::from_utf8_lossy(&answer[1..]).into_owned();
+        assert!(said.starts_with("permission denied"), "{sql}: {said}");
+    }
+    assert_eq!(super::max_memory(), 64 << 20);
+    // Its own data stays its own to read and to empty.
+    for sql in ["KV SET k v", "KV GET k", "KV FLUSHDB", "KV CONFIG GET maxmemory", "KV INFO"] {
+        let answer = super::sql::execute(sql, &handle, false).await;
+        assert_eq!(answer[0], 2, "{sql}: {}", String::from_utf8_lossy(&answer));
+    }
+    let info = super::sql::execute("KV INFO", &handle, false).await;
+    let info = String::from_utf8_lossy(&info).into_owned();
+    for process in ["process_id", "maxmemory_policy", "kv_snapshot"] {
+        assert!(!info.contains(process), "KV INFO told a tenant {process}: {info}");
+    }
+    let changed = super::sql::execute("KV 'CONFIG' SET maxmemory 0", &handle, true).await;
+    assert_eq!(changed[0], 2, "{}", String::from_utf8_lossy(&changed));
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,4 +1472,12 @@ async fn tenants_process_wide_commands_need_the_operator() {
     assert_eq!(clerk.call(&["AUTH", "clerk@acme", "clerkpw"]).await, "+OK");
     assert!(clerk.call(&["CONFIG", "SET", "timeout", "0"]).await.starts_with("-NOPERM"));
     assert!(clerk.call(&["FLUSHALL"]).await.starts_with("-NOPERM"));
+}
+
+/// INFO names the port a customer of a shared server came to, not where the
+/// server behind it listens; an unshared one names its own.
+#[test]
+fn info_names_the_port_a_customer_came_to() {
+    assert_eq!(super::server::shown_port(16_400, true), 6379);
+    assert_eq!(super::server::shown_port(16_400, false), 16_400);
 }

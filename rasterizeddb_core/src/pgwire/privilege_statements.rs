@@ -52,7 +52,11 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
         Target::Exchanges(names) => broker_target(database, true, Some(names))?,
         Target::AllExchanges => broker_target(database, true, None)?,
         Target::AllTablesInSchema => {
-            let mut all: Vec<String> = database.relation_names().into_iter().filter(|n| !n.starts_with("__")).collect();
+            // Not the engine's own, which are no tables of the schema: the
+            // owner of every table was refused for one of them, and a
+            // superuser's grant gave it away.
+            let mut all: Vec<String> =
+                database.relation_names().into_iter().filter(|n| !crate::core::rql::catalog_views::is_internal(n)).collect();
             all.extend(crate::core::rql::views::load(database, None, tx).await.unwrap_or_default().into_iter().map(|v| v.name));
             Resolved { keys: all.into_iter().map(pair).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
         }
@@ -993,6 +997,20 @@ async fn check_reading(
     if let Some(refusal) = create_refusal(database, &rows, me, stmt) {
         return Some(refusal);
     }
+    // `WITH … CREATE TABLE n AS …`, the form a CREATE TABLE AS with a WITH of
+    // its own is moved to: the CREATE stands behind the WITH.
+    // (A temporary table's, under its own name, was asked for as one:
+    // `cte::reserved_name_refusal` keeps a client's CREATE off such names.)
+    if let Ok(Some((_, rest))) = crate::core::rql::cte::split_with(stmt) {
+        let rest = crate::core::sql_scan::after_leading_comments(&rest);
+        let temporary = crate::core::rql::ctas::parse(rest).is_some_and(|made| {
+            let name = crate::core::sql_scan::last_name_segment(&made.name).trim_matches('"');
+            name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        });
+        if !temporary && let Some(refusal) = create_refusal(database, &rows, me, rest) {
+            return Some(refusal);
+        }
+    }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
     if let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
@@ -1025,13 +1043,33 @@ async fn check_reading(
         "MERGE" => "UPDATE",
         _ => "SELECT",
     };
-    if head == "TRUNCATE" {
-        for name in stmt.split_whitespace().skip(1).filter(|w| !w.eq_ignore_ascii_case("TABLE")) {
-            let name = crate::core::sql_scan::last_name_segment(name.trim_end_matches([',', ';'])).trim_matches('"').to_string();
-            if matches!(name.to_ascii_uppercase().as_str(), "ONLY" | "RESTART" | "CONTINUE" | "IDENTITY" | "CASCADE" | "RESTRICT") {
-                continue;
+    if stmt.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("TRUNCATE")) {
+        // Read as the statement that runs reads it, comments out: every
+        // table of its list, and those CASCADE reaches. One that does not
+        // parse is refused by who runs it.
+        let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+        let Some(Ok(truncate)) = crate::core::rql::truncate::parse(&plain) else {
+            return None;
+        };
+        let mut emptied: Vec<String> = Vec::new();
+        for name in truncate.tables {
+            let name = database.resolve_key(&name).unwrap_or(name);
+            if !emptied.contains(&name) {
+                emptied.push(name);
             }
-            if relation_exists(database, &name, tx).await && !privileges::allows(&rows, me, &name, "TRUNCATE") {
+        }
+        let mut at = 0;
+        while truncate.cascade && at < emptied.len() {
+            for (child, key) in database.referencing_keys(&emptied[at]) {
+                let child = database.resolve_key(&child).unwrap_or(child);
+                if !key.is_deleted && !emptied.contains(&child) {
+                    emptied.push(child);
+                }
+            }
+            at += 1;
+        }
+        for name in &emptied {
+            if relation_exists(database, name, tx).await && !privileges::allows(&rows, me, name, "TRUNCATE") {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
         }
@@ -1045,10 +1083,19 @@ async fn check_reading(
         // What this reference does, from the keyword written before it, so
         // a data-modifying CTE (`WITH d AS (DELETE FROM t …) SELECT …`)
         // needs DELETE on t, not SELECT (roles plan R1).
-        let privilege = if r.mode == crate::core::mvcc::table_locks::TableMode::AccessShare {
+        let privilege = if !r.is_written() {
             "SELECT"
         } else {
-            written_as(stmt, r.span.start).unwrap_or(write)
+            match written_as(stmt, r.span.start) {
+                Some(privilege) => privilege,
+                None if write != "SELECT" => write,
+                None => {
+                    if ["INSERT", "UPDATE"].iter().any(|p| !privileges::allows(&rows, me, &r.name, p)) {
+                        return Some(("42501", format!("permission denied for table {}", r.name)));
+                    }
+                    "DELETE"
+                }
+            }
         };
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
@@ -1248,6 +1295,11 @@ async fn object_ddl_refusal(
     stmt: &str,
     tx: Option<TxId>,
 ) -> Option<(&'static str, String)> {
+    // Asked of every statement, whose words may be millions.
+    let verb = stmt.split_whitespace().next()?;
+    if !["CREATE", "ALTER", "DROP"].iter().any(|w| verb.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let words: Vec<&str> = stmt.split_whitespace().collect();
     let up: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
     let on_table = || {
@@ -1361,14 +1413,22 @@ async fn routine_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Op
 /// before it at byte `at`: `INSERT INTO`, `UPDATE [ONLY]`, `DELETE FROM`,
 /// `MERGE INTO`.
 fn written_as(stmt: &str, at: usize) -> Option<&'static str> {
-    let before = stmt.get(..at)?.to_ascii_uppercase();
-    let words: Vec<&str> = before.split_whitespace().rev().take(3).collect();
-    match words.as_slice() {
-        ["INTO", "INSERT", ..] => Some("INSERT"),
-        ["INTO", "MERGE", ..] => Some("UPDATE"),
-        ["UPDATE", ..] | ["ONLY", "UPDATE", ..] => Some("UPDATE"),
-        ["FROM", "DELETE", ..] | ["ONLY", "FROM", "DELETE"] => Some("DELETE"),
-        _ => None,
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    // By tokens, as the scan that found the target reads them.
+    let (tokens, _) = tokens_spanned(stmt.get(..at)?);
+    let mut words = tokens.iter().rev().skip_while(|t| **t == Tok::Punct('(') || is_kw(t, "ONLY"));
+    let (last, before) = (words.next()?, words.next());
+    let after = |keyword: &str| before.is_some_and(|t| is_kw(t, keyword));
+    if is_kw(last, "UPDATE") {
+        Some("UPDATE")
+    } else if is_kw(last, "INTO") && after("INSERT") {
+        Some("INSERT")
+    } else if is_kw(last, "INTO") && after("MERGE") {
+        Some("UPDATE")
+    } else if is_kw(last, "FROM") && after("DELETE") {
+        Some("DELETE")
+    } else {
+        None
     }
 }
 
@@ -1558,11 +1618,17 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
     // Read past a leading note: behind one, the CREATE went unseen and its
     // creator was not recorded as the owner.
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    let upper = stmt.trim_start().to_ascii_uppercase();
-    if !upper.starts_with("CREATE") || upper.contains(" TEMP ") || upper.contains(" TEMPORARY ") {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    // By its first words: a column named `temp` made its table one without
+    // an owner, and so refused to its creator.
+    if !stmt.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) || creates_temp_object(stmt) {
         return None;
     }
+    // Under the name it is kept by, as every later statement is checked
+    // (`rewrite_statement_text`): `"My Table"` was looked for with its space,
+    // not found, and had no owner.
+    let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+    let stmt = spaced.as_deref().unwrap_or(stmt);
     let tx = state.current_tx();
     let name = if let Some(crate::core::rql::views::TableDdl::Create { name, .. }) = crate::core::rql::views::table_ddl(stmt) {
         name

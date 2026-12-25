@@ -14,7 +14,10 @@
 //!   past comments, string literals, dollar quotes and punctuation, and
 //!   through `EXPLAIN [options]` and `PREPARE name [(types)] AS`, so neither
 //!   wraps a refused statement past the list. A quoted identifier is never
-//!   a keyword.
+//!   a keyword. The words after `KV` are the exception: its reader takes a
+//!   command in quotes or in hex, so there they are read as it reads them.
+//!   Strings and comments are read by the engine's own functions
+//!   ([`readings`]).
 //! - **`feature NAME on|off`** is this shard's default for a feature
 //!   ([`FEATURES`]); a tenant's own setting (`CREATE TENANT … FEATURES
 //!   (…)`, `ALTER TENANT … SET FEATURES (…)`) overrides it for that
@@ -24,6 +27,11 @@
 //! neither: the list keeps customers from statements, not the operator.
 //! Everything here only refuses more; the security floor and strict tenant
 //! mode hold underneath.
+
+use std::borrow::Cow;
+
+use rasterizeddb_core::core::rql::lexer_s1::strip_sql_comments;
+use rasterizeddb_core::core::sql_scan;
 
 /// A feature a plan can switch: its name, its bit, and what it covers.
 pub struct Feature {
@@ -165,7 +173,14 @@ impl DenyRule {
     }
 
     pub fn matches(&self, stmt: &str) -> bool {
+        readings(stmt).iter().any(|text| self.matches_text(text))
+    }
+
+    /// [`DenyRule::matches`] for one of a statement's [`readings`].
+    fn matches_text(&self, stmt: &str) -> bool {
         glob(&self.words, statement_words(stmt))
+            || self.words.first().is_some_and(|w| w == "KV" || w == "*")
+                && kv_words(stmt).is_some_and(|w| glob(&self.words, w.iter().map(String::as_str)))
     }
 
     pub fn text(&self) -> String {
@@ -198,7 +213,136 @@ fn glob<'a>(pattern: &[String], mut words: impl Iterator<Item = &'a str> + Clone
     }
 }
 
-/// The words of a statement, past what a wrapper adds (module docs).
+/// The words of a `KV …` statement as the key/value store reads them
+/// (`kv_cache::sql::tokenize`): `'CONFIG'` and `x'434f4e464947'` are the
+/// command CONFIG, and `BINARY` before a command is not one. `None` for any
+/// other statement. Text the store would refuse reads as whatever words it
+/// gives. `stmt` is one of a statement's [`readings`]: the store too is given
+/// its text without comments.
+fn kv_words(stmt: &str) -> Option<Vec<String>> {
+    let mut after = statement_words(stmt);
+    if !after.next()?.eq_ignore_ascii_case("KV") {
+        return None;
+    }
+    let s = &after.s[after.i..];
+    let mut out = vec!["KV".to_string()];
+    let mut i = 0;
+    while i < s.len() {
+        if s[i].is_ascii_whitespace() || s[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let hex = matches!(s[i], b'x' | b'X') && s.get(i + 1) == Some(&b'\'');
+        let mut word = Vec::new();
+        if hex || s[i] == b'\'' {
+            i += if hex { 2 } else { 1 };
+            while i < s.len() {
+                if s[i] != b'\'' {
+                    word.push(s[i]);
+                    i += 1;
+                } else if !hex && s.get(i + 1) == Some(&b'\'') {
+                    word.push(b'\'');
+                    i += 2;
+                } else {
+                    i += 1;
+                    break;
+                }
+            }
+            if hex {
+                let digit = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+                word = word.chunks(2).map(|p| digit(p[0]) << 4 | p.get(1).map_or(0, |b| digit(*b))).collect();
+            }
+        } else {
+            while i < s.len() && !s[i].is_ascii_whitespace() && s[i] != b';' {
+                word.push(s[i]);
+                i += 1;
+            }
+        }
+        out.push(String::from_utf8_lossy(&word).into_owned());
+    }
+    if out.get(1).is_some_and(|w| w.eq_ignore_ascii_case("BINARY")) {
+        out.remove(1);
+    }
+    Some(out)
+}
+
+/// What the engine may make of `stmt`: its text with strings in their standard
+/// form and without comments, by the engine's own functions. More than one
+/// text where comments nest: the parser ends a comment at the first `*/`
+/// (`lexer_s1::strip_sql_comments`, as pgwire's splitter does), and the
+/// checks that look past leading comments count them
+/// (`sql_scan::block_comment_end`), so `/* /* */ CREATE DATABASE x` is a
+/// statement to one and nothing to the other. Strings are made standard past
+/// nested comments too, so what only the parser takes for code is without
+/// that until the engine reads its own text again, which pgwire does and
+/// the native protocol does not: both are here. A statement is refused when
+/// any reading of it is.
+pub fn readings(stmt: &str) -> Vec<Cow<'_, str>> {
+    let bytes = stmt.as_bytes();
+    // Nothing below changes most statements: one look at the bytes.
+    if stmt.is_ascii() && !bytes.windows(2).any(|w| matches!(w, [b'-', b'-'] | [b'/', b'*'] | [b'e' | b'E', b'\''] | [b'$', _])) {
+        return vec![Cow::Borrowed(stmt)];
+    }
+    // A text with an escape that does not decode is refused by the engine:
+    // read as it is written.
+    let mut text = sql_scan::normalize_string_literals(stmt).unwrap_or(Cow::Borrowed(stmt));
+    // The engine trims and splits at every Unicode space, and `Words` takes
+    // a non-ASCII character for a letter.
+    let space = |c: char| !c.is_ascii() && c.is_whitespace();
+    if text.contains(space) {
+        text = Cow::Owned(text.replace(space, " "));
+    }
+    if !text.contains("--") && !text.contains("/*") {
+        return vec![text];
+    }
+    let readers: [fn(&str) -> String; 2] = [strip_sql_comments, without_nested_comments];
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
+    for without_comments in readers {
+        let mut read = without_comments(&text);
+        // It settles at once but for a text made to differ.
+        for _ in 0..4 {
+            if !out.iter().any(|t| **t == *read) {
+                out.push(Cow::Owned(read.clone()));
+            }
+            let again = match sql_scan::normalize_string_literals(&read) {
+                Ok(t) => without_comments(&t),
+                Err(_) => break,
+            };
+            if again == read {
+                break;
+            }
+            read = again;
+        }
+    }
+    out
+}
+
+/// `text` without its comments, read as nested ones (see [`readings`]).
+fn without_nested_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = sql_scan::skip_comment(bytes, i) {
+            out.push_str(&text[copied..i]);
+            // As `strip_sql_comments` does: a block comment parts two words.
+            if bytes[i] == b'/' {
+                out.push(' ');
+            }
+            i = end.clamp(i + 1, bytes.len());
+            copied = i;
+        } else if let Some(end) = sql_scan::skip_quoted(bytes, i) {
+            i = end.clamp(i + 1, bytes.len());
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The words of a statement, past what a wrapper adds (module docs). Of one
+/// of its [`readings`]: a text as typed may hold strings this misreads.
 pub fn statement_words(stmt: &str) -> Words<'_> {
     let mut w = Words { s: stmt.as_bytes(), text: stmt, i: 0 };
     loop {
@@ -264,31 +408,16 @@ impl<'a> Iterator for Words<'a> {
                     }
                 }
                 b'/' if s.get(self.i + 1) == Some(&b'*') => {
-                    // Nested, as PostgreSQL's are.
-                    let mut depth = 0usize;
-                    while self.i < s.len() {
-                        if s[self.i] == b'/' && s.get(self.i + 1) == Some(&b'*') {
-                            depth += 1;
-                            self.i += 2;
-                        } else if s[self.i] == b'*' && s.get(self.i + 1) == Some(&b'/') {
-                            depth -= 1;
-                            self.i += 2;
-                            if depth == 0 {
-                                break;
-                            }
-                        } else {
-                            self.i += 1;
-                        }
-                    }
+                    // To the first `*/`, as the parser reads it.
+                    let body = self.i + 2;
+                    self.i = s[body..].windows(2).position(|w| w == b"*/").map_or(s.len(), |p| body + p + 2);
                 }
                 b'\'' => {
-                    // E'…' escapes a quote with a backslash; '' is a quote
-                    // in both.
-                    let escapes = self.i > 0 && s[self.i - 1].eq_ignore_ascii_case(&b'E');
+                    // A standard string, as the parser takes every one:
+                    // `readings` has rewritten the E'…' ones.
                     self.i += 1;
                     while self.i < s.len() {
                         match s[self.i] {
-                            b'\\' if escapes => self.i += 2,
                             b'\'' if s.get(self.i + 1) == Some(&b'\'') => self.i += 2,
                             b'\'' => {
                                 self.i += 1;
@@ -317,17 +446,10 @@ impl<'a> Iterator for Words<'a> {
                 b'$' => {
                     // $tag$ … $tag$ (tag empty or an identifier), else a
                     // parameter ($1) or part of a word.
-                    let tag_end = s[self.i + 1..].iter().position(|&b| !(b.is_ascii_alphanumeric() || b == b'_')).map(|p| self.i + 1 + p);
-                    match tag_end {
-                        Some(e) if s[e] == b'$' && !s[self.i + 1..e].first().is_some_and(u8::is_ascii_digit) => {
-                            let tag = &s[self.i..=e];
-                            let body = e + 1;
-                            self.i = match s[body..].windows(tag.len()).position(|w| w == tag) {
-                                Some(p) => body + p + tag.len(),
-                                None => s.len(),
-                            };
-                        }
-                        _ => {
+                    let opens = self.i == 0 || !sql_scan::is_identifier_byte(s[self.i - 1]);
+                    match opens.then(|| sql_scan::dollar_quote_end(s, self.i)).flatten() {
+                        Some(end) => self.i = end,
+                        None => {
                             self.i += 1;
                             while self.i < s.len() && s[self.i].is_ascii_digit() {
                                 self.i += 1;
@@ -360,6 +482,11 @@ impl<'a> Iterator for Words<'a> {
 
 /// The features a statement uses (bits of [`FEATURES`]).
 pub fn features_of(stmt: &str) -> u32 {
+    readings(stmt).iter().fold(0, |used, text| used | features_of_text(text))
+}
+
+/// [`features_of`] for one of a statement's [`readings`].
+fn features_of_text(stmt: &str) -> u32 {
     let mut words = statement_words(stmt);
     let w0 = words.next().unwrap_or("");
     let w1 = words.next().unwrap_or("");
@@ -422,11 +549,16 @@ pub fn features_of(stmt: &str) -> u32 {
 
 /// What a tenant's session may run: the deny-list, then its features.
 pub fn check(rules: &[DenyRule], allowed: u32, stmt: &str) -> Result<(), String> {
-    if let Some(r) = rules.iter().find(|r| r.matches(stmt)) {
+    check_readings(rules, allowed, &readings(stmt))
+}
+
+/// [`check`] for a statement whose [`readings`] the caller has.
+pub fn check_readings(rules: &[DenyRule], allowed: u32, texts: &[Cow<'_, str>]) -> Result<(), String> {
+    if let Some(r) = rules.iter().find(|r| texts.iter().any(|text| r.matches_text(text))) {
         return Err(format!("42501: {} statements are not allowed on this service", r.text()));
     }
     if allowed != ALL {
-        let off = features_of(stmt) & !allowed;
+        let off = texts.iter().fold(0, |used, text| used | features_of_text(text)) & !allowed;
         if off != 0 {
             return Err(format!("0A000: the {} feature is not enabled for this database", names(off)));
         }
@@ -443,12 +575,14 @@ mod tests {
     }
 
     fn words(s: &str) -> Vec<String> {
-        statement_words(s).map(str::to_string).collect()
+        statement_words(&readings(s)[0]).map(str::to_string).collect()
     }
 
     #[test]
     fn gate_words_skip_comments_strings_and_wrappers() {
-        assert_eq!(words("  /* a /* nested */ c */ create -- x\n DATABASE foo;"), ["create", "DATABASE", "foo"]);
+        assert_eq!(words("  /* a */ create -- x\n DATABASE foo;"), ["create", "DATABASE", "foo"]);
+        assert_eq!(words("/* /* */ create DATABASE foo"), ["create", "DATABASE", "foo"], "to the first */, as the parser");
+        assert_eq!(words("SELECT 1 LIKE'\\' AND pg_notify('c', 'x')"), ["SELECT", "LIKE", "AND", "pg_notify"], "no E string");
         assert_eq!(words("SELECT 'CREATE DATABASE x', E'it\\'s' FROM t"), ["SELECT", "FROM", "t"]);
         assert_eq!(words("SELECT $$DROP DATABASE$$, $q$ x $q$, $1 AS y"), ["SELECT", "AS", "y"]);
         assert_eq!(words("SELECT \"DATABASE\" FROM \"a\"\"b\""), ["SELECT", "\"DATABASE\"", "FROM", "\"a\"\"b\""]);
@@ -476,6 +610,79 @@ mod tests {
         assert!(rule("KV *").matches("KV GET a"));
         assert!(DenyRule::parse(&["*"]).is_err());
         assert!(DenyRule::parse(&["DROP;"]).is_err());
+    }
+
+    #[test]
+    fn gate_deny_rules_read_a_kv_command_as_the_store_does() {
+        let config = rule("KV CONFIG");
+        for refused in [
+            "KV CONFIG SET maxmemory 1",
+            "KV 'CONFIG' SET maxmemory 1",
+            "KV x'434f4e464947' SET maxmemory 1",
+            "KV BINARY config SET maxmemory 1",
+            "kv 'binary' /* a */ 'Config' SET maxmemory 1",
+            "KV -- a\n 'CONFIG' GET maxmemory;",
+            "EXPLAIN KV 'CONFIG' GET maxmemory",
+        ] {
+            assert!(config.matches(refused), "{refused}");
+        }
+        assert!(rule("KV CONFIG SET").matches("KV 'CONFIG' 'SET' maxmemory 1"));
+        assert!(rule("KV FLUSHALL").matches("KV 'FLUSHALL';"));
+        for allowed in ["KV GET 'CONFIG'", "KV SET k 'KV CONFIG'", "SELECT 'KV', 'CONFIG'", "KV", "KV x'", "KV x'4'"] {
+            assert!(!config.matches(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn gate_reads_comments_and_strings_as_the_engine_does() {
+        let db = rule("CREATE DATABASE");
+        for refused in [
+            "/* /* */ CREATE DATABASE x",
+            "/* a /* b */ c */ CREATE DATABASE x",
+            // To a reader that counts them, all before the CREATE is comment.
+            "/* /* */ SELECT 1 */ CREATE DATABASE x",
+            "/*/ */ CREATE/**/DATABASE x",
+            "CREATE -- /*\n DATABASE x -- */",
+            "\u{a0}CREATE\u{2003}DATABASE x",
+            "/* it's */ CREATE DATABASE x",
+        ] {
+            assert!(db.matches(refused), "{refused}");
+            assert!(check(std::slice::from_ref(&db), ALL, refused).is_err(), "{refused}");
+        }
+        for allowed in ["/* CREATE DATABASE x", "SELECT '/* ' /* */ AS create, '*/ CREATE DATABASE'", "-- CREATE DATABASE x\nSELECT 1"] {
+            assert!(!db.matches(allowed), "{allowed}");
+        }
+        let config = rule("KV CONFIG");
+        for refused in [
+            "/* /* */ KV 'CONFIG' GET maxmemory",
+            "KV /* /* */ CONFIG GET maxmemory",
+            "KV E'CONFIG' GET maxmemory",
+            "KV E'\\x43ONFIG' GET maxmemory",
+            "KV $$CONFIG$$ GET maxmemory",
+            "KV $a$CONFIG$a$ GET maxmemory",
+            // The E'…' is inside a comment to what makes strings standard.
+            "/* /* */ KV E'CONFIG' GET maxmemory",
+        ] {
+            assert!(config.matches(refused), "{refused}");
+        }
+        assert!(!config.matches("KV GET '/* */ CONFIG'"));
+        assert_eq!(features_of("/* /* */ KV SET a 1"), KV);
+        assert_eq!(features_of("/* /* */ SELECT 1 */ LISTEN c"), LISTEN_NOTIFY);
+        assert_eq!(features_of("SELECT E'\\'', pg_notify('c', 'x')"), LISTEN_NOTIFY);
+        assert_eq!(features_of("/* /* */ SELECT E'\\'', pg_notify('c', 'x')"), LISTEN_NOTIFY);
+        assert_eq!(features_of("SELECT $\u{e9}$'$\u{e9}$, pg_notify('c', 'x')"), LISTEN_NOTIFY);
+        assert_eq!(features_of("SELECT $$KV$$, 'pg_notify' /* LISTEN */"), 0);
+    }
+
+    /// The reading by the parser's rule is the parser's own, so nothing the
+    /// engine finds in a statement is hidden from the gate.
+    #[test]
+    fn gate_readings_hold_what_the_parser_reads() {
+        for stmt in ["SELECT 1", "/* /* */ SELECT 1 */ + 2", "SELECT 'a--b', \"/*\" -- c", "KV SET a E'\\'/*' /* x */", "/* open"] {
+            let text = sql_scan::normalize_string_literals(stmt).unwrap();
+            assert_eq!(readings(stmt)[0], strip_sql_comments(&text), "{stmt}");
+        }
+        assert_eq!(readings("/* a */ SELECT 1").len(), 1, "one text where both readers agree");
     }
 
     #[test]

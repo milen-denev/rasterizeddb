@@ -29,8 +29,12 @@
 //! to this shard as coordinator gathers every other shard's partial fold
 //! over shard-to-shard rshard, then runs here with them merged in.
 //!
-//! **Not in version 1, refused before effect:** native requests; `TopN` fan-out parts; a
-//! batch ending in Flush rather than Sync.
+//! **Batches ending in Flush.** The reply ends once every message of the
+//! batch is answered, or with its error, and carries status 0: nothing was
+//! ReadyForQuery. The session stays in that batch until a Sync ends it, and
+//! is not reset for another client before.
+//!
+//! **Not in version 1, refused before effect:** native requests; `TopN` fan-out parts.
 
 use std::collections::HashMap;
 use std::sync::Arc as StdArc;
@@ -45,6 +49,7 @@ use tokio::sync::Mutex;
 use super::ownership;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::large_memory::{self, Room};
+use crate::core::tenant_limits::{self, Place};
 
 /// Bytes of backend messages one reply carries before the rest waits for
 /// `Continue`.
@@ -276,6 +281,9 @@ pub struct Conn {
     catalog: Arc<DatabaseCatalog>,
     hello: std::sync::Mutex<Hello>,
     sessions: std::sync::Mutex<HashMap<u64, StdArc<Mutex<VSession>>>>,
+    /// Each one's cancel target, which the lock of a running one keeps out
+    /// of reach.
+    targets: std::sync::Mutex<HashMap<u64, i32>>,
     /// Native sessions a gateway opened for its native clients
     /// (`NativeOpen`), by the same session ids.
     natives: std::sync::Mutex<HashMap<u64, StdArc<NativeVSession>>>,
@@ -310,6 +318,11 @@ struct VSession {
     /// Query or Sync it carried (a deferred `BEGIN` before the statement is
     /// two), so the reply is not cut at the first.
     ready_left: usize,
+    /// Of a batch that ends in Flush: the messages still to be answered.
+    /// Nothing marks the end of its reply, so its answers are counted.
+    answers_left: usize,
+    /// Statements ran, or failed, that no Sync has ended yet.
+    unsynced: bool,
     /// The ownership the request being run was accepted under
     /// ([`owned_at`]): what its fan-out parts read here, and the epoch a
     /// coordinator asks its peers at.
@@ -319,6 +332,10 @@ struct VSession {
     /// and fan-out coordination are not its business. A map edit, or
     /// another tenant's, never refuses its statements.
     whole: bool,
+    superuser: bool,
+    /// Its database's connection it is (`core::tenant_limits`), of one held
+    /// whole here; `None` while the gateway keeps it for its next client.
+    place: Option<Place>,
     /// What the large message being run was given
     /// (`core::large_memory`), until its reply has been read.
     room: Option<Room>,
@@ -359,6 +376,12 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
         .client_auth(client_auth)
         .with_certificates(load_certificates(&config.cert).map_err(io)?, load_private_key(&config.key).map_err(io)?)
         .handler_timeout(None)
+        // The sessions of many clients are on each connection, and an open
+        // transaction may wait on its client longer than any idle limit.
+        // Only gateways and shards get here, by their certificates.
+        .keep_idle_connections(std::time::Duration::from_secs(15))
+        // A gateway whose worker is busy reads late: a reply waits for it.
+        .request_timeout(std::time::Duration::from_secs(120))
         .max_message_size(rshard::MAX_FIELD + 64)
         .build()
         .await
@@ -370,14 +393,22 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
     let served = server
         .run_with_session(
             catalog,
-            |catalog: &Arc<DatabaseCatalog>, _principal, _info| Conn {
-                catalog: catalog.clone(),
-                hello: std::sync::Mutex::new(Hello::None),
-                sessions: std::sync::Mutex::new(HashMap::new()),
-                natives: std::sync::Mutex::new(HashMap::new()),
-                rooms: StdArc::default(),
-                compress: std::sync::Mutex::new(None),
-                counted: Counted::new(),
+            |catalog: &Arc<DatabaseCatalog>, _principal, info: &rastcp::server::ConnectionInfo| {
+                // It holds a gateway's certificate: the other connections
+                // from there are many clients'.
+                if let Some(peer) = info.peer.socket_addr() {
+                    crate::core::arrivals::note_proxy(peer.ip());
+                }
+                Conn {
+                    catalog: catalog.clone(),
+                    hello: std::sync::Mutex::new(Hello::None),
+                    sessions: std::sync::Mutex::new(HashMap::new()),
+                    targets: std::sync::Mutex::new(HashMap::new()),
+                    natives: std::sync::Mutex::new(HashMap::new()),
+                    rooms: StdArc::default(),
+                    compress: std::sync::Mutex::new(None),
+                    counted: Counted::new(),
+                }
             },
             |_catalog, _principal, conn: StdArc<Conn>, data: Vec<u8>| async move {
                 // Counted before the flag is read: `drain` either sees this
@@ -504,18 +535,28 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             // any, rolls back as a dropped direct connection's does.
             let native = conn.natives.lock().unwrap().remove(&session);
             if let Some(n) = native {
-                // A statement still running in it stops: the gateway gave up
-                // on it (`shard_statement_timeout_secs`) or its client left.
-                if n.connection.stop_running() {
-                    log::warn!("native session {session} closed by its gateway while a statement ran: stopped");
+                // A query still running in it stops, a write is finished
+                // under its own limits: the gateway gave up on it
+                // (`shard_statement_timeout_secs`) or its client left. The
+                // request holds the last of the session until then.
+                if n.connection.client_left() {
+                    log::debug!("native session {session} closed by its gateway while a statement ran");
                 }
                 return Response::Closed { session };
             }
             conn.rooms.lock().unwrap().remove(&session);
             let gone = conn.sessions.lock().unwrap().remove(&session);
-            if let Some(s) = gone
-                && let Ok(s) = StdArc::try_unwrap(s)
+            let target = conn.targets.lock().unwrap().remove(&session);
+            // What it runs ends as at the direct port: a query at once, a
+            // write when it is done.
+            if let Some(s) = target.and_then(crate::core::cancel::session_by_pid)
+                && crate::core::cancel::client_left(&s)
             {
+                log::debug!("session {session} closed by its gateway while a statement ran");
+            }
+            // With a request of it still running, the session ends with that
+            // request, which holds the last of it, its place and its room.
+            if let Some(Ok(s)) = gone.map(StdArc::try_unwrap) {
                 s.into_inner().bridge.terminate().await;
             }
             Response::Closed { session }
@@ -828,6 +869,56 @@ pub(crate) fn decide(gid: &str, commit: bool) -> Result<(), String> {
     with_decisions(|log, _| log.decide(gid, commit))
 }
 
+/// A digest of a role's credentials and attributes: another after any change
+/// to them. It tells a role of a dropped database from the role of the same
+/// name in the database that has the name now, since each verifier is made
+/// with a random salt of its own; and it is the same after a restart, on a
+/// standby and in a restored copy. 0 without a SCRAM verifier.
+fn role_epoch(r: &crate::auth::Role) -> u64 {
+    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) = &r.verifier else {
+        return 0;
+    };
+    let mut feed = Vec::new();
+    feed.extend_from_slice(stored_key);
+    feed.extend_from_slice(server_key);
+    feed.extend_from_slice(salt);
+    feed.extend_from_slice(&iterations.to_le_bytes());
+    feed.push(r.can_login as u8);
+    feed.push(r.is_superuser as u8);
+    rasterizeddb_router::xxh64::xxh64(&feed, 0x5244_4252_4F4C_4501)
+}
+
+/// The startup parameter an `OpenSession` carries the login's `role_epoch`
+/// in, as 16 hex digits: the one of the keys the client's proof was checked
+/// against. A gateway that does not send it is served as before.
+const LOGIN_EPOCH: &str = "rdb.login_epoch";
+
+/// Takes every [`LOGIN_EPOCH`] out of `params`; whether each names the role
+/// as it is now. Not when one does not read as an epoch.
+fn login_stands(params: &mut Vec<(String, String)>, now: u64) -> bool {
+    let mut stands = true;
+    params.retain(|(name, value)| {
+        let named = name.eq_ignore_ascii_case(LOGIN_EPOCH);
+        if named {
+            stands &= value.len() == 16 && u64::from_str_radix(value, 16) == Ok(now);
+        }
+        !named
+    });
+    stands
+}
+
+/// Puts the statement timeout a session may start with into `params`: what
+/// the client asked for, or else what its role is set to (`settings`), and
+/// never more than `cap`.
+fn bound_timeout(params: &mut Vec<(String, String)>, settings: &[(String, String)], cap: Option<u64>) {
+    use crate::pgwire::role_startup_settings;
+    let asked = role_startup_settings(params).0.or_else(|| role_startup_settings(settings).0);
+    let Some(bound) = crate::pgwire::bounded_timeout(asked, cap) else { return };
+    // The parameter of its own is read before one inside `options`.
+    params.retain(|(name, _)| name != "statement_timeout");
+    params.push(("statement_timeout".to_string(), bound.to_string()));
+}
+
 /// What SCRAM needs, from `role` in `database`; never a password. An
 /// unknown role or a non-SCRAM verifier answers `found = false`.
 async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
@@ -848,22 +939,17 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
     let Some(r) = crate::auth::lookup_role(guard.database(), role).await else {
         return not_found();
     };
-    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) = r.verifier.clone() else {
+    // The gateway derives with it for the logins that send the password.
+    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) =
+        r.verifier.clone().filter(|v| v.is_affordable())
+    else {
         return not_found();
     };
     let (Ok(stored), Ok(server)) = (<[u8; 32]>::try_from(stored_key.as_slice()), <[u8; 32]>::try_from(server_key.as_slice()))
     else {
         return not_found();
     };
-    // Rises with any change to the credentials or attributes.
-    let mut feed = Vec::new();
-    feed.extend_from_slice(&stored);
-    feed.extend_from_slice(&server);
-    feed.extend_from_slice(&salt);
-    feed.extend_from_slice(&iterations.to_le_bytes());
-    feed.push(r.can_login as u8);
-    feed.push(r.is_superuser as u8);
-    let role_epoch = rasterizeddb_router::xxh64::xxh64(&feed, 0x5244_4252_4F4C_4501);
+    let role_epoch = role_epoch(&r);
     Response::AuthKeys(AuthKeys {
         role_epoch,
         found: true,
@@ -898,7 +984,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     Response::Done
 }
 
-async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>, whole: bool) -> Response {
+async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut params: Vec<(String, String)>, whole: bool) -> Response {
     use crate::pgwire::proxied::{BridgeOptions, OpenRefused, PgBridge, ProxiedLogin};
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -910,6 +996,11 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
     };
     if !r.can_login {
         return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
+    }
+    // The proof was made to the keys of a role by this name. A database
+    // dropped and made again since has another customer's.
+    if !login_stands(&mut params, role_epoch(&r)) {
+        return refuse(*b"28000", true, "this login is no longer valid; reconnect".to_string());
     }
     let ctx = crate::core::policy_hooks::SessionContext {
         role: &r.name,
@@ -923,6 +1014,24 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
     #[cfg(feature = "sharding_raft")]
     if let Err(e) = super::raft_apply::serving() {
         return refuse(FENCED, true, e);
+    }
+    let checked = guard.database().id;
+    // One of the database's connections (T7), as a direct login takes one,
+    // where the database is held whole here: a client then has one session.
+    // Of a database on several shards it has several, and the gateway counts
+    // its clients.
+    let place = match whole {
+        true => match gateway_place(&conn.catalog, database, r.is_superuser).await {
+            Ok(place) => place,
+            Err(refused) => return refused,
+        },
+        false => Place::default(),
+    };
+    // And its limit on a statement, whoever counts.
+    let cap = crate::pgwire::tenant_timeout_cap(database, r.is_superuser);
+    if cap.is_some() {
+        let settings = crate::auth::role_settings(guard.database(), &r.name).await;
+        bound_timeout(&mut params, &settings, cap);
     }
     drop(guard);
     let options = BridgeOptions {
@@ -943,6 +1052,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
         lenient_booleans: false,
         implicit_assignment: false,
         room_given: true,
+        port: None,
     };
     let bridge = match PgBridge::open(conn.catalog.clone(), database, options).await {
         Ok(b) => b,
@@ -951,7 +1061,14 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
         Err(OpenRefused::Io(e)) => return refuse(*b"08006", true, e.to_string()),
         Err(OpenRefused::Denied(e)) => return refuse(*b"28000", true, e),
     };
+    // The bridge found the database by its name again, and holds it open from
+    // then on: the name is still that database's, so this compares the one it
+    // is in with the one the role was looked up in.
+    if conn.catalog.get(database).is_none_or(|now| now.id != checked) {
+        return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
+    }
     let backend_key = ((bridge.pid as u32 as u64) << 32) | bridge.key as u32 as u64;
+    conn.targets.lock().unwrap().insert(session, bridge.pid);
     let previous = conn.sessions.lock().unwrap().insert(
         session,
         StdArc::new(Mutex::new(VSession {
@@ -961,8 +1078,12 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
             pending: Vec::new(),
             finished: true,
             ready_left: 0,
+            answers_left: 0,
+            unsynced: false,
             owned: None,
             whole,
+            superuser: r.is_superuser,
+            place: Some(place),
             room: None,
         })),
     );
@@ -970,6 +1091,14 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
         return refuse(PROTOCOL, false, format!("session {session} was already open on this connection; it was replaced"));
     }
     Response::SessionOpened { session, backend_key, map_epoch: epoch(), bytes: Vec::new() }
+}
+
+/// One of `database`'s connections for a gateway's client.
+async fn gateway_place(catalog: &Arc<DatabaseCatalog>, database: &str, superuser: bool) -> Result<Place, Response> {
+    let Some(db) = catalog.get(database) else {
+        return Err(refuse(*b"3D000", true, format!("database \"{database}\" does not exist")));
+    };
+    tenant_limits::place_soon(&db, superuser).await.map_err(|refused| refuse(*b"53300", true, refused.message))
 }
 
 fn session_of(conn: &Conn, session: u64) -> Option<StdArc<Mutex<VSession>>> {
@@ -1003,6 +1132,30 @@ fn ready_owed(bytes: &[u8]) -> usize {
         i += 1 + len;
     }
     n
+}
+
+/// How many answers a batch ending in Flush gets: one for each message
+/// before it. `None` when it holds anything a flushed batch does not.
+fn answers_owed(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut n = 0;
+    while i + 5 <= bytes.len() {
+        match bytes[i] {
+            // A COPY's end is answered as the Execute that started it.
+            b'P' | b'B' | b'D' | b'E' | b'C' | b'c' | b'f' => n += 1,
+            b'H' => {}
+            _ => return None,
+        }
+        let len = i32::from_be_bytes(bytes[i + 1..i + 5].try_into().unwrap()).max(4) as usize;
+        i += 1 + len;
+    }
+    Some(n)
+}
+
+/// Whether a backend message of type `t` is the last of the answer to one
+/// extended-protocol message.
+fn ends_an_answer(t: u8) -> bool {
+    matches!(t, b'1' | b'2' | b'3' | b'n' | b'T' | b'C' | b'I' | b's')
 }
 
 fn last_tag(bytes: &[u8]) -> Option<u8> {
@@ -1068,6 +1221,13 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
+    // The first message of the next client of a session the gateway kept.
+    if s.place.is_none() {
+        s.place = Some(match gateway_place(&conn.catalog, &s.database, s.superuser).await {
+            Ok(place) => place,
+            Err(refused) => return refused,
+        });
+    }
     // A tenant's session held whole here runs whatever map the gateway and
     // this shard are at: it is never coordinated, and owns no range.
     let routed = if s.whole {
@@ -1083,11 +1243,14 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         };
         routed
     };
-    match last_tag(bytes) {
+    let flushed = match last_tag(bytes) {
         None => return refuse(PROTOCOL, true, "a Pg request must carry whole frontend messages"),
-        Some(b'H') => return refuse(*b"0A000", true, "a batch ending in Flush is not in rshard version 1; end it with Sync"),
-        Some(_) => {}
-    }
+        Some(b'H') => match answers_owed(bytes) {
+            Some(n) => Some(n),
+            None => return refuse(PROTOCOL, true, "a batch ending in Flush carries extended-protocol messages only"),
+        },
+        Some(_) => None,
+    };
     // A keyless aggregate, top-N or DISTINCT the gateway sent here to
     // coordinate (B1c): a simple Query, or one extended-protocol statement
     // (Parse, Bind, Describe, Execute, Sync), whose fold works the same.
@@ -1106,6 +1269,11 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         let template = super::classify::classify(guard.database(), source, &sql);
         drop(guard);
         if template == (rshard::RouteTemplate::FanOut { merge: Merge::Coordinator, writes: false }) {
+            // Some of these are answered without reaching the backend, which
+            // would leave what the Sync is to end open there.
+            if s.unsynced {
+                return refuse(*b"0A000", true, "a statement over several shards runs alone in its batch; send a Sync before it");
+            }
             // A fold, a top-N or a DISTINCT: the classifier sends all three.
             if extended
                 && !may_aggregate_fold(&sql)
@@ -1156,6 +1324,13 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
     }
     s.finished = false;
     s.ready_left = ready_owed(bytes).max(1);
+    s.answers_left = 0;
+    if let Some(n) = flushed {
+        s.ready_left = 0;
+        s.answers_left = n;
+        s.finished = n == 0;
+    }
+    s.unsynced = true;
     s.pending.clear();
     s.room = room;
     if let Err(e) = s.bridge.raw_owned(message).await {
@@ -1660,6 +1835,7 @@ async fn peer_client(id: u32) -> Result<StdArc<PeerLink>, String> {
     let e = |x: rastcp::error::RastcpError| x.to_string();
     let client = rastcp::client::TcpClientBuilder::new(&info.addr)
         .no_timeout()
+        .probe_when_quiet(std::time::Duration::from_secs(15))
         .max_message_size(rshard::MAX_FIELD + 64)
         .trust(rastcp::tls::Trust::RootCa(rastcp::tls::load_certificates(ca).map_err(e)?))
         .identity(rastcp::tls::ClientIdentity::load(&peers.cert, &peers.key).map_err(e)?)
@@ -1878,7 +2054,7 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
-    if !s.finished || s.bridge.status != b'I' {
+    if !s.finished || s.unsynced || s.bridge.status != b'I' {
         return refuse(*b"25001", true, "the session is in a statement or a transaction: it is not reused");
     }
     let mut ask = query_message("RESET ROLE");
@@ -1886,6 +2062,7 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     s.bridge.raw(&ask);
     s.finished = false;
     s.ready_left = 2;
+    s.answers_left = 0;
     s.pending.clear();
     let mut reply = Vec::new();
     loop {
@@ -1915,6 +2092,10 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     if shape != [b'C', b'Z', b'C', b'Z'] || i != reply.len() {
         return refuse(*b"25001", false, "the session did not reset cleanly: it is not reused");
     }
+    // Nobody's until its next client: not one of its database's connections.
+    if s.whole {
+        s.place = None;
+    }
     Response::Done
 }
 
@@ -1927,15 +2108,18 @@ async fn continue_reply(conn: &Conn, session: u64) -> Response {
 }
 
 /// Reads backend messages into one reply of at most [`CHUNK`] bytes (plus
-/// one message), ending at ReadyForQuery or CopyInResponse.
+/// one message), ending at ReadyForQuery or CopyInResponse, or for a batch
+/// that ended in Flush at its last answer or its error.
 async fn read_chunk(session: u64, s: &mut VSession) -> Response {
     let mut out = std::mem::take(&mut s.pending);
+    let mut last = 0;
     while !s.finished && out.len() < CHUNK {
         let frame = match s.bridge.next().await {
             Ok(f) => f,
             Err(e) => return refuse(*b"08006", false, format!("the session ended: {e}")),
         };
         let tag = frame.tag;
+        last = tag;
         out.push(tag);
         out.extend_from_slice(&((frame.body.len() + 4) as i32).to_be_bytes());
         out.extend_from_slice(frame.body);
@@ -1944,12 +2128,21 @@ async fn read_chunk(session: u64, s: &mut VSession) -> Response {
         } else if tag == b'Z' {
             s.ready_left = s.ready_left.saturating_sub(1);
             s.finished = s.ready_left == 0;
+            s.unsynced = !s.finished;
+        } else if s.answers_left > 0 {
+            // An error ends the reply: what follows it is not answered.
+            if tag == b'E' {
+                s.answers_left = 0;
+            } else if ends_an_answer(tag) {
+                s.answers_left -= 1;
+            }
+            s.finished = s.answers_left == 0;
         }
     }
     if s.finished {
         s.room = None;
     }
-    let status = if s.finished && out.len() >= 6 && out[out.len() - 6] == b'Z' { out[out.len() - 1] } else { 0 };
+    let status = if s.finished && last == b'Z' { out.last().copied().unwrap_or(0) } else { 0 };
     Response::PgReply { session, map_epoch: epoch(), more: !s.finished, status, bytes: out }
 }
 
@@ -2102,6 +2295,92 @@ mod commit_hold {
             wait().await;
             assert!(start.elapsed() < Duration::from_secs(1), "an expired hold ends the wait");
         }
+    }
+}
+
+#[cfg(test)]
+mod login_epoch_tests {
+    use super::*;
+
+    fn role(salt: u8, superuser: bool) -> crate::auth::Role {
+        crate::auth::Role {
+            name: "owner".to_string(),
+            verifier: Some(crate::auth::Verifier::Scram {
+                iterations: 4096,
+                salt: vec![salt; 16],
+                stored_key: vec![7; 32],
+                server_key: vec![8; 32],
+            }),
+            can_login: true,
+            is_superuser: superuser,
+        }
+    }
+
+    #[test]
+    fn a_login_stands_only_for_the_role_it_was_proven_to() {
+        let was = role_epoch(&role(1, false));
+        assert_eq!(was, role_epoch(&role(1, false)), "the same after a restart");
+        let open = |sent: &[(&str, String)], now: u64| {
+            let mut params: Vec<(String, String)> = sent.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+            let stands = login_stands(&mut params, now);
+            assert!(params.iter().all(|(n, _)| !n.eq_ignore_ascii_case(LOGIN_EPOCH)), "it is no setting of the session");
+            (stands, params.len())
+        };
+        let sent = [("application_name", "a".to_string()), (LOGIN_EPOCH, format!("{was:016x}"))];
+        assert_eq!(open(&sent, was), (true, 1));
+        // The name's next database: the same role name, a verifier of its own.
+        assert_eq!(open(&sent, role_epoch(&role(2, false))), (false, 1));
+        assert_eq!(open(&sent, role_epoch(&role(1, true))), (false, 1));
+        // A gateway that sends none is served; one that sends no epoch, or
+        // two of which one is wrong, is not.
+        assert_eq!(open(&sent[..1], was), (true, 1));
+        assert!(!open(&[(LOGIN_EPOCH, "x".to_string())], was).0);
+        assert!(!open(&[(LOGIN_EPOCH, format!("{:016x}", was ^ 1)), sent[1].clone()], was).0);
+    }
+
+    /// The tenant's limit holds however the longer timeout was asked for.
+    #[test]
+    fn a_session_starts_within_its_tenants_timeout() {
+        let bound = |sent: &[(&str, &str)], role: &[(&str, &str)], cap: Option<u64>| {
+            let owned = |of: &[(&str, &str)]| of.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+            let mut params = owned(sent);
+            bound_timeout(&mut params, &owned(role), cap);
+            crate::pgwire::role_startup_settings(&params).0
+        };
+        let cap = Some(1000);
+        assert_eq!(bound(&[], &[], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "5s")], &[], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "200")], &[], cap), Some(200));
+        assert_eq!(bound(&[("statement_timeout", "0")], &[], cap), Some(1000), "0 asks for none");
+        assert_eq!(bound(&[("options", "-c statement_timeout=5s")], &[], cap), Some(1000));
+        assert_eq!(bound(&[], &[("statement_timeout", "300ms")], cap), Some(300), "the role's shorter one stays");
+        assert_eq!(bound(&[], &[("statement_timeout", "1h")], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "5s")], &[], None), Some(5000));
+    }
+}
+
+#[cfg(test)]
+mod flushed_batch_tests {
+    use super::*;
+
+    fn batch(tags: &[u8]) -> Vec<u8> {
+        // Each with a body that holds other messages' letters.
+        tags.iter().flat_map(|t| [*t, 0, 0, 0, 6, b'S', b'Z']).collect()
+    }
+
+    #[test]
+    fn a_flushed_batchs_answers_are_counted() {
+        assert_eq!(answers_owed(&batch(b"PBDEBECH")), Some(7));
+        assert_eq!(answers_owed(&batch(b"PDH")), Some(2));
+        assert_eq!(answers_owed(&batch(b"cH")), Some(1), "a COPY's end");
+        assert_eq!(answers_owed(&batch(b"H")), Some(0));
+        // Their ReadyForQuery would be counted as no answer.
+        assert_eq!(answers_owed(&batch(b"PBESPH")), None);
+        assert_eq!(answers_owed(&batch(b"QH")), None);
+        // Parse, Bind, a statement's Describe, rows, a notice, the end.
+        let reply = b"12tTDDNC";
+        assert_eq!(reply.iter().filter(|t| ends_an_answer(**t)).count(), 4);
+        assert!(ends_an_answer(b'n') && ends_an_answer(b's') && ends_an_answer(b'I') && ends_an_answer(b'3'));
     }
 }
 

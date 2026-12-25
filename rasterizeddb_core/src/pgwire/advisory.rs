@@ -416,7 +416,7 @@ pub(crate) enum Call {
     Lock { key: (bool, i64), xact: bool, wait: bool },
     Unlock((bool, i64)),
     UnlockAll,
-    /// MySQL's `GET_LOCK(name, timeout)`: a named lock, server-wide, waited
+    /// MySQL's `GET_LOCK(name, timeout)`: a named lock ([`named_key`]), waited
     /// for up to `timeout` seconds (a negative one: for ever).
     Named { name: String, timeout: f64 },
     /// `RELEASE_LOCK(name)`.
@@ -431,9 +431,20 @@ pub(crate) enum Call {
 /// server's.
 const NAMED: u64 = u64::MAX;
 
-fn named_key(name: &str) -> Key {
+/// The key of the named lock `name` as `database`'s sessions mean it. The
+/// server's, as in MySQL, where one owner's sessions in several databases
+/// meet on it; under a tenancy policy a server is many customers', and a name
+/// is its database's: one customer's `GET_LOCK` neither holds another's up
+/// nor says when it runs.
+fn named_key(database: &Database, name: &str) -> Key {
+    named_key_in(crate::core::policy_hooks::installed().then_some(database.id), name)
+}
+
+/// [`named_key`] among the names of database `database`, or the server's.
+fn named_key_in(database: Option<u64>, name: &str) -> Key {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    database.hash(&mut h);
     name.to_ascii_lowercase().hash(&mut h);
     (NAMED, false, h.finish() as i64)
 }
@@ -853,6 +864,7 @@ impl Arithmetic<'_> {
     }
 
     fn sum(&mut self) -> Option<i64> {
+        crate::core::stack_limit::must();
         let mut value = self.product()?;
         loop {
             if self.eat(b'+') {
@@ -1017,7 +1029,7 @@ pub(crate) async fn run(held: &Held, database: &Database, call: Call) -> Result<
             "''"
         }
         Call::Named { name, timeout } => {
-            let key = named_key(&name);
+            let key = named_key(database, &name);
             let got = if timeout == 0.0 {
                 held.lock(database, key, false, false).await?
             } else if timeout < 0.0 {
@@ -1032,7 +1044,7 @@ pub(crate) async fn run(held: &Held, database: &Database, call: Call) -> Result<
             if got { "1" } else { "0" }
         }
         Call::ReleaseNamed(name) => {
-            let key = named_key(&name);
+            let key = named_key(database, &name);
             match held.holds(key) {
                 None => "NULL",
                 Some(false) => "0",
@@ -1043,7 +1055,7 @@ pub(crate) async fn run(held: &Held, database: &Database, call: Call) -> Result<
             }
         }
         Call::IsFree(name) => {
-            if held.holds(named_key(&name)).is_some() { "0" } else { "1" }
+            if held.holds(named_key(database, &name)).is_some() { "0" } else { "1" }
         }
         Call::ReleaseAllNamed => {
             held.release_session(|key| key.0 == NAMED);
@@ -1350,6 +1362,38 @@ mod tests {
         ] {
             assert_eq!(shape(commented).as_deref(), Some("SELECT TRUE AS \"pg_try_advisory_lock\""), "{commented}");
         }
+    }
+
+    /// One name in two customers' databases is two locks, and the server's is
+    /// one whatever the case it is written in. All of them are named locks,
+    /// which `pg_locks` and `pg_advisory_unlock_all` leave alone.
+    #[test]
+    fn a_named_lock_is_its_databases_among_customers() {
+        let (a, b) = (named_key_in(Some(1), "nightly_billing"), named_key_in(Some(2), "nightly_billing"));
+        assert_ne!(a, b);
+        assert_eq!(a, named_key_in(Some(1), "Nightly_Billing"));
+        assert_eq!(named_key_in(None, "nightly_billing"), named_key_in(None, "NIGHTLY_BILLING"));
+        assert!([a, b, named_key_in(None, "x")].iter().all(|key| key.0 == NAMED));
+        let (one, two) = (Held::new(), Held::new());
+        assert!(one.take(a, false).is_ok());
+        assert_eq!(two.holds(b), None, "another customer sees it held");
+        assert!(two.take(b, false).is_ok(), "another customer waits for it");
+        assert!(two.take(a, false).is_err(), "its own database's sessions do");
+    }
+
+    /// Without a tenancy policy the server's named locks stay the server's,
+    /// as MySQL's are: two databases meet on a name.
+    #[tokio::test]
+    async fn a_named_lock_is_the_servers_without_customers() {
+        let one = crate::replication::test_support::in_memory_database().await;
+        let two = crate::replication::test_support::in_memory_database().await;
+        assert_ne!(one.id, two.id);
+        let (a, b) = (Held::new(), Held::new());
+        let get = || Call::Named { name: "named_lock_two_databases".to_string(), timeout: 0.0 };
+        assert_eq!(run(&a, &one, get()).await, Ok("1"));
+        assert_eq!(run(&b, &two, get()).await, Ok("0"));
+        assert_eq!(run(&a, &one, Call::ReleaseNamed("named_lock_two_databases".to_string())).await, Ok("1"));
+        assert_eq!(run(&b, &two, get()).await, Ok("1"));
     }
 
     #[tokio::test]

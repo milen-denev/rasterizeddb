@@ -79,12 +79,18 @@
 //!   until phase 2 (B2) signs maps.
 //! - **AuthFetch** is sent to the home shard only, for `role` in
 //!   `database`: what SCRAM-SHA-256 needs to verify a client's proof. Never a
-//!   password. `role_epoch` rises with every change to the role's
-//!   credentials or attributes, so a cache entry is replaced, never trusted
-//!   past it.
+//!   password. `role_epoch` is a digest of the role's credentials and
+//!   attributes: another after any change to them, and for a role of the same
+//!   name in a database made again. It is not a counter: compare it for
+//!   equality only, and replace a cache entry whose epoch differs.
 //! - **OpenSession** creates a virtual session: a full pgwire session on the
 //!   shard, already authenticated as `role` in `database`, with the client's
-//!   startup `params`. `session` is chosen by the gateway, unique per mux
+//!   startup `params`. Among those the gateway sends `rdb.login_epoch`, the
+//!   `role_epoch` the client's proof was checked against, as 16 hex digits.
+//!   The shard takes it out, and refuses the session with 28000 when the role
+//!   has another epoch now: the login was to a role since changed, or to an
+//!   earlier database of the name. A gateway that sends none is served
+//!   without that check. `session` is chosen by the gateway, unique per mux
 //!   connection. `pinned` is 1 for a per-user-shard session (G11): the shard
 //!   checks its own placement list names the role and refuses
 //!   (`Refused{Moved}`) otherwise. `backend_key` is what a CancelRequest

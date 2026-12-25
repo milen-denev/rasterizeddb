@@ -13,6 +13,251 @@ async fn one(db: &Arc<Database>, s: &mut super::owner_tests::Session, sql: &str)
     rows[0][0].clone().unwrap_or_else(|| "NULL".into())
 }
 
+/// A trigger that writes its own table fires itself without an end: the
+/// statement is refused as PostgreSQL refuses it, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_that_fires_itself_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE again (id bigserial PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "CREATE FUNCTION again_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO again (n) VALUES (NEW.n + 1); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER again_t AFTER INSERT ON again FOR EACH ROW EXECUTE FUNCTION again_f()").await;
+    let e = send(&db, &mut s, "INSERT INTO again (n) VALUES (1)").await.unwrap_err();
+    assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{e}");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM again").await, "0");
+}
+
+/// A cascade that does end runs to its end, the rows of every level kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_cascade_runs_to_its_end() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    // A level takes several times the stack in a build without optimization.
+    let levels = if cfg!(debug_assertions) { 30 } else { 200 };
+    for (table, timing) in [("down_b", "BEFORE"), ("down_a", "AFTER")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO {table} VALUES (NEW.id + 1, NEW.n - 1); END IF; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER {table}_t {timing} INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_f()")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, {levels})")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+        // One without an end is an answer, and the session goes on.
+        let e = send(&db, &mut s, &format!("INSERT INTO {table} VALUES (10000, 100000)")).await.unwrap_err();
+        assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{table}: {e}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+    }
+}
+
+/// `pg_notify` in a body takes any expression, and one NULL is empty text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_notifies_what_it_computes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "LISTEN jobs").await;
+    ok(&db, &mut s, "CREATE TABLE told (a int, t text)").await;
+    ok(&db, &mut s, "CREATE FUNCTION told_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_notify('jobs', NEW.a::text); PERFORM pg_notify('jobs', upper(NEW.t) || '-' || (NEW.a + 1)::text); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER told_t AFTER INSERT ON told FOR EACH ROW EXECUTE FUNCTION told_f()").await;
+    ok(&db, &mut s, "INSERT INTO told VALUES (7, 'x')").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', NULL::text)").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', 'a' || 'b')").await;
+    let heard = &mut s.state.listener.as_mut().expect("it listens").rx;
+    let mut notes = Vec::new();
+    while let Ok(note) = heard.try_recv() {
+        notes.push(note.payload);
+    }
+    assert_eq!(notes, ["7", "X-8", "", "ab"]);
+    let e = send(&db, &mut s, "SELECT pg_notify('jobs', nosuch::text)").await.unwrap_err();
+    assert!(e.contains("nosuch"), "{e}");
+}
+
+/// A statement refused inside a body keeps the code it was refused with,
+/// where its words do not tell one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_in_a_body_keeps_its_code() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let said = "the listen_notify feature is not enabled for this database".to_string();
+    s.state.statement_error = Some(said.clone());
+    s.state.statement_sqlstate = Some("0A000".to_string());
+    assert_eq!(super::trigger_exec::failed(&s.state, said.clone()), ("0A000".to_string(), said));
+    // Another message is not that statement's.
+    assert_eq!(super::trigger_exec::failed(&s.state, "something else".to_string()).0, "XX000");
+}
+
+/// A loop that never ends, and never waits, ends with its statement's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_without_an_end_stops_at_the_timeout() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "SET statement_timeout = 300").await;
+    for body in ["BEGIN LOOP NULL; END LOOP; END", "BEGIN WHILE true LOOP NULL; END LOOP; END"] {
+        let began = std::time::Instant::now();
+        let e = send(&db, &mut s, &format!("DO $$ {body} $$")).await.unwrap_err();
+        assert!(e.contains("57014"), "{body}: {e}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{body}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
+}
+
+/// What a client nests past any written statement is one error: of its text,
+/// by the look every front end takes at it first, and of a text it computes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_nested_too_deep_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let n = 20_000;
+    for sql in [
+        format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
+        format!("SELECT {}1", "- ".repeat(n)),
+        format!("SELECT {}1{}", "(SELECT ".repeat(n), ")".repeat(n)),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "BEGIN ".repeat(n), "END; ".repeat(n)),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "IF true THEN ".repeat(n), "END IF; ".repeat(n)),
+    ] {
+        let refused = crate::core::stack_limit::refuse_nesting(sql.as_bytes());
+        // A body is looked at where it is read, not in its `$$`.
+        if sql.starts_with("DO") {
+            assert!(refused.is_none());
+            let e = send(&db, &mut s, &sql).await.unwrap_err();
+            assert!(e.contains("54001"), "{e}");
+        } else {
+            assert_eq!(refused.map(|(code, _)| code), Some("54001"), "{}", &sql[..60]);
+        }
+    }
+    for sql in [
+        "SELECT 'a' ~ repeat('(', 100000)".to_string(),
+        "SELECT 'a' ~ (repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
+        "SELECT repeat('!', 100000)::tsquery".to_string(),
+        "SELECT to_tsquery('simple', repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
+    ] {
+        let e = send(&db, &mut s, &sql).await.unwrap_err();
+        assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{}: {e}", &sql[..60.min(sql.len())]);
+        assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
+    }
+}
+
+/// Statements as long as a client likes, of parts no limit counts, end with
+/// their time: the passes over the text ask, for nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_text_ends_with_its_statements_time() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+    use futures::FutureExt;
+    let long = format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(20_000));
+    let reading = |deadline| {
+        let long = &long;
+        std::panic::AssertUnwindSafe(STATEMENT_CANCEL.scope(
+            std::sync::Arc::new(StatementCancel::new(deadline)),
+            async move {
+                // More than any statement reads before it is asked.
+                (0..2_000).map(|_| crate::core::rql::join::find_keyword(long, "NOWHERE", 0).map_or(0, |_| 1)).sum::<usize>()
+            },
+        ))
+        .catch_unwind()
+    };
+    let ended = reading(Some(std::time::Instant::now())).await.unwrap_err();
+    let said = crate::core::stack_limit::said(&*ended).expect("a statement's error");
+    assert!(said.contains("statement timeout"), "{said}");
+    assert_eq!(reading(None).await.ok(), Some(0));
+}
+
+/// How `pass` ends for a statement that has read all it may freely: with the
+/// statement's error, or not at all. `cancelled`: whether it is to stop.
+fn ended(cancelled: bool, pass: &dyn Fn()) -> Option<String> {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, text_read};
+    let signal = std::sync::Arc::new(StatementCancel::new(None));
+    let result = STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+        text_read(257 << 20);
+        if cancelled {
+            signal.flag(CancelReason::UserRequest);
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass))
+    });
+    result.err().map(|e| crate::core::stack_limit::said(&*e).expect("a statement's error").to_string())
+}
+
+/// The passes that go over a text once for each of its parts count it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_over_a_long_text_hear_a_cancel() {
+    use crate::core::rql::{expr, more_syntax, reg_casts, subquery};
+    use crate::core::sql_scan as scan;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let group = format!("({})", "x".repeat(1100 << 10));
+    let list = |item: &str, n: usize| format!("SELECT {}", vec![item; n].join(","));
+    let casts = list("'1'::regclass", 1000);
+    let derived = list("(SELECT 1)", 1000);
+    let fields = format!("SELECT _pg_expandarray(a) AS k{}", ",(k).x".repeat(1000));
+    let branches = list("((SELECT 1) UNION SELECT 2)", 400);
+    let compared = format!("SELECT 1 FROM t JOIN u ON a=(SELECT x.y){}", " AND a=(SELECT x.y)".repeat(500));
+    let medians = format!("{},'{}'", list("median(a)", 100), "x".repeat(100_000));
+    let returning = format!("SELECT xmax,{}", " insert returning".repeat(600));
+    let collated = list("a COLLATE rdb_binary", 500);
+    let passes: &[(&str, &dyn Fn())] = &[
+        ("matching_close", &|| { let _ = scan::matching_close(&group, 0); }),
+        ("matching_paren_at", &|| { let _ = scan::matching_paren_at(group.as_bytes(), 0); }),
+        ("matching_paren", &|| { let _ = expr::matching_paren(&group, 0); }),
+        ("split_top_level", &|| drop(scan::split_top_level(&group, b','))),
+        ("reg_casts", &|| drop(reg_casts::rewrite(&casts, &|_| true, &|_| false))),
+        ("comma_derived_tables", &|| drop(subquery::comma_derived_tables(&derived))),
+        ("expand_array_calls", &|| drop(scan::expand_array_calls(&fields))),
+        ("nested_branch_parentheses", &|| drop(scan::nested_branch_parentheses(&branches))),
+        ("scalar_subqueries_in_join_conditions", &|| drop(scan::scalar_subqueries_in_join_conditions(&compared))),
+        ("more_syntax", &|| drop(more_syntax::rewrite(&medians))),
+        ("upsert_xmax", &|| drop(scan::upsert_xmax(&returning))),
+        ("explicit_collations", &|| drop(super::explicit_collations(&db, &collated))),
+    ];
+    for (name, pass) in passes {
+        let said = ended(true, *pass).unwrap_or_else(|| panic!("{name} read on"));
+        assert!(said.contains("cancel"), "{name}: {said}");
+    }
+}
+
+/// A rewrite that writes a part of the text many times is refused before it
+/// takes the memory, and an ordinary one is not.
+#[test]
+fn a_text_that_grows_too_long_is_refused() {
+    use crate::core::rql::more_syntax::rewrite;
+    use crate::core::sql_scan as scan;
+    let long = format!("'{}'", "x".repeat(100_000));
+    let of = |item: &str, n: usize| vec![item; n].join(",");
+    let nested = |inner: &str, around: &str, n: usize| format!("SELECT {}{inner}{}", "(".repeat(n), format!("{around})").repeat(n));
+
+    let symmetric = nested(&long, " BETWEEN SYMMETRIC true AND true", 30);
+    let overlaps = format!("SELECT ((({long}, b) OVERLAPS (c, d), b) OVERLAPS (c, d))");
+    let patterns = format!("'{{{}}}'", of("a", 1000));
+    let like = format!("SELECT {long} LIKE ANY ({patterns})");
+    let like_twice = format!("SELECT (('{}' LIKE ANY ({patterns})) LIKE ANY ({patterns}))", "x".repeat(100));
+    let columns = of("a", 1000);
+    let rows = format!("UPDATE t SET ({columns}) = (SELECT {} FROM t WHERE x = {long})", of("1", 1000));
+    let mixed = format!("UPDATE t SET ({columns}) = (SELECT count(*),{} FROM t WHERE x = {long})", of("1", 999));
+    let windows = format!("SELECT {} FROM t WINDOW w AS (ORDER BY {long})", of("sum(a) OVER w", 1000));
+    let chained: Vec<String> = (1..1000).map(|n| format!("w{n} AS (w0)")).collect();
+    let chained = format!("SELECT sum(a) OVER w1 FROM t WINDOW w0 AS (ORDER BY {long}), {}", chained.join(", "));
+    let percentiles = format!("SELECT percentile_cont(ARRAY[{}]) WITHIN GROUP (ORDER BY {long}) FROM t", of("0.1", 1000));
+    let refused: &[(&str, &dyn Fn())] = &[
+        ("symmetric", &|| drop(rewrite(&symmetric))),
+        ("overlaps", &|| drop(scan::text_operators(&overlaps))),
+        ("like", &|| drop(scan::like_quantified_arrays(&like))),
+        ("like twice", &|| drop(scan::like_quantified_arrays(&like_twice))),
+        ("rows", &|| drop(scan::row_assignments(&rows))),
+        ("mixed", &|| drop(scan::row_assignments(&mixed))),
+        ("windows", &|| drop(scan::named_windows(&windows))),
+        ("chained windows", &|| drop(scan::named_windows(&chained))),
+        ("percentiles", &|| drop(rewrite(&percentiles))),
+    ];
+    for (name, pass) in refused {
+        let said = ended(false, *pass).unwrap_or_else(|| panic!("{name} was not refused"));
+        assert_eq!(super::sqlstate_for(&said), "54000", "{name}: {said}");
+    }
+
+    let (long, few) = (format!("'{}'", "x".repeat(1000)), of("a", 20));
+    let rank = |n: usize| format!("SELECT rank({}) WITHIN GROUP (ORDER BY {}) FROM t", of("1", n), of("a", n));
+    assert!(rewrite(&nested(&long, " BETWEEN SYMMETRIC true AND true", 5)).is_some_and(|t| !t.contains("SYMMETRIC")));
+    assert!(scan::text_operators(&format!("SELECT ({long}, b) OVERLAPS (c, d)")).is_some());
+    assert!(matches!(scan::like_quantified_arrays(&format!("SELECT {long} LIKE ANY ('{{{few}}}')")), std::borrow::Cow::Owned(_)));
+    assert!(matches!(scan::row_assignments(&format!("UPDATE t SET ({few}) = (SELECT {few} FROM t WHERE x = {long})")), Ok(Some(_))));
+    assert!(rewrite(&rank(100)).is_some());
+    // PostgreSQL's most arguments of a call.
+    assert!(rewrite(&rank(101)).is_none());
+}
+
 /// Sessions adding to one row each add to what the last one stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_increments_all_count() {

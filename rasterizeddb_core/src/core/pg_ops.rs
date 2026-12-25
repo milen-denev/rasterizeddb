@@ -477,6 +477,7 @@ pub fn json_contains(outer: &serde_json::Value, inner: &serde_json::Value) -> bo
 }
 
 fn json_nested_contains(outer: &serde_json::Value, inner: &serde_json::Value) -> bool {
+    crate::core::stack_limit::must();
     use serde_json::Value;
     let container = |v: &Value| v.is_object() || v.is_array();
     match (outer, inner) {

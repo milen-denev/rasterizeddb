@@ -131,9 +131,13 @@ pub async fn template(
     match link.call(core, &req).await {
         Ok(Response::Template { schema_epoch, template }) => {
             core.shared.note_schema_epoch(schema_epoch);
-            let e = TemplateEntry { template: template.clone(), schema_epoch };
-            core.shared.templates.put(database, parse, text, e.clone());
-            core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, e);
+            // The caches count entries, not bytes: a very long text, seldom
+            // the same twice, is not kept.
+            if text.len() <= crate::pg::COUNTED {
+                let e = TemplateEntry { template: template.clone(), schema_epoch };
+                core.shared.templates.put(database, parse, text, e.clone());
+                core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, e);
+            }
             Ok(template)
         }
         Ok(Response::Refused(r)) => {

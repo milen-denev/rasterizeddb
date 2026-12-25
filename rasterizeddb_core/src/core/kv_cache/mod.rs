@@ -34,6 +34,11 @@
 //! still stored, into an otherwise emptied shard. The split never refuses
 //! what the store as a whole has room for.
 //!
+//! The bound is each numbered store's (`SELECT 0` to `15`) own. Under a
+//! tenancy policy it is the database's: the sixteen count together, and
+//! writes that grow a store are refused with `OOM` while the server is near
+//! its memory limit (`--memory-limit`).
+//!
 //! # Lifetimes
 //!
 //! An expiry is an absolute millisecond timestamp on the key. A read treats an
@@ -309,6 +314,10 @@ impl ServerStats {
 
 pub struct Inner {
     dbs: [OnceLock<Arc<KvCache>>; DATABASES],
+    /// What the numbered stores hold together, where they share one bound
+    /// (see `store::Held`): each of the sixteen had the whole `maxmemory`,
+    /// so a customer could hold sixteen times what the operator allowed.
+    held: Option<Arc<[AtomicUsize]>>,
     location: Option<PathBuf>,
     pub pubsub: pubsub::PubSub,
     pub stats: ServerStats,
@@ -350,8 +359,15 @@ static ALL: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
 impl KvCacheHandle {
     pub fn new(location: Option<&str>) -> Self {
+        Self::build(location, crate::core::policy_hooks::installed())
+    }
+
+    /// [`KvCacheHandle::new`] whose numbered stores share one bound
+    /// (`shared`) or have the whole of it each.
+    fn build(location: Option<&str>, shared: bool) -> Self {
         let inner = Arc::new(Inner {
             dbs: std::array::from_fn(|_| OnceLock::new()),
+            held: shared.then(store::stripes),
             location: location.map(PathBuf::from),
             pubsub: pubsub::PubSub::default(),
             stats: ServerStats::default(),
@@ -392,7 +408,12 @@ impl KvCacheHandle {
 
     /// Database `db`, building it if this is its first use.
     pub fn db(&self, db: usize) -> &Arc<KvCache> {
-        let store = self.inner.dbs[db].get_or_init(|| Arc::new(KvCache::new(db)));
+        let store = self.inner.dbs[db].get_or_init(|| {
+            Arc::new(match &self.inner.held {
+                Some(held) => KvCache::sharing(db, held.clone()),
+                None => KvCache::new(db),
+            })
+        });
         self.start_sweeper();
         store
     }

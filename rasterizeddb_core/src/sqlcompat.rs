@@ -427,6 +427,50 @@ pub(crate) fn next_connection_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The columns telling one row of `table` from every other: its primary key,
+/// else a unique key whose columns hold no NULL.
+pub(crate) fn key_columns(database: &crate::core::database::Database, table: &str) -> Option<Vec<String>> {
+    use crate::core::rql::{collation, nullable, unique_key};
+    let view = database.schema_view(&fit_name(table.to_lowercase()))?;
+    let schema = view.schema();
+    let key = crate::core::row::identifying_key::identifying_key(schema)?;
+    let primary = unique_key::primary_key_of(schema).is_some();
+    let mut out: Vec<String> = Vec::new();
+    for name in key.names() {
+        // The key of a case-insensitive column is kept on its companion.
+        let name = collation::companion_of(name).map_or(name, |(base, _)| base);
+        if nullable::is_hidden(name) || (!primary && nullable::is_nullable(name, &schema.fields)) {
+            return None;
+        }
+        if !out.iter().any(|o| o == name) {
+            out.push(name.to_string());
+        }
+    }
+    Some(out)
+}
+
+/// Those columns before an IN: `id`, `(a, b)`.
+pub(crate) fn key_operand(keys: &[String]) -> String {
+    match keys {
+        [key] => ident_sql(key),
+        keys => format!("({})", keys.iter().map(|k| ident_sql(k)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// `label.a, label.b`: the same columns of the relation called `label`.
+pub(crate) fn key_items(label: &str, keys: &[String]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(keys.len() * 4);
+    for (k, key) in keys.iter().enumerate() {
+        if k > 0 {
+            out.push(Token::op(","));
+        }
+        out.push(Token::new(Tok::Quoted(label.to_string())));
+        out.push(Token::op("."));
+        out.push(Token::new(Tok::Quoted(key.clone())));
+    }
+    out
+}
+
 pub(crate) fn kw(tokens: &[Token], i: usize, word: &str) -> bool {
     tokens.get(i).is_some_and(|t| t.is_word(word))
 }

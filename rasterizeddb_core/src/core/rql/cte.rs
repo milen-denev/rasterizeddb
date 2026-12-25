@@ -88,6 +88,36 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The first word of `text`, past parentheses and comments.
+fn opening_word(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(inner) = text.strip_prefix('(') {
+        text = crate::core::sql_scan::after_leading_comments(inner);
+    }
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// PostgreSQL's 42601 for a part of a `WITH`, or the statement after it,
+/// that is neither a query nor a change of rows.
+fn refuse_other_statements(text: &str) -> Result<(), String> {
+    const ALLOWED: [&str; 8] = ["SELECT", "VALUES", "TABLE", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"];
+    let word = opening_word(text);
+    if ALLOWED.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return Ok(());
+    }
+    if word.is_empty() {
+        let next = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()).chars().next();
+        return Err(match next {
+            Some(c) => format!("syntax error at or near \"{c}\""),
+            None => "syntax error at end of input".to_string(),
+        });
+    }
+    Err(format!("syntax error at or near \"{word}\""))
+}
+
 /// Splits `WITH a AS (…), b AS (…) <rest>` into its definitions and the rest.
 ///
 /// `Ok(None)` when the statement has no `WITH` at all. `Err` when it has one
@@ -112,10 +142,27 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
 
     loop {
         // `name [(cols)] AS ( body )`
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .ok_or_else(|| "a WITH clause names no query".to_string())?;
-        let name = rest[..name_end].trim().trim_matches('"').to_string();
+        let quoted = rest.starts_with('"');
+        let name_end = if quoted {
+            crate::core::sql_scan::quoted_end(rest.as_bytes(), 0, b'"')
+        } else {
+            rest.find(|c: char| c.is_whitespace() || c == '(')
+                .ok_or_else(|| "a WITH clause names no query".to_string())?
+        };
+        let written = &rest[..name_end];
+        let name = if quoted {
+            // The quote closes, and none stands inside the name.
+            let inner = written[1..].strip_suffix('"').unwrap_or("");
+            if inner.contains('"') {
+                return Err(format!("syntax error at or near \"{}\"", inner.replace('"', "")));
+            }
+            inner.to_string()
+        } else {
+            if !written.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                return Err(format!("syntax error at or near \"{}\"", written.replace('"', "")));
+            }
+            written.to_string()
+        };
         if name.is_empty() {
             return Err("a WITH clause names no query".to_string());
         }
@@ -150,6 +197,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if body.is_empty() {
             return Err(format!("the WITH clause '{}' has an empty body", name));
         }
+        refuse_other_statements(&body)?;
         // `WITH m(o, n) AS (VALUES ('x', 'y'))`: the SELECT it means, its
         // columns `column1`… until the column list renames them. Every
         // reader of a body takes a query; a bare `VALUES` was run as a
@@ -168,6 +216,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if let Some(next) = after_body.strip_prefix(',') {
             rest = next.trim_start();
             continue;
+        }
+        // A `CREATE TABLE … AS` whose own `WITH` was moved to the front
+        // (`hoist_insert_with`) stands here too. Nothing at all is reported
+        // by who runs the statement.
+        if !after_body.trim().is_empty() && crate::core::rql::ctas::parse(after_body).is_none() {
+            refuse_other_statements(after_body)?;
         }
         return Ok(Some((defs, after_body.to_string())));
     }
@@ -1229,6 +1283,9 @@ tokio::task_local! {
 
 /// Runs `create`, a `CREATE TABLE` of a temporary this module named.
 async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
+    if let Some(name) = create.strip_prefix("CREATE TABLE ").and_then(|rest| rest.split([' ', '(']).next()) {
+        crate::core::cancel::note_temporary(database, name);
+    }
     CREATING_TEMPORARY
         .scope((), crate::core::rql::executor::run_statement(create, database, tx))
         .await
@@ -1901,11 +1958,16 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
+    // A name that is no plain word keeps the quotes it was written in.
+    let spelled = |name: &str| {
+        let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        if plain { name.to_string() } else { format!("\"{name}\"") }
+    };
     let clauses: Vec<String> = defs
         .iter()
         .map(|def| match &def.columns {
-            Some(columns) => format!("{} ({}) AS ({})", def.name, columns.join(", "), def.body),
-            None => format!("{} AS ({})", def.name, def.body),
+            Some(columns) => format!("{} ({}) AS ({})", spelled(&def.name), columns.join(", "), def.body),
+            None => format!("{} AS ({})", spelled(&def.name), def.body),
         })
         .collect();
     let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
@@ -3046,6 +3108,8 @@ async fn materialize_query_inner(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table may hold derived tables of its own, to any depth. Those
     // are materialised first, so the query that runs here reads relations
     // only. Without this the inner query reached the scan with `FROM (SELECT`
@@ -3286,6 +3350,8 @@ async fn build_table_as(
         .zip(columns.iter())
         .map(|(name, column)| format!("{} {}", quote_ident(name), column.sql_type))
         .collect();
+    // From here a failure has a table to drop.
+    let _unbroken = crate::core::cancel::unbroken();
     crate::core::rql::executor::run_statement(
         &format!("CREATE TABLE {} ({})", statement.name, definitions.join(", ")),
         database,
@@ -3340,8 +3406,9 @@ pub async fn drop_temps(
     for temp in temps {
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::DropTemps, tx, database);
         let sql = format!("DROP TABLE {}", temp);
-        if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, tx).await {
-            log::warn!("could not drop the temporary table {}: {}", temp, e);
+        match crate::core::rql::executor::run_statement(&sql, database, tx).await {
+            Ok(()) => crate::core::cancel::temporary_dropped(temp),
+            Err(e) => log::warn!("could not drop the temporary table {}: {}", temp, e),
         }
     }
 }
@@ -3349,6 +3416,31 @@ pub async fn drop_temps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A statement that ends without dropping its temporary tables, as one
+    /// that unwinds does, leaves none behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_unwinds_leaves_no_temporary_table() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let statement = std::sync::Arc::new(StatementCancel::new(None));
+        let temps = STATEMENT_CANCEL
+            .scope(statement, async {
+                let sql = "WITH a AS (SELECT 1 AS x) SELECT a.x, b.x FROM a JOIN a b ON a.x = b.x";
+                let tx = crate::core::mvcc::transaction::FROZEN_TX;
+                let made = Box::pin(materialize(sql, &db, tx)).await.unwrap().expect("a CTE");
+                assert!(!made.temps.is_empty() && made.temps.iter().all(|t| db.has_table(t)), "{:?}", made.temps);
+                made.temps
+            })
+            .await;
+        for _ in 0..200 {
+            if !temps.iter().any(|t| db.has_table(t)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{temps:?} were left");
+    }
 
     /// An alias without `AS` names the item; an expression's last keyword
     /// or operand does not.

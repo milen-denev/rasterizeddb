@@ -287,7 +287,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return refuse_message(&mut state.error_in_batch, stream, sqlstate_for(&e), &e).await;
         }
     }
     let mut out = Vec::<u8>::new();
@@ -296,7 +296,7 @@ where
         let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
         let ended = super::view_statements::run_internal(database, state, end).await?;
         if result.is_ok() && let Err(e) = ended {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+            return refuse_message(&mut state.error_in_batch, stream, sqlstate_for(&e), &e).await;
         }
     }
     match result {
@@ -308,7 +308,7 @@ where
             if state.transaction.is_some() {
                 fail_statement(state, stream, &code, &message).await
             } else {
-                send_error_response(stream, &code, &message).await
+                refuse_message(&mut state.error_in_batch, stream, &code, &message).await
             }
         }
     }

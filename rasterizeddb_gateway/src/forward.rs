@@ -65,6 +65,16 @@
 //! hold's `busy`: they are long-lived (a consumer, a pub/sub subscriber),
 //! and counting them would keep a hold from ever reaching zero.
 //!
+//! # Connections that may not have logged in
+//!
+//! The shard counts the connections that have not logged in by the address
+//! they come from, and all of a forward's come from the gateway. What is
+//! logged in only the shard knows, so the gateway counts the connections
+//! younger than the time the shard gives a login ([`NEW_FOR`]): one client
+//! address has at most 256 of them over all forwards (fewer with a smaller
+//! `max_logins_per_address`; none are counted when that is 0), and one
+//! forward at most [`NEW_ON_A_PORT`]. The next is closed.
+//!
 //! # The firewall
 //!
 //! A forward's `label` names the deployment's database: with the
@@ -90,6 +100,77 @@ pub const LISTEN_RANGE: std::ops::RangeInclusive<u16> = 20_000..=39_999;
 /// How long each TLS handshake of a `terminate` forward may take: the
 /// client's, and the dial and handshake to the shard.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a forwarded connection counts as new: what a shard gives one to
+/// log in where customers share it.
+const NEW_FOR: Duration = Duration::from_secs(10);
+/// New connections of one client address, and on one forward.
+const NEW_OF_AN_ADDRESS: usize = 256;
+const NEW_ON_A_PORT: usize = 1024;
+
+/// The new connections, by address and by forward.
+#[derive(Default)]
+struct News {
+    by_address: HashMap<std::net::IpAddr, usize>,
+    by_port: HashMap<u16, usize>,
+}
+
+fn news() -> std::sync::MutexGuard<'static, News> {
+    static NEWS: OnceLock<Mutex<News>> = OnceLock::new();
+    NEWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One new connection's place among them, given back when dropped.
+struct New(Option<(std::net::IpAddr, u16)>);
+
+impl New {
+    /// `None` when `ip` or `port` has as many as it may; `each` is the
+    /// configured number for an address, 0 for no counting.
+    fn enter(ip: std::net::IpAddr, port: u16, each: usize) -> Option<New> {
+        if each == 0 {
+            return Some(New(None));
+        }
+        let ip = crate::state::Logins::counted(ip);
+        let mut all = news();
+        let of_address = all.by_address.get(&ip).copied().unwrap_or(0);
+        let on_port = all.by_port.get(&port).copied().unwrap_or(0);
+        if of_address >= each.min(NEW_OF_AN_ADDRESS) || on_port >= NEW_ON_A_PORT {
+            return None;
+        }
+        all.by_address.insert(ip, of_address + 1);
+        all.by_port.insert(port, on_port + 1);
+        Some(New(Some((ip, port))))
+    }
+
+    /// Runs `relay`, which has reached the shard, to its end; the connection
+    /// is new for the first `new_for` of it.
+    async fn during<T>(self, new_for: Duration, relay: impl std::future::Future<Output = T>) -> T {
+        tokio::pin!(relay);
+        if let Ok(done) = tokio::time::timeout(new_for, relay.as_mut()).await {
+            return done;
+        }
+        drop(self);
+        relay.await
+    }
+}
+
+impl Drop for New {
+    fn drop(&mut self) {
+        fn less<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: K) {
+            if let Some(n) = map.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&key);
+                }
+            }
+        }
+        if let Some((ip, port)) = self.0 {
+            let mut all = news();
+            less(&mut all.by_address, ip);
+            less(&mut all.by_port, port);
+        }
+    }
+}
 
 /// The store's table. An older store's has no `tls` column: [`migrate`].
 pub const TABLE: &str = "CREATE TABLE IF NOT EXISTS gateway_forwards (port BIGINT PRIMARY KEY, target TEXT NOT NULL, label TEXT NOT NULL, updated_at BIGINT NOT NULL, tls TEXT NOT NULL DEFAULT 'passthrough')";
@@ -387,14 +468,19 @@ pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: Strin
                 }
                 (label, rx)
             };
+            let Some(new) = New::enter(from.ip(), port, shared.cfg.max_logins_per_address) else {
+                log::debug!("forward {port}: closed a connection from {from}: too many new ones");
+                drop(client);
+                continue;
+            };
             let t = t2.clone();
             let term = term.clone();
             let shared = shared.clone();
             tokio::spawn(async move {
                 let relay = async {
                     match &term {
-                        None => passthrough(&shared, port, from, client, &t).await,
-                        Some(term) => terminated(&shared, port, from, client, &t, term).await,
+                        None => passthrough(&shared, port, from, client, &t, new).await,
+                        Some(term) => terminated(&shared, port, from, client, &t, term, new).await,
                     }
                 };
                 // From accept on, handshakes included: a rule change that
@@ -416,19 +502,19 @@ pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: Strin
 }
 
 /// One `passthrough` connection: the client's bytes to the shard and back.
-async fn passthrough(shared: &Shared, port: u16, from: std::net::SocketAddr, mut client: tokio::net::TcpStream, target: &str) {
+async fn passthrough(shared: &Shared, port: u16, from: std::net::SocketAddr, mut client: tokio::net::TcpStream, target: &str, new: New) {
     match dial(shared, port, from, target).await {
         Ok(mut shard) => {
             let _ = client.set_nodelay(true);
             let _ = shard.set_nodelay(true);
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut shard).await;
+            let _ = new.during(NEW_FOR, tokio::io::copy_bidirectional(&mut client, &mut shard)).await;
         }
         Err(e) => log::warn!("forward {port} from {from}: {target}: {e}"),
     }
 }
 
 #[cfg(not(feature = "tls"))]
-async fn terminated(_shared: &Shared, _port: u16, _from: std::net::SocketAddr, _client: tokio::net::TcpStream, _target: &str, term: &Terminator) {
+async fn terminated(_shared: &Shared, _port: u16, _from: std::net::SocketAddr, _client: tokio::net::TcpStream, _target: &str, term: &Terminator, _new: New) {
     match *term {}
 }
 
@@ -436,7 +522,7 @@ async fn terminated(_shared: &Shared, _port: u16, _from: std::net::SocketAddr, _
 /// (verified), then plaintext between the two. Anything short of both
 /// sessions ends it with nothing relayed.
 #[cfg(feature = "tls")]
-async fn terminated(shared: &Shared, port: u16, from: std::net::SocketAddr, client: tokio::net::TcpStream, target: &str, term: &Terminator) {
+async fn terminated(shared: &Shared, port: u16, from: std::net::SocketAddr, client: tokio::net::TcpStream, target: &str, term: &Terminator, new: New) {
     use tokio::io::AsyncWriteExt;
     let _ = client.set_nodelay(true);
     // The client's side first: a scanner that speaks no TLS costs the
@@ -466,7 +552,7 @@ async fn terminated(shared: &Shared, port: u16, from: std::net::SocketAddr, clie
             return;
         }
     };
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut shard).await;
+    let _ = new.during(NEW_FOR, tokio::io::copy_bidirectional(&mut client, &mut shard)).await;
 }
 
 /// Until a rule change no longer admits `ip` to the forward's database
@@ -554,6 +640,37 @@ pub async fn restore(store: &rasterizeddb_client::Client, shared: &Arc<Shared>) 
         if let Err(e) = start(shared, port, target.clone(), label, tls).await {
             log::warn!("forward {port} → {target} ({}) not opened: {e}", tls.as_str());
         }
+    }
+}
+
+#[cfg(test)]
+mod new_tests {
+    use super::*;
+
+    /// One client's silent sockets are its own and its forward's to fill,
+    /// not every customer's.
+    #[tokio::test]
+    async fn new_connections_are_bounded_by_address_and_by_forward() {
+        let ip = |n: u32| std::net::IpAddr::from(std::net::Ipv4Addr::from(0xCB00_7100 + n));
+        let one: Vec<New> = (0..2).map(|_| New::enter(ip(1), 1, 2).unwrap()).collect();
+        assert!(New::enter(ip(1), 2, 2).is_none(), "an address's, over every forward");
+        assert!(New::enter(ip(2), 1, 2).is_some(), "another's are its own");
+        assert!(New::enter(ip(1), 1, 0).is_some(), "0: not counted");
+        drop(one);
+        let port: Vec<New> = (0..NEW_ON_A_PORT as u32).map(|i| New::enter(ip(10 + i / 200), 3, 1000).unwrap()).collect();
+        assert!(New::enter(ip(9), 3, 1000).is_none(), "one forward's");
+        assert!(New::enter(ip(9), 4, 1000).is_some(), "and no other's");
+        drop(port);
+        // A connection that lives past a login's time is not new.
+        let new_for = Duration::from_millis(200);
+        let relay = New::enter(ip(7), 5, 1).unwrap().during(new_for, tokio::time::sleep(new_for * 5));
+        let later = async {
+            assert!(New::enter(ip(7), 5, 1).is_none());
+            tokio::time::sleep(new_for * 3).await;
+            assert!(New::enter(ip(7), 5, 1).is_some());
+        };
+        tokio::join!(relay, later);
+        assert!(!news().by_port.contains_key(&3), "nothing kept for nobody");
     }
 }
 

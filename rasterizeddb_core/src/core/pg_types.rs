@@ -1565,6 +1565,30 @@ pub fn range_bounds_key(db_type: &DbType, bytes: &[u8]) -> Option<(i128, i128, b
     Some((lower, upper, range.lower_inclusive, range.upper_inclusive))
 }
 
+/// What a range is ordered by, field after field, as PostgreSQL's
+/// `range_cmp` orders two: the empty one first (`false`), then by the lower
+/// bound, one that takes its value in before one that leaves it out, then by
+/// the upper bound, where it is the other way round. Two ranges are equal
+/// exactly when these are. `None` for bytes that are no range.
+pub fn range_sort_key(db_type: &DbType, bytes: &[u8]) -> Option<(bool, i128, bool, i128, bool)> {
+    let element = range_element(db_type)?;
+    let range = decode_range(db_type, bytes)?;
+    if range.empty {
+        return Some((false, i128::MIN, false, i128::MIN, false));
+    }
+    let bound = |b: &Option<Vec<u8>>, unbounded: i128| match b {
+        Some(b) => range_element_key(&element, b),
+        None => Some(unbounded),
+    };
+    Some((
+        true,
+        bound(&range.lower, i128::MIN)?,
+        !range.lower_inclusive,
+        bound(&range.upper, i128::MAX)?,
+        range.upper_inclusive,
+    ))
+}
+
 #[cfg(test)]
 mod interval_unit_tests {
     use super::parse_interval;
@@ -1607,5 +1631,34 @@ mod geometry_count_tests {
         assert_eq!(format_path(&one_point).as_deref(), Some("[(1,2)]"));
         one_point.pop();
         assert_eq!(format_path(&one_point), None, "a point cut short");
+    }
+}
+
+#[cfg(test)]
+mod range_order_tests {
+    use super::{parse_range, range_sort_key};
+    use crate::core::db_type::DbType;
+    use crate::core::processor::concurrent_processor::compare_bytes_as_type;
+    use std::cmp::Ordering;
+
+    /// The order PostgreSQL gives them, all distinct.
+    const ORDERED: [&str; 8] = ["empty", "(,2)", "[1,2)", "[1,2]", "[1,)", "(1,2)", "(1,2]", "[2,3)"];
+
+    #[test]
+    fn ranges_order_as_postgresql_orders_them() {
+        let bytes: Vec<Vec<u8>> = ORDERED.iter().map(|t| parse_range(&DbType::NUMRANGE, t).expect(t)).collect();
+        for (i, a) in bytes.iter().enumerate() {
+            for (j, b) in bytes.iter().enumerate() {
+                assert_eq!(compare_bytes_as_type(DbType::NUMRANGE, a, b), i.cmp(&j), "{} and {}", ORDERED[i], ORDERED[j]);
+            }
+        }
+        // Another scale is the same bound.
+        let scaled = parse_range(&DbType::NUMRANGE, "[1.0,2.00)").unwrap();
+        assert_eq!(compare_bytes_as_type(DbType::NUMRANGE, &scaled, &bytes[2]), Ordering::Equal);
+        // What is no range is equal to none, the empty one included.
+        for broken in [&[0u8; 0][..], &[2, 0, 0], &[0, 0, 0, 0, 9, 1]] {
+            assert_eq!(range_sort_key(&DbType::NUMRANGE, broken), None);
+            assert!(bytes.iter().all(|b| compare_bytes_as_type(DbType::NUMRANGE, broken, b) == Ordering::Less));
+        }
     }
 }

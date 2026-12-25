@@ -201,13 +201,13 @@ async fn reload_table_asserts_access_exclusive() {
 
 /// No table-lock wait may happen inside a reload's steps 2-4 (§7 step 1):
 /// one that would queue there panics (debug builds) instead of waiting,
-/// unbounded and uncancellable, with the old instance retired.
+/// unbounded and uncancellable, with the old instance retired. The reload
+/// answers the panic as its error, once a fresh instance is in the slot.
 ///
 /// Mutation: the debug assertion in `lock_table` removed (the request
 /// queues, the bounded wait times out, and nothing panics).
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[should_panic(expected = "inside a reload's steps")]
 async fn a_lock_wait_inside_a_reload_panics() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path()).await;
@@ -225,13 +225,15 @@ async fn a_lock_wait_inside_a_reload_panics() {
         db.lock_table("rl_steps", owner::ensure(), TableMode::AccessExclusive)
             .await
             .unwrap();
-        let _ = db
+        let out = db
             .reload_with("rl_steps", |_old| async {
                 let wait = db.lock_table("rl_other", owner::ensure(), TableMode::AccessShare);
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wait).await;
                 Ok(())
             })
             .await;
+        let e = out.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("panicked"), "{e:?}");
     })
     .await;
 }

@@ -15,9 +15,11 @@ use tokio::net::TcpStream;
 use crate::config::{AuthMode, UserRoutingMode};
 use crate::core::Core;
 use crate::hooks::Pin as UserPin;
+use crate::login_keys::{self, KeysFrom};
 use crate::pg::{self, MsgReader};
 use crate::scram;
 use crate::session::{Login, Session};
+use crate::state::{LoggingIn, Logins};
 
 /// Catches a panic in one session so it ends that session alone (R8).
 struct CatchUnwind<F>(Pin<Box<F>>);
@@ -34,20 +36,83 @@ impl<F: Future> Future for CatchUnwind<F> {
     }
 }
 
+/// What bounds a connection until it is logged in: its place among those
+/// that are not (`Logins`), and when it has to be done
+/// (`login_timeout_secs`, over everything from the accept on).
+struct Gate {
+    place: LoggingIn,
+    due: Option<tokio::time::Instant>,
+    /// Asks after the client's socket once TLS has the stream
+    /// (`session::ClientWatch`).
+    probe: Option<rastcp::peer::PeerProbe>,
+}
+
+/// A second handle on the client's socket, to ask whether it is still there.
+fn probe_of(stream: &TcpStream) -> Option<rastcp::peer::PeerProbe> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        rastcp::peer::PeerProbe::of(stream.as_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+impl Gate {
+    /// `io` with the client, while there is time for it, and until its place
+    /// is needed for another (`Logins`).
+    async fn within<T>(&self, io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let _silent = self.place.silent();
+        let timed = async {
+            match self.due {
+                None => io.await,
+                Some(due) => tokio::time::timeout_at(due, io)
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "not logged in within login_timeout_secs"))),
+            }
+        };
+        tokio::select! {
+            biased;
+            r = timed => r,
+            _ = self.place.ended() => Err(io::Error::new(io::ErrorKind::TimedOut, "its place was given to another login")),
+        }
+    }
+
+    /// The gateway's own work since `began`, a wait for a shard above all,
+    /// does not count as the client's time.
+    fn not_counting(&mut self, began: std::time::Instant) {
+        self.due = self.due.map(|due| due + began.elapsed());
+    }
+}
+
+/// Tells a client there is no room for it. Not waited for: one that does not
+/// read would hold the place it was refused.
+async fn too_many(mut stream: TcpStream) {
+    let mut out = Vec::new();
+    pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), pg::write_all(&mut stream, &out)).await;
+}
+
 /// Serves one accepted connection to its end.
 pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
     let shared = core.shared.clone();
-    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions {
+    let due = (!shared.cfg.login_timeout.is_zero()).then(|| tokio::time::Instant::now() + shared.cfg.login_timeout);
+    let Some(place) = Logins::enter(&shared, stream.peer_addr().ok().map(|a| a.ip())) else {
+        return too_many(stream).await;
+    };
+    // `max_sessions` counts who is logged in: connections that are not have
+    // a limit of their own, and cannot take the customers' places.
+    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.count().saturating_sub(1)) {
         shared.sessions.fetch_sub(1, Ordering::AcqRel);
-        let mut s = stream;
-        let mut out = Vec::new();
-        pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
-        let _ = pg::write_all(&mut s, &out).await;
-        return;
+        return too_many(stream).await;
     }
     core.counters.borrow_mut().sessions_opened += 1;
-    if let Err(e) = startup(core.clone(), stream, shutdown).await
+    let gate = Gate { place, due, probe: probe_of(&stream) };
+    if let Err(e) = startup(core.clone(), stream, shutdown, gate).await
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
         log::debug!("connection ended: {e}");
@@ -56,17 +121,17 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
     shared.sessions.fetch_sub(1, Ordering::AcqRel);
 }
 
-async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>) -> io::Result<()> {
+async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>, gate: Gate) -> io::Result<()> {
     let peer_addr = stream.peer_addr().ok();
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
     let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
-        let (code, rest) = reader.startup(&mut stream).await?;
+        let (code, rest) = gate.within(reader.startup(&mut stream)).await?;
         match code {
             pg::SSL_REQUEST => {
                 #[cfg(feature = "tls")]
                 if let Some(tls) = &core.shared.tls {
-                    pg::write_all(&mut stream, b"S").await?;
+                    gate.within(pg::write_all(&mut stream, b"S")).await?;
                     // Bytes sent before the handshake would be read as if
                     // they had come over TLS (CVE-2021-23214's shape).
                     if !reader.is_empty() {
@@ -76,25 +141,25 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
                     // used: one that straddled a renewal cannot tell which, and
                     // is ended for the client to connect again.
                     let (generation, end_point) = (tls.cert.generation(), tls.cert.end_point());
-                    let tls_stream = tls.acceptor.accept(stream).await?;
+                    let tls_stream = gate.within(tls.acceptor.accept(stream)).await?;
                     if tls.cert.generation() != generation {
                         return Err(pg::protocol("the server certificate was renewed during the handshake; connect again"));
                     }
                     let mut s = tls_stream;
-                    return after_tls(core, &mut s, Some(end_point), shutdown, peer, peer_addr).await;
+                    return after_tls(core, &mut s, Some(end_point), shutdown, peer, peer_addr, gate).await;
                 }
-                pg::write_all(&mut stream, b"N").await?;
+                gate.within(pg::write_all(&mut stream, b"N")).await?;
             }
-            pg::GSSENC_REQUEST => pg::write_all(&mut stream, b"N").await?,
+            pg::GSSENC_REQUEST => gate.within(pg::write_all(&mut stream, b"N")).await?,
             pg::CANCEL_REQUEST => {
                 cancel(&core, &rest).await;
                 return Ok(());
             }
-            pg::PROTOCOL_3 => return login(core, &mut stream, reader, rest, None, shutdown, peer, peer_addr).await,
+            pg::PROTOCOL_3 => return login(core, &mut stream, reader, rest, None, shutdown, peer, peer_addr, gate).await,
             other => {
                 let mut out = Vec::new();
                 pg::error(&mut out, "FATAL", "08P01", &format!("unsupported frontend protocol {}.{}", other >> 16, other & 0xFFFF));
-                pg::write_all(&mut stream, &out).await?;
+                gate.within(pg::write_all(&mut stream, &out)).await?;
                 return Ok(());
             }
         }
@@ -102,6 +167,7 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
 }
 
 #[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
 async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
     core: Rc<Core>,
     s: &mut S,
@@ -109,13 +175,14 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
     shutdown: tokio::sync::watch::Receiver<bool>,
     peer: String,
     peer_addr: Option<std::net::SocketAddr>,
+    gate: Gate,
 ) -> io::Result<()> {
     let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
-        let (code, rest) = reader.startup(s).await?;
+        let (code, rest) = gate.within(reader.startup(s)).await?;
         match code {
-            pg::PROTOCOL_3 => return login(core, s, reader, rest, cbind, shutdown, peer.clone(), peer_addr).await,
-            pg::GSSENC_REQUEST | pg::SSL_REQUEST => pg::write_all(s, b"N").await?,
+            pg::PROTOCOL_3 => return login(core, s, reader, rest, cbind, shutdown, peer.clone(), peer_addr, gate).await,
+            pg::GSSENC_REQUEST | pg::SSL_REQUEST => gate.within(pg::write_all(s, b"N")).await?,
             // Encrypted as the session is: libpq since PostgreSQL 17, tokio-postgres.
             pg::CANCEL_REQUEST => {
                 cancel(&core, &rest).await;
@@ -148,6 +215,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     shutdown: tokio::sync::watch::Receiver<bool>,
     peer: String,
     peer_addr: Option<std::net::SocketAddr>,
+    mut gate: Gate,
 ) -> io::Result<()> {
     let shared = core.shared.clone();
     let mut out = Vec::new();
@@ -162,49 +230,57 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         return pg::write_all(s, &out).await;
     };
     let database = get("database").unwrap_or_else(|| role.clone());
-    // The firewall, as soon as the database is named: before any password
-    // exchange or shard contact, worded the same whether or not it exists.
-    #[cfg(feature = "firewall")]
-    let firewall = {
-        let fw = crate::firewall::global();
-        let rx = fw.subscribe();
-        let ip = peer_addr.map(|a| a.ip());
-        if !fw.admit(&database, ip, "PostgreSQL") {
-            pg::error(&mut out, "FATAL", "28000", &crate::firewall::refusal(&database));
-            return pg::write_all(s, &out).await;
-        }
-        Some((rx, ip))
-    };
-    #[cfg(not(feature = "firewall"))]
-    let _ = peer_addr;
     if get("replication").is_some_and(|v| v != "false" && v != "0") {
         pg::error(&mut out, "FATAL", "0A000", "replication connections are not supported through the gateway");
         return pg::write_all(s, &out).await;
     }
-
-    // A login pinned to its shard (G11) proves itself against that shard's
-    // roles: its database may live nowhere else. The pin is acted on (a
-    // refusal included) only after the proof.
-    let keys_from = match shared.cfg.user_routing {
-        UserRoutingMode::Off => KeysFrom::Home,
-        _ => match shared.hooks.user_routing.pin(&database, &role) {
-            UserPin::Shard(id) | UserPin::Paused(id) => KeysFrom::Shard(id),
-            // A refused role's shard is not known here: its keys are looked
-            // for on every shard, so a right password hears the refusal and
-            // not "password authentication failed".
-            UserPin::Refuse(_) => KeysFrom::AnyShard,
-            UserPin::None => KeysFrom::Home,
-        },
-    };
+    // The first answer is the same for every name, so it goes out before
+    // any is looked up: its time says nothing about them.
     if shared.cfg.auth == AuthMode::Scram {
-        match authenticate(&core, s, &mut reader, &database, &role, cbind.as_ref(), keys_from).await? {
-            Ok(()) => {}
+        gate.within(offer_scram(s, cbind.is_some())).await?;
+    }
+    // What the login is proven against is read after this: a drop of the
+    // database from here on ends the session.
+    let since = shared.ended.now();
+    // The firewall. Only databases with a rule refuse anyone, so a refusal
+    // said here would tell a stranger that this one exists: under SCRAM the
+    // exchange goes on and ends as with a wrong password, whatever the
+    // client proves.
+    #[cfg(feature = "firewall")]
+    let (firewall, admitted) = {
+        let fw = crate::firewall::global();
+        let rx = fw.subscribe();
+        let ip = peer_addr.map(|a| a.ip());
+        let admitted = fw.admit(&database, ip, "PostgreSQL");
+        if !admitted && shared.cfg.auth != AuthMode::Scram {
+            pg::error(&mut out, "FATAL", "28000", &crate::firewall::refusal(&database));
+            return pg::write_all(s, &out).await;
+        }
+        (Some((rx, ip)), admitted)
+    };
+    #[cfg(not(feature = "firewall"))]
+    let admitted = {
+        let _ = peer_addr;
+        true
+    };
+
+    let mut epoch = None;
+    if shared.cfg.auth == AuthMode::Scram {
+        match authenticate(&core, s, &mut reader, &database, &role, cbind.as_ref(), admitted, &mut gate).await? {
+            Ok(proven) => epoch = shared.checks_identity().then_some(proven),
             Err(msg) => {
                 core.counters.borrow_mut().auth_failures += 1;
                 pg::error(&mut out, "FATAL", if msg.starts_with("08006") { "08006" } else { "28P01" }, &msg);
-                return pg::write_all(s, &out).await;
+                return gate.within(pg::write_all(s, &out)).await;
             }
         }
+    }
+    // Logged in: a session from here on, if there is still a place for one.
+    let probe = gate.probe.take();
+    drop(gate);
+    if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.count()) {
+        pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
+        return pg::write_all(s, &out).await;
     }
     pg::put(&mut out, b'R', &0i32.to_be_bytes());
 
@@ -300,9 +376,12 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
             #[cfg(feature = "firewall")]
             firewall,
             slot,
+            since,
+            epoch,
         },
     );
     session.client = client;
+    session.watch = crate::session::ClientWatch::new(probe);
     let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
     shared.cancels.remove((pid, secret));
     match result {
@@ -318,43 +397,10 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// SCRAM-SHA-256 against the role's keys. `Ok(Err(msg))` is a failed
-/// login, already counted by the caller; `Err` is the connection failing.
-async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
-    core: &Core,
-    s: &mut S,
-    reader: &mut MsgReader,
-    database: &str,
-    role: &str,
-    cbind: Option<&[u8; 32]>,
-    keys_from: KeysFrom,
-) -> io::Result<Result<(), String>> {
-    let shared = &core.shared;
-    let keys = match shared.auth.get(database, role) {
-        Some(k) => k,
-        None => match fetch_keys(core, database, role, keys_from).await {
-            Ok(k) => {
-                shared.auth.put(database, role, k.clone());
-                k
-            }
-            Err(e) => return Ok(Err(format!("08006: the home shard cannot be reached to authenticate: {e}"))),
-        },
-    };
-    let verifier = if keys.found && keys.can_login {
-        scram::Verifier {
-            iterations: keys.iterations,
-            salt: keys.salt.clone(),
-            stored_key: keys.stored_key,
-            server_key: keys.server_key,
-            real: true,
-        }
-    } else {
-        scram::Verifier::fake(role, &shared.secret)
-    };
-
-    // AuthenticationSASL: the mechanisms, -PLUS first over TLS.
+/// AuthenticationSASL: the mechanisms, -PLUS first over TLS.
+async fn offer_scram<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, plus: bool) -> io::Result<()> {
     let mut body = 10i32.to_be_bytes().to_vec();
-    if cbind.is_some() {
+    if plus {
         body.extend_from_slice(scram::MECHANISM_PLUS.as_bytes());
         body.push(0);
     }
@@ -362,9 +408,49 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     body.extend_from_slice(&[0, 0]);
     let mut out = Vec::new();
     pg::put(&mut out, b'R', &body);
-    pg::write_all(s, &out).await?;
+    pg::write_all(s, &out).await
+}
 
-    let (t, m) = reader.next(s).await?;
+/// SCRAM-SHA-256, offered already ([`offer_scram`]), against the role's
+/// keys: their `role_epoch`. `Ok(Err(msg))` is a failed login, already
+/// counted by the caller; `Err` is the connection failing. One that is not
+/// `admitted` (the firewall) goes the same way with the same keys, and fails
+/// whatever it proves.
+#[allow(clippy::too_many_arguments)]
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    core: &Core,
+    s: &mut S,
+    reader: &mut MsgReader,
+    database: &str,
+    role: &str,
+    cbind: Option<&[u8; 32]>,
+    admitted: bool,
+    gate: &mut Gate,
+) -> io::Result<Result<u64, String>> {
+    let shared = &core.shared;
+    let began = std::time::Instant::now();
+    let from = KeysFrom::of(shared, &core.map(), database, role);
+    let keys = from.read(shared, ask(core, &from)).await;
+    gate.not_counting(began);
+    // Read before a failure is told too: closing on a message that was not
+    // read can cost the client the error.
+    let (t, m) = gate.within(reader.next(s)).await?;
+    let keys = match keys {
+        Ok(k) => k,
+        Err(e) => return Ok(Err(format!("08006: the home shard cannot be reached to authenticate: {e}"))),
+    };
+    let verifier = if keys.found && keys.can_login && !shared.cfg.hides_operator(database, role) {
+        scram::Verifier {
+            iterations: keys.iterations,
+            salt: keys.salt.clone(),
+            stored_key: keys.stored_key,
+            server_key: keys.server_key,
+            real: admitted,
+        }
+    } else {
+        scram::Verifier::fake(database, role, &shared.salt_secret)
+    };
+
     if t != b'p' {
         return Ok(Err("expected a SASLInitialResponse".into()));
     }
@@ -384,11 +470,11 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut body = 11i32.to_be_bytes().to_vec();
     body.extend_from_slice(server_first.as_bytes());
-    out.clear();
+    let mut out = Vec::new();
     pg::put(&mut out, b'R', &body);
-    pg::write_all(s, &out).await?;
+    gate.within(pg::write_all(s, &out)).await?;
 
-    let (t, m) = reader.next(s).await?;
+    let (t, m) = gate.within(reader.next(s)).await?;
     if t != b'p' {
         return Ok(Err("expected a SASLResponse".into()));
     }
@@ -401,8 +487,8 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
             body.extend_from_slice(server_final.as_bytes());
             out.clear();
             pg::put(&mut out, b'R', &body);
-            pg::write_all(s, &out).await?;
-            Ok(Ok(()))
+            gate.within(pg::write_all(s, &out)).await?;
+            Ok(Ok(keys.role_epoch))
         }
         Err(_) => {
             // A cached key may be stale: the next attempt fetches afresh.
@@ -412,42 +498,18 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Where a login's keys are read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeysFrom {
-    /// The home shard's roles.
-    Home,
-    /// The shard the login is pinned to.
-    Shard(u32),
-    /// The first shard, home first, that has the role (a refused pin).
-    AnyShard,
-}
-
-async fn fetch_keys(core: &Core, database: &str, role: &str, from: KeysFrom) -> Result<AuthKeys, String> {
-    let map = core.map();
-    let home = core.shared.home(&map);
-    match from {
-        KeysFrom::Home => fetch_keys_on(core, database, role, home).await,
-        KeysFrom::Shard(id) => fetch_keys_on(core, database, role, id).await,
-        KeysFrom::AnyShard => {
-            let mut order: Vec<u32> = map.shards().iter().map(|s| s.id).filter(|&id| id != home).collect();
-            order.insert(0, home);
-            let mut last = None;
-            for id in order {
-                match fetch_keys_on(core, database, role, id).await {
-                    Ok(k) if k.found => return Ok(k),
-                    other => last = Some(other),
-                }
-            }
-            last.unwrap_or_else(|| Err("the map has no shards".to_string()))
-        }
+/// What each of the shards `from` names answers.
+async fn ask(core: &Core, from: &KeysFrom) -> Vec<Result<AuthKeys, String>> {
+    let mut calls = Vec::with_capacity(from.shards.len());
+    for &id in &from.shards {
+        calls.push(fetch_keys_on(core, &from.ask, id));
     }
+    login_keys::all(calls).await
 }
 
-async fn fetch_keys_on(core: &Core, database: &str, role: &str, home: u32) -> Result<AuthKeys, String> {
-    let link = core.link(home)?;
-    let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
-    match link.call(core, &req).await {
+async fn fetch_keys_on(core: &Core, req: &[u8], shard: u32) -> Result<AuthKeys, String> {
+    let link = core.link(shard)?;
+    match link.call(core, req).await {
         Ok(Response::AuthKeys(k)) => Ok(k),
         Ok(Response::Refused(r)) => Err(format!("{} {}", r.sqlstate_str(), r.message)),
         Ok(other) => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
@@ -464,6 +526,7 @@ mod firewall_tests {
 
     use crate::config::{AuthMode, Config};
     use crate::firewall::{self, Rule};
+    use crate::scram;
 
     fn startup(user: &str, database: &str) -> Vec<u8> {
         let mut body = 196608i32.to_be_bytes().to_vec();
@@ -502,15 +565,20 @@ mod firewall_tests {
         (code, msg)
     }
 
-    /// A gateway core on loopback (its map's one shard unreachable), the
-    /// test run against its address.
     fn with_gateway<F: std::future::Future<Output = ()>>(auth: AuthMode, test: impl FnOnce(std::net::SocketAddr) -> F) {
+        let mut cfg = Config::default();
+        cfg.auth = auth;
+        with_gateway_of(cfg, |addr, _| test(addr));
+    }
+
+    /// A gateway core on loopback (its map's one shard unreachable), the
+    /// test run against its address and state.
+    fn with_gateway_of<F: std::future::Future<Output = ()>>(cfg: Config, test: impl FnOnce(std::net::SocketAddr, Arc<crate::state::Shared>) -> F) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
-            let mut cfg = Config::default();
-            cfg.auth = auth;
-            let core = std::rc::Rc::new(crate::core::Core::new(0, Arc::new(crate::probe_shared(cfg))));
+            let shared = Arc::new(crate::probe_shared(cfg));
+            let core = std::rc::Rc::new(crate::core::Core::new(0, shared.clone()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -519,7 +587,7 @@ mod firewall_tests {
                     tokio::task::spawn_local(super::handle(core.clone(), s, stop_rx.clone()));
                 }
             });
-            tokio::time::timeout(Duration::from_secs(20), test(addr)).await.expect("the test finished in time");
+            tokio::time::timeout(Duration::from_secs(20), test(addr, shared)).await.expect("the test finished in time");
         });
     }
 
@@ -527,39 +595,195 @@ mod firewall_tests {
         Rule::parse(mode, &cidrs.iter().map(|c| c.to_string()).collect::<Vec<_>>(), 0).unwrap()
     }
 
+    /// The keys of `password`, one iteration, as a shard would give them.
+    fn keys(password: &str) -> rasterizeddb_router::rshard::AuthKeys {
+        let salted = salted(password, &[9; 16]);
+        rasterizeddb_router::rshard::AuthKeys {
+            role_epoch: 5,
+            found: true,
+            can_login: true,
+            iterations: 1,
+            salt: vec![9; 16],
+            stored_key: scram::sha256(&scram::hmac(&salted, b"Client Key")),
+            server_key: scram::hmac(&salted, b"Server Key"),
+        }
+    }
+
+    fn salted(password: &str, salt: &[u8]) -> [u8; 32] {
+        let mut first = salt.to_vec();
+        first.extend_from_slice(&1u32.to_be_bytes());
+        scram::hmac(password.as_bytes(), &first)
+    }
+
+    fn put(t: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![t];
+        m.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// A login with `password`: what the server sent, message by message
+    /// (its random nonce taken out), and `None` when it logged in or the
+    /// error's fields.
+    async fn log_in(addr: std::net::SocketAddr, user: &str, database: &str, password: &str) -> (Vec<String>, Option<(String, String)>) {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(&startup(user, database)).await.unwrap();
+        let mut said = Vec::new();
+        loop {
+            let (t, b) = message(&mut c).await.expect("a reply");
+            let kind = i32::from_be_bytes(b.get(..4).and_then(|k| k.try_into().ok()).unwrap_or_default());
+            match (t, kind) {
+                (b'E', _) => {
+                    assert!(message(&mut c).await.is_none(), "the connection closes after the refusal");
+                    return (said, Some(fields(&b)));
+                }
+                (b'R', 0) => return (said, None),
+                (b'R', 10) => {
+                    said.push(String::from_utf8_lossy(&b[4..]).to_string());
+                    let first = b"n,,n=,r=abc";
+                    let mut body = b"SCRAM-SHA-256\0".to_vec();
+                    body.extend_from_slice(&(first.len() as i32).to_be_bytes());
+                    body.extend_from_slice(first);
+                    c.write_all(&put(b'p', &body)).await.unwrap();
+                }
+                (b'R', 11) => {
+                    let server_first = String::from_utf8_lossy(&b[4..]).to_string();
+                    let part = |k: &str| server_first.split(',').find_map(|p| p.strip_prefix(k)).unwrap().to_string();
+                    let (nonce, salt) = (part("r="), part("s="));
+                    said.push(server_first.replace(&nonce, "nonce"));
+                    let without = format!("c=biws,r={nonce}");
+                    let salted = salted(password, &scram::b64_decode(&salt).unwrap());
+                    let key = scram::hmac(&salted, b"Client Key");
+                    let sig = scram::hmac(&scram::sha256(&key), format!("n=,r=abc,{server_first},{without}").as_bytes());
+                    let proof: Vec<u8> = key.iter().zip(sig).map(|(a, b)| a ^ b).collect();
+                    c.write_all(&put(b'p', format!("{without},p={}", scram::b64_encode(&proof)).as_bytes())).await.unwrap();
+                }
+                other => said.push(format!("{other:?}")),
+            }
+        }
+    }
+
     #[test]
-    fn a_refused_pg_login_hears_28000_before_any_authentication() {
+    fn a_login_the_firewall_refuses_is_answered_as_a_wrong_password() {
         let fw = firewall::test_loaded();
         fw.set("fw_pg_refused", rule("allow", &["10.0.0.0/8"]));
         fw.set("fw_pg_empty", rule("allow", &[]));
         fw.set("fw_pg_denied", rule("deny", &["127.0.0.0/8"]));
         fw.set("fw_pg_v6_only", rule("deny", &["::/0"]));
-        with_gateway(AuthMode::Scram, |addr| async move {
-            for db in ["fw_pg_refused", "fw_pg_empty", "fw_pg_denied", "fw_pg_no_such_db_but_listed"] {
-                if db == "fw_pg_no_such_db_but_listed" {
-                    fw.set(db, rule("allow", &["192.0.2.1"]));
-                }
-                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-                c.write_all(&startup("alice", db)).await.unwrap();
-                let (t, b) = message(&mut c).await.expect("a reply");
-                assert_eq!(t, b'E', "{db}: refused with an error, not an authentication request ({})", t as char);
-                let (code, msg) = fields(&b);
-                assert_eq!(code, "28000", "{db}: {msg}");
-                assert_eq!(msg, format!("no access to database \"{db}\" from this address"));
-                assert!(message(&mut c).await.is_none(), "{db}: the connection closes after the refusal");
-                assert_eq!(fw.refused(db), 1, "{db}: counted");
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Scram;
+        with_gateway_of(cfg, |addr, shared| async move {
+            // Afresh for each login: a failed one forgets them.
+            let known = |db: &str| shared.auth.put(db, "alice", keys("right"));
+            known("fw_pg_open");
+            let wrong = log_in(addr, "alice", "fw_pg_open", "wrong").await;
+            assert_eq!(wrong.1.as_ref().unwrap().0, "28P01");
+            for db in ["fw_pg_refused", "fw_pg_empty", "fw_pg_denied"] {
+                known(db);
+                assert_eq!(log_in(addr, "alice", db, "right").await, wrong, "{db}: the right password, from an address its rule refuses");
+                assert_eq!(fw.refused(db), 1, "{db}: counted for its owner");
             }
-            // Open databases go on to authentication: the shard's keys are
-            // fetched (and, its one shard unreachable, that fails 08006),
-            // not refused here. An IPv6-only deny leaves IPv4 clients in.
+            // An IPv6-only deny leaves IPv4 clients in.
             for db in ["fw_pg_open", "fw_pg_v6_only"] {
-                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-                c.write_all(&startup("alice", db)).await.unwrap();
-                let (t, b) = message(&mut c).await.expect("a reply");
-                let (code, msg) = fields(&b);
-                assert!(t != b'E' || code != "28000", "{db} is not refused by the firewall: {code} {msg}");
+                known(db);
+                assert_eq!(log_in(addr, "alice", db, "right").await.1, None, "{db}");
                 assert_eq!(fw.refused(db), 0);
             }
+            // With the shard away nobody's login goes on, and none of them
+            // tells which database has a rule.
+            shared.auth.clear();
+            assert_eq!(log_in(addr, "alice", "fw_pg_refused", "right").await, log_in(addr, "alice", "fw_pg_open", "right").await);
+        });
+    }
+
+    #[test]
+    fn a_role_that_does_not_exist_is_answered_as_one_that_does() {
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Scram;
+        with_gateway_of(cfg, |addr, shared| async move {
+            let none = || rasterizeddb_router::rshard::AuthKeys { found: false, can_login: false, ..keys("x") };
+            let mut salts = Vec::new();
+            for db in ["salt_a", "salt_b"] {
+                let mut before = None;
+                for _ in 0..2 {
+                    shared.auth.put(db, "alice", none());
+                    let (said, error) = log_in(addr, "alice", db, "x").await;
+                    assert_eq!(error.unwrap().0, "28P01");
+                    assert!(said[1].ends_with(",i=4096"), "a real role's iterations: {}", said[1]);
+                    assert!(before.replace(said[1].clone()).is_none_or(|b| b == said[1]), "the same at each try");
+                }
+                salts.extend(before);
+            }
+            assert_ne!(salts[0], salts[1], "one role in two databases without it");
+        });
+    }
+
+    #[test]
+    fn the_first_answer_waits_for_no_shard_and_the_next_does_whatever_is_kept() {
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Scram;
+        with_gateway_of(cfg, |addr, shared| async move {
+            // A shard that accepts and says nothing.
+            let shard = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = rasterizeddb_router::ShardInfo { id: 0, addr: shard.local_addr().unwrap().to_string(), standbys: vec![] };
+            shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+            shared.auth.put("kept_db", "alice", keys("right"));
+            let first = b"n,,n=,r=abc";
+            let mut initial = b"SCRAM-SHA-256\0".to_vec();
+            initial.extend_from_slice(&(first.len() as i32).to_be_bytes());
+            initial.extend_from_slice(first);
+            let mut open = Vec::new();
+            for db in ["kept_db", "made_up"] {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(&startup("alice", db)).await.unwrap();
+                let (t, b) = tokio::time::timeout(Duration::from_secs(5), message(&mut c)).await.expect("said before the shard is asked").unwrap();
+                assert_eq!((t, &b[..4]), (b'R', &[0, 0, 0, 10][..]), "{db}");
+                c.write_all(&put(b'p', &initial)).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(200), c.read_u8()).await.is_err(), "{db}: the salt waits for the shard");
+                open.push(c);
+            }
+        });
+    }
+
+    #[test]
+    fn a_connection_that_does_not_log_in_ends_and_one_that_did_stays() {
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Scram;
+        cfg.login_timeout = Duration::from_millis(1500);
+        cfg.max_logins_per_address = 2;
+        with_gateway_of(cfg, |addr, shared| async move {
+            // Silent, and stopped in the middle of the exchange.
+            let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+            shared.auth.put("login_db", "alice", keys("right"));
+            let mut half = tokio::net::TcpStream::connect(addr).await.unwrap();
+            half.write_all(&startup("alice", "login_db")).await.unwrap();
+            assert_eq!(message(&mut half).await.unwrap().0, b'R');
+            // A third of the address finds no place.
+            let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (t, b) = message(&mut third).await.expect("told why");
+            assert_eq!((t, fields(&b).0.as_str()), (b'E', "53300"));
+            assert!(message(&mut silent).await.is_none() && message(&mut half).await.is_none(), "both ended");
+            while shared.logins.count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        // Logged in: as quiet as it likes, for longer than the login may take.
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Trust;
+        cfg.login_timeout = Duration::from_millis(200);
+        with_gateway_of(cfg, |addr, shared| async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(&startup("alice", "login_db")).await.unwrap();
+            while message(&mut c).await.expect("the login's replies").0 != b'Z' {}
+            assert_eq!(shared.logins.count(), 0, "its place is free again");
+            assert!(tokio::time::timeout(Duration::from_millis(600), message(&mut c)).await.is_err(), "still open");
+            // A drop of its database ends it at once.
+            shared.end_database("login_db_other");
+            assert!(tokio::time::timeout(Duration::from_millis(100), message(&mut c)).await.is_err(), "another's does not");
+            shared.end_database("login_db");
+            let (t, b) = message(&mut c).await.expect("told why");
+            assert_eq!((t, fields(&b).0.as_str()), (b'E', "57P01"));
+            assert!(message(&mut c).await.is_none());
         });
     }
 

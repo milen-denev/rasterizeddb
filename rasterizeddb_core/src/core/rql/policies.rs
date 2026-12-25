@@ -201,6 +201,12 @@ fn clauses(mut rest: &str) -> Result<Clauses, Refusal> {
 /// Parses a policy statement, or `None` for any other statement.
 pub fn parse_policy_statement(sql: &str) -> Option<Result<PolicyStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = text.split_whitespace().next()?;
+    if !["CREATE", "ALTER", "DROP"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let upper = text.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     // ALTER TABLE t … ROW LEVEL SECURITY
@@ -1088,6 +1094,7 @@ fn rewrite_within(
     locked: &[(String, String)],
     within: &mut Vec<String>,
 ) -> Result<Applied, Refusal> {
+    crate::core::stack_limit::must();
     use crate::core::rql::lock_set::{cte_at, cte_items, find_at_depth, is_kw, label_of, locks_relation, query_around, tokens_spanned};
     use crate::core::rql::views::quote_ident;
     // What is added at the end stands before an extended statement's `;`.

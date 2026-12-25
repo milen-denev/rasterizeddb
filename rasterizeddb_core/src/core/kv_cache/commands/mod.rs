@@ -701,11 +701,31 @@ pub fn remove_if_empty(s: &mut Shard, h: u64, key: &[u8]) {
 /// Makes room for `need` bytes in the shard by the configured policy.
 #[inline]
 pub fn room(s: &mut Shard, need: usize) -> Result<(), KvError> {
-    let budget = super::max_memory() / super::store::SHARDS;
-    if budget == 0 {
+    // Where customers share the server, their keys must not be what takes it
+    // past its memory limit: the guard ends other customers' statements then.
+    if s.shares_bound() && crate::core::memory_guard::near_limit(need) {
+        return Err(KvError::OutOfMemory);
+    }
+    // Nor do they take more than half of it together, whatever each of their
+    // databases may have: past that a database gives up its own keys for its
+    // new ones, where it may, and takes nobody else's room.
+    if s.shares_bound()
+        && let Some(limit) = crate::core::large_memory::limit()
+        && !s.fits_everyone(need, super::max_memory().max((limit / 2) as usize))
+    {
+        let policy = super::eviction_policy();
+        if s.used < need {
+            return Err(KvError::OutOfMemory);
+        }
+        return s.make_room(need, s.used, policy);
+    }
+    let whole = super::max_memory() / super::store::SHARDS;
+    if whole == 0 {
         return Ok(());
     }
-    s.make_room(need, budget, super::eviction_policy())
+    let policy = super::eviction_policy();
+    let budget = s.budget(whole, policy);
+    s.make_room(need, budget, policy)
 }
 
 /// A per-thread xorshift for read-only random picks (`SRANDMEMBER`, …),

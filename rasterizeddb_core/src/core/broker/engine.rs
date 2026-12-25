@@ -778,6 +778,29 @@ impl Broker {
     // Producing
     // -----------------------------------------------------------------------
 
+    /// Refuses a client's message while the database is past its storage
+    /// limit (`core::tenant_limits`), or the disk below the write floor.
+    /// What consumers settle, and what a peer sent, is never refused.
+    pub fn takes_messages(&self) -> Result<(), BrokerError> {
+        if crate::core::write_floor::disk_is_low() {
+            return Err(BrokerError::new(Code::Storage, crate::core::write_floor::refusal()));
+        }
+        match crate::core::tenant_limits::refused_in(&self.db_name) {
+            Some(why) => Err(BrokerError::new(Code::Storage, why)),
+            None => Ok(()),
+        }
+    }
+
+    /// What the topics' segments hold on disk.
+    pub fn stored_bytes(&self) -> u64 {
+        self.topics()
+            .iter()
+            .filter(|t| t.dir.is_some())
+            .flat_map(|t| &t.partitions)
+            .map(|p| p.bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
     /// Appends one batch to `topic`. `verify` checks a batch that came from a
     /// client (both CRCs and every record); one built in this process skips
     /// that.

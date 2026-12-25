@@ -558,7 +558,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
 
 /// Whether `sql` is `SHOW SESSIONS` (any case, any spacing, a `;` after).
 fn is_show_sessions(sql: &str) -> bool {
-    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().take(3).collect();
     matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("show") && b.eq_ignore_ascii_case("sessions"))
 }
 
@@ -958,7 +958,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                     // logical replication consumer (Debezium) reads to know
                     // where the stream stands. Text, as `pg_lsn` prints.
                     "pg_current_wal_lsn" | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" if args.is_empty() => {
-                        Some(literal(&wal_position()))
+                        Some(literal(&wal_position(session)))
                     }
                     // Never a standby replaying a log (above).
                     "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" if args.is_empty() => Some("NULL".to_string()),
@@ -1001,14 +1001,18 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     Ok(Some(out))
 }
 
-/// Where the change stream stands, as `X/Y`.
-fn wal_position() -> String {
+/// Where the change stream stands, as `X/Y`: where customers share the
+/// server, their own database's.
+fn wal_position(session: &Session) -> String {
     #[cfg(feature = "logical_replication")]
     {
-        crate::core::cdc::lsn_text(crate::core::cdc::position())
+        use crate::core::cdc;
+        let shared = crate::core::policy_hooks::installed() && !session.superuser;
+        cdc::lsn_text(if shared { cdc::position_in(session.database) } else { cdc::position() })
     }
     #[cfg(not(feature = "logical_replication"))]
     {
+        let _ = session;
         "0/0".to_string()
     }
 }

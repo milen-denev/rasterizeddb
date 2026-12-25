@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::database::identity;
 use super::*;
 
 /// Present in every branch's directory.
@@ -624,6 +625,7 @@ pub(crate) fn repoint_copy(dir: &Path, to: &Path, from: &Path) -> io::Result<()>
 fn refuse_uncopyable(source: &Path) -> io::Result<()> {
     use crate::core::backup::cold;
     use crate::core::storage::TableBackend;
+    refuse_shared_location(source)?;
     let partitioned = cold::partitioned_on_stores(source);
     if !partitioned.is_empty() {
         let stores: std::collections::BTreeSet<&String> = partitioned.values().flatten().collect();
@@ -673,6 +675,28 @@ fn refuse_uncopyable(source: &Path) -> io::Result<()> {
 
 #[cfg(not(feature = "storage_pools"))]
 fn refuse_uncopyable(_source: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Refuses a customer's database with tables in a directory that another
+/// database uses and the operator has not confirmed: a copy takes the whole
+/// directory.
+#[cfg(feature = "storage_pools")]
+fn refuse_shared_location(source: &Path) -> io::Result<()> {
+    if crate::core::policy_hooks::installed() && crate::core::storage::shared_and_unconfirmed(source)? {
+        return Err(io::Error::other(
+            "cannot branch: a storage location this database has tables in waits for the operator of the server to \
+             confirm it",
+        ));
+    }
+    // The copy would not have them, and nothing in it would say so.
+    let waiting = crate::core::storage::waiting_tables(source)?;
+    if !waiting.is_empty() {
+        return Err(io::Error::other(format!(
+            "cannot branch: table(s) {} wait for the operator of the server to confirm the storage location they are in",
+            waiting.join(", ")
+        )));
+    }
     Ok(())
 }
 
@@ -872,6 +896,16 @@ fn human(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+/// Whether a backup that holds the identity `held` is of the database whose
+/// identity is `served`. One that holds none is only for `admin`.
+#[cfg(feature = "s3_backup")]
+fn same_database(served: &[u8; 16], held: Option<&[u8; 16]>, admin: bool) -> bool {
+    match held {
+        Some(held) => held == served,
+        None => admin,
     }
 }
 
@@ -1310,6 +1344,13 @@ impl DatabaseCatalog {
             id: fresh_id(name),
             ddl_merged: 0,
         };
+        // The parent's: a branch holds the same customer's data, and a
+        // PROMOTE puts it under the parent's name. Written here rather than
+        // left to the copy, whose replay empties the directory when it
+        // crosses a database made again.
+        if let Some(id) = identity::read(&source_dir)? {
+            identity::write(staging, &id)?;
+        }
         if options.with_base {
             self.write_base(name, staging, final_dir, base_generation)
                 .await?;
@@ -1359,6 +1400,11 @@ impl DatabaseCatalog {
         final_dir: &Path,
     ) -> io::Result<u64> {
         use crate::core::backup::manifest::RecoveryTarget;
+        // The backup took the same directories.
+        #[cfg(feature = "storage_pools")]
+        if let Some(served) = self.directory_of(source) {
+            refuse_shared_location(&served)?;
+        }
         let root = Path::new(self.root.as_deref().unwrap_or(""));
         let config = backup_config_for(root)?;
         let target = match point {
@@ -1382,7 +1428,12 @@ impl DatabaseCatalog {
         } else {
             restored.join(source)
         };
-        if !db_in_restore.join(DATABASE_MARKER_FILE).is_file() {
+        // Under a tenancy policy the name is not enough: the backup may hold
+        // an earlier database of it, another customer's. That one is not
+        // there, in the same words as one that never was.
+        let there = db_in_restore.join(DATABASE_MARKER_FILE).is_file()
+            && (!crate::core::policy_hooks::installed() || self.backup_is_of(source, &db_in_restore)?);
+        if !there {
             return Err(io::Error::other(format!(
                 "database \"{source}\" is not in the backup at that point"
             )));
@@ -1429,6 +1480,35 @@ impl DatabaseCatalog {
             let _ = std::fs::remove_file(staging.join(name));
         }
         Ok(report.recovered_to_lsn.unwrap_or(0))
+    }
+
+    /// Whether the database a backup holds in `restored` is the one served as
+    /// `source`, by their identities. A backup from before identities says
+    /// neither: only the server's administrator is given it, who is the one
+    /// that `RESTORE TENANT` holds to when the tenant was made.
+    #[cfg(feature = "s3_backup")]
+    fn backup_is_of(&self, source: &str, restored: &Path) -> io::Result<bool> {
+        let dir = self
+            .directory_of(source)
+            .ok_or_else(|| io::Error::other("the catalogue is in memory"))?;
+        let served = identity::ensure(&dir)?;
+        let held = match identity::read(restored) {
+            Ok(held) => held,
+            Err(e) => {
+                warn!("the backup of \"{source}\" was not used: {e}");
+                return Ok(false);
+            }
+        };
+        // Every superuser under a policy is the operator's, so the database
+        // its session is in decides nothing here.
+        let admin = held.is_none() && crate::core::policy_hooks::session_is_process_admin(&self.default_name);
+        let ours = same_database(&served, held.as_ref(), admin);
+        if !ours {
+            warn!("a restore of \"{source}\" was refused: the backup does not show that it holds the same database");
+        } else if held.is_none() {
+            warn!("\"{source}\" is restored from a backup that does not say which database it holds; its name was taken for it");
+        }
+        Ok(ours)
     }
 
     #[cfg(not(feature = "s3_backup"))]
@@ -1619,6 +1699,12 @@ impl DatabaseCatalog {
                     "cannot promote branch \"{name}\" while sessions are connected to \"{n}\""
                 ));
             }
+        }
+        // The branch takes over the parent's name, and with it the parent's
+        // earlier backups. It has the parent's identity already, unless it
+        // was made before there were any.
+        if let Some(id) = identity::read(&root.join(&parent)).map_err(|e| e.to_string())? {
+            identity::write(&root.join(name), &id).map_err(|e| e.to_string())?;
         }
         let branch_db = self.detach(name, current, "promote")?;
         let parent_db = match self.detach(&parent, current, "promote") {

@@ -11,13 +11,20 @@
 //!
 //! **Where it is enforced.** Every client entry point that reaches a
 //! database: a PostgreSQL login as soon as its startup message names the
-//! database (`conn::login`, before any password exchange or shard
-//! contact), a native login as soon as its hello names it
+//! database (`conn::login`), a native login as soon as its hello names it
 //! (`native::NativeScram::run`; under `auth = trust` when the connection
 //! opens), the Redis front end at accept (its default database) and at
 //! every `AUTH`/`HELLO … AUTH` that names `role@database`, and every port
-//! forward whose label names a database, at accept. A refusal reads the
-//! same whether or not the database exists.
+//! forward whose label names a database, at accept.
+//!
+//! **What a refused client hears.** Only a database with a rule refuses
+//! anyone, so a refusal said before the login would tell a stranger that the
+//! database exists and is guarded. Where a login follows, it goes on as any
+//! other does and ends as with a wrong password, in the same words and after
+//! the same work, whatever the client proves. The refusals are counted
+//! ([`Firewall::refused`]) and logged for the database's owner. Under `auth =
+//! trust`, and to a session that is already open when a rule changes, it is
+//! said plainly ([`refusal`]).
 //!
 //! **Changes.** A rule takes effect at once for new connections, and every
 //! open session and forwarded connection re-checks itself when any rule
@@ -241,7 +248,8 @@ pub fn global() -> &'static Firewall {
     FW.get_or_init(Firewall::default)
 }
 
-/// The words every refusal uses, whether or not the database exists.
+/// What a client is told that is known to belong to the database, or that
+/// no login is asked of. Before a login nobody is told this.
 pub fn refusal(database: &str) -> String {
     format!("no access to database \"{database}\" from this address")
 }

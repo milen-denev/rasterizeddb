@@ -399,6 +399,7 @@ fn group_compared_truth_operands(mut toks: Vec<Tok>) -> (Vec<Tok>, bool) {
 /// Whether the group `open..=close` holds a condition at its own level: a
 /// comparison, or `LIKE`, `IN`, `BETWEEN`, `IS`, `AND`, `OR`, `NOT`.
 fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
+    crate::core::stack_limit::must();
     const COMPARISONS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*"];
     const WORDS: &[&str] = &["LIKE", "ILIKE", "IN", "BETWEEN", "IS", "AND", "OR", "NOT", "SIMILAR", "EXISTS"];
     // Through a group that is all its parent holds: an integer IN list is
@@ -782,6 +783,7 @@ enum TruthNode {
 
 impl TruthNode {
     fn render(&self, want: Want) -> String {
+        crate::core::stack_limit::must();
         match self {
             TruthNode::Atom {
                 holds,
@@ -877,6 +879,7 @@ impl TruthParser<'_> {
     }
 
     fn not(&mut self) -> Result<TruthNode, String> {
+        crate::core::stack_limit::check()?;
         if self.toks.get(self.pos).is_some_and(|t| t.is_keyword("not")) {
             self.pos += 1;
             return Ok(TruthNode::Not(Box::new(self.not()?)));
@@ -2636,6 +2639,7 @@ fn split_row_items(inner: &str) -> Vec<&str> {
 /// decide unless they tie, and only the last one uses the original operator, so
 /// `>=` differs from `>` in exactly one place.
 fn row_comparison(left: &[&str], right: &[&str], op: &str) -> String {
+    crate::core::stack_limit::must();
     if left.len() == 1 {
         return format!("{} {} {}", left[0], op, right[0]);
     }
@@ -2741,6 +2745,7 @@ fn row_in_list(
 /// when a comparison operator and a group of the same arity follow it, so an
 /// ordinary `(a = 1) AND (b = 2)` and a tuple `IN` list are both left alone.
 pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
     const OPS: &[&str] = &[">=", "<=", "<>", "!=", "=", ">", "<"];
     // One pass, left to right. A comparison's own form is gone through in its
     // turn, for one inside it: it has a level less each time.
@@ -4753,6 +4758,7 @@ fn lift_condition(
     schema: &SmallVec<[SchemaField; 20]>,
     depth: usize,
 ) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
     if depth > MAX_NOT_NESTING {
         return Err(format!(
             "conditions nested more than {MAX_NOT_NESTING} parentheses deep are not supported"
@@ -7701,6 +7707,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
 /// [`rewrite_where`]; `scan` when the scan reads the result
 /// ([`rewrite_scan_where`]), which can take a lifted operand.
 fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bool) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
     if clause.trim().is_empty() {
         return Ok(String::new());
     }

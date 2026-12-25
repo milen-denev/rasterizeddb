@@ -17,8 +17,9 @@
 //! compares it with `txid_current()` here (the engine has none), and a client
 //! that does would need the real one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
 
+use parking_lot::Mutex;
 use rclite::Arc;
 
 use crate::core::database::Database;
@@ -26,21 +27,24 @@ use crate::core::database::Database;
 /// The hidden column a table's `xmin` is read from.
 pub const COLUMN: &str = "__row_version";
 
-/// A value no earlier `UPDATE` wrote: a counter that starts at the clock's
-/// microseconds, so it keeps rising across a restart.
-pub fn next_value() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut current = NEXT.load(Ordering::Relaxed);
-    if current == 0 {
-        let now = std::time::SystemTime::now()
+/// A value no earlier `UPDATE` of the database whose id is `database`
+/// (`Database::id`) wrote: a counter that starts at the clock's microseconds,
+/// so it keeps rising across a restart. One a database: from a counter they
+/// share, a customer reads how much the others write between two updates of
+/// its own.
+pub fn next_value(database: u64) -> u64 {
+    // An id is never used again, so a database that is gone leaves its two
+    // words.
+    static NEXT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+    let mut all = NEXT.lock();
+    let next = all.entry(database).or_insert_with(|| {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
-            .unwrap_or(1);
-        let _ = NEXT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-        current = NEXT.load(Ordering::Relaxed);
-    }
-    let _ = current;
-    NEXT.fetch_add(1, Ordering::Relaxed) + 1
+            .unwrap_or(1)
+    });
+    *next += 1;
+    *next
 }
 
 /// Whether `sql` reads `xmin` (`t.xmin`, `"xmin"`, a bare `xmin`) outside a
@@ -297,7 +301,7 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
     let mut copied = 0;
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
-        out.push_str(&format!(" {COLUMN} = {},", next_value()));
+        out.push_str(&format!(" {COLUMN} = {},", next_value(database.id)));
         copied = at;
     }
     out.push_str(&sql[copied..]);
@@ -322,8 +326,14 @@ mod tests {
 
     #[test]
     fn values_rise() {
-        let a = next_value();
-        let b = next_value();
-        assert!(b > a);
+        // Ids no database of this process has.
+        let (mine, theirs) = (u64::MAX, u64::MAX - 1);
+        let a = next_value(mine);
+        assert_eq!(next_value(mine), a + 1);
+        // Another database's updates leave no gap in this one's.
+        for _ in 0..5 {
+            next_value(theirs);
+        }
+        assert_eq!(next_value(mine), a + 2);
     }
 }

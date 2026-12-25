@@ -2104,3 +2104,47 @@ async fn a_parenthesised_on_condition_keeps_its_keys() {
     }
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pj_o JOIN pj_n ON (id = nid)").await, vec![r(&[Some("10000")])]);
 }
+
+/// Ranges of the same bounds, inclusive or not, are different values to
+/// every comparison, as in PostgreSQL.
+///
+/// Mutation: `compare_bytes_as_type` compares the bounds alone; every
+/// condition takes all four rows of a table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (t, ty, lo, hi) in [
+        ("rk_n", "NUMRANGE", "1", "5"),
+        ("rk_t", "TSRANGE", "2026-01-01", "2026-01-05"),
+        ("rk_z", "TSTZRANGE", "2026-01-01 00:00+00", "2026-01-05 00:00+00"),
+    ] {
+        let closed = format!("[{lo},{hi}]");
+        let half = format!("[{lo},{hi})");
+        let other = format!("({lo},{hi}]");
+        let open = format!("({lo},{hi})");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, r {ty})")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, '{closed}'), (2, '{half}'), (3, '{other}'), (4, '{open}'), (5, 'empty'), (6, NULL)")).await;
+        for (condition, ids) in [
+            (format!("r = '{half}'"), vec!["2"]),
+            (format!("r <> '{half}'"), vec!["1", "3", "4", "5"]),
+            (format!("r IN ('{closed}', '{other}')"), vec!["1", "3"]),
+            ("r = 'empty'".to_string(), vec!["5"]),
+        ] {
+            let sql = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+            assert_eq!(one(&db, &mut s, &sql).await, ids.iter().map(|id| r(&[Some(*id)])).collect::<Rows>(), "{sql}");
+        }
+        let joined = format!("SELECT count(*) FROM {t} a JOIN {t} b ON a.r = b.r");
+        assert_eq!(one(&db, &mut s, &joined).await, vec![r(&[Some("5")])], "{joined}");
+        let groups = format!("SELECT r, count(*) FROM {t} WHERE id < 5 GROUP BY r");
+        assert_eq!(one(&db, &mut s, &groups).await.len(), 4, "{groups}");
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE r = '{closed}'")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET r = 'empty' WHERE r = '{open}'")).await;
+        let left = format!("SELECT id, isempty(r) FROM {t} WHERE id < 5 ORDER BY id");
+        assert_eq!(
+            one(&db, &mut s, &left).await,
+            vec![r(&[Some("2"), Some("f")]), r(&[Some("3"), Some("f")]), r(&[Some("4"), Some("t")])],
+            "{left}"
+        );
+    }
+}

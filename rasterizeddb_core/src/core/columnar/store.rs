@@ -1555,33 +1555,43 @@ type Sweep = std::sync::Arc<
         + Sync,
 >;
 
-/// The column-only tables open in this process, by their pointer file.
-static SWEEPS: LazyLock<parking_lot::Mutex<HashMap<String, Sweep>>> = LazyLock::new(Default::default);
+/// The column-only tables open in this process, by the handle of their
+/// pointer file ([`handle_of`]): two databases have files of the same name,
+/// and a table made again is open beside the one it follows for a while.
+static SWEEPS: LazyLock<parking_lot::Mutex<HashMap<usize, Sweep>>> = LazyLock::new(Default::default);
+
+/// What tells one open pointer file from every other: where its provider
+/// is, which its table and the tasks beside it share, for as long as the
+/// table is there ([`unregister_only`]).
+fn handle_of<S>(pointers: &S) -> usize {
+    std::ptr::from_ref(pointers) as usize
+}
 
 /// Makes column-only `table` known to the forget sweep of its row files:
 /// called when it is opened, before any sweep of it can run.
-pub fn register_only<S: StorageIO + 'static>(pointers: &str, changes: std::sync::Arc<Changes>, io_schema: Arc<S>) {
+pub fn register_only<S: StorageIO + 'static>(pointers: &S, changes: std::sync::Arc<Changes>, io_schema: Arc<S>) {
     let sweep: Sweep = std::sync::Arc::new(move |bound, manager| {
         let (changes, io_schema) = (changes.clone(), io_schema.clone());
         Box::pin(async move { sweep_only(&changes, &io_schema, bound, &manager).await })
     });
-    SWEEPS.lock().insert(pointers.to_string(), sweep);
+    SWEEPS.lock().insert(handle_of(pointers), sweep);
 }
 
-/// Forgets what [`register_only`] made known, when the table's instance goes.
-pub fn unregister_only(pointers: &str) {
-    SWEEPS.lock().remove(pointers);
+/// Forgets what [`register_only`] made known, when the table's instance is
+/// retired or dropped: before another's pointer file can be where its was.
+pub fn unregister_only<S: StorageIO>(pointers: &S) {
+    SWEEPS.lock().remove(&handle_of(pointers));
 }
 
 /// [`sweep_only`] for the table whose pointer file is `pointers`, when it is
 /// a column-only one: before the forget horizon of those files moves to
 /// `bound`.
-pub async fn sweep_before_forget(
-    pointers: &str,
+pub async fn sweep_before_forget<S: StorageIO>(
+    pointers: &S,
     bound: u64,
     manager: &std::sync::Arc<crate::core::mvcc::TransactionManager>,
 ) -> io::Result<()> {
-    let sweep = SWEEPS.lock().get(pointers).cloned();
+    let sweep = SWEEPS.lock().get(&handle_of(pointers)).cloned();
     match sweep {
         Some(sweep) => sweep(bound, manager.clone()).await,
         None => Ok(()),

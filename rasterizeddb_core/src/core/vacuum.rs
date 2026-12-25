@@ -1099,6 +1099,20 @@ impl VersionHorizon {
             return deleted;
         };
 
+        // A tombstoned slot holds nothing, whatever its stamps say: `Visibility`
+        // shows it to no snapshot. Nothing sets the flag on a versioned row a
+        // snapshot can see: `RowPointer::delete` stamps `xmax` instead.
+        //
+        // Asked before the stamps because a slot a compaction moved a row out
+        // of was left with that row's own. Under an `xmax` that rolled back, or
+        // that the bound has not passed, the empty slot read as one more live
+        // row, naming the same bytes: where the file's tail was kept (its
+        // checkpoint declined), the next compaction gave every such copy room
+        // of its own and moved real rows past the end of the rows file.
+        if deleted {
+            return true;
+        }
+
         // A version whose *creator* aborted was never visible to anything and
         // never will be, so unlike a dead-but-once-live version there is no
         // snapshot to outlive: no bound check applies. `FROZEN_TX` and `NO_TX`
@@ -1122,15 +1136,7 @@ impl VersionHorizon {
             return self.precise.as_ref().is_some_and(|p| p.dead(manager, xmin, xmax));
         }
 
-        // No `xmax`, but marked deleted: the row predates versioning, so no
-        // snapshot that could exist is older than versioning itself.
-        //
-        // This is only sound while nothing sets `deleted` *instead of* stamping
-        // `xmax`. Attaching a manager to a table whose `DELETE` still writes the
-        // flag would have this free rows an open snapshot can see — which is why
-        // `Table::enable_versioning` documents that ordering as its
-        // precondition rather than leaving it to be discovered.
-        deleted
+        false
     }
 
     /// The horizon implied by a reader's visibility rule.
@@ -1264,6 +1270,8 @@ pub struct LiveRecord {
 ///
 /// Compaction needs the whole set before it moves anything: it assigns targets
 /// by walking rows in position order, which cannot be done incrementally.
+///
+/// Refused when a row that has to be kept is not whole inside the rows file.
 pub async fn collect_live<S: StorageIO>(
     io_pointers: &S,
     rows_len: u64,
@@ -1272,6 +1280,7 @@ pub async fn collect_live<S: StorageIO>(
     let mut live = Vec::new();
     let mut slot = 0u64;
     let mut dead = 0u64;
+    let mut outside = None;
 
     sweep_pointers(io_pointers, |pointer| {
         // Compaction *discards* what it does not collect, so a version still
@@ -1281,28 +1290,32 @@ pub async fn collect_live<S: StorageIO>(
         //
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             dead += 1;
-        } else if clamp_to_file(pointer.position, pointer.length as u64, rows_len).is_some() {
+        } else if pointer.length == 0 {
+            // Names no bytes, so nothing is lost with it.
+            dead += 1;
+        } else {
+            // A row that is kept and whose bytes are not all in the file is
+            // damage, or a length this process has wrong. Dropping its pointer
+            // would make the loss permanent, so nothing is compacted.
+            if pointer.position.checked_add(pointer.length as u64).is_none_or(|end| end > rows_len) {
+                outside.get_or_insert((slot, pointer.position, pointer.length));
+            }
             live.push(LiveRecord {
                 slot,
                 pointer: pointer.clone(),
             });
-        } else {
-            // A record that points outside the rows file describes nothing that
-            // can be read. Carrying it through compaction would give it a fresh
-            // slot and make it permanent.
-            log::warn!(
-                "Compaction dropping pointer at slot {}: position {} length {} lies outside a \
-                 {}-byte rows file",
-                slot,
-                pointer.position,
-                pointer.length,
-                rows_len
-            );
-            dead += 1;
         }
         slot += 1;
     })
     .await?;
+    if let Some((slot, position, length)) = outside {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the row in slot {slot} (position {position}, length {length}) lies outside the {rows_len}-byte rows file"
+            ),
+        ));
+    }
 
     Ok((live, dead))
 }
@@ -1313,27 +1326,33 @@ pub async fn collect_live<S: StorageIO>(
 /// Rows are visited in increasing source position and every target is at or
 /// below its source, so a move can never overwrite bytes a later move still
 /// needs to read — which is what lets compaction run in place, with no second
-/// copy of the table on disk.
-pub fn plan_row_moves(live: &[LiveRecord]) -> (Vec<(usize, u64)>, u64) {
+/// copy of the table on disk. Rows that overlap break that, and are refused.
+pub fn plan_row_moves(live: &[LiveRecord]) -> std::io::Result<(Vec<(usize, u64)>, u64)> {
     let mut order: Vec<usize> = (0..live.len()).collect();
     order.sort_unstable_by_key(|&i| live[i].pointer.position);
 
     let mut moves = Vec::new();
     let mut cursor = 0u64;
+    // Where the rows seen so far end, as they are now. Never below `cursor`.
+    let mut taken = 0u64;
     for i in order {
         let pointer = &live[i].pointer;
-        debug_assert!(
-            pointer.position >= cursor,
-            "live rows overlap: {} < {}",
-            pointer.position,
-            cursor
-        );
+        if pointer.position < taken {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the row in slot {} at {} overlaps the row before it, which ends at {taken}",
+                    live[i].slot, pointer.position
+                ),
+            ));
+        }
         if pointer.position != cursor {
             moves.push((i, cursor));
         }
         cursor += pointer.length as u64;
+        taken = pointer.position + pointer.length as u64;
     }
-    (moves, cursor)
+    Ok((moves, cursor))
 }
 
 // ---------------------------------------------------------------------------
@@ -3200,7 +3219,7 @@ pub async fn neutralize_aborted<S: StorageIO>(
     if let Some(bound) = report.advanced_to {
         // A column-only table's row groups carry ids too.
         #[cfg(feature = "columnar")]
-        crate::core::columnar::store::sweep_before_forget(&parts.io_pointers.get_name(), bound, manager).await?;
+        crate::core::columnar::store::sweep_before_forget(parts.io_pointers, bound, manager).await?;
         handle.advance(bound);
         manager.try_forget();
     }
@@ -4623,6 +4642,43 @@ mod tests {
         assert!(!horizon.is_reclaimable(false, FROZEN_TX, NO_TX));
         // And a frozen `xmin` is not an `xmax` — it says nothing about death.
         assert!(!horizon.is_reclaimable(false, FROZEN_TX, NO_TX));
+    }
+
+    /// The flag decides before the stamps: a slot a compaction moved a row out
+    /// of may carry that row's, and it names bytes that belong to the row.
+    #[test]
+    fn an_emptied_slot_is_dead_whatever_its_stamps_say() {
+        let manager = Arc::new(TransactionManager::in_memory());
+        let reader = manager.begin();
+        let _held = manager.snapshot_now(reader);
+        let aborted = manager.begin();
+        manager.abort(aborted);
+        let committed = manager.begin();
+        manager.commit(committed);
+        let running = manager.begin();
+        let horizon = VersionHorizon::sample(&manager);
+        for xmax in [aborted, committed, running] {
+            assert!(!horizon.is_reclaimable(false, FROZEN_TX, xmax), "a row was freed under xmax {xmax}");
+            assert!(horizon.is_reclaimable(true, FROZEN_TX, xmax), "an empty slot is a row under xmax {xmax}");
+        }
+    }
+
+    /// Two rows over the same bytes cannot be packed in place, and are refused
+    /// in every build; rows that only touch, or leave gaps, are packed.
+    #[test]
+    fn overlapping_rows_are_not_planned() {
+        let record = |slot: u64, position: u64, length: u32| {
+            let mut pointer = RowPointer::from_slice_unknown(&vec![0u8; ROW_POINTER_RECORD_LEN]);
+            pointer.position = position;
+            pointer.length = length.into();
+            LiveRecord { slot, pointer }
+        };
+        let (moves, len) = plan_row_moves(&[record(0, 40, 10), record(1, 0, 10), record(2, 10, 10)]).expect("a plan");
+        assert_eq!((moves, len), (vec![(0, 20)], 30));
+        assert!(plan_row_moves(&[record(0, 0, 10), record(1, 0, 10)]).is_err());
+        assert!(plan_row_moves(&[record(0, 0, 10), record(1, 9, 10)]).is_err());
+        // Also with free space before them, where each would still move down.
+        assert!(plan_row_moves(&[record(0, 100, 10), record(1, 109, 10)]).is_err());
     }
 
     #[test]

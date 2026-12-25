@@ -14,6 +14,8 @@ use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, sk
 pub(crate) struct Prepared {
     pub types: Vec<String>,
     pub body: String,
+    /// Its place among what the session keeps, where that is counted.
+    pub _kept: Option<std::sync::Arc<crate::core::kept::Kept>>,
 }
 
 /// What a statement of this family asks for.
@@ -44,6 +46,21 @@ fn name(text: &str) -> Option<(String, &str)> {
     (len > 0).then(|| (text[..len].to_ascii_lowercase(), &text[len..]))
 }
 
+/// The name in an `EXECUTE name …`; `None` for any other statement.
+pub(crate) fn executed(stmt: &str) -> Option<String> {
+    let s = stmt.trim_start();
+    let n = word_at(s, "EXECUTE")?;
+    name(&s[n..]).map(|(name, _)| name)
+}
+
+/// The first word of a statement that `PREPARE` does not take, as PostgreSQL
+/// takes a query or a write alone. One of these may run a prepared statement,
+/// so the one being made could be told to run itself.
+fn not_prepared(body: &str) -> Option<&str> {
+    let s = crate::core::sql_scan::after_leading_comments(body).trim_start();
+    ["PREPARE", "EXECUTE", "DEALLOCATE", "EXPLAIN", "COPY", "DECLARE"].iter().find_map(|w| word_at(s, w)).map(|n| &s[..n])
+}
+
 /// The statement as one of the three, `None` for any other; a malformed one
 /// is 42601's message.
 pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
@@ -66,6 +83,9 @@ pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {
         let body = rest[n..].trim().to_string();
         if body.is_empty() {
             return Some(Err("PREPARE needs a statement after AS".to_string()));
+        }
+        if let Some(word) = not_prepared(&body) {
+            return Some(Err(format!("syntax error at or near \"{word}\"")));
         }
         return Some(Ok(SqlPrepare::Prepare { name, types, body }));
     }
@@ -197,6 +217,7 @@ mod tests {
         let p = Prepared {
             types: vec!["bigint".into(), "bigint".into(), "bigint".into()],
             body: "SELECT id FROM t WHERE n < $1 ORDER BY id LIMIT $2 OFFSET $3".into(),
+            _kept: None,
         };
         assert_eq!(
             bind("p", &p, &["5".into(), "8".into(), "2".into()]).unwrap(),
@@ -208,7 +229,7 @@ mod tests {
             "SELECT id FROM t WHERE n < CAST(5 AS bigint) ORDER BY id LIMIT CAST('8' AS bigint) OFFSET 2"
         );
         // A column whose name ends in "limit" is not the keyword.
-        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into() };
+        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into(), _kept: None };
         assert_eq!(after_row_count_keyword("WHERE ratelimit "), false);
         assert_eq!(bind("q", &q, &["3".into()]).unwrap(), "SELECT * FROM t WHERE ratelimit = CAST(3 AS int)");
     }
@@ -228,19 +249,38 @@ mod tests {
     }
 
     #[test]
+    fn a_prepared_statement_is_a_query_or_a_write() {
+        for (body, word) in [
+            ("EXECUTE p", "EXECUTE"),
+            ("/* a */ execute p", "execute"),
+            ("-- a\nEXECUTE p", "EXECUTE"),
+            ("EXPLAIN EXECUTE p", "EXPLAIN"),
+            ("PREPARE q AS SELECT 1", "PREPARE"),
+            ("DEALLOCATE ALL", "DEALLOCATE"),
+            ("COPY (EXECUTE p) TO STDOUT", "COPY"),
+            ("DECLARE c CURSOR FOR EXECUTE p", "DECLARE"),
+        ] {
+            assert_eq!(parse(&format!("PREPARE p AS {body}")), Some(Err(format!("syntax error at or near \"{word}\""))), "{body}");
+        }
+        for body in ["SELECT 1", "(SELECT 1)", "VALUES (1)", "INSERT INTO t VALUES ($1)", "SELECT 'EXECUTE p'"] {
+            assert!(parse(&format!("PREPARE p AS {body}")).unwrap().is_ok(), "{body}");
+        }
+    }
+
+    #[test]
     fn arguments_go_in_for_their_parameters() {
-        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into() };
+        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into(), _kept: None };
         assert_eq!(bind("p", &p, &["4".into(), "'x'".into()]).unwrap(), "SELECT CAST(4 AS int) + 1, '$1', 'x'");
         // A string for a text parameter goes in as written, so an operand
         // that reads a literal (a JSON key) takes it; anything else is cast.
-        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into() };
+        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into(), _kept: None };
         assert_eq!(
             bind("k", &key, &["'0'".into(), "'abc'".into()]).unwrap(),
             "SELECT d -> '0' ->> 'k', CAST('abc' AS varchar(2))"
         );
         assert_eq!(bind("k", &key, &["upper('a')".into(), "'x'".into()]).unwrap(), "SELECT d -> CAST(upper('a') AS text) ->> 'k', CAST('x' AS varchar(2))");
         assert_eq!(bind("p", &p, &["4".into()]).unwrap_err().0, "42601");
-        let untyped = Prepared { types: vec![], body: "SELECT $2".into() };
+        let untyped = Prepared { types: vec![], body: "SELECT $2".into(), _kept: None };
         assert_eq!(bind("u", &untyped, &["1".into()]).unwrap_err().0, "42P02");
     }
 }

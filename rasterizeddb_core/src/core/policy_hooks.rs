@@ -278,14 +278,38 @@ pub fn check_privileged(ctx: &SessionContext<'_>, verb: &str) -> Result<(), Stri
 /// The process-wide surface a `SHOW` reads, when it reads one (T2, T4):
 /// other sessions' statements and statistics, or the server's own state.
 pub fn surface_of_show(stmt: &str) -> Option<ProcessSurface> {
-    let up = stmt.trim().to_ascii_uppercase();
-    let words: Vec<&str> = up.split_whitespace().take(3).collect();
+    // Read as the parser reads it, which drops comments and the closing `;`:
+    // `SHOW/**/BACKUPS;` lists the backups too. Only the leading words
+    // decide, and no `SHOW` is long, so nothing longer is copied.
+    let trimmed = stmt.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+    let commented = trimmed.starts_with("--") || trimmed.starts_with("/*");
+    if !commented && !trimmed.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("SHOW")) {
+        return None;
+    }
+    let clean = if trimmed.contains("--") || trimmed.contains("/*") {
+        std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let words: Vec<String> = clean
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
         // The stores of the session's own database (a tenant's, which the
         // operator defined): its to read, never its to change.
         ["SHOW", "STORAGE", "STORES"] => None,
         ["SHOW", "QUERIES", ..] | ["SHOW", "QUERY", "STATS", ..] | ["SHOW", "RECENT", ..] => Some(ProcessSurface::QueryStats),
+        // The filter's settings, thread counts and hit counters are one set
+        // for the process, and its reader takes any word that starts so.
+        ["SHOW", word, ..] if word.starts_with("FILTER") => Some(ProcessSurface::Show),
         ["SHOW", "BACKUP", ..]
+        // Every database's backups, by key.
+        | ["SHOW", "BACKUPS", ..]
+        | ["SHOW", "STANDBY", ..]
         | ["SHOW", "REPLICATION", ..]
         | ["SHOW", "STORAGE", ..]
         | ["SHOW", "CONFIG", ..]
@@ -302,6 +326,31 @@ pub fn check_show(ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
         Some(surface) => tenancy().may_use(ctx, surface),
         None => Ok(()),
     }
+}
+
+/// Whether the session this statement runs for may use `surface`, for the
+/// readers that answer after the front end's own checks and have only the
+/// database at hand. Always, without a tenancy policy. With one, a statement
+/// no session is known for (`cancel::viewer`) may not.
+pub fn session_may_use(database: &str, surface: ProcessSurface) -> bool {
+    !installed()
+        || viewer_may(crate::core::cancel::viewer(), database, |ctx| tenancy().may_use(ctx, surface).is_ok())
+}
+
+/// Whether the session this statement runs for administers the process (see
+/// [`session_may_use`] for the cases without a policy or a session).
+pub fn session_is_process_admin(database: &str) -> bool {
+    !installed() || viewer_may(crate::core::cancel::viewer(), database, |ctx| tenancy().is_process_admin(ctx))
+}
+
+fn viewer_may(
+    viewer: Option<crate::core::cancel::Viewer>,
+    database: &str,
+    allowed: impl FnOnce(&SessionContext<'_>) -> bool,
+) -> bool {
+    viewer.is_some_and(|v| {
+        allowed(&SessionContext { role: &v.user, database, protocol: "session", superuser: v.superuser })
+    })
 }
 
 /// The databases of `names` that `ctx` may see exist (T3).
@@ -389,5 +438,57 @@ pub fn placement() -> &'static dyn PlacementPolicy {
     match PLACEMENT.get() {
         Some(p) => p.as_ref(),
         None => &Open,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_show_of_the_process_is_known_however_it_is_written() {
+        for stmt in [
+            "SHOW BACKUPS",
+            "show backups;",
+            "SHOW BACKUPS FROM 'x'",
+            "SHOW/**/BACKUPS",
+            "-- mine\nSHOW BACKUPS",
+            "/* a */ SHOW /* b */ FILTER",
+            "SHOW FILTER",
+            "SHOW FILTER STATS",
+            "SHOW FILTER;",
+            "SHOW FILTERS",
+            "SHOW STANDBY",
+            "SHOW CONFIG;",
+            "SHOW BACKUP STATUS",
+            "SHOW STORAGE",
+            "SHOW STORAGE LOCATIONS",
+        ] {
+            assert_eq!(surface_of_show(stmt), Some(ProcessSurface::Show), "{stmt}");
+        }
+        for stmt in ["SHOW QUERIES", "SHOW QUERIES;", "SHOW/**/QUERY/**/STATS", "SHOW RECENT QUERIES"] {
+            assert_eq!(surface_of_show(stmt), Some(ProcessSurface::QueryStats), "{stmt}");
+        }
+        // The session's own database's.
+        for stmt in [
+            "SHOW STATS",
+            "SHOW TABLES",
+            "SHOW TABLE STATS filter",
+            "SHOW COLUMNS FROM backups",
+            "SHOW STORAGE STORES;",
+            "SELECT 'SHOW BACKUPS'",
+            "",
+            "é",
+        ] {
+            assert_eq!(surface_of_show(stmt), None, "{stmt}");
+        }
+    }
+
+    #[test]
+    fn a_statement_with_no_session_is_nobody_special() {
+        assert!(!viewer_may(None, "a", |_| true));
+        let viewer = |superuser| Some(crate::core::cancel::Viewer { user: "app".into(), superuser });
+        assert!(!viewer_may(viewer(false), "a", |ctx| ctx.superuser));
+        assert!(viewer_may(viewer(true), "a", |ctx| ctx.superuser && ctx.database == "a"));
     }
 }

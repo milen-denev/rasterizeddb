@@ -493,7 +493,7 @@ impl Database {
             point(self, "after_backup")?;
 
             let mut opened: Option<Arc<DbTable>> = None;
-            let changed: Result<T, String> = async {
+            let changed: Result<T, String> = crate::core::stack_limit::caught(async {
                 let seed = self.seed_of(table_name).await;
                 if !discard_files_in(&seed, &self.storage, self.location.as_deref(), table_name, RENAMED_SUFFIXES)
                     .await
@@ -521,7 +521,7 @@ impl Database {
                     .map_err(|e| format!("the rewrite of \"{table_name}\" could not be made durable: {e}"))?;
                 point(self, "after_sync")?;
                 Ok(out)
-            }
+            })
             .await;
 
             match changed {
@@ -607,13 +607,13 @@ impl Database {
                 .backup_begin(&tables, FileSet::Schema)
                 .await
                 .map_err(|e| format!("could not set \"{table_name}\"'s schema aside: {e}"))?;
-            let worked = async {
+            let worked = crate::core::stack_limit::caught(async {
                 let out = work(old).await?;
                 point(self, "metadata_after_work")?;
                 self.sync_durable()
                     .map_err(|e| format!("the change to \"{table_name}\" could not be made durable: {e}"))?;
                 Ok::<T, String>(out)
-            }
+            })
             .await;
             match worked {
                 Ok(out) => {

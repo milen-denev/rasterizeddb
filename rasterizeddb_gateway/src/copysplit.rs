@@ -90,6 +90,11 @@ fn split_options(s: &str) -> Vec<String> {
     out
 }
 
+/// The longest options and the most columns that are taken apart: a statement
+/// can be as large as a message, and its words cost many times its text.
+const MAX_OPTIONS: usize = 64 << 10;
+const MAX_COLUMNS: usize = i16::MAX as usize;
+
 /// `COPY t [(cols)] FROM STDIN [[WITH] (options) | legacy options]`; `None`
 /// for any other statement (a COPY TO, a COPY from a file or program),
 /// `Some(Err)` for one this does not split.
@@ -106,7 +111,11 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     let (table, columns) = match target.find('(') {
         Some(open) => {
             let close = target.rfind(')')?;
-            let cols = target[open + 1..close].split(',').map(unquote_ident).collect();
+            let list = target.get(open + 1..close)?;
+            if list.split(',').nth(MAX_COLUMNS).is_some() {
+                return Some(Err(format!("54011: a COPY names at most {MAX_COLUMNS} columns")));
+            }
+            let cols = list.split(',').map(unquote_ident).collect();
             (unquote_ident(&target[..open]), Some(cols))
         }
         None => (unquote_ident(target), None),
@@ -117,7 +126,10 @@ pub fn parse(sql: &str) -> Option<Result<CopyIn, String>> {
     }
     let mut c = CopyIn { table, columns, csv: false, delimiter: b'\t', quote: b'"', escape: b'"', header: false, null: b"\\N".to_vec() };
     let mut opts = after[5..].trim();
-    if opts.len() >= 4 && opts[..4].eq_ignore_ascii_case("with") {
+    if opts.len() > MAX_OPTIONS {
+        return Some(Err(format!("54000: the options of a COPY are longer than {MAX_OPTIONS} bytes")));
+    }
+    if opts.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) {
         opts = opts[4..].trim_start();
     }
     let mut explicit_null = None;
@@ -426,6 +438,17 @@ mod tests {
         assert!(parse("COPY t FROM '/etc/passwd'").is_none());
         assert!(parse("COPY t FROM STDIN (FORMAT binary)").unwrap().is_err());
         assert!(parse("COPY t FROM STDIN (HEADER)").unwrap().is_err());
+    }
+
+    #[test]
+    fn a_very_long_copy_statement_is_not_taken_apart() {
+        for sql in [
+            format!("COPY t FROM STDIN {}", "csv ".repeat(100_000)),
+            format!("COPY t FROM STDIN ({}freeze)", "freeze,".repeat(100_000)),
+            format!("COPY t ({}a) FROM STDIN", "a,".repeat(100_000)),
+        ] {
+            assert!(parse(&sql).unwrap().unwrap_err().starts_with("540"), "{}", &sql[..30]);
+        }
     }
 
     #[test]

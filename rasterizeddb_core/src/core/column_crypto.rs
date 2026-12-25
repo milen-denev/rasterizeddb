@@ -91,6 +91,11 @@ pub trait ColumnCrypto: Send + Sync + 'static {
     fn names_any(&self, _sql: &str) -> bool {
         false
     }
+    /// Whether any store this process has read has an encrypted column:
+    /// until one does, [`Self::names_any`] is false whatever it is asked.
+    fn any(&self) -> bool {
+        true
+    }
 }
 
 static HOOKS: OnceLock<Box<dyn ColumnCrypto>> = OnceLock::new();
@@ -162,6 +167,12 @@ pub fn finish(database: &Database, token: u64, ok: bool) {
 /// See [`ColumnCrypto::names_any`]; false without the hooks.
 pub fn names_any(sql: &str) -> bool {
     hooks().is_some_and(|h| h.names_any(sql))
+}
+
+/// See [`ColumnCrypto::any`]; false without the hooks.
+#[inline]
+pub fn any() -> bool {
+    hooks().is_some_and(|h| h.any())
 }
 
 /// See [`ColumnCrypto::rename_table`].

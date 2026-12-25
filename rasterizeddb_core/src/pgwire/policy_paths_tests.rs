@@ -245,6 +245,31 @@ async fn a_body_runs_with_its_callers_policies() {
     assert_eq!(column(&db, &mut s, "SELECT id FROM docs WHERE body = 'p' ORDER BY id").await, ["1", "3"]);
 }
 
+/// A setting a `SECURITY DEFINER` body changes is kept, and the caller is
+/// itself again after it: it stayed the function's owner. The body may not
+/// change role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definers_setting_does_not_make_its_caller_the_owner() {
+    let (db, mut s) = guarded().await;
+    act_as(&mut s, Some("rb"));
+    for sql in [
+        "CREATE FUNCTION performs() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM set_config('app.org', 'd', false); RETURN 1; END $$",
+        "CREATE FUNCTION assigns() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ DECLARE t text; BEGIN t := set_config('app.org', 'd', true); RETURN 1; END $$",
+        "CREATE FUNCTION takes() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM set_config('role', 'ra', false); RETURN 1; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    for call in ["SELECT performs()", "SELECT assigns()"] {
+        assert_eq!(column(&db, &mut s, call).await, ["1"]);
+        assert_eq!(column(&db, &mut s, "SELECT current_user").await, ["ra"], "{call}");
+        assert_eq!(column(&db, &mut s, "SELECT id FROM docs ORDER BY id").await, ["1", "3"], "{call}");
+    }
+    let e = refused(&db, &mut s, "SELECT takes()").await;
+    assert!(e.contains("42501"), "{e}");
+    assert_eq!(column(&db, &mut s, "SELECT current_user").await, ["ra"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_security_definer_body_runs_with_its_owners_policies() {
     let (db, mut s) = guarded().await;

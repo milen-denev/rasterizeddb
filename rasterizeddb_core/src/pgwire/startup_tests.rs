@@ -41,6 +41,7 @@ async fn a_cancel_request_inside_tls_stops_the_statement() {
     let auth = AuthConfig { method: crate::auth::AuthMethod::Trust, ..AuthConfig::default() };
     let context = ConnectionContext {
         too_many: false,
+        arriving: None,
         handshake_finished: StdArc::new(AtomicBool::new(false)),
         limits: ConnectionLimits::default(),
         peer_uid: None,

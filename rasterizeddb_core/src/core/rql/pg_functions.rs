@@ -1286,6 +1286,7 @@ fn range_call(func: PgFunc, args: &[Value]) -> Option<Result<Value, String>> {
 
 /// A structural operator (`PgFunc::StructOp`) over its evaluated operands.
 fn structural(args: &[Value]) -> Result<Value, String> {
+    crate::core::stack_limit::check()?;
     use crate::core::pg_ops::PgOp;
     let symbol = text_of(&args[2]);
     // A range's position against another: `&<`, `&>`, `-|-`.
@@ -1946,6 +1947,31 @@ pub(crate) fn is_keys_test(index: u16) -> bool {
 
 /// Calls `func` over its evaluated arguments.
 pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
+    use crate::core::large_memory::{TOO_LONG, most_per_value, room_for_value};
+    let bytes_of = |v: &Value| match v {
+        Value::Data { bytes, .. } => bytes.len() as u64,
+        Value::Null => 0,
+    };
+    // Most functions make a value about as large as what they are given;
+    // those that make a larger one ask for it where they know it.
+    let largest = args.iter().map(bytes_of).max().unwrap_or(0);
+    let _room = if largest >= 16 << 20 { room_for_value(0, 2 * largest)? } else { None };
+    crate::core::cancel::long_work(largest as usize)?;
+    let made = call_inner(func, args)?;
+    if bytes_of(&made) >= crate::core::large_memory::LARGE as u64 && bytes_of(&made) > most_per_value() {
+        return Err(TOO_LONG.to_string());
+    }
+    Ok(made)
+}
+
+/// Memory for text in `pieces` pieces, `bytes` bytes of it in all, each piece
+/// a string of its own until they are joined.
+fn room_for_pieces(pieces: usize, bytes: usize) -> Result<Option<crate::core::large_memory::Room>, String> {
+    crate::core::large_memory::room_for_value(bytes as u64, 64 * pieces as u64)
+}
+
+fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
+    crate::core::stack_limit::check()?;
     use PgFunc::*;
     let non_strict = matches!(func, DomainValue | Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange | ArrayCtor | ArraySlice | QuantifiedCmp | Concat | ConcatWs | Format | JsonBuildObject | JsonBuildArray | JsonBuildObjectText | JsonBuildArrayText | NumNonnulls | NumNulls | ToJson | ToJsonText | StringToArray | ArrayToString | ArrayAppend | ArrayPrepend | ArrayCat | ArrayPosition | ArrayRemove | ArrayReplace | ArrayFill | FormatType);
     if let More(index) = func {
@@ -2056,14 +2082,19 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             if text.len().saturating_mul(n) > crate::core::rql::type_modifier::MAX_TEXT_LENGTH as usize * 4 {
                 return Err("requested length too large".to_string());
             }
+            let _room = crate::core::large_memory::room_for_value((text.len() * n) as u64, 0)?;
             text_value(text.repeat(n))
         }
-        Concat => text_value(args.iter().filter(|a| !a.is_null()).map(text_of).collect()),
+        Concat => {
+            let _room = room_for_all(args)?;
+            text_value(args.iter().filter(|a| !a.is_null()).map(text_of).collect())
+        }
         ConcatWs => {
             if args[0].is_null() {
                 return Ok(Value::Null);
             }
             let sep = s(0);
+            let _room = room_for_all(args)?;
             text_value(args[1..].iter().filter(|a| !a.is_null()).map(text_of).collect::<Vec<_>>().join(&sep))
         }
         SplitPart => {
@@ -2091,10 +2122,19 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         Translate => {
             let (from, to): (Vec<char>, Vec<char>) = (s(1).chars().collect(), s(2).chars().collect());
+            // A long list is looked up, not walked for every character of
+            // the text; of one written twice the first counts.
+            let mut index: ahash::HashMap<char, usize> = Default::default();
+            if from.len() > 32 {
+                for (i, c) in from.iter().enumerate() {
+                    index.entry(*c).or_insert(i);
+                }
+            }
+            let at = |c: char| if from.len() > 32 { index.get(&c).copied() } else { from.iter().position(|f| *f == c) };
             text_value(
                 s(0)
                     .chars()
-                    .filter_map(|c| match from.iter().position(|f| *f == c) {
+                    .filter_map(|c| match at(c) {
                         Some(i) => to.get(i).copied(),
                         None => Some(c),
                     })
@@ -2344,6 +2384,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             if n > 1_000_000 {
                 return Err("array size exceeds the maximum allowed".to_string());
             }
+            let _room = room_for_pieces(n, n * text_of(&args[0]).len())?;
             let copies: Vec<Value> = std::iter::repeat_n(args[0].clone(), n).collect();
             if copies.is_empty() {
                 let empty: Vec<Value> = Vec::new();
@@ -2988,6 +3029,16 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             let text = s(0);
             let null_as = args.get(2).filter(|a| !a.is_null()).map(text_of);
+            // Each part is held three times over while the array is made.
+            let _room = if text.len() < 1 << 16 {
+                None
+            } else if args[1].is_null() {
+                room_for_pieces(3 * text.len(), text.len())?
+            } else if s(1).is_empty() {
+                None
+            } else {
+                room_for_pieces(3 * text.matches(s(1).as_str()).count(), text.len())?
+            };
             let parts: Vec<String> = if args[1].is_null() {
                 text.chars().map(|c| c.to_string()).collect()
             } else if s(1).is_empty() {
@@ -3013,8 +3064,11 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             let elements = array_elements(&s(0))?;
             let null_as = args.get(2).filter(|a| !a.is_null()).map(text_of);
+            let between = s(1);
+            let whole = elements.iter().map(|e| between.len() + e.as_ref().or(null_as.as_ref()).map_or(0, String::len)).sum();
+            let _room = room_for_pieces(elements.len(), whole)?;
             let shown: Vec<String> = elements.into_iter().filter_map(|e| e.or_else(|| null_as.clone())).collect();
-            text_value(shown.join(&s(1)))
+            text_value(shown.join(&between))
         }
         Cardinality => int_value(array_elements(&s(0))?.len() as i64),
         JsonbSet => {
@@ -3242,6 +3296,12 @@ fn numeric_sqrt(n: &WideNum) -> Result<AnyNum, String> {
     n.sqrt_at(rscale).map(AnyNum::from).ok_or_else(|| "numeric out of range".to_string())
 }
 
+/// The memory a concatenation of all of `args` takes.
+fn room_for_all(args: &[Value]) -> Result<Option<crate::core::large_memory::Room>, String> {
+    let all: usize = args.iter().map(|a| if let Value::Data { bytes, .. } = a { bytes.len() } else { 0 }).sum();
+    crate::core::large_memory::room_for_value(all as u64, 0)
+}
+
 fn quote_literal(text: &str) -> String {
     let escaped = text.replace('\'', "''");
     if text.contains('\\') {
@@ -3281,6 +3341,7 @@ fn format_text(args: &[Value]) -> Result<String, String> {
     };
     let zero_position = || "format specifies argument 0, but arguments are numbered from 1".to_string();
     let mut out = String::new();
+    let mut room = crate::core::large_memory::Growth::default();
     // The argument the next unnumbered specifier takes (`args[0]` is the
     // format itself).
     let mut next = 1usize;
@@ -3390,6 +3451,8 @@ fn format_text(args: &[Value]) -> Result<String, String> {
         };
         // The pad counts characters, as PostgreSQL's `pg_mbstrlen`.
         let pad = width.saturating_sub(text.chars().count());
+        // A width is a number of the client's, up to 2 GB for each `%s`.
+        room.reach_value((out.len() + pad + text.len()) as u64)?;
         if !left {
             out.extend(std::iter::repeat_n(' ', pad));
         }
@@ -3420,7 +3483,7 @@ fn regexp_replace(text: &str, pattern: &str, replacement: &str, flags: &str) -> 
     let global = flags.contains('g');
     let compile_flags: String = flags.chars().filter(|c| *c != 'g').collect();
     let re = crate::core::rql::pg_regex::compile_cached(pattern, &compile_flags).map_err(|e| e.message())?;
-    match re.replace(text, replacement, global) {
+    match re.replace(text, replacement, global)? {
         Some(out) => Ok(text_value(out)),
         None => Err(format!("regexp_replace over non-ASCII text with the pattern '{pattern}' is not supported yet")),
     }
@@ -4282,6 +4345,28 @@ mod tests {
     }
     fn shown(v: Value) -> String {
         text_of(&v)
+    }
+
+    #[test]
+    fn a_repeated_text_is_measured_before_it_is_made() {
+        let many = |n: i64| call(PgFunc::Repeat, &[text_value("xy".to_string()), int_value(n)]);
+        let Ok(Value::Data { bytes, .. }) = many(1 << 20) else { panic!("2 MB of text") };
+        assert_eq!(bytes.len(), 2 << 20);
+        assert!(many(1 << 30).unwrap_err().contains("requested length too large"));
+    }
+
+    #[test]
+    fn a_width_of_two_gigabytes_is_refused_before_it_is_made() {
+        let e = call(PgFunc::Format, &[t("%2000000000s"), t("a")]).unwrap_err();
+        assert_eq!(e, crate::core::large_memory::TOO_LONG);
+        assert_eq!(shown(call(PgFunc::Format, &[t("%5s|%-3s"), t("a"), t("b")]).unwrap()), "    a|b  ");
+    }
+
+    #[test]
+    fn a_long_translate_list_takes_the_first_of_a_character() {
+        let (from, to): (String, String) = (('a'..='z').chain('A'..='Z').chain(['a']).collect(), ('A'..='Z').chain('a'..='y').collect());
+        // `Z` has nothing across from it, and the second `a` never counts.
+        assert_eq!(shown(call(PgFunc::Translate, &[t("aZb-z"), t(&from), t(&to)]).unwrap()), "AB-Z");
     }
 
     #[test]

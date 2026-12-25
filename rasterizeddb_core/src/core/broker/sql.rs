@@ -569,6 +569,7 @@ fn run(broker: &Broker, toks: Vec<Tok>, g: &mut Gate) -> Result<Vec<Vec<Cell>>, 
     if p.kw("PUBLISH") {
         let topic = broker.require_topic(&p.name("a topic or queue name")?).map_err(err)?;
         g.topic(&topic.name, Need::Produce)?;
+        broker.takes_messages().map_err(err)?;
         let (bytes, partition) = message(&mut p)?;
         let mut bytes = bytes;
         let (part, a) = broker
@@ -580,6 +581,7 @@ fn run(broker: &Broker, toks: Vec<Tok>, g: &mut Gate) -> Result<Vec<Vec<Cell>>, 
         let exchange = p.name("an exchange name")?;
         let key = p.name("a routing key")?;
         g.access.publish(&exchange, &key).map_err(err)?;
+        broker.takes_messages().map_err(err)?;
         let (mut bytes, _) = message(&mut p)?;
         let placed = broker.publish(&exchange, &key, &mut bytes, false).map_err(err)?;
         return Ok(placed

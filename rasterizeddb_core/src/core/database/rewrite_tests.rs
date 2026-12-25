@@ -277,3 +277,145 @@ async fn a_rewrite_keeps_the_primary_key() {
     assert_eq!(key(&db).as_deref(), Some("id"), "the rewrite dropped the PRIMARY KEY");
     shut(db, root);
 }
+
+/// A statement asked to stop at any read of its text, before, inside or
+/// after the step that replaces the table's files, does all of its work or
+/// none: a failed ALTER leaves the table as it was and still serving, and a
+/// failed CREATE TABLE AS leaves no table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_ended_while_it_reads_its_text_leaves_no_half() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, unwind_tests::ending_at};
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let db = Arc::new(open(root).await);
+    let long = "x".repeat(600);
+    exec(&db, "CREATE TABLE wide (id INT PRIMARY KEY, t TEXT)").await.unwrap();
+    for id in 0..3 {
+        exec(&db, &format!("INSERT INTO wide (id, t) VALUES ({id}, '{long}')")).await.unwrap();
+    }
+    let rows = async |table: &str| {
+        let sql = format!("SELECT id FROM {table} WHERE t = '{long}'");
+        let tx = crate::core::mvcc::transaction::FROZEN_TX;
+        crate::core::rql::executor::run_query_rows_scaled(&sql, &db, tx).await.unwrap().0.len()
+    };
+    let stopped = async |at: u64, sql: &str| {
+        let signal = std::sync::Arc::new(StatementCancel::new(None));
+        let work = crate::core::stack_limit::caught(Box::pin(exec(&db, sql)));
+        ending_at(at, STATEMENT_CANCEL.scope(signal, work)).await
+    };
+    // A column added and taken back stays in the header as a dropped one.
+    let live = |db: &Database| {
+        let all = fingerprint(db, "wide");
+        let (fields, rest) = all.split_once("]\n").expect("the fields come first");
+        let fields: Vec<String> = fields.split(", ").filter(|f| !f.ends_with(":dead\"")).map(str::to_string).collect();
+        (fields, rest.to_string())
+    };
+    let mut ended = [0, 0];
+    for (kind, ended) in ended.iter_mut().enumerate() {
+        for step in 0.. {
+            assert!(step < 16, "no end to the statement's reads");
+            let sql = match kind {
+                // The CHECK is as long as one may be, which is long enough to be counted.
+                0 => {
+                    let mut check = format!("c{step} <> '");
+                    check.push_str(&"x".repeat(511 - check.len()));
+                    format!("ALTER TABLE wide ADD COLUMN c{step} TEXT DEFAULT (md5(random()::text)) CHECK ({check}')")
+                }
+                _ => format!("CREATE TABLE twin AS SELECT id, t FROM wide WHERE t = '{long}'"),
+            };
+            let was = live(&db);
+            let (out, reached) = stopped(1 << step, &sql).await;
+            assert_eq!(rows("wide").await, 3, "read {}: {out:?}", 1 << step);
+            match out {
+                Err(e) => {
+                    assert!(reached, "{e}");
+                    *ended += 1;
+                    assert_eq!(live(&db), was, "read {}: {e}", 1 << step);
+                    assert!(!db.has_table("twin"), "read {}: a table was left: {e}", 1 << step);
+                }
+                Ok(_) if kind == 1 => {
+                    assert_eq!(rows("twin").await, 3);
+                    exec(&db, "DROP TABLE twin").await.unwrap();
+                }
+                Ok(_) => assert_ne!(live(&db), was),
+            }
+            if !reached {
+                break;
+            }
+        }
+    }
+    assert!(ended.iter().all(|n| *n > 0), "nothing was ended: {ended:?}");
+    shut(db, root);
+}
+
+/// An added column and the CHECK written on it come together or not at all,
+/// wherever between the two the statement is asked to stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_ended_between_its_actions_leaves_no_column() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, unwind_tests::ending_at};
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let db = Arc::new(open(root).await);
+    exec(&db, "CREATE TABLE wide (id INT PRIMARY KEY)").await.unwrap();
+    exec(&db, "INSERT INTO wide (id) VALUES (1)").await.unwrap();
+    let mut ended = 0usize;
+    for step in 0usize.. {
+        assert!(step < 16, "no end to the statement's reads");
+        // As long as a CHECK may be, which is long enough to be counted.
+        let mut check = format!("c{step} <> '");
+        check.push_str(&"x".repeat(511 - check.len()));
+        let sql = format!("ALTER TABLE wide ADD COLUMN c{step} TEXT DEFAULT 'a' CHECK ({check}')");
+        let signal = std::sync::Arc::new(StatementCancel::new(None));
+        let work = crate::core::stack_limit::caught(Box::pin(exec(&db, &sql)));
+        let (out, reached) = ending_at(1 << step, STATEMENT_CANCEL.scope(signal, work)).await;
+        let (column, checked) = {
+            let view = db.schema_view("wide").expect("the table");
+            let schema = view.schema();
+            let column = schema.fields.iter().any(|f| !f.is_deleted && f.name == format!("c{step}"));
+            (column, schema.checks.iter().filter(|c| !c.is_deleted).count())
+        };
+        ended += usize::from(out.is_err());
+        assert_eq!(column, out.is_ok(), "read {}: {out:?}", 1 << step);
+        assert_eq!(checked, step + 1 - ended, "read {}: {out:?}", 1 << step);
+        if !reached {
+            break;
+        }
+    }
+    assert!(ended > 0, "nothing was ended");
+    shut(db, root);
+}
+
+/// A step that unwinds while the table's files are replaced puts the old
+/// ones back, as one that fails does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_that_unwinds_leaves_the_old_table() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path();
+    let db = Arc::new(open(root).await);
+    exec(&db, "CREATE TABLE r_unw (id INT PRIMARY KEY, v TEXT)").await.unwrap();
+    for i in 0..10 {
+        exec(&db, &format!("INSERT INTO r_unw (id, v) VALUES ({i}, 'v{i}')")).await.unwrap();
+    }
+    let was = fingerprint(&db, "r_unw");
+    for (label, sql) in [
+        ("mid_fill", "ALTER TABLE r_unw ADD COLUMN extra INT DEFAULT 1"),
+        ("metadata_after_work", "ALTER TABLE r_unw RENAME COLUMN v TO w"),
+    ] {
+        let guard = failpoint::arm(
+            &format!("test.rewrite.{label}"),
+            root,
+            1,
+            std::sync::Arc::new(|_hit: &failpoint::Hit<'_>| -> failpoint::Outcome {
+                crate::core::stack_limit::unwind_with("the test ends it here".to_string())
+            }),
+        );
+        let out = exec(&db, sql).await;
+        drop(guard);
+        assert!(out.as_ref().is_err_and(|e| e.contains("the test ends it here")), "{label}: {out:?}");
+        assert_eq!(fingerprint(&db, "r_unw"), was, "{label}");
+        let tx = crate::core::mvcc::transaction::FROZEN_TX;
+        let rows = crate::core::rql::executor::run_query_rows_scaled("SELECT v FROM r_unw", &db, tx).await.unwrap().0;
+        assert_eq!(rows.len(), 10, "{label}");
+    }
+    shut(db, root);
+}

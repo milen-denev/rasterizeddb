@@ -1230,6 +1230,12 @@ impl TransactionManager {
         self.inner_write().statement_scoped.remove(&tx);
     }
 
+    /// Whether `tx`'s next write may be its last: an autocommit statement's
+    /// that nothing took out ([`Self::forbid_in_place`]).
+    pub fn is_statement_scoped(&self, tx: TxId) -> bool {
+        self.inner.read().statement_scoped.contains(&tx)
+    }
+
     /// Starts a transaction that ends with the statement that opened it.
     ///
     /// This is autocommit. Marking it matters because such a transaction can
