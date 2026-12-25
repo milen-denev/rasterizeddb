@@ -614,6 +614,13 @@ impl ShardMachine {
                     }
                 }
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
+                // The rows go past the executor, which notes a write of the
+                // grants for a statement: they are read again after this one.
+                let tables = c.ops.iter().filter_map(|op| match op {
+                    Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                    Op::Ddl { .. } => None,
+                });
+                crate::core::rql::privileges::note_applied(&db, tables, tx);
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the

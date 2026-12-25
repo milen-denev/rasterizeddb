@@ -1097,6 +1097,14 @@ pub fn note_catalogue_write(database: u64, tx: TxId) {
     cache::wrote(database, Some(tx));
 }
 
+/// [`note_catalogue_write`] for `tx`, about to commit, when one of `tables`,
+/// whose rows it wrote, is the permission catalogue.
+pub fn note_applied<'a>(database: &Database, mut tables: impl Iterator<Item = &'a str>, tx: TxId) {
+    if tables.any(|t| t == ACL_TABLE) {
+        note_catalogue_write(database.id, tx);
+    }
+}
+
 fn run(
     database: &Arc<Database>,
     sql: &str,
@@ -1858,6 +1866,22 @@ mod r2r3_tests {
         ];
         assert_eq!(roles_of(&rows, "u"), vec!["u".to_string(), "h".to_string()]);
         assert_eq!(settable_roles(&rows, "u"), vec!["u".to_string(), "g".to_string()]);
+    }
+
+    /// What was read of the grants is read again after applied rows of them,
+    /// and only after those.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applied_rows_of_grants_are_read_again() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let seen = settled_generation(&db);
+        let tx = db.transactions.begin();
+        note_applied(&db, ["t", "u"].into_iter(), tx);
+        assert_eq!(settled_generation(&db), seen, "neither holds grants");
+        note_applied(&db, ["t", ACL_TABLE].into_iter(), tx);
+        let running = settled_generation(&db);
+        assert_ne!(running, seen);
+        db.transactions.abort(tx);
+        assert_ne!(settled_generation(&db), running, "its end shows what it wrote");
     }
 
     #[test]

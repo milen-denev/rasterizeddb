@@ -27077,6 +27077,10 @@ pub(crate) fn note_fill(database: &Arc<Database>, tx: TxId, sql: &str, temp: &st
 pub(crate) static DIRECT_FILLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table: Option<&str>) {
+    // (Whoever wrote it, and whether or not a peer is told.)
+    if table.is_some_and(|t| t == crate::core::rql::privileges::ACL_TABLE) {
+        crate::core::rql::privileges::note_catalogue_write(database.id, tx);
+    }
     // A write that is this node's alone (its first-start catalogues, a
     // sequence's reservation): certified replication's capture, which runs
     // at the storage layer and may be on another task, drops what the
@@ -27087,9 +27091,6 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
     {
         crate::core::shard::capture::drop_ops(database.id, tx);
         return;
-    }
-    if table.is_some_and(|t| t == crate::core::rql::privileges::ACL_TABLE) {
-        crate::core::rql::privileges::note_catalogue_write(database.id, tx);
     }
     if depth == 0 {
         database.replication.note_statement(tx, sql, table);
