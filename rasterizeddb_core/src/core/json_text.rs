@@ -21,6 +21,280 @@ fn malformed(at: usize) -> String {
     format!("invalid input syntax for type json: malformed document at byte {at}")
 }
 
+/// The head of every refusal of a text that is no document.
+pub(crate) const REFUSED: &str = "invalid input syntax for type json";
+
+/// The refusal of `text`, with what PostgreSQL tells as its DETAIL and its
+/// CONTEXT; `reason`, the reader's own words, where [`fault`] finds none.
+pub fn refusal(text: &str, reason: &str) -> String {
+    match fault(text) {
+        Some((detail, context)) => format!("{REFUSED} (DETAIL: {detail}) (CONTEXT: {context})"),
+        None => format!("{REFUSED}: {reason}"),
+    }
+}
+
+/// A token as PostgreSQL's `jsonapi.c` cuts them; a literal or a number is a
+/// `Scalar`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Punct(u8),
+    Str,
+    Scalar,
+    End,
+}
+
+struct Lexer<'a> {
+    text: &'a str,
+    /// The token last read.
+    span: Span,
+    token: Token,
+    line: usize,
+    line_start: usize,
+}
+
+impl Lexer<'_> {
+    /// Reads the next token; the DETAIL where there is none.
+    fn next(&mut self) -> Result<(), String> {
+        let b = self.text.as_bytes();
+        let in_a_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+        let mut i = self.span.end;
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+            if b[i - 1] == b'\n' {
+                self.line += 1;
+                self.line_start = i;
+            }
+        }
+        let start = i;
+        let Some(&first) = b.get(i) else {
+            (self.span, self.token) = (i..i, Token::End);
+            return Ok(());
+        };
+        match first {
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                (self.span, self.token) = (i..i + 1, Token::Punct(first));
+                return Ok(());
+            }
+            b'"' => {
+                self.span = start..self.string(start)?;
+                self.token = Token::Str;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut good = true;
+        if first == b'-' || first.is_ascii_digit() {
+            let digits = |mut i: usize| {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                i
+            };
+            i += usize::from(first == b'-');
+            let whole = i;
+            i = if b.get(i) == Some(&b'0') { i + 1 } else { digits(i) };
+            good = i > whole;
+            if good && b.get(i) == Some(&b'.') {
+                let from = i + 1;
+                i = digits(from);
+                good = i > from;
+            }
+            if good && matches!(b.get(i), Some(b'e' | b'E')) {
+                i += 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+                let from = i;
+                i = digits(from);
+                good = i > from;
+            }
+        }
+        let read = i;
+        while i < b.len() && in_a_word(b[i]) {
+            i += 1;
+        }
+        good &= match first == b'-' || first.is_ascii_digit() {
+            true => i == read,
+            false => matches!(&b[start..i], b"true" | b"false" | b"null"),
+        };
+        // (A character of its own is a token of one.)
+        self.span = start..i.max(start + 1);
+        if !good {
+            return Err(format!("Token \"{}\" is invalid.", &self.text[self.span.clone()]));
+        }
+        self.token = Token::Scalar;
+        Ok(())
+    }
+
+    /// Where the string from `start` ends.
+    fn string(&mut self, start: usize) -> Result<usize, String> {
+        let b = self.text.as_bytes();
+        let past = |at: usize| at + self.text[at..].chars().next().map_or(0, char::len_utf8);
+        let mut i = start + 1;
+        loop {
+            let unfinished = || (start..b.len(), format!("Token \"{}\" is invalid.", &self.text[start..]));
+            let (span, detail) = match b.get(i) {
+                None => unfinished(),
+                Some(b'"') => return Ok(i + 1),
+                Some(c) if *c < 0x20 => (start..i, format!("Character with value 0x{c:02x} must be escaped.")),
+                Some(b'\\') => match b.get(i + 1) {
+                    None => unfinished(),
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                        i += 2;
+                        continue;
+                    }
+                    Some(b'u') => match (i + 2..i + 6).find(|at| !b.get(*at).is_some_and(u8::is_ascii_hexdigit)) {
+                        None => {
+                            i += 6;
+                            continue;
+                        }
+                        Some(at) if at >= b.len() => unfinished(),
+                        Some(at) => (start..past(at), "\"\\u\" must be followed by four hexadecimal digits.".to_string()),
+                    },
+                    Some(_) => {
+                        let end = past(i + 1);
+                        (start..end, format!("Escape sequence \"{}\" is invalid.", &self.text[i..end]))
+                    }
+                },
+                Some(_) => {
+                    i += 1;
+                    continue;
+                }
+            };
+            self.span = span;
+            return Err(detail);
+        }
+    }
+
+    /// `Expected …, but found "x".`
+    fn unexpected(&self, expected: &str) -> String {
+        match self.token {
+            Token::End => "The input string ended unexpectedly.".to_string(),
+            _ => format!("Expected {expected}, but found \"{}\".", &self.text[self.span.clone()]),
+        }
+    }
+
+    /// The line the reading stopped in: the end of it that was read.
+    fn context(&self) -> String {
+        let b = self.text.as_bytes();
+        let end = self.span.end;
+        let mut from = self.line_start.min(end);
+        while end - from >= 50 {
+            from += self.text[from..].chars().next().map_or(1, char::len_utf8);
+        }
+        if from - self.line_start.min(from) <= 3 {
+            from = self.line_start.min(from);
+        }
+        let before = if from > self.line_start { "..." } else { "" };
+        let goes_on = self.token != Token::End && b.get(end).is_some_and(|c| !matches!(c, b'\n' | b'\r'));
+        format!("JSON data, line {}: {before}{}{}", self.line, &self.text[from..end], if goes_on { "..." } else { "" })
+    }
+
+    /// Reads one document to the end of the text.
+    fn document(&mut self) -> Result<(), String> {
+        const OPEN_OBJECT: Token = Token::Punct(b'{');
+        const OPEN_ARRAY: Token = Token::Punct(b'[');
+        // The bracket that ends each object and array around the token.
+        let mut open: Vec<u8> = Vec::new();
+        self.next()?;
+        loop {
+            // A value.
+            match self.token {
+                OPEN_OBJECT => {
+                    self.next()?;
+                    if self.token != Token::Punct(b'}') {
+                        if self.token != Token::Str {
+                            return Err(self.unexpected("string or \"}\""));
+                        }
+                        open.push(b'}');
+                        self.label()?;
+                        continue;
+                    }
+                }
+                OPEN_ARRAY => {
+                    self.next()?;
+                    if self.token != Token::Punct(b']') {
+                        open.push(b']');
+                        continue;
+                    }
+                }
+                Token::Str | Token::Scalar => {}
+                _ => return Err(self.unexpected("JSON value")),
+            }
+            self.next()?;
+            // What follows it.
+            loop {
+                let Some(&close) = open.last() else {
+                    return match self.token {
+                        Token::End => Ok(()),
+                        _ => Err(self.unexpected("end of input")),
+                    };
+                };
+                if self.token == Token::Punct(close) {
+                    open.pop();
+                    self.next()?;
+                    continue;
+                }
+                if self.token != Token::Punct(b',') {
+                    return Err(self.unexpected(if close == b'}' { "\",\" or \"}\"" } else { "\",\" or \"]\"" }));
+                }
+                self.next()?;
+                if close == b'}' {
+                    if self.token != Token::Str {
+                        return Err(self.unexpected("string"));
+                    }
+                    self.label()?;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Past a member's name and its colon.
+    fn label(&mut self) -> Result<(), String> {
+        self.next()?;
+        if self.token != Token::Punct(b':') {
+            return Err(self.unexpected("\":\""));
+        }
+        self.next()
+    }
+}
+
+/// Why `text` is no document, as PostgreSQL tells it: the DETAIL and the
+/// CONTEXT. `None` for one that is, and for a fault it does not look for (a
+/// lone surrogate, a number too large).
+pub fn fault(text: &str) -> Option<(String, String)> {
+    let mut lexer = Lexer { text, span: 0..0, token: Token::Scalar, line: 1, line_start: 0 };
+    let detail = lexer.document().err()?;
+    Some((detail, lexer.context()))
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::fault;
+
+    /// Breaks when the words differ from PostgreSQL 18's.
+    #[test]
+    fn a_text_that_is_no_document_says_why() {
+        for (text, detail, context) in [
+            (r#"{"a":1,}"#, r#"Expected string, but found "}"."#, r#"1: {"a":1,}"#),
+            ("{a:1}", r#"Token "a" is invalid."#, "1: {a..."),
+            ("", "The input string ended unexpectedly.", "1: "),
+            ("[1,2", "The input string ended unexpectedly.", "1: [1,2"),
+            ("tru", r#"Token "tru" is invalid."#, "1: tru"),
+            (r#"{"a" 1}"#, r#"Expected ":", but found "1"."#, r#"1: {"a" 1..."#),
+            ("1 2", r#"Expected end of input, but found "2"."#, "1: 1 2"),
+            (r#""abc"#, r#"Token ""abc" is invalid."#, r#"1: "abc"#),
+            (r#""\x""#, r#"Escape sequence "\x" is invalid."#, r#"1: "\x..."#),
+            ("01", r#"Token "01" is invalid."#, "1: 01"),
+            ("[1 2]", r#"Expected "," or "]", but found "2"."#, "1: [1 2..."),
+            ("{\"a\":1,\n\"b\":tru}", r#"Token "tru" is invalid."#, r#"2: "b":tru..."#),
+        ] {
+            assert_eq!(fault(text), Some((detail.to_string(), format!("JSON data, line {context}"))), "{text}");
+        }
+        for text in ["1", " [1, {\"a\": [] , \"b\":{}}, -1.5e+3 ] ", r#""\u00e9\n""#, "null"] {
+            assert_eq!(fault(text), None, "{text}");
+        }
+    }
+}
+
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;

@@ -10919,7 +10919,7 @@ async fn retype_using(
                             .map_err(|_| format!("the USING value for column \"{column}\" could not be read"))?
                     };
                     let encoded = crate::core::jsonb::encode_text(&text)
-                        .map_err(|e| format!("invalid input syntax for type json: {e}"))?;
+                        .map_err(|e| crate::core::json_text::refusal(&text, &e))?;
                     Some(if *t == DbType::JSONB { encoded } else { text.into_bytes() })
                 }
                 (Value::Data { bytes, db_type }, RetypeTarget::Raw(t)) => {

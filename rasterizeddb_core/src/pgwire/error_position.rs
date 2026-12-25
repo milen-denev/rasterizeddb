@@ -82,6 +82,20 @@ fn detailed(message: &str) -> Option<(&str, &str)> {
     message.strip_suffix(')')?.rsplit_once(" (DETAIL: ")
 }
 
+/// A refusal of a text that is no document (`json_text::refusal`): its
+/// message, and its DETAIL and CONTEXT. Any other message as it is.
+pub(super) fn of_a_document(message: &str) -> (&str, Option<(&str, &str)>) {
+    use crate::core::json_text::REFUSED;
+    let told = || {
+        let rest = message.strip_prefix(REFUSED)?.strip_prefix(" (DETAIL: ")?;
+        rest.strip_suffix(')')?.split_once(") (CONTEXT: ")
+    };
+    match told() {
+        Some(told) => (REFUSED, Some(told)),
+        None => (message, None),
+    }
+}
+
 /// `message` taken apart. `called` is false where a function is named by a
 /// statement about it (`DROP FUNCTION f()`), for which there is no advice.
 pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'m> {
@@ -95,6 +109,10 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
         }
         text
     };
+    // A text that is no document: both quote it.
+    if let (said, Some((detail, _))) = of_a_document(message) {
+        return Told { message: said, detail: Some(detail.to_string()), hint: None };
+    }
     // (An exclusion's ends with a row's values.)
     if sqlstate == "23P01" {
         return Told { message, detail: None, hint: None };
@@ -197,7 +215,9 @@ pub(super) fn plain_words(message: &str) -> &str {
     if let Some(refused) = without_its_column(rest) {
         return refused;
     }
-    let whole = rest.starts_with("operator does not exist: ") || (rest.starts_with("argument of ") && rest.contains(" must be type boolean, not type "));
+    let whole = of_a_document(rest).1.is_some()
+        || rest.starts_with("operator does not exist: ")
+        || (rest.starts_with("argument of ") && rest.contains(" must be type boolean, not type "));
     if whole { rest } else { message }
 }
 
@@ -314,6 +334,25 @@ pub(super) fn find(text: &str, message: &str) -> Option<usize> {
 }
 
 fn locate(text: &str, message: &str) -> Option<usize> {
+    // The literal that is no document, told by what is wrong in it.
+    if let (_, Some((detail, context))) = of_a_document(message) {
+        let bytes = text.as_bytes();
+        let faulty = |value: &str| crate::core::json_text::fault(value).is_some_and(|(d, c)| d == detail && c == context);
+        let mut escaped = false;
+        let at = scan(text, |i| {
+            if bytes[i] != b'\'' {
+                return false;
+            }
+            escaped = crate::core::sql_scan::is_escape_string_quote(bytes, i);
+            let end = crate::core::sql_scan::string_literal_end(bytes, i, escaped);
+            let body = &text[i + 1..body_end(bytes, i, end, b'\'')];
+            match escaped {
+                true => crate::core::value_codec::unescape_e_string(body).is_ok_and(|value| faulty(&value)),
+                false => faulty(&body.replace("''", "'")),
+            }
+        })?;
+        return Some(at - usize::from(escaped));
+    }
     // The literal an input error quotes: `invalid input value for enum t:
     // "x"`, `invalid input syntax for type integer: "x"`.
     if message.starts_with("invalid input value for enum ") || message.starts_with("invalid input syntax for type ") {
@@ -512,6 +551,20 @@ fn literal(text: &str, value: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_that_is_no_document_is_told_in_fields() {
+        let message = crate::core::json_text::refusal("{it's", "");
+        let wrapped = format!("could not compile the query plan: {message}");
+        assert_eq!(plain_words(&wrapped), message);
+        assert_eq!(plain_words(&format!("{message} for column \"a\"")), message);
+        let read = told("22P02", &message, true);
+        assert_eq!((read.message, read.detail.as_deref()), ("invalid input syntax for type json", Some("Token \"it\" is invalid.")));
+        assert_eq!(of_a_document(&message).1.map(|(_, context)| context), Some("JSON data, line 1: {it..."));
+        assert_eq!(find("SELECT '1', '{it''s'::json", &message), Some(13));
+        assert_eq!(find("SELECT E'{it\\'s'::json", &message), Some(8));
+        assert_eq!(super::super::sqlstate_for(&message), "22P02");
+    }
 
     #[test]
     fn an_unclosed_quote_ending_in_a_wide_character_is_no_panic() {

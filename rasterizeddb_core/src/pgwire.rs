@@ -10775,6 +10775,7 @@ where
         // (A constraint's own words, which name its key, table and column.)
         _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
         // (Of two types in one column of its own set operation.)
+        _ if error_position::of_a_document(of_a_subquery).1.is_some() => ("22P02", of_a_subquery),
         _ if of_a_subquery.len() < message.len() && of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
         _ if of_a_subquery.len() < message.len() && of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
         _ => (sqlstate, message),
@@ -20154,6 +20155,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") || m[..at].contains("could not create exclusion constraint") => &m[..at],
         _ => m.as_str(),
     };
+    // What is wrong in a document quotes it.
+    let m = match m.find("invalid input syntax for type json (detail: ") {
+        Some(at) => &m[..at + "invalid input syntax for type json".len()],
+        None => m,
+    };
     // And so is a row told with it (`rql::failing_row`).
     let m = m.split("failing row contains ").next().unwrap_or(m);
     let has = |needle: &str| m.contains(needle);
@@ -27965,6 +27971,16 @@ where
     // another statement reads: it passes the message on whole.)
     // What a `RAISE` said beside its message.
     let raised = crate::core::notice::raised(message);
+    let document = match raised.is_some() || INTERNAL_RUN.try_with(|_| ()).is_ok() {
+        true => None,
+        false => error_position::of_a_document(message).1.map(|(_, context)| context),
+    };
+    // (What was read comes before where it stands.)
+    let context = match (document, context) {
+        (Some(document), Some(place)) => Some(format!("{document}\n{place}")),
+        (of_either, or) => of_either.or(or).map(str::to_string),
+    };
+    let context = context.as_deref();
     let told = match raised.is_some() || INTERNAL_RUN.try_with(|_| ()).is_ok() {
         true => error_position::Told { message, detail: None, hint: None },
         false => error_position::told(sqlstate, message, called),

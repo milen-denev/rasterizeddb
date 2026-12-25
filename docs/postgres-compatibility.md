@@ -1044,6 +1044,9 @@ security holds it. For a row with a document kept in a table of its own, or in a
 table with encrypted columns, there is no DETAIL. A `NOT NULL` violation names its row
 the same way.
 
+A text that is no JSON document is refused with PostgreSQL's DETAIL (`Token "a" is
+invalid.`) and CONTEXT (`JSON data, line 1: {a...`).
+
 Single-column constraints declared inline live on `SchemaField.is_unique`;
 everything table-level lives in a per-table sidecar, because a schema flag
 carries no constraint name and `DROP CONSTRAINT` could never have found one.

@@ -601,3 +601,18 @@ async fn a_misplaced_aggregate_is_told_by_its_clause() {
     ])
     .await;
 }
+
+/// Breaks when a text that is no document is refused in the reader's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_that_is_no_document_is_refused_as_postgresql_does() {
+    in_order(&[
+        ("CREATE TABLE jb (j jsonb, t json)", ""),
+        ("INSERT INTO jb VALUES ('{\"a\":1}', '[1]')", ""),
+        ("SELECT '{\"a\":1,}'::jsonb", "!22P02 invalid input syntax for type json"),
+        ("SELECT 'x y'::json", "!22P02 invalid input syntax for type json"),
+        ("INSERT INTO jb VALUES ('{bad', '1')", "!22P02 invalid input syntax for type json"),
+        ("SELECT 1 FROM jb WHERE j @> '{x'", "!22P02 invalid input syntax for type json"),
+        ("SELECT ('{' || 'a')::jsonb", "!22P02 invalid input syntax for type json"),
+    ])
+    .await;
+}

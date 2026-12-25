@@ -992,7 +992,10 @@ fn json_path_of(v: &Value) -> Result<Vec<String>, String> {
 fn jsonb_of(v: &Value) -> Result<Vec<u8>, String> {
     match v {
         Value::Data { bytes, db_type: DbType::JSONB } => Ok(bytes.clone()),
-        other => crate::core::jsonb::encode_text(&text_of(other)).map_err(|e| format!("invalid input syntax for type json: {e}")),
+        other => {
+            let text = text_of(other);
+            crate::core::jsonb::encode_text(&text).map_err(|e| crate::core::json_text::refusal(&text, &e))
+        }
     }
 }
 
@@ -1436,7 +1439,7 @@ fn structural(args: &[Value]) -> Result<Value, String> {
                     (&encoded, left_type.clone())
                 }
                 None if *left_type == DbType::JSONB => {
-                    return Err(format!("invalid input syntax for type json: {}", crate::core::value_codec::quote_sql(&text)));
+                    return Err(crate::core::json_text::refusal(&text, &crate::core::value_codec::quote_sql(&text)));
                 }
                 None => (right, right_type),
             }
@@ -3056,7 +3059,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         JsonbArrayLength => {
             let document: serde_json::Value = match &args[0] {
                 Value::Data { bytes, db_type: DbType::JSONB } => crate::core::jsonb::decode(bytes)?,
-                other => serde_json::from_str(&text_of(other)).map_err(|e| format!("invalid input syntax for type json: {e}"))?,
+                other => {
+                    let text = text_of(other);
+                    serde_json::from_str(&text).map_err(|e| crate::core::json_text::refusal(&text, &e.to_string()))?
+                }
             };
             match document {
                 serde_json::Value::Array(items) => int_value(items.len() as i64),
