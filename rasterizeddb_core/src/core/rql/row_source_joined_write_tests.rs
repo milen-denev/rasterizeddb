@@ -506,3 +506,52 @@ async fn an_upserts_values_are_found_by_key_alike() {
     .await;
     close(db, dir.path());
 }
+
+async fn found(db: &Arc<Database>, sql: &str) -> usize {
+    rows(db, sql).await.len()
+}
+
+/// A `NUMERIC` of the source in an expression is a `NUMERIC` there: whole, it
+/// is no integer (`5 / 2` is 2.5), in the write's recheck too, and it has all
+/// its places. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sources_numeric_is_one_in_the_write_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "joined_numeric").await;
+    for sql in [
+        "CREATE TABLE jns (id INT PRIMARY KEY, z NUMERIC(10,0), q NUMERIC, wide NUMERIC)",
+        "INSERT INTO jns VALUES (1, 5, 0.33333333333333333333, 12345678901234567890123456789012345678901234567890), \
+         (2, 7, 5.10, 1)",
+        "CREATE TABLE jnt (id INT PRIMARY KEY, v INT, n NUMERIC, t TEXT)",
+        "INSERT INTO jnt VALUES (1, 2, 1.1, NULL), (2, 3, 1.1, NULL)",
+    ] {
+        exec_ok(&db, sql).await;
+    }
+    exec_ok(&db, "UPDATE jnt SET n = jnt.n * s.q, t = jnt.id || s.z::text || '/' || s.q::text || '/' || s.wide::text FROM jns s WHERE s.id = jnt.id").await;
+    assert_eq!(found(&db, "SELECT id FROM jnt WHERE n::text = '0.366666666666666666663' AND t LIKE '15/0.33333333333333333333/1234567890123456789012345678901234567890%'").await, 1);
+    assert_eq!(found(&db, "SELECT id FROM jnt WHERE n::text = '5.610' AND t = '27/5.10/1'").await, 1);
+    exec_ok(&db, "UPDATE jnt SET n = jnt.id + s.z / 2 FROM jns s WHERE s.id = jnt.id").await;
+    assert_eq!(found(&db, "SELECT id FROM jnt WHERE n = id + 1.5 + id").await, 2);
+    // Of 2.5 > 2 and 3.5 > 3.
+    exec_ok(&db, "UPDATE jnt SET t = 'met' FROM jns s WHERE s.id = jnt.id AND s.z / 2 > jnt.v").await;
+    assert_eq!(found(&db, "SELECT id FROM jnt WHERE t = 'met'").await, 2);
+    exec_ok(&db, "DELETE FROM jnt USING jns s WHERE s.id = jnt.id AND s.z / 2 > jnt.v").await;
+    assert_eq!(found(&db, "SELECT id FROM jnt").await, 0);
+    close(db, dir.path());
+}
+
+/// A quotient of `NUMERIC`s stored in a float, or cast to one, is the float
+/// nearest to it, not to its first nine places.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quotient_is_a_float_to_its_last_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "quotient_float").await;
+    exec_ok(&db, "CREATE TABLE qf (a INT PRIMARY KEY, f DOUBLE PRECISION, g DOUBLE PRECISION)").await;
+    exec_ok(&db, "INSERT INTO qf VALUES (1, 1 / 3.0, (1 / 3.0)::float8), (2, 2 / 3.0, (2 / 3.0)::float8)").await;
+    let near = "SELECT a FROM qf WHERE f::text = CASE a WHEN 1 THEN '0.3333333333333333' ELSE '0.6666666666666666' END AND g = f";
+    assert_eq!(rows(&db, near).await.len(), 2);
+    exec_ok(&db, "UPDATE qf SET f = a / 3.0, g = (a / 3.0)::float8").await;
+    assert_eq!(rows(&db, near).await.len(), 2);
+    assert_eq!(rows(&db, "SELECT a FROM qf WHERE (a / 3.0)::float8 = f").await.len(), 2);
+    close(db, dir.path());
+}
