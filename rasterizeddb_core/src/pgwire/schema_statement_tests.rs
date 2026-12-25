@@ -295,7 +295,10 @@ async fn a_counter_a_foreign_key_and_an_index_are_changed_in_place() {
         ("A alter table t add constraint u unique using index nosuch", "!42704 index \"nosuch\" does not exist"),
         ("A alter table t add constraint u unique using index tu", ""),
         ("A alter table t alter constraint u deferrable", "!42809 constraint \"u\" of relation \"t\" is not a foreign key constraint"),
+        // (`tp` is broken too: the older one is told of, whatever its name.)
         ("A insert into t (a, b) values (4, 'x')", "!23505 duplicate key value violates unique constraint \"u\""),
+        ("A alter index u rename to u2", ""),
+        ("A insert into t (a, b) values (4, 'x')", "!23505 duplicate key value violates unique constraint \"u2\""),
     ])
     .await;
 }
@@ -345,6 +348,7 @@ async fn a_function_is_dropped_with_what_calls_it() {
         ("A drop function f(int)", used),
         ("A drop policy p on t", ""),
         ("A drop function f(int)", ""),
+        ("A insert into t (a) values (2) returning a, b", "2|NULL"),
         // And a type the functions that are declared with it.
         ("A create type en as enum ('x', 'y')", ""),
         ("A create function fe(en) returns int language sql as 'select 1'", ""),
@@ -531,6 +535,23 @@ async fn a_temporary_table_hides_a_permanent_one_while_it_is_there() {
         ("A rollback", ""),
         ("A drop table p", ""),
         ("A select a from p", "7"),
+        // A name its block dropped is free for a view too.
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A create view p as select 4 as c", ""),
+        ("A select c from p", "4"),
+        ("A rollback", ""),
+        ("A select a from p", "7"),
+        // What follows the drop is of the permanent one.
+        ("A create temp table p (b int)", ""),
+        ("A insert into p values (5)", ""),
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A truncate p", ""),
+        ("A select count(*) from p", "0"),
+        ("A rollback", ""),
+        ("A select b from p", "5"),
+        ("A select a from public.p", "7"),
     ])
     .await;
 }
