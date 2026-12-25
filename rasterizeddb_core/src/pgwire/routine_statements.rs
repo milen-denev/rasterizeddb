@@ -155,6 +155,10 @@ where
                 && let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body).or_else(|| {
                     (!routine.returns_set).then(|| crate::core::rql::plpgsql_conditions::set_returned(&block.body)).flatten()
                 }).or_else(|| {
+                    let takes_none = routine.returns_set || routine.return_type.eq_ignore_ascii_case("void");
+                    let refused = || crate::core::rql::plpgsql_conditions::value_not_taken(&block.body, routine.returns_set);
+                    (routine.kind == RoutineKind::Function && takes_none).then(refused).flatten()
+                }).or_else(|| {
                     let outputs = !routine.out_variables().is_empty();
                     outputs.then(|| crate::core::rql::plpgsql_conditions::value_returned(&block.body)).flatten()
                 })

@@ -431,3 +431,18 @@ async fn an_error_tells_the_expression_or_the_statement_it_was_in() {
     ])
     .await;
 }
+
+/// RETURN with a value is refused where the function takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_returns_no_value_where_none_is_taken() {
+    agree(&[
+        ("create function v1(x int) returns void language plpgsql as 'begin return x; end'", &["!42804"]),
+        ("create function v2() returns setof int language plpgsql as 'begin return 1; end'", &["!42804"]),
+        ("create function v3() returns setof int language plpgsql as 'begin return next 1; return; end'", &[]),
+        ("create function v4() returns table(a int) language plpgsql as 'begin return 1; end'", &["!42804"]),
+        ("create function v5() returns void language plpgsql as 'begin if true then return null; end if; end'", &["!42804"]),
+        ("create function v6(out a int, out b int) language plpgsql as 'begin return 1; end'", &["!42804"]),
+        ("create function v7() returns void language plpgsql as 'begin return; end'", &[]),
+    ])
+    .await;
+}
