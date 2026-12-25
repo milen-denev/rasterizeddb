@@ -1568,7 +1568,8 @@ pub async fn hand_over_left(database: &Arc<Database>, left: Vec<AclRow>, to: &st
     Ok(())
 }
 
-/// Whether sequence `name`, which no column reads, was left to `role`.
+/// Whether sequence `name`, which no column of another's reads, was left to
+/// `role`.
 pub fn left_to(rows: &[AclRow], role: &str, name: &str) -> bool {
     let acting = roles_of(rows, role);
     rows.iter().any(|r| r.privilege == LEFT && r.relation == name && acting.contains(&r.grantee))

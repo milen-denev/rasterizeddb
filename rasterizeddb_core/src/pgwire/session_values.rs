@@ -55,6 +55,17 @@ pub(crate) fn names_any(sql: &str) -> bool {
 /// describe a view's query, which names them (`current_user`) and is put in
 /// where no session is at hand. `None` when it names none.
 pub(crate) fn stand_ins(sql: &str) -> Option<String> {
+    with_stand_ins(|session| rewrite(sql, session).ok().flatten())
+}
+
+/// `sql` with the relations that read the session written out as they are
+/// before it runs (`FROM version()`): what is checked of a text that has not
+/// come so far. `None` when it names none.
+pub(crate) fn relations_written_out(sql: &str) -> Option<String> {
+    with_stand_ins(|session| from_session_relations(sql, session))
+}
+
+fn with_stand_ins(read: impl FnOnce(&Session) -> Option<String>) -> Option<String> {
     let empty = |_: &str| Some(String::new());
     let session = Session {
         user: "",
@@ -66,7 +77,7 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         xact: 0,
         setting: &empty,
     };
-    rewrite(sql, &session).ok().flatten()
+    read(&session)
 }
 
 /// The functions that read privileges, which [`rewrite`] answers when the
@@ -409,6 +420,12 @@ const SCALAR_RELATIONS: &[&str] = &[
     "current_schema", "current_database", "current_user", "session_user", "current_catalog", "version", "now",
     "pg_backend_pid", "current_setting",
 ];
+
+/// Whether an unquoted call of `name` may be one [`from_session_relations`]
+/// answers, which it does straight after a FROM or JOIN.
+pub(crate) fn answers_call(name: &str) -> bool {
+    SCALAR_RELATIONS.contains(&name) || ["pg_get_keywords", "pg_control_system"].contains(&name)
+}
 
 /// Relations that read the session, in a FROM or JOIN: `pg_settings`
 /// (Hibernate and Liquibase read it, and a failing read aborted Keycloak's

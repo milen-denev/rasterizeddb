@@ -5845,6 +5845,8 @@ async fn hold_locks(
     let locked = lock_set::locked_relations(&fold_core_statement(stmt));
     let read = fold_core_statement(plain).into_owned();
     let read = temp_tables::rewrite(&state.temp_tables, &read).unwrap_or(read);
+    // (Asked before the statement's own are written out.)
+    let read = session_values::relations_written_out(&read).unwrap_or(read);
     if let Some((code, message)) = privilege_statements::check(database, state, &read).await {
         return Ok(Err((code.to_string(), message)));
     }
@@ -12043,6 +12045,20 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::lock_set::quoted_from_labels(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `FROM .t`, `FROM a..t`: no name to PostgreSQL either. What reads such a
+    // text below would each take another part of it for the relation's.
+    // Nor is `FROM t()` the table `t`. (What may be a routine's is told once
+    // the calls are put in, `privilege_statements::called_table_refusal`.)
+    for call in crate::core::rql::lock_set::called_in_lists(&stmt).map_err(|problem| ("42601", problem))? {
+        if database.has_table(&call.name)
+            && !(call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
+            && !(call.plain && session_values::answers_call(&call.routine))
+            && !crate::core::rql::catalog_views::is_catalog_view(&call.name)
+            && crate::core::rql::functions::calls_no_routine(database, &call.routine)
+        {
+            return Err(("42883", format!("function {}() does not exist", call.name)));
+        }
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.
@@ -13445,6 +13461,7 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    let checked = stmt;
     // Only whether there is one from here on: what is below takes the
     // session whole.
     let calls_as = calls_as.map(|_| ());
@@ -13560,6 +13577,13 @@ where
     } else {
         stmt
     };
+    // What the bodies and the views' queries call, now that they are in it.
+    if calls_as.is_some()
+        && !std::ptr::eq(stmt, checked)
+        && let Some((code, message)) = Box::pin(privilege_statements::bodies_refusal(database, state.current_tx(), stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();

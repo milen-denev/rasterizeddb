@@ -255,10 +255,11 @@ pub(super) fn dropped_in_block(database: &Database, tx: Option<TxId>) -> Vec<Str
     tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default()
 }
 
-/// Before a table's `DROP`, or an `ALTER` that drops columns of it or renames
-/// it, runs: the sequences `ADD COLUMN … SERIAL` made for them stay behind
-/// (a renamed table's default reads one of its new name), and stay the
-/// table's owner's to alter and drop (`privileges::LEFT`).
+/// Before a table's `DROP`, or an `ALTER` that renames it or drops or renames
+/// columns of it, or changes their defaults, runs: the sequences `ADD COLUMN …
+/// SERIAL` made for them stay behind (a renamed table's default reads one of
+/// its new name), and stay the table's owner's to alter and drop
+/// (`privileges::LEFT`).
 pub(super) async fn leave_sequences(
     database: &Arc<Database>,
     tx: Option<TxId>,
@@ -275,11 +276,11 @@ pub(super) async fn leave_sequences(
         TableDdl::Drop { names, .. } => (names.as_slice(), None),
         TableDdl::Alter { name, rename_to: Some(_) } => (std::slice::from_ref(name), None),
         TableDdl::Alter { name, .. } => {
-            let dropped = privilege_statements::dropped_columns(stmt);
-            if dropped.is_empty() {
+            let columns = privilege_statements::columns_letting_go(stmt);
+            if columns.is_empty() {
                 return Ok(());
             }
-            (std::slice::from_ref(name), Some(dropped))
+            (std::slice::from_ref(name), Some(columns))
         }
         TableDdl::Create { .. } => return Ok(()),
     };
@@ -287,7 +288,7 @@ pub(super) async fn leave_sequences(
         .into_iter()
         .filter(|(_, t, c)| {
             tables.iter().any(|n| n.eq_ignore_ascii_case(t))
-                && columns.as_ref().is_none_or(|dropped| dropped.iter().any(|d| d.eq_ignore_ascii_case(c)))
+                && columns.as_ref().is_none_or(|named| named.iter().any(|d| d.eq_ignore_ascii_case(c)))
         })
         .map(|(s, _, _)| s)
         .collect();

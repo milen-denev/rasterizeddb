@@ -889,6 +889,9 @@ pub(super) async fn declaration_refusal(
     if state.principal.may_administer() {
         return None;
     }
+    // (As they are before it runs; a body's are put in after that.)
+    let written = session_values::relations_written_out(stmt);
+    let stmt = written.as_deref().unwrap_or(stmt);
     if let Some(refusal) = declared_reads_refusal(database, state, resolved, None, stmt).await {
         return Some(refusal);
     }
@@ -955,6 +958,8 @@ async fn declared_query_refusal(
 ) -> Option<(&'static str, String)> {
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
     let tx = state.current_tx();
+    let kept = crate::core::sql_scan::spaced_identifiers(query);
+    let query = kept.as_deref().unwrap_or(query);
     let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
     let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(query)).into_owned();
     let asks = Asks { asked: named_before, own: &own, engines: false };
@@ -976,7 +981,11 @@ pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &Sessi
     }
     let me = state.principal.name.as_str();
     match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true).await {
-        Ok(Some(text)) => check(database, state, &crate::core::sql_scan::statement_shorthands(&text)).await,
+        Ok(Some(text)) => {
+            // (A body is as its writer wrote it, spaces in names included.)
+            let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+            check(database, state, &crate::core::sql_scan::statement_shorthands(&text)).await
+        }
         Err(refusal) if refusal.0 == "42501" => Some(refusal),
         Ok(None) | Err(_) => None,
     }
@@ -1410,6 +1419,9 @@ async fn check_reading(
         with_own = rows_with_own(&rows, me, own);
         &with_own
     };
+    if let Some(refusal) = Box::pin(called_table_refusal(database, stmt, tx)).await {
+        return Some(refusal);
+    }
     // Indexes, triggers and the non-relation objects (roles plan R1).
     let words = ddl_words(stmt);
     let engines_drop = engines && matches!(words.as_slice(), [verb, object, ..] if verb == "DROP" && object == "INDEX");
@@ -1576,6 +1588,75 @@ async fn check_reading(
         }
     }
     None
+}
+
+/// The refusal of `stmt` where it names a relation as no name is written, or
+/// calls a table (`FROM t()`), which PostgreSQL looks up as a function. The
+/// calls that read the session are written out of a statement before it is
+/// asked for (`session_values::relations_written_out`): one that is in `stmt`
+/// is read as any other.
+async fn called_table_refusal(
+    database: &Arc<Database>,
+    stmt: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::functions::{self, RoutineKind};
+    let calls = match crate::core::rql::lock_set::called_in_lists(stmt) {
+        Ok(calls) => calls,
+        Err(problem) => return Some(("42601", problem)),
+    };
+    for call in calls {
+        if !database.has_table(&call.name)
+            || crate::core::rql::catalog_views::is_catalog_view(&call.name)
+            || (call.plain
+                && crate::core::rql::table_functions::is_row_function(&call.name)
+                && crate::core::rql::table_functions::computes(&call.text))
+        {
+            continue;
+        }
+        // A routine's, where the call is one its body is put in for
+        // (`functions::inline_calls`).
+        let is_routine = functions::may_call_a_routine(database, &call.head).await
+            && functions::called_routines(database, &call.head).contains(&call.routine)
+            && functions::load(database, Some(&call.routine), tx)
+                .await
+                .is_ok_and(|routines| routines.iter().any(|r| r.kind == RoutineKind::Function));
+        if !is_routine {
+            return Some(("42883", format!("function {}() does not exist", call.name)));
+        }
+    }
+    None
+}
+
+/// [`called_table_refusal`] of `stmt` with the bodies of its SECURITY DEFINER
+/// functions, or the queries of its views, put in, which the check before
+/// that did not see; of the queries in its expressions, if it is a
+/// declaration.
+pub(super) async fn bodies_refusal(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    if !crate::core::rql::lock_set::is_declaration(stmt) {
+        return called_table_refusal(database, stmt, tx).await;
+    }
+    for query in crate::core::rql::lock_set::declared_queries(stmt).0 {
+        if let Some(refusal) = called_table_refusal(database, &query, tx).await {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// [`called_table_refusal`] of `text`, a policy's expression in a statement,
+/// into which the session's values are put after this.
+pub(crate) async fn policy_calls_refusal(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    text: &str,
+) -> Option<(&'static str, String)> {
+    let written = session_values::relations_written_out(text);
+    called_table_refusal(database, written.as_deref().unwrap_or(text), tx).await
 }
 
 /// The first name in `stmt` that holds a blank other than a space and may be
@@ -2817,11 +2898,14 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
     }
 }
 
-/// Whether a function, procedure, domain or type named `name` exists.
+/// Whether a function, procedure, domain or type named `name` exists: a
+/// function and a procedure of one name are two objects, each with its owner.
 async fn object_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
     let only = [name.to_string()];
     let found = match kind {
-        "function" | "procedure" => crate::core::rql::functions::load(database, Some(name), tx).await.map(|r| !r.is_empty()),
+        "function" | "procedure" => {
+            crate::core::rql::functions::load(database, Some(name), tx).await.map(|found| found.iter().any(|r| r.kind.noun() == kind))
+        }
         "domain" => crate::core::rql::domains::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
         _ => crate::core::rql::user_types::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
     };
@@ -2871,7 +2955,8 @@ pub(super) async fn sequence_refusal(
             continue;
         }
         let owner = privileges::owner_of(&rows, name);
-        if tables.is_empty() && privileges::left_to(&rows, me, name) {
+        // (A renamed column's reads it still.)
+        if privileges::left_to(&rows, me, name) && tables.iter().all(|t| privileges::owns(&rows, me, t)) {
             let given = match owner {
                 Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
                 None => true,
@@ -3127,6 +3212,9 @@ pub(crate) async fn definer_refusal_of(
             };
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
+            if let Some(refusal) = Box::pin(called_table_refusal(database, &body, tx)).await {
+                return Some(refusal);
+            }
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
@@ -3342,10 +3430,12 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
         && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
 }
 
-/// The columns `stmt`, an `ALTER TABLE`, drops.
-pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
+/// The columns `stmt`, an `ALTER TABLE`, drops, renames or gives another
+/// default or none: what their defaults read may be read by none after it, or
+/// by a column of another name.
+pub(super) fn columns_letting_go(stmt: &str) -> Vec<String> {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
-    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"DROP") {
+    if ![&b"DROP"[..], b"RENAME", b"DEFAULT"].iter().any(|word| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word)) {
         return Vec::new();
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
@@ -3354,7 +3444,8 @@ pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
     actions
         .into_iter()
         .filter_map(|a| match a.action {
-            AlterAction::DropColumn { name, .. } => Some(name),
+            AlterAction::DropColumn { name, .. } | AlterAction::SetDefault { name, .. } => Some(name),
+            AlterAction::RenameColumn { from, .. } => Some(from),
             _ => None,
         })
         .collect()

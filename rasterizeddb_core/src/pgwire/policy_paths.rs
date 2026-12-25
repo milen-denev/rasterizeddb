@@ -46,6 +46,7 @@ pub(super) async fn held_refusal_of(
         if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
             text = inlined;
         }
+        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
@@ -56,7 +57,9 @@ pub(super) async fn held_refusal_of(
             }
             Err(refusal) => return Some(refusal),
         }
-        // A body's `TABLE t` as the SELECT it is.
+        // A body's names as the catalogue keeps them, and its `TABLE t` as the
+        // SELECT it is.
+        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
         match policies::context(database, &text, &actor, tx).await {
             Ok(None) => {}
@@ -163,7 +166,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if refusal.is_none()
         && (views::table_ddl(sql).is_some() || crate::core::rql::declared_partitions::parse_statement(sql).is_some())
     {
-        refusal = privilege_statements::check(database, state, sql).await;
+        let written = session_values::relations_written_out(sql);
+        refusal = privilege_statements::check(database, state, written.as_deref().unwrap_or(sql)).await;
     }
     state.view_internal = was_internal;
     refusal
