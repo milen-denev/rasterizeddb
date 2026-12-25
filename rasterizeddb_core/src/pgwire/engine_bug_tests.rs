@@ -2148,3 +2148,27 @@ async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
         );
     }
 }
+
+/// `ORDER BY 2` over a join is the second item, also when an earlier item has
+/// the same name in the answer.
+#[tokio::test]
+async fn a_place_in_order_by_over_a_join_is_the_item_there() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE pl_a (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE pl_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO pl_a VALUES (1), (2), (3)").await;
+    ok(&db, &mut s, "INSERT INTO pl_b VALUES (30, 1), (20, 2), (10, 3)").await;
+    let by_place = vec![
+        r(&[Some("3"), Some("10")]),
+        r(&[Some("2"), Some("20")]),
+        r(&[Some("1"), Some("30")]),
+    ];
+    for sql in [
+        "SELECT a.id AS x, b.id AS x FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id AS id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+    ] {
+        assert_eq!(one(&db, &mut s, sql).await, by_place, "{sql}");
+    }
+}
