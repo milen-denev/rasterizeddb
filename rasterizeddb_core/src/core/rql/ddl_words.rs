@@ -11,7 +11,9 @@
 //! does not know is left to its own reader.
 
 use super::lock_set::{is_kw, past_parens, tokens_spanned, word_text, Tok};
-use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+
+const VERBS: [&str; 3] = ["DROP", "ALTER", "TRUNCATE"];
 
 /// The words a type's name goes on with after its first.
 const OF_A_TYPE: &[&str] = &[
@@ -27,24 +29,34 @@ const OF_A_COLUMN: &[&str] = &[
     "DEFERRABLE", "INITIALLY",
 ];
 
+/// What MySQL and SQL Server have behind a column's `CHECK` or `REFERENCES`:
+/// their translators pass on all from there as it was written.
+const OF_ANOTHER_DIALECT: &[&str] = &[
+    "COMMENT", "AUTO_INCREMENT", "KEY", "VISIBLE", "INVISIBLE", "COLUMN_FORMAT", "CHARACTER", "CHARSET", "SRID", "IDENTITY", "CLUSTERED",
+    "NONCLUSTERED", "ROWGUIDCOL", "SPARSE",
+];
+
 /// PostgreSQL's message for the first word of the client's `sql` that stands
 /// where none may, before anything of it is run; `None` where there is none,
 /// and for any other statement.
 pub(crate) fn refusal(sql: &str) -> Option<String> {
     let sql = after_leading_comments(sql).trim_start();
     // Asked of every statement: most are read no further.
-    if !["DROP", "ALTER", "TRUNCATE"].iter().any(|verb| starts_with_keyword(sql, verb)) {
+    if !VERBS.iter().any(|verb| starts_with_keyword(sql, verb)) {
         return None;
     }
-    let words = Words::of(sql)?;
-    let read = if words.kw(0, "DROP") {
-        words.dropped()
-    } else if words.kw(0, "TRUNCATE") {
-        words.truncated()
-    } else {
-        words.altered()
-    };
-    read.err()
+    Words::each(sql).iter().find_map(Words::refused)
+}
+
+/// [`refusal`], of a text that may hold several statements, as the string of
+/// an `EXECUTE` does: `;TRUNCATE p garbage`, `SELECT 1; DROP TABLE p garbage`.
+pub(crate) fn refusal_in_text(sql: &str) -> Option<String> {
+    let several = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).contains(';')
+        && VERBS.iter().any(|verb| contains_ignore_ascii_case(sql, verb.as_bytes()));
+    match several {
+        true => Words::each(sql).iter().find_map(Words::refused),
+        false => refusal(sql),
+    }
 }
 
 /// The columns an `ALTER TABLE ONLY t` drops, as written.
@@ -53,7 +65,7 @@ pub(crate) fn dropped_of_only(sql: &str) -> Vec<String> {
     if !starts_with_keyword(sql, "ALTER") {
         return Vec::new();
     }
-    let Some(words) = Words::of(sql) else { return Vec::new() };
+    let Some(words) = Words::each(sql).into_iter().next() else { return Vec::new() };
     let only = words.if_exists(2);
     if !(words.kw(1, "TABLE") && words.kw(only, "ONLY")) {
         return Vec::new();
@@ -82,13 +94,64 @@ struct Words<'a> {
 type Read = Result<(), String>;
 
 impl<'a> Words<'a> {
-    /// `None` for several statements, which are not this module's to tell.
-    fn of(sql: &'a str) -> Option<Self> {
-        let (mut toks, spans) = tokens_spanned(sql);
-        while toks.last() == Some(&Tok::Punct(';')) {
-            toks.pop();
+    /// Those of each statement of `sql`.
+    fn each(sql: &'a str) -> Vec<Self> {
+        let (toks, spans) = tokens_spanned(sql);
+        let mut all = vec![Words { sql, toks: Vec::with_capacity(toks.len()), spans: Vec::with_capacity(toks.len()) }];
+        for (tok, span) in toks.into_iter().zip(spans) {
+            if tok == Tok::Punct(';') {
+                all.push(Words { sql, toks: Vec::new(), spans: Vec::new() });
+            } else if let Some(words) = all.last_mut() {
+                words.push(tok, span);
+            }
         }
-        (!toks.contains(&Tok::Punct(';'))).then_some(Words { sql, toks, spans })
+        all
+    }
+
+    /// One token more. `U&"d\0061t"` is one name, with its `UESCAPE '!'`:
+    /// what it means is read later (`rql::literal_spellings`).
+    fn push(&mut self, tok: Tok<'a>, span: std::ops::Range<usize>) {
+        let n = self.toks.len();
+        if matches!(tok, Tok::Word { quoted: true, .. })
+            && n >= 2
+            && self.punct(n - 1, '&')
+            && self.kw(n - 2, "U")
+            && self.spans[n - 1].end == span.start
+            && self.spans[n - 2].end == self.spans[n - 1].start
+        {
+            let from = self.spans[n - 2].start;
+            self.toks.truncate(n - 2);
+            self.spans.truncate(n - 2);
+            self.toks.push(tok);
+            self.spans.push(from..span.end);
+            return;
+        }
+        if tok == Tok::Other
+            && n >= 2
+            && self.kw(n - 1, "UESCAPE")
+            && matches!(self.toks[n - 2], Tok::Word { quoted: true, .. })
+            && self.sql.as_bytes().get(self.spans[n - 2].start + 1) == Some(&b'&')
+        {
+            self.toks.pop();
+            self.spans.pop();
+            return;
+        }
+        self.toks.push(tok);
+        self.spans.push(span);
+    }
+
+    /// What is wrong with it, if it is one of this module's.
+    fn refused(&self) -> Option<String> {
+        let read = if self.kw(0, "DROP") {
+            self.dropped()
+        } else if self.kw(0, "TRUNCATE") {
+            self.truncated()
+        } else if self.kw(0, "ALTER") {
+            self.altered()
+        } else {
+            return None;
+        };
+        read.err()
     }
 
     fn kw(&self, i: usize, word: &str) -> bool {
@@ -283,10 +346,17 @@ impl<'a> Words<'a> {
         };
         let Ok(i) = self.name(self.if_exists(i), end) else { return Ok(()) };
         let of_its_own = self.kw(1, "TYPE") && self.any(i + 1, &["VALUE", "ATTRIBUTE"]);
-        match self.any(i, &["RENAME", "OWNER"]) && !of_its_own || self.kw(i, "SET") && self.punct(i + 1, '(') {
-            true => self.action(i, end),
-            false => Ok(()),
+        if self.kw(i, "RENAME") {
+            return if of_its_own { Ok(()) } else { self.action(i, end) };
         }
+        // (A list of the others is PostgreSQL's too.)
+        let Some(actions) = self.actions(i, end) else { return Ok(()) };
+        actions.into_iter().try_for_each(|(from, to)| {
+            match self.kw(from, "OWNER") || self.any(from, &["SET", "RESET"]) && self.punct(from + 1, '(') {
+                true => self.action(from, to),
+                false => Ok(()),
+            }
+        })
     }
 
     /// One action of an `ALTER TABLE`, the tokens `i..end`.
@@ -440,7 +510,7 @@ impl<'a> Words<'a> {
                 return if self.kw(i + 2, "NULL") { self.ends(i + 3, end) } else { Err(self.near(i + 2)) };
             }
             if self.kw(i + 1, "STATISTICS") {
-                let at = i + 2 + self.punct(i + 2, '-') as usize;
+                let at = i + 2 + (self.punct(i + 2, '-') || self.punct(i + 2, '+')) as usize;
                 return match at < end && (self.toks[at] == Tok::Other || self.kw(at, "DEFAULT")) {
                     true => self.ends(at + 1, end),
                     false => Err(self.near(at)),
@@ -453,7 +523,7 @@ impl<'a> Words<'a> {
         Ok(())
     }
 
-    /// The type of a `TYPE …`, up to its `COLLATE` or `USING`.
+    /// The type of a `TYPE …` and its `COLLATE`, up to its `USING`.
     fn retyped(&self, i: usize, end: usize) -> Read {
         let Ok(mut i) = self.name(i, end) else { return Ok(()) };
         while i < end {
@@ -462,7 +532,9 @@ impl<'a> Words<'a> {
                 i = after;
             } else if self.any(i, OF_A_TYPE) {
                 i += 1;
-            } else if self.any(i, &["COLLATE", "USING", "ENCRYPTED"]) {
+            } else if self.kw(i, "COLLATE") {
+                i = self.name(i + 1, end)?;
+            } else if self.any(i, &["USING", "ENCRYPTED"]) {
                 return Ok(());
             } else {
                 return Err(self.near(i));
@@ -567,7 +639,10 @@ impl<'a> Words<'a> {
             return Ok(self.group(i + 1, end));
         }
         if self.kw(i, "USING") {
-            return Ok(None);
+            return match self.kw(i + 1, "INDEX") && self.kw(i + 2, "TABLESPACE") {
+                true => Ok(Some(self.name(i + 3, end)?)),
+                false => Ok(None),
+            };
         }
         Err(self.near(i))
     }
@@ -586,7 +661,12 @@ impl<'a> Words<'a> {
                 return Ok(());
             }
         }
+        let mut as_written = false;
         while i < end {
+            as_written |= self.any(i, &["CHECK", "REFERENCES"]);
+            if as_written && self.of_another_dialect(i) {
+                return Ok(());
+            }
             let next = if self.kw(i, "CONSTRAINT") {
                 Some(self.name(self.if_not_exists(i + 1), end)?)
             } else if self.kw(i, "NULL") {
@@ -605,7 +685,11 @@ impl<'a> Words<'a> {
                 self.referenced(i + 1, end)?
             } else if self.kw(i, "COLLATE") {
                 Some(self.name(i + 1, end)?)
-            } else if self.any(i, &["GENERATED", "COMPRESSION", "STORAGE", "CHECK", "PRIMARY", "ENCRYPTED"]) {
+            } else if self.kw(i, "STORAGE") {
+                Some(self.name(i + 1, end)?)
+            } else if self.any(i, &["CHECK", "PRIMARY"]) {
+                return Err(self.near(i + 1));
+            } else if self.any(i, &["GENERATED", "COMPRESSION", "ENCRYPTED"]) {
                 None
             } else {
                 self.of_a_constraint(i, end)?
@@ -615,6 +699,14 @@ impl<'a> Words<'a> {
             i = next;
         }
         Ok(())
+    }
+
+    /// (`NOT FOR REPLICATION` may stand within a `CHECK` too.)
+    fn of_another_dialect(&self, i: usize) -> bool {
+        let at = i + self.kw(i, "CHECK") as usize;
+        self.any(i, OF_ANOTHER_DIALECT)
+            || self.kw(at, "NOT") && self.kw(at + 1, "FOR")
+            || self.kw(i, "ON") && self.kw(i + 1, "UPDATE") && self.any(i + 2, &["CURRENT_TIMESTAMP", "NOW", "LOCALTIME", "LOCALTIMESTAMP"])
     }
 
     /// Past the expression of a `DEFAULT`: up to a word that begins something
@@ -634,7 +726,7 @@ impl<'a> Words<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dropped_of_only, refusal};
+    use super::{dropped_of_only, refusal, refusal_in_text};
 
     #[test]
     fn a_word_that_belongs_to_nothing_is_named() {
@@ -670,6 +762,18 @@ mod tests {
             ("ALTER TABLE t ENABLE ROW LEVEL SECURTY", "SECURTY"),
             ("ALTER TABLE t OWNER garbage", "garbage"),
             ("ALTER VIEW v RENAME TO w garbage", "garbage"),
+            ("ALTER VIEW v RESET (security_barrier) garbage", "garbage"),
+            ("ALTER TABLE t ALTER a TYPE varchar(5) COLLATE \"C\" garbage", "garbage"),
+            ("ALTER TABLE t ADD a INT PRIMARY garbage", "garbage"),
+            ("ALTER TABLE t ADD a INT CHECK (a > 0) garbage", "garbage"),
+            ("ALTER TABLE t ADD a INT NOT NULL AUTO_INCREMENT", "AUTO_INCREMENT"),
+            ("ALTER TABLE t ADD a TEXT STORAGE EXTERNAL garbage", "garbage"),
+            ("ALTER TABLE t ADD UNIQUE (a) USING INDEX TABLESPACE x garbage", "garbage"),
+            ("DROP TABLE a garbage; DROP TABLE b", "garbage"),
+            ("DROP TABLE a; DROP TABLE b garbage;", "garbage"),
+            ("DROP TABLE U&\"a\" garbage", "garbage"),
+            // (No name in Unicode escapes with a space in it.)
+            ("DROP TABLE U &\"a\"", "&"),
         ] {
             let message = match word {
                 "" => "syntax error at end of input".to_string(),
@@ -684,7 +788,9 @@ mod tests {
     fn what_is_right_is_let_through() {
         for sql in [
             "SELECT 1 garbage",
-            "DROP TABLE a garbage; DROP TABLE b",
+            "DROP TABLE a; SELECT 1 garbage;; DROP TABLE b;",
+            "DROP TABLE U&\"d\\0061t\", u&\"d!0061t\" UESCAPE '!' CASCADE",
+            "ALTER TABLE t DROP COLUMN U&\"v\" CASCADE",
             "TRUNCATE a, ONLY s.b, \"c d\" * RESTART IDENTITY CASCADE;",
             "TRUNCATE ONLY (t)",
             "DROP TABLE IF EXISTS a, s.\"b c\" CASCADE",
@@ -722,6 +828,18 @@ mod tests {
             "ALTER TABLE t ALTER COLUMN a DROP SEARCH",
             "ALTER TABLE t ALTER a DROP EXPRESSION IF EXISTS",
             "ALTER TABLE t ALTER a SET STATISTICS -1",
+            "ALTER TABLE t ALTER a SET STATISTICS +100",
+            "ALTER TABLE t ADD a TEXT STORAGE EXTERNAL COMPRESSION pglz NOT NULL",
+            "ALTER TABLE t ADD UNIQUE (a) USING INDEX TABLESPACE x DEFERRABLE",
+            "ALTER MATERIALIZED VIEW v SET (fillfactor = 50), CLUSTER ON i",
+            // As the MySQL and SQL Server translators pass them on.
+            "ALTER TABLE t ADD COLUMN a integer NOT NULL CHECK (a > 0) COMMENT 'x'",
+            "ALTER TABLE t ADD COLUMN a timestamp CHECK (a > b) ON UPDATE CURRENT_TIMESTAMP",
+            "ALTER TABLE t ADD COLUMN a integer CHECK (a > 0) UNIQUE KEY",
+            "ALTER TABLE t ADD COLUMN a integer REFERENCES u (id) NOT FOR REPLICATION",
+            "ALTER TABLE t ADD COLUMN a integer CHECK NOT FOR REPLICATION (a > 0)",
+            "ALTER TABLE t ADD COLUMN a integer CHECK (a > 0) PRIMARY KEY NONCLUSTERED",
+            "ALTER VIEW v OWNER TO x, SET (security_barrier)",
             "ALTER TABLE t ALTER a SET (n_distinct = 5)",
             "ALTER TABLE t SET (json_storage = inline), RESET (fillfactor)",
             "ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 4",
@@ -736,6 +854,17 @@ mod tests {
             "ALTER SEQUENCE s RESTART WITH 5 INCREMENT BY 2",
         ] {
             assert_eq!(refusal(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn each_statement_of_a_text_is_read() {
+        let near = Some("syntax error at or near \"garbage\"".to_string());
+        for sql in ["TRUNCATE p garbage", ";TRUNCATE p garbage", "SELECT 1; drop table p garbage", "/* a */ SELECT 1;\nALTER TABLE p DROP v garbage;;"] {
+            assert_eq!(refusal_in_text(sql), near, "{sql}");
+        }
+        for sql in ["SELECT 1; DROP TABLE p;", "INSERT INTO t VALUES ('a; drop table p garbage')", "SELECT E'it\\'s; drop table p garbage'", ";;", ""] {
+            assert_eq!(refusal_in_text(sql), None, "{sql}");
         }
     }
 

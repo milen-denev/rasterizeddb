@@ -148,6 +148,11 @@ async fn words_that_belong_to_nothing_are_refused_and_nothing_changes() {
             assert_eq!(code(&error), "42601", "DO {sql}: {error}");
             let error = refused(&db, &mut s, &format!("DO $$ BEGIN EXECUTE '{sql}'; END $$")).await;
             assert_eq!(code(&error), "42601", "EXECUTE {sql}: {error}");
+            // One of several of an EXECUTE.
+            for text in [format!("SELECT 1; {sql}"), format!(";{sql}"), format!("{sql}; SELECT 1")] {
+                let error = refused(&db, &mut s, &format!("DO $$ BEGIN EXECUTE '{text}'; END $$")).await;
+                assert_eq!(code(&error), "42601", "EXECUTE {text}: {error}");
+            }
             assert_eq!(state_of(&db, &mut s).await, before, "after {sql} in a body");
         }
     }
@@ -198,6 +203,10 @@ async fn the_right_forms_run() {
         "ALTER TABLE t ALTER g DROP NOT NULL, ALTER g DROP DEFAULT",
         "ALTER TABLE t RENAME v TO \"garbage in\"",
         "ALTER TABLE t DROP COLUMN \"garbage in\" -- the end",
+        "ALTER TABLE U&\"t\" ALTER COLUMN id SET STATISTICS +100",
+        "TRUNCATE U&\"t\", U&\"h\"",
+        "ALTER TABLE t DROP COLUMN U&\"c\" CASCADE",
+        "DO $$ BEGIN EXECUTE 'SELECT 1; ALTER TABLE t DROP COLUMN ts;'; END $$",
         "ALTER TABLE t RENAME TO t9",
         "DROP INDEX IF EXISTS i1, i2 CASCADE",
         "DROP TRIGGER IF EXISTS tg ON sec CASCADE",

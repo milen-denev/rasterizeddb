@@ -448,7 +448,7 @@ pub(super) async fn run_client_statement(
     let sql = temporary.as_deref().unwrap_or(sql);
     // As of a statement the client sends (`execute_recorded`), by its code.
     use crate::core::rql::declared_text;
-    if let Some(message) = crate::core::rql::ddl_words::refusal(sql) {
+    if let Some(message) = crate::core::rql::ddl_words::refusal_in_text(sql) {
         state.statement_error = Some(message.clone());
         state.statement_sqlstate = Some("42601".to_string());
         return Ok(Err(message));
