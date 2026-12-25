@@ -1633,6 +1633,10 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             if row != routine.id() {
                 routine.row = row;
             }
+            // (Of one parameter without a name nothing is stored.)
+            if routine.arg_names.is_empty() {
+                routine.arg_names = vec![String::new(); routine.arg_types.len()];
+            }
             routine.read_more();
             routine
         })
@@ -4804,7 +4808,7 @@ fn called(kind: RoutineKind, name: &str, found: &[Routine], args: &[String], var
 pub async fn procedure_as_function(database: &Arc<Database>, message: &str, tx: Option<TxId>) -> Option<String> {
     let call = message.strip_prefix("function ")?.strip_suffix(" does not exist").filter(|call| call.ends_with(')'))?;
     let name = call.split('(').next()?;
-    let found = load(database, Some(name), tx).await.ok()?;
+    let found = load(database, Some(name.strip_prefix("public.").unwrap_or(name)), tx).await.ok()?;
     (!found.is_empty() && found.iter().all(|r| r.kind == RoutineKind::Procedure))
         .then(|| format!("{call} is a procedure (HINT: To call a procedure, use CALL.)"))
 }

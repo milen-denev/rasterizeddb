@@ -10980,7 +10980,8 @@ where
     let diagnosed = diagnosed.or_else(|| {
         let name = message.strip_prefix("relation \"")?.strip_suffix("\" does not exist")?;
         let database = state.catalog.get(&state.database_name).filter(|_| !raised && sqlstate == "42P01")?;
-        let none = !undefined_names::is_postgres_function(name) && !database.functions.may_hold(name);
+        // (A public one is not what `pg_temp.f(1)` means.)
+        let none = !undefined_names::is_postgres_function(name) && (shown.is_some() || !database.functions.may_hold(name));
         none.then(|| undefined_names::undefined_call(&state.error_text, name, true)).flatten()
     });
     // An aggregate or a window function where none may stand.
@@ -12122,6 +12123,7 @@ where
     };
     // Nor is one asked for, or an owner noted, of a permanent function of the
     // name.
+    let as_called = stmt;
     let routines = if prepared.is_none() { temp_tables::with_temporary_routines(database, state, stmt) } else { None };
     let stmt = routines.as_deref().unwrap_or(stmt);
     // What the session's temporary views, and `pg_temp`, make of it: a
@@ -12190,7 +12192,11 @@ where
     // and partition rows a DROP takes along) found the permanent table of
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
-    let written = if is_meant { as_given } else { stmt };
+    let written = match () {
+        _ if routines.is_some() => as_called,
+        _ if is_meant => as_given,
+        _ => stmt,
+    };
     if let Some(message) = temp_tables::mixed_reference(database, &state.temp_tables, stmt) {
         return fail_statement(state, stream, "42P16", message).await;
     }
@@ -12211,7 +12217,7 @@ where
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
     state.error_text.push_str(match &without_comments {
         Some(_) => commented,
-        None if temp_named.is_some() || stored.is_some() || is_meant => written,
+        None if temp_named.is_some() || stored.is_some() || is_meant || routines.is_some() => written,
         None => stmt,
     });
     // No client statement reaches the engine's catalogues, on any path a

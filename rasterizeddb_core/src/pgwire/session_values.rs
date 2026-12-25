@@ -409,6 +409,31 @@ fn grant_option_of(privilege: &str) -> (&str, bool) {
     }
 }
 
+/// What the rights on the function `written` are asked for by, or on the
+/// procedure where that is what has rows under the name.
+fn routine_key(acl: &[crate::core::rql::privileges::AclRow], written: &str) -> String {
+    use crate::core::rql::routine_rights::{kept_under, key_of};
+    let [function, procedure] = ["function", "procedure"].map(|noun| key_of(noun, written));
+    let has_rows = |key: &str| {
+        let under = kept_under(acl, key);
+        acl.iter().any(|r| r.relation == *under)
+    };
+    if !has_rows(&function) && has_rows(&procedure) { procedure } else { function }
+}
+
+/// `public."my f"(int)` with the name as the catalogue keeps it, the types as
+/// they are written.
+fn routine_as_stored(written: &str) -> String {
+    let mut quoted = false;
+    let open = written.bytes().position(|b| {
+        quoted ^= b == b'"';
+        b == b'(' && !quoted
+    });
+    let (name, types) = written.split_at(open.unwrap_or(written.len()));
+    let name = crate::core::rql::sequence::sequence_name_of(name.trim());
+    format!("{}{types}", crate::core::rql::views::quote_ident(&name))
+}
+
 /// A privilege function's answer: `TRUE` or `FALSE` when its object is
 /// named, a test of the expression against the objects the role holds the
 /// privilege on when it is an oid (`has_table_privilege(current_user, c.oid,
@@ -472,8 +497,8 @@ fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
-            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &crate::core::rql::routine_rights::key_of("function", object), privilege),
-            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &crate::core::rql::routine_rights::key_of("function", object)),
+            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &routine_key(acl, object), privilege),
+            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &routine_key(acl, object)),
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
             "has_database_privilege" if with_grant => {
@@ -503,7 +528,11 @@ fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
             let name = crate::core::rql::sequence::sequence_name_of(&named);
             return answer(superuser || wanted.iter().any(|w| w == "SELECT") && !UNREAD_BY_ALL.contains(&name.as_str()));
         }
-        let object = crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim());
+        // (A function is named with its types, which tell it from others.)
+        let object = match function {
+            "has_function_privilege" => routine_as_stored(&named),
+            _ => crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim()),
+        };
         let yes = wanted.iter().any(|w| holds(&object, w));
         // Which column is not known here (its number, an expression), and
         // some have grants of their own.
@@ -2303,6 +2332,22 @@ mod tests {
             ("pg_has_role", "foo", Some("foo")),
         ] {
             assert_eq!(unknown_privilege(function, words), unknown, "{function} {words}");
+        }
+    }
+
+    /// The rights on a function are kept under its name as it is stored.
+    #[test]
+    fn a_function_is_asked_for_as_it_is_kept() {
+        let key = |written: &str| routine_key(&[], &routine_as_stored(written));
+        for (written, kept) in [
+            ("f(int)", "@function:f(integer)"),
+            ("public.F ( int )", "@function:f(integer)"),
+            ("f", "@function:f"),
+            ("\"MyF\"(text)", "@function:MyF(text)"),
+            ("public.\"my f\"(int)", "@function:my_0x20_f(integer)"),
+            ("\"a.b(c\"()", "@function:a_0x2e_b_0x28_c()"),
+        ] {
+            assert_eq!(key(written), kept, "{written}");
         }
     }
 

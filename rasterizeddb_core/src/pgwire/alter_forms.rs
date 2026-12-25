@@ -306,14 +306,16 @@ async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &st
                 false => Step::Keep { head: head.clone(), table: table.clone(), constraint },
             });
         } else {
-            steps.push(Step::Run(format!("{head} {action}")));
-            // What was over a column goes with it.
+            // What was over a column goes with it: before it, since the
+            // statement is read here again as it runs, and would ask for its
+            // steps without end while one is over the column.
             let mut at = if is(1, "COLUMN") { 2 } else { 1 };
             at += if is(at, "IF") { 2 } else { 0 };
             let gone = w.get(at).filter(|_| is(0, "DROP") && !on_constraint).map(|c| name_of(c));
             let over: Vec<Step> = gone.iter().flat_map(|c| kept.iter().filter(move |k| k.reads(c))).map(forget).collect();
             meant |= !over.is_empty();
             steps.extend(over);
+            steps.push(Step::Run(format!("{head} {action}")));
             continue;
         }
         meant = true;
