@@ -26,7 +26,10 @@
 //!   transaction that did it has ended. Read before that, it leaves a gap.
 //!   One that takes another name has a record under that before ([`carry`]).
 //! - What a block takes of a counter it has started again itself is recorded
-//!   among its own rows ([`record_with`]).
+//!   among its own rows ([`record_with`]), and so is where a `RESTART WITH` of
+//!   it put one, as after a `setval`.
+//! - A leader that stops writes where each counter is, as a `setval` there
+//!   would, and the next one leaves no gap ([`record_exact`]).
 //!
 //! A process reads the records once, before its first value of any such
 //! counter ([`ensure_loaded`]), and only ever goes further by them.
@@ -378,6 +381,51 @@ fn unrecorded(name: &str) -> String {
     )
 }
 
+/// Before this leader hands the lead over: the record of each counter says
+/// where that is, as after a `setval` there, and the next leader goes on with
+/// the next value in place of the end of what was recorded ahead. And of those
+/// that a hash-partitioned table keeps a reservation of here: a member that
+/// has not applied a row of it with 1.2.10 knows none of its deleted ids.
+///
+/// For `wait` at most. A record that is not written stays as far on as it was.
+#[cfg(feature = "sharding_raft")]
+pub(crate) async fn record_exact(database: &Arc<Database>, wait: std::time::Duration) {
+    let recording = async {
+        ensure_loaded(database).await?;
+        crate::core::rql::executor::settle_restarts(database);
+        let mut taken = HashMap::new();
+        for (name, table, _) in sequence_catalog::implicit_sequences(database) {
+            let at = sequence::counter_key(database.id, &name);
+            let reserved = database.partitioned_table(&table).is_some_and(|pt| pt.serial_reserved(&name).is_some());
+            if taken.contains_key(&name)
+                || sequence::is_explicit_at(&at)
+                || sequence::changed_by(database.id, &name).is_some()
+                || !(reserved || REACHES.contains_key(&at))
+            {
+                continue;
+            }
+            // Not one that would take the reading of a table first.
+            if reserved && sequence::current_at(&at).is_none() {
+                crate::core::rql::executor::ready_sequence(database, &name, None).await?;
+            }
+            // Before the counter is read ([`write`]).
+            let since = log_end();
+            let Some(last) = sequence::current_at(&at) else { continue };
+            // (It says so already.)
+            if REACHES.get(&at).is_some_and(|reach| *reach == last) {
+                continue;
+            }
+            taken.insert(name, Counted { value: last, set: Some(since) });
+        }
+        if taken.is_empty() { Ok(()) } else { settle(database, taken, None).await }
+    };
+    match tokio::time::timeout(wait, recording).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("where the counters of serial columns are was not recorded: {e}"),
+        Err(_) => log::warn!("where the counters of serial columns are was not recorded within {wait:?}"),
+    }
+}
+
 /// Before the block `block` commits: how far `nextval` and `setval` took the
 /// counters it has started again goes with its other rows. No session writes
 /// that while it is open, and after the commit the leader could be gone first.
@@ -396,13 +444,15 @@ pub(crate) async fn record_with(database: &Arc<Database>, block: TxId) -> Result
         if name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) || sequence::explicit(database.id, &name).is_some() {
             continue;
         }
+        // Put there, further back too: the others follow it as a `setval`.
+        let since = sequence::placed_since(database.id, &name);
         // (The value itself: nobody else takes one before the commit.)
-        let Some(last) = sequence::current(database.id, &name).filter(|last| *last > 0) else { continue };
+        let Some(last) = sequence::current(database.id, &name).filter(|last| *last > 0 || since.is_some()) else { continue };
         make_table(database).await.map_err(|e| {
             log::warn!("the counter \"{name}\": how far it got could not be recorded: {e}");
             unrecorded(&name)
         })?;
-        store(database, &name, last, None, Some(block)).await?;
+        store(database, &name, last, since, Some(block)).await?;
         sequence::moved_to(database.id, &name, last);
     }
     Ok(())

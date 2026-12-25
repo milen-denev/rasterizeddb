@@ -914,6 +914,13 @@ write to the table or the clean stop, so a crash straight after one forgets it
 (not in a Raft group, which records it). `setval` of a `CREATE SEQUENCE`
 sequence is on disk before it is answered.
 
+A `CREATE SEQUENCE` sequence, and a column's that has a row of its own, reserves
+32 values ahead. A clean stop, a handover to a new process, a branch of the
+present state and `PROMOTE` write where it is, so that the next value follows
+the last one; a crash skips the rest of what was reserved. Since 1.2.10 such a
+sequence goes by itself alone, as in PostgreSQL: a column that reads it by
+`DEFAULT nextval('s')` does not raise it above ids that were written explicitly.
+
 Statements accepted without acting, each for a stated reason rather than
 silently: extensions, schemas,
 `ANALYZE`/`VACUUM`, and storage tuning —
@@ -928,7 +935,11 @@ constraint of the kind, and its refusals are given for those.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
-move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
+move it, and since 1.2.10 a `ROLLBACK`, or one to a savepoint, puts it back;
+until the transaction ends other sessions that want a value of it wait, within
+their `lock_timeout`. (In PostgreSQL the same; a `setval` is not taken back in
+either.) A `RESTART` below the ids in the table holds until the server is
+started again: the counter then goes on after them. Options that
 leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
 taken. Any other (`INCREMENT BY 5`, `START WITH 100`, `MAXVALUE`, `CYCLE`), in
 `ALTER SEQUENCE`, `ALTER COLUMN … SET INCREMENT 5`, `ADD GENERATED … AS IDENTITY

@@ -94,8 +94,8 @@ struct Entry {
     /// hand-written `nextval` default, seeded from its own rows) can sit below
     /// this table's values.
     seeded_here: bool,
-    /// A `TRUNCATE … RESTART IDENTITY` began the counter again, in this
-    /// transaction, and what is `reserved` is of before.
+    /// A `TRUNCATE … RESTART IDENTITY` or a `RESTART WITH` began the counter
+    /// again, in this transaction, and what is `reserved` is of before.
     restarted_by: Option<TxId>,
     /// One has ended: the counter in memory is what to go on from, and the
     /// reservation above it is no floor. Until the process ends; after a
@@ -284,7 +284,7 @@ impl SerialSource {
         self.seen.store(true, Ordering::Release);
     }
 
-    /// Notes that `tx` empties the table and begins `name`'s counter again.
+    /// Notes that `tx` begins `name`'s counter again.
     pub(crate) fn restart(&self, name: &str, tx: TxId) {
         if let Some(entry) = self.entries.lock().get_mut(name) {
             entry.restarted_by = Some(tx);
@@ -423,7 +423,7 @@ impl SerialSource {
     }
 
     /// The clean-shutdown write (§10): every entry whose counter this
-    /// table seeded in this process (`Entry::seeded_here`) lowered to the
+    /// table seeded in this process (`Entry::seeded_here`) put at the
     /// exact last value handed out, then
     /// synced, so a clean restart resumes with no gap, as PostgreSQL's
     /// sequences do. Sound at any moment, not only after the sessions end
@@ -451,11 +451,15 @@ impl SerialSource {
             for (name, entry) in entries.iter_mut() {
                 // Seeded elsewhere, the counter may be below values this table
                 // holds: lowered to it, a restart would hand them out again.
-                if !entry.seeded_here {
+                // Nor is one that an open transaction has started again: it is
+                // where it was after a rollback.
+                if !entry.seeded_here || crate::core::rql::sequence::changed_by(self.db_id, name).is_some() {
                     continue;
                 }
+                // (Past it, a `RESTART WITH` or a `setval` put it there and no
+                // row has come since.)
                 if let Some(last) = crate::core::rql::sequence::current(self.db_id, name)
-                    && last < entry.reserved
+                    && last != entry.reserved
                 {
                     entry.reserved = last;
                     changed = true;

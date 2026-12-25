@@ -230,3 +230,4 @@ What decides is what the databases use, not which version wrote last: a server o
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.
 - Tables kept in memory are empty after their server restarts.
+- Sequences go on with the next value after a handover or a clean stop: the old process writes where each is before it closes the data directory. After one that was cut short, or a crash, they skip what was reserved ahead.

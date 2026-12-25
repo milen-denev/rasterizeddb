@@ -4077,7 +4077,12 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
         // This member's own writes are done: another one leads from here on,
-        // rather than the group finding out by an election timeout.
+        // rather than the group finding out by an election timeout. Where its
+        // sequences are goes before, which only a leader can write.
+        #[cfg(feature = "sharding_raft")]
+        if rasterizeddb_core::core::shard::raft_apply::group().is_some() {
+            rasterizeddb_core::shutdown::record_before_step_down(&sealing).await;
+        }
         #[cfg(feature = "sharding_raft")]
         if let Some((group, _)) = rasterizeddb_core::core::shard::raft_apply::group()
             && !group.step_down(RAFT_STEP_DOWN).await

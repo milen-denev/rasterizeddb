@@ -150,9 +150,10 @@ async fn in_a_block(
 }
 
 /// `ALTER SEQUENCE` of a serial or identity column's, which is a counter with
-/// no row of its own: it starts at 1 and steps by 1. Where it stands is changed
-/// as by a `setval`, which is not taken back by a `ROLLBACK`; for any other
-/// option it gets a row ([`with_a_row`]).
+/// no row of its own: it starts at 1 and steps by 1. `RESTART` puts it
+/// somewhere else, which a `ROLLBACK` takes back
+/// (`executor::restart_counter`); for any other option it gets a row
+/// ([`with_a_row`]).
 async fn alter_counter(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -185,13 +186,46 @@ async fn alter_counter(
         return Ok(Err(("0A000", message)));
     }
     if let Some(to) = options.restart {
-        let literal = crate::core::rql::views::quote_ident(name).replace('\'', "''");
-        let sql = format!("SELECT pg_catalog.setval('{literal}', {}, false)", to.unwrap_or(1));
-        if let Err(e) = super::view_statements::run_internal(database, state, &sql).await? {
+        let Some(tx) = state.current_tx() else {
+            return Ok(Err(("XX000", "the statement's transaction was not opened".to_string())));
+        };
+        // Within the bounds a sequence of the column's type has.
+        let asked = sequence_catalog::SequenceOptions {
+            data_type: options.data_type.clone(),
+            restart: Some(to),
+            ..Default::default()
+        };
+        let checked = as_made(database, name, table, column).and_then(|mut def| {
+            sequence_catalog::apply(&mut def, &asked, false)?;
+            Ok(def.last_value)
+        });
+        let next = match checked {
+            Ok(next) => next,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(e) = Box::pin(crate::core::rql::executor::restart_counter(database, name, table, next - 1, tx)).await {
             return Ok(Err((sqlstate_for(&e), e)));
         }
     }
     Ok(Ok(()))
+}
+
+/// The sequence `name` as PostgreSQL makes it with the serial or identity
+/// column `table.column`: of the column's type, and owned by it.
+fn as_made(database: &Database, name: &str, table: &str, column: &str) -> Result<SequenceDef, sequence_catalog::Refusal> {
+    let kind = database.schema_view(table).and_then(|view| {
+        view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| match f.db_type {
+            crate::core::db_type::DbType::I16 => "smallint",
+            crate::core::db_type::DbType::I32 => "integer",
+            _ => "bigint",
+        })
+    });
+    let options = sequence_catalog::SequenceOptions {
+        data_type: Some(kind.unwrap_or("bigint").to_string()),
+        owned_by: Some(format!("{table}.{column}")),
+        ..Default::default()
+    };
+    sequence_catalog::definition_of(name, &options)
 }
 
 /// Makes the counter `name` of `table.column` a sequence with a row, which
@@ -209,19 +243,7 @@ async fn with_a_row(
     let Some(tx) = state.current_tx() else {
         return Ok(Err(("XX000", "the statement's transaction was not opened".to_string())));
     };
-    let kind = database.schema_view(table).and_then(|view| {
-        view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| match f.db_type {
-            crate::core::db_type::DbType::I16 => "smallint",
-            crate::core::db_type::DbType::I32 => "integer",
-            _ => "bigint",
-        })
-    });
-    let as_made = sequence_catalog::SequenceOptions {
-        data_type: Some(kind.unwrap_or("bigint").to_string()),
-        owned_by: Some(format!("{table}.{column}")),
-        ..Default::default()
-    };
-    let mut def = match sequence_catalog::definition_of(name, &as_made) {
+    let mut def = match as_made(database, name, table, column) {
         Ok(def) => def,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -234,8 +256,10 @@ async fn with_a_row(
         return failed(e);
     }
     if let Some(last) = sequence::current(database.id, name).filter(|last| *last > 0) {
-        def.last_value = last;
-        def.is_called = true;
+        // Put before a value still to be given: that one is next, whatever the
+        // step is now.
+        def.is_called = !sequence::is_uncalled(database.id, name);
+        def.last_value = if def.is_called { last } else { last.saturating_add(1) };
     }
     if let Err(refusal) = sequence_catalog::apply(&mut def, options, false) {
         return Ok(Err(refusal));

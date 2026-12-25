@@ -1344,7 +1344,7 @@ impl DatabaseCatalog {
                 // Its counters as they are, not the block each reserves
                 // ahead: the branch goes on at the next id, with no gap.
                 if let Some(source) = self.get(source) {
-                    source.record_clean_shutdown().await;
+                    record_counters(&source).await;
                 }
                 let (lsn, stats) = copy_live(&source_dir, staging, final_dir, space_factor).await?;
                 (lsn, stats.method().to_string(), stats.bytes)
@@ -1741,6 +1741,10 @@ impl DatabaseCatalog {
         // was made before there were any.
         if let Some(id) = identity::read(&root.join(&parent)).map_err(|e| e.to_string())? {
             identity::write(&root.join(name), &id).map_err(|e| e.to_string())?;
+        }
+        // Closed for good, both: opened again, they count on without a gap.
+        for database in [self.get(name), self.get(&parent)].into_iter().flatten() {
+            record_counters(&database).await;
         }
         let branch_db = self.detach(name, current, "promote")?;
         let parent_db = match self.detach(&parent, current, "promote") {
@@ -2416,6 +2420,14 @@ pub(super) fn parse(trimmed: &str, upper: &str) -> Option<Result<DatabaseStateme
 fn create_source(words: &[&str], name_at: &dyn Fn(usize) -> Option<String>) -> Option<String> {
     let at = words.iter().skip(3).position(|w| *w == "FROM")? + 3;
     name_at(at + 1)
+}
+
+/// Where every sequence and serial counter of `database` is, on disk, before
+/// its files are copied or opened anew. Statements may run beside it.
+pub(super) async fn record_counters(database: &Arc<Database>) {
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    crate::core::rql::sequence_catalog::record_exact(database, until).await;
+    database.record_clean_shutdown().await;
 }
 
 /// Whether this shard holds `database` whole (`SHARD HOST ROLE 'db' '*'`).

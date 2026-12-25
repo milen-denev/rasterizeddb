@@ -2420,8 +2420,9 @@ impl PartitionedTable {
         Ok(())
     }
 
-    /// Notes that `tx`'s `TRUNCATE … RESTART IDENTITY` begins `SERIAL`
-    /// sequence `name` again: its reservation is no floor once that commits.
+    /// Notes that `tx`'s `TRUNCATE … RESTART IDENTITY` or `RESTART WITH`
+    /// begins `SERIAL` sequence `name` again: its reservation is no floor once
+    /// that commits.
     pub(crate) fn restart_serial(&self, name: &str, tx: TxId) -> io::Result<()> {
         self.live()?.parts.board.serials.restart(name, tx);
         Ok(())

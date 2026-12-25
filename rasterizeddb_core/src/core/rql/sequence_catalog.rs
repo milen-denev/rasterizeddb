@@ -269,11 +269,8 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
         if w.eat("AS") {
             let word = w.w.get(w.at).cloned().unwrap_or_default();
             w.at += 1;
-            o.data_type = Some(
-                type_name(&word)
-                    .ok_or_else(|| ("22023", "sequence type must be smallint, integer, or bigint".to_string()))?
-                    .to_string(),
-            );
+            let named = type_name(&word).ok_or_else(|| ("22023", "sequence type must be smallint, integer, or bigint".to_string()))?;
+            once(&mut o.data_type, named.to_string())?;
         } else if w.eat("INCREMENT") {
             w.eat("BY");
             once(&mut o.increment, w.number("INCREMENT")?)?;
@@ -360,8 +357,15 @@ pub fn definition_of(name: &str, options: &SequenceOptions) -> Result<SequenceDe
 
 /// `options` applied to `def`: a new one's (`create`) or an `ALTER`'s.
 pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> Result<(), Refusal> {
-    let type_changed = options.data_type.is_some();
+    // Another type takes its own bounds only where the sequence had the old
+    // one's.
+    let (mut new_min, mut new_max) = (false, false);
     if let Some(t) = &options.data_type {
+        if !create && *t != def.data_type {
+            let was = type_bounds(&def.data_type);
+            new_min = was.is_some_and(|(min, _)| def.min == min);
+            new_max = was.is_some_and(|(_, max)| def.max == max);
+        }
         def.data_type = t.clone();
     }
     let (type_min, type_max) = type_bounds(&def.data_type).unwrap_or((i64::MIN, i64::MAX));
@@ -374,19 +378,18 @@ pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> 
     let ascending = def.increment > 0;
     match options.min {
         Some(Some(v)) => def.min = v,
-        Some(None) => def.min = if ascending { 1 } else { type_min },
-        None if create || type_changed => def.min = if ascending { 1 } else { type_min },
-        None => {}
+        None if !create && !new_min => {}
+        _ => def.min = if ascending && !new_min { 1 } else { type_min },
     }
     match options.max {
         Some(Some(v)) => def.max = v,
-        Some(None) => def.max = if ascending { type_max } else { -1 },
-        None if create || type_changed => def.max = if ascending { type_max } else { -1 },
-        None => {}
+        None if !create && !new_max => {}
+        _ => def.max = if ascending || new_max { type_max } else { -1 },
     }
-    if def.min < type_min || def.max > type_max {
-        let (which, value) = if def.min < type_min { ("MINVALUE", def.min) } else { ("MAXVALUE", def.max) };
-        return Err(("22023", format!("{which} ({value}) is out of range for sequence data type {}", def.data_type)));
+    for (which, value) in [("MAXVALUE", def.max), ("MINVALUE", def.min)] {
+        if !(type_min..=type_max).contains(&value) {
+            return Err(("22023", format!("{which} ({value}) is out of range for sequence data type {}", def.data_type)));
+        }
     }
     if def.min >= def.max {
         return Err(("22023", format!("MINVALUE ({}) must be less than MAXVALUE ({})", def.min, def.max)));
@@ -419,15 +422,15 @@ pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> 
         def.is_called = false;
     }
     if let Some(restart) = options.restart {
-        let value = restart.unwrap_or(def.start);
-        if value < def.min || value > def.max {
-            return Err((
-                "22023",
-                format!("RESTART value ({value}) cannot be outside MINVALUE ({}) and MAXVALUE ({})", def.min, def.max),
-            ));
-        }
-        def.last_value = value;
+        def.last_value = restart.unwrap_or(def.start);
         def.is_called = false;
+    }
+    // Asked for or not: PostgreSQL leaves no sequence outside its bounds.
+    if def.last_value < def.min {
+        return Err(("22023", format!("RESTART value ({}) cannot be less than MINVALUE ({})", def.last_value, def.min)));
+    }
+    if def.last_value > def.max {
+        return Err(("22023", format!("RESTART value ({}) cannot be greater than MAXVALUE ({})", def.last_value, def.max)));
     }
     Ok(())
 }
@@ -1875,6 +1878,40 @@ pub async fn record_exact(database: &Arc<Database>, until: tokio::time::Instant)
     if crate::core::shard::raft_apply::group().is_some() || crate::core::shard::certified::enabled() {
         return;
     }
+    write_exact(database, wait).await;
+}
+
+/// [`record_exact`] of the leader of a Raft group, before it hands the lead
+/// over: afterwards the rows are another's to write. Each row is written as a
+/// `setval` writes it ([`record_set`]), and the others go by it; a value that
+/// is taken meanwhile is written ahead after it, before any client is told.
+/// The counters without a row too (`serial_records::record_exact`).
+///
+/// Nothing on a member that follows, nor in a certified group, whose nodes
+/// all take values. A write cut short, by `until` or the loss of the lead,
+/// leaves the row as it was: a gap.
+#[cfg(feature = "sharding_raft")]
+pub async fn record_exact_as_leader(database: &Arc<Database>, until: tokio::time::Instant) {
+    let left = || EXACT_WAIT.min(until.saturating_duration_since(tokio::time::Instant::now()));
+    if !in_a_led_group() || database.replication.is_active() || crate::core::shard::raft_apply::hands_out_values().is_err() {
+        return;
+    }
+    // As the next statement here would find them, had another led between.
+    match tokio::time::timeout(left(), ensure_loaded(database)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return log::warn!("the exact values of the sequences were not recorded: {e}"),
+        Err(_) => return,
+    }
+    if database.has_table(SEQUENCE_TABLE) && !sequence::explicit_all(database.id).is_empty() && !left().is_zero() {
+        write_exact(database, left()).await;
+    }
+    if !left().is_zero() {
+        crate::core::rql::serial_records::record_exact(database, left()).await;
+    }
+}
+
+/// Writes each row as its counter stands, for `wait` at most.
+async fn write_exact(database: &Arc<Database>, wait: std::time::Duration) {
     // On a task of its own, which keeps the lock until its last write has
     // ended even when the stop no longer waits for it.
     let own = database.clone();
@@ -1908,8 +1945,10 @@ async fn record_exact_alone(database: &Arc<Database>) -> Result<(), String> {
             let Some((last, called)) = exact_value(&row, &s) else {
                 return;
             };
-            if let Err(e) = write_value(database, &row.name, last, called, "").await {
-                log::warn!("sequence \"{}\": its exact value could not be written: {e}", row.name);
+            match write_value(database, &row.name, last, called, "").await {
+                Ok(()) if called => reserved_to(&s, last),
+                Ok(()) => {}
+                Err(e) => log::warn!("sequence \"{}\": its exact value could not be written: {e}", row.name),
             }
         })
         .await;
@@ -1919,10 +1958,7 @@ async fn record_exact_alone(database: &Arc<Database>) -> Result<(), String> {
 /// What `row` is to say of the sequence `s` for the next start to go on
 /// exactly where it is, `None` when it says so already or is better left.
 ///
-/// The reservation is lowered in memory before the counter is read. A value
-/// taken after that read then finds itself past the reservation, and is
-/// written ahead ([`flush`]) once the exact one has been, before any client
-/// is told of it; one taken before it is in what was read.
+/// Read by [`lowered`], for the statements that still run.
 fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
     let at = s.last.load(Ordering::SeqCst);
     // A definition other than the committed one: an ALTER that did not
@@ -1940,12 +1976,7 @@ fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
     if row.last_value == at && row.is_called == s.called.load(Ordering::SeqCst) {
         return None;
     }
-    s.reserved.store(at, Ordering::SeqCst);
-    // `called` first: a first value taken between the two reads leaves it
-    // unset here, and is past the reservation as any later one is.
-    let called = s.called.load(Ordering::SeqCst);
-    let last = s.last.load(Ordering::SeqCst);
-    Some((last, called))
+    Some(lowered(s))
 }
 
 /// The implicit sequences (`SERIAL`, identity, a `DEFAULT nextval`) the
@@ -2640,11 +2671,14 @@ mod tests {
         let s = counter(1, 7, true, 33);
         assert_eq!(exact_value(&row(1, 33, true), &s), Some((7, true)));
         // Lowered first: the next value is written ahead again.
-        assert_eq!(s.reserved.load(Ordering::SeqCst), 7);
+        assert_eq!(s.reserved.load(Ordering::SeqCst), 6);
         // Downwards, and by more than one.
         assert_eq!(exact_value(&row(-5, -165, true), &counter(-5, -10, true, -165)), Some((-10, true)));
         // `setval(s, 9, false)`: the next value is 9 itself.
-        assert_eq!(exact_value(&row(1, 33, true), &counter(1, 9, false, 33)), Some((9, false)));
+        let put = counter(1, 9, false, 33);
+        assert_eq!(exact_value(&row(1, 33, true), &put), Some((9, false)));
+        // Which no row covers once it is given.
+        assert!(!covers(&put, 9));
         // Said already, or never used.
         assert_eq!(exact_value(&row(1, 7, true), &counter(1, 7, true, 7)), None);
         assert_eq!(exact_value(&row(1, 1, false), &counter(1, 1, false, 0)), None);

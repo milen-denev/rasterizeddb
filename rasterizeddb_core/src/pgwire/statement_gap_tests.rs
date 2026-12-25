@@ -747,3 +747,139 @@ async fn a_change_of_the_sessions_own_sequences_is_told_from_the_others() {
         assert!(!own(sql), "{sql}");
     }
 }
+
+/// What each statement of `steps` answers, "; " between them and those that
+/// answer nothing left out; `?` stands for `next`, the others follow `alter`.
+async fn altered(db: &Arc<Database>, s: &mut Session, steps: &str, next: &str, alter: &str) -> String {
+    let mut said = Vec::new();
+    for step in steps.split("; ") {
+        let sql = match step {
+            "?" => next.to_string(),
+            step if step.starts_with("SELECT") => step.to_string(),
+            step => format!("{alter} {step}"),
+        };
+        said.push(one(db, s, &sql).await);
+    }
+    said.retain(|answer| !answer.is_empty());
+    said.join("; ")
+}
+
+/// Every order of the options of `ALTER SEQUENCE`, after three values. The
+/// answers are PostgreSQL 18's.
+///
+/// Mutations: `apply` that takes a type's bounds in place of every other, that
+/// checks no `RESTART` value it was not asked for, or that counts a step from
+/// a value still to be given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequences_options_come_in_any_order() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut wrong = Vec::new();
+    for (made, steps, expected) in [
+        ("", "INCREMENT 2; RESTART 7; ?", "7 / 9"),
+        ("", "RESTART 7; INCREMENT 2; ?", "7 / 9"),
+        ("", "INCREMENT 2 RESTART WITH 7; ?", "7 / 9"),
+        ("", "RESTART 7 INCREMENT 2; ?", "7 / 9"),
+        ("", "START 20; RESTART; ?", "20 / 21"),
+        ("", "RESTART; START 20; ?", "1 / 2"),
+        ("", "START 20 RESTART; ?", "20 / 21"),
+        ("", "START 20; INCREMENT 5; ?", "8 / 13"),
+        ("", "INCREMENT -1; ?", "2 / 1"),
+        ("", "INCREMENT -1; RESTART 10; ?", "10 / 9"),
+        ("", "RESTART 10; INCREMENT -3 MINVALUE -5; ?", "10 / 7"),
+        ("", "INCREMENT -1 MAXVALUE 100 RESTART 100; ?", "100 / 99"),
+        ("", "MAXVALUE 4 CYCLE; ?", "4 / 1"),
+        ("", "MAXVALUE 4; RESTART 4; ?", "!2200H nextval: reached maximum value of sequence \"s\" (4)"),
+        ("", "MINVALUE 3; RESTART; ?", "!22023 START value (1) cannot be less than MINVALUE (3); 1 / 2"),
+        ("", "MINVALUE 3 START 3 RESTART; ?", "3 / 4"),
+        ("", "MINVALUE 5; ?", "!22023 START value (1) cannot be less than MINVALUE (5); 4 / 5"),
+        ("", "MAXVALUE 2; ?", "!22023 RESTART value (3) cannot be greater than MAXVALUE (2); 4 / 5"),
+        ("", "RESTART 0; ?", "!22023 RESTART value (0) cannot be less than MINVALUE (1); 4 / 5"),
+        ("", "MAXVALUE 9; RESTART 10; ?", "!22023 RESTART value (10) cannot be greater than MAXVALUE (9); 4 / 5"),
+        ("", "AS smallint RESTART 7; ?", "7 / 8"),
+        ("", "AS smallint; RESTART 40000; ?", "!22023 RESTART value (40000) cannot be greater than MAXVALUE (32767); 4 / 5"),
+        ("", "MAXVALUE 50; AS integer; RESTART 51; ?", "!22023 RESTART value (51) cannot be greater than MAXVALUE (50); 4 / 5"),
+        ("", "MAXVALUE 40000; AS smallint; ?", "!22023 MAXVALUE (40000) is out of range for sequence data type smallint; 4 / 5"),
+        ("INCREMENT -2", "RESTART -9; ?; INCREMENT 4; ?", "-9 / -11; -7 / -3"),
+    ] {
+        assert_eq!(one(&db, &mut s, &format!("CREATE SEQUENCE s {made}")).await, "");
+        one(&db, &mut s, "SELECT nextval('s') FROM generate_series(1, 3)").await;
+        let got = altered(&db, &mut s, steps, "SELECT nextval('s') FROM generate_series(1, 2)", "ALTER SEQUENCE s").await;
+        if got != expected {
+            wrong.push(format!("{made} {steps}\n  expected {expected}\n  got      {got}"));
+        }
+        assert_eq!(one(&db, &mut s, "DROP SEQUENCE s").await, "");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same of an identity column's sequence and a `SERIAL` one's, which are
+/// counters until an option makes them a sequence with a row.
+///
+/// Mutations: `with_a_row` without `is_uncalled` (54 for 50); a counter's
+/// `RESTART` without bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_columns_sequence_takes_its_options_in_any_order() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut wrong = Vec::new();
+    for (kind, steps, expected) in [
+        ("identity", "RESTART WITH 50; SET INCREMENT 5; ?", "50 / 55"),
+        ("identity", "SET INCREMENT 5; RESTART WITH 50; ?", "50 / 55"),
+        ("identity", "RESTART WITH 50 SET INCREMENT 5; ?", "50 / 55"),
+        ("identity", "SET INCREMENT 5 RESTART WITH 50; ?", "50 / 55"),
+        ("identity", "SET START WITH 30; RESTART; ?", "30 / 31"),
+        ("identity", "RESTART; SET START WITH 30; ?", "1 / 2"),
+        ("identity", "RESTART WITH 50; SET START WITH 30; ?", "50 / 51"),
+        ("identity", "RESTART WITH 50; SET START WITH 30; SET INCREMENT 5; RESTART; ?", "30 / 35"),
+        ("identity", "RESTART; SET INCREMENT 5; ?", "1 / 6"),
+        ("identity", "RESTART WITH 1; SET MAXVALUE 2; ?", "1 / 2"),
+        ("identity", "RESTART WITH 0; ?", "!22023 RESTART value (0) cannot be less than MINVALUE (1); 4 / 5"),
+        ("identity", "RESTART WITH 3000000000; ?", "!22023 RESTART value (3000000000) cannot be greater than MAXVALUE (2147483647); 4 / 5"),
+        ("serial", "RESTART 50; INCREMENT 5; ?", "50 / 55"),
+        ("serial", "INCREMENT 5; RESTART 50; ?", "50 / 55"),
+        ("serial", "SELECT setval('t_id_seq', 50, false); INCREMENT 5; ?", "50; 50 / 55"),
+        ("serial", "SELECT setval('t_id_seq', 50); INCREMENT 5; ?", "50; 55 / 60"),
+        ("serial", "RESTART 50; SELECT nextval('t_id_seq'); INCREMENT 5; ?", "50; 55 / 60"),
+        ("serial", "START 30; RESTART; ?", "30 / 31"),
+    ] {
+        let (column, alter) = match kind {
+            "serial" => ("serial", "ALTER SEQUENCE t_id_seq"),
+            _ => ("int GENERATED BY DEFAULT AS IDENTITY", "ALTER TABLE t ALTER COLUMN id"),
+        };
+        assert_eq!(one(&db, &mut s, &format!("CREATE TABLE t (id {column}, v int)")).await, "");
+        assert_eq!(one(&db, &mut s, "INSERT INTO t (v) VALUES (1), (2), (3)").await, "");
+        let got = altered(&db, &mut s, steps, "INSERT INTO t (v) VALUES (4), (5) RETURNING id", alter).await;
+        if got != expected {
+            wrong.push(format!("{kind} {steps}\n  expected {expected}\n  got      {got}"));
+        }
+        assert_eq!(one(&db, &mut s, "DROP TABLE t").await, "");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `RESTART` below the ids a table holds is what was asked for, and a
+/// `CREATE SEQUENCE` one goes by itself whatever a table that reads it holds.
+/// As PostgreSQL 18 has it.
+///
+/// Mutation: `restart_counter` without `keep_floors`, or `seed_from` that
+/// raises a sequence with a row (4 for 2, 51 for 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_below_the_rows_is_kept() {
+    in_order(&[
+        ("CREATE TABLE r (id serial, v int)", ""),
+        ("INSERT INTO r (v) VALUES (1), (2), (3)", ""),
+        ("ALTER SEQUENCE r_id_seq RESTART WITH 2", ""),
+        ("INSERT INTO r (v) VALUES (4), (5) RETURNING id", "2 / 3"),
+        ("ALTER SEQUENCE r_id_seq INCREMENT 10", ""),
+        ("ALTER SEQUENCE r_id_seq RESTART WITH 2", ""),
+        ("INSERT INTO r (v) VALUES (6), (7) RETURNING id", "2 / 12"),
+        ("CREATE SEQUENCE q", ""),
+        ("CREATE TABLE u (id bigint DEFAULT nextval('q'), v int)", ""),
+        ("INSERT INTO u VALUES (50, 1)", ""),
+        ("INSERT INTO u (v) VALUES (2) RETURNING id", "1"),
+        ("ALTER SEQUENCE q RESTART 20", ""),
+        ("INSERT INTO u (v) VALUES (3) RETURNING id", "20"),
+    ])
+    .await;
+}
