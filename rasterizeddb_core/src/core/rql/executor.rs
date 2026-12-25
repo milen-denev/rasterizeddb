@@ -38808,6 +38808,14 @@ async fn execute_with_need_inner(
                         }
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
                     };
+                    let key = match key.alike(&target, sql) {
+                        None => key,
+                        Some(alike) => match Box::pin(run_subquery_for(&alike, &database, tx, SubqueryNeed::Existence)).await {
+                            Ok(rows) if rows.is_empty() => key.told_apart(),
+                            Ok(_) => key,
+                            Err(e) => return ddl_error(&e),
+                        },
+                    };
                     return match crate::core::rql::correlated::rewrite_update(sql, &key) {
                         Some(Ok(rewritten)) => match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
                             Ok(folded) => Box::pin(execute_update_from(&folded, &database, depth, tx)).await,

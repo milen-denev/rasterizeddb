@@ -1037,6 +1037,8 @@ pub(crate) enum RowKey {
     /// All its columns, of a table without one, compared as the text of the
     /// whole row: rows alike in every column read the same in a subquery.
     Whole(Vec<String>),
+    /// The same of a table that has no two rows alike.
+    Apart(Vec<String>),
 }
 
 impl RowKey {
@@ -1061,7 +1063,7 @@ impl RowKey {
             RowKey::Columns(columns) => named(columns),
             // (In the form the evaluator reads: a `ROW(…)` is the client's,
             // written otherwise before a statement comes here.)
-            RowKey::Whole(columns) => {
+            RowKey::Whole(columns) | RowKey::Apart(columns) => {
                 let fields: Vec<String> = named(columns).into_iter().enumerate().map(|(n, c)| format!("'f{}', {c}", n + 1)).collect();
                 vec![format!("CAST(__rdb_record({}) AS text)", fields.join(", "))]
             }
@@ -1071,8 +1073,27 @@ impl RowKey {
     /// `SELECT` for the relation of the rows' values: equal rows are one.
     fn select(&self) -> &'static str {
         match self {
-            RowKey::Columns(_) => "SELECT",
+            RowKey::Columns(_) | RowKey::Apart(_) => "SELECT",
             RowKey::Whole(_) => "SELECT DISTINCT",
+        }
+    }
+
+    /// The query that has a row where two of `table` are alike, for one whose
+    /// values in the `UPDATE` `sql` may differ between such rows; `None` where
+    /// they do not.
+    pub(crate) fn alike(&self, table: &str, sql: &str) -> Option<String> {
+        if !matches!(self, RowKey::Whole(_)) || !crate::core::sql_scan::may_answer_anew(sql) {
+            return None;
+        }
+        let row = self.parts("__r").pop()?;
+        Some(format!("SELECT __a.k FROM (SELECT {row} AS k FROM {} __r) __a GROUP BY __a.k HAVING count(*) > 1", ident(table)))
+    }
+
+    /// That of a table [`RowKey::alike`] found no such rows in.
+    pub(crate) fn told_apart(self) -> RowKey {
+        match self {
+            RowKey::Whole(columns) => RowKey::Apart(columns),
+            key => key,
         }
     }
 
@@ -1082,7 +1103,7 @@ impl RowKey {
         match self {
             RowKey::Whole(_) if crate::core::sql_scan::may_answer_anew(subquery) => Err(
                 "a correlated subquery that calls a volatile function is not supported in a write to a table without a primary key \
-                 or a unique column to name each row by"
+                 or a unique column to name each row by, where two of its rows are alike"
                     .to_string(),
             ),
             _ => Ok(()),
