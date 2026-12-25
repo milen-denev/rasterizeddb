@@ -1330,12 +1330,14 @@ implementation is pinned against the RFC 7677 worked example.
 `md5` and cleartext exist for clients that speak nothing else. Both put a
 replayable secret on the wire, and cleartext is only safe under TLS.
 
-Three properties are deliberate:
+Four properties are deliberate:
 
 - **An unknown user is indistinguishable from a wrong password.** The SCRAM
   exchange runs to completion for a user that does not exist, using a salt
   derived from the stored secret rather than a random one — a random salt would
   differ between attempts and reveal that the account is missing.
+- **A role with no password has none, not an empty one.** Whatever is sent for it
+  is refused as a wrong password; it logs in by `trust`, `peer` or `cert` alone.
 - **Channel binding is refused rather than ignored.** Accepting `p=` and not
   binding would defeat the protection the client asked for.
 - **The verifier format follows the configured method**, as `password_encryption`

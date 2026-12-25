@@ -13,7 +13,7 @@ A release of corrections. It repairs faults that could lose or change stored dat
 On every server:
 
 - **Finish prepared transactions.** Run `SHOW PREPARED TRANSACTIONS` in each database, and end each one with `COMMIT PREPARED` or `ROLLBACK PREPARED` on 1.2.9, before you stop it. 1.2.9 keeps too little of them on disk: after a restart, the rows of an `UPDATE` or `DELETE` of several rows, or of a savepoint, can be missing from the commit. One that 1.2.9 prepared can be ended only by a superuser afterwards.
-- **Give a password to every role that logs in over the MySQL or SQL Server port.** A role without one is refused there.
+- **Give a password to every role that logs in over the MySQL or SQL Server port, or over the PostgreSQL port with `--pg-auth password` or `md5`.** A role without one is refused there. `trust`, `peer` and `cert` logins need none, as before.
 - **Plan one update for servers that replicate to each other.** Each evaluates a statement by its own release's rules, so bring them to 1.2.10 soon after one another. Until all are there, write dates as `'2024-01-31'` and not as `'20240131'` for a `timestamp` column. A Raft group ships rows and is not affected. See [docs/replication.md](docs/replication.md).
 
 On a server with a tenancy policy:

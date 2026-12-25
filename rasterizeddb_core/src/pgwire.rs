@@ -22562,6 +22562,10 @@ where
     };
     let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
     let stored = role.as_ref().and_then(|r| r.verifier.clone());
+    // A role that is not there or has no password: the exchange goes on with
+    // a stand-in, and whatever it proves is refused. (`quiet` has one that no
+    // password matches.)
+    let nothing_stored = stored.is_none() && !quiet;
     let verifier = if quiet {
         let stand_in = catalog.stand_in_verifier(requested, &user).await;
         // Only a SCRAM verifier has a salt to show, and a role that may not
@@ -22624,7 +22628,8 @@ where
             send_message(stream, b'R', &3i32.to_be_bytes()).await?;
             let password = read_password_message(stream).await?;
             let blocking = tokio::runtime::Handle::current();
-            let proven = crate::auth::check_password(&blocking, requested, Some(verifier), &user, &password).await;
+            let verifier = Some(verifier).filter(|_| !nothing_stored);
+            let proven = crate::auth::check_password(&blocking, requested, verifier, &user, &password).await;
             if !may_login || !proven {
                 return Err(denied());
             }
@@ -22639,7 +22644,8 @@ where
             send_message(stream, b'R', &payload).await?;
 
             let response = read_password_message(stream).await?;
-            if !may_login || !crate::auth::verify_md5(&verifier, &user, &salt, &response) {
+            let proven = crate::auth::verify_md5(&verifier, &user, &salt, &response);
+            if !may_login || !proven || nothing_stored {
                 return Err(denied());
             }
         }
