@@ -65,6 +65,42 @@ async fn an_upsert_of_many_rows_writes_them_together() {
     assert_eq!(cells(&db, &mut s, "SELECT * FROM hb ORDER BY k").await, ["abc,8", "b,7", "c,9"]);
 }
 
+/// A `MERGE` on the target's whole number key reads what its source rows
+/// match many to a query and inserts many to a statement; the rows are those
+/// of a condition that is asked row by row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_on_a_key_is_as_one_row_by_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ms (id BIGINT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO ms SELECT g, g FROM generate_series(301, 1100) g").await;
+    ok(&db, &mut s, "INSERT INTO ms VALUES (NULL, -1), (NULL, -2)").await;
+    let mut left = Vec::new();
+    for on in ["mt.id = s.id", "s.id = mt.id", "mt.id + 0 = s.id"] {
+        ok(&db, &mut s, "DROP TABLE IF EXISTS mt").await;
+        ok(&db, &mut s, "CREATE TABLE mt (id INT PRIMARY KEY, v INT CHECK (v <> -7), d INT DEFAULT 4, n SERIAL)").await;
+        ok(&db, &mut s, "INSERT INTO mt (id, v) SELECT g, 0 FROM generate_series(1, 600) g").await;
+        let merge = |source: &str, new: &str| {
+            format!(
+                "MERGE INTO mt USING {source} ON {on} WHEN MATCHED AND s.v % 3 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v + mt.v \
+                 WHEN NOT MATCHED AND s.id IS NULL THEN DO NOTHING WHEN NOT MATCHED THEN INSERT (id, v, d) VALUES ({new}, s.v, DEFAULT)"
+            )
+        };
+        // The bad row is met past the first statement of inserts: none stays.
+        assert_eq!(refused(&db, &mut s, &merge("(SELECT id, CASE WHEN id = 1050 THEN -7 ELSE v END AS v FROM ms) s", "s.id")).await, "23514", "{on}");
+        assert_eq!(cells(&db, &mut s, "SELECT count(*), sum(v) FROM mt").await, ["600,0"], "{on}");
+        ok(&db, &mut s, &merge("ms s", "s.id")).await;
+        // One no INT can hold matches nothing.
+        ok(&db, &mut s, &merge("(VALUES (5000000000, 2), (1, 2)) s(id, v)", "2000")).await;
+        assert_eq!(refused(&db, &mut s, &merge("(SELECT * FROM ms WHERE v = 700 UNION ALL SELECT 700, 1) s", "s.id")).await, "21000", "{on}");
+        left.push(cells(&db, &mut s, "SELECT id, v, d FROM mt ORDER BY id").await);
+        assert_eq!(cells(&db, &mut s, "SELECT count(*) = count(DISTINCT n) FROM mt").await, ["t"], "{on}");
+    }
+    assert_eq!(left[0].len(), 1001);
+    assert_eq!(left[0], left[2]);
+    assert_eq!(left[1], left[2]);
+}
+
 /// A row of the upsert's that another transaction is changing is waited for,
 /// and the rows beside it are written once, not again as new ones. One the
 /// transaction's snapshot does not show is 40001.
