@@ -650,6 +650,17 @@ mod tests {
         );
     }
 
+    /// As MySQL's own lexer (`sql/sql_lex.cc`) reads them.
+    #[test]
+    fn a_comment_ends_at_a_line_feed_and_has_to_be_closed() {
+        for text in ["1 -- 2\r3", "1 # 2\r3", "1 -- 2\r3\n"] {
+            assert_eq!(toks(text), vec![Tok::Num("1".into())], "{text:?}");
+        }
+        for text in ["1 /* 2", "1 /* 2 *", "1 /*! 2", "1 /*!99999 2"] {
+            assert!(lex(text.as_bytes(), Mode::default()).is_err(), "{text:?}");
+        }
+    }
+
     #[test]
     fn comments_and_executable_comments() {
         assert_eq!(

@@ -41,21 +41,22 @@ enum Answer {
 
 /// A savepoint statement: `SAVEPOINT s`, `RELEASE s`, `ROLLBACK TO s`.
 #[derive(Debug, PartialEq)]
-enum Savepoint {
+pub(crate) enum Savepoint {
     Made(String),
     Released(String),
     BackTo(String),
 }
 
-fn savepoint_of(text: &str) -> Option<Savepoint> {
-    let text = past_comments(text);
-    if !begins_with_word(text, &["savepoint", "release", "rollback", "abort"]) {
+pub(crate) fn savepoint_of(text: &str) -> Option<Savepoint> {
+    if !begins_with_word(past_comments(text), &["savepoint", "release", "rollback", "abort"]) {
         return None;
     }
-    let t = text.trim().trim_end_matches(';').trim_end();
-    let name = t.split_whitespace().next_back()?;
-    let name = if name.starts_with('"') { name.trim_matches('"').to_string() } else { name.to_ascii_lowercase() };
-    let words = first_words(t, 4);
+    let one = crate::split::one(text)?;
+    // A quoted name is one word, whatever is in it.
+    let (words, name) = match one.find('"') {
+        Some(at) => (first_words(&format!("{}s", &one[..at]), 4), one[at..].trim_matches('"').to_string()),
+        None => (first_words(&one, 4), one.split_whitespace().next_back()?.to_ascii_lowercase()),
+    };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["savepoint", _] => Some(Savepoint::Made(name)),
@@ -66,10 +67,11 @@ fn savepoint_of(text: &str) -> Option<Savepoint> {
 }
 
 /// Whether what `text` does here outlasts it: a setting of the gateway's, the
-/// start or end of a block, a savepoint.
+/// start or end of a block, a savepoint, how strings are read.
 fn is_noted(text: &str) -> bool {
     !matches!(local_of(text), Local::Routed | Local::SessionSet | Local::SetLocal | Local::Listen(_) | Local::Unlisten(_))
         || savepoint_of(text).is_some()
+        || crate::strings::sets(text)
 }
 
 impl Session {
@@ -502,7 +504,7 @@ impl Session {
                     let Some((name, text)) = pg::parse_parse(m) else { return noted };
                     parsed.retain(|(n, _)| *n != name);
                     // (Any other text of the name hides an earlier one.)
-                    parsed.push((name, if is_noted(text) { text } else { "" }));
+                    parsed.push((name, if is_noted(text) || self.strings.may_be_set(text) { text } else { "" }));
                     if parsed.len() > 64 {
                         parsed.remove(0);
                     }
@@ -513,7 +515,7 @@ impl Session {
                         Some((_, text)) => *text,
                         None => self.statements.get(bind.statement).map_or("", |s| &*s.text),
                     };
-                    if !text.is_empty() && is_noted(text) {
+                    if !text.is_empty() && (is_noted(text) || self.strings.may_be_set(text)) {
                         noted.push(text.to_string());
                     }
                 }
@@ -571,7 +573,10 @@ mod tests {
             ("ROLLBACK TO s", Some(Savepoint::BackTo("s".into()))),
             ("rollback transaction to savepoint s;", Some(Savepoint::BackTo("s".into()))),
             ("/* c */ rollback to s", Some(Savepoint::BackTo("s".into()))),
+            ("-- c\rrollback to s -- d", Some(Savepoint::BackTo("s".into()))),
+            ("SAVEPOINT/* c */\"a; to b\";", Some(Savepoint::Made("a; to b".into()))),
             ("ROLLBACK", None),
+            ("ROLLBACK -- to s", None),
             ("SELECT 1", None),
         ] {
             assert_eq!(savepoint_of(sql), is, "{sql}");
@@ -600,6 +605,8 @@ mod tests {
             (&["SET rdb.route_key = 1", "DISCARD ALL"], ""),
             (&["/* c */ SET rdb.route_key = 1"], "i:1"),
             (&["SET rdb.route_key = 1", "-- c\nRESET rdb.route_key"], ""),
+            (&["SET rdb.route_key = 1 -- c\r", "-- c\rRESET/* d */rdb.route_key"], ""),
+            (&["BEGIN -- a", "SET rdb.route_key = 1", "COMMIT/* b */"], "i:1"),
             (&["SET rdb.route_key = 1", "RESET ALL"], ""),
             (&["BEGIN", "SET rdb.route_key = 1", "COMMIT"], "i:1"),
             (&["BEGIN", "SET rdb.route_key = 1", "ROLLBACK"], ""),

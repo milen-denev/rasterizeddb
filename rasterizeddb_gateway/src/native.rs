@@ -796,10 +796,7 @@ impl Kept {
     /// The statements that give a new session on `shard` what the client's
     /// had there.
     fn texts(&self, shard: u32) -> Vec<String> {
-        let mut msgs = self.settings.messages();
-        if let Some(p) = self.prepared.get(&shard) {
-            msgs.extend_from_slice(&p.messages());
-        }
+        let msgs = crate::session::replayed(&self.settings, self.prepared.get(&shard));
         pg::messages(&msgs).filter_map(|(_, m)| pg::parse_query(m)).map(str::to_string).collect()
     }
 }

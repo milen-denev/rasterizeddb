@@ -600,6 +600,16 @@ pub struct Told {
 }
 
 impl Told {
+    /// The last that waits to be taken of what the setting `name` is now;
+    /// empty for its default.
+    pub fn setting(&self, name: &str) -> Option<String> {
+        let told = self.core.told.borrow();
+        told.get(&self.session)?.iter().rev().find_map(|(said, report)| {
+            let (setting, value) = report.split_once('=').unwrap_or((report.as_str(), ""));
+            (said.as_str() == rshard::SESSION_SET && setting == name).then(|| value.to_string())
+        })
+    }
+
     pub fn take(&self) -> Vec<(String, String)> {
         let taken = self.core.told.borrow_mut().get_mut(&self.session).map(std::mem::take).unwrap_or_default();
         if !taken.is_empty() {

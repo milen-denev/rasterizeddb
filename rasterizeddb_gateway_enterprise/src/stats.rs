@@ -494,9 +494,13 @@ enum Ours {
 }
 
 fn ours(sql: &str) -> Option<Result<Ours, String>> {
-    let t = sql.trim().trim_end_matches(';').trim();
     // The first words tell: a statement can be as large as a message, and
     // none of its words here is a long one.
+    let first = rasterizeddb_gateway::split::past(sql);
+    if !["show", "reset"].iter().any(|w| first.get(..w.len()).is_some_and(|f| f.eq_ignore_ascii_case(w))) {
+        return None;
+    }
+    let t = rasterizeddb_gateway::split::one(first)?;
     let up: Vec<String> = t.split_whitespace().take(6).map(|w| if w.len() <= 64 { w.to_ascii_uppercase() } else { "?".to_string() }).collect();
     let words: Vec<&str> = up.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -887,6 +891,17 @@ async fn read_history(client: &rasterizeddb_client::Client, minutes: u64) -> Ans
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_statements_are_told_apart() {
+        assert_eq!(ours("-- a\rSHOW/* b */client\tstats; -- c"), Some(Ok(Ours::Show)));
+        assert_eq!(ours("SHOW CLIENT STATS HISTORY 5"), Some(Ok(Ours::History(5))));
+        assert_eq!(ours("reset client stats ;"), Some(Ok(Ours::Reset)));
+        assert!(ours("SHOW CLIENT nonsense").is_some_and(|o| o.is_err()));
+        for other in ["-- SHOW CLIENT STATS", "SHOW client_encoding", "SELECT 1", "SHOW CLIENT STATS; SELECT 1", ""] {
+            assert_eq!(ours(other), None, "{other}");
+        }
+    }
 
     fn client(role: &str, port: u16) -> ClientInfo {
         ClientInfo {
