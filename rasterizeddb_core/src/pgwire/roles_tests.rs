@@ -1611,3 +1611,100 @@ async fn the_sequence_of_an_added_serial_column_is_its_tables() {
     privileges::put(&db, &given, None).await.unwrap();
     refused(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 1").await;
 }
+
+/// It is so too once the column or the table is gone, and when the table was
+/// renamed: before the server's next start, and after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_an_added_serial_column_leaves_is_its_tables_owners() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    for (round, starts) in ["none", "before", "after"].into_iter().enumerate() {
+        let t = |name: &str| format!("{name}{round}");
+        act_as(&mut s, Some("alice"));
+        for table in ["a", "b", "c"] {
+            ok(&db, &mut s, &format!("CREATE TABLE {} (id INT)", t(table))).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {} ADD COLUMN s SERIAL", t(table))).await;
+        }
+        if starts == "before" {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+        }
+        ok(&db, &mut s, &format!("ALTER TABLE {} DROP COLUMN s", t("a"))).await;
+        ok(&db, &mut s, &format!("DROP TABLE {}", t("b"))).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {0} RENAME TO {0}_new", t("c"))).await;
+        if starts == "after" {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+        }
+        let left = [t("a"), t("b"), t("c")];
+        act_as(&mut s, Some("bob"));
+        for table in &left {
+            let e = refused(&db, &mut s, &format!("DROP SEQUENCE {table}_s_seq")).await;
+            assert!(e.contains("42501"), "{starts} {table}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("DROP SEQUENCE IF EXISTS {}_s_seq", left[0])).await;
+        ok(&db, &mut s, &format!("DROP SEQUENCE {}_s_seq", left[1])).await;
+        ok(&db, &mut s, &format!("ALTER SEQUENCE {0}_s_seq RENAME TO {0}_new_s_seq", left[2])).await;
+        // Gone, it is no one's.
+        act_as(&mut s, Some("bob"));
+        ok(&db, &mut s, &format!("DROP SEQUENCE IF EXISTS {}_s_seq", left[1])).await;
+        ok(&db, &mut s, &format!("CREATE SEQUENCE {}_s_seq", left[1])).await;
+        act_as(&mut s, Some("alice"));
+        refused(&db, &mut s, &format!("DROP SEQUENCE {}_s_seq", left[1])).await;
+    }
+}
+
+/// A sequence that is another's, which a column's default merely reads, is
+/// not the table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_granted_to_a_table_owner_stays_its_owners() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE SEQUENCE shared_n_seq").await;
+    act_as(&mut s, Some("alice"));
+    refused(&db, &mut s, "CREATE TABLE mine (n INT DEFAULT nextval('shared_n_seq'))").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE shared_n_seq TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE mine (n INT DEFAULT nextval('shared_n_seq'))").await;
+    refused(&db, &mut s, "ALTER SEQUENCE shared_n_seq RESTART WITH 1").await;
+    ok(&db, &mut s, "DROP TABLE mine").await;
+    refused(&db, &mut s, "DROP SEQUENCE shared_n_seq").await;
+}
+
+/// What went with a table dropped earlier in the block is not there for the
+/// rest of it: nobody's to be refused for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_drops_what_its_dropped_table_had() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE INDEX t_v ON t (v)").await;
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN s SERIAL").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (1)").await;
+    for end in ["ROLLBACK", "COMMIT"] {
+        for sql in [
+            "BEGIN",
+            "DROP TABLE IF EXISTS t",
+            "DROP SEQUENCE IF EXISTS t_id_seq",
+            "DROP SEQUENCE IF EXISTS t_s_seq",
+            "DROP INDEX IF EXISTS t_v",
+            end,
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        if end == "ROLLBACK" {
+            ok(&db, &mut s, "INSERT INTO t (v) VALUES (2)").await;
+            assert_eq!(ok(&db, &mut s, "SELECT id, s FROM t WHERE v >= 1").await, 2);
+        }
+    }
+    refused(&db, &mut s, "SELECT id FROM t").await;
+}

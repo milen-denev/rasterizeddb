@@ -1447,6 +1447,18 @@ pub async fn mark_asked(database: &Arc<Database>, relation: &str, by: &str, tx: 
     put(database, &asked_row(relation, by), tx).await
 }
 
+/// The marker row that a sequence `ADD COLUMN … SERIAL` made is still its
+/// table's owner's (the grantee) to alter and to drop, once the column or the
+/// table that read it is gone or renamed ([`left_to`]). Not an owner: the role may be
+/// dropped with the sequence there. Earlier releases pass over it.
+pub const LEFT: &str = "LEFT";
+
+/// Whether sequence `name`, which no column reads, was left to `role`.
+pub fn left_to(rows: &[AclRow], role: &str, name: &str) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| r.privilege == LEFT && r.relation == name && acting.contains(&r.grantee))
+}
+
 fn asked_row(relation: &str, by: &str) -> AclRow {
     AclRow {
         relation: relation.to_string(),

@@ -2363,6 +2363,7 @@ fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<S
 /// Every table with an index a `DROP INDEX` of `name` may take: it finds one
 /// whatever the case, and two tables may each have one (over a path of a
 /// document). Not what a block has set aside of a table for its ROLLBACK.
+/// Nor of one the block has dropped.
 async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Vec<String> {
     use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX};
     let is = |index: &str| name.eq_ignore_ascii_case(index);
@@ -2380,6 +2381,8 @@ async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -
     });
     let declared = Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await;
     held.extend(declared.into_iter().filter(|d| is(&d.name)).map(|d| d.table));
+    let gone = sequence_statements::dropped_in_block(database, tx);
+    held.retain(|table| !gone.iter().any(|g| g.eq_ignore_ascii_case(table)));
     held
 }
 
@@ -2579,17 +2582,35 @@ pub(super) async fn sequence_refusal(
         SequenceStatement::Alter { name, options, .. } => (std::slice::from_ref(name), options.owned_by.as_ref()),
         SequenceStatement::Drop { names, .. } => (names.as_slice(), None),
     };
+    let gone = sequence_statements::dropped_in_block(database, tx);
     for name in changed {
-        if !sequence_catalog::exists(database, name, tx).await || privileges::owns(&rows, me, name) {
+        if privileges::owns(&rows, me, name) {
             continue;
         }
-        let mut tables: Vec<String> = Vec::new();
-        if privileges::owner_of(&rows, name).is_none() {
-            tables.extend(sequence_catalog::implicit_sequences(database).into_iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| t));
-            let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+        let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+        let mut tables: Vec<String> = sequence_catalog::implicit_sequences(database)
+            .into_iter()
+            .filter(|(s, t, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)))
+            .map(|(_, t, _)| t)
+            .collect();
+        // One that is not there, or went with its table, is nobody's.
+        if kept.is_empty() && tables.is_empty() {
+            continue;
+        }
+        let owner = privileges::owner_of(&rows, name);
+        if tables.is_empty() && privileges::left_to(&rows, me, name) {
+            let given = match owner {
+                Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
+                None => true,
+            };
+            if given {
+                continue;
+            }
+        }
+        if owner.is_none() {
             tables.extend(kept.iter().filter_map(|d| d.owned_by.rsplit_once('.')).map(|(t, _)| t.to_string()));
         } else {
-            tables.extend(sequence_statements::table_of_serial(database, &rows, name, tx).await);
+            tables = sequence_statements::table_of_serial(database, &rows, name, tx).await.into_iter().collect();
         }
         if tables.is_empty() || !tables.iter().all(|t| privileges::owns(&rows, me, t)) {
             return Some(("42501", format!("must be owner of sequence {name}")));
@@ -2898,6 +2919,24 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
     starts_with_keyword(after_leading_comments(stmt).trim_start(), "ALTER")
         && database.has_table(privileges::ACL_TABLE)
         && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
+}
+
+/// The columns `stmt`, an `ALTER TABLE`, drops.
+pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"DROP") {
+        return Vec::new();
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).unwrap_or_default();
+    actions
+        .into_iter()
+        .filter_map(|a| match a.action {
+            AlterAction::DropColumn { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The table and the column grants on it that go when `stmt`, an `ALTER

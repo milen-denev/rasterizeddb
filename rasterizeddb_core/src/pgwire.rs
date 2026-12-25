@@ -12327,6 +12327,11 @@ where
     {
         return Ok(true);
     }
+    // (Read off the owner the next step forgets.)
+    if let Err(e) = Box::pin(sequence_statements::leave_sequences(database, state.current_tx(), stmt, &ddl)).await {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(true);
+    }
     // A dropped relation's owner and grants go with it, in its transaction:
     // kept, a table created later under the name took them over.
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)

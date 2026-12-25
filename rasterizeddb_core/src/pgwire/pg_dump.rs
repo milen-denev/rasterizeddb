@@ -575,7 +575,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     }
     if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         for a in crate::core::rql::privileges::load(database, view_tx).await.unwrap_or_default() {
-            if !matches!(a.privilege.as_str(), "OWNER" | crate::core::rql::privileges::ASKED) && a.relation != crate::auth::ROLE_ATTR_RELATION {
+            if !matches!(a.privilege.as_str(), "OWNER" | crate::core::rql::privileges::ASKED | crate::core::rql::privileges::LEFT) && a.relation != crate::auth::ROLE_ATTR_RELATION {
                 not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
             }
         }
