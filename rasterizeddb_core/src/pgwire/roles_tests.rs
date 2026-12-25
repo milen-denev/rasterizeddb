@@ -2951,3 +2951,185 @@ async fn a_query_in_any_ddl_is_read_with_the_rights_of_its_role() {
     let e = refused(&db, &mut s, "CREATE DOMAIN d AS (SELECT v::int FROM closed_t WHERE id = 1)").await;
     assert!(e.contains("42601"), "{e}");
 }
+
+/// A COPY needs INSERT on the columns it fills, whether or not a row comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_no_rows_needs_insert() {
+    use super::transition_table_tests::load;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO app").await;
+    act_as(&mut s, Some("app"));
+    for sql in ["COPY t FROM STDIN", "COPY t (id) FROM STDIN (FORMAT csv)"] {
+        // Refused before it asks for rows: none are sent.
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") && e.contains("permission denied for table t"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT INSERT (id) ON t TO app").await;
+    act_as(&mut s, Some("app"));
+    assert!(refused(&db, &mut s, "COPY t FROM STDIN").await.contains("42501"));
+    load(&db, &mut s, "COPY t (id) FROM STDIN", "").await.unwrap();
+    load(&db, &mut s, "COPY t (id) FROM STDIN", "1\n").await.unwrap();
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM t").await, 1);
+}
+
+/// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
+/// start and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_of_an_added_serial_column_is_its_tables() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (id INT)").await;
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN s SERIAL").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+            let rows = privileges::load(&db, None).await.unwrap();
+            assert_ne!(privileges::owner_of(&rows, "t_s_seq"), Some("rasterized"));
+        }
+        act_as(&mut s, Some("bob"));
+        for sql in ["SELECT last_value FROM t_s_seq", "ALTER SEQUENCE t_s_seq RESTART WITH 100"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, "SELECT last_value FROM t_s_seq").await;
+        ok(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 100").await;
+    }
+}
+
+/// It goes with the column or the table, whose name is then free, and stays
+/// the table's under the table's new name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_of_an_added_serial_column_goes_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for table in ["a", "b", "c"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+    }
+    ok(&db, &mut s, "ALTER TABLE a DROP COLUMN s").await;
+    ok(&db, &mut s, "DROP TABLE b").await;
+    ok(&db, &mut s, "ALTER TABLE c RENAME TO c_new").await;
+    act_as(&mut s, Some("bob"));
+    for sequence in ["a_s_seq", "b_s_seq"] {
+        ok(&db, &mut s, &format!("DROP SEQUENCE IF EXISTS {sequence}")).await;
+        ok(&db, &mut s, &format!("CREATE SEQUENCE {sequence}")).await;
+    }
+    let e = refused(&db, &mut s, "ALTER SEQUENCE c_s_seq RESTART WITH 5").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "ALTER SEQUENCE c_s_seq RESTART WITH 5").await;
+    for sequence in ["a_s_seq", "b_s_seq"] {
+        let e = refused(&db, &mut s, &format!("DROP SEQUENCE {sequence}")).await;
+        assert!(e.contains("42501"), "{sequence}: {e}");
+    }
+}
+
+/// A sequence that is another's, which a column's default merely reads, is
+/// not the table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_granted_to_a_table_owner_stays_its_owners() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE SEQUENCE shared_n_seq").await;
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE shared_n_seq TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE mine (n INT DEFAULT nextval('shared_n_seq'))").await;
+    // At a start too.
+    privileges::assign_owners(&db, "rasterized").await.unwrap();
+    refused(&db, &mut s, "ALTER SEQUENCE shared_n_seq RESTART WITH 1").await;
+    ok(&db, &mut s, "DROP TABLE mine").await;
+    refused(&db, &mut s, "DROP SEQUENCE shared_n_seq").await;
+}
+
+/// The sequence of an added `SERIAL` goes to its table's new owner with the
+/// table, renamed or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tables_sequence_goes_to_its_new_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    for (table, before, give) in [
+        ("g1", None, "ALTER TABLE g1 OWNER TO bob"),
+        ("g2", Some("ALTER TABLE g2 RENAME TO g2_new"), "ALTER TABLE g2_new OWNER TO bob"),
+        ("g3", None, "REASSIGN OWNED BY alice TO bob"),
+    ] {
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+        if let Some(sql) = before {
+            ok(&db, &mut s, sql).await;
+        }
+        let restart = format!("ALTER SEQUENCE {table}_s_seq RESTART WITH 5");
+        ok(&db, &mut s, &restart).await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, give).await;
+        act_as(&mut s, Some("alice"));
+        let e = refused(&db, &mut s, &restart).await;
+        assert!(e.contains("42501"), "{give}: {e}");
+        act_as(&mut s, Some("bob"));
+        ok(&db, &mut s, &restart).await;
+    }
+}
+
+/// The sequences as releases before 1.3.0 kept them: the start that upgrades
+/// the database gives each to the owner of its table, or to whom it was left,
+/// and another role's stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_gives_the_sequences_of_earlier_releases_their_owners() {
+    use crate::core::rql::privileges::{self, AclRow};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for table in ["t1", "t2", "t3"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE SEQUENCE gone_s_seq").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    let row = |relation: &str, grantee: &str, privilege: &str, grantor: &str| AclRow {
+        relation: relation.to_string(),
+        grantee: grantee.to_string(),
+        privilege: privilege.to_string(),
+        grantor: grantor.to_string(),
+        grantable: false,
+    };
+    for name in ["t1_s_seq", "t2_s_seq", "t3_s_seq", "gone_s_seq", "@upgrade:sequences"] {
+        privileges::delete_where(&db, &format!("relation = '{name}'"), None).await.unwrap();
+    }
+    for held in [
+        row("t2_s_seq", "rasterized", "OWNER", "rasterized"),
+        row("t3_s_seq", "bob", "OWNER", "rasterized"),
+        row("gone_s_seq", "rasterized", "OWNER", "rasterized"),
+        row("gone_s_seq", "alice", privileges::LEFT, "@table:gone"),
+    ] {
+        privileges::put(&db, &held, None).await.unwrap();
+    }
+    for _ in 0..2 {
+        privileges::assign_owners(&db, "rasterized").await.unwrap();
+        let rows = privileges::load(&db, None).await.unwrap();
+        for (sequence, owner) in [("t1_s_seq", "alice"), ("t2_s_seq", "alice"), ("t3_s_seq", "bob"), ("gone_s_seq", "alice")] {
+            assert_eq!(privileges::owner_of(&rows, sequence), Some(owner), "{sequence}");
+        }
+        assert!(!rows.iter().any(|r| r.privilege == privileges::LEFT && r.relation == "gone_s_seq"));
+    }
+}
