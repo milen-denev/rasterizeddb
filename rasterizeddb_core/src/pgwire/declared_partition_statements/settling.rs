@@ -925,6 +925,8 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
         use crate::core::rql::views::TableDdl;
         if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER")
             || !(database.has_table(TABLE) || database.has_table(HELD))
+            // (The peer sends what it did to either table.)
+            || analytics::is_of_a_peer()
         {
             return Ok(None);
         }

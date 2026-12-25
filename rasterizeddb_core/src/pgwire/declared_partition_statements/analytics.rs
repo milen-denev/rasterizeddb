@@ -1138,6 +1138,19 @@ pub(crate) async fn rows_of(
     Ok(out)
 }
 
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+tokio::task_local! {
+    static OF_A_PEER: ();
+}
+
+/// Whether the statement is one of a peer's that this node runs again in a
+/// block of its own ([`alter_in_own_block`]): what it needs beside it comes
+/// from there too, and was judged there.
+#[cfg(feature = "columnar")]
+pub(super) fn is_of_a_peer() -> bool {
+    OF_A_PEER.try_with(|_| ()).is_ok()
+}
+
 /// Runs `sql`, an `ALTER TABLE` of a column-only table, or of several changes
 /// in a Raft group, that no block of its session holds, in a block of the
 /// server's own that commits: a failure or a crash puts the table's schema
@@ -1151,6 +1164,7 @@ pub(crate) async fn rows_of(
 #[cfg(any(feature = "columnar", feature = "sharding_raft"))]
 pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
     use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
+    let of_a_peer = crate::core::mvcc::owner::current().is_some_and(|o| o.kind == crate::core::mvcc::owner::OwnerKind::Replication);
     Box::pin(crate::replication::Replication::local_only(async move {
         // What it says is said by the statement it is run for.
         let _notices = crate::core::notice::hold();
@@ -1167,7 +1181,8 @@ pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) 
         if let (Some(clock), Some(block)) = (clock, &mut own.state.transaction) {
             block.started_us = clock.transaction_us;
         }
-        let ran = Box::pin(run_resolved_ddl(database, &mut own.state, sql)).await;
+        let run = run_resolved_ddl(database, &mut own.state, sql);
+        let ran = if of_a_peer { Box::pin(OF_A_PEER.scope((), run)).await } else { Box::pin(run).await };
         let failure = match ran {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e),
