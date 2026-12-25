@@ -464,6 +464,16 @@ pub(crate) fn held<F: Future>(runs: Runs, fut: F) -> impl Future<Output = F::Out
     }
 }
 
+/// The future `make` gives, made and boxed in a frame that is gone before it
+/// is polled. For [`held`] of a large one, a pass over the statement's text:
+/// each move of a future by value may take its size in the frame it is moved
+/// in, and the statement path's frame is there once for every trigger that
+/// fires inside another.
+#[inline(never)]
+pub(crate) fn apart<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Runs `fut`, a step of the engine's own inside a statement, unasked. Its
 /// statements must hold nothing a client wrote but values.
 pub(crate) fn engine_step<F: Future>(step: Step, fut: F) -> impl Future<Output = F::Output> {

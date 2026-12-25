@@ -14295,7 +14295,7 @@ where
         }
     }
 
-    let items = crate::core::rql::cte::materialize(stmt, database, effective_tx);
+    let items = crate::core::rights::apart(|| crate::core::rql::cte::materialize(stmt, database, effective_tx));
     let materialized = match crate::core::rights::held(state.opens(database, stmt), items).await
     {
         Ok(m) => m,
@@ -14318,7 +14318,7 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
-    let tables = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
+    let tables = crate::core::rights::apart(|| crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
     let derived =
         match crate::core::rights::held(state.opens(database, after_cte), tables).await {
             Ok(d) => d,
@@ -14873,13 +14873,9 @@ where
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
         && !crate::core::rql::generated::declares_generated(stmt)
     {
-        let answers = crate::core::rql::executor::substitute_in_subqueries(
-            stmt,
-            database,
-            state
-                .current_tx()
-                .unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        );
+        let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+        let answers =
+            crate::core::rights::apart(|| crate::core::rql::executor::substitute_in_subqueries(stmt, database, tx));
         match crate::core::rights::held(state.opens(database, stmt), answers).await {
             Ok(s) => {
                 // The subquery's answer is now literal text in the statement.
