@@ -16,15 +16,19 @@ use crate::core::sql_scan::{contains_ignore_ascii_case, split_top_level, starts_
 
 /// The expressions taken out of a write, whose text has `NULL` where each
 /// was, or `*` for its `RETURNING` list.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::pgwire) struct LaterCalls {
     /// What an `UPDATE` sets a column to.
-    pub(super) set: Vec<(String, String)>,
-    pub(super) returning: Option<String>,
+    pub(in crate::pgwire) set: Vec<(String, String)>,
+    pub(in crate::pgwire) returning: Option<String>,
     /// Values of an `INSERT`: which tuple of its `VALUES` (0 for a query), and
     /// which value of that.
-    pub(super) values: Vec<((usize, usize), String)>,
+    pub(in crate::pgwire) values: Vec<((usize, usize), String)>,
 }
+
+/// [`LaterCalls`] of the parts of a `WITH`, by the names of their definitions
+/// ("" for the statement after them).
+pub(in crate::pgwire) type PartsLater = Vec<(String, std::sync::Arc<LaterCalls>)>;
 
 /// Whether `text` holds a query.
 pub(super) fn asks(text: &str) -> bool {
@@ -41,11 +45,12 @@ pub(super) fn is_put_in(routine: &Routine) -> bool {
     }
 }
 
-/// Whether `routine` may read `written`: by its name, through a view, or by a
-/// function it calls in turn.
+/// Whether `routine` may read `written`: by its name or that of the table it
+/// is a partition of, through a view, or by a function it calls in turn.
 pub(super) fn may_read(database: &Arc<Database>, routine: &Routine, written: Option<&str>) -> bool {
-    use crate::core::rql::{call_scope, functions};
-    written.is_none_or(|table| contains_ignore_ascii_case(&routine.body, table.as_bytes()))
+    use crate::core::rql::{call_scope, declared_partitions, functions};
+    let names = |table: &str| contains_ignore_ascii_case(&routine.body, table.as_bytes());
+    written.is_none_or(|table| names(table) || declared_partitions::noted_parent(database, table).is_some_and(|parent| names(&parent)))
         || !functions::called_routines(database, &routine.body).is_empty()
         || call_scope::Text::new(&routine.body).relations().iter().any(|n| database.names_a_view(n))
 }
@@ -146,13 +151,79 @@ fn asks_a_window(item: &str) -> bool {
 
 impl LaterCalls {
     /// The write `stmt` without the calls that wait for a row's turn, and
-    /// those; `None` for one that has none. A table's own statement: what is
-    /// written through a view, or to several partitions, is another by the
-    /// time its rows are.
+    /// those; `None` for one that has none. Not what is written through a
+    /// view, which is another statement by the time its rows are.
     pub(in crate::pgwire) async fn of(
         database: &Arc<Database>,
         state: &mut SessionState,
         stmt: &str,
+    ) -> io::Result<Option<(String, LaterCalls)>> {
+        Self::of_write(database, state, stmt, false).await
+    }
+
+    /// The same of each part of the `WITH` `stmt` that writes, which `goes`
+    /// is told of. (What a part returns is worked out as it was: its columns
+    /// are read by the others.)
+    pub(in crate::pgwire) async fn of_parts(
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        stmt: &str,
+        goes: &mut Vec<(String, super::trigger_whole::AsItGoes)>,
+    ) -> io::Result<Option<(String, PartsLater)>> {
+        use crate::core::rql::{functions, lock_set};
+        if functions::called_routines(database, stmt).is_empty() {
+            return Ok(None);
+        }
+        let Some((defs, rest)) = super::trigger_whole::written_with(stmt) else { return Ok(None) };
+        let bodies: Vec<(&str, &str)> =
+            defs.iter().map(|d| (d.name.as_str(), d.body.as_str())).chain(std::iter::once(("", rest.as_str()))).collect();
+        // Beside one of these the parts are run another way.
+        let otherwise = |body: &str| {
+            starts_with_keyword(crate::core::sql_scan::after_leading_comments(body).trim_start(), "MERGE")
+                || lock_set::relation_references(body)
+                    .iter()
+                    .any(|r| r.is_written() && (database.names_a_view(&r.name) || database.declared_partitions.contains(&r.name)))
+        };
+        if bodies.iter().any(|(_, body)| otherwise(body)) {
+            return Ok(None);
+        }
+        let (mut out, mut at, mut parts) = (String::with_capacity(stmt.len()), 0usize, PartsLater::new());
+        for (name, body) in bodies {
+            let Some(found) = stmt[at..].find(body) else { return Ok(None) };
+            out.push_str(&stmt[at..at + found]);
+            at += found + body.len();
+            match Box::pin(Self::of_write(database, state, body, true)).await? {
+                Some((text, later)) => {
+                    out.push_str(&text);
+                    parts.push((name.to_string(), std::sync::Arc::new(later)));
+                }
+                None => out.push_str(body),
+            }
+        }
+        out.push_str(&stmt[at..]);
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        Self::parts_by_row(&parts, goes);
+        Ok(Some((out, parts)))
+    }
+
+    /// Has each of `parts` made a row at a time.
+    pub(in crate::pgwire) fn parts_by_row(parts: &PartsLater, goes: &mut Vec<(String, super::trigger_whole::AsItGoes)>) {
+        for (name, _) in parts {
+            match goes.iter().position(|(of, _)| of == name) {
+                Some(at) => goes[at].1.by_row = true,
+                None => goes.push((name.clone(), super::trigger_whole::AsItGoes { by_row: true, ..Default::default() })),
+            }
+        }
+    }
+
+    /// [`of`](Self::of); `part`: it is one of a `WITH`.
+    async fn of_write(
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        stmt: &str,
+        part: bool,
     ) -> io::Result<Option<(String, LaterCalls)>> {
         use crate::core::rql::{functions, lexer_ir, lexer_ur, lock_set, policies};
         let from = stmt.len() - crate::core::sql_scan::after_leading_comments(stmt).trim_start().len();
@@ -164,9 +235,32 @@ impl LaterCalls {
         let Some(table) = lock_set::relation_references(text).into_iter().find(|r| r.is_written()).map(|r| r.name) else {
             return Ok(None);
         };
-        if database.names_a_view(&table) || database.declared_partitions.contains(&table) || database.schema_view(&table).is_none() {
+        if database.names_a_view(&table) || database.schema_view(&table).is_none() {
             return Ok(None);
         }
+        // The statements of its partitions are given what was taken out, but
+        // for what gives its key.
+        let parent = database.declared_partitions.contains(&table);
+        if parent && (part || policy_paths::held_role(state)) {
+            return Ok(None);
+        }
+        let keys = match parent {
+            true => crate::core::rql::declared_partitions::key_columns_of(database, &table, state.current_tx()).await.unwrap_or_default(),
+            false => Vec::new(),
+        };
+        if parent && keys.is_empty() {
+            return Ok(None);
+        }
+        // `text` as they can read it, not all of which know the table by its
+        // name; `None` where it names the row whole.
+        let without_its_name = |text: &str| -> Option<String> {
+            if !parent {
+                return Some(text.to_string());
+            }
+            let bare = crate::core::sql_scan::respell_qualifier(text, &table, "\u{1}").replace("\u{1}.", "");
+            let named = bare.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word.eq_ignore_ascii_case(&table));
+            (!named).then_some(bare)
+        };
         let (head, list) = lexer_ir::returning_split(text).unwrap_or((text, ""));
         let mut later = LaterCalls::default();
         let mut made = head.trim_end().to_string();
@@ -174,7 +268,13 @@ impl LaterCalls {
             // (What only acts is run for each row by `run_by_item`; and what a
             // role may read of the row's source is not asked here.)
             if !policy_paths::held_role(state) {
-                made = Self::of_insert(database, state, head, &table, &mut later).await;
+                made = Self::of_insert(database, state, head, &table, part, &mut later).await;
+            }
+            // (Each row of `VALUES` is a statement to a partition, where the
+            // rest is to read as of this one's start.)
+            if parent && list_of_insert(head).is_none() && (asks(&made) || !functions::called_routines(database, &made).is_empty()) {
+                made = head.trim_end().to_string();
+                later.values.clear();
             }
         } else {
             let Some(target) = policies::write_target(head) else { return Ok(None) };
@@ -190,11 +290,15 @@ impl LaterCalls {
                     let found = head[at..].find(&value).map(|n| at + n);
                     let (Some(found), false) = (found, column.starts_with('(')) else { return Ok(None) };
                     at = found + value.len();
-                    if to_be_run(database, state, &value, &table, true).await {
+                    let of_key = keys.iter().any(|key| key.eq_ignore_ascii_case(&column));
+                    if !of_key
+                        && let Some(own) = without_its_name(&value)
+                        && to_be_run(database, state, &value, &table, true).await
+                    {
                         out.push_str(&head[copied..found]);
                         out.push_str("NULL");
                         copied = at;
-                        later.set.push((column, value));
+                        later.set.push((column, own));
                     }
                 }
                 out.push_str(head[copied..].trim_end());
@@ -202,10 +306,14 @@ impl LaterCalls {
             }
         }
         if !list.is_empty() {
-            let waits = to_be_run(database, state, list, &table, true).await;
+            // (A partition may have its columns in another order, and is not
+            // the table a row says it is of.)
+            let by_partition = parent && (list.contains('*') || contains_ignore_ascii_case(list, b"tableoid"));
+            let own = without_its_name(list.trim()).filter(|_| !part && !by_partition);
+            let waits = own.is_some() && to_be_run(database, state, list, &table, true).await;
             made.push_str(" RETURNING ");
             made.push_str(if waits { "*" } else { list.trim() });
-            later.returning = waits.then(|| list.trim().to_string());
+            later.returning = own.filter(|_| waits);
         }
         if later.set.is_empty() && later.returning.is_none() && later.values.is_empty() {
             return Ok(None);
@@ -222,7 +330,14 @@ impl LaterCalls {
     }
 
     /// The `INSERT` `head` without those of its values.
-    async fn of_insert(database: &Arc<Database>, state: &SessionState, head: &str, table: &str, later: &mut LaterCalls) -> String {
+    async fn of_insert(
+        database: &Arc<Database>,
+        state: &SessionState,
+        head: &str,
+        table: &str,
+        part: bool,
+        later: &mut LaterCalls,
+    ) -> String {
         let plain = || head.trim_end().to_string();
         // Where each list of values stands in `head`.
         let lists: Vec<&str> = match list_of_insert(head) {
@@ -237,8 +352,8 @@ impl LaterCalls {
                     rest = rest[close + 1..].trim_start();
                     rest = rest.strip_prefix(',').map_or("", str::trim_start);
                 }
-                // (The only row sees none before it.)
-                if lists.len() < 2 {
+                // (The only row sees none before it, but for another part's.)
+                if lists.len() < 2 && !part {
                     return plain();
                 }
                 lists
@@ -263,13 +378,13 @@ impl LaterCalls {
     }
 
     /// The value at `place` that was taken out.
-    pub(super) fn value(&self, place: (usize, usize)) -> Option<&str> {
+    pub(in crate::pgwire) fn value(&self, place: (usize, usize)) -> Option<&str> {
         self.values.iter().find(|(at, _)| *at == place).map(|(_, text)| text.as_str())
     }
 
     /// The query `source` of an `INSERT` with what was taken out of its list,
     /// for one that is read as it is after all.
-    pub(super) fn put_back(&self, source: &str) -> Option<String> {
+    pub(in crate::pgwire) fn put_back(&self, source: &str) -> Option<String> {
         if self.values.is_empty() {
             return None;
         }

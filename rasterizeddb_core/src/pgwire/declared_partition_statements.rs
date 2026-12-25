@@ -2471,6 +2471,8 @@ pub(super) struct Statements {
     pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
     /// What of the statement sees the rows written so far.
     pub(super) goes: super::trigger_exec::AsItGoes,
+    /// What was taken out of the text of each ([`super::trigger_exec::LaterCalls`]).
+    pub(super) later: Option<super::trigger_exec::LaterCalls>,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -3755,11 +3757,20 @@ async fn route_insert(
 ) -> io::Result<Result<Rewrite, Failure>> {
     // A function its values call reads the rows written before: each is worked
     // out, and written, by a statement of its own.
-    let in_turn = std::mem::take(&mut state.as_it_goes).values;
+    let goes = std::mem::take(&mut state.as_it_goes);
+    let later = state.later_calls.take();
     let parent = &loaded.parent;
     let Some(shape) = insert_shape(stmt, target) else {
         return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
     };
+    let of_values = goes.values || later.as_ref().is_some_and(|later| !later.values.is_empty());
+    // So is one its RETURNING calls, but beside a query in `VALUES`, which
+    // reads as of the statement's start.
+    let returns_each = goes.returning || later.as_ref().is_some_and(|later| later.returning.is_some());
+    let in_turn = of_values
+        || returns_each
+            && (matches!(shape.source, InsertSource::Query(_))
+                || !crate::core::sql_scan::contains_ignore_ascii_case(&stmt[..shape.tail], b"select"));
     // Each key column's default.
     let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     let defaults: Vec<Option<String>> = parent
@@ -3796,6 +3807,12 @@ async fn route_insert(
                 }
                 rows.push(pieces);
             }
+            for ((tuple, at), value) in later.iter().flat_map(|later| &later.values) {
+                match rows.get_mut(*tuple).and_then(|row| row.get_mut(*at)) {
+                    Some(piece) => piece.clone_from(value),
+                    None => return Ok(Err(engine("a value taken out of an INSERT was not put back".to_string()))),
+                }
+            }
         }
         InsertSource::Defaults { .. } => {
             width = 0;
@@ -3808,13 +3825,14 @@ async fn route_insert(
             // of the tables under a view were the role's to hold.
             let was = std::mem::replace(&mut state.partition_internal, true);
             let mut with_calls = None;
-            if in_turn {
+            let taken = later.as_ref().filter(|later| !later.values.is_empty());
+            if of_values {
                 let piece = |at: usize, value: &Option<String>, oid: u32| {
                     let cast = named.get(at).and_then(|column| field(&loaded.fields, column)).and_then(cast_of);
                     routed_literal(value, oid, cast)
                 };
                 let query = &stmt[span.clone()];
-                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, None, true, true, &piece)).await;
+                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, taken, goes.values, true, &piece)).await;
                 with_calls = match read {
                     Ok(Ok(rows)) => rows,
                     Ok(Err(e)) => {
@@ -3835,7 +3853,18 @@ async fn route_insert(
                 }
                 rows = found;
             } else {
-                let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
+                let query = &stmt[span.clone()];
+                let whole = match taken {
+                    Some(later) => match later.put_back(query) {
+                        Some(whole) => std::borrow::Cow::Owned(whole),
+                        None => {
+                            state.partition_internal = was;
+                            return Ok(Err(engine("a value taken out of an INSERT was not put back".to_string())));
+                        }
+                    },
+                    None => std::borrow::Cow::Borrowed(query),
+                };
+                let ran = wire_resolved_as_caller(database, state, &whole, &[]).await;
                 state.partition_internal = was;
                 let found = match ran? {
                     Ok(found) => found,
@@ -4159,8 +4188,14 @@ async fn route_insert(
     if let Some((gone, _)) = wanted.iter().find(|(name, _)| !database.has_table(name)) {
         return Ok(Err(refuse("40001", format!("the partition \"{gone}\" was dropped while a row was written to it; run it again"))));
     }
+    // (Each is run with its calls still in it, or its RETURNING list apart.)
+    let apart = later.is_some();
+    statements.later = later.and_then(|later| later.returning).map(|list| super::trigger_exec::LaterCalls {
+        returning: Some(list),
+        ..Default::default()
+    });
     Ok(Ok(match statements.texts.len() {
-        1 => Rewrite::Text(statements.texts.remove(0)),
+        1 if !apart => Rewrite::Text(statements.texts.remove(0)),
         counted => Rewrite::Many { statements, verb: "INSERT", counted },
     }))
 }
@@ -4944,6 +4979,7 @@ async fn run_each_of(
         let kept_result = state.native_result.take();
         state.names_resolved = true;
         state.goes_next = own_count.then_some(statements.goes);
+        state.later_next = statements.later.clone().filter(|_| own_count);
         // Nor is it held to the views the client wrote through, and their
         // owner's policies: the UPDATE of each partition was. Held to them,
         // the copy was refused, or the row left where it was as well.
@@ -4974,6 +5010,7 @@ async fn run_each_of(
         };
         state.names_resolved = false;
         state.goes_next = None;
+        state.later_next = None;
         state.through = None;
         state.triggers_suppressed.truncate(fired_before);
         state.native_capture = was_capturing;

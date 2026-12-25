@@ -1511,6 +1511,75 @@ async fn a_volatile_function_sees_the_rows_of_other_partitions_and_parts() {
     .await;
 }
 
+/// So does one that has more to its body than what it returns, which is run
+/// for each row and not put into the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_is_run_sees_the_rows_of_other_partitions_and_parts() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE p (id INT, g INT, n INT) PARTITION BY RANGE (id)", None),
+        ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)", None),
+        ("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (100)", None),
+        (
+            "CREATE FUNCTION rp(k int) RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r bigint; BEGIN SELECT count(*) INTO r FROM p; RETURN r + k; END'",
+            None,
+        ),
+        (
+            "CREATE FUNCTION rs() RETURNS bigint LANGUAGE plpgsql AS \
+             'DECLARE r bigint; BEGIN SELECT coalesce(sum(n), 0) INTO r FROM p; RETURN r; END'",
+            None,
+        ),
+        (
+            "INSERT INTO p VALUES (1, 1, rp(0)), (11, 1, rp(0)), (2, 1, rp(0)), (12, 1, rp(0)) RETURNING id, n",
+            Some(&["1,0", "11,1", "2,2", "12,3"]),
+        ),
+        ("INSERT INTO p (id, n) SELECT g, rp(g) FROM unnest(ARRAY[3, 13, 4]) g RETURNING id, n", Some(&["3,7", "13,18", "4,10"])),
+        ("INSERT INTO p (n, id) SELECT rp(0), g FROM generate_series(14, 14) g RETURNING id, n", Some(&["14,7"])),
+        ("INSERT INTO p (n, id) SELECT rp(0), 15 RETURNING id, n", Some(&["15,8"])),
+        ("INSERT INTO p VALUES (5, 1, 0), (16, 1, 0), (6, 1, 0) RETURNING id, rp(id)", Some(&["5,15", "16,27", "6,18"])),
+        ("UPDATE p SET n = 1", None),
+        ("UPDATE p SET n = rs() + 1 WHERE id IN (1, 2, 11)", None),
+        ("SELECT id, n FROM p WHERE id IN (1, 2, 11) ORDER BY id", Some(&["1,13", "2,25", "11,49"])),
+        ("UPDATE p SET n = p.n + rs(), g = 2 WHERE id = 12 RETURNING id, n", Some(&["12,97"])),
+        ("UPDATE p SET n = 1", None),
+        ("UPDATE p AS x SET n = 2 WHERE x.id < 3 OR x.id = 11 RETURNING x.id, rs()", Some(&["1,13", "2,14", "11,15"])),
+        ("DELETE FROM p WHERE id IN (3, 4, 13) RETURNING p.id, rp(0)", Some(&["3,11", "4,10", "13,9"])),
+        // The key is set beside it, and the rows move.
+        ("UPDATE p SET id = id + 20, n = rs() WHERE id < 3", None),
+        ("SELECT id, n FROM p WHERE id > 20 ORDER BY id", Some(&["21,12", "22,22"])),
+        // A partition written by its own name.
+        ("INSERT INTO p2 VALUES (41, 1, rp(0)), (42, 1, rp(0)) RETURNING n", Some(&["9", "10"])),
+        ("INSERT INTO p SELECT 50, 1, rp(0) FROM p WHERE false", None),
+        ("SELECT count(*), count(n) FROM p", Some(&["11,11"])),
+        ("CREATE TABLE w (id INT PRIMARY KEY, n INT)", None),
+        (
+            "CREATE FUNCTION rw() RETURNS bigint LANGUAGE plpgsql AS \
+             'DECLARE r bigint; BEGIN SELECT coalesce(sum(n), 0) INTO r FROM w; RETURN r; END'",
+            None,
+        ),
+        ("WITH a AS (INSERT INTO w VALUES (1, rw() + 1), (2, rw() + 1) RETURNING n) SELECT * FROM a", Some(&["1", "2"])),
+        (
+            "WITH a AS (INSERT INTO w VALUES (3, 5) RETURNING id), b AS (INSERT INTO w VALUES (4, rw()) RETURNING n) SELECT a.id, b.n FROM a, b",
+            Some(&["3,8"]),
+        ),
+        ("WITH a AS (INSERT INTO w SELECT g, rw() FROM generate_series(5, 6) g RETURNING id, n) SELECT * FROM a", Some(&["5,16", "6,32"])),
+        (
+            "WITH a AS (UPDATE w SET n = rw() RETURNING id, n) SELECT * FROM a ORDER BY id",
+            Some(&["1,64", "2,127", "3,252", "4,499", "5,990", "6,1964"]),
+        ),
+        (
+            "WITH a AS (SELECT g FROM generate_series(1, 2) g) UPDATE w SET n = rw() WHERE id IN (SELECT g FROM a) RETURNING id, n",
+            Some(&["1,3896", "2,7728"]),
+        ),
+        (
+            "WITH a AS (DELETE FROM w WHERE id > 4 RETURNING id) INSERT INTO w SELECT id + 10, rw() FROM a RETURNING id, n",
+            Some(&["15,14339", "16,26714"]),
+        ),
+    ])
+    .await;
+}
+
 /// Rows of a table without a key that hold the same values are given different
 /// ones by a query, a function or a trigger, and may exchange theirs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

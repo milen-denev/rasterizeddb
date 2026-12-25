@@ -71,6 +71,8 @@ struct Parts {
     done: parking_lot::Mutex<Done>,
     /// [`parts_as_they_go`].
     goes: Vec<(String, AsItGoes)>,
+    /// What was taken out of their texts.
+    later: PartsLater,
 }
 
 /// What the parts that have run wrote.
@@ -1100,6 +1102,7 @@ where
         *capture = learned_write::Capture::Spoiled;
     }
     let goes = std::mem::take(&mut state.parts_go);
+    let later = std::mem::take(&mut state.parts_later);
     let mut shapes = shapes_of(defs, rest);
     if let Err(e) = with_partitions(database, state.current_tx(), &mut shapes).await {
         return answer(database, state, stream, own_block, &[], Err(failure(e))).await;
@@ -1121,6 +1124,7 @@ where
         shared: shared_tables(&shapes),
         done: parking_lot::Mutex::new(Done { any_table: whole_began.is_some(), ..Done::default() }),
         goes,
+        later,
         began: whole_began.unwrap_or(began),
     });
     let mut ran = Box::pin(with_parts(
@@ -1676,9 +1680,13 @@ fn with_parts<'a>(
         let mut reply = Vec::<u8>::new();
         let name = def.map_or("", |def| def.name.as_str());
         let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
+        let later = parts.later.iter().find(|(of, _)| of == name).map(|(_, later)| later.clone());
+        if later.is_some() && by_row.is_none() {
+            return Ok(Err(("XX000".into(), "a part of a WITH whose calls wait for its rows was not made a row at a time".into())));
+        }
         if let Some((event, table, all)) = by_row {
             let with = clause(&known, body);
-            let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes);
+            let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes).with_later(later);
             let ran = fresh(Box::pin(fire_in_block(
                 database, state, &mut reply, body, event, &table, &all, formats, undescribed, check, &with, &mine, source,
             )));

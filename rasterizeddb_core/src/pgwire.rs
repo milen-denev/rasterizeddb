@@ -4478,6 +4478,8 @@ struct SessionState {
     as_it_goes: trigger_exec::AsItGoes,
     /// The same of the parts of a `WITH`, by their names.
     parts_go: Vec<(String, trigger_exec::AsItGoes)>,
+    /// What was taken out of the texts of those parts.
+    parts_later: trigger_exec::PartsLater,
     /// And of the next statement, whose functions were put in before it was
     /// made of the client's. Taken by that statement.
     goes_next: Option<trigger_exec::AsItGoes>,
@@ -5250,6 +5252,7 @@ impl SessionState {
             pieces_upserted: None,
             as_it_goes: Default::default(),
             parts_go: Vec::new(),
+            parts_later: Vec::new(),
             goes_next: None,
             later_calls: None,
             later_next: None,
@@ -17278,13 +17281,28 @@ where
     let told = state.goes_next.take();
     let mut parts_go = Vec::new();
     let mut later_calls = None;
+    let mut parts_later = std::mem::take(&mut state.parts_later);
     let without_later;
     let mut stmt = stmt;
     let as_it_goes = match told {
-        Some(goes) => goes,
+        Some(goes) => {
+            later_calls = state.later_next.take();
+            goes
+        }
         None if !crate::core::rql::functions::has_functions(database) => Default::default(),
         None if crate::core::rql::cte::has_with_clause(stmt) => {
             parts_go = Box::pin(trigger_exec::parts_as_they_go(database, state, stmt)).await;
+            if !parts_later.is_empty() {
+                trigger_exec::LaterCalls::parts_by_row(&parts_later, &mut parts_go);
+            } else if let Some((text, later)) = Box::pin(trigger_exec::LaterCalls::of_parts(database, state, stmt, &mut parts_go)).await? {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                without_later = text;
+                stmt = without_later.as_str();
+                parts_later = later;
+            }
             Default::default()
         }
         None => {
@@ -17356,6 +17374,7 @@ where
                     state.names_resolved = true;
                     state.through = through;
                     state.later_next = later_calls;
+                    state.parts_later = parts_later;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, &run_by_item, result_formats, omit_description)).await;
                 }
                 run_by_item.as_str()
@@ -17560,6 +17579,8 @@ where
     if !state.partition_internal
         && !as_it_goes.by_row
         && later_calls.is_none()
+        && parts_later.is_empty()
+        && !parts_go.iter().any(|(_, goes)| goes.by_row)
         && crate::core::columnar::exec::any_columnar()
         && Box::pin(copy::insert_select(database, state, stream, stmt)).await?.is_some()
     {
@@ -17944,6 +17965,7 @@ where
         })
     {
         state.parts_go = parts_go;
+        state.parts_later = parts_later;
         return Box::pin(trigger_exec::run_with_clause(
             database, state, stream, &defs, &rest, result_formats, omit_description, &[], source,
         ))
@@ -17954,8 +17976,13 @@ where
     let stmt = if names_a_parent && !reads_later {
         use declared_partition_statements::Rewrite;
         state.as_it_goes = as_it_goes;
+        // (An INSERT's are put into the statements of its rows.)
+        if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "INSERT") {
+            state.later_calls = later_calls.take();
+        }
         let made = Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await;
         state.as_it_goes = Default::default();
+        later_calls = state.later_calls.take().or(later_calls);
         match made? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
@@ -17978,6 +18005,9 @@ where
                 }
                 statements.through = through;
                 statements.goes = as_it_goes;
+                if later_calls.is_some() {
+                    statements.later = later_calls;
+                }
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -18139,10 +18169,13 @@ where
         state.as_it_goes = as_it_goes;
         state.parts_go = parts_go;
         state.later_calls = later_calls;
+        state.parts_later = parts_later;
         let ran = trigger_exec::run_triggered_write_checked(
             database, state, stream, stmt, &rls_checks, result_formats, omit_description, source,
         )
         .await;
+        state.later_calls = None;
+        state.parts_later.clear();
         state.partition_internal = was_partition;
         state.policy_reads = around;
         put_temporaries_back(state, hidden);
@@ -18158,14 +18191,17 @@ where
         state.as_it_goes = as_it_goes;
         state.parts_go = parts_go;
         state.later_calls = later_calls;
+        state.parts_later = parts_later;
         let ran =
             trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
+        state.later_calls = None;
+        state.parts_later.clear();
         state.partition_internal = was_partition;
         state.policy_reads = around;
         put_temporaries_back(state, hidden);
         return ran;
     }
-    if later_calls.is_some() {
+    if later_calls.is_some() || !parts_later.is_empty() {
         return fail_statement(state, stream, "XX000", "a write whose calls wait for its rows was not made a row at a time").await;
     }
     // Neither: the parents it reads are written out after all.

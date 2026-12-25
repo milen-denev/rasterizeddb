@@ -39,7 +39,7 @@ pub(super) use trigger_whole::{
 };
 #[path = "later_calls.rs"]
 mod later_calls;
-pub(super) use later_calls::{LaterCalls, of_rows_alike, rows_with_calls};
+pub(super) use later_calls::{LaterCalls, PartsLater, of_rows_alike, rows_with_calls};
 #[path = "moved_rows.rs"]
 mod moved_rows;
 #[path = "trigger_upsert.rs"]
@@ -3043,6 +3043,7 @@ where
     // Not taken when the statement was refused before its calls.
     state.plpgsql_values = None;
     state.later_next = None;
+    state.parts_later.clear();
     let done = ran.is_ok() && !state.statement_failed && super::view_statements::error_in(sink.get_ref()).is_none();
     let ended = Box::pin(super::end_own_block(database, state, done)).await;
     ran?;

@@ -2677,6 +2677,18 @@ fn split_keys(stored: &str) -> Vec<String> {
     stored.split('\n').map(str::to_string).collect()
 }
 
+/// The key columns of the partitioned table `name`, as `tx` sees them; none
+/// for a table that is not one.
+pub(crate) async fn key_columns_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<String>, String> {
+    if !database.has_table(PART_TABLE) {
+        return Ok(Vec::new());
+    }
+    let name = crate::auth::quote(&name.to_ascii_lowercase());
+    let sql = format!("SELECT key_column FROM {PART_TABLE} WHERE name = {name} AND parent = ''");
+    let found = rows(database, &sql, tx).await?;
+    Ok(found.first().and_then(|row| row.first()).map(|keys| split_keys(keys)).unwrap_or_default())
+}
+
 /// Each analytics table with its settings as `name=value`
 /// ([`Options::listed`]): what `pg_class.reloptions` shows for it.
 pub(crate) async fn analytics_settings(database: &Arc<Database>, tx: Option<TxId>) -> Vec<(String, Vec<String>)> {
