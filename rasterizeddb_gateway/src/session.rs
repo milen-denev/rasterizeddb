@@ -534,6 +534,9 @@ pub struct Session {
     pub(crate) local_key: Option<OwnedKey>,
     /// What the open block changed of the two.
     pub(crate) keys: crate::route_key::KeyChanges,
+    /// The session's route key before statements that no Sync has ended yet
+    /// changed it, outside a block ([`Self::keep_key`]).
+    pub(crate) key_at_sync: Option<Option<OwnedKey>>,
     pub(crate) unrouted: Unrouted,
     pub(crate) unrouted_writes: UnroutedWrites,
     /// Fan-out reads take one snapshot across shards (B6.1).
@@ -855,6 +858,7 @@ impl Session {
             route_key: None,
             local_key: None,
             keys: Default::default(),
+            key_at_sync: None,
             unrouted,
             unrouted_writes: UnroutedWrites::Refuse,
             consistent_fanout: Consistent::Off,
@@ -1848,6 +1852,7 @@ impl Session {
                         let _ = self.flush(conn).await;
                         break Ok(());
                     }
+                    self.settle_key_at_sync(false, true);
                     let status = self.txn.status;
                     pg::ready(&mut self.out, status);
                     self.flush(conn).await?;
@@ -1903,10 +1908,14 @@ impl Session {
                     Err(e) => Some(("08007".to_string(), format!("the outcome of the statements before this one is unknown: {e}"))),
                 };
                 if let Some((code, message)) = failed {
+                    self.settle_key_at_sync(false, true);
                     self.error_ready(&code, &message);
                     self.flush(conn).await?;
                     continue;
                 }
+            }
+            if matches!(t, b'Q' | b'F') {
+                self.settle_key_at_sync(t == b'Q', true);
             }
             // The gateway failed the block: its shards hear of it first.
             if self.txn.refused && matches!(t, b'Q' | b'S' | b'H') {
@@ -1963,6 +1972,7 @@ impl Session {
                             batch_started = None;
                             let message = refused.message(&self.login.database);
                             if t == b'S' {
+                                self.settle_key_at_sync(false, true);
                                 self.error_ready(crate::limits::Refused::SQLSTATE, &message);
                             } else {
                                 pg::error(&mut self.out, "ERROR", crate::limits::Refused::SQLSTATE, &message);
@@ -3776,6 +3786,21 @@ impl Session {
             self.look_again();
         }
         let noted = self.noted_in(batch);
+        if noted.iter().any(|text| matches!(local_of(text), Local::SetRouteKey { .. } | Local::Discard)) {
+            self.keep_key();
+        }
+        // A COMMIT ends the transaction as a Sync does.
+        let ends = noted.last().is_some_and(|text| matches!(local_of(text), Local::End { .. }));
+        let outcome = self.batch_from(conn, batch, noted, sync).await?;
+        // (The Sync behind the start of a COPY ends nothing.)
+        let over = ends || (sync && self.copy_shard.is_none() && self.copy_split.is_none());
+        self.settle_key_at_sync(matches!(outcome, Outcome::Done { error: false }), over);
+        Ok(outcome)
+    }
+
+    /// [`Self::batch`] but for what an error takes back of the route key;
+    /// `noted`: [`Self::noted_in`] it.
+    async fn batch_from<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &mut [u8], noted: Vec<String>, sync: bool) -> io::Result<Outcome> {
         // A route key set ahead of the statement that needs it is known
         // before that one is routed.
         if self.part.is_none()
@@ -3785,7 +3810,6 @@ impl Session {
             && self.one_statement(batch).is_none()
             && self.room_to_keep(named_cost(batch)).is_ok()
         {
-            let (route_key, alone_in_it) = (self.route_key.clone(), self.txn.status == b'I');
             if let Some((ahead, failed)) = self.answer_ahead(batch) {
                 let rest = &mut batch[ahead..];
                 let outcome = if failed {
@@ -3800,12 +3824,6 @@ impl Session {
                     let noted = self.noted_in(rest);
                     self.batch_of(conn, rest, noted, sync).await?
                 };
-                // The statements before one Sync are one transaction: the
-                // setting goes with it.
-                if alone_in_it && self.txn.status == b'I' && matches!(outcome, Outcome::Done { error: true }) {
-                    self.route_key = route_key;
-                    self.local_key = None;
-                }
                 return Ok(outcome);
             }
         }

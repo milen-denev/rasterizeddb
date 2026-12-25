@@ -193,6 +193,33 @@ impl Session {
         self.local_key = None;
     }
 
+    /// Before a batch that changes the session's key outside a block. The
+    /// statements up to a Sync are one transaction, also those a Flush sent
+    /// ahead: what the key was is kept until it ends.
+    pub(crate) fn keep_key(&mut self) {
+        if self.txn.status == b'I' && self.key_at_sync.is_none() {
+            self.key_at_sync = Some(self.route_key.clone());
+        }
+    }
+
+    /// After a batch, or at the Sync behind one that failed: the key kept by
+    /// [`Self::keep_key`] is back if it failed (`ok`), and forgotten once the
+    /// transaction is `over`. A block that opened meanwhile has the change in
+    /// it, and its end decides.
+    pub(crate) fn settle_key_at_sync(&mut self, ok: bool, over: bool) {
+        let Some(key) = self.key_at_sync.take() else { return };
+        if self.txn.status != b'I' {
+            match self.keys.before.first_mut() {
+                Some((0, route_key, _)) => *route_key = key,
+                _ => self.keys.before.insert(0, (0, key, None)),
+            }
+        } else if !ok {
+            self.route_key = key;
+        } else if !over {
+            self.key_at_sync = Some(key);
+        }
+    }
+
     /// `DISCARD ALL` and `RESET ALL`: the gateway's settings too are as they
     /// were at the login. A pooler sends one between two clients.
     fn forget_own_settings(&mut self) {
@@ -596,6 +623,31 @@ mod tests {
             after(&mut s, &["SAVEPOINT s"]);
         }
         assert_eq!(after(&mut s, &["ROLLBACK TO first"]), "");
+    }
+
+    /// A change no Sync has ended yet goes with an error before the Sync, or
+    /// with the block that opened behind it.
+    #[test]
+    fn a_route_key_set_before_a_flush_goes_with_what_fails_behind_it() {
+        // (What follows the Flush, and the key then.)
+        for (block, ok, key) in [(None, true, "i:2"), (None, false, "i:1"), (Some("COMMIT"), true, "i:2"), (Some("ROLLBACK"), true, "i:1")] {
+            let mut s = crate::session::tests::session_of(crate::config::Config::default(), None);
+            after(&mut s, &["SET rdb.route_key = 1"]);
+            s.keep_key();
+            assert_eq!(after(&mut s, &["SET rdb.route_key = 2"]), "i:2");
+            s.settle_key_at_sync(true, false);
+            // The key of the first change is the one that comes back.
+            s.keep_key();
+            if block.is_some() {
+                after(&mut s, &["BEGIN"]);
+            }
+            s.settle_key_at_sync(ok, true);
+            assert!(s.key_at_sync.is_none());
+            assert_eq!(after(&mut s, block.as_slice()), key, "{block:?} {ok}");
+            // Over: a later failure takes nothing back.
+            s.settle_key_at_sync(false, true);
+            assert_eq!(after(&mut s, &[]), key, "{block:?} {ok}, later");
+        }
     }
 
     /// Parse, Bind, Describe and Execute of `sql`.

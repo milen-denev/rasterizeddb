@@ -374,9 +374,10 @@ The gateway tries these in order (B1a.6):
      savepoint before it, `RESET ALL` and `DISCARD ALL` take it back.
    - Each of these may be sent as a prepared statement. At the front of a
      batch (Parse, Bind, Execute of the `SET`, after a `BEGIN` or not, then the
-     others and one Sync) it holds for the statements behind it too, and is
-     taken back when the batch fails outside a transaction block. Behind
-     another statement of its batch it holds for the batches after that one.
+     others and one Sync) it holds for the statements behind it too. When a
+     statement before that Sync fails outside a transaction block, the `SET`
+     is taken back, also if a Flush stood between them. Behind another
+     statement of its batch it holds for the batches after that one.
    - DDL, `TRUNCATE` and `VACUUM` over a sharded table with rows run under a
      route key on the shard it names, and on that shard's rows alone: send
      them once for every shard. Without one they are refused (`0A000`, and
@@ -388,16 +389,23 @@ The gateway tries these in order (B1a.6):
      runs count too. Temporary tables and sequences are the session's own and
      are made freely, and what changes nothing runs (`DROP TABLE IF EXISTS` of a table
      that is not there); a `GRANT`, `REVOKE` or role statement sent alone goes to
-     every shard. Nothing changes where the map has one shard, for a role
-     pinned to a shard, or for a database its shard holds whole.
+     every shard (but see the next point). Nothing changes where the map has one
+     shard, for a role pinned to a shard, or for a database its shard holds
+     whole.
    - A database that only the home shard has needs no route key either. Before
      such a change is refused, the gateway asks the other shards whether they
      have the database, once for a statement or a transaction block (2 s at
      most); when each says that it has not, the change runs, in a `DO` block,
-     a function or a request of several statements too. A shard that cannot be
+     a function or a request of several statements too. A `GRANT`, `REVOKE` or
+     `ALTER DEFAULT PRIVILEGES` goes to the home shard alone then, in a
+     transaction block too. A shard that cannot be
      asked may have it, and the change stays refused. After an answer of that
      kind the shards are not asked again for 10 s. Roles and other databases
-     are not one database's: changing them that way stays refused. A trigger's
+     are not one database's: changing them that way stays refused. Send a role
+     statement (`CREATE ROLE`, `GRANT` of a role) from a database that every
+     shard has: from this one the home shard takes it, and the next one answers
+     that it has no such database. So it is with a `GRANT` on a table while a
+     route key is set, or in the 10 s after a shard did not answer. A trigger's
      function in a transaction block is not foreseen, and is refused; the
      native port needs `route=`. A shard of 1.2.9 or older says of a database
      closed for want of its customer's key that it does not exist: update every
@@ -501,7 +509,8 @@ to `N` of them instead. This is for clients that connect per request.
 
 `CREATE`, `ALTER` and `DROP ROLE`, `GRANT`, `REVOKE`, `ALTER DEFAULT
 PRIVILEGES` and `ALTER DATABASE name SET` and `RESET` are applied on every
-shard: the home shard first, then the others, outside a transaction block. A
+shard: the home shard first, then the others, outside a transaction block
+(privileges in a database that only the home shard has: there alone). A
 shard that refuses is named with the shards that took the statement; run it
 again. A login pinned to one shard changes that shard alone.
 

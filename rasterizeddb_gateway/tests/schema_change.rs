@@ -1018,6 +1018,7 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
     };
     let mut r = Run::new(Way::Direct, &core).await;
     r.ddl_home("CREATE DATABASE solo").await;
+    r.ddl("CREATE ROLE solo_reader").await;
     let gateway = r.cluster.gateways[0];
     let c = connect_to(gateway, "solo").await;
     for (sql, want) in [
@@ -1029,15 +1030,29 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
         ("BEGIN; CREATE TABLE e (id INT); COMMIT", ""),
         ("SELECT id AS id INTO f FROM a", ""),
         ("SELECT count(*) FROM a, b", "0"),
+        // Privileges, which every shard is sent elsewhere.
+        ("GRANT SELECT ON a TO solo_reader", ""),
+        ("SELECT has_table_privilege('solo_reader', 'a', 'SELECT')", "t"),
+        ("/* c */ REVOKE SELECT ON a FROM solo_reader;", ""),
+        ("SELECT has_table_privilege('solo_reader', 'a', 'SELECT')", "f"),
+        ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO solo_reader", ""),
+        ("ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM solo_reader", ""),
     ] {
         let got = simple(&c, sql).await;
         r.check(sql, got, want);
     }
     // In a block, where a refusal would fail it for good.
-    for sql in ["BEGIN", "INSERT INTO a VALUES (2)", "DO $$ BEGIN ALTER TABLE a ADD COLUMN v INT; END $$", "CREATE INDEX a_v ON a (v)", "COMMIT"] {
+    for sql in ["BEGIN", "INSERT INTO a VALUES (2)", "DO $$ BEGIN ALTER TABLE a ADD COLUMN v INT; END $$", "CREATE INDEX a_v ON a (v)", "GRANT SELECT ON a TO solo_reader", "COMMIT"] {
         let got = simple(&c, sql).await;
         r.check(&format!("{sql}, in a block"), got, "");
     }
+    // The first of its block, and undone with it.
+    for sql in ["BEGIN", "GRANT INSERT ON a TO solo_reader", "ROLLBACK"] {
+        let got = simple(&c, sql).await;
+        r.check(&format!("{sql}, in a second block"), got, "");
+    }
+    let got = simple(&c, "SELECT has_table_privilege('solo_reader', 'a', 'SELECT'), has_table_privilege('solo_reader', 'a', 'INSERT')").await;
+    r.check("the privileges granted in blocks", got, "t|f");
     for sql in ["CREATE TABLE g (id INT)", "DO $$ BEGIN CREATE TABLE h (id INT); END $$"] {
         let got = c.execute(sql, &[]).await.map_or_else(|e| format!("ERROR {}", text(&e)), |_| String::new());
         r.check(&format!("{sql}, prepared"), got, "");
@@ -1060,6 +1075,13 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
         let _ = c.simple_query("ROLLBACK").await;
         r.check(&format!("{sql}, on both shards"), got, "refused");
     }
+    // A privilege goes to both, and in a block it is refused.
+    let got = simple(&c, "GRANT INSERT ON a TO solo_reader").await;
+    r.check("GRANT, on both shards", got, "");
+    simple(&c, "BEGIN").await;
+    let got = simple(&c, "GRANT DELETE ON a TO solo_reader").await;
+    r.check("GRANT in a block, on both shards", got.get(..11).unwrap_or(&got).to_string(), "ERROR 25001");
+    simple(&c, "ROLLBACK").await;
 
     let shown = r.problems.join("\n  ");
     assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
@@ -1089,13 +1111,23 @@ async fn raw(gateway: u16) -> tokio::net::TcpStream {
 /// One batch of `sql`, each statement parsed, bound and executed, and a Sync:
 /// the types of the answers.
 async fn batch(s: &mut tokio::net::TcpStream, sql: &[&str]) -> String {
+    flushed(s, &[sql]).await
+}
+
+/// [`batch`] in parts, a Flush between them.
+async fn flushed(s: &mut tokio::net::TcpStream, parts: &[&[&str]]) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let msg = |t: u8, body: &[u8]| [&[t][..], &((body.len() + 4) as i32).to_be_bytes(), body].concat();
     let mut bytes = Vec::new();
-    for sql in sql {
-        bytes.extend(msg(b'P', format!("\0{sql}\0\0\0").as_bytes()));
-        bytes.extend(msg(b'B', &[0; 8]));
-        bytes.extend(msg(b'E', &[0; 5]));
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            bytes.extend(msg(b'H', &[]));
+        }
+        for sql in *part {
+            bytes.extend(msg(b'P', format!("\0{sql}\0\0\0").as_bytes()));
+            bytes.extend(msg(b'B', &[0; 8]));
+            bytes.extend(msg(b'E', &[0; 5]));
+        }
     }
     bytes.extend(msg(b'S', &[]));
     s.write_all(&bytes).await.unwrap();
@@ -1103,7 +1135,7 @@ async fn batch(s: &mut tokio::net::TcpStream, sql: &[&str]) -> String {
     while !got.ends_with('Z') {
         let mut head = [0u8; 5];
         let read = tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut head)).await;
-        assert!(matches!(read, Ok(Ok(_))), "{sql:?}: got {got} and then {read:?}");
+        assert!(matches!(read, Ok(Ok(_))), "{parts:?}: got {got} and then {read:?}");
         let mut body = vec![0u8; i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4];
         s.read_exact(&mut body).await.unwrap();
         // Notices and settings may come at any time.
@@ -1145,8 +1177,24 @@ async fn a_route_key_holds_in_the_batch_that_sets_it() {
     r.check("SET and an error", (got.starts_with("12C") && got.ends_with("EZ")).to_string(), "true");
     let got = batch(&mut s, &[&make("five")]).await;
     r.check("after the error", got, "12EZ");
+    // Also when a Flush sent it ahead of that, or a block undoes it.
+    let got = flushed(&mut s, &[&[&set(1)], &["SELECT 1/0"]]).await;
+    r.check("SET, a Flush and an error", (got.starts_with("12C") && got.ends_with("EZ")).to_string(), "true");
+    let got = batch(&mut s, &[&make("six")]).await;
+    r.check("after that error", got, "12EZ");
+    let got = flushed(&mut s, &[&[&set(1)], &["BEGIN", "SELECT 1"]]).await;
+    r.check("SET, a Flush and a block", got, "12C12C12DCZ");
+    let got = batch(&mut s, &["ROLLBACK"]).await;
+    r.check("ROLLBACK", got, "12CZ");
+    let got = batch(&mut s, &[&make("seven")]).await;
+    r.check("after the ROLLBACK", got, "12EZ");
+    // What succeeds keeps it.
+    let got = flushed(&mut s, &[&[&set(1)], &["SELECT 1"]]).await;
+    r.check("SET, a Flush and a query", got, "12C12DCZ");
+    let got = batch(&mut s, &[&make("eight")]).await;
+    r.check("after the query", got, "12CZ");
 
-    for (table, want) in [("one", "f,t"), ("two", "f,f"), ("three", "f,t"), ("four", "f,f"), ("five", "f,f")] {
+    for (table, want) in [("one", "f,t"), ("two", "f,f"), ("three", "f,t"), ("four", "f,f"), ("five", "f,f"), ("six", "f,f"), ("seven", "f,f"), ("eight", "f,t")] {
         let got = r.held(&format!("SELECT to_regclass('{table}') IS NOT NULL")).await.join(",");
         r.check(&format!("where {table} is"), got, want);
     }
