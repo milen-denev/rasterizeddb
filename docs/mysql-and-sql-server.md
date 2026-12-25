@@ -280,7 +280,17 @@ cannot be NULL is sent as written, and keeps the scan's own sort.
 
 **TRY_CAST / TRY_CONVERT** are NULL where the value's text does not read as
 the type (`pg_input_is_valid`). A value of another type is judged by its
-text: `TRY_CAST(1.5 AS int)` is NULL, where SQL Server answers 1.
+text, a number seen to have a fraction after it is cut.
+
+**Numbers with a fraction.** A `decimal`, `money`, `float` or `real` parameter
+or variable that holds a whole value divides as its type (`@d / 2` over 5 is
+2.5). Where a whole number is made of a value the statement shows to have a
+fraction (a literal, such a parameter or variable, a table's column, and
+arithmetic of them), it is cut toward zero as in SQL Server: in `CAST`,
+`CONVERT` and `TRY_CAST`, in a value stored in a whole-number column, and in a
+variable (`DECLARE @i int = 2.7` is 2; a `decimal` variable is rounded to its
+places). Of anything else (a derived table's column, a function's result) the
+fraction is rounded, as PostgreSQL rounds it.
 
 **Text is case-insensitive by default**, as under SQL Server's default
 collation: a text column a `CREATE TABLE` or `ADD COLUMN` makes without a

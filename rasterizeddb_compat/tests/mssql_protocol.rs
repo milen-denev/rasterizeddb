@@ -4768,3 +4768,56 @@ async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
         assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), left, "{sql}");
     }
 }
+
+/// A decimal's or a float's parameter or variable that holds a whole value
+/// divides as one, and a fraction is cut where a whole number is made of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_number_keeps_its_declared_type_in_a_division() {
+    let s = start();
+    let mut c = connect(&s).await;
+    // Sent as an int or a bigint.
+    let whole = |rows: &[tiberius::Row]| -> Vec<i64> {
+        rows.iter()
+            .map(|r| match r.try_get::<i32, _>(0) {
+                Ok(v) => i64::from(v.unwrap()),
+                Err(_) => r.get::<i64, _>(0).unwrap(),
+            })
+            .collect()
+    };
+    batch(
+        &mut c,
+        "CREATE TABLE Fr (Id int PRIMARY KEY, N int, B bigint, D decimal(9, 2)); INSERT INTO Fr VALUES (1, 0, 0, 5.40), (2, 0, 0, 5.60)",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "SELECT CASE WHEN @P1 / 2 = 2.5 THEN 1 ELSE 0 END",
+        "SELECT CASE WHEN ISNULL(@P1, 0) / 2 = 2.5 THEN 1 ELSE 0 END",
+        "SELECT COUNT(*) FROM Fr WHERE Id = 1 AND 2.4 < @P1 / 2",
+        "SELECT CASE WHEN CAST(@P1 / 2 AS int) = 2 THEN 1 ELSE 0 END",
+    ] {
+        let r = c.query(sql, &[&5f64]).await.unwrap().into_first_result().await.unwrap();
+        assert_eq!(whole(&r), [1], "{sql}");
+    }
+    for (sql, want) in [
+        ("DECLARE @d decimal(9, 2) = 5; SELECT CASE WHEN @d / 2 = 2.5 THEN 1 ELSE 0 END", vec![1]),
+        ("DECLARE @f float = 5; UPDATE Fr SET D = @f / 2 WHERE Id = 1; SELECT CASE WHEN D = 2.5 THEN 1 ELSE 0 END FROM Fr WHERE Id = 1", vec![1]),
+        ("DECLARE @i int = 2.7; SELECT @i", vec![2]),
+        ("DECLARE @i int; SELECT @i = D FROM Fr WHERE Id = 2; SELECT @i", vec![5]),
+        ("DECLARE @d decimal(9, 2) = 5; UPDATE Fr SET N = @d / 2; SELECT N FROM Fr ORDER BY Id", vec![2, 2]),
+        ("UPDATE Fr SET N = D WHERE Id = 2; SELECT N FROM Fr WHERE Id = 2", vec![5]),
+        ("UPDATE Fr SET N += 1.7 WHERE Id = 2; SELECT N FROM Fr WHERE Id = 2", vec![6]),
+        ("INSERT INTO Fr (Id, N, D) VALUES (3, 2.7, 2.7), (4, -2.7, 1); SELECT N FROM Fr WHERE Id > 2 ORDER BY Id", vec![2, -2]),
+        ("INSERT INTO Fr (Id, N) SELECT Id + 10, D FROM Fr WHERE Id = 2; SELECT N FROM Fr WHERE Id = 12", vec![5]),
+        ("SELECT CAST(D AS int) FROM Fr WHERE Id = 2", vec![5]),
+        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY CAST(D AS int)", vec![5]),
+        ("SELECT TRY_CAST(1.5 AS int)", vec![1]),
+        // As before: a whole number in, a whole number out.
+        ("DECLARE @i int = 5; SELECT @i / 2", vec![2]),
+        ("DECLARE @d decimal(9, 2) = 5; SELECT LEN(LEFT('abcdef', @d / 2))", vec![2]),
+        ("DECLARE @d decimal(9, 0) = 2; SELECT TOP (@d) Id FROM Fr ORDER BY Id", vec![1, 2]),
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(whole(r.last().unwrap()), want, "{sql}");
+    }
+}

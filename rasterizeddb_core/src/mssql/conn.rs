@@ -30,7 +30,7 @@ use crate::sqlcompat::{Tok, Token, find_top, ident_sql, kw, split_commas};
 use super::lex;
 use super::routines::{self, ProcDef};
 use super::tds::{self, ColType, Column, Message, ParamValue, Reader, TdsStream, Wire};
-use super::translate::{self, Env, Forward, Kind, ParamSlot, Stmt, TsqlError, Value};
+use super::translate::{self, Env, Forward, Kind, NumberType, ParamSlot, Stmt, TsqlError, Value, held, number_type};
 use super::{MsAuth, MsTls, Shared};
 
 const SERVER_NAME: &str = "rasterizeddb";
@@ -186,6 +186,8 @@ struct Var {
     ansi: bool,
     /// The declared type, for converting assigned values.
     numeric: bool,
+    /// The type of numbers it was declared, if one.
+    number: Option<NumberType>,
 }
 
 /// The parameters of an `sp_executesql` (or prepared) statement.
@@ -248,8 +250,9 @@ impl NameCache {
 /// A declared parameter: its name (without @), whether it is a string, the
 /// engine type sent for it (0: inferred), and whether it is a number.
 /// A parameter: name, string, engine oid, numeric, and single-byte text
-/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR).
-type Decl = (String, bool, u32, bool, bool);
+/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR),
+/// and the type of numbers it is declared, if one.
+type Decl = (String, bool, u32, bool, bool, Option<NumberType>);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -900,6 +903,13 @@ impl Env for Scope<'_> {
     fn variable_is_ansi(&self, name: &str) -> bool {
         self.s.vars.get(name).is_some_and(|v| v.ansi)
     }
+    fn number(&self, name: &str) -> Option<(NumberType, Option<String>)> {
+        if let Some(d) = self.params.and_then(|p| p.decls.iter().find(|d| d.0 == name)) {
+            return Some((d.5?, self.param_text(name).flatten()));
+        }
+        let v = self.s.vars.get(name)?;
+        Some((v.number?, v.value.text()))
+    }
     fn param_text(&self, name: &str) -> Option<Option<String>> {
         let p = self.params?;
         let k = p.decls.iter().position(|d| d.0 == name)?;
@@ -1198,7 +1208,7 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
         );
         let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
-        out.push((name.clone(), string, oid, number, ansi));
+        out.push((name.clone(), string, oid, number, ansi, number_type(&part[1..])));
     }
     Ok(out)
 }
@@ -2895,7 +2905,7 @@ impl Session {
                 .unwrap_or_else(|_| Value::Num(s.trim().to_string())),
             (Value::Int(n), _, true) => Value::Str(n.to_string()),
             (Value::Num(n), _, true) => Value::Str(n.clone()),
-            _ => value,
+            _ => held(value, var.number),
         };
         Ok(())
     }
@@ -3270,6 +3280,7 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
+                    number: number_type(&part[k..]),
                     ansi: matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT"),
                 },
             );
@@ -5007,6 +5018,11 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
+                    // Its name alone is kept: a decimal's places are not.
+                    number: number_type(&[Token::word(&p.ty)]).map(|n| match n {
+                        NumberType::Decimal(_) if !p.ty.contains("MONEY") => NumberType::Decimal(None),
+                        n => n,
+                    }),
                     ansi,
                 },
             );
