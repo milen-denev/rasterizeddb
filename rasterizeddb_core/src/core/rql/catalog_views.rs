@@ -541,7 +541,7 @@ pub async fn materialize(
     if words.contains("pg_policy") && Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await.is_ok_and(|p| !p.is_empty()) {
         filled.push("pg_policy");
     }
-    let plainer = (filled.contains(&"pg_trigger") || filled.contains(&"pg_policy")).then(|| psql_details(sql)).flatten();
+    let plainer = filled.contains(&"pg_trigger").then(|| psql_details(sql)).flatten();
     let sql = plainer.as_deref().unwrap_or(sql);
     let shortcut = empty_answer(sql, &filled);
     let sql = shortcut.as_deref().unwrap_or(sql);
@@ -695,19 +695,14 @@ impl SystemColumns {
 /// psql's `\d` asks which of a table's triggers were cloned from a parent
 /// table's (`tgparentid`, through `pg_partition_ancestors`) and which
 /// internal ones are such a clone's: no trigger here is either, so the CASE
-/// is NULL and the test adds no row. A policy's roles it reads through an
-/// `array(SELECT …)` over their oids; `polroles` holds the names. (The CASE
-/// is in a call by now, that shows its `regclass`: `named_types`.)
+/// is NULL and the test adds no row. (The CASE is in a call by now, that
+/// shows its `regclass`: `named_types`.)
 fn psql_details(sql: &str) -> Option<String> {
     let edits = [
         (r"(?is)(?:\b__regclass_name\()?\bCASE\s+WHEN\s+t\.tgparentid\s*!=\s*0\s+THEN\s*\(.*?\)\s*END\s*\)?\s+AS\s+parent\b", "NULL AS parent"),
         (
             r"(?is)\s+OR\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:pg_catalog\.)?pg_depend\s+WHERE\s+objid\s*=\s*t\.oid\s+AND\s+refclassid\s*=\s*[^()]*\)",
             "",
-        ),
-        (
-            r"(?is)CASE\s+WHEN\s+pol\.polroles\s*=\s*'\{0\}'\s+THEN\s+NULL\s+ELSE\s.*?\bEND\b",
-            "CASE WHEN pol.polroles = '{public}' THEN NULL ELSE translate(pol.polroles, '{}', '') END",
         ),
     ];
     let mut out = sql.to_string();
@@ -1098,6 +1093,10 @@ const ALWAYS_EMPTY: &[&str] = &[
     "pg_publication_namespace",
     "pg_rewrite",
     "pg_extension",
+    "pg_foreign_data_wrapper",
+    "pg_foreign_server",
+    "pg_foreign_table",
+    "pg_user_mappings",
     // Not `pg_depend`: it lists the sequences columns own.
     // Not `pg_description`: it holds the stored comments (`rql::comments`).
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).

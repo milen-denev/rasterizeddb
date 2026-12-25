@@ -322,8 +322,9 @@ pub fn policies_sql(flavor: Flavor) -> &'static str {
     match flavor {
         Flavor::Rasterized => {
             "SELECT p.polname AS name, c.relname AS table_name, p.polcmd AS cmd, p.polpermissive AS permissive, \
-             p.polroles::text AS roles, p.polqual AS using_expr, p.polwithcheck AS check_expr \
-             FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid ORDER BY c.relname, p.polname"
+             s.roles::text AS roles, p.polqual AS using_expr, p.polwithcheck AS check_expr \
+             FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid \
+             JOIN pg_policies s ON s.tablename = c.relname AND s.policyname = p.polname ORDER BY c.relname, p.polname"
         }
         Flavor::Postgres => {
             "SELECT policyname AS name, tablename AS table_name, cmd, permissive = 'PERMISSIVE' AS permissive, \

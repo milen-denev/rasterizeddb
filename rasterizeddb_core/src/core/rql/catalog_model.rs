@@ -3695,7 +3695,7 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("polrelid", I64),
             ("polcmd", STRING),
             ("polpermissive", BOOL),
-            ("polroles", STRING),
+            ("polroles", OID_ARRAY),
             ("polqual", STRING),
             ("polwithcheck", STRING),
         ],
@@ -3870,6 +3870,14 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
         ],
         _ => return relations::columns_of(view),
     })
+}
+
+/// The roles a policy is for, as oids: 0, PUBLIC, makes the others idle.
+fn policy_roles(model: &Model, roles: &[String]) -> Vec<i64> {
+    if roles.is_empty() || roles.iter().any(|r| r.eq_ignore_ascii_case("public")) {
+        return vec![0];
+    }
+    roles.iter().map(|role| model.roles.iter().find(|r| r.name == *role).map_or_else(|| oid_of(role), |r| r.oid)).collect()
 }
 
 fn am_oid(method: &str) -> i64 {
@@ -4683,8 +4691,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 })
             })
             .collect(),
-        // `polroles` as PostgreSQL prints the array of role oids, here
-        // the names (`{public}` for PUBLIC); `polcmd` its letter.
+        // In `polroles` 0 is PUBLIC; `polcmd` is the command's letter.
         "pg_policy" => model
             .policies
             .iter()
@@ -4704,7 +4711,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(relid),
                     t(cmd),
                     V::B(p.permissive),
-                    t(format!("{{{}}}", p.roles.join(","))),
+                    V::A(policy_roles(model, &p.roles)),
                     p.using.as_ref().map_or(V::N, t),
                     p.check.as_ref().map_or(V::N, t),
                 ]

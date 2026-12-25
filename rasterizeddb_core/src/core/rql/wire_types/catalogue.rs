@@ -280,7 +280,7 @@ const CATALOGUE: &[(&str, &str)] = &[
     ("pg_parameter_acl", "oid:o"),
     ("pg_partitioned_table", "partrelid:o partstrat:c partdefid:o"),
     ("pg_policies", "schemaname:n tablename:n policyname:n roles:N"),
-    ("pg_policy", "oid:o polname:n polrelid:o polcmd:c"),
+    ("pg_policy", "oid:o polname:n polrelid:o polcmd:c polroles:O"),
     ("pg_prepared_xacts", "owner:n database:n"),
     (
         "pg_proc",
