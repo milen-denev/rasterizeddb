@@ -739,7 +739,7 @@ const ENGINE_STEPS: &[(&str, &str, usize)] = &[
     // The types of a columnar table's columns; no row is read.
     ("core/columnar/exec/mod.rs", "describe", 1),
     // The catalogue views a described statement names, built for it.
-    ("pgwire.rs", "describe_query", 2),
+    ("pgwire.rs", "describe_resolved", 2),
 ];
 
 /// Every caller of `relation_for_check`, which asks for no right: what it
