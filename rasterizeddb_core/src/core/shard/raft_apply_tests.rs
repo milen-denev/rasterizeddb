@@ -101,3 +101,85 @@ async fn an_entry_waits_for_this_nodes_commit_before_it() {
     assert!(waited, "it did not wait");
     assert_eq!(value(&db, 2).await, Some(2));
 }
+
+/// This node's own entry whose commit failed after the group had accepted it
+/// is not waited for: the next entry of another leader is refused, which
+/// halts the replica and says why. Waited for, it kept the machine locked
+/// for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_after_this_nodes_failed_commit_is_refused() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(4, DATABASE, own);
+    // Past every index another test uses: none meets the failed one.
+    let (first, second) = (2_000_000, 2_000_001);
+    let mine = entry_of(4, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
+    machine.apply(first, &mine).unwrap();
+    let commit = OwnCommit::of(first);
+    let other = entry_of(2, 901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waited = !applied.is_finished();
+    // As when the log takes nothing more: the caller gives it up.
+    drop(commit);
+    db.transactions.abort(own);
+    unregister_origin(4, DATABASE, own);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(30), applied).await;
+    // Both lists are the process's.
+    OwnCommit::of(first).landed();
+    let refused = refused.expect("it still waits").unwrap().unwrap_err();
+    assert!(waited, "it did not wait for a commit under way");
+    assert!(refused.contains("entry 2000000") && refused.contains("restart"), "{refused}");
+    assert_eq!(value(&db, 2).await, None);
+    // The restart: both, in the log's order.
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    machine.apply(first, &mine).unwrap();
+    machine.apply(second, &entry_of(2, 901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) })).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(1), Some(2)));
+}
+
+/// A commit the group has accepted waits for a log that takes nothing for a
+/// while; it is given up when the log is lost or the wait is over, and the
+/// client is not told of a plain failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_commit_waits_for_room_in_the_log() {
+    let full = || Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    // Past every index another test uses.
+    let (waits, lost, never) = (3_000_000, 3_000_001, 3_000_002);
+    let tries = std::cell::Cell::new(0);
+    let write = || {
+        tries.set(tries.get() + 1);
+        if tries.get() < 3 { full() } else { Ok(()) }
+    };
+    OwnCommit::of(waits).log(write, || false).unwrap();
+    assert_eq!((tries.get(), own_failed(waits).filter(|i| *i == waits)), (3, None));
+
+    let started = std::time::Instant::now();
+    for (index, log_is_lost) in [(lost, true), (never, false)] {
+        let e = OwnCommit::of(index).log(full, || log_is_lost).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        let said = format!("could not commit: the rows written could not be made durable ({e})");
+        assert_eq!(crate::pgwire::sqlstate_for(&said), "08007", "{said}");
+        assert!(said.contains("do not run it again") && FAILED.lock().unwrap().contains(&index), "{said}");
+        assert_eq!(started.elapsed() >= LOG_WAIT, index == never);
+        // The list is the process's.
+        OwnCommit::of(index).landed();
+    }
+}
+
+#[test]
+fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
+    for sql in ["COMMIT", "rollback;", "END", "SHOW shard_map", "SET x = 1", "ROLLBACK TO SAVEPOINT s", ""] {
+        assert!(harmless(sql), "{sql}");
+    }
+    for sql in ["SELECT 1", "/* c */ SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a", "UPDATE t SET a = 1", "COMMIT PREPARED 'g'", "rollback  prepared 'g'"] {
+        assert!(!harmless(sql), "{sql}");
+    }
+}

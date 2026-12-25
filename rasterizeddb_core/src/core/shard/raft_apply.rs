@@ -71,15 +71,10 @@ pub fn serving() -> Result<(), String> {
         if s.witness {
             return Err(witness_refusal(s.leader));
         }
-        return match s.halted {
-            Some(why) => Err(format!("57P03: this replica halted: {why}")),
-            None => Ok(()),
-        };
+        return not_halted(group);
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -90,6 +85,10 @@ pub fn serving() -> Result<(), String> {
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         )),
     }
+}
+
+fn not_halted(group: &super::raft_group::Group) -> Result<(), String> {
+    group.halted().map_or(Ok(()), |why| Err(format!("57P03: this shard replica halted: {why}")))
 }
 
 fn witness_refusal(leader: Option<u64>) -> String {
@@ -145,9 +144,7 @@ pub fn admits_session() -> Result<(), String> {
         return serving();
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -175,6 +172,11 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     if super::certified::enabled() {
         return Ok(());
     }
+    // A halted replica's data may lack what the group has accepted: a session
+    // opened before that gets nothing of it, either.
+    if let Err(why) = not_halted(group) {
+        return if harmless(stmt) { Ok(()) } else { Err(why) };
+    }
     let s = group.status();
     if s.serves {
         return Ok(());
@@ -198,6 +200,20 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         Ok(Err(e)) => Err(format!("57P03: a follower read could not get a read point from the leader: {e:?}")),
         Err(_) => Err("57P03: a follower read waited too long for the leader's read point; retry".to_string()),
     }
+}
+
+/// Whether a halted replica still runs `stmt`: what ends a block or touches
+/// no table. The COMMIT of one that wrote fails by itself. `COMMIT PREPARED`
+/// and `ROLLBACK PREPARED` are not among them: how such a transaction ends
+/// may be decided by the log.
+fn harmless(stmt: &str) -> bool {
+    let mut words = stmt.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty());
+    let head = words.next().unwrap_or("").to_ascii_uppercase();
+    matches!(
+        head.as_str(),
+        "" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET" | "SHOW" | "DISCARD"
+            | "DEALLOCATE" | "CLOSE" | "UNLISTEN"
+    ) && !words.next().is_some_and(|w| w.eq_ignore_ascii_case("PREPARED"))
 }
 
 /// Proposes `database`'s committing transaction `tx` (sharding-plan.md B3,
@@ -232,6 +248,9 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
                 }
+                super::raft_group::GroupError::Refused(why) => {
+                    format!("57P03: this shard replica halted: {why}; nothing was committed")
+                }
                 other => format!("40001: the write's replication outcome is unknown ({other:?}); it was rolled back here"),
             }));
         }
@@ -254,6 +273,127 @@ static UNSETTLED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSe
 /// The commit of this node's own entry `index` finished.
 pub fn own_settled(index: Index) {
     UNSETTLED.lock().unwrap().remove(&index);
+}
+
+/// Of the entries in [`UNSETTLED`] and `certified::PENDING`, those whose local
+/// commit failed. They stay in there: this node's data does not have them, and
+/// only a restart writes them, from the log.
+static FAILED: std::sync::Mutex<std::collections::BTreeSet<Index>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// How long a commit the group has accepted waits for this node's log to take
+/// it, on a full disk above all, before this replica halts.
+#[cfg(not(test))]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// `write`, tried again for [`LOG_WAIT`] while it fails and leaves the log
+/// whole, since the disk may get room; `lost` says that the log takes nothing
+/// more, `first` hears of the first failure.
+fn until_logged(
+    write: impl Fn() -> std::io::Result<()>,
+    lost: impl Fn() -> bool,
+    first: impl Fn(&std::io::Error),
+) -> std::io::Result<()> {
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let Err(e) = write() else { return Ok(()) };
+        if lost() || waited >= LOG_WAIT {
+            return Err(e);
+        }
+        if waited.is_zero() {
+            first(&e);
+        }
+        run_block(tokio::time::sleep(PAUSE));
+        waited += PAUSE;
+    }
+}
+
+/// This node's own entry between the group's acceptance and its commit in this
+/// node's log. Every other member applies it, so the commit must follow; where
+/// it cannot, this replica halts ([`halt`]). Led on, it served and committed
+/// on data without the entry, and a restart then wrote the entry over its own
+/// later commits.
+pub struct OwnCommit(Index);
+
+impl OwnCommit {
+    pub fn of(index: Index) -> Self {
+        OwnCommit(index)
+    }
+
+    /// Its transaction committed here in memory: `write` puts that into the
+    /// log ([`until_logged`]).
+    pub fn log(self, write: impl Fn() -> std::io::Result<()>, lost: impl Fn() -> bool) -> std::io::Result<()> {
+        let logged = until_logged(write, lost, |e| {
+            log::error!(
+                "raft: the group has accepted entry {}, a write of this node, and the log here does not take it: {e}. Make room \
+                 on the disk; in {} s this replica halts",
+                self.0,
+                LOG_WAIT.as_secs()
+            );
+        });
+        match logged {
+            Ok(()) => {
+                self.landed();
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// Its transaction committed here.
+    pub fn landed(self) {
+        own_settled(self.0);
+        super::certified::own_settled(self.0);
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        std::mem::forget(self);
+    }
+
+    /// Its transaction cannot commit here, for `why`: halts this replica, and
+    /// answers what its client is told.
+    pub fn failed(self, why: std::io::Error) -> std::io::Error {
+        let index = self.0;
+        self.give_up(&why.to_string());
+        std::mem::forget(self);
+        std::io::Error::new(
+            why.kind(),
+            format!(
+                "08007: transaction resolution unknown: the Raft group has accepted this write (entry {index}), and this node could \
+                 not commit it: {why}. Every member applies it, this one when it is restarted: do not run it again"
+            ),
+        )
+    }
+
+    fn give_up(&self, why: &str) {
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+        halt(format!(
+            "the group has accepted entry {}, a write of this node, and its commit here failed ({why}); see that the disk works and \
+             has room, then restart this node, which applies the entry",
+            self.0
+        ));
+    }
+}
+
+impl Drop for OwnCommit {
+    fn drop(&mut self) {
+        self.give_up("it was left half way");
+    }
+}
+
+/// Halts this replica until a restart ([`super::raft_group::Group::halt`]):
+/// its data may lack what the group has accepted. Another member leads then;
+/// a shard of one member serves nothing until it is restarted.
+pub fn halt(why: String) {
+    log::error!("raft: this replica halts: {why}");
+    if let Some((group, _, _)) = RAFT.get() {
+        group.halt(why);
+    }
+}
+
+/// The first own entry at or below `index` whose commit failed here.
+fn own_failed(index: Index) -> Option<Index> {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).range(..=index).next().copied()
 }
 
 /// Whether every own entry at or below `index` has committed here (leader
@@ -571,6 +711,16 @@ impl ShardMachine {
         // lead inside a commit has any.
         let mut waited = 0u32;
         while !settled_through(index.saturating_sub(1)) {
+            // One that failed never settles. Waited for, the apply kept the
+            // machine locked for good, and a snapshot sent to this member
+            // blocked its group on that. Halted, it says so.
+            if let Some(own) = own_failed(index.saturating_sub(1)) {
+                return Err(format!(
+                    "entry {index} of {}: this node's own entry {own} before it was accepted by the group and its commit \
+                     failed here; restart this node, which then applies both",
+                    c.database
+                ));
+            }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             waited += 1;
             if waited % 5000 == 0 {

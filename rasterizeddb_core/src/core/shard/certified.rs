@@ -285,7 +285,7 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
 }
 
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
-/// (the caller commits, then calls [`own_settled`]); `Ok(None)` when the
+/// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
 /// family wrote nothing to replicate.
 pub fn propose_commit(
     database: &Database,
@@ -361,6 +361,9 @@ pub fn propose_commit(
                 "40001: the replication group has no leader to order this commit (last known: {leader:?}); \
                  nothing was committed; retry"
             )))
+        }
+        (Err(super::raft_group::GroupError::Refused(why)), None) => {
+            Err(std::io::Error::other(format!("57P03: this replica halted: {why}; nothing was committed")))
         }
         (Err(e), None) => {
             // The entry may still commit under a new leader. Unregistered,

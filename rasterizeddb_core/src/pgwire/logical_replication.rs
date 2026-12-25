@@ -188,6 +188,7 @@ where
                 return Ok(Err((code, e)));
             }
         };
+        cdc::earlier_decided(&slot).await;
         let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at)), None, Some(slot.plugin.clone())];
         text_rows(stream, &["slot_name", "consistent_point", "snapshot_name", "output_plugin"], &[row]).await?;
         send_command_complete(stream, "CREATE_REPLICATION_SLOT").await?;
@@ -286,6 +287,7 @@ where
         let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
         return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
             Ok(slot) => {
+                cdc::earlier_decided(&slot).await;
                 let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
                 text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
                 send_command_complete(stream, "SELECT 1").await?;
