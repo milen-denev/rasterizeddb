@@ -140,6 +140,9 @@ struct Noted {
     relations: SmallVec<[(Box<str>, u8); 4]>,
     policies: Policies,
     lent: Vec<Lent>,
+    /// The table a statement the engine wrote tests or changes the rows of
+    /// ([`Rights::note_step_on`]).
+    step_on: Option<Box<str>>,
     /// Every partition's parent, once it was asked for.
     parents: Option<StdArc<HashMap<String, String>>>,
 }
@@ -185,6 +188,21 @@ impl Rights {
             Some((_, had)) => *had |= bits,
             None => noted.relations.push((name.into(), bits)),
         }
+    }
+
+    /// The engine's own `SELECT` or `UPDATE` of `table`, whoever's it is, is a
+    /// step of this statement until `None` is said: `bits` of the table are
+    /// allowed, and its text's check does not ask for that one reference
+    /// ([`Rights::steps_on`]).
+    pub(crate) fn note_step_on(&self, table: Option<&str>, bits: u8) {
+        if let Some(table) = table {
+            self.note(table, bits);
+        }
+        self.noted.lock().step_on = table.map(Into::into);
+    }
+
+    pub(crate) fn steps_on(&self, name: &str) -> bool {
+        self.noted.lock().step_on.as_deref().is_some_and(|table| table.eq_ignore_ascii_case(name))
     }
 
     /// The statement's text now holds the role to `name`'s policies.

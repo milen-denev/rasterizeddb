@@ -1613,6 +1613,10 @@ async fn check_reading_within(
         if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
+        // (Noted already, as far as that step goes.)
+        if engines && notes.is_some_and(|notes| notes.steps_on(&r.name)) && is_engines_own(stmt, r.span.start) {
+            continue;
+        }
         // A right to write is noted as one to read only for a role that may
         // read some of the table: which columns is weighed here.
         let readable = !r.is_written()
@@ -1697,6 +1701,16 @@ async fn check_reading_within(
         }
     }
     None
+}
+
+/// Whether the relation at `at` of `stmt`, a `SELECT … FROM t WHERE (…)` or an
+/// `UPDATE t SET …` the engine wrote, is the one it is a statement on: what a
+/// client's expression or a function's body in it reads is in parentheses.
+fn is_engines_own(stmt: &str, at: usize) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    stmt.get(..at).is_some_and(|before| {
+        !before.contains('(') && ["SELECT", "UPDATE"].iter().any(|verb| starts_with_keyword(before.trim_start(), verb))
+    })
 }
 
 /// The refusal of `stmt` where it names a relation as no name is written, or

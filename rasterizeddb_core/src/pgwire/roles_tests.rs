@@ -2568,6 +2568,13 @@ async fn a_type_is_changed_in_the_tables_of_others() {
     ok(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_most CHECK (VALUE < 9)").await;
     ok(&db, &mut s, "ALTER DOMAIN small SET NOT NULL").await;
     refused(&db, &mut s, "SELECT m FROM theirs").await;
+    // What a function in the check reads is not lent by that: a row that
+    // fails, or none, would tell of it.
+    ok(&db, &mut s, "CREATE FUNCTION peek(v int) RETURNS boolean LANGUAGE sql AS 'SELECT EXISTS (SELECT 1 FROM theirs WHERE id = 1)'").await;
+    for negated in ["", "NOT "] {
+        let e = refused(&db, &mut s, &format!("ALTER DOMAIN small ADD CONSTRAINT told CHECK ({negated}peek(VALUE))")).await;
+        assert!(e.contains("42501"), "{e}");
+    }
     act_as(&mut s, Some("user_role"));
     assert_eq!(first_cell(&db, &mut s, "SELECT m FROM theirs WHERE id = 1").await.as_deref(), Some("low"));
     refused(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (2, 'ok', 10)").await;
