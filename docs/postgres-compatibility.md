@@ -2406,8 +2406,7 @@ source) all run now and are no longer gaps. What is still missing:
 - **Temporary views**: `CREATE [OR REPLACE] TEMP VIEW` makes a view for its
   session alone. A `CREATE VIEW` over a temporary table or view makes one too,
   with PostgreSQL's notice. It is kept in memory only, and goes when the
-  session ends. These are refused (`0A000`): `CREATE TEMP RECURSIVE VIEW` (write
-  `WITH RECURSIVE` inside the view), a trigger on a temporary view, a
+  session ends. These are refused (`0A000`): a trigger on a temporary view, a
   materialized view over a temporary relation, and `PREPARE TRANSACTION` after
   a change to a temporary view.
   - A `SECURITY DEFINER` function does not read a temporary view of its caller

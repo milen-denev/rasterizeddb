@@ -5678,7 +5678,7 @@ fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<O
 }
 
 /// A type's name in PostgreSQL's "operator does not exist".
-fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
+pub(crate) fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
     use crate::core::db_type::DbType;
     match ty {
         // (A `json` column is a JSONTEXT; JSON is a `jsonb` one held as text.)

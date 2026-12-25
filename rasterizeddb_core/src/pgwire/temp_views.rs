@@ -277,7 +277,9 @@ fn create_of(temps: &[TempTable], stmt: &str) -> Option<Result<Create, Refusal>>
     let own = schema.as_deref().is_some_and(is_own_schema);
     let rest = as_select(&toks, &spans, stmt, at + 1);
     let mut after = rest.clone();
-    if let Some(read) = temp_tables::rewrite(&lasting(temps), &rest) {
+    // (A recursive view's own name in its query is the query's.)
+    let read: Vec<TempTable> = lasting(temps).into_iter().filter(|t| !(recursive && t.name == name)).collect();
+    if let Some(read) = temp_tables::rewrite(&read, &rest) {
         if !temporary && !own {
             notices.push(("NOTICE", "00000", format!("view \"{name}\" will be a temporary view")));
         }

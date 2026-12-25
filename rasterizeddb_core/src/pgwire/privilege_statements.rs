@@ -2349,10 +2349,18 @@ fn view_owner_refusal<'a>(
             true => crate::core::rql::lock_set::locked_starts(definition),
             false => Vec::new(),
         };
-        for r in crate::core::rql::lock_set::relation_references(definition) {
+        let read = crate::core::rql::lock_set::relation_references(definition);
+        // A `WITH` item is no relation of its name, the view's own among them
+        // (`CREATE RECURSIVE VIEW`).
+        let items = crate::core::rql::views::cte_names(definition);
+        let scopes = (!items.is_empty()).then(|| crate::core::rql::call_scope::Text::new(definition));
+        for r in &read {
             // (A view of a session's temporary table was made by who had it;
-            // a temporary view has an owner.)
-            if privileges::engine_relation(rows, &r.name)
+            // a temporary view has an owner. One that reads itself is
+            // refused where it is read.)
+            if r.name == view.name && view.deps.contains(&view.name.to_ascii_lowercase())
+                || scopes.as_ref().is_some_and(|t| t.only_items(&r.name, read.iter().filter(|o| o.name == r.name).count()))
+                || privileges::engine_relation(rows, &r.name)
                 || (r.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && !database.views.temporary.holds(&r.name))
                 || !relation_exists(database, &r.name, tx).await
             {

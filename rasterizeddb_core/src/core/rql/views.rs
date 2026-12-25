@@ -321,10 +321,17 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
         let scoped = |c: &mut Cursor<'_>, word: &str| c.eat_all(&["LOCAL", word]) || c.eat_all(&["GLOBAL", word]);
         let temporary =
             c.eat("TEMP") || c.eat("TEMPORARY") || scoped(&mut c, "TEMP") || scoped(&mut c, "TEMPORARY");
+        let unlogged = c.eat("UNLOGGED");
         let recursive = c.eat("RECURSIVE");
         let materialized = c.eat("MATERIALIZED");
         if !c.eat("VIEW") {
             return None;
+        }
+        if unlogged {
+            return Some(Err(match materialized {
+                true => refusal("0A000", "materialized views cannot be unlogged"),
+                false => refusal("42601", "views cannot be unlogged because they do not have storage"),
+            }));
         }
         return Some(parse_create(c, or_replace, temporary, recursive, materialized));
     }
@@ -543,8 +550,8 @@ fn parse_create(
     if temporary {
         return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported here"));
     }
-    if recursive {
-        return Err(refusal("0A000", "CREATE RECURSIVE VIEW is not supported; use WITH RECURSIVE in a view's query"));
+    if recursive && materialized {
+        return Err(refusal("42601", "syntax error at or near \"MATERIALIZED\""));
     }
     if materialized && or_replace {
         return Err(refusal("42601", "syntax error at or near \"MATERIALIZED\": OR REPLACE is not allowed here"));
@@ -596,6 +603,9 @@ fn parse_create(
     if !c.eat("AS") {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected AS"));
     }
+    if recursive && columns.is_none() {
+        return Err(refusal("42601", "syntax error at or near \"AS\""));
+    }
     let mut query = c.rest().trim();
     let mut with_data = true;
     if materialized {
@@ -619,11 +629,26 @@ fn parse_create(
             break;
         }
     }
+    // `CREATE RECURSIVE VIEW v (a) AS q` is `WITH RECURSIVE v (a) AS (q)
+    // SELECT a FROM v`, under the name the view was written with.
+    let recursive_query;
+    if let Some(columns) = columns.as_ref().filter(|_| recursive) {
+        if options.check.is_some() {
+            return Err(refusal("0A000", "WITH CHECK OPTION not supported on recursive views"));
+        }
+        let list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+        let own = quote_ident(crate::core::rql::temp_views::shown_name(&name).unwrap_or(&name));
+        recursive_query = format!("WITH RECURSIVE {own} ({list}) AS ({query}) SELECT {list} FROM {own}");
+        query = &recursive_query;
+    }
     let query = query.trim();
     let head = query.trim_start().as_bytes();
     let starts = |w: &str| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w.as_bytes());
     if query.is_empty() || !(starts("SELECT") || starts("WITH") || starts("VALUES") || starts("TABLE") || starts("(")) {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected a query after AS"));
+    }
+    if kind == ViewKind::View && starts("SELECT") && super::join::find_keyword(query, "INTO", 0).is_some() {
+        return Err(refusal("0A000", "views must not contain SELECT INTO"));
     }
     // A view whose query has its own `WITH` is not read back here (a
     // derived table holding a `WITH` is not): refused at CREATE rather than
@@ -1856,6 +1881,7 @@ pub async fn expand(
     // doubles at each level. What the views hold themselves is theirs.
     let mut most = crate::core::stack_limit::most_text(sql.len());
     let mut depth = 0;
+    let mut looped = String::new();
     'pass: while depth < MAX_DEPTH {
         let ctes = cte_names(&text);
         let refs: Vec<RelationRef> = crate::core::rql::lock_set::relation_references(&text)
@@ -1905,6 +1931,11 @@ pub async fn expand(
                     return Err(refusal("42809", format!("cannot change materialized view \"{}\"", view.name)));
                 }
                 ViewKind::View | ViewKind::Rollup => {
+                    // One replaced by a query that reads it.
+                    if view.deps.iter().any(|dep| *dep == view.name.to_ascii_lowercase()) {
+                        return Err(recursion(&view.name));
+                    }
+                    looped = view.name.clone();
                     if writes {
                         // PostgreSQL's words for a view it cannot write
                         // through (55000), by the verb.
@@ -1962,7 +1993,12 @@ pub async fn expand(
         changed = true;
         depth += 1;
     }
-    Err(refusal("42P17", "infinite recursion detected in the views this statement reads"))
+    Err(recursion(&looped))
+}
+
+/// PostgreSQL's refusal of a view that reads itself, told when it is read.
+fn recursion(view: &str) -> Refusal {
+    refusal("42P17", format!("infinite recursion detected in rules for relation \"{}\"", crate::core::sql_scan::shown_spaces(view)))
 }
 
 /// The views among `names`, as `tx` sees them, by name.

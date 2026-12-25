@@ -21287,6 +21287,10 @@ fn validate_column_names(create_table: &crate::core::rql::lexer_ct::CreateTable)
     {
         return Ok(());
     }
+    // (The second one a query gives no name is numbered, `cte::select_labels`.)
+    if seen.contains("?column?") && seen.contains("?column?2") {
+        return Err("column \"?column?\" specified more than once".to_string());
+    }
     let mut folded = std::collections::HashMap::with_capacity(create_table.columns.len());
     for column in &create_table.columns {
         if let Some(other) = folded.insert(column.name.to_ascii_lowercase(), column.name.as_str()) {

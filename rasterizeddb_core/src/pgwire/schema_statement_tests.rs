@@ -62,3 +62,65 @@ async fn an_index_of_a_temporary_table_is_its_sessions() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_views_column_list_names_columns_without_a_name() {
+    in_order(&[""], &[
+        ("A create view w (a, b) as select 1, 2", ""),
+        ("A select b, a from w", "2|1"),
+        ("A create view w3 (a) as select 1, 2", ""),
+        ("A select a, \"?column?\" from w3", "1|2"),
+        ("A create view w4 as select 1, 2", "!42701 column \"?column?\" specified more than once"),
+        ("A create table t4 as select 1, 2", "!42701 column \"?column?\" specified more than once"),
+        ("A create temp table t4 as select 1, 2", "!42701 column \"?column?\" specified more than once"),
+        ("A create table t (a int, b text)", ""),
+        ("A insert into t values (1, 'x'), (2, 'y')", ""),
+        ("A create view tw (p, q, r) as select a, a, b from t", ""),
+        ("A select r, q from tw where p = 2", "y|2"),
+        ("A create view m (lo, hi) as select max(a), max(b) from t", ""),
+        ("A select hi, lo from m", "y|2"),
+        ("A create materialized view mv (a, b) as select 1, 2", ""),
+        ("A select * from mv", "1|2"),
+        ("A create unlogged view u as select 1", "!42601 views cannot be unlogged"),
+        ("A create view u as select 1 into z", "!0A000 views must not contain SELECT INTO"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recursive_view_reads_itself_in_its_query_alone() {
+    in_order(&[""], &[
+        ("A create recursive view nums (n) as values (1) union all select n + 1 from nums where n < 5", ""),
+        ("A select sum(n) from nums", "15"),
+        ("A create or replace recursive view nums (n) as values (1) union all select n + 1 from nums where n < 3", ""),
+        ("A select sum(n) from nums", "6"),
+        ("A create recursive view two (x, y) as select 1, 2", ""),
+        ("A select * from two", "1|2"),
+        ("A create recursive view bad as select 1", "!42601"),
+        ("A create recursive view bad (n) as select 1 union all select n + 1 from bad where n < 3 with check option", "!0A000 WITH CHECK OPTION not supported"),
+        ("A create temp recursive view tn (n) as values (1) union all select n + 1 from tn where n < 5", ""),
+        ("A select sum(n) from tn", "15"),
+        ("B select sum(n) from tn", "!42P01"),
+        ("A create or replace temp recursive view tn (n) as values (1) union all select n + 1 from tn where n < 4", ""),
+        ("A select sum(n) from tn", "10"),
+        // One replaced by a query of itself is made, and cannot be read.
+        ("A create table base (a int)", ""),
+        ("A create view x as select a from base", ""),
+        ("A create view y as select a from x", ""),
+        ("A create or replace view x as select a from x", ""),
+        ("A select * from x", "!42P17 infinite recursion detected in rules for relation \"x\""),
+        ("A select count(*) from y", "!42P17"),
+        ("A drop view x", "!2BP01"),
+        ("A create temp view base as select a from base", ""),
+        ("A create or replace temp view base as select a from base", ""),
+        ("A select * from base", "!42P17 infinite recursion detected in rules for relation \"base\""),
+        ("A drop view base", ""),
+        ("A select count(*) from base", "0"),
+        ("A create or replace view x as select a from base", ""),
+        ("A select count(*) from y", "0"),
+        ("A create or replace view x as select 'z' as a", "!42P16 cannot change data type of view column \"a\" from integer to text"),
+        ("A drop view x cascade", ""),
+        ("A create view x as select a from x", "!42P01"),
+    ])
+    .await;
+}

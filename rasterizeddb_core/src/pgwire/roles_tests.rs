@@ -1168,7 +1168,7 @@ async fn a_table_named_with_underscores_is_its_owners() {
         "UPDATE __mine SET n = 2".to_string(),
         "DELETE FROM __mine".to_string(),
         "CREATE TABLE copied AS SELECT * FROM __mine".to_string(),
-        "CREATE VIEW seen AS SELECT * FROM __mine".to_string(),
+        "CREATE MATERIALIZED VIEW seen AS SELECT * FROM __mine".to_string(),
         "SELECT (SELECT max(n) FROM __mine)".to_string(),
         format!("SELECT * FROM {held}"),
         format!("INSERT INTO {held} VALUES (3)"),
@@ -1406,7 +1406,9 @@ async fn a_table_named_with_capitals_is_its_makers() {
         ok(&db, &mut s, sql).await;
     }
     act_as(&mut s, Some("bob"));
-    for sql in ["ALTER TABLE Own ADD COLUMN e INT", "DO $$ BEGIN DROP TABLE Own; END $$", "CREATE VIEW Mine AS SELECT Id FROM Own", "DROP VIEW Seen"] {
+    // (A view's owner is asked when it is read, as in PostgreSQL.)
+    ok(&db, &mut s, "CREATE VIEW Mine AS SELECT Id FROM Own").await;
+    for sql in ["ALTER TABLE Own ADD COLUMN e INT", "DO $$ BEGIN DROP TABLE Own; END $$", "SELECT * FROM Mine", "DROP VIEW Seen"] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42501"), "{sql}: {e}");
     }
