@@ -159,6 +159,15 @@ impl Visibility {
         }
     }
 
+    /// Whether a version that stands is one of another transaction this
+    /// snapshot does not show: committed after it was taken.
+    pub(crate) fn hides(&self, xmin: TxId, xmax: TxId) -> bool {
+        match self {
+            Visibility::All => false,
+            Visibility::AsOf { snapshot, .. } => !snapshot.is_mine(xmin) && !self.visible(false, xmin, xmax),
+        }
+    }
+
     /// Whether the delete `xmax` made has happened, as this snapshot sees it:
     /// committed before the snapshot was taken, or made by the reader itself.
     /// A version created for everyone (`FROZEN_TX`) and deleted by `xmax` is

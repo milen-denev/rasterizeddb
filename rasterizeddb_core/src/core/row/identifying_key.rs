@@ -33,7 +33,24 @@ pub(crate) struct IdentifyingKey {
     pub(crate) spelled: Vec<bool>,
 }
 
+/// What [`IdentifyingKey::row_key`] says of a row whose key holds a NULL,
+/// before the column's name and after it.
+const NULL_KEY: (&str, &str) = ("a row whose key column '", "' is NULL cannot be identified by its key");
+
+/// Whether `error` is that a row's key holds a NULL.
+pub(crate) fn is_null_key(error: &str) -> bool {
+    error.starts_with(NULL_KEY.0) && error.ends_with(NULL_KEY.1)
+}
+
 impl IdentifyingKey {
+    /// Whether every row of `schema` has a key: not where a `UNIQUE` column
+    /// that may be NULL is all there is ([`declared_key`]).
+    pub(crate) fn names_every_row(&self, schema: &crate::core::row::schema::TableSchema) -> bool {
+        self.fields.iter().all(|f| !crate::core::rql::nullable::is_nullable(&f.name, &schema.fields))
+            || crate::core::rql::unique_key::primary_key_of(schema)
+                .is_some_and(|pk| self.fields.iter().all(|f| pk.columns.iter().any(|c| c.eq_ignore_ascii_case(&f.name))))
+    }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.fields.iter().map(|f| f.name.as_str())
     }
@@ -78,10 +95,7 @@ impl IdentifyingKey {
         if let Some((field, _)) =
             self.fields.iter().zip(cells).find(|(_, c)| c.column_type == crate::core::db_type::DbType::NULL)
         {
-            return Err(format!(
-                "a row whose key column '{}' is NULL cannot be identified by its key",
-                field.name
-            ));
+            return Err(format!("{}{}{}", NULL_KEY.0, field.name, NULL_KEY.1));
         }
         let value = |i: usize, cell: &crate::core::row::row::Column| -> Vec<u8> {
             let bytes = cell.data.into_slice();

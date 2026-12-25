@@ -1139,3 +1139,211 @@ async fn a_merged_column_is_returned_once() {
         assert_eq!(cells(&db, &mut s, &sql).await, [answer], "{sql}");
     }
 }
+
+/// A query in the `RETURNING` of a write of plain and of partitioned tables:
+/// it reads the row beside it, and every table as it was before the
+/// statement's first row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_returning_reads_what_was_there_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE s (id INT, b TEXT)",
+        "INSERT INTO s VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE TABLE nk (a INT, b INT)",
+        "INSERT INTO nk VALUES (1, 1), (1, 1), (2, 2)",
+        "CREATE TABLE p (id INT, a INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        (
+            "UPDATE t SET a = a + 1 RETURNING a, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id) AS b, \
+             EXISTS (SELECT 1 FROM s WHERE s.id = t.id), id IN (SELECT id FROM s)",
+            &["2,6,x,t,t", "3,6,y,t,t", "4,6,NULL,f,f"][..],
+        ),
+        (
+            "UPDATE t SET a = a + 1 FROM s WHERE s.id = t.id RETURNING a, s.b, (SELECT max(b) FROM s z WHERE z.id = s.id), (SELECT sum(a) FROM t)",
+            &["3,x,x,9", "4,y,y,9"],
+        ),
+        (
+            "INSERT INTO t VALUES (1, 9), (7, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.a \
+             RETURNING a, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id)",
+            &["9,11,x", "7,11,NULL"],
+        ),
+        ("INSERT INTO t VALUES (2 + 18, 5), (21, 6) RETURNING id, (SELECT b FROM s WHERE s.id = t.id - 19), (SELECT count(*) FROM t)", &["20,x,4", "21,y,4"]),
+        ("INSERT INTO t VALUES (22, 5) RETURNING id, (SELECT count(*) FROM t)", &["22,6"]),
+        ("DELETE FROM t WHERE id < 3 RETURNING id, (SELECT sum(a) FROM t), (SELECT b FROM s WHERE s.id = t.id)", &["1,40,x", "2,40,y"]),
+        ("DELETE FROM t WHERE false RETURNING id, (SELECT sum(a) FROM t)", &[]),
+        ("UPDATE nk SET b = b + 1 RETURNING b, (SELECT sum(b) FROM nk)", &["2,4", "2,4", "3,4"]),
+        ("DELETE FROM nk RETURNING b, (SELECT sum(b) FROM nk)", &["2,7", "2,7", "3,7"]),
+        ("INSERT INTO p VALUES (1, 1), (2, 2), (11, 3), (12, 4) RETURNING id, (SELECT count(*) FROM p)", &["1,0", "2,0", "11,0", "12,0"]),
+        (
+            "UPDATE p SET a = a + 1 RETURNING id, (SELECT sum(a) FROM p), (SELECT sum(x.a) FROM p x WHERE x.id <= p.id)",
+            &["1,10,1", "2,10,3", "11,10,6", "12,10,10"],
+        ),
+        ("UPDATE p SET id = id + 9 WHERE id = 2 RETURNING id, (SELECT sum(id) FROM p)", &["11,26"]),
+        ("INSERT INTO p VALUES (5, 1), (15, 1) RETURNING id, (SELECT sum(a) FROM p x WHERE x.id < p.id)", &["5,2", "15,14"]),
+        (
+            "WITH d AS (UPDATE s SET b = b || '!' RETURNING id, (SELECT string_agg(b, ',' ORDER BY id) FROM s) q) SELECT * FROM d ORDER BY id",
+            &["1,x,y", "2,x,y"],
+        ),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    assert_eq!(cells(&db, &mut s, "DELETE FROM p RETURNING (SELECT count(*) FROM p)").await, ["6"; 6]);
+}
+
+/// A `VOLATILE` function in the `VALUES` or the `RETURNING` of a write sees
+/// the rows it has written by then, a `STABLE` one and a query none of them;
+/// one in an `UPDATE` of a table without a key is run for each row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volatile_function_sees_the_rows_written_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)",
+        "CREATE FUNCTION cv() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'",
+        "CREATE FUNCTION cs() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM t'",
+        "CREATE FUNCTION cp(k int) RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM t WHERE id <= k); END'",
+        "CREATE TABLE s (id INT, v INT)",
+        "INSERT INTO s VALUES (1, 10), (2, 20)",
+        "CREATE TABLE k (id INT, a FLOAT8)",
+        "INSERT INTO k VALUES (1, 0), (2, 0)",
+        "CREATE FUNCTION fv(k int) RETURNS float8 LANGUAGE sql AS 'SELECT v + random() FROM s WHERE s.id = k'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        ("INSERT INTO t VALUES (1, cv()), (2, cv()), (3, 2) RETURNING id, n, cv()", &["1,0,1", "2,1,2", "3,2,3"][..]),
+        ("INSERT INTO t (id) VALUES (4), (5) RETURNING cv(), cp(4)", &["4,4", "5,4"]),
+        ("INSERT INTO t (n, id) VALUES (cv(), 6), (cp(6), 7) RETURNING n", &["5", "6"]),
+        ("INSERT INTO t (id, n) VALUES (8, cs()), (9, cs()) RETURNING n, cs()", &["7,7", "7,7"]),
+        ("UPDATE t SET n = 0 WHERE id > 6 RETURNING id, cv()", &["7,9", "8,9", "9,9"]),
+        ("DELETE FROM t WHERE id > 7 RETURNING id, cs()", &["8,9", "9,9"]),
+        ("DELETE FROM t WHERE id > 5 RETURNING id, cv()", &["6,6", "7,5"]),
+        ("INSERT INTO t VALUES (1, cv()), (9, cv()) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING id, n", &["1,5", "9,5"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    ok(&db, &mut s, "UPDATE k SET a = fv(id)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM k ORDER BY id").await, ["1,10", "2,20"]);
+    // Two rows alike, which are to have values of their own.
+    ok(&db, &mut s, "INSERT INTO k VALUES (3, 0), (3, 0)").await;
+    assert_eq!(refused(&db, &mut s, "UPDATE k SET a = fv(id)").await.0, "0A000");
+    // A key that may be NULL names the rows for as long as none is.
+    ok(&db, &mut s, "CREATE TABLE ku (id INT UNIQUE, a FLOAT8)").await;
+    ok(&db, &mut s, "INSERT INTO ku VALUES (1, 0), (2, 0)").await;
+    ok(&db, &mut s, "UPDATE ku SET a = fv(id)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM ku ORDER BY id").await, ["1,10", "2,20"]);
+    ok(&db, &mut s, "INSERT INTO ku VALUES (NULL, 0), (NULL, 0)").await;
+    assert_eq!(refused(&db, &mut s, "UPDATE ku SET a = fv(id)").await.0, "0A000");
+}
+
+/// `ON CONFLICT DO NOTHING` that meets a row its block's snapshot does not
+/// show is 40001; one that is shown, or is the statement's own, is passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_nothing_beside_a_row_the_snapshot_does_not_show() {
+    let db = db().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    ok(&db, &mut s, "CREATE TABLE g (id INT PRIMARY KEY, k INT UNIQUE, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO g VALUES (1, 1, 1)").await;
+    for (level, refuses) in [("REPEATABLE READ", true), ("SERIALIZABLE", true), ("READ COMMITTED", false)] {
+        for (sql, unseen) in [
+            ("INSERT INTO g VALUES (5, 5, 5) ON CONFLICT DO NOTHING", true),
+            ("INSERT INTO g VALUES (5, 50, 5) ON CONFLICT (id) DO NOTHING", true),
+            ("INSERT INTO g SELECT 50 + x, 5, 1 FROM generate_series(1, 2) x ON CONFLICT (k) DO NOTHING", true),
+            ("INSERT INTO g VALUES (5, 5, 5), (1, 1, 1) ON CONFLICT DO NOTHING RETURNING id", true),
+            ("INSERT INTO g VALUES (1, 1, 1) ON CONFLICT DO NOTHING", false),
+            ("INSERT INTO g VALUES (7, 7, 1), (7, 7, 2) ON CONFLICT DO NOTHING", false),
+        ] {
+            ok(&db, &mut other, "DELETE FROM g WHERE id <> 1").await;
+            ok(&db, &mut s, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+            ok(&db, &mut s, "SELECT count(*) FROM g").await;
+            ok(&db, &mut other, "INSERT INTO g VALUES (5, 5, 0)").await;
+            if refuses && unseen {
+                assert_eq!(refused(&db, &mut s, sql).await.0, "40001", "{level}: {sql}");
+            } else {
+                ok(&db, &mut s, sql).await;
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
+
+/// A value its column cannot hold is told before a row's missing partition,
+/// and a query's fraction is rounded into an integer column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_is_refused_before_the_partition_is_looked_for() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rp (id INT, a SMALLINT, d DATE, n NUMERIC(4,1), c VARCHAR(3), t TEXT) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut s, "CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (10) TO (20)").await;
+    for (sql, code) in [
+        ("INSERT INTO rp VALUES (50, 99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 'x')", "22P02"),
+        ("INSERT INTO rp VALUES (50, 1, 'zz')", "22007"),
+        ("INSERT INTO rp VALUES (50, 1, NULL, 99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 1, NULL, 1, 'abcd')", "22001"),
+        ("INSERT INTO rp VALUES (99999999999, 1)", "22003"),
+        ("INSERT INTO rp (a) VALUES (99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 40000 + 0)", "22003"),
+        ("INSERT INTO rp VALUES (1, 1), (50, 1), (2, 'x')", "22P02"),
+        ("INSERT INTO rp SELECT 50, 99999", "22003"),
+        ("INSERT INTO rp SELECT g, 99999 FROM generate_series(5, 51) g", "22003"),
+        ("INSERT INTO rp SELECT 50, 1, NULL, NULL, 'abcde'", "22001"),
+        ("INSERT INTO rp SELECT g * 30, 1, NULL, NULL, repeat('a', g::int) FROM generate_series(1, 5) g", "23514"),
+        ("INSERT INTO rp VALUES (50, 1, '2020-01-01', 1.25, 'abc  ', 'x')", "23514"),
+        ("INSERT INTO rp DEFAULT VALUES", "23514"),
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, code, "{sql}");
+    }
+    ok(&db, &mut s, "INSERT INTO rp SELECT g, 2.5::float8, NULL, NULL, NULL, true FROM generate_series(5, 15, 10) g").await;
+    ok(&db, &mut s, "INSERT INTO rp SELECT 1.7, 2.5").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, a, t FROM rp ORDER BY id").await, ["2,3,NULL", "5,2,true", "15,2,true"]);
+}
+
+/// The rows a `MERGE` updates and deletes by a key are written some to a
+/// statement, each with its own values and as its columns hold them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_writes_its_rows_together() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (t, key) in [("mi", "INT"), ("mu", "UUID")] {
+        let id = |of: &str| match key {
+            "UUID" => format!("lpad(({of})::text, 32, '0')::uuid"),
+            _ => format!("({of})::int"),
+        };
+        for sql in [
+            format!("CREATE TABLE {t} (id {key} PRIMARY KEY, no INT, n NUMERIC, c CHAR(3), q INT UNIQUE, z TEXT DEFAULT 'none')"),
+            format!("INSERT INTO {t} SELECT {}, g, g, 'a', g, 'was' FROM generate_series(1, 700) g", id("g")),
+            format!("CREATE TABLE {t}_s (id {key} PRIMARY KEY, v INT, w NUMERIC, c TEXT)"),
+            format!("INSERT INTO {t}_s SELECT {}, g, g + 0.50, CASE WHEN g % 2 = 0 THEN 'b' END FROM generate_series(101, 800) g", id("g")),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        let of = format!("FROM {t}");
+        ok(&db, &mut s, &format!(
+            "MERGE INTO {t} t USING {t}_s s ON t.id = s.id WHEN MATCHED AND s.v > 600 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET n = t.n + s.w, c = s.c, z = DEFAULT \
+             WHEN NOT MATCHED THEN INSERT (id, no, z) VALUES (s.id, s.v, 'new')"
+        )).await;
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT z, count(*), sum(n), count(c), min(no), max(no) {of} GROUP BY z ORDER BY z")).await,
+            ["new,100,NULL,0,701,800", "none,500,350750.00,250,101,600", "was,100,5050,100,1,100"],
+            "{t}"
+        );
+        assert_eq!(cells(&db, &mut s, &format!("SELECT n, c {of} WHERE no IN (102, 103) ORDER BY no")).await, ["204.50,b  ", "206.50,NULL"]);
+        // A unique value goes from one row to another; a call is each row's.
+        ok(&db, &mut s, &format!("MERGE INTO {t} t USING {t}_s s ON t.id = s.id AND t.no <= 600 WHEN MATCHED THEN UPDATE SET q = 5000 - s.v, n = random()")).await;
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT count(DISTINCT q), count(DISTINCT n) > 400 {of} WHERE no BETWEEN 101 AND 600")).await,
+            ["500,t"]
+        );
+    }
+}

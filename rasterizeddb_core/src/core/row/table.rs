@@ -1416,6 +1416,9 @@ pub struct UniqueViolation {
     /// The name of each, empty for a column's own: two partial indexes may
     /// be over the same columns.
     pub names: Vec<String>,
+    /// Of each, whether the row that holds it is one the writer's snapshot
+    /// does not show.
+    pub unseen: Vec<bool>,
     message: String,
 }
 
@@ -1439,14 +1442,16 @@ impl std::error::Error for UniqueViolation {}
 struct UniqueViolations {
     keys: Vec<Vec<String>>,
     names: Vec<String>,
+    unseen: Vec<bool>,
     first_message: Option<String>,
 }
 
 impl UniqueViolations {
-    fn push(&mut self, key: Vec<String>, name: &str, message: String) {
+    fn push(&mut self, key: Vec<String>, name: &str, message: String, unseen: bool) {
         self.first_message.get_or_insert(message);
         self.keys.push(key);
         self.names.push(name.to_string());
+        self.unseen.push(unseen);
     }
 
     fn into_result(self) -> Result<()> {
@@ -1454,10 +1459,19 @@ impl UniqueViolations {
             None => Ok(()),
             Some(message) => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                UniqueViolation { keys: self.keys, names: self.names, message },
+                UniqueViolation { keys: self.keys, names: self.names, unseen: self.unseen, message },
             )),
         }
     }
+}
+
+/// A row that holds a key another is to be written with.
+pub(super) struct Holder {
+    pub(super) row: u64,
+    /// Whether the transaction that decides about it has not ended.
+    pub(super) in_flight: bool,
+    /// [`Visibility::hides`].
+    pub(super) unseen: bool,
 }
 
 /// What one UPDATE has already written, for its uniqueness checks.
@@ -4937,7 +4951,7 @@ impl<S: StorageIO> Table<S> {
             };
             #[cfg(not(feature = "columnar"))]
             let found = self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?;
-            if let Some((existing, in_flight)) = found {
+            if let Some(Holder { row: existing, in_flight, unseen }) = found {
                 if in_flight {
                     // Another transaction is writing this value and has not
                     // finished. Whether that is a duplicate depends on whether
@@ -4962,14 +4976,14 @@ impl<S: StorageIO> Table<S> {
                 }
                 let name = self.column_constraint_name(&field.name);
                 log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
-                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)), unseen);
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(field.write_order as usize, OwnKeys::key(std::iter::once((field, value))))
             {
                 let name = self.column_constraint_name(&field.name);
-                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)), false);
             }
         }
 
@@ -5057,8 +5071,8 @@ impl<S: StorageIO> Table<S> {
                 let excluding = Excluding { compared, existing: Vec::new() };
                 let met = Box::pin(self.excluded(position, excluding, exclude_id, visibility, written_by, own.as_deref_mut(), condition))
                     .await?;
-                if let Some(message) = met {
-                    violations.push(key.columns.clone(), &key.name, message);
+                if let Some((message, unseen)) = met {
+                    violations.push(key.columns.clone(), &key.name, message, unseen);
                 }
                 continue;
             }
@@ -5072,7 +5086,7 @@ impl<S: StorageIO> Table<S> {
             };
             #[cfg(not(feature = "columnar"))]
             let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?;
-            if let Some((existing, in_flight)) = found {
+            if let Some(Holder { row: existing, in_flight, unseen }) = found {
                 if self.puts_off(key, &tuple, row_write, written_by, assigned.is_some(), in_flight) {
                     continue;
                 }
@@ -5098,14 +5112,14 @@ impl<S: StorageIO> Table<S> {
                 // (The rows' ids are the log's: a client has no use for them.)
                 let name = self.shown_key_name(key);
                 log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
-                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&name, &tuple, Some(row_write)));
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&name, &tuple, Some(row_write)), unseen);
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(Self::unique_key_constraint(position), OwnKeys::key(tuple.iter().copied()))
                 && !self.puts_off(key, &tuple, row_write, written_by, true, false)
             {
-                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, Some(row_write)));
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, Some(row_write)), false);
             }
         }
 
@@ -5114,7 +5128,7 @@ impl<S: StorageIO> Table<S> {
 
     /// What a new row's key is refused for under the exclusion constraint at
     /// `position`: the message of the first row it conflicts with, `None`
-    /// when there is none. As a key's own check in [`Self::check_unique`]
+    /// when there is none, and whether that row is `unseen`. As a key's own check in [`Self::check_unique`]
     /// has it: the rows under the values of its `=` columns are asked, one
     /// that is not finished yet is waited for, and an UPDATE's own rows count.
     #[allow(clippy::too_many_arguments)]
@@ -5127,7 +5141,7 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         own: Option<&mut OwnKeys>,
         condition: Option<&crate::core::rql::expr::Cond>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, bool)>> {
         use crate::core::rql::exclusion::Operator;
         let key = &self.schema.unique_keys[position];
         let equal: Vec<(&SchemaField, &[u8])> =
@@ -5136,7 +5150,7 @@ impl<S: StorageIO> Table<S> {
         // (A column-only table takes none: `Database::add_table`.)
         let found =
             self.find_row_with_tuple(&equal, exclude_id, stale, visibility, written_by, condition, Some(&mut row)).await?;
-        if let Some((existing, in_flight)) = found {
+        if let Some(Holder { row: existing, in_flight, unseen }) = found {
             if in_flight {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -5148,14 +5162,14 @@ impl<S: StorageIO> Table<S> {
                 ));
             }
             log::debug!("{}: row {existing} conflicts with the one written (updating {exclude_id:?})", key.name);
-            return Ok(Some(self.exclusion_message(key, &row)));
+            return Ok(Some((self.exclusion_message(key, &row), unseen)));
         }
         if let Some(own) = own
             && own
                 .meets(Self::unique_key_constraint(position), &mut row)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
         {
-            return Ok(Some(self.exclusion_message(key, &row)));
+            return Ok(Some((self.exclusion_message(key, &row), false)));
         }
         Ok(None)
     }
@@ -5239,7 +5253,7 @@ impl<S: StorageIO> Table<S> {
         let visibility = self.visibility_for(tx);
         let mut met = std::collections::HashSet::new();
         let (mut held, mut waits) = (0, false);
-        while let Some((row, in_flight)) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None, None).await? {
+        while let Some(Holder { row, in_flight, .. }) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None, None).await? {
             met.insert(row);
             if in_flight {
                 waits = true;
@@ -5280,7 +5294,7 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         predicate: Option<&crate::core::rql::expr::Cond>,
         mut excluding: Option<&mut Excluding<'_>>,
-    ) -> Result<Option<(u64, bool)>> {
+    ) -> Result<Option<Holder>> {
         // As for one column: sampled again while a round meets a version
         // replaced after the snapshot (see `Supersessions`).
         let mut supersessions = Supersessions::default();
@@ -5324,7 +5338,7 @@ impl<S: StorageIO> Table<S> {
         predicate: Option<&crate::core::rql::expr::Cond>,
         excluding: Option<&mut Excluding<'_>>,
         supersessions: &mut Supersessions,
-    ) -> Result<Option<(u64, bool)>> {
+    ) -> Result<Option<Holder>> {
         let d = self.data()?;
         use crate::core::filter::sarg::{MaskExpr, SargPredicate, SargProgram};
         use crate::core::filter::zonemap::SargOp;
@@ -5562,7 +5576,7 @@ impl<S: StorageIO> Table<S> {
                 excluding.existing =
                     (0..compared_ids.len()).map(|at| compared(at).unwrap_or_default().to_vec()).collect();
             }
-            return Ok(Some((pointer.row_id(), in_flight)));
+            return Ok(Some(Holder { row: pointer.row_id(), in_flight, unseen: visibility.hides(pointer.xmin, pointer.xmax) }));
         }
 
         Ok(None)
@@ -5893,7 +5907,7 @@ impl<S: StorageIO> Table<S> {
         stale: Option<&std::collections::HashSet<u64>>,
         visibility: &Visibility,
         written_by: TxId,
-    ) -> Result<Option<(u64, bool)>> {
+    ) -> Result<Option<Holder>> {
         let mut supersessions = Supersessions::default();
         for _ in 0..Supersessions::MAX_ROUNDS {
             let found = self
@@ -5925,7 +5939,7 @@ impl<S: StorageIO> Table<S> {
         // database with no transaction manager wants.
         written_by: TxId,
         supersessions: &mut Supersessions,
-    ) -> Result<Option<(u64, bool)>> {
+    ) -> Result<Option<Holder>> {
         let d = self.data()?;
         use crate::core::filter::sarg::{MaskExpr, SargPredicate, SargProgram};
         use crate::core::filter::zonemap::SargOp;
@@ -6141,7 +6155,7 @@ impl<S: StorageIO> Table<S> {
                     }
                     continue;
                 };
-                return Ok(Some((pointer.row_id(), in_flight)));
+                return Ok(Some(Holder { row: pointer.row_id(), in_flight, unseen: visibility.hides(pointer.xmin, pointer.xmax) }));
             }
         }
 

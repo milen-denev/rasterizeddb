@@ -33,8 +33,9 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 #[path = "trigger_whole.rs"]
 mod trigger_whole;
 pub(super) use trigger_whole::{
-    alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
-    parts_write_a_parent, rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
+    alone as with_alone, as_it_goes, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
+    open_returning_mark, parts_write_a_parent, returning_as_of, returns_as_of, rows_left_out, run_with_clause, run_with_views, with_before,
+    writes_inside, written_with, AsItGoes, OverWrites,
 };
 #[path = "moved_rows.rs"]
 mod moved_rows;
@@ -452,26 +453,52 @@ fn charge_rows(old: Option<&Values>, new: Option<&Values>) -> Result<(), Failure
 /// ([`HeldWire`]).
 struct Tuples {
     ready: std::vec::IntoIter<Values>,
+    /// Those of `VALUES` to be worked out when it is their turn: a function
+    /// they call sees the rows written before.
+    later: std::collections::VecDeque<UnreadTuple>,
     /// A query's rows, or a `COPY`'s.
     held: Option<HeldWire>,
     /// The columns the values of `held` are for.
     columns: Vec<String>,
 }
 
+/// A tuple as the query that gives it, and the columns its values are for: no
+/// name for one that is the table's to fill.
+struct UnreadTuple {
+    select: String,
+    columns: Vec<String>,
+}
+
 impl Tuples {
     fn ready(rows: Vec<Values>) -> Self {
-        Self { ready: rows.into_iter(), held: None, columns: Vec::new() }
+        Self { ready: rows.into_iter(), later: Default::default(), held: None, columns: Vec::new() }
     }
 
     fn of_held(held: HeldWire, mut columns: Vec<String>) -> Self {
         // Fewer values than columns: the first ones are given.
         columns.truncate(held.width().unwrap_or(0));
-        Self { ready: Vec::new().into_iter(), held: Some(held), columns }
+        Self { ready: Vec::new().into_iter(), later: Default::default(), held: Some(held), columns }
     }
 
     /// How many rows are to come.
     fn left(&self) -> usize {
-        self.ready.len() + self.held.as_ref().map_or(0, HeldWire::left)
+        self.ready.len() + self.later.len() + self.held.as_ref().map_or(0, HeldWire::left)
+    }
+
+    /// Works out the next row, where that is left until its turn.
+    async fn read_next(&mut self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
+        if self.ready.len() > 0 {
+            return Ok(Ok(()));
+        }
+        let Some(tuple) = self.later.pop_front() else { return Ok(Ok(())) };
+        let rows = match fresh(Box::pin(query_resolved(database, state, &tuple.select))).await? {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        let row = rows.rows.into_iter().next().unwrap_or_default();
+        let row: Values = tuple.columns.into_iter().zip(row).filter(|(c, _)| !c.is_empty()).collect();
+        self.ready = vec![row].into_iter();
+        Ok(Ok(()))
     }
 
     fn next(&mut self) -> Result<Option<Values>, Failure> {
@@ -3581,10 +3608,14 @@ where
         }
     }
     let mut out = HeldWire::new(database);
-    let now = trigger_whole::returns_as_of_now(database, state, stmt).await;
-    let opened = if now { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
+    let goes = std::mem::take(&mut state.as_it_goes);
+    let now = goes.returning;
+    let before = trigger_whole::returns_as_of().filter(|_| !now);
+    let opened =
+        if now || before.is_some() { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
     let (mark, began) = opened.unzip();
-    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, now);
+    let began = before.or(began);
+    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, goes);
     // What its triggers raise is sent with the reply, and not lost with a
     // statement run in between (`notice::hold`).
     let notices = crate::core::notice::hold();
@@ -4083,7 +4114,9 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under), copied)).await? {
+            let read_under = began.clone().or(read_under);
+            let one_by_one = fired.values_one_by_one();
+            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, read_under, copied, one_by_one)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -4320,6 +4353,9 @@ async fn fire_write(
         let next = match work.pop_front() {
             Some(next) => next,
             None => {
+                if let Err(e) = Box::pin(proposed.read_next(database, state)).await? {
+                    return Ok(Err(e));
+                }
                 let tuple = match proposed.next() {
                     Ok(Some(tuple)) => tuple,
                     Ok(None) => break,
@@ -6221,7 +6257,8 @@ fn project(
 /// the statement's `with` clause. A value for a column the table fills by
 /// itself is refused or dropped here, as `OVERRIDING` says: the row is
 /// written with that column's own value, which nothing could tell apart.
-/// `copied`: the rows are there already, those of a `COPY`.
+/// `copied`: the rows are there already, those of a `COPY`. `one_by_one`: see
+/// [`tuples_of_insert`].
 #[allow(clippy::too_many_arguments)]
 async fn insert_rows(
     database: &Arc<Database>,
@@ -6232,6 +6269,7 @@ async fn insert_rows(
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
     copied: Option<Tuples>,
+    one_by_one: bool,
 ) -> io::Result<Result<Tuples, Failure>> {
     use crate::core::rql::column_default::identity_of;
     use crate::core::rql::lexer_ir::Overriding;
@@ -6241,7 +6279,7 @@ async fn insert_rows(
     };
     let mut rows = match copied {
         Some(rows) => rows,
-        None => match tuples_of_insert(database, state, &head, fields, with, read_under, false).await? {
+        None => match tuples_of_insert(database, state, &head, fields, with, read_under, false, one_by_one).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(e)),
         },
@@ -6265,7 +6303,15 @@ async fn insert_rows(
         }
     }
     rows.ready = ready.into_iter();
-    // A query's rows all have the same columns; one dropped has no name.
+    // One dropped has no name.
+    for column in rows.later.iter_mut().flat_map(|tuple| &mut tuple.columns).filter(|c| !c.is_empty()) {
+        if own(column.as_str()) {
+            column.clear();
+        } else if let Some(e) = refused(column.as_str()) {
+            return Ok(Err(e));
+        }
+    }
+    // A query's rows all have the same columns.
     if rows.left() > 0 {
         for column in &mut rows.columns {
             if own(column.as_str()) {
@@ -6279,7 +6325,9 @@ async fn insert_rows(
 }
 
 /// [`insert_rows`] as the statement wrote them. `as_caller`: the text is the
-/// client's still ([`read_fresh_as_caller`]).
+/// client's still ([`read_fresh_as_caller`]). `one_by_one`: those of `VALUES`
+/// are left until each one's turn ([`Tuples::read_next`]).
+#[allow(clippy::too_many_arguments)]
 async fn tuples_of_insert(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -6288,6 +6336,7 @@ async fn tuples_of_insert(
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
     as_caller: bool,
+    one_by_one: bool,
 ) -> io::Result<Result<Tuples, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -6362,6 +6411,14 @@ async fn tuples_of_insert(
                 })
                 .collect();
             selects.push(format!("{with}SELECT {}", items.join(", ")));
+        }
+        if one_by_one {
+            let unread = |(select, defaulted): (String, Vec<bool>)| UnreadTuple {
+                select,
+                columns: columns.iter().zip(defaulted).map(|(c, d)| if d { String::new() } else { c.clone() }).collect(),
+            };
+            let later = selects.into_iter().zip(defaults).map(unread).collect();
+            return Ok(Ok(Tuples { later, ..Tuples::ready(Vec::new()) }));
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
@@ -6440,7 +6497,7 @@ impl Copied {
             Ok((insert, _)) => insert,
             Err(e) => return Ok(Err(("42601".into(), e))),
         };
-        let mut tuples = match Box::pin(tuples_of_insert(database, state, &insert, &fields, "", None, false)).await? {
+        let mut tuples = match Box::pin(tuples_of_insert(database, state, &insert, &fields, "", None, false, false)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };
