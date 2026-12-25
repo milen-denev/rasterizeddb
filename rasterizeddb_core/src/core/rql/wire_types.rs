@@ -613,8 +613,8 @@ fn concatenates(a: i32, b: i32) -> bool {
         }
 }
 
-/// Whether PostgreSQL makes a `to` of a `from` by itself. Both are of one
-/// category.
+/// Whether PostgreSQL makes a `to` of a `from` by itself. The elements of two
+/// arrays may be of two categories, and never do.
 fn becomes(from: i32, to: i32) -> bool {
     const NUMBERS: &[i32] = &[INT2, INT4, INT8, NUMERIC, 700, 701];
     const TIMES: &[i32] = &[1082, 1114, 1184];
@@ -622,7 +622,9 @@ fn becomes(from: i32, to: i32) -> bool {
         (Some(from), Some(to)) => Some(from <= to),
         _ => None,
     };
-    from == to || widens(NUMBERS).or_else(|| widens(TIMES)).unwrap_or(!matches!(category(from), Some('E' | 'U' | 'B')))
+    from == to
+        || (category(from) == category(to)
+            && widens(NUMBERS).or_else(|| widens(TIMES)).unwrap_or(!matches!(category(from), Some('E' | 'U' | 'B'))))
 }
 
 /// What PostgreSQL refuses values of `types` for in one column or result of
@@ -740,7 +742,26 @@ pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Opt
     }
     let spaced = crate::core::sql_scan::spaced_identifiers(sql);
     ENUMS.with_borrow_mut(Vec::clear);
-    enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| relation(database, real(name).as_deref().unwrap_or(name)))
+    enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| as_declared(database, real(name).as_deref().unwrap_or(name)))
+}
+
+/// [`relation`], where an array of `varchar(5)` or `character(3)`, which is
+/// described as one of text, is named as it was declared.
+fn as_declared(database: &Database, name: &str) -> Option<Columns> {
+    let mut columns = relation(database, name)?;
+    if let Some(relation) = database.relation(name) {
+        for field in relation.schema().fields.iter().filter(|f| !f.is_deleted) {
+            let element = match super::type_modifier::text_array_name(field.text_typmod()) {
+                Some("character[]") => BPCHAR,
+                Some(_) => VARCHAR,
+                None => continue,
+            };
+            if let Some((_, ty)) = columns.iter_mut().find(|(column, _)| column.eq_ignore_ascii_case(&field.name)) {
+                *ty = typed(element, -1).map(|ty| ty | ARRAY);
+            }
+        }
+    }
+    Some(columns)
 }
 
 /// The cheap test before [`refusal`]: a word that makes such a value, or the
@@ -967,7 +988,8 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (oid, "BIGINT") if u32::try_from(oid).is_ok_and(|oid| super::type_modifier::reg_name(oid).is_some()) => {
             super::type_modifier::reg_name(oid as u32)?.to_ascii_uppercase()
         }
-        (NAME, "TEXT") => "NAME".to_string(),
+        // (A cast to `name` is one to a `varchar(63)` here.)
+        (NAME, own) if own == "TEXT" || own.starts_with("VARCHAR") => "NAME".to_string(),
         (CHAR, "TEXT") => "\"char\"".to_string(),
         (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {
             format!("NUMERIC({},{})", length >> 16, length & 0xFFFF)
