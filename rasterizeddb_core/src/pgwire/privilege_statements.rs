@@ -2533,25 +2533,26 @@ async fn index_refusal(
     names: Vec<String>,
     tx: Option<TxId>,
 ) -> Option<(&'static str, String)> {
+    use crate::core::database::block_ddl::ASIDE_PREFIX;
     for name in names {
-        // Of two whose names differ by case alone, the one of this name.
-        let (mut exact, mut others): (Vec<String>, bool) = (Vec::new(), false);
+        // Every table with an index a `DROP INDEX` of the name may take: it
+        // finds one whatever the case, and two tables may each have one (over
+        // a path of a document).
+        let mut tables: Vec<String> = Vec::new();
         database.each_schema(|table, schema| {
             let secondary = schema.secondary_indexes.iter().filter(|i| !i.is_deleted).map(|i| &i.name);
             let paths = schema.path_indexes.iter().filter(|i| !i.is_deleted).map(|i| &i.name);
-            let keys = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| &k.name);
-            for index in secondary.chain(paths).chain(keys).filter(|index| index.eq_ignore_ascii_case(&name)) {
-                if *index == name { exact.push(table.to_string()) } else { others = true }
+            let keys = schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_index()).map(|k| &k.name);
+            if !table.starts_with(ASIDE_PREFIX) && secondary.chain(paths).chain(keys).any(|index| index.eq_ignore_ascii_case(&name)) {
+                tables.push(table.to_string());
             }
         });
-        let tables = if others && !exact.is_empty() {
-            exact
-        } else {
-            match table_of_index(database, &name, tx).await {
-                Ok(table) => table.into_iter().collect(),
-                Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
-            }
-        };
+        match table_of_index(database, &name, tx).await {
+            // (Not one a block has dropped, beside those that are there.)
+            Ok(Some(table)) if tables.is_empty() || !table.starts_with(ASIDE_PREFIX) => tables.push(table),
+            Ok(_) => {}
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
+        }
         if tables.iter().any(|table| !privileges::owns(rows, me, table)) {
             return Some(("42501", format!("must be owner of index {name}")));
         }

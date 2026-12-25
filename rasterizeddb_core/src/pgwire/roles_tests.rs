@@ -1102,8 +1102,19 @@ async fn a_comment_asks_the_role_of_the_statement() {
             }
             let refused = super::feature_round_tests::q(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
             assert!(refused.is_err_and(|e| e.contains("42501")));
-            super::feature_round_tests::ok(&db, &mut s, "RESET ROLE").await;
-            super::feature_round_tests::ok(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
+            let refused = super::feature_round_tests::q(&db, &mut s, "COMMENT ON COLUMN cr_t.id IS 'x'").await;
+            assert!(refused.is_err_and(|e| e.contains("42501")));
+            // The owner may, who is no superuser.
+            for sql in [
+                "RESET ROLE",
+                "COMMENT ON TABLE cr_t IS 'x'",
+                "ALTER TABLE cr_t OWNER TO cr_a",
+                "SET ROLE cr_a",
+                "COMMENT ON TABLE cr_t IS 'y'",
+                "COMMENT ON COLUMN cr_t.id IS 'y'",
+            ] {
+                super::feature_round_tests::ok(&db, &mut s, sql).await;
+            }
         }))
         .await;
 }
@@ -1295,6 +1306,41 @@ async fn an_index_is_its_tables_owners_to_change() {
     ] {
         ok(&db, &mut s, sql).await;
     }
+}
+
+/// Two tables may each have an index of one name over a path: it is dropped
+/// by a role that owns both. Mutation: asked of the first table alone, the
+/// answer went by which was found first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_name_of_two_tables_is_asked_of_both() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    for (role, table) in [("alice", "ta"), ("bob", "tb")] {
+        act_as(&mut s, Some(role));
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v INT, doc JSONB)")).await;
+        ok(&db, &mut s, &format!("CREATE INDEX same ON {table} ((doc->>'a'))")).await;
+    }
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE INDEX plain ON ta (v)").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE INDEX plain ON tb ((doc->>'b'))").await;
+    for role in ["alice", "bob"] {
+        act_as(&mut s, Some(role));
+        for index in ["same", "plain"] {
+            let e = refused(&db, &mut s, &format!("DROP INDEX {index}")).await;
+            assert!(e.contains("42501") && e.contains(&format!("must be owner of index {index}")), "{role}: {index}: {e}");
+        }
+    }
+    let held = |table: &str| {
+        let view = db.schema_view(table).unwrap();
+        let schema = view.schema();
+        let secondary = schema.secondary_indexes.iter().filter(|i| !i.is_deleted).map(|i| i.name.as_str());
+        let paths = schema.path_indexes.iter().filter(|i| !i.is_deleted).map(|i| i.name.as_str());
+        secondary.chain(paths).filter(|name| ["same", "plain"].contains(name)).count()
+    };
+    assert_eq!((held("ta"), held("tb")), (2, 2));
 }
 
 /// A sequence is changed and dropped by its owner, who keeps it under
@@ -1517,7 +1563,10 @@ async fn a_write_is_asked_for_however_it_is_spelled() {
         ] {
             act_as(&mut s, Some(role));
             let e = refused(&db, &mut s, sql).await;
-            assert!(e.contains("42501") || e.contains("42601"), "{role}: {sql}: {e}");
+            // A word that is no verb is a syntax error; under EXPLAIN it has
+            // the executor's own code.
+            let no_verb = e.contains("0A000") && e.contains("syntax error or unsupported query");
+            assert!(e.contains("42501") || e.contains("42601") || no_verb, "{role}: {sql}: {e}");
             act_as(&mut s, None);
             let kept = first_cell(&db, &mut s, "SELECT count(*) || ':' || sum(v) FROM sec").await;
             assert_eq!(kept.as_deref(), Some("2:30"), "{role}: {sql}");
@@ -1585,7 +1634,6 @@ async fn an_object_is_changed_by_its_owner_alone() {
         "CREATE INDEX\"i\" ON sec (v)",
         "ALTER SEQUENCE sec_seq RESTART WITH 1",
         "DROP SEQUENCE sec_seq CASCADE",
-        "LOCK TABLE sec IN ACCESS EXCLUSIVE MODE",
         "VACUUM sec",
         "VACUUM FULL sec",
         "VACUUM FULL",
@@ -1637,8 +1685,16 @@ async fn a_write_asks_for_what_it_reads() {
     }
     act_as(&mut s, Some("adds_r"));
     ok(&db, &mut s, "INSERT INTO sec VALUES (3, 30)").await;
-    let e = refused(&db, &mut s, "INSERT INTO sec (id, v) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = 0").await;
-    assert!(e.contains("42501"), "{e}");
+    // The row it gives back and the key it names are reads.
+    for sql in [
+        "INSERT INTO sec (id, v) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = 0",
+        "INSERT INTO sec (id, v) VALUES (4, 0) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO sec (id, v) VALUES (4, 0) RETURNING id",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "INSERT INTO sec (id, v) VALUES (4, 0) ON CONFLICT DO NOTHING").await;
     act_as(&mut s, Some("blind_r"));
     for sql in [
         "UPDATE sec SET v = v RETURNING *",
@@ -1669,6 +1725,40 @@ async fn a_write_asks_for_what_it_reads() {
     ok(&db, &mut s, "CREATE TEMP TABLE x AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
     let e = refused(&db, &mut s, "CREATE TABLE y AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
     assert!(e.contains("42501"), "{e}");
+}
+
+/// A LOCK asks for a right that fits its mode: SELECT for the weakest, INSERT
+/// for those an INSERT takes, and one to change the table for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_asks_for_a_right_that_fits_its_mode() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["none_r", "reads_r", "adds_r", "sets_r", "keeps_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "GRANT SELECT ON sec TO reads_r",
+        "GRANT INSERT ON sec TO adds_r",
+        "GRANT UPDATE ON sec TO sets_r",
+        "GRANT MAINTAIN ON sec TO keeps_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    const MODES: [&str; 5] = ["ACCESS SHARE", "ROW SHARE", "ROW EXCLUSIVE", "SHARE", "ACCESS EXCLUSIVE"];
+    // How many of the modes, from the weakest on, each role may take.
+    for (role, may) in [("none_r", 0), ("reads_r", 1), ("adds_r", 3), ("sets_r", 5), ("keeps_r", 5)] {
+        act_as(&mut s, Some(role));
+        for (n, mode) in MODES.iter().enumerate() {
+            let sql = format!("LOCK TABLE sec IN {mode} MODE");
+            ok(&db, &mut s, "BEGIN").await;
+            if n < may {
+                ok(&db, &mut s, &sql).await;
+            } else {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42501") && e.contains("permission denied for table sec"), "{role}: {sql}: {e}");
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
 }
 
 /// A VACUUM of a table is its owner's, or a role's that may MAINTAIN it; one
