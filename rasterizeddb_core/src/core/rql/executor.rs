@@ -39370,7 +39370,7 @@ async fn execute_with_need_inner(
                                 // were deleted from them.
                                 #[cfg(feature = "columnar")]
                                 if table.schema.special.is_column_only() {
-                                    match Box::pin(crate::core::columnar::store::rewrite::make_whole(&*table)).await {
+                                    match Box::pin(crate::core::columnar::store::rewrite::make_whole(&*table, permit)).await {
                                         Ok(left) if left.rows == 0 && left.closed => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",

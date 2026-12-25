@@ -7138,7 +7138,7 @@ fn dirs_reached(io: &DbStorageProvider, pool: &StoragePool) -> Vec<String> {
 #[cfg(feature = "s3_backup")]
 async fn deletion_permit(
     logs: &[StdArc<crate::core::wal::Wal>],
-) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+) -> Option<crate::core::backup::SharedGate> {
     if logs.is_empty() {
         return None;
     }
@@ -7195,7 +7195,7 @@ async fn deletion_permit(_logs: &[StdArc<crate::core::wal::Wal>]) -> Option<()> 
 async fn relocation_permit(
     file_backed: bool,
     table: &str,
-) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+) -> Option<crate::core::backup::SharedGate> {
     if !file_backed {
         return None;
     }
