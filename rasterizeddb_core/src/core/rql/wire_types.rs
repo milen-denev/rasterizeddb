@@ -792,12 +792,7 @@ pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Opt
     ENUMS.with_borrow_mut(Vec::clear);
     COLLATED.set(super::lock_set::relation_references(sql).iter().any(|r| {
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
-        relation.is_some_and(|relation| {
-            let schema = relation.schema();
-            let named = names_a_collated_column(&schema.fields, sql);
-            drop(schema);
-            named
-        })
+        relation.is_some_and(|relation| names_a_collated_column(&relation.schema().fields, sql))
     }));
     let refused = enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| as_declared(database, real(name).as_deref().unwrap_or(name)));
     COLLATED.set(false);
