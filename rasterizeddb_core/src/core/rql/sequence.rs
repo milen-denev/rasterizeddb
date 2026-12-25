@@ -669,6 +669,11 @@ pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
     let Some(was) = explicit(database, name) else {
         return;
     };
+    // (A temporary one has no row to reserve in: all of it stays covered.)
+    let reserved = match crate::core::rql::sequence_catalog::is_temporary(database, &crate::core::sql_scan::stored_identifier(name)) {
+        true => was.reserved.load(Ordering::SeqCst),
+        false => was.start.saturating_sub(was.increment),
+    };
     let again = ExplicitSequence {
         data_type: was.data_type.clone(),
         increment: was.increment,
@@ -679,7 +684,7 @@ pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
         cycle: was.cycle,
         last: AtomicI64::new(was.start),
         called: std::sync::atomic::AtomicBool::new(false),
-        reserved: AtomicI64::new(was.start.saturating_sub(was.increment)),
+        reserved: AtomicI64::new(reserved),
         log_cnt: AtomicI64::new(0),
         placed: true.into(),
     };
