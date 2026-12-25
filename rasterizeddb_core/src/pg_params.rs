@@ -730,6 +730,10 @@ impl Places {
             // A boolean is written as a number there.
             Place::Other if !number || ty == "boolean" => called || (arithmetic && !number),
             Place::Other => match ty {
+                // (One that is written as its type says needs no cast, which
+                // would take the condition from the scan's own arithmetic.)
+                "numeric" if literal.contains('.') => false,
+                "bigint" if literal.parse::<i64>().is_ok_and(|n| i32::try_from(n).is_err()) => false,
                 "bigint" | "numeric" => (arithmetic || (called && within_arithmetic(before, after))) && !added_to_its_column(before, after),
                 // (A NULL's type is read by arithmetic alone.)
                 "real" | "float8" => arithmetic || (called && (literal != "NULL" || within_arithmetic(before, after))),
@@ -1629,10 +1633,17 @@ pub fn param_to_literal(p: &BoundParam) -> Result<String, String> {
 /// [`param_to_literal`], appended to `out` — the form `inline_params` uses, so
 /// the common text and string parameters are quoted straight into the
 /// statement rather than into a `String` of their own first.
-/// One bound value as `inline_params` writes it into the statement text.
+/// One bound value as `inline_params` writes it into the statement text where
+/// a column gives the type: what a learned statement is run with. A MySQL or
+/// SQL Server client's float is the bare number there.
 pub fn param_literal(p: &BoundParam) -> Result<String, String> {
     let mut out = String::new();
     push_param_literal(&mut out, p)?;
+    if crate::core::statement_clock::front_end()
+        && let Some(number) = float_as_its_number(&out)
+    {
+        return Ok(number.to_string());
+    }
     Ok(out)
 }
 
@@ -2751,6 +2762,9 @@ mod tests {
             ("SELECT a FROM t WHERE b = coalesce($1, 0)", OID_INT8, "5", "SELECT a FROM t WHERE b = coalesce(5, 0)"),
             ("SELECT a FROM t LIMIT 9 OFFSET ($1 - 1) * 9", OID_INT8, "5", "SELECT a FROM t LIMIT 9 OFFSET (5 - 1) * 9"),
             ("SELECT a FROM t WHERE b = $1 + 1", OID_INT4, "5", "SELECT a FROM t WHERE b = 5 + 1"),
+            // Its digits say the type.
+            ("SELECT a FROM t WHERE p * $1 > 100", OID_NUMERIC, "1.1", "SELECT a FROM t WHERE p * 1.1 > 100"),
+            ("SELECT a FROM t WHERE a * $1 > 1", OID_INT8, "3000000000", "SELECT a FROM t WHERE a * 3000000000 > 1"),
             // A float has its type everywhere.
             ("UPDATE t SET f = $1 / 2", OID_FLOAT8, "5", "UPDATE t SET f = '5'::float8 / 2"),
             ("SELECT a FROM t WHERE f = $1", OID_FLOAT8, "5", "SELECT a FROM t WHERE f = '5'::float8"),
@@ -2774,6 +2788,23 @@ mod tests {
         }
         let long = format!("'1{}'::float8", "0".repeat(300));
         assert_eq!(float_as_its_number(&long), None);
+    }
+
+    /// A learned statement is run with the literals its text has: a float's
+    /// was the typed one, which no template takes.
+    #[test]
+    fn a_front_ends_float_is_learned_as_its_text_has_it() {
+        use crate::core::statement_clock::{on_thread, StatementClock};
+        let clock = StatementClock { front_end: true, ..Default::default() };
+        on_thread(Some(clock), || {
+            for v in ["5", "2.5"] {
+                let p = text(OID_FLOAT8, v);
+                assert_eq!(param_literal(&p).unwrap(), v);
+                assert_eq!(inline_params("SELECT a FROM t WHERE f = $1", &[p]).unwrap(), format!("SELECT a FROM t WHERE f = {v}"));
+            }
+            assert!(crate::core::rql::prepared::literal_class(&param_literal(&text(OID_FLOAT8, "5")).unwrap()).is_some());
+        });
+        assert_eq!(param_literal(&text(OID_FLOAT8, "5")).unwrap(), "'5'::float8");
     }
 
     #[test]
