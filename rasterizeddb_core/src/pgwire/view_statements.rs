@@ -107,6 +107,14 @@ pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut Sessi
     ran
 }
 
+/// Has the next statement read `sql`, a query with its views written out or
+/// one a view is stored by, for tables by their own names, where a temporary
+/// table of this session has the name of one of them. (Only there: the body of
+/// a function it calls may read a temporary table.) For the caller to end.
+fn resolve_names(state: &mut SessionState, sql: &str) {
+    state.names_resolved = temp_tables::rewrite(&state.temp_tables, sql).is_some();
+}
+
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
 /// block's own DDL is (`execute_recorded`): a `DROP TABLE` deferred to the
 /// block's commit, and any other kept aside by `block_ddl_prepare`, so a
@@ -404,7 +412,9 @@ where
             if kind != ViewKind::View || Box::pin(privilege_statements::check(database, state, &query)).await.is_none() {
                 state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
             }
+            resolve_names(state, &probe);
             let probed = run_for_view_described(database, state, &probe).await;
+            state.names_resolved = false;
             state.asked_rights = None;
             match probed? {
                 Ok(columns) if !columns.is_empty() => columns,
@@ -516,8 +526,11 @@ where
         // keeps, for everyone who may read it. It was asked for above, before
         // its views were written out.
         state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+        // (The client's own names were read before this.)
+        resolve_names(state, &ctas);
         let ran = run_ddl_as_caller(database, state, &ctas).await;
-        // (One that did not come to run has not taken it.)
+        // (One that did not come to run has not taken them.)
+        state.names_resolved = false;
         state.asked_rights = None;
         match ran? {
             Ok(tag) => tag,
@@ -628,7 +641,7 @@ where
         }
         if view.kind == ViewKind::Materialized {
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
@@ -744,7 +757,9 @@ where
         if n > 0 {
             state.asked_rights = asked.take();
         }
+        resolve_names(state, sql);
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
         state.asked_rights = None;
         if !matches!(ran, Ok(Ok(_))) {
             break;
@@ -812,7 +827,7 @@ where
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
             return report_run_failure(state, stream, &e).await;
         }
     }

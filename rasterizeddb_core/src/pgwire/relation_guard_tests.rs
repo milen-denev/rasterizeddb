@@ -1539,6 +1539,49 @@ async fn a_select_into_inside_another_statement_is_a_create_table_as() {
     refused(&db, &mut s, "SELECT * FROM no").await;
 }
 
+/// A materialized view holds the rows of the tables under its query, for
+/// everyone who reads it, and not those of a temporary table that has the
+/// name of one of them in the session that makes or refreshes it. Nor is that
+/// one renamed or dropped with the view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_keeps_no_rows_of_a_temporary_table_beside() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON base TO worker").await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW direct AS SELECT id, a FROM base").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE base AS SELECT 99 AS id, 98 AS a").await;
+    for (n, query) in ["SELECT * FROM bv", "SELECT v.id, v.a FROM bv v", "WITH q AS (SELECT * FROM bv) SELECT * FROM q"].iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW t{n} AS {query}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM t{n} WHERE id < 3")).await, 2, "{query}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM t{n}")).await, 2, "{query}");
+    }
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW tb AS SELECT * FROM bv").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM tb WHERE id < 3").await, 2);
+    for name in ["direct", "t0"] {
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name} WHERE id < 3")).await, 2, "{name}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2, "{name}");
+    }
+    // A temporary table of the view's own name.
+    for name in ["t0", "t1", "tb"] {
+        ok(&db, &mut s, &format!("CREATE TEMP TABLE {name} (z INT)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name} VALUES (7)")).await;
+    }
+    ok(&db, &mut s, "ALTER MATERIALIZED VIEW t0 RENAME TO t0_new").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW t1").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW tb").await;
+    ok(&db, &mut s, "COMMIT").await;
+    for name in ["t0", "t1", "tb"] {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT z FROM {name}")).await, 1, "{name}");
+        assert!(!db.has_table(name), "{name}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id, a FROM t0_new").await, 2);
+}
+
 /// A materialized view is made and refreshed by a role that reads through a
 /// view or by some of the columns, and a view is made of one. What its views
 /// read is lent to that query, and to nothing the role runs next.
