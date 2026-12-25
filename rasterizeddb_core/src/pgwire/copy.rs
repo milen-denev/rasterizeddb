@@ -1160,7 +1160,10 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     state.names_resolved = true;
+    // (Asked for with the statement it is of, when that was asked ahead.)
+    state.asked_rights = state.rights.as_ref().filter(|rights| client_text && rights.is_asked()).map(|rights| rights.asked());
     let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.asked_rights = None;
     state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;

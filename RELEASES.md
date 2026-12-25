@@ -69,7 +69,7 @@ This release keeps the databases of different customers on one server further ap
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
 - **A function named by a word that is syntax before a parenthesis** (`in`, `any`, `values`, `table`) **is called with its name in quotes**, as in PostgreSQL: `"in"(1)`.
-- **A function that a job of the server calls runs as its owner**: one in the query of a continuous materialized view, when the job brings the view up to date. It reads and writes what its owner may.
+- **A continuous materialized view is brought up to date with the rights of its owner**, asked at each refresh, for the functions its query calls too. Where the owner may no longer read what the query does, the refresh fails (42501, in `pg_rdb_analytics_jobs`) and the view keeps the rows it has. The `DEFAULT`s and `CHECK`s of a partition that an analytics table makes for a new row are held to the table's owner in the same way.
 - **`DISCARD ALL` is refused in a `SECURITY DEFINER` body** (25001).
 - **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
 - **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.

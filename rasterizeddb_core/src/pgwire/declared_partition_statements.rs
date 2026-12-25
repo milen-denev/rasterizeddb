@@ -212,6 +212,22 @@ async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str
     Ok(ran?.map_err(engine))
 }
 
+/// Runs `sql`, a part of the parent's own DDL, for a new partition: a
+/// client's text, also where the analytics job makes the partition. What its
+/// expressions read, and the functions they call, is asked of the table's
+/// owner then: a function may have been replaced since the parent was made.
+async fn run_recipe(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<(), Failure>> {
+    if state.engines_job
+        && let Some((code, message)) = Box::pin(privilege_statements::declaration_refusal(database, state, true, sql)).await
+    {
+        return Ok(Err(refuse(code, message)));
+    }
+    let was = std::mem::replace(&mut state.system_catalog, false);
+    let ran = run_plain(database, state, sql, true).await;
+    state.system_catalog = was;
+    Ok(ran?.map(|_| ()))
+}
+
 // ---------------------------------------------------------------------------
 // Key values
 // ---------------------------------------------------------------------------
@@ -620,7 +636,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if changes_owner(statement) {
                     continue;
                 }
-                step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
+                step!(run_recipe(database, state, &dp::retarget(statement, &loaded.parent.name, &name)).await?);
             }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.

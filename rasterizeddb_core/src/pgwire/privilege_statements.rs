@@ -1251,7 +1251,7 @@ pub(super) async fn check_parts(
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    if state.principal.may_administer() || state.view_internal {
+    if state.principal.may_administer() || state.view_internal || state.system_catalog {
         return None;
     }
     if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
@@ -3685,6 +3685,53 @@ fn body_refusal<'a>(
         }
         called_refusal(database, rows, tx, &text, reader, lenders, walk).await
     })
+}
+
+/// The refusal of what the functions `query` calls read, for a background job
+/// that runs it as a superuser: each body by the rights of its function's
+/// owner, who may have replaced it since. A superuser's may read anything, and
+/// so may one with no owner on record; what those call is asked in turn.
+pub(super) async fn bodies_of_owners_refusal(database: &Arc<Database>, tx: Option<TxId>, query: &str) -> Option<Refusal> {
+    use crate::core::rql::functions;
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let answered = Answered::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut texts = vec![query.to_string()];
+    while let Some(text) = texts.pop() {
+        let text = crate::core::rql::lexer_s1::strip_sql_comments(&text);
+        if !functions::may_call_a_routine(database, &text).await {
+            continue;
+        }
+        for (name, args) in functions::called_with(database, &text) {
+            let routines = match functions::load(database, Some(&name), tx).await {
+                Ok(routines) => routines,
+                Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+            };
+            let Some(routine) = functions::called_one(&routines, args) else { continue };
+            let key = crate::core::rql::routine_rights::key_for(&rows, routine);
+            if !seen.insert((key.clone(), args)) {
+                continue;
+            }
+            let Some(body) = functions::query_put_in(routine) else { continue };
+            let owner = privileges::owner_of(&rows, &key);
+            let standing = match owner {
+                Some(owner) => role_on_record(database, owner, tx).await,
+                None => None,
+            };
+            if standing != Some(false) {
+                texts.push(body);
+                continue;
+            }
+            let refusal = body_refusal(database, &rows, tx, &name, &body, owner, None, Walk::new(&answered)).await;
+            if refusal.is_some() {
+                return refusal;
+            }
+        }
+    }
+    None
 }
 
 /// The refusal of the query `text` by the rights of `me`, no superuser.

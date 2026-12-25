@@ -298,7 +298,13 @@ pub(super) async fn enter_definer(
 /// Whether the session runs a routine that is not `SECURITY DEFINER` as its
 /// owner all the same (see [`enter_definer`]).
 pub(super) fn runs_as_owner(state: &SessionState, database: &Database) -> bool {
-    held_superuser(state, database) || (state.engines_job && state.system_catalog && state.principal.superuser)
+    held_superuser(state, database) || (state.engines_job && engines_own(state))
+}
+
+/// Whether the session is the engine's own superuser, in no routine's body: a
+/// background job's too while it reads for a view it keeps.
+fn engines_own(state: &SessionState) -> bool {
+    state.principal.superuser && (state.system_catalog || state.fills.is_some())
 }
 
 /// Whether the session is a superuser's that a tenancy policy holds to its
@@ -328,7 +334,7 @@ async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: 
     // A session of the engine's own is a superuser under whatever name it
     // bears (`analytics::Own`): that role is asked about all the same.
     let same = owner == state.principal.name;
-    if same && !(state.system_catalog && state.principal.superuser) {
+    if same && !engines_own(state) {
         return begin_definer(state);
     }
     let tx = state.current_tx();
@@ -358,6 +364,40 @@ pub(super) fn leave_definer(state: &mut SessionState, before: Option<BeforeDefin
     }
 }
 
+/// Who and what a background job's session was before it read for a view.
+pub(super) struct BeforeOwner {
+    before: BeforeDefiner,
+    around: AroundBody,
+}
+
+/// Makes a background job's session the owner of `view`, whose query it reads
+/// next, with nothing of the engine's own session: the text, and what the
+/// functions it calls read, are a client's. A view with no owner on record, or
+/// one of a name that is no role's (every login is a superuser until the
+/// first role is made), is read as a superuser still. For [`leave_owner`] to
+/// end.
+pub(super) async fn enter_view_owner(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    view: &str,
+) -> Result<BeforeOwner, Refusal> {
+    let tx = state.current_tx();
+    let rows = privileges::load_settled(database, tx)
+        .await
+        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+    let before = match privileges::owner_of(&rows, view) {
+        Some(owner) if crate::auth::lookup_role_in(database, owner, tx).await.is_some() => become_role(database, state, owner).await,
+        _ => begin_definer(state),
+    };
+    Ok(BeforeOwner { before, around: enter_body(state) })
+}
+
+/// Gives the job its session back.
+pub(super) fn leave_owner(state: &mut SessionState, was: BeforeOwner) {
+    leave_body(state, was.around);
+    leave_definer(state, Some(was.before));
+}
+
 /// What the statement around a routine's body had set, kept while it runs.
 pub(super) struct AroundBody {
     client_text: bool,
@@ -367,6 +407,7 @@ pub(super) struct AroundBody {
     policy_reads: std::collections::HashSet<String>,
     system_catalog: bool,
     system_statement: bool,
+    fills: Option<String>,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
@@ -382,6 +423,7 @@ pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
         policy_reads: std::mem::take(&mut state.policy_reads),
         system_catalog: std::mem::replace(&mut state.system_catalog, false),
         system_statement: std::mem::replace(&mut state.system_statement, false),
+        fills: state.fills.take(),
     }
 }
 
@@ -392,4 +434,5 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.policy_reads = around.policy_reads;
     state.system_catalog = around.system_catalog;
     state.system_statement = around.system_statement;
+    state.fills = around.fills;
 }
