@@ -17300,7 +17300,7 @@ where
                 stmt = without_later.as_str();
                 later_calls = Some(later);
             }
-            Box::pin(trigger_exec::as_it_goes(database, state, stmt)).await
+            Box::pin(trigger_exec::as_it_goes(database, state, stmt, false)).await
         }
     };
     // A function's arguments given by name, or left out, in their places.

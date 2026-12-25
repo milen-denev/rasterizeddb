@@ -1186,8 +1186,9 @@ pub(in crate::pgwire) struct AsItGoes {
     pub by_row: bool,
 }
 
-/// [`AsItGoes`] of `stmt`, before any function is put into it.
-pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &SessionState, stmt: &str) -> AsItGoes {
+/// [`AsItGoes`] of `stmt`, before any function is put into it. `part`: it is
+/// one of a `WITH`, beside others that may write.
+pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &SessionState, stmt: &str, part: bool) -> AsItGoes {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
     let mut goes = AsItGoes::default();
     if !["INSERT", "UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt, verb))
@@ -1221,11 +1222,11 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
         goes.values = reads;
         goes.by_row |= reaches;
     }
-    // (The only row of a write sees none before it.)
+    // (The only row of a write sees none before it, but for another part's.)
     let several = crate::core::rql::join::find_keyword(head, "VALUES", 0).is_some_and(|at| {
         let tuples = head[at + "VALUES".len()..].trim_start();
         tuples.starts_with('(')
-            && crate::core::sql_scan::matching_close(tuples, 0).is_some_and(|close| tuples[close + 1..].trim_start().starts_with(','))
+            && (part || crate::core::sql_scan::matching_close(tuples, 0).is_some_and(|close| tuples[close + 1..].trim_start().starts_with(',')))
     });
     if several && crate::core::sql_scan::starts_with_keyword(stmt, "INSERT") && !asks(head) {
         let (reads, reaches) = calls_a_reader(database, state, head, written.as_deref()).await;
@@ -1242,7 +1243,7 @@ pub(in crate::pgwire) async fn parts_as_they_go(database: &Arc<Database>, state:
     let Some((defs, rest)) = written_with(stmt) else { return all };
     for at in 0..=defs.len() {
         let (name, body) = defs.get(at).map_or(("", rest.as_str()), |d| (d.name.as_str(), d.body.as_str()));
-        let goes = as_it_goes(database, state, body).await;
+        let goes = as_it_goes(database, state, body, true).await;
         if goes.returning || goes.values || goes.set {
             all.push((name.to_string(), goes));
         }
