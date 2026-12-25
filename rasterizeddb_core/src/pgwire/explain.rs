@@ -441,8 +441,13 @@ async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statemen
             Ok(rows) => rows,
             Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
         };
-        for name in functions::called_routines(database, text) {
-            if !privileges::may_execute(&rows, reader, &format!("@function:{name}")) {
+        for (name, args) in functions::called_with(database, text) {
+            let routines = match functions::load(database, Some(&name), state.current_tx()).await {
+                Ok(routines) => routines,
+                Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+            };
+            let Some(routine) = functions::called_one(&routines, args) else { continue };
+            if !privileges::may_execute(&rows, reader, &crate::core::rql::routine_rights::key_for(&rows, routine)) {
                 return Some(("42501", format!("permission denied for function {name}")));
             }
         }

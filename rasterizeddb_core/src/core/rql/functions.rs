@@ -168,6 +168,22 @@ fn routine_name(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
+/// A routine as `GRANT`, `REVOKE` and the privilege functions name it, with
+/// its argument types or without: its name, and how many of them there are.
+pub(crate) fn named_with_arguments(text: &str) -> (String, Option<usize>) {
+    let text = text.trim();
+    // (A quoted name may have a `(` in it.)
+    let from = if text.starts_with('"') { crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'"') } else { 0 };
+    match text.get(from..).and_then(|rest| rest.find('(')).map(|at| from + at) {
+        Some(open) => {
+            let end = crate::core::sql_scan::matching_close(text, open).unwrap_or(text.len());
+            let args = crate::core::sql_scan::split_top_level(&text[open + 1..end], b',');
+            (routine_name(&text[..open]), Some(args.into_iter().filter(|a| !a.trim().is_empty()).count()))
+        }
+        None => (routine_name(text), None),
+    }
+}
+
 /// A type as written, normalised for comparison: lowercase, single spaces.
 fn type_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
@@ -874,7 +890,7 @@ pub async fn plpgsql_calls_to_run(
             }
             let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
             if rows.iter().any(|r| r.privilege == crate::core::rql::policies::RLS)
-                && crate::core::rql::privileges::is_definer(rows, &format!("@function:{}", routine.name))
+                && crate::core::rql::privileges::is_definer(rows, &crate::core::rql::routine_rights::key_for(rows, &routine))
             {
                 if routine.language == "sql" {
                     // Its parameters are in the body by position already.
@@ -893,7 +909,6 @@ pub async fn plpgsql_calls_to_run(
         {
             continue;
         }
-        let key = format!("@function:{}", routine.name);
         if let Some(role) = role {
             if acl.is_none() {
                 acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
@@ -901,6 +916,7 @@ pub async fn plpgsql_calls_to_run(
             let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
             // A SECURITY DEFINER one too: its run makes the session its
             // owner (`pgwire::policy_paths::enter_definer`).
+            let key = crate::core::rql::routine_rights::key_for(rows, &routine);
             if !crate::core::rql::privileges::may_execute(rows, role, &key) {
                 return Err(("42501", format!("permission denied for function {}", routine.name)));
             }
@@ -1474,14 +1490,13 @@ pub async fn inline_calls(
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
                 }
             }
-            let key = format!("@function:{}", routine.name);
-            if invokers_only
-                && acl.as_deref().is_some_and(|rows| crate::core::rql::privileges::is_definer(rows, &key))
-            {
+            let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
+            let key = crate::core::rql::routine_rights::key_for(rows, routine);
+            if invokers_only && crate::core::rql::privileges::is_definer(rows, &key) {
                 continue;
             }
             if let Some(role) = role {
-                if !crate::core::rql::privileges::may_execute(acl.as_deref().map(Vec::as_slice).unwrap_or_default(), role, &key) {
+                if !crate::core::rql::privileges::may_execute(rows, role, &key) {
                     return Err(("42501", format!("permission denied for function {}", routine.name)));
                 }
             }

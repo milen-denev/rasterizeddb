@@ -25,7 +25,6 @@ struct Resolved {
 /// `target`'s objects, each checked to exist; `None` for one nothing is
 /// enforced on (a schema, a database, a type).
 async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxId>) -> Result<Option<Resolved>, (&'static str, String)> {
-    use crate::core::rql::functions::{self, RoutineKind};
     let pair = |n: String| (n.clone(), n);
     Ok(Some(match target {
         Target::Other(_) => return Ok(None),
@@ -82,34 +81,93 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             let all = crate::core::rql::sequence_catalog::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
             Resolved { keys: all.into_iter().map(|s| pair(s.name)).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
         }
+        // (Their keys are [`routines_apart`]'s to give.)
+        Target::Routines { .. } | Target::AllRoutinesInSchema { .. } => {
+            Resolved { keys: Vec::new(), valid: privileges::ROUTINE_PRIVILEGES, label: "function" }
+        }
+    }))
+}
+
+/// A function or a procedure that a GRANT or a REVOKE is on.
+struct RoutineNamed {
+    kind: &'static str,
+    name: String,
+    args: usize,
+}
+
+/// The routines `target` names, each checked to exist: of a name with its
+/// argument types the one that takes as many, of one without every overload.
+async fn routines_named(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Result<Vec<RoutineNamed>, (&'static str, String)> {
+    use crate::core::rql::functions;
+    let named = |r: &functions::Routine| RoutineNamed { kind: r.kind.noun(), name: r.name.clone(), args: r.arg_types.len() };
+    match target {
         Target::Routines { kind, names } => {
-            let mut keys = Vec::new();
-            for name in names {
-                let found = functions::load(database, Some(&name), tx).await.map_err(|e| ("XX000", e))?;
-                let matching: Vec<&str> = found
+            let mut out = Vec::new();
+            for (name, args) in names {
+                let found = functions::load(database, Some(name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut meant: Vec<RoutineNamed> = found
                     .iter()
-                    .map(|r| if r.kind == RoutineKind::Procedure { "procedure" } else { "function" })
-                    .filter(|k| kind == "routine" || *k == kind)
+                    .filter(|r| *kind == "routine" || r.kind.noun() == *kind)
+                    .filter(|r| args.is_none_or(|args| r.arg_types.len() == args))
+                    .map(named)
                     .collect();
-                let Some(k) = matching.first() else {
-                    return Err(("42883", format!("{} {name} does not exist", if kind == "routine" { "function" } else { kind })));
-                };
-                keys.push((format!("@{k}:{name}"), name));
+                // Of a ROUTINE's name that a function and a procedure have,
+                // the function.
+                if meant.iter().any(|r| r.kind == "function") {
+                    meant.retain(|r| r.kind == "function");
+                }
+                if meant.is_empty() {
+                    return Err(("42883", format!("{} {name} does not exist", if *kind == "routine" { "function" } else { *kind })));
+                }
+                out.extend(meant);
             }
-            Resolved { keys, valid: privileges::ROUTINE_PRIVILEGES, label: "function" }
+            Ok(out)
         }
         Target::AllRoutinesInSchema { kind } => {
             let all = functions::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
-            let keys = all
-                .into_iter()
-                .filter_map(|r| {
-                    let k = if r.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-                    (kind == "routine" || k == kind).then(|| (format!("@{k}:{}", r.name), r.name))
-                })
-                .collect();
-            Resolved { keys, valid: privileges::ROUTINE_PRIVILEGES, label: "function" }
+            Ok(all.iter().filter(|r| *kind == "routine" || r.kind.noun() == *kind).map(named).collect())
         }
-    }))
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The keys of the `routines` whose grants of `privs` a statement changes,
+/// each with its name, and the ACL as it is then; refused where `me` (`None`:
+/// a superuser) may not. An overload has rows of its own from here on, and
+/// its name is put into `apart`: `routine_rights::settle` is due when the
+/// statement has ended.
+async fn routines_apart(
+    database: &Arc<Database>,
+    rows: &std::sync::Arc<Vec<AclRow>>,
+    routines: Vec<RoutineNamed>,
+    privs: &[String],
+    me: Option<&str>,
+    apart: &mut Vec<(&'static str, String)>,
+    tx: Option<TxId>,
+) -> Result<(Vec<(String, String)>, std::sync::Arc<Vec<AclRow>>), (&'static str, String)> {
+    use crate::core::rql::routine_rights::{key_of, tell_apart};
+    if let Some(me) = me {
+        for r in &routines {
+            let key = key_of(rows, r.kind, &r.name, r.args);
+            if privs.iter().any(|p| !privileges::may_grant(rows, me, &key, p)) {
+                return Err(("42501", format!("permission denied for function {}", r.name)));
+            }
+        }
+    }
+    let mut names: Vec<(&'static str, String)> = routines.iter().map(|r| (r.kind, r.name.clone())).collect();
+    names.sort();
+    names.dedup();
+    for (kind, name) in names {
+        if tell_apart(database, kind, &name, tx).await.map_err(|e| ("XX000", e))? {
+            apart.push((kind, name));
+        }
+    }
+    let rows = match apart.is_empty() {
+        true => rows.clone(),
+        false => privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?,
+    };
+    let keys = routines.into_iter().map(|r| (key_of(&rows, r.kind, &r.name, r.args), r.name)).collect();
+    Ok((keys, rows))
 }
 
 /// Of the tables `GRANT` or `REVOKE … ON ALL TABLES` names, leaves out those
@@ -388,10 +446,13 @@ where
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
     let fail = |code: &'static str, message: String| (code, message);
-    let result: Result<&'static str, (&'static str, String)> = async {
+    // The names of the functions whose overloads were told apart for this.
+    let mut apart: Vec<(&'static str, String)> = Vec::new();
+    let mut result: Result<&'static str, (&'static str, String)> = async {
         match statement {
             PrivilegeStatement::Grant { privileges: privs, target, grantees, grantable } => {
                 let all = target == Target::AllTablesInSchema;
+                let routines = Box::pin(routines_named(database, &target, tx)).await?;
                 let Some(Resolved { keys: mut tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("GRANT");
                 };
@@ -405,6 +466,9 @@ where
                         return Err(fail("42704", format!("role \"{grantee}\" does not exist")));
                     }
                 }
+                let asked = (!admin).then_some(me.as_str());
+                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, tx)).await?;
+                tables.extend(of_routines);
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
                 if matches!(label, "schema" | "database")
@@ -471,6 +535,7 @@ where
             }
             PrivilegeStatement::Revoke { privileges: privs, target, grantees, grant_option_only, cascade } => {
                 let all = target == Target::AllTablesInSchema;
+                let routines = Box::pin(routines_named(database, &target, tx)).await?;
                 let Some(Resolved { keys: mut tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("REVOKE");
                 };
@@ -479,6 +544,9 @@ where
                 }
                 let privs = privileges::privileges_for(privs, valid)
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
+                let asked = (!admin).then_some(me.as_str());
+                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, tx)).await?;
+                tables.extend(of_routines);
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
                 if matches!(label, "schema" | "database")
@@ -795,6 +863,9 @@ where
                     from.contains(&r.grantee) && !owned.iter().any(|o| o.relation == r.relation)
                 });
                 privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail("XX000", e))?;
+                // The names of these functions have the owner their overloads
+                // share, which may be another now.
+                apart = crate::core::rql::routine_rights::names_told_apart(&rows);
                 for r in owned {
                     privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail("XX000", e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
@@ -809,7 +880,8 @@ where
                         return Err(fail("42501", format!("permission denied to drop objects: must be able to SET ROLE \"{r}\"")));
                     }
                 }
-                let owned: Vec<&str> = rows
+                let named = crate::core::rql::routine_rights::by_name(&rows);
+                let owned: Vec<&str> = named
                     .iter()
                     .filter(|r| r.privilege == "OWNER" && roles.contains(&r.grantee))
                     .map(|r| r.relation.as_str())
@@ -844,6 +916,13 @@ where
         }
     }
     .await;
+    for (kind, name) in apart {
+        if let Err(e) = Box::pin(crate::core::rql::routine_rights::settle(database, kind, &name, tx)).await
+            && result.is_ok()
+        {
+            result = Err(("XX000", e));
+        }
+    }
     match result {
         Ok(tag) => send_command_complete(stream, tag).await,
         Err((code, message)) => fail_statement(state, stream, code, &message).await,
@@ -2704,7 +2783,11 @@ pub(super) async fn object_ddl_gate(
     let Some(Named { kind, names, creates: true }) = named_objects(stmt) else {
         return Ok(None);
     };
-    let Some(name) = names.into_iter().next() else {
+    // (A routine's rights are written with it, `routine_rights::stored`.)
+    if matches!(kind, "function" | "procedure") {
+        return Ok(None);
+    }
+    let Some((name, _)) = names.into_iter().next() else {
         return Ok(None);
     };
     if Box::pin(object_exists(database, kind, &name, tx)).await {
@@ -2715,8 +2798,7 @@ pub(super) async fn object_ddl_gate(
     Ok(Some(Object { kind, name, left }))
 }
 
-/// A function, procedure, type or domain that was not there when its CREATE
-/// was checked.
+/// A type or domain that was not there when its CREATE was checked.
 pub(super) struct Object {
     kind: &'static str,
     name: String,
@@ -2725,19 +2807,18 @@ pub(super) struct Object {
     left: Vec<String>,
 }
 
-/// Asked by the CREATE of a routine (`kind`, `name`) when it finds one of the
-/// name, right before it writes: it is changed, not made, which takes its
-/// owner. [`object_ddl_gate`] asked too, but another session may have
-/// committed one since either of its two looks, so what it told (`made`) is
-/// not relied on here.
+/// Asked by the CREATE of a routine (`kind`, `name`) with `args` arguments,
+/// right before it writes, when it finds some of the name: `there`, by their
+/// numbers of arguments. [`object_ddl_gate`] asked too, but another session
+/// may have committed one since.
 pub(super) async fn found_routine_refusal(
     database: &Arc<Database>,
     state: &SessionState,
     kind: &str,
     name: &str,
-    made: &mut Option<Object>,
+    args: usize,
+    there: &[usize],
 ) -> Option<(&'static str, String)> {
-    *made = None;
     if !state.role_rights() || state.principal.may_administer() {
         return None;
     }
@@ -2745,14 +2826,24 @@ pub(super) async fn found_routine_refusal(
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
     };
-    let owned = privileges::owns(&rows, &state.principal.name, &format!("@{kind}:{name}"));
-    (!owned).then(|| ("42501", format!("must be owner of {kind} {name}")))
+    not_the_makers(&rows, &state.principal.name, kind, name, args, there)
+}
+
+/// The refusal of a CREATE by `me` of the routine `name` that takes `args`
+/// arguments, `there` being those of the name: one that is there is its
+/// owner's to replace, and another beside them is made by who owns one.
+fn not_the_makers(rows: &[AclRow], me: &str, kind: &str, name: &str, args: usize, there: &[usize]) -> Option<(&'static str, String)> {
+    let owns = |args: &usize| privileges::owns(rows, me, &crate::core::rql::routine_rights::key_of(rows, kind, name, *args));
+    let may = if there.contains(&args) { owns(&args) } else { there.is_empty() || there.iter().any(owns) };
+    (!may).then(|| ("42501", format!("must be owner of {kind} {name}")))
 }
 
 /// The functions, procedures, types or domains a statement makes or changes.
 struct Named {
     kind: &'static str,
-    names: Vec<String>,
+    /// Each with its number of arguments, for a routine that is written with
+    /// them.
+    names: Vec<(String, Option<usize>)>,
     creates: bool,
 }
 
@@ -2762,30 +2853,31 @@ fn named_objects(stmt: &str) -> Option<Named> {
     use crate::core::rql::domains::{DomainStatement, parse_domain_statement};
     use crate::core::rql::functions::{RoutineStatement, parse_routine_statement};
     use crate::core::rql::user_types::{TypeStatement, parse_type_statement};
+    let plain = |names: Vec<String>| names.into_iter().map(|name| (name, None)).collect::<Vec<_>>();
     if let Some(parsed) = parse_type_statement(stmt) {
         let (names, creates) = match parsed.ok()? {
-            TypeStatement::Create { name, .. } => (vec![name], true),
-            TypeStatement::Drop { names, .. } => (names, false),
+            TypeStatement::Create { name, .. } => (vec![(name, None)], true),
+            TypeStatement::Drop { names, .. } => (plain(names), false),
             TypeStatement::AddValue { name, .. } | TypeStatement::Rename { name, .. } | TypeStatement::RenameValue { name, .. } => {
-                (vec![name], false)
+                (vec![(name, None)], false)
             }
         };
         return Some(Named { kind: "type", names, creates });
     }
     if let Some(parsed) = parse_domain_statement(stmt) {
         let (names, creates) = match parsed.ok()? {
-            DomainStatement::Create(domain) => (vec![domain.name], true),
-            DomainStatement::Drop { names, .. } => (names, false),
-            DomainStatement::Alter { name, .. } => (vec![name], false),
+            DomainStatement::Create(domain) => (vec![(domain.name, None)], true),
+            DomainStatement::Drop { names, .. } => (plain(names), false),
+            DomainStatement::Alter { name, .. } => (vec![(name, None)], false),
         };
         return Some(Named { kind: "domain", names, creates });
     }
     match parse_routine_statement(stmt)?.ok()? {
         RoutineStatement::Create { routine, .. } => {
-            Some(Named { kind: routine.kind.noun(), names: vec![routine.name], creates: true })
+            Some(Named { kind: routine.kind.noun(), names: vec![(routine.name, Some(routine.arg_types.len()))], creates: true })
         }
         RoutineStatement::Drop { kind, targets, .. } => {
-            Some(Named { kind: kind.noun(), names: targets.into_iter().map(|(name, _)| name).collect(), creates: false })
+            Some(Named { kind: kind.noun(), names: targets, creates: false })
         }
         RoutineStatement::Call { .. } => None,
     }
@@ -2944,17 +3036,38 @@ async fn object_ddl_refusal(
             let quoted = matches!(toks.get(next - 1), Some(Tok::Word { quoted: true, .. }));
             let name = if quoted { name } else { name.to_ascii_lowercase() };
             let kind = if word(1) == "FUNCTION" { "function" } else { "procedure" };
-            Named { kind, names: vec![name], creates: false }
+            Named { kind, names: vec![(name, None)], creates: false }
         }
         _ => named_objects(stmt)?,
     };
     let kind = named.kind;
-    for name in named.names {
+    for (name, args) in named.names {
+        if matches!(kind, "function" | "procedure") {
+            use crate::core::rql::routine_rights;
+            let there = match routine_rights::there(database, kind, &name, tx).await {
+                Ok(there) => there,
+                Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+            };
+            if named.creates {
+                if let Some(refusal) = not_the_makers(rows, me, kind, &name, args.unwrap_or(0), &there) {
+                    return Some(refusal);
+                }
+                continue;
+            }
+            // (Every overload where it names none.)
+            for has in there.into_iter().filter(|has| args.is_none_or(|args| args == *has)) {
+                let key = routine_rights::key_of(rows, kind, &name, has);
+                if !privileges::owns(rows, me, &key) {
+                    let by = privileges::owner_of(rows, &key).map_or_else(String::new, |owner| format!(" (owned by {owner})"));
+                    return Some(("42501", format!("must be owner of {kind} {name}{by}")));
+                }
+            }
+            continue;
+        }
         // A new one is its creator's once it is made ([`record_object_owner`]),
         // whoever is written as the owner of one that is not there. A second
-        // type or domain of a name is refused by who makes it; a second
-        // function of one, or a change of it, is the owner's.
-        let made = named.creates && matches!(kind, "type" | "domain");
+        // type or domain of a name is refused by who makes it.
+        let made = named.creates;
         let key = format!("@{kind}:{name}");
         if made || privileges::owns(rows, me, &key) || !object_exists(database, kind, &name, tx).await {
             continue;
@@ -2968,8 +3081,7 @@ async fn object_ddl_refusal(
 }
 
 /// After a `CREATE` that `object_ddl_gate` let run: what it made is its
-/// creator's. A function or procedure takes its creator's default privileges
-/// for functions too (R2), PUBLIC's EXECUTE marker among them. For a CREATE
+/// creator's (a routine's rights are `routine_rights::stored`'s). For a CREATE
 /// that succeeded only: after one that failed, an object of the name is
 /// another session's.
 pub(super) async fn record_object_owner(database: &Arc<Database>, state: &SessionState, made: Option<Object>) {
@@ -2982,9 +3094,7 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
     }
     let me = state.principal.name.as_str();
     let relation = format!("@{kind}:{name}");
-    // Another session made a routine of the name beside this one (with other
-    // arguments): the name has its owner already, who keeps it, and this one
-    // is not run with that role's rights.
+    // Another session's, made beside this one: it has its owner already.
     let rows = match privileges::load(database, tx).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -2993,15 +3103,6 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
         }
     };
     if rows.iter().any(|r| r.relation == relation && r.privilege == "OWNER" && r.grantee != me && !gone.contains(&r.grantee)) {
-        let mine = format!(
-            "relation = {} AND privilege = {} AND grantor = {}",
-            crate::auth::quote(&relation),
-            crate::auth::quote(privileges::DEFINER),
-            crate::auth::quote(me)
-        );
-        if let Err(e) = privileges::delete_where(database, &mine, tx).await {
-            log::warn!("{kind} \"{name}\", made by two sessions at once, may still be SECURITY DEFINER: {e}");
-        }
         return;
     }
     let owner = AclRow {
@@ -3012,37 +3113,21 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
         grantable: false,
     };
     // What an older release left under the name is of one that is gone, or of
-    // a CREATE that failed. (Not the mark this CREATE has just written.)
-    let left = format!(
-        "relation = {} AND privilege <> {}",
-        crate::auth::quote(&relation),
-        crate::auth::quote(privileges::DEFINER)
-    );
+    // a CREATE that failed.
+    let left = format!("relation = {}", crate::auth::quote(&relation));
     let recorded = match privileges::delete_where(database, &left, tx).await {
         Ok(()) => privileges::put(database, &owner, tx).await,
         Err(e) => Err(e),
     };
     if let Err(e) = recorded {
         log::warn!("the owner of {kind} \"{name}\" could not be recorded: {e}");
-        return;
-    }
-    if kind == "function" || kind == "procedure" {
-        let defaults = privileges::DefaultKind::Functions.relation(me);
-        for d in privileges::load(database, tx).await.unwrap_or_default().into_iter().filter(|r| r.relation == defaults) {
-            let row = AclRow { relation: relation.clone(), grantor: me.to_string(), grantable: false, ..d };
-            let _ = privileges::put(database, &row, tx).await;
-        }
     }
 }
 
-/// Whether a function, procedure, domain or type named `name` exists: a
-/// function and a procedure of one name are two objects, each with its owner.
+/// Whether a domain or a type named `name` exists.
 async fn object_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
     let only = [name.to_string()];
     let found = match kind {
-        "function" | "procedure" => {
-            crate::core::rql::functions::load(database, Some(name), tx).await.map(|found| found.iter().any(|r| r.kind.noun() == kind))
-        }
         "domain" => crate::core::rql::domains::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
         _ => crate::core::rql::user_types::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
     };
@@ -3388,7 +3473,7 @@ fn called_refusal<'a>(
             };
             // (Of several by the name, the one the call is of.)
             let Some(routine) = functions::called_one(&routines, args) else { continue };
-            let key = format!("@function:{name}");
+            let key = crate::core::rql::routine_rights::key_for(rows, routine);
             if let Some(caller) = caller
                 && !privileges::may_execute(rows, caller, &key)
             {

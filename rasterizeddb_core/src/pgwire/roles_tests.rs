@@ -1133,7 +1133,7 @@ async fn a_routine_found_when_it_is_written_is_its_owners() {
     for (s, replaced) in [(&mut b, false), (&mut a, true)] {
         let parsed = parse_routine_statement(replace).unwrap();
         s.state.statement_failed = false;
-        Box::pin(routine_statements::handle_routine_statement(&db, &mut s.state, &mut s.server, parsed, &mut None)).await.unwrap();
+        Box::pin(routine_statements::handle_routine_statement(&db, &mut s.state, &mut s.server, parsed)).await.unwrap();
         assert_eq!(!s.state.statement_failed, replaced);
         let body = load(&db, Some("f"), None).await.unwrap()[0].body.clone();
         assert_eq!(body.contains('2'), replaced, "{body}");
@@ -1187,6 +1187,156 @@ async fn a_procedure_and_a_function_of_one_name_have_an_owner_each() {
     for sql in ["DROP PROCEDURE p3", "DROP FUNCTION p1", "DROP PROCEDURE p1"] {
         ok(&db, &mut s, sql).await;
     }
+}
+
+/// Each overload of a function has its own owner, grants and SECURITY DEFINER,
+/// which a CREATE, a DROP or a GRANT of another leaves as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_overload_of_a_function_has_its_own_rights() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    let one = |name: &str, definer: &str, column: &str| {
+        format!("CREATE OR REPLACE FUNCTION {name}(k int) RETURNS text LANGUAGE sql {definer} AS 'SELECT {column} FROM sal WHERE id = k'")
+    };
+    let two = |name: &str, definer: &str, column: &str| {
+        format!("CREATE OR REPLACE FUNCTION {name}(k int, j int) RETURNS text LANGUAGE sql {definer} AS 'SELECT {column} FROM sal WHERE id = k'")
+    };
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO alice".to_string(),
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT)".into(),
+        "INSERT INTO sal VALUES (1, 'ann', 's1')".into(),
+        // SECURITY DEFINER of the one made last, and of the one made first.
+        two("od", "", "secret"),
+        one("od", "SECURITY DEFINER", "name"),
+        one("oe", "SECURITY DEFINER", "name"),
+        two("oe", "", "secret"),
+        // EXECUTE on one of two.
+        one("ge", "SECURITY DEFINER", "name"),
+        two("ge", "SECURITY DEFINER", "secret"),
+        "REVOKE EXECUTE ON FUNCTION ge(int), ge(int, int) FROM PUBLIC".into(),
+        "GRANT EXECUTE ON FUNCTION ge(int) TO alice".into(),
+        // And what is left of it once the other is dropped.
+        one("dx", "SECURITY DEFINER", "name"),
+        two("dx", "SECURITY DEFINER", "secret"),
+        "REVOKE EXECUTE ON FUNCTION dx FROM PUBLIC".into(),
+        "DROP FUNCTION dx(int)".into(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("alice"));
+    for (sql, denied) in [
+        ("SELECT od(1, 2)", "permission denied for table sal"),
+        ("SELECT oe(1, 2)", "permission denied for table sal"),
+        ("SELECT ge(1, 2)", "permission denied for function ge"),
+        ("SELECT dx(1, 2)", "permission denied for function dx"),
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains(denied), "{sql}: {e}");
+    }
+    for sql in ["SELECT od(1)", "SELECT oe(1)", "SELECT ge(1)"] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("ann"), "{sql}");
+    }
+    for (sql, may) in [
+        ("SELECT has_function_privilege('ge(int)', 'EXECUTE')", "t"),
+        ("SELECT has_function_privilege('ge(int, int)', 'EXECUTE')", "f"),
+        ("SELECT has_function_privilege('public.dx(int, int)', 'EXECUTE')", "f"),
+    ] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some(may), "{sql}");
+    }
+    let e = refused(&db, &mut s, "GRANT EXECUTE ON FUNCTION ge(int) TO bob").await;
+    assert!(e.contains("42501"), "{e}");
+
+    // A superuser's overload of a role's function is the superuser's; the
+    // role's stay its own, also when one of them is dropped.
+    let mine = |args: &str, value: &str| format!("CREATE OR REPLACE FUNCTION f_a({args}) RETURNS text LANGUAGE sql AS 'SELECT ''{value}'''");
+    ok(&db, &mut s, &mine("a int", "one")).await;
+    ok(&db, &mut s, &mine("a int, b int, c int, d int", "four")).await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, &mine("a int, b int", "superuser")).await;
+    let definer = "CREATE FUNCTION f_a(k int, j int, l int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT secret FROM sal WHERE id = k'";
+    ok(&db, &mut s, definer).await;
+    act_as(&mut s, Some("alice"));
+    let replaced = mine("a int, b int", "alice");
+    for sql in [replaced.as_str(), "DROP FUNCTION f_a(int, int)", "DROP FUNCTION f_a(int, int, int)"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner of function f_a"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT f_a(1, 2)").await.as_deref(), Some("superuser"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT f_a(1, 2, 3)").await.as_deref(), Some("s1"));
+    ok(&db, &mut s, "DROP FUNCTION f_a(int)").await;
+    ok(&db, &mut s, &mine("a int, b int, c int, d int", "again")).await;
+    // A role that owns one overload owns something.
+    act_as(&mut s, None);
+    let e = refused(&db, &mut s, "DROP ROLE alice").await;
+    assert!(e.contains("function f_a"), "{e}");
+    ok(&db, &mut s, "REASSIGN OWNED BY alice TO bob").await;
+    ok(&db, &mut s, "DROP ROLE alice").await;
+    act_as(&mut s, Some("bob"));
+    refused(&db, &mut s, "DROP FUNCTION f_a(int, int)").await;
+    ok(&db, &mut s, "DROP FUNCTION f_a(int, int, int, int)").await;
+    // With the last overload of a name go all its rows.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "DROP FUNCTION f_a(int, int), f_a(int, int, int)").await;
+    let rows = privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.relation.ends_with(":f_a")), "{rows:?}");
+}
+
+/// The rights of a function are read as a release that kept them by its name
+/// wrote them, are written for it to read, and what it changes there counts
+/// for every overload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rights_of_a_functions_name_are_those_of_its_overloads() {
+    use crate::core::rql::privileges::{self, AclRow, DEFINER, NOEXECUTE};
+    use crate::core::rql::routine_rights::key_of;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    async fn of_f(db: &Arc<Database>) -> Vec<AclRow> {
+        privileges::load(db, None).await.unwrap().into_iter().filter(|r| r.relation.ends_with(":f")).collect()
+    }
+    let create = |args: &str, definer: &str| format!("CREATE OR REPLACE FUNCTION f({args}) RETURNS int LANGUAGE sql {definer} AS 'SELECT 1'");
+    // Alike, they are kept by the name alone.
+    for sql in [create("a int", ""), create("a int, b int", ""), "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC".into()] {
+        ok(&db, &mut s, &sql).await;
+    }
+    let rows = of_f(&db).await;
+    assert!(rows.iter().all(|r| r.relation == "@function:f"), "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // The name's have every grant, and no SECURITY DEFINER that one lacks.
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION f(int, int) TO alice").await;
+    ok(&db, &mut s, &create("a int", "SECURITY DEFINER")).await;
+    let rows = of_f(&db).await;
+    for (privilege, there) in [("OWNER", true), (NOEXECUTE, true), ("EXECUTE", true), (DEFINER, false)] {
+        assert_eq!(rows.iter().any(|r| r.relation == "@function:f" && r.privilege == privilege), there, "{privilege}: {rows:?}");
+    }
+    let (one, two) = (key_of(&rows, "function", "f", 1), key_of(&rows, "function", "f", 2));
+    assert_ne!(one, two);
+    assert!(privileges::is_definer(&rows, &one) && !privileges::is_definer(&rows, &two));
+    assert!(!privileges::may_execute(&rows, "alice", &one) && privileges::may_execute(&rows, "alice", &two));
+    // An earlier release's REVOKE.
+    privileges::delete_where(&db, "relation = '@function:f' AND privilege = 'EXECUTE'", None).await.unwrap();
+    let rows = of_f(&db).await;
+    for args in [1, 2] {
+        let key = key_of(&rows, "function", "f", args);
+        assert_eq!(key, "@function:f");
+        assert!(!privileges::may_execute(&rows, "alice", &key));
+    }
+    // An earlier release's SECURITY DEFINER is every overload's; once one is
+    // made again without it, the others have it still.
+    let mark = AclRow {
+        relation: "@function:f".into(),
+        grantee: "-".into(),
+        privilege: DEFINER.into(),
+        grantor: "rasterized".into(),
+        grantable: false,
+    };
+    privileges::put(&db, &mark, None).await.unwrap();
+    ok(&db, &mut s, &create("a int", "")).await;
+    let rows = of_f(&db).await;
+    assert!(!privileges::is_definer(&rows, &key_of(&rows, "function", "f", 1)), "{rows:?}");
+    assert!(privileges::is_definer(&rows, &key_of(&rows, "function", "f", 2)), "{rows:?}");
 }
 
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its

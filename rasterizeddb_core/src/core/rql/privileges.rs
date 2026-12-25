@@ -61,8 +61,10 @@ pub enum Target {
     Sequences(Vec<String>),
     AllSequencesInSchema,
     /// `FUNCTION f(…), PROCEDURE p, ROUTINE r` (R2): EXECUTE. `kind` is
-    /// `function`, `procedure` or `routine` (either).
-    Routines { kind: &'static str, names: Vec<String> },
+    /// `function`, `procedure` or `routine` (either). Each name with the
+    /// number of arguments it is written with, which tells its overloads
+    /// apart; `None`: without a list of them, every one of the name.
+    Routines { kind: &'static str, names: Vec<(String, Option<usize>)> },
     AllRoutinesInSchema { kind: &'static str },
     /// `TOPIC a, b` or `QUEUE a` (a queue is a topic): PRODUCE, CONSUME.
     Topics(Vec<String>),
@@ -162,8 +164,10 @@ pub const NOCONNECT: &str = "NOCONNECT";
 pub const NOTEMP: &str = "NOTEMP";
 
 /// How the keys begin that the ACL keeps what is no relation under.
-const KEY_KINDS: [&str; 10] = [
+const KEY_KINDS: [&str; 13] = [
     "@schema:", "@role:", "@default:", "@function:", "@procedure:", "@type:", "@domain:", "@topic:", "@exchange:", "@upgrade:",
+    // An overload's own (`routine_rights`), and a front end's procedure's.
+    "@function/", "@procedure/", "@routine:",
 ];
 
 /// Which of the ACL's keys `name` is written as; `None` for a name a relation
@@ -304,7 +308,7 @@ pub fn privileges_for(privs: Vec<String>, valid: &[&str]) -> Result<Vec<String>,
 }
 
 /// Whether `role` may execute the routine kept under `key`
-/// (`@function:name`, `@procedure:name`): its owner may, PUBLIC may unless
+/// (`routine_rights::key_of`): its owner may, PUBLIC may unless
 /// a [`NOEXECUTE`] marker says otherwise, and a grantee of EXECUTE may.
 pub fn may_execute(rows: &[AclRow], role: &str, key: &str) -> bool {
     let acting = roles_of(rows, role);
@@ -551,8 +555,6 @@ fn target_of(text: &str) -> Target {
             return Target::AllRoutinesInSchema { kind };
         }
     }
-    // A routine named with its argument types, `f(integer, text)`: the
-    // name alone, as routines are kept by name here.
     let names_of = |list: &str| -> Vec<String> {
         crate::core::sql_scan::split_top_level(list, b',')
             .into_iter()
@@ -580,7 +582,13 @@ fn target_of(text: &str) -> Target {
     }
     for (prefix, kind) in [("FUNCTION ", "function"), ("PROCEDURE ", "procedure"), ("ROUTINE ", "routine")] {
         if upper.starts_with(prefix) {
-            return Target::Routines { kind, names: names_of(&t[prefix.len()..]) };
+            // `f(integer, text)`: an overload is told by how many it takes.
+            let names = crate::core::sql_scan::split_top_level(&t[prefix.len()..], b',')
+                .into_iter()
+                .map(crate::core::rql::functions::named_with_arguments)
+                .filter(|(name, _)| !name.is_empty())
+                .collect();
+            return Target::Routines { kind, names };
         }
     }
     for kind in ["SEQUENCE", "ALL SEQUENCES", "FUNCTION", "ALL FUNCTIONS", "PROCEDURE", "ALL PROCEDURES", "ROUTINE", "SCHEMA", "DATABASE", "LANGUAGE", "TYPE", "DOMAIN", "FOREIGN", "LARGE OBJECT", "TABLESPACE", "PARAMETER"] {
@@ -1871,9 +1879,15 @@ pub fn has_admin_option(rows: &[AclRow], actor: &str, role: &str) -> bool {
     rows.iter().any(|r| r.privilege == "MEMBER" && r.grantable && r.relation == relation && mine.contains(&r.grantee))
 }
 
-/// `relation`'s owner, `None` for one created before owners were recorded.
+/// `relation`'s owner, `None` for one created before owners were recorded,
+/// and for a routine two are recorded for: two roles made an overload each of
+/// one name at once, neither seeing the other's, and whose either is is not
+/// known.
 pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
-    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str())
+    let mut owners = rows.iter().filter(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str());
+    let first = owners.next()?;
+    let routine = relation.starts_with("@function") || relation.starts_with("@procedure");
+    if routine && owners.any(|other| other != first) { None } else { Some(first) }
 }
 
 /// [`owner_of`], and for the schema while no `ALTER SCHEMA … OWNER TO` gave
@@ -2154,7 +2168,7 @@ mod r2r3_tests {
     #[test]
     fn r2r3_targets_parse_by_kind() {
         assert_eq!(target_of("SEQUENCE s1, public.s2"), Target::Sequences(vec!["s1".into(), "s2".into()]));
-        assert_eq!(target_of("FUNCTION f(integer), g"), Target::Routines { kind: "function", names: vec!["f".into(), "g".into()] });
+        assert_eq!(target_of("FUNCTION f(integer), g"), Target::Routines { kind: "function", names: vec![("f".into(), Some(1)), ("g".into(), None)] });
         assert_eq!(target_of("ALL SEQUENCES IN SCHEMA public"), Target::AllSequencesInSchema);
         assert!(matches!(parse_privilege_statement("REVOKE SELECT ON t FROM u CASCADE"), Some(Ok(PrivilegeStatement::Revoke { cascade: true, .. }))));
         assert!(matches!(

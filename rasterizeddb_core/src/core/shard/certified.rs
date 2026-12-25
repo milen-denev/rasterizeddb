@@ -343,7 +343,9 @@ pub(super) fn as_every_member_applies(database: &Database, ops: Vec<super::captu
         return (ops, false);
     }
     let derived = |row: &AclRow| {
-        let of_a_statement = ["@function:", "@procedure:", "@type:", "@domain:"].iter().any(|kind| row.relation.starts_with(kind));
+        let of_a_statement = ["@function:", "@procedure:", "@function/", "@procedure/", "@routine:", "@type:", "@domain:"]
+            .iter()
+            .any(|kind| row.relation.starts_with(kind));
         !of_a_statement && (matches!(row.privilege.as_str(), "OWNER" | "UPGRADED") || row.grantee == "public")
     };
     // (PUBLIC's marks are no member's own to derive.)

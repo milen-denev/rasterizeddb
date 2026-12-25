@@ -921,7 +921,13 @@ impl Opens {
                     continue;
                 }
                 for (called, args) in functions::called_with(database, sql) {
-                    let key = format!("@function:{called}");
+                    // The one of its name the call is of, and its body as it
+                    // is put in, both as the statement's check read them.
+                    // (A body run as statements of its own is asked about as
+                    // its owner's, with notes of its own.)
+                    let routines = functions::load(database, Some(&called), tx).await?;
+                    let Some(routine) = functions::called_one(&routines, args) else { continue };
+                    let key = crate::core::rql::routine_rights::key_for(acl, routine);
                     let definer = privileges::is_definer(acl, &key);
                     // (The body of any other a client's text calls was put in
                     // it, and asked about, as the client's.)
@@ -932,12 +938,7 @@ impl Opens {
                     if !seen.insert((format!("{key}/{args}"), u8::from(whole))) {
                         continue;
                     }
-                    // The one of its name the call is of, and its body as it
-                    // is put in, both as the statement's check read them.
-                    // (A body run as statements of its own is asked about as
-                    // its owner's, with notes of its own.)
-                    let routines = functions::load(database, Some(&called), tx).await?;
-                    let Some(body) = functions::called_one(&routines, args).and_then(functions::query_put_in) else { continue };
+                    let Some(body) = functions::query_put_in(routine) else { continue };
                     let sql = crate::pgwire::privilege_statements::as_it_runs(database, &body);
                     let plain = (sql != body).then_some(body);
                     walk.push(Text { sql, plain, bits: 0, itself: true, whole, depth: text.depth + 1 });

@@ -9,9 +9,6 @@ pub(super) async fn handle_routine_statement<S>(
     state: &mut SessionState,
     stream: &mut S,
     parsed: Result<RoutineStatement, functions::Refusal>,
-    // What a CREATE makes, for its owner to be recorded; none left when it
-    // replaces one ([`privilege_statements::found_routine_refusal`]).
-    made: &mut Option<privilege_statements::Object>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -33,7 +30,7 @@ where
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await,
             };
             // (A function and a procedure of one name have an owner each.)
-            let named = found.iter().any(|r| r.kind == routine.kind);
+            let there: Vec<usize> = found.iter().filter(|r| r.kind == routine.kind).map(|r| r.arg_types.len()).collect();
             let existing = found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len());
             if let Some(existing) = &existing {
                 if !or_replace {
@@ -58,9 +55,10 @@ where
                     return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await;
                 }
             }
-            if named
+            let (kind, args) = (routine.kind.noun(), routine.arg_types.len());
+            if !there.is_empty()
                 && let Some((code, message)) =
-                    Box::pin(privilege_statements::found_routine_refusal(database, state, routine.kind.noun(), &routine.name, made)).await
+                    Box::pin(privilege_statements::found_routine_refusal(database, state, kind, &routine.name, args, &there)).await
             {
                 return fail_statement(state, stream, code, &message).await;
             }
@@ -83,28 +81,12 @@ where
             if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
-            // SECURITY DEFINER as a marker beside its owner; a replacement
-            // without it runs as its callers again.
-            let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-            let key = format!("@{kind}:{}", routine.name);
-            // Held by no role (`-`): a role's DROP or DROP OWNED would
-            // otherwise take it away and change what the function does.
-            let marker = crate::core::rql::privileges::AclRow {
-                relation: key.clone(),
-                grantee: "-".to_string(),
-                privilege: crate::core::rql::privileges::DEFINER.to_string(),
-                grantor: state.principal.name.clone(),
-                grantable: false,
-            };
-            let filter = format!(
-                "relation = {} AND privilege = {}",
-                crate::auth::quote(&key),
-                crate::auth::quote(crate::core::rql::privileges::DEFINER)
-            );
-            let mut written = crate::core::rql::privileges::delete_where(database, &filter, tx).await;
-            if security_definer && written.is_ok() {
-                written = crate::core::rql::privileges::put(database, &marker, tx).await;
-            }
+            // Its owner, and SECURITY DEFINER as a marker beside it; a
+            // replacement without it runs as its callers again.
+            let me = state.principal.name.as_str();
+            let (maker, definer) = (state.role_rights().then_some(me), security_definer.then_some(me));
+            let written =
+                Box::pin(crate::core::rql::routine_rights::stored(database, &routine, existing.is_some(), maker, definer, tx)).await;
             if let Err(e) = written {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
@@ -159,11 +141,10 @@ where
                     if let Err(e) = functions::remove(database, routine, tx).await {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                     }
-                    // Its owner, grants and PUBLIC marker go with it: kept, a
-                    // routine made later under the name had them all.
-                    let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-                    let filter = format!("relation = {}", crate::auth::quote(&format!("@{kind}:{}", routine.name)));
-                    if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+                    // Its owner, grants and PUBLIC marker go with it, and
+                    // those of its other overloads stay.
+                    let dropped = crate::core::rql::routine_rights::dropped(database, routine.kind.noun(), &routine.name, tx);
+                    if let Err(e) = Box::pin(dropped).await {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                     }
                 }
@@ -179,7 +160,7 @@ where
             if !state.principal.may_administer() && state.role_rights() {
                 // Unreadable, refused: no checks are skipped (R0).
                 let allowed = crate::core::rql::privileges::load_shared(database, tx).await.is_ok_and(|rows| {
-                    crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@procedure:{}", routine.name))
+                    crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &crate::core::rql::routine_rights::key_for(&rows, &routine))
                 });
                 if !allowed {
                     return fail_statement(state, stream, "42501", &format!("permission denied for procedure {}", routine.name)).await;
@@ -188,9 +169,8 @@ where
             // A SECURITY DEFINER procedure's body runs as its owner, but its
             // arguments are the caller's: computed first, or a query written
             // as one would read with the owner's rights.
-            let key = format!("@procedure:{}", routine.name);
             let definer = match crate::core::rql::privileges::load_settled(database, tx).await {
-                Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
+                Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &crate::core::rql::routine_rights::key_for(&rows, &routine)),
                 Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
             };
             let mut args = args;
@@ -207,7 +187,7 @@ where
                 Ok(statements) => statements,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
-            let before = match policy_paths::enter_definer(database, state, &key).await {
+            let before = match policy_paths::enter_definer(database, state, "procedure", &routine.name, routine.arg_types.len()).await {
                 Ok(before) => before,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };

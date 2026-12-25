@@ -124,6 +124,7 @@ pub mod triggers;
 pub mod merge;
 pub mod policies;
 pub mod privileges;
+pub mod routine_rights;
 
 #[cfg(test)]
 mod rename_column_tests;

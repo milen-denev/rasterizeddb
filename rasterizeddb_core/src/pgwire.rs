@@ -13447,7 +13447,7 @@ where
     }
     // Functions, procedures, types, domains and triggers: their owners'
     // (R1), checked here because they are answered before `check`.
-    let mut made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
+    let made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
         Ok(made) => made,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -13470,11 +13470,7 @@ where
         return ran;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed, &mut made).await;
-        if ran.is_ok() && !state.statement_failed {
-            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
-        }
-        return ran;
+        return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
         return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;
