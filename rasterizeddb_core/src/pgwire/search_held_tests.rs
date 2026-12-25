@@ -164,6 +164,39 @@ async fn a_score_is_of_the_rows_the_policies_let_through() {
     }
 }
 
+/// A word with a short stem finds the rows it finds without a policy, and a
+/// write writes those.
+///
+/// Mutation: `compile` forgiving by the typed length where not `measured`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stemmed_word_under_a_policy_finds_no_other_word() {
+    let db = db().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE ROLE app LOGIN PASSWORD 'pw'",
+            "CREATE TABLE runs (id int PRIMARY KEY, tenant_id int NOT NULL, n int, body search_text)",
+            "INSERT INTO runs VALUES (1, 2, 0, 'running in the park'), (2, 2, 0, 'the sun and a gun'), (3, 1, 0, 'she runs')",
+            "GRANT SELECT, UPDATE, DELETE ON runs TO app",
+        ],
+    )
+    .await;
+    let sql = "SELECT id FROM runs WHERE search(body, 'running')";
+    assert_eq!(found(&db, &mut s, sql).await, ["1", "3"]);
+    all(&db, &mut s, &["ALTER TABLE runs ENABLE ROW LEVEL SECURITY", "CREATE POLICY t ON runs USING (tenant_id = 2)"]).await;
+    act_as(&mut s, Some("app"));
+    assert_eq!(found(&db, &mut s, sql).await, ["1"]);
+    assert_eq!(found(&db, &mut s, "SELECT id FROM runs WHERE search(body, 'running') AND n + 0 = 0").await, ["1"]);
+    assert_eq!(found(&db, &mut s, "SELECT id FROM runs WHERE search(body, 'running') FOR UPDATE").await, ["1"]);
+    ok(&db, &mut s, "UPDATE runs SET n = 1 WHERE search(body, 'running')").await;
+    assert_eq!(found(&db, &mut s, "SELECT id FROM runs WHERE n = 1").await, ["1"]);
+    ok(&db, &mut s, "DELETE FROM runs WHERE search(body, 'running')").await;
+    act_as(&mut s, None);
+    assert_eq!(found(&db, &mut s, "SELECT id FROM runs").await, ["2", "3"]);
+}
+
 /// An argument left out is an error of the statement, not of the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_with_no_column_is_an_error() {

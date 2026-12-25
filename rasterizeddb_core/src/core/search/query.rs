@@ -82,7 +82,8 @@ pub struct Options {
     /// Scores weigh a word by how many of the table's texts have it, and a
     /// text by their mean length. `false` for a table held to row-level
     /// security, whose figures are of rows the reader may not see: every
-    /// word then weighs the same.
+    /// word then weighs the same, and is forgiven by its lexeme's length
+    /// whether or not a text has it.
     pub measured: bool,
     pub columns: Vec<ColumnOptions>,
 }
@@ -502,8 +503,10 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
                 let lexeme_length = lexeme.chars().count();
                 // A word no text has is the likelier misspelling: it is
                 // forgiven by its typed length, which stemming may have cut.
-                // (Whether one has it is a figure of the table as well.)
-                let limit = if exact == 0 || !options.measured {
+                // Whether one has it is a figure of the table as well, and
+                // not asked where those are left out: the typed length alone
+                // would have `running` find `sun` beside a text with `run`.
+                let limit = if exact == 0 && options.measured {
                     lexicon::forgiven(word.text.chars().count()).max(lexicon::forgiven(lexeme_length))
                 } else {
                     lexicon::forgiven(lexeme_length)
@@ -1267,6 +1270,26 @@ mod tests {
         let others = ["dark", "dark and dark", "a dark night in a rather longer text than the others are"];
         assert_eq!(scored(&[], false), scored(&others, false));
         assert_ne!(scored(&[], true), scored(&others, true));
+    }
+
+    /// Unmeasured, a word whose stem is short finds no other short word,
+    /// and what it finds does not tell whether some text has it.
+    #[test]
+    fn an_unmeasured_word_finds_no_more_than_a_measured_one() {
+        let found = |texts: &[&str], query: &str, measured: bool| {
+            let (lexicon, docs) = indexed(texts, false);
+            let mut o = options(&[&lexicon]);
+            o.measured = measured;
+            let compiled = compile(&o, query, &no_model).unwrap();
+            docs.iter().map(|doc| matches(&compiled, &[RowColumn { text: None, terms: Doc::read(doc), vector: None }])).collect::<Vec<_>>()
+        };
+        let texts = ["the sun and a gun", "running in the park", "a forgotten password"];
+        for measured in [true, false] {
+            assert_eq!(found(&texts, "running", measured), [false, true, false], "{measured}");
+            assert_eq!(found(&texts, "pasword", measured), [false, false, true], "{measured}");
+        }
+        assert_eq!(found(&texts[..1], "running", true), [true], "the likelier misspelling");
+        assert_eq!(found(&texts[..1], "running", false), [false]);
     }
 
     #[test]

@@ -247,9 +247,12 @@ or `NOT` the rows the policies let through are read and searched one by one.
   and how long a text usually is, would be told by rows the role does not
   see: every word weighs the same, and a text is long or short against a
   fixed length. The scores of a role held to policies are therefore not those
-  of the table's owner. The words that typing errors are corrected to and
-  unfinished words completed with are the whole table's; where there are very
-  many, the ones the most texts have are taken.
+  of the table's owner. For the same reason a word is forgiven typing errors
+  by the length of its stem alone (`running` is `run`, too short for any); for
+  other searches the length as typed counts too when no text has the word. The
+  words that typing errors are corrected to and unfinished words completed
+  with are the whole table's; where there are very many, the ones the most
+  texts have are taken.
 - A search is refused, with `0A000`, over rows that come without the
   column's search data: a `WITH` query, or a view or derived table that
   joins, groups, makes distinct or renames the column. Put the search inside
