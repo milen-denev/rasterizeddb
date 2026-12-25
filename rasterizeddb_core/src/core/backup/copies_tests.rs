@@ -463,9 +463,11 @@ async fn a_copy_resumes_verifies_follows_retention_and_restores() {
 async fn a_damaged_source_object_is_named_and_never_copied_over_a_good_one() {
     let site = Site::new(|_, _| {}).await;
     site.service.snapshot_now().await.unwrap();
-    let target = copy_target(&site.s3, "dr");
     let manifest = site.service.manifest_snapshot().await;
-    for key in manifest.object_keys() {
+    for (n, key) in manifest.object_keys().enumerate() {
+        // A place of its own: a copy that failed may still have a write on
+        // its way, and an object found whole there is not copied again.
+        let target = copy_target(&site.s3, &format!("dr{n}"));
         let full = format!("rdbtest/{key}");
         let good = site.s3.store.lock().objects[&full].clone();
         let mut bad = good.clone();
@@ -474,15 +476,15 @@ async fn a_damaged_source_object_is_named_and_never_copied_over_a_good_one() {
         site.s3.store.lock().objects.insert(full.clone(), bad);
         let error = site.service.copy_to(&target).await.expect_err(key).to_string();
         assert!(error.contains(key), "{error}");
-        assert!(!second_keys(&site).iter().any(|k| k.ends_with(MANIFEST_KEY)));
+        assert!(!site.s3.keys("second", "dr").iter().any(|k| k.ends_with(MANIFEST_KEY)));
         site.s3.store.lock().objects.insert(full, good);
-        site.s3.store.lock().objects.retain(|k, _| !k.starts_with("second/"));
     }
     // The network damages what is sent: the store refuses it.
+    let target = copy_target(&site.s3, "dr");
     site.s3.store.lock().damage_writes = true;
     assert!(site.service.copy_to(&target).await.is_err());
-    site.s3.store.lock().damage_writes = false;
     assert_eq!(second_keys(&site), Vec::<String>::new());
+    site.s3.store.lock().damage_writes = false;
     site.end();
 }
 
