@@ -1477,12 +1477,15 @@ pub async fn close_to_public(database: &Arc<Database>, relation: &str, revoked: 
 /// sequences, not the engine's own (`__…`) nor the role catalogue. A client's
 /// table may begin with `__` too: it is given no owner here, as no release
 /// before gave it one, since every member of a group must derive the same rows
-/// ([`open_to_all`]).
-async fn owned_relation_names(database: &Arc<Database>) -> Vec<String> {
+/// ([`open_to_all`]). But one with the [`ASKED`] marker among `rows` is: this
+/// release made it, by an import or a `CREATE` cut off before its owner was
+/// written.
+async fn owned_relation_names(database: &Arc<Database>, rows: &[AclRow]) -> Vec<String> {
+    let asked = |name: &str| takes_mark(name) && rows.iter().any(|r| r.privilege == ASKED && r.relation == name);
     let mut names: Vec<String> = database
         .relation_names()
         .into_iter()
-        .filter(|n| !n.starts_with("__") && n != crate::auth::ROLE_TABLE)
+        .filter(|n| (!n.starts_with("__") || asked(n)) && n != crate::auth::ROLE_TABLE)
         .collect();
     names.extend(crate::core::rql::views::load(database, None, None).await.unwrap_or_default().into_iter().map(|v| v.name));
     names.extend(
@@ -1608,7 +1611,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
-    for name in owned_relation_names(database).await {
+    for name in owned_relation_names(database, &rows).await {
         if owner_of(&rows, &name).is_some() {
             continue;
         }
@@ -1620,7 +1623,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
             grantable: false,
         };
         put(database, &row, None).await?;
-        if legacy {
+        if legacy && !rows.iter().any(|r| r.privilege == ASKED && r.relation == name) {
             for privilege in TABLE_PRIVILEGES {
                 let grant = AclRow {
                     relation: name.clone(),
@@ -2061,6 +2064,14 @@ mod legacy_owner_tests {
         assert!(!open_to_all(&rows, "__history"));
         assert!(rows.iter().any(|r| r.relation == "__history" && r.privilege == "SELECT" && r.grantee == "public"));
         assert!(!rows.iter().any(|r| r.relation == "__history" && r.privilege == "INSERT"));
+        // One this release made has the marker, and gets an owner as any.
+        run(&db, "CREATE TABLE __made (a INT)").await;
+        delete_where(&db, "relation = '__made'", None).await.unwrap();
+        mark_asked(&db, "__made", "public", None).await.unwrap();
+        assert_eq!(assign_owners(&db, "boss").await.unwrap(), 1);
+        let rows = load(&db, None).await.unwrap();
+        assert_eq!(owner_of(&rows, "__made"), Some("boss"));
+        assert!(!open_to_all(&rows, "__made") && !allows(&rows, "app", "__made", "SELECT"));
     }
 
     #[test]

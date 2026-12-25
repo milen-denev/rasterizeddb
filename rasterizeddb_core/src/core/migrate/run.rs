@@ -248,7 +248,10 @@ pub async fn import(
     let outcome = match load(&mut connection, &database, &plan, options, &mut report).await {
         Ok(()) => {
             drop(bulk);
-            finish(&database).await
+            match finish(&database).await {
+                Ok(()) => mark_tables(&database, &plan).await,
+                Err(e) => Err(e),
+            }
         }
         Err(e) => {
             drop(bulk);
@@ -281,6 +284,18 @@ pub async fn import(
     connection.close().await;
     report.elapsed = started.elapsed();
     Ok(report)
+}
+
+/// Marks the tables made whose names begin with two underscores as this
+/// release's, before any client reaches them: their rights are asked for as
+/// any table's, and they get their owner where the others do
+/// (`privileges::assign_owners`). Without it they passed for tables of a
+/// release that asked nobody.
+async fn mark_tables(database: &Arc<Database>, plan: &Plan) -> Result<(), String> {
+    for table in &plan.tables {
+        crate::core::rql::privileges::mark_asked(database, &table.name, "public", None).await?;
+    }
+    Ok(())
 }
 
 /// Opens the connection and pins everything that decides how a value is
@@ -1009,6 +1024,28 @@ mod load_tests {
             .await
             .expect_err("another failure ends the import");
         assert!(e.contains("does not exist"), "{e}");
+    }
+
+    /// An imported table whose name begins with two underscores is asked
+    /// about as any other, and gets its owner where they do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_imported_table_with_two_underscores_is_marked_and_owned() {
+        use crate::core::rql::privileges;
+        let database = crate::replication::test_support::in_memory_database().await;
+        privileges::mark_current(&database, "boss").await.unwrap();
+        let plan = Plan { tables: vec![plan_for("__pay"), plan_for("plain")], ..Default::default() };
+        for table in &plan.tables {
+            run_ddl(&database, &table.create).await.expect("create");
+        }
+        mark_tables(&database, &plan).await.unwrap();
+        let rows = privileges::load(&database, None).await.unwrap();
+        assert!(!privileges::open_to_all(&rows, "__pay"));
+        assert_eq!(privileges::assign_owners(&database, "boss").await.unwrap(), 2);
+        let rows = privileges::load(&database, None).await.unwrap();
+        for name in ["__pay", "plain"] {
+            assert_eq!(privileges::owner_of(&rows, name), Some("boss"), "{name}");
+            assert!(!privileges::allows(&rows, "app", name, "SELECT"), "{name}");
+        }
     }
 
     /// The importer runs as a named owner, never unowned (§7 Owner): its DDL
