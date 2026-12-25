@@ -171,6 +171,9 @@ struct Prepared {
     /// The original text, for statements run as text.
     sql: StdArc<[u8]>,
     params: usize,
+    /// What `sql_safe_updates` refuses, asked at each execute
+    /// (`translate::keyless_write`).
+    keyless: bool,
     /// The `?`s of an INSERT's AUTO_INCREMENT column
     /// (`translate::auto_increment_parameters`).
     id_params: Vec<usize>,
@@ -4296,6 +4299,7 @@ impl Session {
             kind: Kind::Other,
             sql: shared.map_or_else(|| StdArc::from(sql), StdArc::from),
             params,
+            keyless: false,
             id_params: Vec::new(),
             labels: Default::default(),
             param_oids: Vec::new(),
@@ -4350,6 +4354,7 @@ impl Session {
             // translated again at each execute, as MySQL re-prepares.
             let respelled = tokens.iter().any(|t| t.is_op("*"))
                 && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
+            prepared.keyless = translate::keyless_write(&tokens, &*self);
             let id_params = if params > 0 { translate::auto_increment_parameters(&tokens, self) } else { Vec::new() };
             let forward = match self.translated(sql, tokens, true) {
                 Ok(f) => f,
@@ -4484,6 +4489,11 @@ impl Session {
         prepared.long_data.clear();
         prepared.long_kept = None;
         self.warnings.clear();
+        if prepared.keyless && translate::safe_updates(&*self) {
+            self.statements.insert(id, prepared);
+            self.err(&translate::unsafe_update());
+            return Ok(());
+        }
         match self.retype_for_numbers(&mut prepared, &values).await {
             Ok(None) => {}
             Ok(Some(ended)) => {

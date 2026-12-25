@@ -3201,3 +3201,75 @@ async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
         assert_eq!(ids, [left], "{sql}");
     }
 }
+
+/// The rows and the values an UPDATE or a DELETE writes are MySQL's: LIMIT
+/// under an alias, a LEFT JOIN with a subquery over the joined table, a SET
+/// list from left to right, `sql_safe_updates`, a later server's comment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_write_takes_the_rows_mysql_takes() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE lw (id INT PRIMARY KEY, a INT, v INT)").await.unwrap();
+    c.execute("INSERT INTO lw VALUES (1, 0, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0)").await.unwrap();
+    for (sql, count, values) in [
+        ("UPDATE lw AS x SET x.v = 9 WHERE x.a = 1 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 0, 9]),
+        ("UPDATE lw x SET v = 7 WHERE a = 1 AND v = 0 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 7, 9]),
+        ("UPDATE lw AS x SET x.v = 8 WHERE x.a = 1 ORDER BY x.id LIMIT 2", 2, vec![0, 8, 8, 9]),
+        ("DELETE FROM lw AS x ORDER BY x.id DESC LIMIT 1", 1, vec![0, 8, 8]),
+        // A column assigned before is read as it was assigned.
+        ("UPDATE lw SET a = a + 1, v = a WHERE id = 2", 1, vec![0, 2, 8]),
+        ("UPDATE lw SET a = 2.6, v = a * 10 WHERE id = 3", 1, vec![0, 2, 30]),
+        ("DELETE FROM lw WHERE id = 3 /*!99999 OR 1 = 1 */", 1, vec![0, 2]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), count, "{sql}");
+        let v: Vec<i32> = sqlx::query_scalar("SELECT v FROM lw ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(v, values, "{sql}");
+    }
+    let done = sqlx::query("UPDATE lw SET a = ?, v = a + 1 WHERE id = ?").bind(40).bind(1).execute(&mut c).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(v, 41);
+
+    c.execute("CREATE TABLE lj_a (id INT PRIMARY KEY, x INT)").await.unwrap();
+    c.execute("CREATE TABLE lj_b (id INT PRIMARY KEY, aid INT, flag INT)").await.unwrap();
+    c.execute("INSERT INTO lj_b VALUES (10, 1, 1), (11, 9, 1)").await.unwrap();
+    for (rest, values) in [
+        ("a.x = 1 WHERE EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [1, 1, 1]),
+        ("a.x = 1 WHERE NOT EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [0, 0, 0]),
+        ("a.x = 1 WHERE a.id < (SELECT MAX(b.aid) FROM lj_b b)", [1, 1, 1]),
+        ("a.x = (SELECT MAX(b.id) FROM lj_b b)", [11, 11, 11]),
+        ("a.x = 1 WHERE b.id IS NULL", [0, 1, 1]),
+    ] {
+        c.execute("DELETE FROM lj_a").await.unwrap();
+        c.execute("INSERT INTO lj_a VALUES (1, 0), (2, 0), (3, 0)").await.unwrap();
+        let sql = format!("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET {rest}");
+        c.execute(sqlx::AssertSqlSafe(sql)).await.unwrap_or_else(|e| panic!("{rest}: {e}"));
+        let x: Vec<i32> = sqlx::query_scalar("SELECT x FROM lj_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(x, values, "{rest}");
+    }
+    // A table without a key, over a list with a comma.
+    c.execute("CREATE TABLE lj_h (id INT)").await.unwrap();
+    c.execute("INSERT INTO lj_h VALUES (1), (2)").await.unwrap();
+    let done = c.execute("DELETE h FROM lj_h h JOIN lj_a a, lj_b b WHERE h.id = a.id AND a.id = b.aid").await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let e = c.execute("DELETE lj_h FROM lj_h h JOIN lj_a a ON h.id = a.id").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1109), "{e}");
+
+    // Prepared before the setting too.
+    let all = "UPDATE lj_a SET x = ?";
+    sqlx::query(all).bind(3).execute(&mut c).await.unwrap();
+    c.execute("SET sql_safe_updates = 1").await.unwrap();
+    let e = sqlx::query(all).bind(4).execute(&mut c).await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1175), "{e}");
+    for sql in ["UPDATE lj_a SET x = 4", "DELETE FROM lj_a WHERE x = 3"] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1175), "{sql}: {e}");
+    }
+    c.execute("UPDATE lj_a SET x = 5 WHERE id = 1").await.unwrap();
+    c.execute("UPDATE lj_a SET x = 6 WHERE x = 3 ORDER BY id LIMIT 1").await.unwrap();
+    c.execute("SET sql_safe_updates = 0").await.unwrap();
+    sqlx::query("UPDATE lj_a SET x = x + ?").bind(1).execute(&mut c).await.unwrap();
+    let x: Vec<i32> = sqlx::query_scalar("SELECT x FROM lj_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(x, [6, 7, 4]);
+}
