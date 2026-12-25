@@ -904,6 +904,10 @@ mod join_tests;
 mod joined_write_tests;
 
 #[cfg(test)]
+#[path = "row_source_write_runs_tests.rs"]
+mod write_runs_tests;
+
+#[cfg(test)]
 #[path = "correlated_write_exists_tests.rs"]
 mod correlated_write_exists_tests;
 
