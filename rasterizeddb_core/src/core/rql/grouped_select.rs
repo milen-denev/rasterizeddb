@@ -578,6 +578,21 @@ fn folds(text: &str) -> bool {
     !calls(text, &|name| AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a)), false).is_empty()
 }
 
+/// PostgreSQL's refusal of an aggregate that reads a window, `sum(lag(v) OVER
+/// ())`. ([`rewrite`] wrote it into the groups' derived table as it stands,
+/// and so again into that one's, without an end.)
+pub(super) fn aggregate_of_a_window(sql: &str) -> Option<(&'static str, String)> {
+    let aggregate = |name: &str| AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a));
+    calls(sql, &aggregate, false).into_iter().find_map(|at| {
+        let call = Call::at(sql, at, name_end(sql.as_bytes(), at))?;
+        let arguments = matching_paren(sql, call.open)? + 1;
+        if over_at_top(&sql[call.open..arguments]) {
+            return Some(("42803", "aggregate function calls cannot contain window function calls".to_string()));
+        }
+        over_at_top(&sql[arguments..call.end]).then(|| ("42P20", "window functions are not allowed in FILTER".to_string()))
+    })
+}
+
 /// The function calls in `text`, outside quotes and subqueries, whose name
 /// `wanted` takes and which are (`over`) or are not followed by `OVER (…)`.
 fn calls(text: &str, wanted: &dyn Fn(&str) -> bool, over: bool) -> Vec<usize> {
@@ -1259,6 +1274,20 @@ mod tests {
         assert!(x.contains("(SELECT sum(v) AS __w0, k + 1 AS __w1 FROM t GROUP BY k + 1) __g"), "{x}");
         let f = rewrite("SELECT g, rank() OVER (ORDER BY count(*) FILTER (WHERE v > 5)) FROM t GROUP BY g").unwrap();
         assert!(f.contains("count(*) FILTER (WHERE v > 5) AS __w1"), "{f}");
+    }
+
+    #[test]
+    fn an_aggregate_of_a_window_is_refused() {
+        for (sql, code) in [
+            ("SELECT sum(v - lag(v) OVER (ORDER BY id)) FROM t", Some("42803")),
+            ("SELECT g, max(CASE WHEN v > 0 THEN rank() OVER () END) FROM t GROUP BY g", Some("42803")),
+            ("SELECT sum(v) FILTER (WHERE row_number() OVER () > 1) FROM t", Some("42P20")),
+            ("SELECT sum(sum(v)) OVER (ORDER BY max(g)), sum(v) FROM t GROUP BY g", None),
+            ("SELECT max((SELECT lag(v) OVER () FROM u LIMIT 1)), count(*) OVER () FROM t", None),
+            ("SELECT sum(over), 'sum(lag(v) OVER ())' FROM t", None),
+        ] {
+            assert_eq!(aggregate_of_a_window(sql).map(|e| e.0), code, "{sql}");
+        }
     }
 
     #[test]

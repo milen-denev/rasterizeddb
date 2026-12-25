@@ -678,6 +678,9 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
     let t = sql.trim().trim_end_matches(';').trim_end();
     let apart = keys_told_apart(t);
     let t = apart.as_deref().unwrap_or(t);
+    if let Some(refusal) = super::grouped_select::aggregate_of_a_window(t) {
+        return Some(Err(refusal));
+    }
     if let Some(over_groups) = super::grouped_select::rewrite(t) {
         // Its grouping sets are in the derived table now.
         return Some(rewrite_within(&over_groups, most).unwrap_or(Ok(over_groups)));
