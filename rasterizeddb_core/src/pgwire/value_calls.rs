@@ -418,7 +418,7 @@ async fn rows_of_items(
                     let (run, name) = &query.calls[*call];
                     let routine = &runs[*run].routine;
                     let value = match routine.return_type.eq_ignore_ascii_case("void") {
-                        true => "CAST(NULL AS text)".to_string(),
+                        true => format!("CAST({value} AS text)"),
                         false => match functions::returned_as(routine, &value, &routine.return_type) {
                             Ok(value) => value,
                             Err(e) => return Ok(Err(refusal(e))),

@@ -2561,7 +2561,7 @@ impl RunCall {
                 _ => "NULL".to_string(),
             };
             let value = match json {
-                _ if ty == "void" => "CAST(NULL AS text)".to_string(),
+                _ if ty == "void" => format!("CAST({value} AS text)"),
                 Some(_) => returned_as(&self.routine, &value, ty)?,
                 None => cast_as(&self.routine, &value, ty)?,
             };
@@ -3630,7 +3630,8 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     call_text_of(routine, None, args, in_from, alias, from)
 }
 
-/// A `void` function's NULL: the call is computed and its value is not given.
+/// A `void` function's NULL, which PostgreSQL gives of SQL's own: the call is
+/// computed and its value is not given.
 /// ([`super::stored_calls`] knows the words.)
 fn nothing_of(call: &str) -> String {
     format!("(CASE WHEN ({call}) IS NULL THEN CAST(NULL AS text) END)")
@@ -3710,8 +3711,15 @@ fn call_text_of(
     } else {
         first_row_only(body, many)
     };
-    if routine.return_type == "void" {
+    if routine.return_type == "void" && routine.language != "plpgsql" {
         return Ok(nothing_of(&value));
+    }
+    if routine.return_type == "void" {
+        let value = format!("(CASE WHEN ({value}) IS NULL THEN CAST('' AS text) ELSE '' END)");
+        return Ok(match maybe_null {
+            Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
+            None => value,
+        });
     }
     let value = cast_as(routine, &value, &routine.return_type)?;
     Ok(match maybe_null {

@@ -588,7 +588,9 @@ async fn pseudo_typed(
             _ => None,
         })
         .collect();
-    let first = *records.first()?;
+    let Some(&first) = records.first() else {
+        return crate::core::rql::wire_types::first_void(database, query, tx, fields).await.map(|at| (at, "void"));
+    };
     if kind != ViewKind::View {
         return Some(first);
     }

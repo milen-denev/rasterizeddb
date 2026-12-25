@@ -159,3 +159,28 @@ async fn a_plain_function_is_a_relation_of_one_row() {
     .await;
 }
 
+/// PL/pgSQL's `void` is an empty value, SQL's a NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_void_function_gives_its_one_value() {
+    agree(&[
+        ("create table t (id int primary key)", &[]),
+        ("insert into t values (1),(2)", &[]),
+        ("create function pv() returns void language plpgsql as $$ begin perform 1; end $$", &[]),
+        ("create function pvr(x int) returns void language plpgsql as $$ begin if x > 1 then return; end if; end $$", &[]),
+        ("create function pvs() returns void language sql as $$ select 1 $$", &[]),
+        ("create function pvn(x int) returns void language plpgsql strict as $$ begin perform x; end $$", &[]),
+        ("select pv()", &[""]),
+        ("select pv() is null, pv()::text = '', pg_typeof(pv())", &["f,t,void"]),
+        ("select * from pv()", &[""]),
+        ("select id, pv() is null from t order by id", &["1,f", "2,f"]),
+        ("select id, pvr(id) is null from t order by id", &["1,f", "2,f"]),
+        ("select pvn(null) is null, pvn(1) is null", &["t,f"]),
+        ("select pvs() is null, pg_typeof(pvs())", &["t,void"]),
+        ("select id, pvs() from t order by id", &["1,NULL", "2,NULL"]),
+        ("select count(*) from t where pv() is null", &["0"]),
+        ("create table vt as select pvs() as v", &["!42P16"]),
+        ("create view vv as select pg_sleep(0) as x", &["!42P16"]),
+    ])
+    .await;
+}
+
