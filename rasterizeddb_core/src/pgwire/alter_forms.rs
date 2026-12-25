@@ -92,6 +92,14 @@ where
     if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    // A new table's owner is told before what follows it: only an owner may
+    // add to it, or start its sequences elsewhere.
+    let mut owned = match steps.first() {
+        Some(Step::Run(sql)) if tag == "CREATE TABLE" && steps.len() > 1 && state.role_rights() => {
+            Box::pin(privilege_statements::about_to_create(database, state, sql)).await
+        }
+        _ => None,
+    };
     let mut ran = Ok(());
     for step in &steps {
         let done = match step {
@@ -101,6 +109,9 @@ where
         if done.is_err() {
             ran = done;
             break;
+        }
+        if let Some(name) = owned.take() {
+            Box::pin(privilege_statements::record_owner(database, state, &name)).await;
         }
     }
     if own_block {
@@ -246,6 +257,8 @@ async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &st
                 return Some(Err(already_there(&to, &table)));
             }
             steps.push(Step::Rename { table: table.clone(), from: k.name.clone(), to });
+        } else if is(0, "RENAME") && on_constraint && let Some(k) = named(4) {
+            return Some(Err(already_there(&k.name, &table)));
         } else if is(0, "VALIDATE") && on_constraint && named(2).is_some() {
             return Some(Err(("55000", "cannot validate NOT ENFORCED constraint".to_string())));
         } else if is(0, "ADD") && on_constraint && let Some(k) = named(2) {

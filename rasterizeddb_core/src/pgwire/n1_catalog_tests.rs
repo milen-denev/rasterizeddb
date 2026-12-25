@@ -29,6 +29,9 @@ async fn a_constraint_that_is_not_enforced_is_listed_and_holds_no_row() {
         ("alter table nc rename constraint k to k2", &[]),
         ("alter table nc add constraint k2 check (a > 0)", &["!42710"]),
         ("alter table nc add constraint k2 check (a > 0) not enforced", &["!42710"]),
+        ("alter table nc add constraint k3 check (a > -9)", &[]),
+        ("alter table nc rename constraint k3 to k2", &["!42710"]),
+        ("alter table nc drop constraint k3", &[]),
         ("alter table nc add check (a > 5) not enforced", &[]),
         ("alter table nc add check (nosuch > 0) not enforced", &["!42703"]),
         ("alter table nc add foreign key (a) references nosuch not enforced", &["!42P01"]),
@@ -107,6 +110,8 @@ async fn what_the_catalogues_tell_of_tables_and_roles() {
     agree(&[
         ("create table t(id int primary key, a int, name text collate \"C\" not null, note text default 'it''s', v varchar(20) default 'x', n numeric(10,2) default 1.5, k int default -1, d date default current_date, b bool default true)", &[]),
         ("select column_name, column_default from information_schema.columns where table_name = 't' and column_default is not null order by ordinal_position", &["note,'it''s'::text", "v,'x'::character varying", "n,1.5", "k,'-1'::integer", "d,CURRENT_DATE", "b,true"]),
+        ("create table tn(a bigint default '5', b float8 default '1.5', c numeric default '5', d numeric default .5, e smallint default 3, f int default '7', g numeric default '1.5', h numeric default -.5, i real default 2.5)", &[]),
+        ("select column_name, column_default from information_schema.columns where table_name = 'tn' order by ordinal_position", &["a,'5'::bigint", "b,'1.5'::double precision", "c,'5'::numeric", "d,0.5", "e,3", "f,7", "g,1.5", "h,'-0.5'::numeric", "i,2.5"]),
         ("create policy pub on t using (true)", &[]),
         ("create role n1t_r", &[]),
         ("create policy one on t to n1t_r using (true)", &[]),
