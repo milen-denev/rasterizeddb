@@ -15146,10 +15146,37 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    // The keys on it that are not enforced depend on it as the others do.
+    let unenforced = match &ddl {
+        crate::core::rql::views::TableDdl::Drop { names, .. } => Box::pin(unenforced_keys_on(database, state, names)).await,
+        _ => Vec::new(),
+    };
+    if let crate::core::rql::views::TableDdl::Drop { cascade: false, .. } = &ddl
+        && let Some((table, child, key)) = unenforced.first()
+    {
+        let shown = crate::core::rql::catalog_views::pg_ident;
+        let message = format!(
+            "cannot drop table {table} because other objects depend on it: constraint {} on table {} depends on table \
+             {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)",
+            shown(key),
+            shown(child)
+        );
+        fail_statement(state, stream, "2BP01", &message).await?;
+        return Ok(true);
+    }
     if crate::core::rql::views::has_any(database)
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
         return Ok(true);
+    }
+    for (_, child, key) in unenforced {
+        let shown = crate::core::rql::catalog_views::pg_ident;
+        crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {}", shown(&key), shown(&child)));
+        let target = crate::core::rql::comments::Target::Unenforced { table: child, name: key };
+        if let Err(e) = crate::core::rql::comments::note(database, target, None, state.current_tx()).await {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            return Ok(true);
+        }
     }
     if let crate::core::rql::views::TableDdl::Drop { names, cascade: true, .. } = &ddl {
         for (child, key) in keys_going_with(database, state, names) {
@@ -15256,6 +15283,25 @@ fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) 
             if !key.is_deleted && !going && !partitioned && !keys.contains(&(child.clone(), key.name.clone())) {
                 keys.push((child, key.name));
             }
+        }
+    }
+    keys
+}
+
+/// The foreign keys `NOT ENFORCED` other tables have on `names`, which are
+/// being dropped: the table referred to, the key's own table and its name.
+async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Vec<(String, String, String)> {
+    // (The engine's own tables have none on them.)
+    if names.iter().all(|n| n.starts_with("__")) {
+        return Vec::new();
+    }
+    let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let mut keys = Vec::new();
+    for (child, key) in crate::core::rql::unenforced::load(database, state.current_tx()).await {
+        let Some(parent) = key.parent() else { continue };
+        let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
+        if let Some(table) = names.iter().find(|n| **n == parent).filter(|_| !going) {
+            keys.push((table.clone(), child, key.name));
         }
     }
     keys

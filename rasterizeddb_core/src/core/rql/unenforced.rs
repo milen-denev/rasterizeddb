@@ -36,6 +36,12 @@ impl Kept {
         self.definition.starts_with("CHECK ")
     }
 
+    /// The table a foreign key refers to.
+    pub(crate) fn parent(&self) -> Option<String> {
+        let at = find_keyword(&self.definition, "REFERENCES", 0).filter(|_| !self.is_check())?;
+        Some(name_at(self.definition.get(at + "REFERENCES ".len()..)?)?.0)
+    }
+
     /// Whether it is over the column `column` of its table.
     pub(crate) fn reads(&self, column: &str) -> bool {
         let own = if self.is_check() { self.body() } else { self.body().split(" REFERENCES ").next().unwrap_or_default() };
@@ -280,6 +286,8 @@ mod tests {
         assert!(kept("CHECK ((a > b)) NOT ENFORCED").reads("b"));
         let key = kept("FOREIGN KEY (a) REFERENCES p(id) NOT ENFORCED");
         assert!(key.reads("a") && !key.reads("id") && !key.is_check());
+        assert_eq!(key.parent().as_deref(), Some("p"));
+        assert_eq!(kept("CHECK ((a > b)) NOT ENFORCED").parent(), None);
         assert_eq!(key.body(), "FOREIGN KEY (a) REFERENCES p(id)");
         assert_eq!(with_parent(&key.definition, "p", "P 2").as_deref(), Some("FOREIGN KEY (a) REFERENCES \"P 2\"(id) NOT ENFORCED"));
         assert_eq!(with_parent(&key.definition, "a", "b"), None);

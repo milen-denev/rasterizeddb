@@ -49,6 +49,29 @@ async fn a_constraint_that_is_not_enforced_is_listed_and_holds_no_row() {
     .await;
 }
 
+/// A table that a key `NOT ENFORCED` refers to goes with `CASCADE` alone, and
+/// the key with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_is_not_enforced_depends_on_its_table() {
+    agree(&[
+        ("create table rp(id int primary key)", &[]),
+        ("create table rc(a int references rp not enforced)", &[]),
+        ("drop table rp", &["!2BP01"]),
+        ("drop table rp cascade", &[]),
+        ("create table rp(id int primary key)", &[]),
+        ("select conname from pg_constraint where conrelid = 'rc'::regclass", &[]),
+        ("alter table rc add foreign key (a) references rp not enforced", &[]),
+        ("begin", &[]),
+        ("drop table rc", &[]),
+        ("drop table rp", &[]),
+        ("commit", &[]),
+        ("create table rp(id int primary key)", &[]),
+        ("create table rc(a int references rp not enforced)", &[]),
+        ("drop table rp, rc", &[]),
+    ])
+    .await;
+}
+
 /// The codes of windows and frames that make no sense.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_window_and_its_frame_are_refused_as_postgresql_refuses_them() {
