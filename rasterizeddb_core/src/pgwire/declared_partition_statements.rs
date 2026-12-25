@@ -87,6 +87,14 @@ impl Loaded {
 
     /// [`Self::condition`] over `keys`, the key columns as they are written.
     fn condition_over(&self, partition: &Partition, mut keys: Vec<String>) -> String {
+        // A row is placed by its value's bytes, so the condition compares
+        // them too (as under `COLLATE "C"`): a row the two disagreed on was
+        // taken for one to be moved, and routed back to where it was.
+        for (name, key) in self.parent.keys.iter().zip(&mut keys) {
+            if !crate::core::rql::collation::of(name, &self.schema.fields).is_binary() {
+                *key = format!("(CASE WHEN TRUE THEN {key} END)");
+            }
+        }
         if let Some(n) = self.parent.buckets() {
             keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
         }

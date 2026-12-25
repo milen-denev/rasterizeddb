@@ -239,6 +239,14 @@ async fn a_generated_column_is_no_partition_key() {
     ok(&db, &mut s, "CREATE TABLE spelt_d PARTITION OF spelt DEFAULT").await;
     ok(&db, &mut s, "INSERT INTO spelt VALUES (1, 'ab'), (2, 'AB')").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM spelt WHERE n = 'Ab'").await, "2");
+    // Its rows are moved by the bytes they are placed by.
+    ok(&db, &mut s, "UPDATE spelt SET n = 'x' WHERE a = 3").await;
+    assert_eq!(lines(&db, &mut s, "SELECT a, n FROM spelt ORDER BY a").await, "1|ab 2|AB");
+    ok(&db, &mut s, "UPDATE spelt SET n = 'Ab' WHERE a = 1").await;
+    assert_eq!(lines(&db, &mut s, "SELECT a, n FROM spelt ORDER BY a").await, "1|Ab 2|AB");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM spelt_1").await, "0");
+    ok(&db, &mut s, "UPDATE spelt SET n = 'ab' WHERE n = 'AB'").await;
+    assert_eq!(lines(&db, &mut s, "SELECT a, n FROM spelt_1 ORDER BY a").await, "1|ab 2|ab");
 
     // One made before that was refused, whose rows are in its default
     // partition: read, not looked for where the key says.
