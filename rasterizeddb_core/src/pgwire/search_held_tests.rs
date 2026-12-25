@@ -338,6 +338,8 @@ async fn a_view_and_a_derived_table_are_searched() {
     assert_eq!(found(&db, &mut s, "SELECT id FROM v WHERE search(body, 'password') ORDER BY search_score() DESC LIMIT 5").await, ["a1", "b1", "b3"]);
     assert_eq!(found(&db, &mut s, "SELECT id FROM brief WHERE search(body, 'pasword')").await, ["a1", "a2", "b1", "b3"]);
     assert_eq!(found(&db, &mut s, "SELECT id FROM (SELECT * FROM docs) d WHERE search(d.body, 'invoice')").await, ["b2"]);
+    // An alias that begins as the name of a session's temporary table goes on.
+    assert_eq!(found(&db, &mut s, "SELECT tmp_d.id FROM (SELECT * FROM docs) tmp_d WHERE search(tmp_d.body, 'invoice')").await, ["b2"]);
     let made = [
         "SELECT id FROM made WHERE search(body, 'password')",
         "SELECT id FROM (SELECT id, kind AS body FROM docs) d WHERE search(body, 'password')",
@@ -351,6 +353,8 @@ async fn a_view_and_a_derived_table_are_searched() {
     let seen = found(&db, &mut s, "SELECT id FROM v WHERE body LIKE '%password%'").await;
     assert_eq!(found(&db, &mut s, "SELECT id FROM v WHERE search(body, 'password') ORDER BY search_score() DESC LIMIT 5").await, seen);
     assert_eq!(found(&db, &mut s, "SELECT id FROM (SELECT * FROM docs) d WHERE search(d.body, 'password')").await, ["b1", "b3"]);
+    let joined = "SELECT tmp_d.id FROM docs tmp_d JOIN own o ON o.tid = tmp_d.tenant_id WHERE search(tmp_d.body, 'password')";
+    assert_eq!(found(&db, &mut s, joined).await, ["b1", "b3"]);
 }
 
 /// A partitioned table is searched through its partitions, typing errors
