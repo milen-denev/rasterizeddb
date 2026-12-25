@@ -8990,6 +8990,7 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     if let Some(message) = crate::core::rql::unique_key::exclusion_refusal(query, |name| database.has_table(name)) {
         return error_response(&message);
     }
+    crate::core::rql::functions::read_names(&database).await;
     let rewritten = match crate::pgwire::rewrite_statement_text(&database, query) {
         Ok(text) => text,
         Err((_, message)) => return error_response(&message),

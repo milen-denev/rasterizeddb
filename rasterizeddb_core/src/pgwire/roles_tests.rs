@@ -2171,8 +2171,19 @@ async fn a_relation_is_read_by_a_name_and_not_as_a_function() {
         "CREATE TABLE version (id INT PRIMARY KEY)",
         "CREATE TABLE both (id INT PRIMARY KEY)",
         "CREATE FUNCTION both(n INT) RETURNS INT LANGUAGE sql AS 'SELECT n + 1'",
+        "CREATE TABLE bothers (id INT PRIMARY KEY)",
+        "INSERT INTO bothers (id) VALUES (1)",
+        "GRANT SELECT ON bothers TO reader",
     ] {
         ok(&db, &mut s, sql).await;
+    }
+    for role in [None, Some("reader")] {
+        act_as(&mut s, role);
+        // (A function's name in the table's makes the table none.)
+        for sql in ["SELECT * FROM bothers()", "EXPLAIN SELECT * FROM bothers()", "SELECT count(*) FROM bothers() x"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42883"), "{sql}: {e}");
+        }
     }
     for role in [None, Some("reader")] {
         act_as(&mut s, role);
@@ -2384,6 +2395,27 @@ async fn a_declaration_reads_with_the_rights_of_its_role() {
     ok(&db, &mut s, "CREATE TABLE lent (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given)").await;
     ok(&db, &mut s, "INSERT INTO lent (id) VALUES (1)").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT a FROM lent").await.as_deref(), Some("c"));
+    for (table, sql) in [
+        ("lent_temp", "CREATE TEMP TABLE lent_temp (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given)"),
+        ("given_temp", "CREATE TEMP TABLE given_temp (id INT PRIMARY KEY, b given)"),
+        ("lent_like", "CREATE TABLE lent_like (LIKE base, b given)"),
+        ("lent", "ALTER TABLE lent ADD COLUMN d given"),
+        ("lent", "ALTER TABLE lent ALTER COLUMN b SET DEFAULT lent_f()"),
+    ] {
+        ok(&db, &mut s, sql).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} (id) VALUES (7)")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT b FROM {table} WHERE id = 7")).await.as_deref(), Some("c"), "{sql}");
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id = 7")).await;
+    }
+    // Neither lends the table to what the role writes itself.
+    for sql in [
+        "CREATE TABLE no1 (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1))",
+        "CREATE TEMP TABLE no2 (id INT PRIMARY KEY, b given, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1))",
+        "CREATE TABLE no3 (LIKE lent, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1), e given)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
     // A superuser's own declarations are as they were.
     act_as(&mut s, None);
     ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;
@@ -2513,6 +2545,32 @@ async fn a_domain_reads_with_the_rights_of_its_owner() {
     ok(&db, &mut s, "ALTER TABLE src ENABLE ROW LEVEL SECURITY").await;
     act_as(&mut s, Some("user_role"));
     refused(&db, &mut s, "CREATE TABLE a2 (id INT PRIMARY KEY, c first_v)").await;
+}
+
+/// A type or a domain is its owner's to change, whoever's tables have a
+/// column of it: PostgreSQL asks for no right to those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_is_changed_in_the_tables_of_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "user_role"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, user_role").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    act_as(&mut s, Some("user_role"));
+    ok(&db, &mut s, "CREATE TABLE theirs (id INT PRIMARY KEY, m mood, n small)").await;
+    ok(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (1, 'sad', 5)").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'").await;
+    let e = refused(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_least CHECK (VALUE > 9)").await;
+    assert!(e.contains("23514"), "{e}");
+    ok(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_most CHECK (VALUE < 9)").await;
+    ok(&db, &mut s, "ALTER DOMAIN small SET NOT NULL").await;
+    refused(&db, &mut s, "SELECT m FROM theirs").await;
+    act_as(&mut s, Some("user_role"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT m FROM theirs WHERE id = 1").await.as_deref(), Some("low"));
+    refused(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (2, 'ok', 10)").await;
 }
 
 /// A read of one table's `xmin` is described as it runs, beside a table the
@@ -2726,6 +2784,34 @@ async fn a_block_drops_what_its_dropped_table_had() {
         }
     }
     refused(&db, &mut s, "SELECT id FROM t").await;
+    // Each kind of index, and the one of the table that takes its place.
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT)").await;
+    for sql in ["CREATE INDEX t_v ON t (v)", "CREATE UNIQUE INDEX t_w ON t (w)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "INSERT INTO t (id, v, w) VALUES (1, 1, 1)").await;
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "DROP INDEX IF EXISTS t_v",
+        "DROP INDEX IF EXISTS t_w",
+        "DROP INDEX IF EXISTS t_pkey",
+        "SAVEPOINT one",
+        "DROP INDEX IF EXISTS t_v",
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON u (v)",
+        "DROP INDEX t_v",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON t (v)",
+        "DROP INDEX t_v",
+        "ROLLBACK",
+        "INSERT INTO t (id, v, w) VALUES (2, 1, 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "INSERT INTO t (id, v, w) VALUES (3, 1, 1)").await;
+    assert!(e.contains("23505"), "{e}");
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
 }
 
 /// A column in an array's elements is a column, whatever relation has its

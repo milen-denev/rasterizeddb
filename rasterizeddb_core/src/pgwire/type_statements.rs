@@ -32,6 +32,10 @@ async fn replace_constraint(
     let old = format!("{}{}__{}", user_types::CONSTRAINT_PREFIX, old_type, column);
     let mut statements = vec![format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&old))];
     if let Some(set) = update {
+        // The type's owner's to change, in whoever's table.
+        if let Some(rights) = &state.rights {
+            rights.note(table, crate::core::rights::READ | crate::core::rights::UPDATE);
+        }
         statements.push(format!("UPDATE {} SET {set}", quote_ident(table)));
     }
     statements.push(format!("ALTER TABLE {} ADD {}", quote_ident(table), user_types::column_constraint(def, column, array)));
@@ -47,6 +51,14 @@ async fn replace_constraint(
         }
     }
     Ok(Ok(()))
+}
+
+/// The rows of `table`, whoever's it is, are the domain's owner's to have
+/// tested by the engine: only whether one fails is told.
+fn allow_probe(state: &SessionState, table: &str) {
+    if let Some(rights) = &state.rights {
+        rights.note(table, crate::core::rights::READ);
+    }
 }
 
 /// Deletes what the privilege catalogue holds of the dropped `kind` `name`,
@@ -473,6 +485,7 @@ async fn alter_domain(
             for (table, column) in &columns {
                 let test = domains::value_as(expr, &quote_ident(column));
                 let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
+                allow_probe(state, table);
                 match view_statements::run_internal(database, state, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err((
@@ -575,6 +588,7 @@ async fn alter_domain(
             }
             for (table, column) in &columns {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
+                allow_probe(state, table);
                 match view_statements::run_internal(database, state, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err(("23502", format!("column \"{column}\" of table \"{table}\" contains null values"))));

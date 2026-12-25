@@ -165,7 +165,9 @@ async fn a_catalogue_is_opened_by_the_engine_alone() {
         };
         let asked = held(Runs::Asked(of()), ask()).await;
         assert_eq!(asked.is_ok(), opened, "{name} ({mode:?}) in {text}: {asked:?}");
-        assert!(held(Runs::Asked(of()), engine_step(Step::Catalogue, ask())).await.is_ok(), "{name} by a step");
+        // (A step is told from where it is called: inside the statement.)
+        let by_a_step = held(Runs::Asked(of()), async { engine_step(Step::Catalogue, ask()).await }).await;
+        assert!(by_a_step.is_ok(), "{name} by a step: {by_a_step:?}");
         assert!(held(Runs::Asked(of().of_the_catalogues()), ask()).await.is_ok() || mode == write, "{name} by a front end");
     }
 }

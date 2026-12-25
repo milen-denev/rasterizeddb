@@ -970,6 +970,12 @@ impl Opens {
 fn references(sql: &str) -> Vec<crate::core::rql::lock_set::RelationRef> {
     #[allow(unused_mut)]
     let mut read = crate::core::rql::lock_set::relation_references(sql);
+    // Those of a declaration's expressions, a domain's among them, which its
+    // check read each by itself.
+    let (queries, source) = crate::core::rql::lock_set::declared_queries(sql);
+    if !source {
+        read.extend(queries.iter().flat_map(|query| crate::core::rql::lock_set::relation_references(query)));
+    }
     #[cfg(any(test, feature = "test_tokens"))]
     read.retain(|r| !test_hooks::passed_over(&r.name));
     read

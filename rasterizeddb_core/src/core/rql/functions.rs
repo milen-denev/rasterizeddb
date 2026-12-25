@@ -587,6 +587,29 @@ pub fn calls_no_routine(database: &Database, sql: &str) -> bool {
         && !registry.names.iter().any(|e| crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
 }
 
+/// Whether no routine is kept by `name`, by names read within the reload
+/// interval ([`read_names`]); `false` when they are due to be read again.
+pub(crate) fn is_no_routine(database: &Database, name: &str) -> bool {
+    if !database.has_table(FUNCTION_TABLE) {
+        return true;
+    }
+    let registry = &database.functions;
+    let loaded_at = registry.loaded_at.load(Ordering::Acquire);
+    loaded_at != 0 && now_ms().saturating_sub(loaded_at) < RELOAD_AFTER_MS && !registry.names.contains_key(name)
+}
+
+/// Reads the names of `database`'s routines when they are due, for what
+/// cannot wait for them ([`is_no_routine`]).
+pub(crate) async fn read_names(database: &Arc<Database>) {
+    let due = database.has_table(FUNCTION_TABLE) && {
+        let loaded_at = database.functions.loaded_at.load(Ordering::Acquire);
+        loaded_at == 0 || now_ms().saturating_sub(loaded_at) >= RELOAD_AFTER_MS
+    };
+    if due {
+        Box::pin(may_call_a_routine(database, "")).await;
+    }
+}
+
 /// Adds the routines `tx` sees to the names statements are checked for
 /// (`rql::applied_names`).
 pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {

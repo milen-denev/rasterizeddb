@@ -322,16 +322,16 @@ async fn create(
         }
     }
     tri!(run_plain(database, state, &format!("CREATE TABLE {} {body}", quote_ident(name)), true).await?);
+    // All three are the role's that made them, as a table of its `CREATE
+    // TABLE` is: with no owner, only a superuser could use any of them. Each
+    // table's as it is made: the rule is asked of the one, and the view made
+    // of both, with the role's right to read them.
+    privilege_statements::record_owner(database, state, name).await;
     let (declared, names) = tri!(columns_of(database, name));
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));
     tri!(run_plain(database, state, &make, true).await?);
-    // All three are the role's that made them, as a table of its `CREATE
-    // TABLE` is: with no owner, only a superuser could use any of them. The
-    // tables' first: the view is made with the role's right to read them.
-    for made in [name, &settled] {
-        privilege_statements::record_owner(database, state, made).await;
-    }
+    privilege_statements::record_owner(database, state, &settled).await;
     tri!(run_plain(database, state, &view_of(name, &settled, &whole, &names), true).await?);
     if !database.has_table(TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
@@ -540,6 +540,15 @@ async fn move_in(
     if let Some(owner) = crate::core::rql::privileges::owner_of(&acl, name) {
         let superuser = crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser);
         let as_owner = Principal { name: owner.to_string(), superuser, authenticated: true };
+        // The two statements were asked for with the move, over every row of
+        // the table: the settled side may be another's.
+        use crate::core::rights::{DELETE, INSERT, READ, Rights};
+        let rights = Rights::of(owner, own.state.temp_session);
+        for (table, bits) in [(name, READ | DELETE), (found.settled.as_str(), READ | INSERT)] {
+            rights.note(table, bits);
+            rights.note_free(table);
+        }
+        own.state.rights = Some(rights);
         job = Some(std::mem::replace(&mut own.state.principal, as_owner));
     }
     own.state.system_catalog = false;
@@ -551,6 +560,7 @@ async fn move_in(
     own.state.system_catalog = true;
     if let Some(job) = job {
         own.state.principal = job;
+        own.state.rights = None;
     }
     moved?;
     // Each row on one side: as many came as were asked for, and none is left.
