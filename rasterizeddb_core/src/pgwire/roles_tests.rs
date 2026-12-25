@@ -4464,3 +4464,76 @@ async fn a_word_of_the_grammar_calls_no_roles_function() {
         }
     }
 }
+
+/// A function's body reads what it names itself, and never a column of the
+/// statement or the view that calls it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_names_no_column_of_the_text_it_is_called_in() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ann", "eve"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO ann, eve",
+        "CREATE TABLE kept (k INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO kept VALUES (1, 'hidden')",
+        "GRANT SELECT (k), DELETE ON kept TO eve",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("eve"));
+    for sql in [
+        "CREATE TABLE eves (k INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO eves VALUES (1, 'eves')",
+        "CREATE FUNCTION idf(k int) RETURNS text LANGUAGE sql AS 'SELECT k::text'",
+        "CREATE FUNCTION bare() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT secret'",
+        "CREATE FUNCTION bare_block() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN secret; END $$",
+        "CREATE FUNCTION inner_q(n int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT (SELECT secret) FROM generate_series(1, n) g LIMIT 1'",
+        "CREATE FUNCTION whole() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT kept.secret'",
+        "CREATE FUNCTION theirs() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT secret FROM eves WHERE k = 1'",
+        "CREATE FUNCTION given(secret text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT secret'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT k FROM kept").await.as_deref(), Some("1"));
+    for sql in [
+        "SELECT secret FROM kept",
+        "SELECT bare() FROM kept",
+        "SELECT k, 'x' || bare() FROM kept",
+        "SELECT bare_block() FROM kept",
+        "SELECT inner_q(k) FROM kept",
+        "SELECT whole() FROM kept",
+        "DELETE FROM kept RETURNING bare()",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(!e.contains("hidden"), "{sql}: {e}");
+    }
+    // What it reads itself, and what it is given, as before.
+    assert_eq!(first_cell(&db, &mut s, "SELECT theirs() FROM kept").await.as_deref(), Some("eves"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT given('a') FROM kept").await.as_deref(), Some("a"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT given(k::text) FROM kept").await.as_deref(), Some("1"));
+
+    // A view that calls another role's function, which is then replaced.
+    act_as(&mut s, Some("ann"));
+    for sql in [
+        "CREATE TABLE anns (k INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO anns VALUES (1, 'hidden')",
+        "CREATE VIEW anns_view AS SELECT idf(k) AS i FROM anns",
+        "CREATE TABLE anns_rows (k INT PRIMARY KEY, secret TEXT)",
+        "INSERT INTO anns_rows VALUES (1, 'hidden')",
+        "ALTER TABLE anns_rows ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON anns_rows USING (idf(k) IS NOT NULL)",
+        "GRANT SELECT ON anns_view TO eve",
+        "GRANT SELECT (k) ON anns_rows TO eve",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("eve"));
+    for sql in ["SELECT i FROM anns_view", "SELECT k FROM anns_rows"] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("1"), "{sql}");
+    }
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION idf(k int) RETURNS text LANGUAGE sql AS 'SELECT secret'").await;
+    for sql in ["SELECT i FROM anns_view", "SELECT k FROM anns_rows", "CREATE MATERIALIZED VIEW eves_copy AS SELECT * FROM anns_view"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(!e.contains("hidden"), "{sql}: {e}");
+    }
+}

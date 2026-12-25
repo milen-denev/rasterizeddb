@@ -141,6 +141,18 @@ enum Read {
     None,
 }
 
+/// What the text is that [`Scope::bind`] puts beside another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Put {
+    /// The arguments of a call, into the function's body.
+    Arguments,
+    /// What an argument brings in by name, into it as well: put in as it is
+    /// kept, and not as it is written there.
+    Brought,
+    /// A function's body, into the statement that calls it.
+    Body,
+}
+
 /// The arguments of a call as the body takes them.
 #[derive(Default)]
 pub(crate) struct Bound {
@@ -987,6 +999,12 @@ impl<'a> Scope<'a> {
         Read::None
     }
 
+    /// Whether a relation that can be named at the token `i` is known to have
+    /// the column `word`.
+    fn surely_has(&self, word: &str, i: usize) -> bool {
+        self.has.get(word).is_some_and(|(surely, _)| self.around(i).iter().flatten().any(|n| surely.binary_search(n).is_ok()))
+    }
+
     /// Of the items `has`, in the order they are written, the one whose
     /// column `word` is the one column a join by it (`USING (word)`, `NATURAL
     /// JOIN`) makes of theirs. `None` when they are not so joined, or in full,
@@ -1233,16 +1251,19 @@ impl<'a> Scope<'a> {
     /// of this text, `args` with where each begins, for `body` to take: each
     /// column that `body` could answer for written with the name of the
     /// relation it is of. `None` when `body` could answer for none.
-    /// `as_kept` when they are put in as they are kept, and not as written
-    /// here (what an argument brings in by name): a column that a relation
-    /// only may have, which would be the body's where it has not, is refused.
+    /// As [`Put::Brought`] they are put in as they are kept, and not as written
+    /// here: a column that a relation only may have, which would be the body's
+    /// where it has not, is refused. As [`Put::Body`] the text is the body of
+    /// `function` and `body` the statement around it: a column that is one of
+    /// the text's own stays as it is, and one that is none of them is refused
+    /// where the statement could answer for it.
     pub(crate) fn bind(
         &self,
         function: &str,
         call: &Range<usize>,
         args: &[(usize, &str)],
         body: &Scope<'_>,
-        as_kept: bool,
+        put: Put,
     ) -> Result<Option<Bound>, Refusal> {
         let t = &self.text;
         if t.is_overfull() || body.text.is_overfull() {
@@ -1267,6 +1288,15 @@ impl<'a> Scope<'a> {
             }
         };
         let unclear = |word: &str| -> Result<Option<Bound>, Refusal> {
+            if put == Put::Body {
+                return Err((
+                    "0A000",
+                    format!(
+                        "function {function}: it cannot be told whose \"{word}\" is in its body, and the statement that calls it may \
+                         have one; name the relation of the column there (t.col)"
+                    ),
+                ));
+            }
             Err((
                 "0A000",
                 format!(
@@ -1288,8 +1318,10 @@ impl<'a> Scope<'a> {
                 };
                 if self.names[i] || t.after_dot(i) && i > first {
                     // (A relation called as an item of the body's own WITH
-                    // would be that item there.)
+                    // would be that item there. One that a body reads is
+                    // told from the statement's by `with_items_renamed`.)
                     if self.names[i]
+                        && put != Put::Body
                         && let Some(word) = t.word(i)
                         && body.text.ctes.iter().any(|item| item.name.eq_ignore_ascii_case(&word))
                     {
@@ -1340,6 +1372,10 @@ impl<'a> Scope<'a> {
                 if !body.answers(&word) || self.no_column(written, first) {
                     continue;
                 }
+                // The body's own, wherever in it: never the statement's.
+                if put == Put::Body && self.surely_has(&word, written) {
+                    continue;
+                }
                 // The session's own, unless the body would read a column.
                 let session = !*quoted && t.any(written, VALUES);
                 if session && !body.knows(&word) {
@@ -1359,7 +1395,7 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 match read {
-                    Read::Of(_, false) if as_kept => {
+                    Read::Of(_, false) if put == Put::Brought => {
                         return Err((
                             "0A000",
                             format!(
@@ -1382,7 +1418,7 @@ impl<'a> Scope<'a> {
                     Read::Of(..) | Read::Several | Read::Unknown => return unclear(&word),
                     // The column a CHECK or an index is of: it is there, and
                     // no query around the call names its table.
-                    Read::None if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 => {
+                    Read::None if put != Put::Body && self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 => {
                         return Err((
                             "0A000",
                             format!(
@@ -1551,7 +1587,7 @@ mod tests {
             .into_iter()
             .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a))
             .collect();
-        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known), false)?;
+        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known), Put::Arguments)?;
         // One that need not be bound is put in as it is given.
         Ok(bound.unwrap_or_else(|| Bound { args: args.iter().map(|(_, a)| a.to_string()).collect(), ..Bound::default() }))
     }
@@ -1949,7 +1985,7 @@ mod tests {
         let brought = |query: &str| {
             let text = format!("({query})");
             let body = Scope::read(BODY, &known);
-            let got = Scope::read(&text, &known).bind("f", &(0..0), &[(0, text.as_str())], &body, true);
+            let got = Scope::read(&text, &known).bind("f", &(0..0), &[(0, text.as_str())], &body, Put::Brought);
             got.map(|_| ()).map_err(|e| e.0)
         };
         for query in [
@@ -1965,6 +2001,38 @@ mod tests {
         for query in ["SELECT max(id) FROM mine", "SELECT max(v) FROM mine, h()", "SELECT max(q.id) FROM (SELECT (id) FROM mine) q", "SELECT max(id) FROM (SELECT * FROM mine) q"] {
             assert_eq!(brought(query), Ok(()), "{query}");
         }
+    }
+
+    /// A body put beside the relations of a statement names none of their
+    /// columns.
+    #[test]
+    fn a_body_reads_its_own_relations_alone() {
+        let put = |body: &str, around: &str| {
+            let text = format!("({body})");
+            let around = Scope::read(around, &known);
+            let got = Scope::read(&text, &known).bind("f", &(0..0), &[(0, text.as_str())], &around, Put::Body);
+            got.map(|bound| bound.map_or_else(|| text.clone(), |bound| bound.args.concat())).map_err(|e| e.0)
+        };
+        for around in ["SELECT f() FROM sal", "DELETE FROM sal RETURNING f()", "UPDATE sal SET name = f()", "SELECT 1 FROM mine, (SELECT f() FROM sal) q"] {
+            for body in ["SELECT secret", "SELECT \"secret\"", "SELECT upper(secret)", "SELECT (SELECT secret FROM mine)", "SELECT sal", "SELECT id FROM mine ORDER BY secret"] {
+                assert_eq!(put(body, around), Err("42703"), "{body}: {around}");
+            }
+            assert_eq!(put("SELECT sal.secret", around), Err("42P01"), "{around}");
+            assert_eq!(put("SELECT secret FROM (SELECT (id) FROM mine) q, h()", around), Err("0A000"), "{around}");
+            for body in [
+                "SELECT secret FROM sal WHERE id = $1",
+                "SELECT name FROM (SELECT name FROM words) q ORDER BY name",
+                "SELECT (SELECT secret FROM mine WHERE v = name) FROM sal",
+                "SELECT id FROM mine JOIN other USING (id)",
+                "SELECT v AS secret FROM mine ORDER BY secret",
+                "SELECT upper($1), 'secret', now()",
+            ] {
+                assert_eq!(put(body, around), Ok(format!("({body})")), "{body}: {around}");
+            }
+            // One that a relation of its own may have is said to be of it.
+            assert_eq!(put("SELECT secret FROM h()", around).as_deref(), Ok("(SELECT \"h\".secret FROM h())"), "{around}");
+        }
+        assert_eq!(put("SELECT secret", "SELECT f() FROM mine").as_deref(), Ok("(SELECT secret)"));
     }
 
     #[test]

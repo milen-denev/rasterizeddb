@@ -1088,7 +1088,7 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
     let mut changed = false;
     // The table's owner wrote it (`functions::marked_for`).
     text = functions::marked_for_relation(database, text, table, tx).await.map_err(|e| ("XX000", e))?;
-    if let Some(inlined) = functions::inline_calls(database, &text, tx, Some(actor.role), true, &[]).await? {
+    if let Some(inlined) = functions::inline_apart(database, &text, tx, actor.role).await? {
         text = inlined;
         changed = true;
     }
@@ -1117,7 +1117,7 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
     }
     if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await? {
         // A function a view's query calls, as the view's.
-        text = functions::inline_as_owners(database, &expanded, tx, caller, None, &[]).await?.unwrap_or(expanded);
+        text = functions::inline_in_views(database, &expanded, tx, caller, None).await?.unwrap_or(expanded);
         changed = true;
     }
     if changed {

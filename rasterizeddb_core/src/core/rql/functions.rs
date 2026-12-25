@@ -24,6 +24,11 @@
 //! END` is inlined the same way; any other plpgsql body is kept (a trigger's
 //! function is run by `rql::triggers`) and refused if called as a value.
 //!
+//! A body put in is beside the statement's own relations, and has nothing to
+//! do with them: a name in it is of what the body reads itself. In a body that
+//! is held to other rights than the text around it, one that is not is refused
+//! ([`read_apart`]).
+//!
 //! A procedure's body is its statements, run in order by `CALL` in the
 //! caller's transaction.
 //!
@@ -45,7 +50,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::call_scope::{self, Bound, Scope, Taken};
+use crate::core::rql::call_scope::{self, Bound, Put, Scope, Taken};
 use crate::core::rql::views::{ViewDef, ViewKind};
 
 /// The system table routines are kept in.
@@ -1095,6 +1100,12 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> String {
         .zip(&routine.arg_types)
         .map(|(arg, ty)| format!("CAST(({arg}) AS {ty})"))
         .collect();
+    put_for_parameters(body, routine, &typed)
+}
+
+/// `body` with each of `typed` for the parameter of `routine` it is of
+/// ([`substitute`]).
+fn put_for_parameters(body: &str, routine: &Routine, typed: &[String]) -> String {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 16);
     let mut i = 0;
@@ -1516,6 +1527,81 @@ fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
     out
 }
 
+/// Reads into `views` those of `named` that are views and not in it.
+async fn read_views(
+    database: &Arc<Database>,
+    named: std::collections::HashSet<String>,
+    views: &mut std::collections::HashMap<String, ViewDef>,
+    tx: Option<TxId>,
+) -> Result<(), Refusal> {
+    let unread: Vec<String> = named.into_iter().filter(|n| !views.contains_key(n) && database.views.contains(n)).collect();
+    if !unread.is_empty() {
+        let found = crate::core::rql::views::views_among(database, &unread, tx).await.map_err(|e| ("XX000", e))?;
+        views.extend(found.into_iter().map(|v| (v.name.clone(), v)));
+    }
+    Ok(())
+}
+
+/// The columns of the table, the view (one of `views`) or the catalogue's
+/// relation `name`, in the order an alias names them; those of the engine's
+/// own last.
+fn columns_named(database: &Database, views: &std::collections::HashMap<String, ViewDef>, name: &str) -> Option<Vec<String>> {
+    if let Some(view) = views.get(name).filter(|view| !view.columns.is_empty()) {
+        return Some(view.columns.clone());
+    }
+    let Some(view) = database.schema_view(name) else {
+        let columns = crate::core::rql::catalog_views::columns_of(&name.to_ascii_lowercase())?;
+        return Some(columns.iter().map(|(name, _)| name.to_string()).collect());
+    };
+    let mut fields: Vec<_> = view.schema().fields.iter().filter(|f| !f.is_deleted).collect();
+    fields.sort_by_key(|f| (crate::core::rql::nullable::is_hidden(&f.name), f.write_order));
+    let named = fields.into_iter().map(|f| f.name.clone()).collect();
+    Some(named)
+}
+
+/// `routine` with a body that names no column of `text`, the statement it is
+/// put into: `AS 'SELECT secret'` was there the column `secret` of the
+/// statement's table, with the rights that the statement, or the view the
+/// call is in, reads it by. Such a name is refused, as it is where a function
+/// is run by itself; one that a relation of the body may have is written with
+/// that relation's name. `None` where the body stays as it is. `scope` and
+/// `views` are as for [`bound_arguments`].
+async fn read_apart<'t>(
+    database: &Arc<Database>,
+    text: &'t str,
+    scope: &mut Option<Scope<'t>>,
+    views: &mut std::collections::HashMap<String, ViewDef>,
+    routine: &Routine,
+    tx: Option<TxId>,
+) -> Result<Option<Routine>, Refusal> {
+    // (One that no call can put in is refused by `call_text`.)
+    let Some(query) = body_query(routine) else { return Ok(None) };
+    // Its parameters are no names of its own.
+    let places: Vec<String> = (1..=routine.arg_types.len()).map(|n| format!("${n}")).collect();
+    let query = format!("({})", put_for_parameters(&query, routine, &places));
+    crate::core::rql::views::may_name_a_view(database, text).await;
+    let mut named = call_scope::views_of(&query);
+    if scope.is_none() {
+        named.extend(call_scope::views_of(text));
+    }
+    read_views(database, named, views, tx).await?;
+    let columns = |name: &str| columns_named(database, &*views, name);
+    let around = &*scope.get_or_insert_with(|| Scope::read(text, &columns));
+    if !around.reads() {
+        return Ok(None);
+    }
+    let bound = Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], around, Put::Body)?;
+    let Some(written) = bound.and_then(|bound| bound.args.into_iter().next()).filter(|written| *written != query) else {
+        return Ok(None);
+    };
+    Ok(Some(Routine {
+        body: written[1..written.len() - 1].to_string(),
+        language: "sql".to_string(),
+        arg_names: vec![String::new(); routine.arg_types.len()],
+        ..routine.clone()
+    }))
+}
+
 /// The arguments of `call`, written in `text`, as the body of `routine` takes
 /// them, which reads with rights the caller has not ([`Scope::bind`]): put
 /// into it, `f(secret)` read the column of a table that only the function may
@@ -1544,11 +1630,7 @@ async fn bound_arguments<'t>(
     if scope.is_none() {
         unread.extend(call_scope::views_of(text));
     }
-    let unread: Vec<String> = unread.into_iter().filter(|n| !views.contains_key(n) && database.views.contains(n)).collect();
-    if !unread.is_empty() {
-        let found = crate::core::rql::views::views_among(database, &unread, tx).await.map_err(|e| ("XX000", e))?;
-        views.extend(found.into_iter().map(|v| (v.name.clone(), v)));
-    }
+    read_views(database, unread, views, tx).await?;
     // What the arguments bring in by name: the bodies of the functions they
     // call and the queries of the views they read, and what those do. Each as
     // it is put in: a name the engine answers is its writer's own function
@@ -1593,20 +1675,7 @@ async fn bound_arguments<'t>(
             }
         }
     }
-    let columns = |name: &str| -> Option<Vec<String>> {
-        if let Some(view) = views.get(name).filter(|view| !view.columns.is_empty()) {
-            return Some(view.columns.clone());
-        }
-        let Some(view) = database.schema_view(name) else {
-            let columns = crate::core::rql::catalog_views::columns_of(&name.to_ascii_lowercase())?;
-            return Some(columns.iter().map(|(name, _)| name.to_string()).collect());
-        };
-        // In the order an alias names them; those of the engine's own last.
-        let mut fields: Vec<_> = view.schema().fields.iter().filter(|f| !f.is_deleted).collect();
-        fields.sort_by_key(|f| (crate::core::rql::nullable::is_hidden(&f.name), f.write_order));
-        let named = fields.into_iter().map(|f| f.name.clone()).collect();
-        Some(named)
-    };
+    let columns = |name: &str| columns_named(database, &*views, name);
     let body = Scope::read(&body, &columns);
     if !body.reads() {
         return Ok(None);
@@ -1616,10 +1685,10 @@ async fn bound_arguments<'t>(
     // one that something there only may have.
     for query in &brought {
         let query = format!("({query})");
-        Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], &body, true)?;
+        Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], &body, Put::Brought)?;
     }
     let args: Vec<(usize, &str)> = call.at.iter().copied().zip(call.args.iter().map(String::as_str)).collect();
-    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body, false)
+    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body, Put::Arguments)
 }
 
 /// `body` with its strings in the standard form and no comments, as the text
@@ -1725,6 +1794,12 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
 /// NULL of its type for each parameter: what the check of a function's body
 /// reads. `None` for one no call can put in, or that holds no query.
 pub(crate) fn query_put_in(routine: &Routine) -> Option<String> {
+    let nulls = vec!["NULL".to_string(); routine.arg_types.len()];
+    body_query(routine).map(|body| substitute(&body, routine, &nulls))
+}
+
+/// [`query_put_in`] with its parameters as they are written.
+fn body_query(routine: &Routine) -> Option<String> {
     let body = match routine.language.as_str() {
         "sql" => plain_body(&routine.body).ok()?,
         "plpgsql" => {
@@ -1734,8 +1809,7 @@ pub(crate) fn query_put_in(routine: &Routine) -> Option<String> {
         }
         _ => return None,
     };
-    let nulls = vec!["NULL".to_string(); routine.arg_types.len()];
-    (!body.contains(';')).then(|| substitute(&body, routine, &nulls))
+    (!body.contains(';')).then_some(body)
 }
 
 /// What a call is written with, beyond the call.
@@ -1886,7 +1960,14 @@ pub async fn inline_calls(
     invokers_only: bool,
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
-    inline_marked(database, sql, tx, role, invokers_only, None, None, writers).await
+    inline_marked(database, sql, tx, role, invokers_only, None, None, writers, false).await
+}
+
+/// [`inline_calls`] of the functions that run as who calls them, for text
+/// that is not all `role`'s own (a policy's, a view's written out): what they
+/// name is told from what the text reads ([`read_apart`]).
+pub(crate) async fn inline_apart(database: &Arc<Database>, sql: &str, tx: Option<TxId>, role: &str) -> Result<Option<String>, Refusal> {
+    inline_marked(database, sql, tx, Some(role), true, None, None, &[], true).await
 }
 
 /// [`inline_calls`] of every function a statement calls, for `caller` (`None`:
@@ -1902,9 +1983,23 @@ pub(crate) async fn inline_as_owners(
     asked: Option<&crate::core::rql::sequence_rights::Asked>,
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
-    inline_marked(database, sql, tx, None, false, caller, asked, writers).await
+    inline_marked(database, sql, tx, None, false, caller, asked, writers, false).await
 }
 
+/// [`inline_as_owners`] of a statement with its views written out: each
+/// function called there is told from what the view reads ([`read_apart`]).
+pub(crate) async fn inline_in_views(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    caller: Option<&str>,
+    asked: Option<&crate::core::rql::sequence_rights::Asked>,
+) -> Result<Option<String>, Refusal> {
+    inline_marked(database, sql, tx, None, false, caller, asked, &[], true).await
+}
+
+/// `apart`: every body is told from the text around it ([`read_apart`]), and
+/// not only one that runs with its owner's rights or is called in another's.
 #[allow(clippy::too_many_arguments)]
 async fn inline_marked(
     database: &Arc<Database>,
@@ -1915,6 +2010,7 @@ async fn inline_marked(
     caller: Option<&str>,
     asked: Option<&crate::core::rql::sequence_rights::Asked>,
     writers: &[String],
+    apart: bool,
 ) -> Result<Option<String>, Refusal> {
     use crate::core::rql::sequence_rights::LENT;
     if !may_call_a_routine(database, sql).await {
@@ -1967,7 +2063,7 @@ async fn inline_marked(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        // The relations read by the bodies put in with their owner's rights.
+        // The relations read by the bodies told from the text.
         let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut scope: Option<Scope<'_>> = None;
         for (call, mark) in &calls {
@@ -1984,14 +2080,13 @@ async fn inline_marked(
                 }
                 continue;
             };
-            if role.is_some() || invokers_only || marks.is_some() {
-                if acl.is_none() {
-                    acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
-                }
+            if acl.is_none() {
+                acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
             }
             let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
             let key = crate::core::rql::routine_rights::key_for(rows, routine);
-            if invokers_only && crate::core::rql::privileges::is_definer(rows, &key) {
+            let definer = crate::core::rql::privileges::is_definer(rows, &key);
+            if invokers_only && definer {
                 continue;
             }
             if let Some(role) = role {
@@ -2003,7 +2098,7 @@ async fn inline_marked(
             // calls it runs as.
             let callers: &[String] = if mark.is_some() { &[] } else { writers };
             let mark = match marks {
-                Some(marks) if crate::core::rql::privileges::is_definer(rows, &key) => {
+                Some(marks) if definer => {
                     let owner = crate::core::rql::privileges::owner_of(rows, &key);
                     let asked_of = match owner {
                         Some(owner) => (!crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser)).then_some(owner),
@@ -2023,6 +2118,7 @@ async fn inline_marked(
                 (Some(caller), Some(marks), Some(mark)) => !marks.lent_by(mark, caller),
                 _ => false,
             };
+            let told_apart = apart || definer || mark.is_some();
             let lent;
             let routine = match mark {
                 Some(mark) if routine.language != crate::core::js::LANGUAGE => {
@@ -2036,9 +2132,14 @@ async fn inline_marked(
                 }
                 _ => routine,
             };
-            if as_another && let Some(body) = query_put_in(routine) {
+            if told_apart && let Some(body) = query_put_in(routine) {
                 brought.extend(call_scope::relation_names(&body));
             }
+            let of_itself = match told_apart {
+                true => Box::pin(read_apart(database, &text, &mut scope, &mut views, routine, tx)).await?,
+                false => None,
+            };
+            let routine = of_itself.as_ref().unwrap_or(routine);
             let bound = match as_another {
                 true => Box::pin(bound_arguments(database, &text, &mut scope, &mut views, call, routine, writers, &named, tx)).await?,
                 false => None,

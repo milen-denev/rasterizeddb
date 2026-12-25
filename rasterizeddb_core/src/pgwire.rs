@@ -7742,7 +7742,7 @@ pub(crate) async fn describe_query(
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
             // A function a view's query calls, as the execute path puts it in.
-            expanded_views = match crate::core::rql::functions::inline_as_owners(database, &text, None, caller, None, &[]).await {
+            expanded_views = match crate::core::rql::functions::inline_in_views(database, &text, None, caller, None).await {
                 Ok(Some(inlined)) => inlined,
                 _ => text,
             };
@@ -13719,7 +13719,11 @@ where
     });
     let writers = state.writers();
     // (All of them, when the engine's own text calls them.)
+    // (Text with no one writer has a view's written out in it.)
     let inlined = match calls_as {
+        Some(role) if writers.is_empty() => {
+            Box::pin(crate::core::rql::functions::inline_apart(database, stmt, state.current_tx(), role)).await
+        }
         Some(_) => Box::pin(crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, true, &writers)).await,
         None => Box::pin(crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), state.caller(), None, &writers)).await,
     };
@@ -13888,7 +13892,7 @@ where
                 // what their bodies read, was asked for with the view
                 // (`privilege_statements::check`).
                 let asked = crate::core::rql::sequence::session::asked();
-                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), state.caller(), asked.as_deref(), &[]).await {
+                let text = match crate::core::rql::functions::inline_in_views(database, &text, state.current_tx(), state.caller(), asked.as_deref()).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;

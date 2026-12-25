@@ -53,7 +53,7 @@ pub(super) async fn held_refusal_of(
             Ok(None) => {}
             Ok(Some(expanded)) => {
                 grown = true;
-                text = match functions::inline_as_owners(database, &expanded, tx, Some(role), None, &[]).await {
+                text = match functions::inline_in_views(database, &expanded, tx, Some(role), None).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };
