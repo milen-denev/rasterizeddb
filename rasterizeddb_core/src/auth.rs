@@ -1565,7 +1565,7 @@ fn role_tokens(sql: &str) -> Result<Vec<RoleTok>, String> {
         } {
             // A comment runs to the end of its line.
             for n in chars.by_ref() {
-                if n == '\n' {
+                if matches!(n, '\n' | '\r') {
                     break;
                 }
             }

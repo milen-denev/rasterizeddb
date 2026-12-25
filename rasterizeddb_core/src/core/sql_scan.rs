@@ -24,7 +24,8 @@
 //! statement text enters the engine. After that the only quoting any scanner
 //! can meet is the one they all already handle. [`skip_quoted`] is the
 //! scanner for code that sees text *before* that point, or that wants to be
-//! right on its own.
+//! right on its own. Comments get their one form there as well
+//! ([`settled_comments`]).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -4379,9 +4380,9 @@ pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
 /// comments skipped. What a check that reads a statement's first words
 /// must look at: a script's statement often begins with a note.
 ///
-/// A block comment ends at its first `*/`, as the parser and
-/// `strip_sql_comments` end it: read as nested, `/* /* */ DROP TABLE t` had
-/// no first word for a check, and was run.
+/// Comments end where [`skip_comment`] ends them, as in every reader: one
+/// left open is refused where statements enter ([`settled_comments`]), so
+/// `/* /* */ DROP TABLE t` has no first word and does not run.
 pub fn after_leading_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -4389,12 +4390,13 @@ pub fn after_leading_comments(sql: &str) -> &str {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let end = match (bytes.get(i), bytes.get(i + 1)) {
-            (Some(b'-'), Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
-            (Some(b'/'), Some(b'*')) => memchr::memmem::find(&bytes[i + 2..], b"*/").map(|p| i + p + 4),
-            _ => return &sql[i..],
-        };
-        i = end.unwrap_or(bytes.len());
+        if i >= bytes.len() {
+            return "";
+        }
+        match skip_comment(bytes, i) {
+            Some(end) => i = end,
+            None => return &sql[i..],
+        }
     }
 }
 
@@ -4405,8 +4407,7 @@ pub fn after_leading_comments(sql: &str) -> &str {
 /// What a schema change is and which tables it names is asked of its words in
 /// many places (a block's undo and its deferred drops, a group's log): one
 /// behind a comment, or `DROP  TABLE t`, was no schema change to them, and
-/// stayed when its block was rolled back. A block comment ends at its first
-/// `*/`, as in [`after_leading_comments`].
+/// stayed when its block was rolled back.
 pub(crate) fn plain_schema_change(sql: &str) -> Option<String> {
     const FIRST: &[&str] = &[
         "CREATE", "ALTER", "DROP", "OR", "REPLACE", "GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "TABLE", "INDEX",
@@ -4424,20 +4425,16 @@ pub(crate) fn plain_schema_change(sql: &str) -> Option<String> {
             i = end.max(i + 1);
             continue;
         }
-        let end = match (bytes[i], bytes.get(i + 1)) {
-            // Its newline stays.
-            (b'-', Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
-            (b'/', Some(b'*')) => memchr::memmem::find(&bytes[i + 2..], b"*/").map(|p| i + p + 4),
-            _ => {
-                i += 1;
-                continue;
-            }
+        // (A line comment's newline stays.)
+        let Some(end) = skip_comment(bytes, i) else {
+            i += 1;
+            continue;
         };
         out.push_str(&head[kept..i]);
         if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
             out.push(' ');
         }
-        i = end.unwrap_or(bytes.len());
+        i = end;
         while bytes.get(i) == Some(&b' ') {
             i += 1;
         }
@@ -4471,14 +4468,18 @@ pub(crate) fn plain_schema_change(sql: &str) -> Option<String> {
     Some(first)
 }
 
+/// The index of the line end, `\n` or `\r`, of the `--` comment at `i`.
+#[inline]
+pub fn line_comment_end(bytes: &[u8], i: usize) -> usize {
+    memchr::memchr2(b'\n', b'\r', &bytes[i..]).map_or(bytes.len(), |p| i + p)
+}
+
 /// If a comment opens at `i`, the index just past it (a line comment ends
 /// before its newline).
 #[inline]
 pub fn skip_comment(bytes: &[u8], i: usize) -> Option<usize> {
     match (bytes[i], bytes.get(i + 1)) {
-        (b'-', Some(b'-')) => {
-            Some(memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |p| i + p))
-        }
+        (b'-', Some(b'-')) => Some(line_comment_end(bytes, i)),
         (b'/', Some(b'*')) => Some(block_comment_end(bytes, i)),
         _ => None,
     }
@@ -9390,6 +9391,267 @@ pub fn fold_unquoted_identifiers(sql: &str) -> Cow<'_, str> {
     }
 }
 
+/// `sql` with its comments in the one form every reader here agrees on: a
+/// `--` comment ended by a `\r` alone is ended by a `\n`, and the `/*` and
+/// `*/` nested in a block comment are blanks. The text keeps its length, so
+/// positions in it stay right. `Err` for a block comment left open, which
+/// was read to the end of the text: `DELETE FROM t /* WHERE id = 1`.
+pub fn settled_comments(sql: &str) -> Result<Cow<'_, str>, String> {
+    let bytes = sql.as_bytes();
+    // (`lexer_s1::strip_sql_comments` on why a short text is walked.)
+    let (block, line) = match bytes.len() <= 4096 {
+        true => (bytes.windows(2).any(|w| w == b"/*"), bytes.windows(2).any(|w| w == b"--")),
+        false => (memchr::memmem::find(bytes, b"/*").is_some(), memchr::memmem::find(bytes, b"--").is_some()),
+    };
+    if !block && !(line && memchr::memchr(b'\r', bytes).is_some()) {
+        return Ok(Cow::Borrowed(sql));
+    }
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1)) {
+            (b'\'' | b'"' | b'$', _) => i = skip_quoted(bytes, i).unwrap_or(i + 1).max(i + 1),
+            (b'-', Some(b'-')) => {
+                i = line_comment_end(bytes, i);
+                if bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) != Some(&b'\n') {
+                    out.get_or_insert_with(|| bytes.to_vec())[i] = b'\n';
+                }
+            }
+            (b'/', Some(b'*')) => {
+                let from = i;
+                let mut depth = 1usize;
+                i += 2;
+                while depth > 0 {
+                    let nested = match bytes.get(i..i + 2) {
+                        Some(b"/*") => {
+                            depth += 1;
+                            true
+                        }
+                        Some(b"*/") => {
+                            depth -= 1;
+                            depth > 0
+                        }
+                        Some(_) => {
+                            i += 1;
+                            continue;
+                        }
+                        None => {
+                            let near: String = sql[from..].chars().take(40).collect();
+                            return Err(format!("{OPEN_COMMENT} at or near \"{near}\""));
+                        }
+                    };
+                    if nested {
+                        out.get_or_insert_with(|| bytes.to_vec())[i..i + 2].fill(b' ');
+                    }
+                    i += 2;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(match out {
+        // Only ASCII bytes were replaced, by ASCII ones.
+        Some(text) => Cow::Owned(String::from_utf8(text).map_err(|e| e.to_string())?),
+        None => Cow::Borrowed(sql),
+    })
+}
+
+/// The 42601 of a comma with nothing on one of its sides, `WHERE id = 1,` or
+/// `IN (3,,1)`, and of a second `WHERE` after the first: the readers of lists
+/// leave out what is empty, and a `DELETE` was run without the words.
+///
+/// Only for a text as a client wrote it. `KV` statements take keys as they
+/// are, and a clause's word is a column's name in a list of names
+/// (`CREATE TABLE mails (id int, from text)`).
+pub fn out_of_place(sql: &str) -> Option<(&'static str, String)> {
+    let bytes = sql.as_bytes();
+    if !may_be_out_of_place(bytes) || starts_with_keyword(after_leading_comments(sql), "KV") {
+        return None;
+    }
+    #[derive(PartialEq, Clone, Copy)]
+    enum Before {
+        /// Nothing, or a parenthesis that opens.
+        Open,
+        Comma,
+        Where,
+        /// A `.` or `AS`: the next word is a name, whatever it is.
+        Naming,
+        Other,
+    }
+    let near = |word: &str| Some(("42601", format!("syntax error at or near \"{word}\"")));
+    crate::core::cancel::text_read(sql.len());
+    let mut before = Before::Open;
+    // Whether each parenthesis that is open holds a query or a change of rows,
+    // the statement itself first.
+    let mut queries = vec![false];
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            before = Before::Other;
+            continue;
+        }
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_identifier_byte(c) {
+            let start = i;
+            while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            let is = |w: &str| word.eq_ignore_ascii_case(w);
+            let outermost = queries.len() == 1;
+            // (`CREATE VIEW v AS SELECT …` too.)
+            if (is("SELECT") || (before == Before::Open && (is("UPDATE") || is("DELETE"))))
+                && let Some(query) = queries.last_mut()
+            {
+                *query = true;
+            }
+            let query = queries.last().copied().unwrap_or(false);
+            before = match before {
+                Before::Naming => Before::Other,
+                Before::Where if is("WHERE") => return near(word),
+                Before::Comma if ends_a_list(bytes, start, i, query, outermost) => return near(word),
+                _ if is("WHERE") => Before::Where,
+                _ if is("AS") => Before::Naming,
+                _ => Before::Other,
+            };
+            continue;
+        }
+        before = match c {
+            b'(' | b'[' => {
+                queries.push(false);
+                Before::Open
+            }
+            b')' | b']' | b';' if before == Before::Comma => return near(&sql[i..i + 1]),
+            b')' | b']' => {
+                queries.pop();
+                Before::Other
+            }
+            b';' => {
+                queries.clear();
+                queries.push(false);
+                Before::Open
+            }
+            b',' if before != Before::Other && before != Before::Naming => return near(","),
+            b',' => Before::Comma,
+            b'.' => Before::Naming,
+            _ => Before::Other,
+        };
+        i += 1;
+    }
+    (before == Before::Comma).then(|| ("42601", "syntax error at end of input".to_string()))
+}
+
+/// Whether the word at `start..end`, which follows a comma, begins the clause
+/// after the list, and is no name in it: in a `query`, or for all but `FROM`
+/// outside every parenthesis.
+fn ends_a_list(bytes: &[u8], start: usize, end: usize, query: bool, outermost: bool) -> bool {
+    let next = bytes[end..].trim_ascii_start();
+    if matches!(next.first(), None | Some(b',' | b')' | b'=' | b'.' | b';')) {
+        return false;
+    }
+    let word = &bytes[start..end];
+    let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
+    let then = |w: &[u8]| next.len() > w.len() && next[..w.len()].eq_ignore_ascii_case(w) && !is_identifier_byte(next[w.len()]);
+    match word.len() {
+        // (A column of the name, in a list that has it: `SELECT id, from FROM`.)
+        4 => is(b"FROM") && query && !then(b"FROM") && !then(b"AS") && next[0] != b':',
+        5 | 9 if !query && !outermost => false,
+        5 if is(b"GROUP") || is(b"ORDER") => then(b"BY"),
+        5 | 9 => (is(b"WHERE") || is(b"RETURNING")) && !then(b"FROM") && !then(b"AS"),
+        _ => false,
+    }
+}
+
+/// Whether [`out_of_place`] has to read the text: by the bytes beside its
+/// commas, which is all that a long `INSERT` is asked.
+fn may_be_out_of_place(bytes: &[u8]) -> bool {
+    let next = |at: usize| bytes[at..].iter().position(|b| !b.is_ascii_whitespace()).map(|n| at + n);
+    let mut commas = memchr::memchr_iter(b',', bytes);
+    let beside = commas.any(|at| {
+        let after = match next(at + 1) {
+            None => true,
+            Some(n) => match bytes[n] {
+                b',' | b')' | b']' | b';' => true,
+                b'-' | b'/' => matches!(bytes.get(n + 1), Some(b'-' | b'*')),
+                b'f' | b'F' | b'w' | b'W' | b'g' | b'G' | b'o' | b'O' | b'r' | b'R' => {
+                    let end = bytes[n..].iter().position(|b| !is_identifier_byte(*b)).map_or(bytes.len(), |e| n + e);
+                    ends_a_list(bytes, n, end, true, true)
+                }
+                _ => false,
+            },
+        };
+        let before = bytes[..at].iter().rposition(|b| !b.is_ascii_whitespace()).map(|n| bytes[n]);
+        after || matches!(before, None | Some(b'(' | b'[' | b';' | b'/'))
+    });
+    // `WHERE WHERE`, `WHERE ,`.
+    beside
+        || memchr::memchr2_iter(b'w', b'W', bytes).any(|at| {
+            let where_at = |at: usize| {
+                bytes.len() >= at + 5 && bytes[at..at + 5].eq_ignore_ascii_case(b"WHERE") && bytes.get(at + 5).is_none_or(|b| !is_identifier_byte(*b))
+            };
+            where_at(at) && next(at + 5).is_some_and(|n| bytes[n] == b',' || bytes[n] == b'/' || bytes[n] == b'-' || where_at(n))
+        })
+}
+
+const OPEN_COMMENT: &str = "unterminated /* comment";
+
+/// What [`normalize_string_literals`] refuses a statement's text with, with
+/// its SQLSTATE.
+pub fn text_refusal(message: String) -> (&'static str, String) {
+    (if message.starts_with(OPEN_COMMENT) { "42601" } else { "22025" }, message)
+}
+
+/// Whether `sql` has a backslash that `standard_conforming_strings = off`
+/// would read as an escape and this engine does not: one in a string without
+/// an `E`, the strings inside a dollar-quoted body too. `true` as well for
+/// bodies nested deeper than any that is written by hand.
+pub fn backslash_in_plain_string(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    if memchr::memchr(b'\\', bytes).is_none() {
+        return false;
+    }
+    // Text still to be read, and the bodies it is inside of.
+    let mut left = vec![(0..bytes.len(), 0usize)];
+    while let Some((range, depth)) = left.pop() {
+        let text = &bytes[range.clone()];
+        let mut i = 0usize;
+        while i < text.len() {
+            if let Some(end) = skip_comment(text, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let Some(end) = skip_quoted(text, i) else {
+                i += 1;
+                continue;
+            };
+            let end = end.clamp(i + 1, text.len());
+            match text[i] {
+                b'\'' if !is_escape_string_quote(text, i) && memchr::memchr(b'\\', &text[i..end]).is_some() => return true,
+                b'$' if memchr::memchr(b'\\', &text[i..end]).is_some() => {
+                    if depth == 8 {
+                        return true;
+                    }
+                    let tag = dollar_tag_len(text, i).unwrap_or(1);
+                    let body = i + tag..end.saturating_sub(tag).max(i + tag);
+                    left.push((range.start + body.start..range.start + body.end, depth + 1));
+                }
+                _ => {}
+            }
+            i = end;
+        }
+    }
+    false
+}
+
 /// Rewrites every escape string (`E'…'`) and dollar-quoted string
 /// (`$tag$…$tag$`) into the standard string it means, leaving everything else
 /// — standard strings, quoted identifiers, comments, `$1` placeholders — byte
@@ -9397,8 +9659,16 @@ pub fn fold_unquoted_identifiers(sql: &str) -> Cow<'_, str> {
 ///
 /// Borrowed when there is nothing to rewrite, which is nearly every statement.
 /// An escape that does not decode — a byte sequence that is not UTF-8, a NUL,
-/// a `\u` that names no character — is an error, as it is in PostgreSQL.
+/// a `\u` that names no character — is an error, as it is in PostgreSQL, and
+/// so is a comment left open ([`settled_comments`]); see [`text_refusal`].
 pub fn normalize_string_literals(sql: &str) -> Result<Cow<'_, str>, String> {
+    match settled_comments(sql)? {
+        Cow::Borrowed(sql) => literals_normalized(sql),
+        Cow::Owned(settled) => literals_normalized(&settled).map(|text| Cow::Owned(text.into_owned())),
+    }
+}
+
+fn literals_normalized(sql: &str) -> Result<Cow<'_, str>, String> {
     let bytes = sql.as_bytes();
     let text: Cow<'_, str> = if !needs_normalizing(bytes) {
         zone_free_timestamp_literals(sql)
@@ -10198,12 +10468,14 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 mod tests {
     /// Found wherever it is, whichever of its bytes leads the search, and
     /// never read past either end of the text.
-    /// A check reads the first words where the parser reads them: a comment
-    /// ends at its first `*/`, whatever opened inside it.
+    /// A check reads the first words where the parser reads them: comments
+    /// nest, and one left open has none after it.
     #[test]
     fn leading_comments_end_as_the_parser_ends_them() {
         for (sql, rest) in [
-            ("/* /* */ DROP TABLE t", "DROP TABLE t"),
+            ("/* /* */ DROP TABLE t", ""),
+            ("/* /* */ DROP */ TABLE t", "TABLE t"),
+            ("-- note\rSELECT 2", "SELECT 2"),
             ("-- note\n  /* a */SELECT 1", "SELECT 1"),
             ("/**/x", "x"),
             ("/*/ */x", "x"),
@@ -10214,6 +10486,93 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(super::after_leading_comments(sql), rest, "{sql}");
+        }
+    }
+
+    #[test]
+    fn comments_enter_in_one_form() {
+        use super::{normalize_string_literals, settled_comments};
+        for (sql, settled) in [
+            ("DELETE FROM t -- it is\rWHERE id = 1", "DELETE FROM t -- it is\nWHERE id = 1"),
+            ("DELETE FROM t -- it is\r\nWHERE id = 1", "DELETE FROM t -- it is\r\nWHERE id = 1"),
+            ("SELECT /* a /* b */ c */ 1", "SELECT /* a    b    c */ 1"),
+            ("SELECT /*/**/*/ 1", "SELECT /*    */ 1"),
+            ("SELECT '/* ' /* é */, \"--\r\", $a$ /* $a$, E'\\'/*', 5 /2", "SELECT '/* ' /* é */, \"--\r\", $a$ /* $a$, E'\\'/*', 5 /2"),
+            ("SELECT 1 -- /* ", "SELECT 1 -- /* "),
+        ] {
+            assert_eq!(settled_comments(sql).as_deref(), Ok(settled), "{sql:?}");
+        }
+        assert!(settled_comments("SELECT 1 /*/").is_err());
+        assert!(settled_comments("DELETE FROM t WHERE id = 1 /* OR '*/").is_ok());
+        for open in ["DELETE FROM t /* WHERE id = 1", "/* /* */ DROP TABLE t", "SELECT 1 /*"] {
+            let refused = normalize_string_literals(open).map(|t| t.into_owned());
+            let (code, message) = super::text_refusal(refused.unwrap_err());
+            assert_eq!(code, "42601", "{open}");
+            assert!(message.starts_with("unterminated /* comment at or near \"/*"), "{message}");
+        }
+        let long = format!("INSERT INTO t VALUES {}(1, 'x') /* open", "(1, '2026-01-01/*'), ".repeat(400));
+        assert!(settled_comments(&long).is_err());
+        assert_eq!(super::text_refusal(normalize_string_literals("SELECT E'\\0'").unwrap_err()).0, "22025");
+    }
+
+    #[test]
+    fn a_comma_between_nothing_is_out_of_place() {
+        for (sql, word) in [
+            ("DELETE FROM t WHERE id = 1,", ""),
+            ("DELETE FROM t WHERE id = 1, ;", ";"),
+            ("DELETE FROM t WHERE id = 1, RETURNING id", "RETURNING"),
+            ("WITH q AS (UPDATE t SET v = 9, WHERE id = 1 RETURNING id) SELECT 1", "WHERE"),
+            ("DELETE FROM t WHERE , id = 1", ","),
+            ("DELETE FROM t WHERE WHERE id = 1", "WHERE"),
+            ("DELETE FROM t where\n/* n */ where id = 1", "where"),
+            ("DELETE FROM t WHERE id IN (3,,1)", ","),
+            ("DELETE FROM t WHERE id IN (3, /* n */ , 1)", ","),
+            ("DELETE FROM t WHERE id IN (3, -- n\n)", ")"),
+            ("DELETE FROM t WHERE id IN (1,)", ")"),
+            ("DELETE FROM t WHERE id IN ( ,1)", ","),
+            ("DELETE FROM t WHERE id = ANY(ARRAY[1,])", "]"),
+            ("UPDATE t SET v = 9, WHERE id = 1", "WHERE"),
+            ("SELECT id, FROM t", "FROM"),
+            ("CREATE VIEW v AS SELECT id, FROM t", "FROM"),
+            ("SELECT id,, v FROM t", ","),
+            ("SELECT id FROM t, ORDER BY id", "ORDER"),
+            ("SELECT 1; SELECT 2,", ""),
+            ("INSERT INTO t VALUES (7,)", ")"),
+        ] {
+            let said = match word {
+                "" => "syntax error at end of input".to_string(),
+                word => format!("syntax error at or near \"{word}\""),
+            };
+            assert_eq!(super::out_of_place(sql), Some(("42601", said)), "{sql}");
+        }
+        for sql in [
+            "",
+            "SELECT 1",
+            "SELECT 'a,,b', '(,)', \"c,)\", $$ x,, $$, $1 FROM t WHERE a IN (1, 2) -- x,,",
+            "SELECT * FROM t WHERE id IN ()",
+            "SELECT a -- first\n , b /* second */ , c FROM t",
+            "SELECT a /* ,, */ FROM t WHERE -1 < a",
+            "SELECT 1, -1, /* n */ 2",
+            "CREATE TABLE mails (id int, from text, where text)",
+            "INSERT INTO mails (id, from, to) VALUES (1, 'a', 'b')",
+            "SELECT id, from FROM mails",
+            "SELECT m.where, 1 AS where, from_day, order_by, group_id, orders.id FROM m, orders, wheres WHERE wheres.a = 1",
+            "SELECT count(*), ROW(), f() FROM t GROUP BY GROUPING SETS ((a), ())",
+            "KV SET a,,b 1",
+            "SELECT 'a'; SELECT a[1:2], '{1,,}' FROM t",
+        ] {
+            assert_eq!(super::out_of_place(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_that_would_be_an_escape_is_found() {
+        use super::backslash_in_plain_string as found;
+        for sql in ["DELETE FROM t WHERE s = 'a\\' OR true; --'", "SELECT 'a', 'b\\n'", "DO $$ BEGIN PERFORM 'a\\'; END $$", "SELECT $a$ $b$ '\\' $b$ $a$"] {
+            assert!(found(sql), "{sql}");
+        }
+        for sql in ["SELECT 'a'", "SELECT E'a\\n', e'\\''", "SELECT 1 -- 'a\\'\n", "SELECT 1 /* 'a\\' */", "DO $$ BEGIN PERFORM E'a\\n'; END $$", "SELECT \"a\\b\""] {
+            assert!(!found(sql), "{sql}");
         }
     }
 

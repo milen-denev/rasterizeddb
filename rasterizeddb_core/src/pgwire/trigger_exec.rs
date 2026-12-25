@@ -2436,10 +2436,16 @@ fn fits_a_block(stmts: &[PlStmt]) -> bool {
 }
 
 /// The refusal of a text `EXECUTE` is given that writes the internal call of
-/// a JavaScript function: the body's own text was read for one when the
-/// function was created, and this one is made as it runs.
+/// a JavaScript function, leaves a comment open or a comma between nothing:
+/// the body's own text was read for all of them when the function was created,
+/// and this one is made as it runs.
 fn dynamic_refusal(sql: &str) -> Option<Failure> {
-    crate::core::rql::stored_calls::body_refusal(sql).map(|(code, message)| (code.to_string(), message))
+    if let Err(e) = crate::core::sql_scan::settled_comments(sql) {
+        return Some(("42601".to_string(), e));
+    }
+    crate::core::sql_scan::out_of_place(sql)
+        .or_else(|| crate::core::rql::stored_calls::body_refusal(sql))
+        .map(|(code, message)| (code.to_string(), message))
 }
 
 /// [`dynamic_refusal`] and [`body_refusal`] of a computed text whose rows

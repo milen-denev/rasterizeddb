@@ -328,7 +328,7 @@ pub(super) fn is_bare_alias(sql: &str, start: usize) -> bool {
     let before = sql[..start].trim_end();
     // `= -- a note` and the name on the next line: what stands before it
     // cannot be told from the note's words.
-    if before.rsplit('\n').next().is_some_and(|line| line.contains("--")) {
+    if before.rsplit(['\n', '\r']).next().is_some_and(|line| line.contains("--")) {
         return false;
     }
     let word_before = |text: &str| {

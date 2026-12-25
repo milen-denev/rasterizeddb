@@ -1697,7 +1697,8 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
     found.iter_mut().for_each(|routine| with_stored_names(database, routine));
     found.iter_mut().for_each(|routine| with_spelled_defaults(database, routine));
     for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {
-        routine.body = crate::core::rql::triggers::without_comments(&routine.body);
+        let plain = crate::core::rql::triggers::without_comments(&crate::core::sql_scan::settled_comments(&routine.body)?);
+        routine.body = plain;
     }
     let mut views = ViewColumns::new();
     for routine in found.iter_mut().filter(|r| r.language == "sql" && !r.arg_names.iter().all(String::is_empty)) {

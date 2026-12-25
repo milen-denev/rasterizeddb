@@ -1231,9 +1231,7 @@ fn top_level_spans(sql: &str) -> (Vec<(TopLevel, std::ops::Range<usize>)>, bool)
                 out.push((TopLevel::Str, at..i));
             }
         } else if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = crate::core::sql_scan::line_comment_end(bytes, i);
         } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
             // Nested, as PostgreSQL's are: `/* /* */ ( */` is all comment.
             let mut nest = 1usize;

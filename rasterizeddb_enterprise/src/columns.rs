@@ -251,7 +251,7 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '-' && at(i + 1) == Some('-') {
-            while i < b.len() && b[i].1 != '\n' {
+            while i < b.len() && !matches!(b[i].1, '\n' | '\r') {
                 i += 1;
             }
             continue;

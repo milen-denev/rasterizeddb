@@ -9026,6 +9026,8 @@ async fn process_native_request_plain(
     if ready.is_none() {
     if let Some((_, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes())
         .or_else(|| crate::core::rql::privileges::hand_written_search(&query))
+        .or_else(|| crate::core::sql_scan::settled_comments(&query).err().map(crate::core::sql_scan::text_refusal))
+        .or_else(|| crate::core::sql_scan::out_of_place(&query))
     {
         return error_response(&message);
     }

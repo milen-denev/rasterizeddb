@@ -1504,18 +1504,12 @@ pub fn normalize(sql: &str) -> String {
         // before a statement is executed, but the native protocol does not, and
         // a comment must not be what tells two identical statements apart.
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = crate::core::sql_scan::line_comment_end(bytes, i);
             pending_space = !out.is_empty();
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            i = crate::core::sql_scan::block_comment_end(bytes, i);
             pending_space = !out.is_empty();
             continue;
         }
@@ -1749,24 +1743,7 @@ fn asks_a_store(store: &str, rest: &str) -> bool {
 /// The native protocol does not strip comments, and a leading `-- refresh`
 /// would otherwise hide the `SHOW` behind it.
 fn strip_leading_noise(sql: &str) -> &str {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = match after.find('\n') {
-                Some(end) => after[end + 1..].trim_start(),
-                None => return "",
-            };
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("/*") {
-            rest = match after.find("*/") {
-                Some(end) => after[end + 2..].trim_start(),
-                None => return "",
-            };
-            continue;
-        }
-        return rest;
-    }
+    crate::core::sql_scan::after_leading_comments(sql.trim_start()).trim_start()
 }
 
 /// Whether the statement names a catalogue relation or an internal one, outside

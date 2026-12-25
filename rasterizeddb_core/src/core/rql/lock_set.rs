@@ -72,9 +72,7 @@ pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<us
         match c {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
+                i = crate::core::sql_scan::line_comment_end(b, i);
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 let mut depth = 1;
@@ -1315,7 +1313,7 @@ pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
                 Some(end) => i = end,
                 None => return Some(format!("unterminated quoted identifier at or near \"{}\"", near(i))),
             },
-            b'-' if b.get(i + 1) == Some(&b'-') => match memchr::memchr(b'\n', &b[i..]) {
+            b'-' if b.get(i + 1) == Some(&b'-') => match memchr::memchr2(b'\n', b'\r', &b[i..]) {
                 Some(n) => i += n,
                 None if spliced => return Some("syntax error at end of input: a comment is left open".to_string()),
                 None => i = b.len(),

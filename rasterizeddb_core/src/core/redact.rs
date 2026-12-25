@@ -379,8 +379,8 @@ fn starts_statement(sql: &str, at: usize, wrapping: &mut Option<Option<usize>>) 
     let Some(&last) = b.last() else { return true };
     // After a `--` comment: the line before holds one. Looked for backwards
     // from here, so each line is read for the one word after it.
-    if sql[head.len()..at].contains('\n') {
-        let line = memchr::memrchr(b'\n', b).map_or(0, |n| n + 1);
+    if sql[head.len()..at].contains(['\n', '\r']) {
+        let line = memchr::memrchr2(b'\n', b'\r', b).map_or(0, |n| n + 1);
         if memchr::memmem::find(&b[line..], b"--").is_some() {
             return true;
         }

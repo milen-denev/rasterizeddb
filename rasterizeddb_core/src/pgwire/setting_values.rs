@@ -16,6 +16,7 @@ pub(super) fn refused(stmt: &str, key: &str) -> Option<Refusal> {
         "datestyle" => ("DateStyle", date_style),
         "client_encoding" | "names" => ("client_encoding", client_encoding),
         "work_mem" => ("work_mem", work_mem),
+        "standard_conforming_strings" => ("standard_conforming_strings", standard_strings),
         _ => return None,
     };
     let items = values(stmt, key)?;
@@ -92,7 +93,7 @@ pub(super) fn malformed(stmt: &str, key: &str) -> Option<Refusal> {
 
 /// The items a `SET` gives its parameter, without their quotes; `None` for
 /// a `RESET`, `DEFAULT` or no value.
-fn values(stmt: &str, key: &str) -> Option<Vec<String>> {
+pub(super) fn values(stmt: &str, key: &str) -> Option<Vec<String>> {
     let s = stmt.trim().trim_end_matches(';').trim_end();
     let (verb, mut rest) = word(s);
     if !verb.eq_ignore_ascii_case("SET") {
@@ -146,6 +147,13 @@ fn values(stmt: &str, key: &str) -> Option<Vec<String>> {
     }
     items.push(item);
     Some(items)
+}
+
+fn standard_strings(value: &str) -> Result<(), Refusal> {
+    match super::parse_bool_setting(value) {
+        Some(_) => Ok(()),
+        None => Err(("22023", "parameter \"standard_conforming_strings\" requires a Boolean value".to_string())),
+    }
 }
 
 /// PostgreSQL's `check_datestyle`: words between commas, one style and one
@@ -315,6 +323,10 @@ mod tests {
         ] {
             assert_eq!(check(&format!("SET work_mem = {value}"), "work_mem"), Some("22023"), "{value}");
         }
+        for value in ["on", "off", "'on'", "'OFF'", "true", "0", "default"] {
+            assert_eq!(check(&format!("SET standard_conforming_strings = {value};"), "standard_conforming_strings"), None, "{value}");
+        }
+        assert_eq!(check("SET standard_conforming_strings TO maybe", "standard_conforming_strings"), Some("22023"));
         assert_eq!(
             refused("SET work_mem TO '63kB'", "work_mem").unwrap().1,
             "63 kB is outside the valid range for parameter \"work_mem\" (64 kB .. 2147483647 kB)"
