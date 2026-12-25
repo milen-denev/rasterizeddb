@@ -477,6 +477,8 @@ pub(crate) enum User {
     Check { table: String, name: String },
     /// Over an expression, or with a predicate.
     Index { table: String, name: String },
+    /// The hidden column of an expression whose index is dropped: no client's.
+    Unused { table: String, column: String },
 }
 
 impl User {
@@ -489,7 +491,9 @@ impl User {
         };
         match self {
             User::Default { table, column } => format!("default value for column {} of table {}", pg_ident(column), shown(table)),
-            User::Generated { table, column } => format!("column {} of table {}", pg_ident(column), shown(table)),
+            User::Generated { table, column } | User::Unused { table, column } => {
+                format!("column {} of table {}", pg_ident(column), shown(table))
+            }
             User::Check { table, name } => format!("constraint {} on table {}", pg_ident(name), shown(table)),
             User::Index { name, .. } => format!("index {}", shown(name)),
         }
@@ -497,7 +501,11 @@ impl User {
 
     pub(crate) fn table(&self) -> &str {
         match self {
-            User::Default { table, .. } | User::Generated { table, .. } | User::Check { table, .. } | User::Index { table, .. } => table,
+            User::Default { table, .. }
+            | User::Generated { table, .. }
+            | User::Check { table, .. }
+            | User::Index { table, .. }
+            | User::Unused { table, .. } => table,
         }
     }
 }
@@ -519,7 +527,8 @@ pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bo
         let mut indexes: Vec<String> = Vec::new();
         for g in schema.generated.iter().filter(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
             let before = indexes.len();
-            if crate::core::rql::expression_key::is_column(&g.column) {
+            let of_an_index = crate::core::rql::expression_key::is_column(&g.column);
+            if of_an_index {
                 let of_it = |k: &&crate::core::rql::unique_key::UniqueKey| {
                     !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&g.column))
                 };
@@ -530,7 +539,8 @@ pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bo
                 }
             }
             if indexes.len() == before {
-                found.push(User::Generated { table: table(), column: g.column.clone() });
+                let (table, column) = (table(), g.column.clone());
+                found.push(if of_an_index { User::Unused { table, column } } else { User::Generated { table, column } });
             }
         }
         for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {

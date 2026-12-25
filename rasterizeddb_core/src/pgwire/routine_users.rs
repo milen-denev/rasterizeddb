@@ -82,10 +82,11 @@ async fn clear(
     last: bool,
     cascade: bool,
 ) -> io::Result<Result<(), Failure>> {
-    let found = match find(database, state, routine, last).await {
+    let mut found = match find(database, state, routine, last).await {
         Ok(found) => found,
         Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
     };
+    found.declared.retain(|user| !matches!(user, User::Unused { .. }));
     let named = |v: &ViewDef| format!("{} {}", v.kind.noun(), pg_ident(&v.name));
     let shown = |table: &str| pg_ident(crate::core::rql::temp_views::as_shown(table).as_deref().unwrap_or(table));
     let mut told: Vec<String> = found.declared.iter().map(User::told).collect();
@@ -97,7 +98,7 @@ async fn clear(
     }
     told.extend(found.views.iter().map(named));
     if told.is_empty() {
-        return Ok(Ok(()));
+        return drop_unused(database, state, routine, last).await;
     }
     if !cascade {
         let function = format!("function {}", signature(routine));
@@ -116,8 +117,42 @@ async fn clear(
     }
     let notices = crate::core::notice::hold();
     let undone = Box::pin(undo(database, state, found)).await;
+    if let Err(refusal) = undone? {
+        return Ok(Err(refusal));
+    }
+    let done = drop_unused(database, state, routine, last).await;
     drop(notices);
-    undone
+    done
+}
+
+/// Drops the columns that indexes over a call of `routine` left when they were
+/// dropped: computed for every row, they would call it on.
+async fn drop_unused(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &Routine,
+    last: bool,
+) -> io::Result<Result<(), Failure>> {
+    let of = |args: usize| last || routine.arg_types.len() == args;
+    let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let unused = users_of(database, &routine.name, &of, &going).into_iter().filter_map(|user| match user {
+        User::Unused { table, column } => Some((table, column)),
+        _ => None,
+    });
+    let unused: Vec<(String, String)> = unused.collect();
+    let failed = |e: String| Ok(Err((sqlstate_for(&e).to_string(), e)));
+    let unused = match type_statements::without_partitions(database, state, &unused).await {
+        Ok(unused) => unused,
+        Err(e) => return failed(e),
+    };
+    for (table, column) in unused {
+        let sql = format!("ALTER TABLE {} DROP COLUMN {}", quote_ident(&table), quote_ident(&column));
+        let run = view_statements::run_resolved_ddl(database, state, &sql);
+        if let Err(e) = Box::pin(crate::core::rql::executor::dropping_a_hidden_column(run)).await? {
+            return failed(e);
+        }
+    }
+    Ok(Ok(()))
 }
 
 async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine, last: bool) -> Result<Found, String> {
@@ -202,6 +237,7 @@ async fn undo(database: &Arc<Database>, state: &mut SessionState, found: Found) 
             }
             User::Index { name, .. } => statements.push(format!("DROP INDEX {}", quote_ident(&name))),
             User::Generated { table, column } => dropping.columns.push((table, column)),
+            User::Unused { .. } => {}
         }
     }
     for sql in statements {
