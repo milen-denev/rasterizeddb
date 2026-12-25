@@ -24458,13 +24458,8 @@ async fn execute_drop_index(sql: &str, database: &Arc<Database>) -> Option<Vec<u
     // Index names are database-wide: the table is found by a metadata walk
     // (no lock), then locked ACCESS EXCLUSIVE (a late find, §7) and read
     // again under the lock, which a concurrent DROP INDEX may have beaten.
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.secondary_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)) {
-            found = Some(table.to_string());
-        }
-    });
-    let table_name = found?;
+    let table_name =
+        database.index_table(&name, |schema| schema.secondary_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)))?;
     let table = match database.table_for(&table_name, owner(), TableMode::AccessExclusive).await {
         Ok(table) => table?,
         Err(e) => return Some(ddl_error(&e)),
@@ -24513,13 +24508,7 @@ async fn execute_drop_unique_index(sql: &str, database: &Arc<Database>, tx: TxId
     let is_it = |k: &crate::core::rql::unique_key::UniqueKey| {
         !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(&name)
     };
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.unique_keys.iter().any(is_it) {
-            found = Some(table.to_string());
-        }
-    });
-    let table_name = found?;
+    let table_name = database.index_table(&name, |schema| schema.unique_keys.iter().any(is_it))?;
     let table = match database.table_for(&table_name, owner(), TableMode::AccessExclusive).await {
         Ok(table) => table?,
         Err(e) => return Some(ddl_error(&e)),
@@ -24606,12 +24595,7 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
 
     // Index names are database-wide, so the table holding it is found rather
     // than named.
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.path_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)) {
-            found = Some(table.to_string());
-        }
-    });
+    let found = database.index_table(&name, |schema| schema.path_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)));
 
     let Some(table_name) = found else {
         // An index a constraint owns is refused, as PostgreSQL refuses it:
@@ -28329,15 +28313,24 @@ async fn execute_with_need_inner(
                     };
                 }
             }
-            let response = match Box::pin(execute_drop_index(sql, &database)).await {
-                Some(response) => response,
-                None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+            use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+            let run = async {
+                match Box::pin(execute_drop_index(sql, &database)).await {
                     Some(response) => response,
-                    None => Box::pin(execute_drop_path_index(sql, &database)).await,
-                },
+                    None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+                        Some(response) => response,
+                        None => Box::pin(execute_drop_path_index(sql, &database)).await,
+                    },
+                }
+            };
+            // The other members are told whose index it was.
+            let (response, sent) = match database.index_drop(sql) {
+                IndexDrop::Written(sent) => (run.await, sent),
+                IndexDrop::OfTemporary { table, sent } => (with_own_temporaries(vec![table], run).await, Some(sent)),
+                IndexDrop::NotHere => (ddl_ok(0), None),
             };
             if response.first() != Some(&3) {
-                note_write(&database, tx, depth, sql, None);
+                note_write(&database, tx, depth, sent.as_deref().unwrap_or(sql), None);
             }
             return response;
         }

@@ -66,7 +66,9 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
                     return Err(("42P01", format!("relation \"{table}\" does not exist")));
                 }
             }
-            Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
+            // (Under the name a table is kept by: one is found in another case.)
+            let kept = |n: String| (database.resolve_key(&n).unwrap_or_else(|| n.clone()), n);
+            Resolved { keys: names.into_iter().map(kept).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
         }
         Target::Sequences(names) => {
             for name in &names {
@@ -525,46 +527,49 @@ where
                                 }
                                 continue;
                             }
-                            let existing = rows.iter().find(|r| r.relation == *table && r.grantee == *grantee && r.privilege == *p);
-                            // What the grantee passed on with its grant
-                            // option goes with it, or stops the REVOKE.
-                            let dependents = privileges::dependent_grants(&rows, table, p, grantee);
-                            if existing.is_some() && !dependents.is_empty() {
-                                if !cascade {
+                            // The grant on the table, and the grantee's own on
+                            // its columns, which go with it as in PostgreSQL.
+                            // What it passed on of each with that one's grant
+                            // option goes with it, or stops the REVOKE; what
+                            // was granted on a column otherwise stays.
+                            let mut held: Vec<(&AclRow, Vec<String>)> = Vec::new();
+                            for row in rows.iter().filter(|r| r.relation == *table && r.grantee == *grantee) {
+                                let column = row.privilege.split_once(':').filter(|(base, _)| label == "table" && base == p);
+                                if row.privilege != *p && column.is_none() {
+                                    continue;
+                                }
+                                let dependents = match column {
+                                    Some(_) if !row.grantable => Vec::new(),
+                                    _ => privileges::dependent_grants(&rows, table, &row.privilege, grantee),
+                                };
+                                if !dependents.is_empty() && !cascade {
+                                    let of = column.map_or_else(String::new, |(_, column)| format!(" ({column})"));
                                     return Err(fail(
                                         "2BP01",
                                         format!(
-                                            "dependent privileges exist: {grantee} granted {p} on {shown} to {}; use CASCADE to revoke them too",
+                                            "dependent privileges exist: {grantee} granted {p}{of} on {shown} to {}; use CASCADE to revoke them too",
                                             dependents.join(", ")
                                         ),
                                     ));
                                 }
-                                for d in &dependents {
-                                    let filter = format!(
-                                        "relation = {} AND grantee = {} AND privilege = {}",
-                                        crate::auth::quote(table),
-                                        crate::auth::quote(d),
-                                        crate::auth::quote(p)
-                                    );
-                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
-                                }
+                                held.push((row, dependents));
                             }
-                            match (existing, grant_option_only) {
-                                (Some(row), true) => {
-                                    let mut row = row.clone();
-                                    row.grantable = false;
+                            for (row, mut gone) in held {
+                                if !grant_option_only {
+                                    gone.push(grantee.clone());
+                                } else if row.grantable {
+                                    let row = AclRow { grantable: false, ..row.clone() };
                                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                                 }
-                                (Some(_), false) => {
+                                for role in &gone {
                                     let filter = format!(
                                         "relation = {} AND grantee = {} AND privilege = {}",
                                         crate::auth::quote(table),
-                                        crate::auth::quote(grantee),
-                                        crate::auth::quote(p)
+                                        crate::auth::quote(role),
+                                        crate::auth::quote(&row.privilege)
                                     );
                                     privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
                                 }
-                                (None, _) => {}
                             }
                         }
                     }
@@ -714,8 +719,7 @@ where
                         return Err(fail("42501", format!("must be able to SET ROLE \"{owner}\"")));
                     }
                 }
-                let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&relation));
-                privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::forget_owner(database, &relation, tx).await.map_err(|e| fail("XX000", e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                 let moved = row.relation.clone();
                 privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
@@ -749,8 +753,7 @@ where
                     sequences.dedup();
                     for sequence in sequences {
                         let sequence = sequence.to_lowercase();
-                        let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&sequence));
-                        privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail("XX000", e))?;
                         let row = AclRow {
                             relation: sequence,
                             grantee: row.grantee.clone(),
@@ -759,6 +762,12 @@ where
                             grantable: false,
                         };
                         privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                    }
+                    // What it left behind and its owner kept, too.
+                    if let Some(giver) = privileges::owner_of(&rows, &moved) {
+                        let by = privileges::left_by(&moved);
+                        let left = privileges::left_rows(&rows, &row.grantee, |r| r.grantor == by && r.grantee == giver);
+                        privileges::hand_over_left(database, left, &row.grantee, tx).await.map_err(|e| fail("XX000", e))?;
                     }
                 }
                 Ok(match broker_object {
@@ -781,9 +790,13 @@ where
                 }
                 let owned: Vec<AclRow> =
                     rows.iter().filter(|r| r.privilege == "OWNER" && from.contains(&r.grantee)).cloned().collect();
+                // What they were left, but for what is given an owner here.
+                let left = privileges::left_rows(&rows, &to, |r| {
+                    from.contains(&r.grantee) && !owned.iter().any(|o| o.relation == r.relation)
+                });
+                privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail("XX000", e))?;
                 for r in owned {
-                    let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&r.relation));
-                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail("XX000", e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                 }
@@ -1781,6 +1794,54 @@ async fn maintenance_refusal(
     None
 }
 
+/// What a role's `VACUUM` does when it may not do all it says.
+pub(super) struct VacuumShare {
+    /// One statement for each table it may vacuum.
+    pub(super) run: Vec<String>,
+    /// The tables it may not, which are passed over with a warning.
+    pub(super) skipped: Vec<String>,
+}
+
+/// The share of `VACUUM t`, or of one that rewrites every table, the session's
+/// role may run: PostgreSQL warns of a table that is another's and goes on.
+/// `None` when the statement runs as written, or is refused ([`check`]).
+pub(super) async fn vacuum_share(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<VacuumShare> {
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "VACUUM") {
+        return None;
+    }
+    let Some(crate::core::rql::lexer_s1::QueryPurpose::Vacuum(vacuum)) = recognize_query_purpose(stmt) else {
+        return None;
+    };
+    let rows = privileges::load_shared(database, state.current_tx()).await.ok()?;
+    let me = state.principal.name.as_str();
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let rows = rows_with_own(&rows, me, &own);
+    let may = |table: &str| privileges::allows(&rows, me, table, "MAINTAIN") || privileges::owns(&rows, me, table);
+    let there = |table: &str| database.has_table(table) || database.is_partitioned(table);
+    if let Some(name) = vacuum.table_name {
+        let kept = database.resolve_key(&name).unwrap_or(name);
+        return (there(&kept) && !may(&kept)).then(|| VacuumShare { run: Vec::new(), skipped: vec![kept] });
+    }
+    if !(vacuum.full || vacuum.recompress) || privileges::owns(&rows, me, privileges::DATABASE_KEY) {
+        return None;
+    }
+    let options = [(vacuum.full, "FULL"), (vacuum.recompress, "RECOMPRESS")];
+    let options: Vec<&str> = options.into_iter().filter(|(on, _)| *on).map(|(_, option)| option).collect();
+    let mut names = database.table_names();
+    names.extend(database.partitioned_tables_all().iter().map(|t| t.name().to_string()));
+    names.sort();
+    names.dedup();
+    let (mine, others): (Vec<String>, Vec<String>) = names.into_iter().partition(|name| may(name));
+    Some(VacuumShare {
+        run: mine
+            .iter()
+            .map(|name| format!("VACUUM ({}) {}", options.join(", "), crate::core::value_codec::double_quoted(name)))
+            .collect(),
+        // (Not the engine's own, which no client named.)
+        skipped: others.into_iter().filter(|name| !name.starts_with("__")).collect(),
+    })
+}
+
 /// What a write does with its target besides what its verb says.
 #[derive(Debug, Default, PartialEq)]
 struct TargetUse {
@@ -2425,14 +2486,46 @@ pub(super) async fn object_ddl_gate(
     let Some(name) = names.into_iter().next() else {
         return Ok(None);
     };
-    let new = !Box::pin(object_exists(database, kind, &name, tx)).await;
-    Ok(new.then_some(Object { kind, name }))
+    if Box::pin(object_exists(database, kind, &name, tx)).await {
+        return Ok(None);
+    }
+    let key = format!("@{kind}:{name}");
+    let left = rows.iter().filter(|r| r.relation == key && r.privilege == "OWNER").map(|r| r.grantee.clone()).collect();
+    Ok(Some(Object { kind, name, left }))
 }
 
-/// A function, procedure, type or domain.
+/// A function, procedure, type or domain that was not there when its CREATE
+/// was checked.
 pub(super) struct Object {
     kind: &'static str,
     name: String,
+    /// The owners the catalogue had for the name all the same, of one that
+    /// is gone.
+    left: Vec<String>,
+}
+
+/// Asked by the CREATE of a routine (`kind`, `name`) when it finds one of the
+/// name, right before it writes: it is changed, not made, which takes its
+/// owner. [`object_ddl_gate`] asked too, but another session may have
+/// committed one since either of its two looks, so what it told (`made`) is
+/// not relied on here.
+pub(super) async fn found_routine_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    kind: &str,
+    name: &str,
+    made: &mut Option<Object>,
+) -> Option<(&'static str, String)> {
+    *made = None;
+    if !state.role_rights() || state.principal.may_administer() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let owned = privileges::owns(&rows, &state.principal.name, &format!("@{kind}:{name}"));
+    (!owned).then(|| ("42501", format!("must be owner of {kind} {name}")))
 }
 
 /// The functions, procedures, types or domains a statement makes or changes.
@@ -2536,12 +2629,17 @@ fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<S
 /// Every table with an index a `DROP INDEX` of `name` may take: it finds one
 /// whatever the case, and two tables may each have one (over a path of a
 /// document). Not what a block has set aside of a table for its ROLLBACK.
-async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Vec<String> {
-    use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX};
+/// Nor of one the block has dropped, nor another session's temporary table;
+/// the session's own temporary table that has one is the one it is of
+/// (`Database::index_table`, which the DROP asks too).
+async fn index_holders(database: &Arc<Database>, rows: &[AclRow], me: &str, name: &str, tx: Option<TxId>) -> Vec<String> {
+    use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX, is_temporary};
     let is = |index: &str| name.eq_ignore_ascii_case(index);
+    let own = |table: &str| privileges::owns(rows, me, table);
     let mut held: Vec<String> = Vec::new();
+    let mine = database.own_index_table(name, own);
     database.each_schema(|table, schema| {
-        if table.starts_with(ASIDE_PREFIX) || table.starts_with(COPY_PREFIX) {
+        if table.starts_with(ASIDE_PREFIX) || table.starts_with(COPY_PREFIX) || mine.is_some() || is_temporary(table) {
             return;
         }
         if schema.secondary_indexes.iter().any(|i| !i.is_deleted && is(&i.name))
@@ -2553,6 +2651,8 @@ async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -
     });
     let declared = Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await;
     held.extend(declared.into_iter().filter(|d| is(&d.name)).map(|d| d.table));
+    let gone = sequence_statements::dropped_in_block(database, tx);
+    held.retain(|table| !gone.iter().any(|g| g.eq_ignore_ascii_case(table)));
     held
 }
 
@@ -2588,7 +2688,7 @@ async fn object_ddl_refusal(
             return unread("index");
         };
         for name in names {
-            let tables = index_holders(database, &name, tx).await;
+            let tables = index_holders(database, rows, me, &name, tx).await;
             if tables.iter().any(|table| !privileges::owns(rows, me, table)) {
                 return Some(("42501", format!("must be owner of index {name}")));
             }
@@ -2648,9 +2748,11 @@ async fn object_ddl_refusal(
 
 /// After a `CREATE` that `object_ddl_gate` let run: what it made is its
 /// creator's. A function or procedure takes its creator's default privileges
-/// for functions too (R2), PUBLIC's EXECUTE marker among them.
+/// for functions too (R2), PUBLIC's EXECUTE marker among them. For a CREATE
+/// that succeeded only: after one that failed, an object of the name is
+/// another session's.
 pub(super) async fn record_object_owner(database: &Arc<Database>, state: &SessionState, made: Option<Object>) {
-    let Some(Object { kind, name }) = made else {
+    let Some(Object { kind, name, left: gone }) = made else {
         return;
     };
     let tx = state.current_tx();
@@ -2659,6 +2761,28 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
     }
     let me = state.principal.name.as_str();
     let relation = format!("@{kind}:{name}");
+    // Another session made a routine of the name beside this one (with other
+    // arguments): the name has its owner already, who keeps it, and this one
+    // is not run with that role's rights.
+    let rows = match privileges::load(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("the owner of {kind} \"{name}\" could not be recorded: {e}");
+            return;
+        }
+    };
+    if rows.iter().any(|r| r.relation == relation && r.privilege == "OWNER" && r.grantee != me && !gone.contains(&r.grantee)) {
+        let mine = format!(
+            "relation = {} AND privilege = {} AND grantor = {}",
+            crate::auth::quote(&relation),
+            crate::auth::quote(privileges::DEFINER),
+            crate::auth::quote(me)
+        );
+        if let Err(e) = privileges::delete_where(database, &mine, tx).await {
+            log::warn!("{kind} \"{name}\", made by two sessions at once, may still be SECURITY DEFINER: {e}");
+        }
+        return;
+    }
     let owner = AclRow {
         relation: relation.clone(),
         grantee: me.to_string(),
@@ -2728,17 +2852,35 @@ pub(super) async fn sequence_refusal(
         SequenceStatement::Alter { name, options, .. } => (std::slice::from_ref(name), options.owned_by.as_ref()),
         SequenceStatement::Drop { names, .. } => (names.as_slice(), None),
     };
+    let gone = sequence_statements::dropped_in_block(database, tx);
     for name in changed {
-        if !sequence_catalog::exists(database, name, tx).await || privileges::owns(&rows, me, name) {
+        if privileges::owns(&rows, me, name) {
             continue;
         }
-        let mut tables: Vec<String> = Vec::new();
-        if privileges::owner_of(&rows, name).is_none() {
-            tables.extend(sequence_catalog::implicit_sequences(database).into_iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| t));
-            let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+        let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+        let mut tables: Vec<String> = sequence_catalog::implicit_sequences(database)
+            .into_iter()
+            .filter(|(s, t, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)))
+            .map(|(_, t, _)| t)
+            .collect();
+        // One that is not there, or went with its table, is nobody's.
+        if kept.is_empty() && tables.is_empty() {
+            continue;
+        }
+        let owner = privileges::owner_of(&rows, name);
+        if tables.is_empty() && privileges::left_to(&rows, me, name) {
+            let given = match owner {
+                Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
+                None => true,
+            };
+            if given {
+                continue;
+            }
+        }
+        if owner.is_none() {
             tables.extend(kept.iter().filter_map(|d| d.owned_by.rsplit_once('.')).map(|(t, _)| t.to_string()));
         } else {
-            tables.extend(sequence_statements::table_of_serial(database, &rows, name, tx).await);
+            tables = sequence_statements::table_of_serial(database, &rows, name, tx).await.into_iter().collect();
         }
         if tables.is_empty() || !tables.iter().all(|t| privileges::owns(&rows, me, t)) {
             return Some(("42501", format!("must be owner of sequence {name}")));
@@ -3197,18 +3339,39 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
         && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
 }
 
+/// The columns `stmt`, an `ALTER TABLE`, drops.
+pub(super) fn dropped_columns(stmt: &str) -> Vec<String> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"DROP") {
+        return Vec::new();
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).unwrap_or_default();
+    actions
+        .into_iter()
+        .filter_map(|a| match a.action {
+            AlterAction::DropColumn { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The table and the column grants on it that go when `stmt`, an `ALTER
 /// TABLE`, has run: those on a column it drops, and those on one the table
 /// has not, which a column it adds or renames may be called.
 pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(String, Vec<String>)> {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
     // (What does not parse is the engine's to refuse.)
     let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
     let table = actions.first()?.table_name.clone();
     if state.temp_tables.iter().any(|t| t.name == table) {
         return None;
     }
+    // The name it is kept by: the engine finds a table in another case too.
+    let table = database.resolve_key(&table).unwrap_or(table);
     let dropped: Vec<String> = actions
         .into_iter()
         .filter_map(|a| match a.action {

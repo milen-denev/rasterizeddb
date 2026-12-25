@@ -320,6 +320,87 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
+/// `ops` as they are sent, and whether one of them is a statement now.
+///
+/// Each member derives some rows of the privileges for itself when it starts
+/// (`auth::prepare_owners`: owners, and what PUBLIC keeps), so a row deleted
+/// here may not be there, and one inserted here may be. Members of releases
+/// before 1.2.10 halt on the image of either. Such a row's deletion travels
+/// as the statement it is, which every release runs, whatever it finds, and
+/// its insertion after that same statement.
+pub(super) fn as_every_member_applies(database: &Database, ops: Vec<super::capture::Op>) -> (Vec<super::capture::Op>, bool) {
+    use super::capture::Op;
+    use crate::core::rql::privileges::{ACL_TABLE, AclRow, EXCHANGE_PRIVILEGES, TABLE_PRIVILEGES};
+    if !ops.iter().any(
+        |op| matches!(op, Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } if table == ACL_TABLE),
+    ) {
+        return (ops, false);
+    }
+    let derived = |row: &AclRow| {
+        let of_a_statement = ["@function:", "@procedure:", "@type:", "@domain:"].iter().any(|kind| row.relation.starts_with(kind));
+        !of_a_statement && (matches!(row.privilege.as_str(), "OWNER" | "UPGRADED") || row.grantee == "public")
+    };
+    // (PUBLIC's marks are no member's own to derive.)
+    let may_be_there = |row: &AclRow| {
+        let privilege = row.privilege.as_str();
+        derived(row) && (privilege == "OWNER" || TABLE_PRIVILEGES.contains(&privilege) || EXCHANGE_PRIVILEGES.contains(&privilege))
+    };
+    // Whoever a member has as the owner, but for one this entry gave it.
+    let deletion = |row: &AclRow, owned: &[String]| {
+        let mut sql = format!(
+            "DELETE FROM {ACL_TABLE} WHERE relation = {} AND privilege = {}",
+            crate::auth::quote(&row.relation),
+            crate::auth::quote(&row.privilege)
+        );
+        if row.privilege != "OWNER" || owned.contains(&row.relation) {
+            sql.push_str(&format!(" AND grantee = {}", crate::auth::quote(&row.grantee)));
+        }
+        sql
+    };
+    let mut sent: Vec<Op> = Vec::with_capacity(ops.len());
+    // The relations given an owner by this entry already.
+    let mut owned: Vec<String> = Vec::new();
+    // The statements among `sent`.
+    let mut stated: Vec<String> = Vec::new();
+    for op in ops {
+        let (old, new) = match &op {
+            Op::Insert { table, row } if table == ACL_TABLE => (None, super::raft_apply::acl_row(database, row)),
+            Op::Delete { table, old } if table == ACL_TABLE => (super::raft_apply::acl_row(database, old), None),
+            Op::Update { table, old, new } if table == ACL_TABLE => {
+                (super::raft_apply::acl_row(database, old), super::raft_apply::acl_row(database, new))
+            }
+            _ => (None, None),
+        };
+        match old.filter(derived) {
+            Some(old) => {
+                let sql = deletion(&old, &owned);
+                stated.push(sql.clone());
+                sent.push(Op::Ddl { sql });
+                if let Op::Update { table, new, .. } = op {
+                    sent.push(Op::Insert { table, row: new });
+                }
+            }
+            None => {
+                if matches!(op, Op::Insert { .. })
+                    && let Some(new) = new.as_ref().filter(|new| may_be_there(new))
+                {
+                    let sql = deletion(new, &owned);
+                    // (Not again after the row's own deletion.)
+                    if !stated.contains(&sql) {
+                        stated.push(sql.clone());
+                        sent.push(Op::Ddl { sql });
+                    }
+                }
+                sent.push(op);
+            }
+        }
+        if let Some(new) = new.filter(|new| new.privilege == "OWNER") {
+            owned.push(new.relation);
+        }
+    }
+    (sent, !stated.is_empty())
+}
+
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
 /// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
 /// family wrote nothing to replicate.
@@ -338,7 +419,15 @@ pub fn propose_commit(
     if ops.is_empty() {
         return Ok(None);
     }
-    let keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
+    let mut keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
+    let (ops, stated) = as_every_member_applies(database, ops);
+    if stated {
+        // Every member takes an entry with a statement for a schema change,
+        // and ends its open writers for it.
+        keys.push(certify::database_key(certify::Kind::Ddl, &database.name));
+        keys.sort();
+        keys.dedup();
+    }
     // No point noted at all (none is expected): 0, which fails any overlap
     // safely, never "now", which passed a write against entries its reads
     // had not seen.

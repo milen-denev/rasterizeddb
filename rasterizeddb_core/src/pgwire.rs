@@ -5974,9 +5974,12 @@ fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, St
         return None;
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    // (Under the names they are kept by.)
+    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
     let parsed = parse_alter_table(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let table = database.resolve_key(&parsed.table_name).unwrap_or(parsed.table_name);
     match parsed.action {
-        AlterAction::RenameColumn { from, to } => Some((parsed.table_name, from, to)),
+        AlterAction::RenameColumn { from, to } => Some((table, from, to)),
         _ => None,
     }
 }
@@ -9924,6 +9927,10 @@ where
     state.statement_failed = false;
     state.statement_error = None;
     state.statement_sqlstate = None;
+    if let Some(own) = drops_an_index(state, stmt) {
+        let run = Box::pin(execute_recorded(database, state, stream, stmt, result_formats, omit_description, prepared));
+        return crate::core::database::block_ddl::with_own_temporaries(own, run).await;
+    }
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
@@ -9976,6 +9983,8 @@ where
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
     let written = stmt;
+    let plain = uncommented_ddl(stmt);
+    let stmt = plain.as_deref().unwrap_or(stmt);
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
     // A table's DDL under the name it is kept by (`stored_ddl`): the guards
@@ -9991,7 +10000,7 @@ where
         }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
-    state.error_text.push_str(if temp_named.is_some() || stored.is_some() { written } else { stmt });
+    state.error_text.push_str(if plain.is_some() || temp_named.is_some() || stored.is_some() { written } else { stmt });
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -12376,6 +12385,8 @@ where
     let Some(ddl) = crate::core::rql::views::table_ddl(stmt) else {
         return Ok(false);
     };
+    // Its rows in the catalogues below are under the names it is kept by.
+    let ddl = under_kept_names(database, ddl);
     // A table's DDL is its owner's (`rql::privileges`).
     if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
         fail_statement(state, stream, code, &message).await?;
@@ -12389,6 +12400,11 @@ where
     if database.has_table(crate::core::rql::views::VIEW_TABLE)
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
+        return Ok(true);
+    }
+    // (Read off the owner the next step forgets.)
+    if let Err(e) = Box::pin(sequence_statements::leave_sequences(database, state.current_tx(), stmt, &ddl)).await {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:
@@ -12449,6 +12465,13 @@ async fn execute_single_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Some(own) = drops_an_index(state, stmt) {
+        let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+        return crate::core::database::block_ddl::with_own_temporaries(own, run).await;
+    }
+    // (A routine's body comes here as written.)
+    let plain = uncommented_ddl(stmt);
+    let stmt = plain.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
@@ -12477,6 +12500,17 @@ where
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => None,
+    };
+    // The table it changes, by the names it is kept under: read now, as it
+    // may be gone afterwards.
+    let ddl = {
+        let text = temp_named.as_deref().unwrap_or(stmt);
+        let stored = stored_ddl(text);
+        crate::core::rql::views::table_ddl(stored.as_deref().unwrap_or(text)).map(|ddl| under_kept_names(database, ddl))
+    };
+    let renamed = match &ddl {
+        Some(crate::core::rql::views::TableDdl::Alter { .. }) => renamed_column(database, temp_named.as_deref().unwrap_or(stmt)),
+        _ => None,
     };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
@@ -12511,11 +12545,8 @@ where
     }
     if ran.is_ok()
         && !state.statement_failed
-        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+        && let Some(ddl) = ddl
     {
-        // (A routine's body comes here as written.)
-        let stored = stored_ddl(temp_named.as_deref().unwrap_or(stmt));
-        let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // (Before the grants on a renamed column take its new name.)
@@ -12526,8 +12557,8 @@ where
         }
         // The policies that name a renamed column follow it, and the grants
         // on it. A temporary table has none, and hides the table of its name.
-        if let Some((table, from, to)) = renamed_column(database, stmt)
-            && !state.temp_tables.iter().any(|t| t.name == table)
+        if let Some((table, from, to)) = renamed
+            && !state.temp_tables.iter().any(|t| t.real == table)
         {
             let tx = state.current_tx();
             if let Err((_, e)) = Box::pin(crate::core::rql::policies::rename_column(database, &table, &from, &to, tx, true)).await {
@@ -12547,6 +12578,52 @@ where
 fn stored_ddl(stmt: &str) -> Option<String> {
     crate::core::rql::views::table_ddl(stmt)?;
     crate::core::sql_scan::spaced_identifiers(stmt)
+}
+
+/// For a client's `DROP INDEX`, a routine's body's too, that does not run
+/// among them yet: the session's own temporary tables, whose indexes it means
+/// before others of the name (`block_ddl::with_own_temporaries`).
+fn drops_an_index(state: &SessionState, stmt: &str) -> Option<Vec<String>> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if !starts_with_keyword(after_leading_comments(stmt), "DROP")
+        || !contains_ignore_ascii_case(stmt, b"INDEX")
+        || !state.role_rights()
+        || crate::core::database::block_ddl::among_own_temporaries()
+    {
+        return None;
+    }
+    Some(state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone())).collect())
+}
+
+/// An `ALTER TABLE` or a `DROP TABLE` with a comment in it, without: those
+/// that read which table it is of take a comment for a word. `None` for any
+/// other statement.
+fn uncommented_ddl(stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let head = after_leading_comments(stmt);
+    if !["ALTER", "DROP"].iter().any(|verb| starts_with_keyword(head, verb)) || !(stmt.contains("--") || stmt.contains("/*")) {
+        return None;
+    }
+    // Strings as they are read from here on, or a quote escaped in one would
+    // end it.
+    let standard = crate::core::sql_scan::normalize_string_literals(stmt).ok()?;
+    let plain = crate::core::rql::lexer_s1::strip_sql_comments(&standard);
+    crate::core::rql::views::table_ddl(&plain)?;
+    (plain != stmt).then_some(plain)
+}
+
+/// `ddl` with the names its tables are kept by: one is found in another case
+/// too.
+fn under_kept_names(database: &Database, ddl: crate::core::rql::views::TableDdl) -> crate::core::rql::views::TableDdl {
+    use crate::core::rql::views::TableDdl;
+    let kept = |name: String| database.resolve_key(&name).unwrap_or(name);
+    match ddl {
+        TableDdl::Drop { names, if_exists, cascade } => {
+            TableDdl::Drop { names: names.into_iter().map(kept).collect(), if_exists, cascade }
+        }
+        TableDdl::Alter { name, rename_to } => TableDdl::Alter { name: kept(name), rename_to },
+        made => made,
+    }
 }
 
 async fn execute_single_statement_unscoped<S>(
@@ -12856,7 +12933,7 @@ where
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
-    let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     // A row lock inside an `EXISTS` read as an aggregate
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
     let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
@@ -13173,7 +13250,7 @@ where
     }
     // Functions, procedures, types, domains and triggers: their owners'
     // (R1), checked here because they are answered before `check`.
-    let made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
+    let mut made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
         Ok(made) => made,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -13183,17 +13260,23 @@ where
         // them (14 to 24 KB) set the size of every text statement's future,
         // which is allocated and copied whole several times a statement.
         let ran = Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
         let ran = Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed).await;
-        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed, &mut made).await;
+        if ran.is_ok() && !state.statement_failed {
+            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        }
         return ran;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
@@ -13337,11 +13420,27 @@ where
             return Ok(());
         }
     };
+    if sequence_role.is_some()
+        && let Some(share) = Box::pin(privilege_statements::vacuum_share(database, state, stmt)).await
+    {
+        for sql in &share.run {
+            if let Err(message) = Box::pin(view_statements::run_internal(database, state, sql)).await? {
+                return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+            }
+        }
+        // (After those, each of which sends off the notices before it.)
+        for table in &share.skipped {
+            crate::core::notice::push("WARNING", "01000", format!("permission denied to vacuum \"{table}\", skipping it"));
+        }
+        return send_command_complete(stream, "VACUUM").await;
+    }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
     if crate::core::rql::views::table_ddl(stmt).is_none()
         && !state.partition_internal
-        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+        && let Some((code, message)) =
+            privilege_statements::check(database, state, &crate::core::rql::row_version::without_added(stmt, versions_set)).await
     {
         fail_statement(state, stream, code, &message).await?;
         return Ok(());

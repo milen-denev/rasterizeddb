@@ -1377,6 +1377,12 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
         _ => return forget_relation(database, relation, tx).await,
     }
     let all = load(database, tx).await?;
+    // What a table left behind is still told by its name.
+    let by = left_by(relation);
+    let left: Vec<AclRow> = all.iter().filter(|r| r.privilege == LEFT && r.grantor == by).cloned().collect();
+    for row in left {
+        put(database, &AclRow { grantor: left_by(to), ..row }, tx).await?;
+    }
     // One that was asked about is under a name with `__` too.
     let mark = to.starts_with("__") && !to.starts_with("__rdb_") && !open_to_all(&all, relation);
     let marked = |name: &str| all.iter().any(|r| r.relation == name && r.privilege == ASKED);
@@ -1421,8 +1427,11 @@ pub async fn grants_without_column(
     for row in load(database, tx).await?.into_iter().filter(|r| r.relation == relation) {
         let Some((_, column)) = row.privilege.split_once(':') else { continue };
         let Some(view) = database.schema_view(relation) else { continue };
-        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
-        if !has || dropped.iter().any(|d| d == column) {
+        // The column a name is of: one's own before one in another case.
+        let live = || view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.as_str());
+        let of = |name: &str| live().find(|f| *f == name).or_else(|| live().find(|f| f.eq_ignore_ascii_case(name)));
+        let kept = of(column);
+        if kept.is_none() || dropped.iter().any(|d| of(d) == kept) {
             out.push(row.privilege);
         }
     }
@@ -1443,7 +1452,15 @@ pub async fn forget_grants(database: &Arc<Database>, relation: &str, grants: &[S
 
 /// The grants on column `from` of `relation`, once that is called `to`.
 pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    // (Not those on a column that differs from it in case alone.)
+    let there: Vec<String> = database.schema_view(relation).map_or_else(Vec::new, |view| {
+        view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()
+    });
+    let on = |r: &AclRow| {
+        r.privilege
+            .split_once(':')
+            .is_some_and(|(_, column)| column == from || (column.eq_ignore_ascii_case(from) && !there.iter().any(|f| f == column)))
+    };
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
     for row in &rows {
         let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
@@ -1511,6 +1528,50 @@ pub async fn mark_asked(database: &Arc<Database>, relation: &str, by: &str, tx: 
 /// marker.
 pub(crate) fn takes_mark(name: &str) -> bool {
     name.starts_with("__") && !name.starts_with("__rdb_")
+}
+
+/// The marker row that a sequence `ADD COLUMN … SERIAL` made is still its
+/// table's owner's (the grantee) to alter and to drop, once the column or the
+/// table that read it is gone or renamed ([`left_to`]). Not an owner: the role may be
+/// dropped with the sequence there. Its grantor is the table ([`left_by`]).
+/// It goes when the sequence is given an owner, and to the table's new one
+/// when that is given away. Earlier releases pass over it.
+pub const LEFT: &str = "LEFT";
+
+/// The grantor of a [`LEFT`] row of `table`'s: no role.
+pub fn left_by(table: &str) -> String {
+    format!("@table:{table}")
+}
+
+/// Before relation `name` is given an owner: who had it, as its owner or as
+/// one it was left to.
+pub async fn forget_owner(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    delete_where(database, &format!("relation = {} AND (privilege = 'OWNER' OR privilege = '{LEFT}')", crate::auth::quote(name)), tx).await
+}
+
+/// The [`LEFT`] rows of `rows` that `which` picks and are not `to`'s.
+pub fn left_rows(rows: &[AclRow], to: &str, which: impl Fn(&AclRow) -> bool) -> Vec<AclRow> {
+    rows.iter().filter(|r| r.privilege == LEFT && r.grantee != to && which(r)).cloned().collect()
+}
+
+/// Gives `to` the rows of [`left_rows`].
+pub async fn hand_over_left(database: &Arc<Database>, left: Vec<AclRow>, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for row in left {
+        let filter = format!(
+            "relation = {} AND grantee = {} AND privilege = '{LEFT}'",
+            crate::auth::quote(&row.relation),
+            crate::auth::quote(&row.grantee)
+        );
+        delete_where(database, &filter, tx).await?;
+        put(database, &AclRow { grantee: to.to_string(), ..row }, tx).await?;
+    }
+    Ok(())
+}
+
+/// Whether sequence `name`, which no column reads, was left to `role`.
+pub fn left_to(rows: &[AclRow], role: &str, name: &str) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| r.privilege == LEFT && r.relation == name && acting.contains(&r.grantee))
 }
 
 fn asked_row(relation: &str, by: &str) -> AclRow {
@@ -1676,7 +1737,26 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
-    for name in owned_relation_names(database, &rows).await {
+    let names = owned_relation_names(database, &rows).await;
+    // An earlier release left a renamed sequence's owner under its old name.
+    // Which sequence was called that is not kept, so none is matched to it.
+    let read = crate::core::rql::sequence_catalog::implicit_sequences(database);
+    let gone: Vec<&AclRow> = rows
+        .iter()
+        .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with(['@', '_']) && !names.contains(&r.relation))
+        .filter(|r| !read.iter().any(|(sequence, _, _)| *sequence == r.relation))
+        .collect();
+    if let Some(row) = gone.first() {
+        log::warn!(
+            "Database \"{}\": \"{}\", owned by \"{}\", is not there{}. A sequence that an earlier release renamed has no \
+             owner under its new name: ALTER SEQUENCE <name> OWNER TO <role>, as a superuser, gives it back",
+            database.name,
+            row.relation,
+            row.grantee,
+            if gone.len() > 1 { format!(", nor are {} more", gone.len() - 1) } else { String::new() }
+        );
+    }
+    for name in names {
         if owner_of(&rows, &name).is_some() {
             continue;
         }

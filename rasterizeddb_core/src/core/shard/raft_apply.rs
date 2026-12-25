@@ -806,7 +806,43 @@ fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) ->
     key.predicate(&refs)
 }
 
+/// The privilege `img`, a row of `privileges::ACL_TABLE`, is.
+pub(super) fn acl_row(db: &Database, img: &Image) -> Option<crate::core::rql::privileges::AclRow> {
+    let relation = db.relation(crate::core::rql::privileges::ACL_TABLE)?;
+    let fields = &relation.schema().fields;
+    let text = |name: &str| {
+        let order = fields.iter().find(|f| !f.is_deleted && f.name == name)?.write_order;
+        let (_, _, bytes) = img.iter().find(|(wo, _, _)| *wo as u64 == order)?;
+        String::from_utf8(bytes.clone()).ok()
+    };
+    Some(crate::core::rql::privileges::AclRow {
+        relation: text("relation")?,
+        grantee: text("grantee")?,
+        privilege: text("privilege")?,
+        grantor: text("grantor")?,
+        grantable: false,
+    })
+}
+
+/// Before the privilege `img` is written: this member may hold it already,
+/// derived when it started, or another owner of the same relation.
+async fn make_way(db: &Arc<Database>, img: &Image, tx: TxId) -> Result<(), String> {
+    use crate::core::rql::privileges::ACL_TABLE;
+    let owned = acl_row(db, img).filter(|row| row.privilege == "OWNER").map(|row| row.relation);
+    match owned {
+        Some(relation) => {
+            let quoted = crate::auth::quote(&relation);
+            exec(db, &format!("DELETE FROM {ACL_TABLE} WHERE relation = {quoted} AND privilege = 'OWNER'"), Some(tx)).await?;
+            Ok(())
+        }
+        None => delete(db, ACL_TABLE, img, tx).await,
+    }
+}
+
 async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
+    if table == crate::core::rql::privileges::ACL_TABLE {
+        make_way(db, img, tx).await?;
+    }
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
@@ -837,7 +873,9 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
         .await
         .map_err(|e| format!("{table}: {e}"))?,
     };
-    if n != 1 {
+    // (A privilege may be one the leader derived for itself: gone is what is
+    // wanted.)
+    if n != 1 && !(n == 0 && table == crate::core::rql::privileges::ACL_TABLE) {
         return Err(format!("{table}: the row {filter} the leader changed is not here ({n} found): the replica diverged"));
     }
     Ok(())

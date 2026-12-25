@@ -104,7 +104,10 @@ where
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
             let found = sequence_catalog::load(database, Some(&names), tx).await.unwrap_or_default();
-            let readers = sequence_catalog::implicit_sequences(database);
+            // (Not a table this block has dropped, which is there until COMMIT.)
+            let gone = dropped_in_block(database, tx);
+            let mut readers = sequence_catalog::implicit_sequences(database);
+            readers.retain(|(_, t, _)| !gone.iter().any(|g| g.eq_ignore_ascii_case(t)));
             for name in &names {
                 if !found.iter().any(|d| d.name == *name) {
                     if if_exists {
@@ -245,6 +248,78 @@ pub(super) async fn table_of_serial(
         Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
     };
     given.then_some(table)
+}
+
+/// The tables the block of `tx` has dropped, which are there until its COMMIT.
+pub(super) fn dropped_in_block(database: &Database, tx: Option<TxId>) -> Vec<String> {
+    tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default()
+}
+
+/// Before a table's `DROP`, or an `ALTER` that drops columns of it or renames
+/// it, runs: the sequences `ADD COLUMN … SERIAL` made for them stay behind
+/// (a renamed table's default reads one of its new name), and stay the
+/// table's owner's to alter and drop (`privileges::LEFT`).
+pub(super) async fn leave_sequences(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Result<(), String> {
+    use crate::core::rql::privileges::{self, AclRow, LEFT};
+    use crate::core::rql::views::TableDdl;
+    if !database.has_table(sequence_catalog::SEQUENCE_TABLE) || !database.has_table(privileges::ACL_TABLE) {
+        return Ok(());
+    }
+    // Every column of these tables, or the one table's columns named.
+    let (tables, columns): (&[String], Option<Vec<String>>) = match ddl {
+        TableDdl::Drop { names, .. } => (names.as_slice(), None),
+        TableDdl::Alter { name, rename_to: Some(_) } => (std::slice::from_ref(name), None),
+        TableDdl::Alter { name, .. } => {
+            let dropped = privilege_statements::dropped_columns(stmt);
+            if dropped.is_empty() {
+                return Ok(());
+            }
+            (std::slice::from_ref(name), Some(dropped))
+        }
+        TableDdl::Create { .. } => return Ok(()),
+    };
+    let mut sequences: Vec<String> = sequence_catalog::implicit_sequences(database)
+        .into_iter()
+        .filter(|(_, t, c)| {
+            tables.iter().any(|n| n.eq_ignore_ascii_case(t))
+                && columns.as_ref().is_none_or(|dropped| dropped.iter().any(|d| d.eq_ignore_ascii_case(c)))
+        })
+        .map(|(s, _, _)| s)
+        .collect();
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    sequences.sort();
+    sequences.dedup();
+    let rows = privileges::load_shared(database, tx).await?;
+    for def in sequence_catalog::load(database, Some(&sequences), tx).await? {
+        let Some(table) = table_of_serial(database, &rows, &def.name, tx).await else {
+            continue;
+        };
+        let Some(owner) = privileges::owner_of(&rows, &table) else {
+            continue;
+        };
+        if !tables.iter().any(|n| n.eq_ignore_ascii_case(&table)) || privileges::owner_of(&rows, &def.name) == Some(owner) {
+            continue;
+        }
+        // (Not an earlier owner's of the table any more.)
+        let earlier = privileges::left_rows(&rows, owner, |r| r.relation == def.name);
+        privileges::hand_over_left(database, earlier, owner, tx).await?;
+        let left = AclRow {
+            relation: def.name,
+            grantee: owner.to_string(),
+            privilege: LEFT.to_string(),
+            grantor: privileges::left_by(&table),
+            grantable: false,
+        };
+        privileges::put(database, &left, tx).await?;
+    }
+    Ok(())
 }
 
 /// The refusal when `role` may not read a sequence `stmt` reads as a
@@ -493,6 +568,14 @@ where
                 d.owned_by.split('.').next().is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)))
             }) {
                 if let Err(e) = sequence_catalog::remove(database, &def.name, tx).await {
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                    return Ok(true);
+                }
+                // With its owner and grants, or the next one of the name had them.
+                let filter = format!("relation = {}", crate::auth::quote(&def.name));
+                if database.has_table(crate::core::rql::privileges::ACL_TABLE)
+                    && let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await
+                {
                     fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);
                 }

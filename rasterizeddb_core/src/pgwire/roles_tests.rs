@@ -49,6 +49,25 @@ async fn first_cell(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<St
     }
 }
 
+/// The notices and warnings `sql`, which must succeed, sends.
+async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+    let mut said = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'N' => said.push(String::from_utf8_lossy(&body).to_string()),
+            b'C' => return said,
+            b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+}
+
 pub(super) async fn roles(db: &Arc<Database>, s: &mut Session, names: &[&str]) {
     for n in names {
         ok(db, s, &format!("CREATE ROLE {n} LOGIN PASSWORD 'pw'")).await;
@@ -209,6 +228,91 @@ async fn r2r3_column_privileges_allow_only_the_granted_columns() {
     refused(&db, &mut s, "SELECT DISTINCT * FROM ct").await;
     // count(*) reads no column.
     assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM ct").await, 1);
+}
+
+/// A REVOKE of a privilege on the table takes the role's grants of it on the
+/// columns, as in PostgreSQL; one of the grant option takes that alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_on_the_table_takes_the_columns_grants() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cu", "other"]).await;
+    ok(&db, &mut s, "CREATE TABLE ct (a INT, b INT)").await;
+    let held = || async {
+        let rows = privileges::load(&db, None).await.unwrap();
+        let mut held: Vec<String> = rows
+            .into_iter()
+            .filter(|r| r.relation == "ct" && r.grantee == "cu")
+            .map(|r| format!("{}{}", r.privilege, if r.grantable { "*" } else { "" }))
+            .collect();
+        held.sort();
+        held
+    };
+    for privilege in ["SELECT", "INSERT", "UPDATE", "REFERENCES"] {
+        for revoke in [privilege, "ALL", "ALL PRIVILEGES"] {
+            ok(&db, &mut s, &format!("GRANT {privilege} (a, b) ON ct TO cu, other WITH GRANT OPTION")).await;
+            ok(&db, &mut s, &format!("REVOKE GRANT OPTION FOR {privilege} ON ct FROM cu")).await;
+            assert_eq!(held().await, [format!("{privilege}:a"), format!("{privilege}:b")], "{revoke}");
+            ok(&db, &mut s, &format!("REVOKE {revoke} ON ct FROM cu")).await;
+            assert!(held().await.is_empty(), "{privilege}: {revoke}");
+        }
+    }
+    // One of another privilege, or another role's, stays.
+    ok(&db, &mut s, "GRANT SELECT (a), UPDATE (b) ON ct TO cu").await;
+    ok(&db, &mut s, "REVOKE UPDATE ON ct FROM cu").await;
+    assert_eq!(held().await, ["SELECT:a"]);
+    act_as(&mut s, Some("cu"));
+    ok(&db, &mut s, "SELECT a FROM ct").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON ct FROM cu").await;
+    act_as(&mut s, Some("cu"));
+    refused(&db, &mut s, "SELECT a FROM ct").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "SELECT a FROM ct").await;
+}
+
+/// What the role passed on goes with the grant it came from: the table's with
+/// the table's, a column's with that column's. A grant on a column from
+/// anything else stays (as PostgreSQL 18 answers each of these).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_leaves_the_grants_on_columns_that_come_from_elsewhere() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cu", "dave"]).await;
+    for table in ["c1", "c2", "c3"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (a INT, b INT)")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {table} TO cu WITH GRANT OPTION")).await;
+    }
+    // The owner's own grant on a column.
+    ok(&db, &mut s, "GRANT SELECT (a) ON c1 TO dave").await;
+    // The grant option on both, the table and the column.
+    ok(&db, &mut s, "GRANT SELECT (a) ON c3 TO cu WITH GRANT OPTION").await;
+    act_as(&mut s, Some("cu"));
+    ok(&db, &mut s, "GRANT SELECT ON c1 TO dave").await;
+    ok(&db, &mut s, "GRANT SELECT (a) ON c2 TO dave").await;
+    ok(&db, &mut s, "GRANT SELECT (a) ON c3 TO dave").await;
+    act_as(&mut s, None);
+    for revoke in ["REVOKE SELECT ON c1 FROM cu", "REVOKE SELECT ON c3 FROM cu", "REVOKE GRANT OPTION FOR SELECT ON c3 FROM cu"] {
+        let e = refused(&db, &mut s, revoke).await;
+        assert!(e.contains("2BP01"), "{revoke}: {e}");
+    }
+    act_as(&mut s, Some("dave"));
+    ok(&db, &mut s, "SELECT a, b FROM c1").await;
+    ok(&db, &mut s, "SELECT a FROM c3").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON c1 FROM cu CASCADE").await;
+    ok(&db, &mut s, "REVOKE SELECT ON c2 FROM cu").await;
+    ok(&db, &mut s, "REVOKE SELECT ON c3 FROM cu CASCADE").await;
+    act_as(&mut s, Some("cu"));
+    for sql in ["SELECT a FROM c1", "SELECT a FROM c2", "SELECT a FROM c3"] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("dave"));
+    ok(&db, &mut s, "SELECT a FROM c1").await;
+    refused(&db, &mut s, "SELECT b FROM c1").await;
+    ok(&db, &mut s, "SELECT a FROM c2").await;
+    refused(&db, &mut s, "SELECT a FROM c3").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -855,8 +959,6 @@ async fn an_object_is_changed_by_its_owner_alone() {
         "ALTER SEQUENCE sec_seq RESTART WITH 1",
         "DROP SEQUENCE sec_seq CASCADE",
         "LOCK TABLE sec IN ACCESS EXCLUSIVE MODE",
-        "VACUUM FULL sec",
-        "VACUUM FULL",
         "COMMENT ON TABLE sec IS 'x'",
         "COMMENT ON COLUMN sec.v IS 'x'",
         "SELECT * FROM __notes",
@@ -972,6 +1074,72 @@ async fn a_new_object_is_its_makers_and_an_index_name_of_two_tables_both_owners(
     }
 }
 
+/// Two sessions make an object of one name at once: the second waits, fails,
+/// and the object stays the first one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_made_by_two_sessions_at_once_is_the_firsts() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    roles(&db, &mut a, &["alice", "bob"]).await;
+    ok(&db, &mut a, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut a, Some("alice"));
+    act_as(&mut b, Some("bob"));
+    // The catalogues are made by the first of each kind.
+    for sql in [
+        "CREATE FUNCTION f0() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE ty0 AS ENUM ('a')",
+        "CREATE DOMAIN dm0 AS int",
+    ] {
+        ok(&db, &mut a, sql).await;
+    }
+    for (key, create, change) in [
+        ("@function:f", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION f()"),
+        ("@type:ty", "CREATE TYPE ty AS ENUM ('a')", "DROP TYPE ty"),
+        ("@domain:dm", "CREATE DOMAIN dm AS int", "DROP DOMAIN dm"),
+    ] {
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, create).await;
+        let first = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ok(&db, &mut a, "COMMIT").await;
+        };
+        let (second, ()) = tokio::join!(send(&db, &mut b, create), first);
+        assert!(second.is_err(), "{create}");
+        let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+        let owners: Vec<&str> =
+            rows.iter().filter(|r| r.relation == key && r.privilege == "OWNER").map(|r| r.grantee.as_str()).collect();
+        assert_eq!(owners, ["alice"], "{key}");
+        let e = refused(&db, &mut b, change).await;
+        assert!(e.contains("42501"), "{change}: {e}");
+    }
+    let e = refused(&db, &mut b, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut a, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 4'").await;
+}
+
+/// One committed after the statement was checked is asked about again before
+/// it is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routine_found_when_it_is_written_is_its_owners() {
+    use crate::core::rql::functions::{load, parse_routine_statement};
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    roles(&db, &mut a, &["alice", "bob"]).await;
+    ok(&db, &mut a, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut a, Some("alice"));
+    act_as(&mut b, Some("bob"));
+    ok(&db, &mut a, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    let replace = "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'";
+    for (s, replaced) in [(&mut b, false), (&mut a, true)] {
+        let parsed = parse_routine_statement(replace).unwrap();
+        s.state.statement_failed = false;
+        Box::pin(routine_statements::handle_routine_statement(&db, &mut s.state, &mut s.server, parsed, &mut None)).await.unwrap();
+        assert_eq!(!s.state.statement_failed, replaced);
+        let body = load(&db, Some("f"), None).await.unwrap()[0].body.clone();
+        assert_eq!(body.contains('2'), replaced, "{body}");
+    }
+}
+
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
 /// owner or a role that may MAINTAIN it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1008,9 +1176,155 @@ async fn a_lock_and_a_vacuum_ask_for_a_right_that_fits() {
             "keeps_r" => {
                 ok(&db, &mut s, "VACUUM sec").await;
             }
-            _ => assert!(refused(&db, &mut s, "VACUUM sec").await.contains("42501"), "{role}"),
+            _ => {
+                let said = notices(&db, &mut s, "VACUUM sec").await;
+                assert!(said.iter().any(|n| n.contains("permission denied to vacuum \"sec\", skipping it")), "{role}: {said:?}");
+            }
         }
     }
+}
+
+/// A VACUUM that rewrites tables takes those the role may maintain, and warns
+/// of each of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vacuum_passes_over_the_tables_of_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE TABLE adm (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO adm VALUES (1)").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE \"Mine\" (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO \"Mine\" VALUES (1), (2)").await;
+    ok(&db, &mut s, "DELETE FROM \"Mine\" WHERE id = 1").await;
+    for sql in ["VACUUM adm", "VACUUM FULL adm", "VACUUM FULL", "VACUUM (FULL, ANALYZE)"] {
+        let said = notices(&db, &mut s, sql).await;
+        assert_eq!(said.len(), 1, "{sql}: {said:?}");
+        assert!(said[0].contains("WARNING") && said[0].contains("permission denied to vacuum \"adm\", skipping it"), "{sql}: {said:?}");
+    }
+    for sql in ["VACUUM", "VACUUM \"Mine\"", "VACUUM FULL \"Mine\""] {
+        let said = notices(&db, &mut s, sql).await;
+        assert!(!said.iter().any(|n| n.contains("permission denied")), "{sql}: {said:?}");
+    }
+    refused(&db, &mut s, "VACUUM nosuch").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM \"Mine\"").await, 1);
+    act_as(&mut s, None);
+    let said = notices(&db, &mut s, "VACUUM FULL").await;
+    assert!(!said.iter().any(|n| n.contains("permission denied")), "{said:?}");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM adm").await, 1);
+}
+
+/// What an UPDATE sets beside the client's columns, once a table's `xmin` was
+/// read, asks for no right; what the client writes does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_on_columns_updates_a_table_whose_xmin_was_read() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["part_r"]).await;
+    for sql in [
+        "CREATE TABLE cx (id INT PRIMARY KEY, v INT, w INT)",
+        "INSERT INTO cx VALUES (1, 0, 0)",
+        "GRANT INSERT, SELECT, UPDATE (v) ON cx TO part_r",
+        "SELECT xmin, id FROM cx",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("part_r"));
+    ok(&db, &mut s, "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v").await;
+    ok(&db, &mut s, "UPDATE cx SET v = v + 1 WHERE id = 1").await;
+    for sql in [
+        "UPDATE cx SET w = 5 WHERE id = 1",
+        "UPDATE cx SET __row_version = 5, v = 3 WHERE id = 1",
+        "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET __row_version = 5, v = 3",
+        "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET w = excluded.w",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") || e.contains("42601") || e.contains("42703"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT v || ':' || w FROM cx").await.as_deref(), Some("2:0"));
+}
+
+/// Two sessions of one role each have a temporary table with an index of one
+/// name: a DROP INDEX is of the session's own, and leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_of_a_temporary_table_is_its_sessions_to_drop() {
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE INDEX zz_p ON perm (a)").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for s in [&mut a, &mut b] {
+        act_as(s, Some("alice"));
+        ok(&db, s, "CREATE TEMP TABLE zz (a INT)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_u ON zz (a)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+        ok(&db, s, "INSERT INTO zz VALUES (1)").await;
+    }
+    for (index, s) in [("zz_u", &mut b), ("zz_p", &mut a)] {
+        ok(&db, s, &format!("DROP INDEX {index}")).await;
+    }
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "DROP INDEX zz_u").await;
+    ok(&db, &mut a, "COMMIT").await;
+    ok(&db, &mut a, "INSERT INTO zz VALUES (1)").await;
+    refused(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    ok(&db, &mut b, "DROP INDEX zz_p").await;
+    ok(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    // With none of its own left, the name is the other table's.
+    let e = refused(&db, &mut a, "DROP INDEX zz_p").await;
+    assert!(e.contains("42501") && e.contains("must be owner of index zz_p"), "{e}");
+    let held = db.schema_view("perm").unwrap();
+    assert!(held.schema().secondary_indexes.iter().any(|i| !i.is_deleted && i.name == "zz_p"));
+}
+
+/// The other members of a group are told which temporary table a dropped
+/// index was of: they drop that one or none, never another table's of the
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drop_of_a_temporary_tables_index_names_the_table() {
+    use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    /// `sql` as a member runs it.
+    async fn apply(db: &Arc<Database>, sql: &str) {
+        let purpose = recognize_query_purpose(sql).unwrap();
+        let response = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, db.clone())).await;
+        assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE UNIQUE INDEX zz_p ON perm (a)").await;
+    let mut s = session(&db);
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TEMP TABLE zz (a INT)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+    let real = s.state.temp_tables[0].real.clone();
+    let held = |table: &str| {
+        let view = db.schema_view(table).unwrap();
+        view.schema().unique_keys.iter().any(|k| !k.is_deleted && k.name == "zz_p")
+    };
+    let sent = format!("DROP INDEX IF EXISTS \"{real}\".\"zz_p\" CASCADE");
+    let told = with_own_temporaries(vec![real.clone()], async { db.index_drop("DROP INDEX IF EXISTS zz_p CASCADE") }).await;
+    assert_eq!(told, IndexDrop::OfTemporary { table: real.clone(), sent: sent.clone() });
+    // Of a session that has no such table, whatever it wrote before the name.
+    let written = format!("DROP INDEX \"{real}\".zz_p");
+    let told = with_own_temporaries(Vec::new(), async { db.index_drop(&written) }).await;
+    assert_eq!(told, IndexDrop::Written(Some("DROP INDEX \"zz_p\"".to_string())));
+
+    assert!(held("perm") && held(&real));
+    apply(&db, &sent).await;
+    assert!(held("perm") && !held(&real));
+    // A member without it.
+    assert_eq!(db.index_drop(&sent), IndexDrop::NotHere);
+    apply(&db, &sent).await;
+    assert!(held("perm"));
+    // One that names no table is the permanent one's, whoever has another.
+    ok(&db, &mut s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+    apply(&db, "DROP INDEX zz_p").await;
+    assert!(!held("perm") && held(&real));
 }
 
 /// An INSERT that sets every column of the row in its way (MySQL's REPLACE)
@@ -1380,6 +1694,55 @@ async fn a_columns_grants_go_with_it() {
     ok(&db, &mut s, "SELECT c FROM gt").await;
     refused(&db, &mut s, "SELECT b FROM gt").await;
     refused(&db, &mut s, "SELECT d FROM gt").await;
+}
+
+/// Whichever way a statement spells the table and the column: with a comment
+/// in it, in another case, quoted, or from a routine's body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_follow_it_however_it_is_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE \"MyT\" (keep INT, gone INT)").await;
+    for drop in [
+        "/* a */ ALTER TABLE \"MyT\" DROP COLUMN gone",
+        "ALTER /* a */ TABLE \"MyT\" DROP COLUMN gone",
+        "ALTER TABLE /* a */ \"MyT\" DROP COLUMN gone",
+        "ALTER TABLE -- a\n \"MyT\" DROP /* b */ COLUMN gone",
+        "ALTER TABLE \"MyT\" DROP COLUMN GONE",
+        "ALTER TABLE myt DROP COLUMN gone",
+        "DO $$ BEGIN ALTER TABLE \"MyT\" DROP COLUMN gone; END $$",
+        "DO $$ BEGIN ALTER TABLE /* a */ \"MyT\" DROP COLUMN gone; END $$",
+    ] {
+        ok(&db, &mut s, "GRANT SELECT (keep, gone) ON \"MyT\" TO dr").await;
+        ok(&db, &mut s, drop).await;
+        ok(&db, &mut s, "ALTER TABLE \"MyT\" ADD COLUMN gone INT").await;
+        act_as(&mut s, Some("dr"));
+        ok(&db, &mut s, "SELECT keep FROM \"MyT\"").await;
+        let e = refused(&db, &mut s, "SELECT gone FROM \"MyT\"").await;
+        assert!(e.contains("42501"), "{drop}: {e}");
+        act_as(&mut s, None);
+    }
+    // A renamed column's go to its new name, and stay with it.
+    for (rename, now) in [
+        ("ALTER TABLE /* a */ \"MyT\" RENAME COLUMN keep TO k1", "k1"),
+        ("ALTER TABLE myt RENAME COLUMN K1 TO k2", "k2"),
+        ("DO $$ BEGIN ALTER TABLE /* a */ \"MyT\" RENAME COLUMN k2 TO k3; END $$", "k3"),
+    ] {
+        ok(&db, &mut s, rename).await;
+        act_as(&mut s, Some("dr"));
+        ok(&db, &mut s, &format!("SELECT {now} FROM \"MyT\"")).await;
+        act_as(&mut s, None);
+    }
+    // A renamed table's too, and a string keeps what is in it.
+    ok(&db, &mut s, "ALTER TABLE /* a */ \"MyT\" RENAME TO \"My Table\"").await;
+    act_as(&mut s, Some("dr"));
+    ok(&db, &mut s, "SELECT k3 FROM \"My Table\"").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE /* a */ \"My Table\" ADD COLUMN note TEXT DEFAULT 'it''s /* kept */ -- here'").await;
+    ok(&db, &mut s, "INSERT INTO \"My Table\" (k3) VALUES (1)").await;
+    let kept = first_cell(&db, &mut s, "SELECT note FROM \"My Table\"").await;
+    assert_eq!(kept.as_deref(), Some("it's /* kept */ -- here"));
 }
 
 /// A client's table whose name begins with two underscores keeps what every
@@ -1949,4 +2312,141 @@ async fn a_read_of_xmin_beside_column_grants_is_described() {
     assert!(rows && fields.len() == 2, "{fields:?}");
     assert_eq!(crate::core::rql::row_version::unversioned(&db, sql), ["customers"]);
     assert_eq!(ok(&db, &mut s, sql).await, 1);
+}
+
+/// It is so too once the column or the table is gone, and when the table was
+/// renamed: before the server's next start, and after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_an_added_serial_column_leaves_is_its_tables_owners() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    for (round, starts) in ["none", "before", "after"].into_iter().enumerate() {
+        let t = |name: &str| format!("{name}{round}");
+        act_as(&mut s, Some("alice"));
+        for table in ["a", "b", "c"] {
+            ok(&db, &mut s, &format!("CREATE TABLE {} (id INT)", t(table))).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {} ADD COLUMN s SERIAL", t(table))).await;
+        }
+        if starts == "before" {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+        }
+        ok(&db, &mut s, &format!("ALTER TABLE {} DROP COLUMN s", t("a"))).await;
+        ok(&db, &mut s, &format!("DROP TABLE {}", t("b"))).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {0} RENAME TO {0}_new", t("c"))).await;
+        if starts == "after" {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+        }
+        let left = [t("a"), t("b"), t("c")];
+        act_as(&mut s, Some("bob"));
+        for table in &left {
+            let e = refused(&db, &mut s, &format!("DROP SEQUENCE {table}_s_seq")).await;
+            assert!(e.contains("42501"), "{starts} {table}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("DROP SEQUENCE IF EXISTS {}_s_seq", left[0])).await;
+        ok(&db, &mut s, &format!("DROP SEQUENCE {}_s_seq", left[1])).await;
+        ok(&db, &mut s, &format!("ALTER SEQUENCE {0}_s_seq RENAME TO {0}_new_s_seq", left[2])).await;
+        // Gone, it is no one's.
+        act_as(&mut s, Some("bob"));
+        ok(&db, &mut s, &format!("DROP SEQUENCE IF EXISTS {}_s_seq", left[1])).await;
+        ok(&db, &mut s, &format!("CREATE SEQUENCE {}_s_seq", left[1])).await;
+        act_as(&mut s, Some("alice"));
+        refused(&db, &mut s, &format!("DROP SEQUENCE {}_s_seq", left[1])).await;
+    }
+}
+
+/// It is no longer once the sequence is given an owner, and goes to the
+/// table's new owner with the table, renamed or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_left_behind_goes_to_its_new_owner() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    privileges::mark_current(&db, "boss").await.unwrap();
+    for (sequence, leave, give, bobs) in [
+        ("g1_s_seq", "ALTER TABLE g1 DROP COLUMN s", "ALTER SEQUENCE g1_s_seq OWNER TO boss", false),
+        ("g2_s_seq", "ALTER TABLE g2 DROP COLUMN s", "ALTER TABLE g2 OWNER TO bob", true),
+        ("g3_s_seq", "ALTER TABLE g3 RENAME TO g3_new", "ALTER TABLE g3_new OWNER TO bob", true),
+        ("g4_s_seq", "ALTER TABLE g4 DROP COLUMN s", "REASSIGN OWNED BY alice TO bob", true),
+    ] {
+        let table = &sequence[..2];
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+        ok(&db, &mut s, leave).await;
+        ok(&db, &mut s, &format!("ALTER SEQUENCE {sequence} RESTART WITH 5")).await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, give).await;
+        act_as(&mut s, Some("alice"));
+        for sql in [format!("ALTER SEQUENCE {sequence} RESTART WITH 1"), format!("DROP SEQUENCE {sequence}")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{give}: {sql}: {e}");
+        }
+        act_as(&mut s, Some("bob"));
+        match bobs {
+            true => {
+                ok(&db, &mut s, &format!("DROP SEQUENCE {sequence}")).await;
+            }
+            false => assert!(refused(&db, &mut s, &format!("DROP SEQUENCE {sequence}")).await.contains("42501")),
+        }
+    }
+}
+
+/// A sequence that is another's, which a column's default merely reads, is
+/// not the table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_granted_to_a_table_owner_stays_its_owners() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE SEQUENCE shared_n_seq").await;
+    act_as(&mut s, Some("alice"));
+    refused(&db, &mut s, "CREATE TABLE mine (n INT DEFAULT nextval('shared_n_seq'))").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE shared_n_seq TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE mine (n INT DEFAULT nextval('shared_n_seq'))").await;
+    refused(&db, &mut s, "ALTER SEQUENCE shared_n_seq RESTART WITH 1").await;
+    ok(&db, &mut s, "DROP TABLE mine").await;
+    refused(&db, &mut s, "DROP SEQUENCE shared_n_seq").await;
+}
+
+/// What went with a table dropped earlier in the block is not there for the
+/// rest of it: nobody's to be refused for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_drops_what_its_dropped_table_had() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE INDEX t_v ON t (v)").await;
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN s SERIAL").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (1)").await;
+    for end in ["ROLLBACK", "COMMIT"] {
+        for sql in [
+            "BEGIN",
+            "DROP TABLE IF EXISTS t",
+            "DROP SEQUENCE IF EXISTS t_id_seq",
+            "DROP SEQUENCE IF EXISTS t_s_seq",
+            "DROP INDEX IF EXISTS t_v",
+            end,
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        if end == "ROLLBACK" {
+            ok(&db, &mut s, "INSERT INTO t (v) VALUES (2)").await;
+            assert_eq!(ok(&db, &mut s, "SELECT id, s FROM t WHERE v >= 1").await, 2);
+        }
+    }
+    refused(&db, &mut s, "SELECT id FROM t").await;
 }
