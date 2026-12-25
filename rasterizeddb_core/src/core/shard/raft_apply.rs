@@ -1871,7 +1871,7 @@ mod asks_tests {
             ("DROP TABLE t", "relation 't' does not exist", true),
             ("/* n */ drop index i", "index \"i\" does not exist", true),
             ("ALTER TABLE t RENAME TO u", "relation \"t\" does not exist", true),
-            ("CREATE TABLE t (a INT)", "Table already exists", true),
+            ("CREATE TABLE t (a INT)", "relation \"t\" already exists", true),
             ("ALTER TABLE t ADD COLUMN a INT", "42701: column \"a\" of relation \"t\" already exists", true),
             ("ALTER TABLE t ADD COLUMN a INT", "relation 't' does not exist", false),
             ("ALTER TABLE t DROP COLUMN a", "column 'a' does not exist", true),

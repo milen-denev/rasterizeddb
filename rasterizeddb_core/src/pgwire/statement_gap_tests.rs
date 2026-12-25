@@ -565,3 +565,18 @@ async fn a_materialized_views_column_is_renamed() {
     ])
     .await;
 }
+
+/// Breaks when the refusal of a name already taken does not say which one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_that_exists_is_named() {
+    in_order(&[
+        ("CREATE TABLE te (a int)", ""),
+        ("CREATE TABLE te (a int)", "!42P07 relation \"te\" already exists"),
+        ("CREATE TABLE te AS SELECT 1 AS a", "!42P07 relation \"te\" already exists"),
+        ("CREATE TEMP TABLE tt (a int)", ""),
+        ("CREATE TEMP TABLE tt (a int)", "!42P07 relation \"tt\" already exists"),
+        ("CREATE TABLE tp (a int) PARTITION BY HASH (a) PARTITIONS 2", ""),
+        ("CREATE TABLE tp (a int) PARTITION BY HASH (a) PARTITIONS 2", "!42P07 relation \"tp\" already exists"),
+    ])
+    .await;
+}

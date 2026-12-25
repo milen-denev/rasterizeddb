@@ -5443,7 +5443,7 @@ impl Database {
         if self.has_table(table_name) || self.is_partitioned(table_name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Table already exists",
+                format!("relation \"{table_name}\" already exists"),
             ));
         }
         // Its foreign keys, and the ones naming it, as PostgreSQL checks
