@@ -877,9 +877,10 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Opt
             }
             let column = &row.columns[0];
             // It goes on as text of the statement, which is copied and read
-            // again on the way to its value.
+            // again on the way to its value. Measured beside the rows it was
+            // made of: 9 times a text's or an array's size.
             let size = column.data.into_slice().len() as u64;
-            let _room = crate::core::large_memory::room_for_value(size, 3 * size)?;
+            let _room = crate::core::large_memory::room_for_value(size, 7 * size)?;
             let db_type = if document && column.column_type == DbType::STRING {
                 DbType::JSONB
             } else {
