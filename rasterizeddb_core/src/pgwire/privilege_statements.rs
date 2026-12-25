@@ -941,6 +941,15 @@ pub(super) async fn domain_reads_refusal(
     None
 }
 
+/// `query` with the rewrites every statement's text gets before it runs, where
+/// they can be made of it alone; else with its shorthands written out.
+fn as_it_runs(database: &Database, query: &str) -> String {
+    match rewrite_statement_text(database, query) {
+        Ok(text) => text.into_owned(),
+        Err(_) => crate::core::sql_scan::statement_shorthands(query).into_owned(),
+    }
+}
+
 /// The refusal of `query`, one a declaration holds, by the rights of `me`, no
 /// superuser; `named_before` are relations not asked for. With `policies`, a
 /// table whose policies hold `me` is refused too.
@@ -956,7 +965,7 @@ async fn declared_query_refusal(
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
     let tx = state.current_tx();
     let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
-    let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(query)).into_owned();
+    let query = as_it_runs(database, named.as_deref().unwrap_or(query));
     let asks = Asks { asked: named_before, own: &own, engines: false };
     if let Some(refusal) = Box::pin(check_reading(database, me, tx, &query, &asks)).await {
         return Some(refusal);
@@ -969,16 +978,24 @@ async fn declared_query_refusal(
 }
 
 /// The refusal of what the functions `query` calls read, by the rights of
-/// the session's role, which was asked for `query` itself.
+/// the session's role, which was asked for `query` itself, or of the owner of
+/// a `SECURITY DEFINER` one.
 pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &SessionState, query: &str) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {
         return None;
     }
     let me = state.principal.name.as_str();
-    match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true).await {
-        Ok(Some(text)) => check(database, state, &crate::core::sql_scan::statement_shorthands(&text)).await,
+    let refusal = match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true).await {
+        Ok(Some(text)) => match rewrite_statement_text(database, &text) {
+            Ok(text) => check(database, state, &text).await,
+            Err(refusal) => Some(refusal),
+        },
         Err(refusal) if refusal.0 == "42501" => Some(refusal),
         Ok(None) | Err(_) => None,
+    };
+    match refusal {
+        Some(refusal) => Some(refusal),
+        None => definer_refusal(database, state, query).await,
     }
 }
 
