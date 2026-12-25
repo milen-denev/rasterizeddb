@@ -680,6 +680,13 @@ fn parse_create(
     let query = query.trim();
     let head = query.trim_start().as_bytes();
     let starts = |w: &str| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w.as_bytes());
+    if crate::core::rql::cte::writes_in_a_with(query) {
+        let said = match kind {
+            ViewKind::View => "views must not contain data-modifying statements in WITH",
+            _ => "materialized views must not use data-modifying statements in WITH",
+        };
+        return Err(refusal("0A000", said));
+    }
     if query.is_empty() || !(starts("SELECT") || starts("WITH") || starts("VALUES") || starts("TABLE") || starts("(")) {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected a query after AS"));
     }
@@ -2003,6 +2010,10 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
+                    // One made before 1.2.10 may: read, it changed them.
+                    if crate::core::rql::cte::writes_in_a_with(query) {
+                        return Err(refusal("0A000", crate::core::rql::cte::WITH_BELOW_THE_TOP));
+                    }
                     let query = as_read(database, query, tx).await?;
                     // A `WITH` item of the statement is not the table of its
                     // name that the view reads: the item gets another name.

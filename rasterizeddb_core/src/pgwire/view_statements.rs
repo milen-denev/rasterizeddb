@@ -1116,6 +1116,10 @@ where
     let quoted = views::quote_ident(&name);
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
+        // One made before 1.2.10 may.
+        if crate::core::rql::cte::writes_in_a_with(&view.definition) {
+            return fail_statement(state, stream, "0A000", "materialized views must not use data-modifying statements in WITH").await;
+        }
         let columns = view.columns.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
         let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
         statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({query}) AS __refresh"));
