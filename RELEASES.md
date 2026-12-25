@@ -175,7 +175,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 ### Upgrading and going back
 
-- **Make two kinds of unique index again after the update**, with `DROP INDEX` and `CREATE UNIQUE INDEX`. This query lists the unique indexes to look at:
+- **Make two kinds of unique index again after the update**, with `DROP INDEX` and `CREATE UNIQUE INDEX`. Until then a duplicate can get in, or a row be refused that is none. This query lists the unique indexes to look at:
 
   ```sql
   SELECT indexname, indexdef FROM pg_indexes
