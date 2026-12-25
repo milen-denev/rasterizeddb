@@ -831,17 +831,19 @@ impl Context<'_> {
         let is_variable = |word: &str| vars.iter().any(|(name, _, _)| name == word && is_plain_variable(name));
         let found = crate::core::rql::call_scope::beside_columns(text, &is_variable, &|name| self.columns_of(name));
         let mut quoted = found.columns;
+        let (columns, either): (Vec<_>, Vec<_>) = found.either.into_iter().partition(|(_, name)| plpgsql_statements::is_folded(vars, name));
+        quoted.extend(columns);
         match self.conflict {
             Conflict::Error => {
                 // (Of a table that is not known, what the statement assigns.)
                 let assigned = || crate::core::rql::plpgsql_statements::written_names(text).assigned;
                 let unsure = || found.unsure.iter().find(|(_, name)| assigned().contains(name));
-                if let Some((_, name)) = found.either.first().or_else(unsure) {
+                if let Some((_, name)) = either.first().or_else(unsure) {
                     return Err(ambiguous(name));
                 }
             }
             Conflict::Column => {
-                quoted.extend(found.either);
+                quoted.extend(either);
                 quoted.extend(found.unsure);
             }
             Conflict::Variable => {}

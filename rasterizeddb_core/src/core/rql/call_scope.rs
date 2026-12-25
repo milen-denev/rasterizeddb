@@ -603,6 +603,17 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// Whether something it reads has, or may have, a column spelled `word`:
+    /// `"ID"` is no column `id`, which [`Self::has`] takes it for.
+    fn may_have_spelled(&self, word: &str, columns: Columns<'_>) -> bool {
+        use crate::core::sql_scan::{same_stored_name, shown_spaces};
+        SYSTEM_COLUMNS.contains(&word)
+            || self.items().any(|item| {
+                let known = self.columns_of(item, columns, 0);
+                !known.all || known.names.iter().any(|n| same_stored_name(n, word) || shown_spaces(n) == word)
+            })
+    }
+
     fn columns_of(&self, item: &Item, columns: Columns<'_>, depth: usize) -> Known {
         let unknown = || Known { names: Vec::new(), all: false };
         let inner = match &item.source {
@@ -1288,7 +1299,9 @@ impl<'a> Text<'a> {
             found.columns.push(place);
             return;
         }
+        let quoted = matches!(self.toks[at], Tok::Word { quoted: true, .. });
         match owner {
+            Owner::Column(_) | Owner::Merged(..) if quoted && !self.may_have_spelled(&word, columns) => found.free.push(place),
             Owner::Column(item) if self.has(item, &word, columns) == Some(true) => found.either.push(place),
             Owner::Merged(..) => found.either.push(place),
             Owner::Unsure if self.is_of_both(at, &word, columns) => found.either.push(place),
@@ -2043,8 +2056,13 @@ mod tests {
             ("SELECT \"R\".id FROM s \"R\"", ""),
             ("DELETE FROM s WHERE CURRENT OF \"N n\"", "31"),
             ("'a'::\"N n\" || f(\"N n\" => 1)", ""),
+            // A column of the name in another case is another.
+            ("SELECT v FROM s WHERE id = \"ID\"", "27"),
+            ("UPDATE s SET \"ID\" = 1", ""),
+            ("SELECT \"ID\" FROM s, nosuch", ""),
+            ("SELECT \"ID\" FROM (SELECT id AS \"ID\" FROM s) q", ""),
         ] {
-            let named = |w: &str, qualifies: bool| if qualifies { w == "R" } else { ["N n", "v"].contains(&w) };
+            let named = |w: &str, qualifies: bool| if qualifies { w == "R" } else { ["N n", "v", "ID"].contains(&w) };
             let free: Vec<String> = quoted_beside(sql, &named, &tables).free.iter().map(|(at, _)| at.start.to_string()).collect();
             assert_eq!(free.join(" "), want, "{sql}");
         }

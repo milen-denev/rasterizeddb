@@ -2086,33 +2086,36 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
     if routine.language != "plpgsql" || routine.body.trim_start().starts_with('#') {
         return;
     }
-    // (A parameter read by its quoted name, in a body that is put in and not
-    // run: the names there are the caller's.)
-    if routine.declared.is_empty() && plpgsql_return_expression(&routine.body).is_some() {
-        let places = super::plpgsql_inline::quoted_among(&routine.body, &routine.arg_names);
-        if !places.is_empty() {
-            let edits = places.into_iter().map(|(at, n)| (at, format!("${}", n + 1))).collect();
-            routine.body = crate::core::sql_scan::put_in(&routine.body, edits);
-        }
-    }
     let expression = plpgsql_return_expression(&routine.body);
-    if expression.is_none() && super::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_none() {
+    let Some(put_in) = expression.clone().or_else(|| super::plpgsql_inline::as_expression(&routine.body, &routine.return_type)) else {
         return;
-    }
+    };
     let qualified = super::triggers::qualified_by(&routine.body, &routine.name);
     let declared: Vec<String> = match expression {
         Some(_) => Vec::new(),
         None => super::triggers::parse_plpgsql(&routine.body).map(|b| b.declarations.into_iter().map(|(name, ..)| name).collect()).unwrap_or_default(),
     };
-    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name.eq_ignore_ascii_case(word));
+    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name == word);
     let columns = |name: &str| columns_of(database, views, name);
     let both = |text: &str| !call_scope::beside_columns(text, &is_variable, &columns).either.is_empty();
     let shared = crate::pgwire::split_statements(&routine.body).iter().any(|text| both(text));
+    // A variable read by its quoted name, which nothing is put in the place
+    // of: the names there are the caller's.
+    let place_of = |word: &str| routine.arg_names.iter().position(|name| !name.is_empty() && crate::core::sql_scan::same_stored_name(name, word));
+    let is_quoted = |word: &str, qualifies: bool| !qualifies && (place_of(word).is_some() || declared.iter().any(|name| name == word));
+    // (With `OUT` parameters it is run.)
+    let quoted = if routine.declared.is_empty() { call_scope::quoted_beside(&put_in, &is_quoted, &columns).free } else { Vec::new() };
+    let shared = shared || expression.is_none() && !quoted.is_empty();
+    let expression = expression.map(|e| {
+        let edits = quoted.into_iter().filter_map(|(at, name)| Some((at, format!("${}", place_of(&name)? + 1)))).collect();
+        crate::core::sql_scan::put_in(&e, edits)
+    });
     routine.body = match expression {
         Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns) {
             Some(e) => format!("BEGIN RETURN {e}; END"),
-            None => return,
+            None => routine.body.replacen(&put_in, &e, 1),
         },
+        Some(e) if !shared => routine.body.replacen(&put_in, &e, 1),
         _ if qualified || shared => {
             // (Its line is one of those before the body: an error counts them.)
             if let Some(line) = routine.around.0.find('\n') {

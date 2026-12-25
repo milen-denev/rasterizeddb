@@ -224,7 +224,8 @@ fn simple_name(target: &str) -> Option<String> {
 
 /// The quoted names in `body` that are one of `names` and that only a
 /// variable has: where they stand, and which. In a statement that reads or
-/// writes a table one is taken for a column's.
+/// writes a table one is told from a column's by
+/// `functions::with_variables_apart`.
 pub(crate) fn quoted_among(body: &str, names: &[String]) -> Vec<(std::ops::Range<usize>, usize)> {
     use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, quoted_end, same_stored_name, skip_comment, skip_quoted};
     let mut found = Vec::new();

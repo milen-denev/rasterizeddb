@@ -161,10 +161,18 @@ pub(super) fn is_called(vars: &[(String, String, Option<String>)], at: usize, na
     same(&vars[at].0) || at.checked_sub(1).is_some_and(|before| vars[before].0 == WRITTEN && same(&vars[before].1))
 }
 
+/// Whether the unquoted `name` is a parameter's only for want of its
+/// capitals: `id` where that is `"ID"`, which a column `id` comes before.
+pub(super) fn is_folded(vars: &[(String, String, Option<String>)], name: &str) -> bool {
+    let at = vars.iter().rposition(|(kept, _, _)| kept == name);
+    at.and_then(|at| at.checked_sub(1)).is_some_and(|before| vars[before].0 == WRITTEN)
+}
+
 /// Where the output `name` of a function is, among its body's variables.
 pub(super) fn output_of(vars: &Vars, name: &str) -> Option<usize> {
-    let find = |named: &dyn Fn(&str) -> bool| (COUNTERS..vars.len()).find(|at| named(&vars[*at].0));
-    find(&|n| n == name).or_else(|| find(&|n| n.eq_ignore_ascii_case(name)))
+    // (The first: one the body declares with its name hides it.)
+    let mut places = COUNTERS..vars.len();
+    places.find(|at| is_called(vars, *at, name)).or_else(|| (COUNTERS..vars.len()).find(|at| vars[*at].0.eq_ignore_ascii_case(name)))
 }
 
 /// Whether the variable at `at` was declared with `what`.
@@ -934,9 +942,12 @@ mod tests {
         push_parameter(&mut vars, "b", "int".to_string(), Some("2".to_string()));
         let value = |name: &str| place_of(&vars, name).ok().and_then(|at| vars[at].2.as_deref());
         assert_eq!([value("Aa"), value("aa"), value("AA"), value("b"), value("B")], [Some("1"), Some("1"), None, Some("2"), None]);
+        assert_eq!(["aa", "b", "c"].map(|name| is_folded(&vars, name)), [true, false, false]);
         vars.push(("B".to_string(), "int".to_string(), Some("3".to_string())));
         let output = |name: &str| output_of(&vars, name).and_then(|at| vars[at].2.as_deref());
         assert_eq!([output("B"), output("b"), output("Aa"), output("c")], [Some("3"), Some("2"), Some("1"), None]);
+        vars.push(("Aa".to_string(), "int".to_string(), Some("4".to_string())));
+        assert_eq!(output_of(&vars, "Aa").and_then(|at| vars[at].2.as_deref()), Some("1"));
     }
 
     #[test]
