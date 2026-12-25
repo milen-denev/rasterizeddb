@@ -1592,10 +1592,13 @@ pub(crate) struct Called {
     pub routine: String,
     /// The call as written, without its arguments (`public.f()`).
     pub head: String,
-    /// With no qualifier, or that of the engine's own functions.
+    /// The call as written, from the last part of its name to its `)`.
+    pub text: String,
+    /// An unquoted name with no qualifier, or that of the engine's own
+    /// functions: what the readers of those take.
     pub plain: bool,
-    /// An unquoted name straight after its `FROM` or `JOIN`, where a value of
-    /// the session is put for it.
+    /// Straight after its `FROM` or `JOIN`, where a value of the session is
+    /// put for it.
     pub first: bool,
 }
 
@@ -1645,16 +1648,18 @@ fn called(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], f: Foun
         last += 2;
     }
     let quoted = matches!(toks[last], Tok::Word { quoted: true, .. });
-    let plain = last == f.start || (last == f.start + 2 && is_kw(&toks[f.start], "PG_CATALOG"));
+    let plain = !quoted && (last == f.start || (last == f.start + 2 && is_kw(&toks[f.start], "PG_CATALOG")));
     let name_text = &sql[spans[f.start].start..spans[last].end];
     let open = spans.get(last + 1).map_or(spans[last].end, |span| span.start);
     let blank = sql[spans[last].end..open].bytes().all(|c| c.is_ascii_whitespace());
     let after = f.start.checked_sub(1).map(|i| &toks[i]);
+    let end = f.next.checked_sub(1).and_then(|i| spans.get(i)).map_or(sql.len(), |span| span.end);
     Called {
         // (With a comment before its parenthesis it is no call to the rest.)
         head: if blank { format!("{name_text}()") } else { name_text.to_string() },
+        text: sql.get(spans[last].start..end).unwrap_or_default().to_string(),
         plain,
-        first: plain && blank && !quoted && after.is_some_and(|t| is_kw(t, "FROM") || is_kw(t, "JOIN")),
+        first: plain && blank && after.is_some_and(|t| is_kw(t, "FROM") || is_kw(t, "JOIN")),
         routine: if quoted { f.name.clone() } else { f.name.to_ascii_lowercase() },
         name: f.name,
     }
@@ -2529,21 +2534,21 @@ mod tests {
     fn what_a_relation_list_calls() {
         let calls = |sql: &str| {
             let calls = called_in_lists(sql).unwrap();
-            calls.into_iter().map(|c| (c.name, c.routine, c.head, c.plain, c.first)).collect::<Vec<_>>()
+            calls.into_iter().map(|c| (c.name, c.routine, c.head, c.text, c.plain)).collect::<Vec<_>>()
         };
-        let one = |name: &str, routine: &str, head: &str, plain: bool, first: bool| {
-            vec![(name.to_string(), routine.to_string(), head.to_string(), plain, first)]
+        let one = |name: &str, routine: &str, head: &str, text: &str, plain: bool| {
+            vec![(name.to_string(), routine.to_string(), head.to_string(), text.to_string(), plain)]
         };
         for (sql, called) in [
-            ("SELECT * FROM F(1) x", one("F", "f", "F()", true, true)),
-            ("SELECT * FROM t, \"F\" (1) x", one("F", "F", "\"F\"()", true, false)),
-            ("SELECT * FROM t JOIN public.f() ON true", one("f", "f", "public.f()", false, false)),
-            ("SELECT * FROM a.f()", one("f", "f", "a.f()", false, false)),
-            ("SELECT * FROM pg_catalog.f()", one("f", "f", "pg_catalog.f()", true, true)),
-            ("SELECT * FROM f/* a */()", one("f", "f", "f", true, false)),
-            ("SELECT * FROM t WHERE a IN (SELECT a FROM f(t.a))", one("f", "f", "f()", true, true)),
-            ("DELETE FROM t USING f() WHERE true", one("f", "f", "f()", true, false)),
-            ("TABLE f(1)", one("f", "f", "f()", true, false)),
+            ("SELECT * FROM F(1) x", one("F", "f", "F()", "F(1)", true)),
+            ("SELECT * FROM t, \"F\" (1) x", one("F", "F", "\"F\"()", "\"F\" (1)", false)),
+            ("SELECT * FROM t JOIN public.f() ON true", one("f", "f", "public.f()", "f()", false)),
+            ("SELECT * FROM a.f()", one("f", "f", "a.f()", "f()", false)),
+            ("SELECT * FROM pg_catalog.f()", one("f", "f", "pg_catalog.f()", "f()", true)),
+            ("SELECT * FROM f/* a */()", one("f", "f", "f", "f/* a */()", true)),
+            ("SELECT * FROM t WHERE a IN (SELECT a FROM f(t.a))", one("f", "f", "f()", "f(t.a)", true)),
+            ("DELETE FROM t USING f() WHERE true", one("f", "f", "f()", "f()", true)),
+            ("TABLE f(1)", one("f", "f", "f()", "f(1)", true)),
             ("INSERT INTO t (a) SELECT g(a) FROM t x (a) WHERE a IN (1)", Vec::new()),
             ("DROP TABLE f()", Vec::new()),
         ] {

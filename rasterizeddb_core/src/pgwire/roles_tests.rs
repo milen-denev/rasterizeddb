@@ -2208,6 +2208,40 @@ async fn a_relation_is_read_by_a_name_and_not_as_a_function() {
     }
 }
 
+/// A table that has the name of one of the engine's functions is no more
+/// called than another is, by a quoted name or with arguments
+/// the function does not take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_a_functions_name_is_not_called() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO reader").await;
+    for table in ["version", "unnest", "json_each", "json_table", "ts_stat", "generate_subscripts"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v TEXT)")).await;
+    }
+    act_as(&mut s, Some("reader"));
+    for from in [
+        "\"unnest\"()",
+        "\"json_each\"('{}')",
+        "json_table()",
+        "json_table(1)",
+        "ts_stat()",
+        "generate_subscripts(1)",
+    ] {
+        let e = refused(&db, &mut s, &format!("SELECT v FROM {from}")).await;
+        assert!(e.contains("42883"), "{from}: {e}");
+    }
+    for (from, rows) in [
+        ("version()", 1),
+        ("unnest(ARRAY[1, 2]) AS x", 2),
+        ("json_each('{\"a\": 1}'::json)", 1),
+        ("generate_subscripts(ARRAY[4, 5], 1) AS g", 2),
+    ] {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {from}")).await, rows, "{from}");
+    }
+}
+
 /// A statement that has been run often is asked for as the first time was,
 /// for a table with a space in its name too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

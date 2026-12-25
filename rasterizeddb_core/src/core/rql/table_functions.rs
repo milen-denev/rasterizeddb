@@ -106,10 +106,23 @@ const ROW_FUNCTIONS: &[&str] = &[
     "JSONB_PATH_QUERY", "JSON_TABLE", "TS_STAT", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE",
 ];
 
-/// Whether a call of `name` in a `FROM` list is one the engine computes,
-/// whatever table has the name.
+/// Whether `name`, unquoted, is that of a function the engine computes rows
+/// by in a `FROM` list.
 pub(crate) fn is_row_function(name: &str) -> bool {
     JSONB_FUNCTIONS.iter().map(|(f, _)| f).chain(ROW_FUNCTIONS).any(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// Whether `call`, a call of an [`is_row_function`] as written, has the
+/// arguments its reader takes: it is computed then, whatever table has the
+/// name. `JSON_TABLE` and `ts_stat` are written out as another item before a
+/// statement runs (`more_syntax`); one that is not is a call of neither.
+pub(crate) fn computes(call: &str) -> bool {
+    let written_out = ["JSON_TABLE", "TS_STAT"].iter().any(|f| crate::core::sql_scan::starts_with_keyword(call, f));
+    match written_out {
+        true => crate::core::rql::more_syntax::rewrite(call)
+            .is_some_and(|text| !["JSON_TABLE", "TS_STAT"].iter().any(|f| crate::core::sql_scan::starts_with_keyword(&text, f))),
+        false => item_at(call, 0, call.len()).is_some(),
+    }
 }
 
 /// A computed relation: its column names and types, and its rows as SQL
@@ -1221,6 +1234,24 @@ pub fn select_list_form_as(sql: &str, named: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_is_computed_with_the_arguments_its_reader_takes() {
+        for call in [
+            "unnest(ARRAY[1, 2])",
+            "UNNEST (a, b)",
+            "json_each('{}')",
+            "generate_series(1)",
+            "generate_subscripts(a, 1)",
+            "json_table('[]', '$[*]' COLUMNS (a int PATH '$.a'))",
+            "ts_stat('SELECT v FROM t')",
+        ] {
+            assert!(computes(call), "{call}");
+        }
+        for call in ["json_table()", "json_table(1)", "ts_stat()", "TS_STAT(1)", "generate_subscripts(1)", "unnest", "t(1)"] {
+            assert!(!computes(call), "{call}");
+        }
+    }
 
     #[test]
     fn items_are_found_with_their_alias_and_columns() {

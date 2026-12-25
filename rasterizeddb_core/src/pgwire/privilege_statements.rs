@@ -1602,7 +1602,9 @@ async fn called_table_refusal(
     for call in calls {
         if !database.has_table(&call.name)
             || crate::core::rql::catalog_views::is_catalog_view(&call.name)
-            || (call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
+            || (call.plain
+                && crate::core::rql::table_functions::is_row_function(&call.name)
+                && crate::core::rql::table_functions::computes(&call.text))
             || (call.first && session_values::answers_call(&call.routine))
         {
             continue;
