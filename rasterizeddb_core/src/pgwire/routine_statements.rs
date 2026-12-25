@@ -244,11 +244,14 @@ where
                     return fail_statement(state, stream, "42501", &format!("permission denied for procedure {}", routine.name)).await;
                 }
             }
-            // A SECURITY DEFINER procedure's body runs as its owner, but its
+            // A procedure's body that runs as its owner (`enter_definer`): its
             // arguments are the caller's: computed first, or a query written
             // as one would read with the owner's rights.
             let definer = match crate::core::rql::privileges::load_settled(database, tx).await {
-                Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &crate::core::rql::routine_rights::key_for(&rows, &routine)),
+                Ok(rows) => {
+                    crate::core::rql::privileges::is_definer(&rows, &crate::core::rql::routine_rights::key_for(&rows, &routine))
+                        || policy_paths::runs_as_owner(state, database)
+                }
                 Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
             };
             let mut args = args;

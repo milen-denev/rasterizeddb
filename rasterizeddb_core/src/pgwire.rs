@@ -60,6 +60,7 @@ mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod policy_paths;
+pub(crate) mod superuser_changes;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -3755,6 +3756,10 @@ struct SessionState {
     /// (a `COPY`'s query, a routine's body): the session's role's rights and
     /// row security hold it. Read through [`Self::role_rights`].
     client_text: bool,
+    /// The statement running is of a stored body (a routine's, a trigger's
+    /// function's or its `WHEN`), not one the client of this session sent.
+    /// Read through [`Self::standing`].
+    stored_text: bool,
     /// A statement `declared_partition_statements` wrote for a partition or
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
@@ -3776,8 +3781,12 @@ struct SessionState {
     /// side): the catalogue guard lets its statements reach the `__rdb_*`
     /// catalogues and `rdb_roles` (`privileges::catalog_refusal`). Never set
     /// for a session a client opened; `view_internal` is not this, since a
-    /// trigger's body and a view's query run under that one.
+    /// trigger's body and a view's query run under that one. Off while a
+    /// routine's body runs in it (`policy_paths::enter_body`).
     system_catalog: bool,
+    /// A session of a background job's (`analytics::Own`), which no one asked
+    /// for: what it calls runs as its owner (`policy_paths::runs_as_owner`).
+    engines_job: bool,
     /// The statements of the simple query being run were sent by a front
     /// end (MySQL, SQL Server) for its own catalogue, announced by a
     /// [`SYSTEM_STATEMENT_TAG`] message just before it: the catalogue guard
@@ -4364,11 +4373,13 @@ impl SessionState {
             statement_sqlstate: None,
             view_internal: false,
             client_text: false,
+            stored_text: false,
             partition_internal: false,
             names_resolved: false,
             own_tables: Vec::new(),
             analytics_made: Default::default(),
             system_catalog: false,
+            engines_job: false,
             system_statement: false,
             system_next: false,
             refreshing_materialized: None,
@@ -4427,6 +4438,24 @@ impl SessionState {
     /// The session's role as the caller of functions; `None` for a superuser.
     fn caller(&self) -> Option<&str> {
         (!self.principal.may_administer()).then_some(self.principal.name.as_str())
+    }
+
+    /// How the statement running came to run as `principal`, for a policy
+    /// that lets the operator's own login do more (`core::policy_hooks`).
+    fn standing(&self) -> crate::core::policy_hooks::Standing {
+        use crate::core::policy_hooks::Standing;
+        let itself = self.session_user.as_ref().is_none_or(|login| login.name == self.principal.name);
+        if itself && self.definer_caller.is_none() && !self.stored_text { Standing::Login } else { Standing::Acting }
+    }
+
+    /// Who runs the statement, as a tenancy policy is asked about it.
+    fn policy_context<'a>(&'a self, database: &'a str) -> crate::core::policy_hooks::SessionContext<'a> {
+        crate::core::policy_hooks::SessionContext {
+            role: &self.principal.name,
+            database,
+            protocol: "pgwire",
+            superuser: self.principal.superuser,
+        }
     }
 
     /// Begins the notes of a statement's checks (`core::rights`): none for a
@@ -12746,12 +12775,16 @@ where
     };
     sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
     // Who runs it, for the ledger's statements and a vault's read audit
-    // (`ledger_hooks::session`).
+    // (`ledger_hooks::session`), and whether it is the operator who does:
+    // where customers share the server, its own login, no role that reached
+    // a superuser.
+    let speaks = crate::core::policy_hooks::speaks_for_the_operator(&state.policy_context(&database.name), state.standing());
     let who = (state.principal.name.clone(), state.principal.superuser);
     let around = state.begin_rights();
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
+        speaks,
         crate::core::rql::sequence::session::scoped(
             scope,
             describing(
@@ -12910,7 +12943,7 @@ where
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt) {
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt, state.standing()) {
             let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
             let code = code.to_string();
             return fail_statement(state, stream, &code, message).await;
@@ -14753,7 +14786,7 @@ where
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb) {
+        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb, state.standing()) {
             fail_statement(state, stream, "42501", e.trim_start_matches("42501: ")).await?;
             return Ok(());
         }
@@ -14898,6 +14931,9 @@ where
         match parsed {
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
+                if let Some((code, message)) = Box::pin(superuser_changes::of_role(database, state, &statement)).await {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 let tag = statement.tag();
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
@@ -19572,7 +19608,10 @@ where
             state.reset_all();
             // PostgreSQL's `SET SESSION AUTHORIZATION DEFAULT`: the next
             // borrower of a pooled connection is not left in this one's role.
-            if let Some(login) = state.session_user.take() {
+            // (Not in a body that runs as its owner: `change_setting`.)
+            if state.definer_caller.is_none()
+                && let Some(login) = state.session_user.take()
+            {
                 state.principal = login;
             }
             state.statements.clear();
@@ -19753,6 +19792,11 @@ where
     if state.definer_caller.is_some() && matches!(key, "role" | "session_authorization") {
         let message = format!("cannot set parameter \"{key}\" within security-definer function");
         fail_statement(state, stream, "42501", &message).await?;
+        return Ok(true);
+    }
+    // Nor does it undo the role: `DISCARD ALL` is no function's to run.
+    if state.definer_caller.is_some() && key == "discard all" {
+        fail_statement(state, stream, "25001", "DISCARD ALL cannot be executed from a function").await?;
         return Ok(true);
     }
     // `SET LOCAL` outside a block has nothing to be local to but its own

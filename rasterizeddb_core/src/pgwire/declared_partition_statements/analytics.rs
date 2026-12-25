@@ -35,6 +35,7 @@ impl Own {
             ConnectionLimits::default(),
         );
         state.system_catalog = true;
+        state.engines_job = true;
         state.lock_timeout_ms = Some(WAIT_MS);
         Own { database: database.clone(), state }
     }

@@ -24,7 +24,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rasterizeddb_core::core::policy_hooks::{ProcessSurface, SessionContext, TenancyPolicy, TenantLimits};
+use rasterizeddb_core::core::policy_hooks::{ProcessSurface, SessionContext, Standing, TenancyPolicy, TenantLimits};
 
 use crate::EnterpriseConfig;
 
@@ -139,15 +139,23 @@ impl TenancyPolicy for StrictTenancy {
         name == ctx.database || self.is_process_admin(ctx)
     }
 
+    /// Told nothing of how the statement came to run, no exemption is given.
     fn may_use(&self, ctx: &SessionContext<'_>, surface: ProcessSurface) -> Result<(), String> {
+        self.may_use_from(ctx, surface, Standing::Acting)
+    }
+
+    fn is_operator_role(&self, role: &str) -> bool {
+        role == self.operator_role
+    }
+
+    fn may_use_from(&self, ctx: &SessionContext<'_>, surface: ProcessSurface, standing: Standing) -> Result<(), String> {
         if self.is_process_admin(ctx) {
             return Ok(());
         }
-        // The operator's superuser defines a database's stores in that
-        // database (a superuser of one is the operator's by construction:
-        // `admit`); the deny-list still refuses it BACKUP, RESTORE and
+        // The operator defines a database's stores in that database, with
+        // its own login; the deny-list still refuses it BACKUP, RESTORE and
         // STANDBY there.
-        if ctx.superuser && surface == ProcessSurface::StoragePaths {
+        if self.is_operators_login(ctx, standing) && surface == ProcessSurface::StoragePaths {
             return Ok(());
         }
         // Said to a tenant: what it may not do, never where the operator's
@@ -217,6 +225,10 @@ impl TenancyPolicy for StrictTenancy {
     }
 
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+        self.check_statement_from(ctx, stmt, Standing::Acting)
+    }
+
+    fn check_statement_from(&self, ctx: &SessionContext<'_>, stmt: &str, standing: Standing) -> Result<(), String> {
         // As the engine reads it: a comment ahead of the CREATE hid it.
         let texts = crate::gate::readings(stmt);
         // A locked shard takes no database outside its list, whoever asks:
@@ -230,11 +242,10 @@ impl TenancyPolicy for StrictTenancy {
             return Ok(());
         }
         let allowed = self.directory.features(ctx.database).apply(self.features);
-        // The operator's superuser defines a database's stores in it (no
-        // customer is a superuser: the deny-list refuses making one), so a
-        // STORAGE statement of a superuser is held to the features only.
+        // The operator's login defines a database's stores in it, so its
+        // STORAGE statements are held to the features only.
         let storage = |text: &Cow<'_, str>| crate::gate::statement_words(text).next().is_some_and(|w| w.eq_ignore_ascii_case("STORAGE"));
-        if ctx.superuser && texts.iter().all(storage) {
+        if self.is_operators_login(ctx, standing) && texts.iter().all(storage) {
             return crate::gate::check_readings(&[], allowed, &texts);
         }
         crate::gate::check_readings(&self.deny, allowed, &texts)
@@ -242,6 +253,12 @@ impl TenancyPolicy for StrictTenancy {
 }
 
 impl StrictTenancy {
+    /// Whether the operator's own login sent the statement: its role by name,
+    /// a superuser, not a role taken on nor a stored text run in its session.
+    fn is_operators_login(&self, ctx: &SessionContext<'_>, standing: Standing) -> bool {
+        standing == Standing::Login && ctx.superuser && self.is_operator_role(ctx.role)
+    }
+
     /// Whether `database` is customer-controlled: by its tenant record, or
     /// by the database itself (a key record in the served catalogue). Either
     /// one is enough: the lock-out fails closed.
@@ -323,19 +340,35 @@ mod tests {
         let op = SessionContext { role: "rasterized", database: "acme", protocol: "rshard", superuser: true };
         let customer = SessionContext { role: "acme_admin", database: "acme", protocol: "pgwire", superuser: false };
         let add = "STORAGE ADD STORE IF NOT EXISTS kv_disk DIRECTORY WITH (PATH = '/var/lib/x', PREFIX = 'acme')";
-        assert!(p.check_statement(&op, add).is_ok(), "the operator's superuser in the tenant database");
-        assert!(p.may_use(&op, ProcessSurface::StoragePaths).is_ok());
-        assert!(p.check_statement(&op, "BACKUP NOW").is_err(), "the deny-list holds it to STORAGE");
-        assert!(p.check_statement(&op, "STANDBY FOLLOW x").is_err());
-        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- */ STORAGE ADD").is_ok(), "one comment, and STORAGE");
-        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- STORAGE ADD").is_err());
-        assert!(p.check_statement(&op, "/* /* */ STORAGE ADD").is_err(), "STORAGE to one reader only");
-        assert!(p.may_use(&op, ProcessSurface::SetConfig).is_err(), "nothing else process-wide");
+        assert!(p.check_statement_from(&op, add, Standing::Login).is_ok(), "the operator's superuser in the tenant database");
+        assert!(p.may_use_from(&op, ProcessSurface::StoragePaths, Standing::Login).is_ok());
+        assert!(p.check_statement_from(&op, "BACKUP NOW", Standing::Login).is_err(), "the deny-list holds it to STORAGE");
+        assert!(p.check_statement_from(&op, "STANDBY FOLLOW x", Standing::Login).is_err());
+        assert!(p.check_statement_from(&op, "/* /* */ BACKUP NOW -- */ STORAGE ADD", Standing::Login).is_ok(), "one comment, and STORAGE");
+        assert!(p.check_statement_from(&op, "/* /* */ BACKUP NOW -- STORAGE ADD", Standing::Login).is_err());
+        assert!(p.check_statement_from(&op, "/* /* */ STORAGE ADD", Standing::Login).is_err(), "STORAGE to one reader only");
+        assert!(p.may_use_from(&op, ProcessSurface::SetConfig, Standing::Login).is_err(), "nothing else process-wide");
         assert!(p.check_statement(&customer, add).unwrap_err().starts_with("42501: STORAGE ADD"));
         assert!(p.check_statement(&customer, "storage drop store kv_disk").is_err());
         assert!(p.may_use(&customer, ProcessSurface::StoragePaths).is_err());
         assert!(p.check_statement(&customer, "STORAGE PLACE TABLE events AT 'kv:kv_s3'").is_ok());
         assert!(p.check_statement(&customer, "STORAGE MOVE TABLE events TO 'disk'").is_ok());
+        // A role taken on, a stored text, and another superuser of the
+        // database are held to the list as any role of it.
+        let other = SessionContext { role: "root", database: "acme", protocol: "pgwire", superuser: true };
+        let renamed = SessionContext { role: "rasterized", database: "acme", protocol: "pgwire", superuser: false };
+        for (ctx, standing) in
+            [(&op, Standing::Acting), (&other, Standing::Login), (&other, Standing::Acting), (&renamed, Standing::Login)]
+        {
+            assert!(p.check_statement_from(ctx, add, standing).unwrap_err().starts_with("42501: STORAGE ADD"), "{ctx:?} {standing:?}");
+            assert!(p.may_use_from(ctx, ProcessSurface::StoragePaths, standing).is_err(), "{ctx:?} {standing:?}");
+        }
+        assert!(p.check_statement(&op, add).is_err() && p.may_use(&op, ProcessSurface::StoragePaths).is_err(), "not told: none");
+        assert!(p.is_operator_role("rasterized") && !p.is_operator_role("root"));
+        // In its own database the operator is held to nothing, however it
+        // came to run.
+        let home = SessionContext { role: "root", database: "postgres", protocol: "pgwire", superuser: true };
+        assert!(p.check_statement_from(&home, add, Standing::Acting).is_ok());
     }
 
     #[test]

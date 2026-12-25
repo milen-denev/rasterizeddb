@@ -1055,8 +1055,10 @@ fn is_grammar(before: &str, name: &str) -> bool {
 
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
-/// another relation (`t.f(…)` is no call here).
+/// another relation (`t.f(…)` is no call here), and stands where a call can
+/// (`call_sites`: not `IN (…)`, nor the `t` of `INSERT INTO t (…)`).
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
+    let mut sites = None;
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1109,6 +1111,10 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                 continue;
             }
             if b != b'"' && qualified_by.is_none() && is_grammar(&sql[..start], &word) {
+                continue;
+            }
+            let from = qualified_by.as_ref().map_or(start, |(q, _)| *q);
+            if sites.get_or_insert_with(|| super::call_sites::Sites::read(sql)).no_call(from) {
                 continue;
             }
             let Some(close) = crate::core::sql_scan::matching_close(sql, k) else {
@@ -2369,5 +2375,19 @@ mod tests {
             with_put_in(sql, put),
             "SELECT lower_of_its_writer(a), public.lower_of_its_writer('lower(b)'), \"lower_of_its_writer\"(c), t.lower(d)"
         );
+    }
+
+    /// `IN (…)` and the name before a column list were taken for calls of
+    /// functions of those names.
+    #[test]
+    fn syntax_before_a_parenthesis_is_no_call() {
+        let every = |_: &str| true;
+        let called = |sql: &str| -> Vec<String> { calls_in(sql, &every).into_iter().map(|c| c.name).collect() };
+        assert!(called("SELECT a FROM x WHERE a IN (1, 2)").is_empty());
+        assert!(called("CREATE INDEX IF NOT EXISTS i ON \"t\" (\"a\")").is_empty());
+        assert!(called("INSERT INTO public.t (a) VALUES (1) ON CONFLICT (a) DO NOTHING").is_empty());
+        assert_eq!(called("INSERT INTO t (a) VALUES (f(1), left('ab', 1))"), ["f", "left"]);
+        assert_eq!(called("CREATE INDEX i ON t (f(a))"), ["f"]);
+        assert_eq!(called("SELECT \"in\"(1), f(2) AS b FROM g(3) AS h (c)"), ["in", "f", "g"]);
     }
 }

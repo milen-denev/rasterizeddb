@@ -234,6 +234,10 @@ fn error_fields(body: &[u8]) -> WireError {
 
 impl Client {
     pub fn connect(port: u16, database: &str) -> Client {
+        Self::connect_as(port, database, "rasterized")
+    }
+
+    pub fn connect_as(port: u16, database: &str, user: &str) -> Client {
         let socket = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         socket.set_nodelay(true).unwrap();
         // A statement that hangs fails the test instead of wedging it.
@@ -244,7 +248,7 @@ impl Client {
             status: b'I',
         };
         let mut params = Vec::new();
-        for (k, v) in [("user", "rasterized"), ("database", database)] {
+        for (k, v) in [("user", user), ("database", database)] {
             cstr(&mut params, k);
             cstr(&mut params, v);
         }

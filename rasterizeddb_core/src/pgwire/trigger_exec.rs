@@ -1158,6 +1158,7 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
     let writers = state.body_writers.clone();
     let around = policy_paths::enter_body(state, writers);
+    state.stored_text = around.stored_text;
     let scope = super::sequence_statements::body_scope(database, state);
     let ran = crate::core::rql::sequence::session::scoped(scope, Box::pin(run_do_body(database, state, body))).await;
     policy_paths::leave_body(state, around);

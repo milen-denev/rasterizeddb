@@ -8448,13 +8448,33 @@ async fn process_native_request_plain(
                     return error_response(&e);
                 }
 
-                if !native_admin(&context, &principal, session).await {
+                let admin = native_admin(&context, &principal, session).await;
+                if !admin {
                     // Its own password, or a CREATEROLE role's (R2).
                     if let Err(e) =
                         crate::auth::role_statement_permitted(&context.database, &principal.user, &statement, None).await
                     {
                         return error_response(&format!("permission denied: {} is not a superuser ({e})", principal));
                     }
+                }
+
+                // Where a tenancy policy holds this session to its database,
+                // who is a superuser is not its to change.
+                let ctx = crate::core::policy_hooks::SessionContext {
+                    role: &principal.user,
+                    database: &context.database.name,
+                    protocol: "native",
+                    superuser: admin,
+                };
+                let refused = crate::pgwire::superuser_changes::role_statement(
+                    &context.database,
+                    &ctx,
+                    crate::core::policy_hooks::Standing::Login,
+                    &statement,
+                    None,
+                );
+                if let Some((_, message)) = Box::pin(refused).await {
+                    return error_response(&message);
                 }
 
                 let method = crate::auth::AuthMethod::ScramSha256;
@@ -8488,7 +8508,7 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query) {
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query, crate::core::policy_hooks::Standing::Login) {
             return error_response(&e);
         }
     }
@@ -8518,7 +8538,7 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: true,
         };
-        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb) {
+        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb, crate::core::policy_hooks::Standing::Login) {
             return error_response(&e);
         }
     }
@@ -8691,10 +8711,14 @@ pub fn set_native_learned_lane(on: bool) {
 pub static NATIVE_LEARNED_LANE: crate::core::striped::Striped = crate::core::striped::Striped::new();
 
 /// `f` under the ledger session `reader` names (`ledger_hooks::session`),
-/// or as it is without one.
+/// or as it is without one. No statement that asks for the operator runs
+/// here (`NativeSession::needs_session_path`): none is said to be.
 async fn as_reader<F: std::future::Future>(reader: Option<(String, bool)>, f: F) -> F::Output {
     match reader {
-        Some((role, superuser)) => crate::core::ledger_hooks::with_session(role, superuser, f).await,
+        Some((role, superuser)) => {
+            let operator = superuser && !crate::core::policy_hooks::installed();
+            crate::core::ledger_hooks::with_session(role, superuser, operator, f).await
+        }
         None => f.await,
     }
 }

@@ -249,8 +249,11 @@ fn begin_definer(state: &mut SessionState) -> BeforeDefiner {
 /// Makes the session the owner of the routine `name` (`kind` a `function` or
 /// a `procedure`) that takes `args` arguments when it is `SECURITY DEFINER`,
 /// for as long as its body runs: `None` when it is not, and the body runs as
-/// its caller. The caller of this gives the answer back to [`leave_definer`],
-/// however the body ends.
+/// its caller. A superuser a tenancy policy holds to its database (the
+/// operator, at work in a customer's) runs any routine as its owner, who is
+/// the customer: never with the operator's rights. So does a background job
+/// of the engine's, on any server. The caller of this gives the answer back
+/// to [`leave_definer`], however the body ends.
 pub(super) async fn enter_definer(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -264,7 +267,25 @@ pub(super) async fn enter_definer(
         .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
     let key = crate::core::rql::routine_rights::key_of(&rows, kind, name, args);
     if !privileges::is_definer(&rows, &key) {
-        return Ok(None);
+        if !runs_as_owner(state, database) {
+            return Ok(None);
+        }
+        let held = held_superuser(state, database);
+        let Some(owner) = privileges::owner_of(&rows, &key) else {
+            // (Of a job's on a server of one owner: made before owners were
+            // recorded.)
+            if !held {
+                return Ok(None);
+            }
+            return Err(("42501", format!("permission denied for {kind} {name}: it has no recorded owner to run as")));
+        };
+        // (One of a superuser's is the operator's own; so is one of a name
+        // that is no role's, where every login is a superuser until the
+        // first role is made.)
+        if crate::auth::lookup_role_in(database, owner, tx).await.map_or(!held, |r| r.is_superuser) {
+            return Ok(None);
+        }
+        return Ok(Some(become_role(database, state, owner).await));
     }
     let Some(owner) = privileges::owner_of(&rows, &key) else {
         if state.principal.may_administer() {
@@ -273,6 +294,18 @@ pub(super) async fn enter_definer(
         return Err(("42501", format!("permission denied for {kind} {name}: a SECURITY DEFINER function with no owner")));
     };
     Ok(Some(become_role(database, state, owner).await))
+}
+
+/// Whether the session runs a routine that is not `SECURITY DEFINER` as its
+/// owner all the same (see [`enter_definer`]).
+pub(super) fn runs_as_owner(state: &SessionState, database: &Database) -> bool {
+    held_superuser(state, database) || (state.engines_job && state.system_catalog && state.principal.superuser)
+}
+
+/// Whether the session is a superuser's that a tenancy policy holds to its
+/// database.
+fn held_superuser(state: &SessionState, database: &Database) -> bool {
+    state.principal.superuser && crate::core::policy_hooks::held_to_its_database(&state.policy_context(&database.name))
 }
 
 /// Makes the session the owner of `relation` (a materialized view being
@@ -293,11 +326,21 @@ pub(super) async fn enter_owner(
 }
 
 async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: &str) -> BeforeDefiner {
-    if owner == state.principal.name {
+    // A session of the engine's own is a superuser under whatever name it
+    // bears (`analytics::Own`): that role is asked about all the same.
+    let same = owner == state.principal.name;
+    if same && !(state.system_catalog && state.principal.superuser) {
         return begin_definer(state);
     }
     let tx = state.current_tx();
-    let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
+    let superuser = match crate::auth::lookup_role_in(database, owner, tx).await {
+        Some(role) => role.is_superuser,
+        // (No role is made yet, where every login is a superuser.)
+        None => same && !held_superuser(state, database),
+    };
+    if same && superuser {
+        return begin_definer(state);
+    }
     let as_owner = Principal { name: owner.to_string(), superuser, authenticated: state.principal.authenticated };
     let before = begin_definer(state);
     state.principal = as_owner;
@@ -347,28 +390,39 @@ pub(super) enum BodyOf<'a> {
 /// What the statement around a routine's body had set, kept while it runs.
 pub(super) struct AroundBody {
     client_text: bool,
+    /// (`run_do` puts it back at once: its body is the client's own.)
+    pub(super) stored_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
     body_writers: Option<Vec<String>>,
+    system_catalog: bool,
+    system_statement: bool,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
 /// One fired by a write the engine carried to a partition is no part of that
 /// write, whose privileges were asked of the parent: its own are asked. Nor
-/// does it read with the leave the write's policies had. `writers` are the
-/// roles whose text it is ([`body_writers`]).
+/// does it read with the leave the write's policies had, nor reach what the
+/// engine's own session, or a front end's own statement, may. `writers` are
+/// the roles whose text it is ([`body_writers`]).
 pub(super) fn enter_body(state: &mut SessionState, writers: Option<Vec<String>>) -> AroundBody {
     AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
+        stored_text: std::mem::replace(&mut state.stored_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
         body_writers: std::mem::replace(&mut state.body_writers, writers),
+        system_catalog: std::mem::replace(&mut state.system_catalog, false),
+        system_statement: std::mem::replace(&mut state.system_statement, false),
     }
 }
 
 pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
+    state.stored_text = around.stored_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
     state.body_writers = around.body_writers;
+    state.system_catalog = around.system_catalog;
+    state.system_statement = around.system_statement;
 }

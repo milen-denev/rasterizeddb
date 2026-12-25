@@ -2506,14 +2506,16 @@ async fn build(
 /// reporting itself empty.
 /// Measures the databases `pg_database_size` may be asked about: every one
 /// the catalogue holds for a superuser, the current one for anyone else
-/// (`catalog_model::database_bytes` refuses the others to them). A
+/// (`catalog_model::database_bytes` refuses the others to them), nor to a
+/// superuser a tenancy policy holds to its own. A
 /// database's size is every file of every relation it has, its internal
 /// catalogue tables too: what it holds on disk.
 async fn measure_databases(
     database: &Arc<Database>,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<(), String> {
-    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser);
+    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+        && crate::core::policy_hooks::session_is_process_admin(&database.name);
     let mut databases = vec![database.clone()];
     if everyone && let Some(catalog) = catalog {
         for name in catalog.names() {

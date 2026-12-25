@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use rasterizeddb_core::core::ledger_hooks;
 use rasterizeddb_core::core::mvcc::owner::{self, OwnerKind};
-use rasterizeddb_core::core::policy_hooks::{self, ProcessSurface, SessionContext};
+use rasterizeddb_core::core::policy_hooks;
 
 use crate::ledger::policy::{LedgerPolicy, operator_mark};
 
@@ -67,14 +67,11 @@ pub(crate) fn asker() -> Asker {
     if acts_for == Some(OwnerKind::Replication) {
         return Asker::Unknown;
     }
-    let Some((role, superuser)) = ledger_hooks::session() else { return without_session(acts_for) };
-    // The hooks are not told the database. A superuser of any of them is the
-    // operator's (`tenancy::StrictTenancy::admit`), which is all this
-    // surface asks.
-    let ctx = SessionContext { role: &role, database: "", protocol: "", superuser };
-    match policy_hooks::tenancy().may_use(&ctx, ProcessSurface::StoragePaths) {
-        Ok(()) => Asker::Operator,
-        Err(_) => Asker::Customer,
+    // As the front end said it (`policy_hooks::speaks_for_the_operator`).
+    match ledger_hooks::speaks_for_the_operator() {
+        None => without_session(acts_for),
+        Some(true) => Asker::Operator,
+        Some(false) => Asker::Customer,
     }
 }
 
