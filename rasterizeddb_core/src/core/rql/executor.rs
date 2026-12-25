@@ -17241,12 +17241,25 @@ fn conflict_is_on_arbiter(
     constraint: Option<&str>,
     predicate: Option<&str>,
 ) -> bool {
+    clash_on_arbiter(database, table_name, error, columns, constraint, predicate).is_some()
+}
+
+/// [`conflict_is_on_arbiter`], and whether the row met is one the
+/// transaction's snapshot does not show (`UniqueViolation::unseen`).
+fn clash_on_arbiter(
+    database: &Database,
+    table_name: &str,
+    error: &std::io::Error,
+    columns: &[String],
+    constraint: Option<&str>,
+    predicate: Option<&str>,
+) -> Option<bool> {
+    let violation = crate::core::row::table::UniqueViolation::of(error);
+    let first = violation.and_then(|v| v.unseen.first().copied()).unwrap_or(false);
     if columns.is_empty() && constraint.is_none() {
-        return true;
+        return Some(first);
     }
-    let Some(violation) = crate::core::row::table::UniqueViolation::of(error) else {
-        return false;
-    };
+    let violation = violation?;
     // A key on a collation's companion is a key on its column.
     let normalized = |names: &[String]| -> Vec<String> {
         let mut names: Vec<String> = names
@@ -17263,13 +17276,13 @@ fn conflict_is_on_arbiter(
     let arbiter = if !columns.is_empty() {
         normalized(columns)
     } else {
-        let Some(name) = constraint else { return true };
+        let Some(name) = constraint else { return Some(first) };
         match arbiter_constraint_columns(database, table_name, name) {
             Some(columns) => normalized(&columns),
             // A name no constraint has is the statement's error (42704),
             // which the conflict branch reports; refusing here would pass
             // the clash through as 23505 instead.
-            None => return true,
+            None => return Some(false),
         }
     };
     // An exclusion constraint is met by its name alone, and its name by it alone.
@@ -17277,22 +17290,25 @@ fn conflict_is_on_arbiter(
         && let Some(view) = database.schema_view(table_name)
         && crate::core::rql::exclusion::named(view.schema(), name).is_some()
     {
-        return violation.names.iter().any(|clashed| clashed.eq_ignore_ascii_case(name));
+        let at = violation.names.iter().position(|clashed| clashed.eq_ignore_ascii_case(name))?;
+        return violation.unseen.get(at).copied();
     }
-    let of_columns = violation.keys.iter().zip(&violation.names).filter(|(key, _)| normalized(key) == arbiter);
-    let clashed: Vec<&String> = of_columns.map(|(_, name)| name).collect();
+    let clashes = violation.keys.iter().zip(&violation.names).zip(&violation.unseen);
+    let of_columns = clashes.filter(|((key, _), _)| normalized(key) == arbiter);
+    let clashed: Vec<(&String, bool)> = of_columns.map(|((_, name), unseen)| (name, *unseen)).collect();
     // Another index over the same columns, with a predicate the clause does
     // not mean, is another key.
-    let Some(view) = database.schema_view(table_name) else { return !clashed.is_empty() };
+    let Some(view) = database.schema_view(table_name) else { return clashed.first().map(|(_, unseen)| *unseen) };
     let schema = view.schema();
-    clashed.into_iter().any(|name| {
-        let partial = schema.unique_keys.iter().find(|k| !k.is_deleted && !k.is_whole() && k.name == *name);
+    clashed.into_iter().find(|(name, _)| {
+        let partial = schema.unique_keys.iter().find(|k| !k.is_deleted && !k.is_whole() && k.name == **name);
         partial.is_none_or(|of| match constraint {
             Some(name) => of.name.eq_ignore_ascii_case(name.trim_matches('"')),
             None => crate::core::rql::conflict_arbiter::partial_keys(schema, columns, predicate)
                 .is_ok_and(|named| named.iter().any(|k| k.name == of.name)),
         })
     })
+    .map(|(_, unseen)| unseen)
 }
 
 /// The columns of the constraint an `ON CONFLICT ON CONSTRAINT name` names on
@@ -37770,6 +37786,20 @@ async fn insert_row_resolved(
                     name.trim_matches('"'),
                     table_name
                 ));
+            }
+            // A row the transaction's snapshot does not show is no reason it
+            // could see for writing nothing. (InnoDB, whose clients get this
+            // as `INSERT IGNORE`, passes over it.)
+            let target = &row_data.on_conflict_target;
+            let met = outcome.as_ref().err().and_then(|e| {
+                clash_on_arbiter(&database, table_name, e, &target.columns, target.constraint.as_deref(), target.predicate.as_deref())
+            });
+            if met == Some(true)
+                && !crate::core::statement_clock::front_end()
+                && !database.replication.is_applying(tx)
+                && database.transactions.has_pinned_snapshot(database.row_locks.txn_of(tx))
+            {
+                return ddl_error("could not serialize access due to concurrent update");
             }
             if returning.is_some() {
                 return vec![2u8];

@@ -34,7 +34,7 @@ impl<S: StorageIO> Table<S> {
         exclude_id: Option<u64>,
         stale: Option<&std::collections::HashSet<u64>>,
         written_by: TxId,
-    ) -> Result<Option<(u64, bool)>> {
+    ) -> Result<Option<Holder>> {
         self.data()?;
         let fields: Vec<&SchemaField> = tuple.iter().map(|(f, _)| *f).collect();
         let shape = StdArc::new(Shape::new(&fields, &self.schema.fields));
@@ -42,10 +42,10 @@ impl<S: StorageIO> Table<S> {
         let passed = |id: u64| Some(id) == exclude_id || stale.is_some_and(|s| s.contains(&id));
         Ok(match keys::find(self, &shape, &cells, written_by, &passed).await? {
             Found::Free => None,
-            Found::Held(_) => Some((NO_ID, false)),
+            Found::Held(_) => Some(Holder { row: NO_ID, in_flight: false, unseen: false }),
             Found::Open(by) => {
                 crate::core::rql::conflict_wait::note_blocker(by);
-                Some((NO_ID, true))
+                Some(Holder { row: NO_ID, in_flight: true, unseen: false })
             }
         })
     }
@@ -111,6 +111,7 @@ impl<S: StorageIO> Table<S> {
             UniqueViolation {
                 keys: vec![columns.clone()],
                 names: vec![name.clone()],
+                unseen: vec![false],
                 message,
             },
         )

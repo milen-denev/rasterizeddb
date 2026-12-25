@@ -1236,3 +1236,34 @@ async fn a_volatile_function_sees_the_rows_written_before() {
     ok(&db, &mut s, "INSERT INTO k VALUES (3, 0), (3, 0)").await;
     assert_eq!(refused(&db, &mut s, "UPDATE k SET a = fv(id)").await.0, "0A000");
 }
+
+/// `ON CONFLICT DO NOTHING` that meets a row its block's snapshot does not
+/// show is 40001; one that is shown, or is the statement's own, is passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_nothing_beside_a_row_the_snapshot_does_not_show() {
+    let db = db().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    ok(&db, &mut s, "CREATE TABLE g (id INT PRIMARY KEY, k INT UNIQUE, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO g VALUES (1, 1, 1)").await;
+    for (level, refuses) in [("REPEATABLE READ", true), ("SERIALIZABLE", true), ("READ COMMITTED", false)] {
+        for (sql, unseen) in [
+            ("INSERT INTO g VALUES (5, 5, 5) ON CONFLICT DO NOTHING", true),
+            ("INSERT INTO g VALUES (5, 50, 5) ON CONFLICT (id) DO NOTHING", true),
+            ("INSERT INTO g SELECT 50 + x, 5, 1 FROM generate_series(1, 2) x ON CONFLICT (k) DO NOTHING", true),
+            ("INSERT INTO g VALUES (5, 5, 5), (1, 1, 1) ON CONFLICT DO NOTHING RETURNING id", true),
+            ("INSERT INTO g VALUES (1, 1, 1) ON CONFLICT DO NOTHING", false),
+            ("INSERT INTO g VALUES (7, 7, 1), (7, 7, 2) ON CONFLICT DO NOTHING", false),
+        ] {
+            ok(&db, &mut other, "DELETE FROM g WHERE id <> 1").await;
+            ok(&db, &mut s, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+            ok(&db, &mut s, "SELECT count(*) FROM g").await;
+            ok(&db, &mut other, "INSERT INTO g VALUES (5, 5, 0)").await;
+            if refuses && unseen {
+                assert_eq!(refused(&db, &mut s, sql).await.0, "40001", "{level}: {sql}");
+            } else {
+                ok(&db, &mut s, sql).await;
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
