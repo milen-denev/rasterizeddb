@@ -920,3 +920,50 @@ fn real_pg_dump_round_trips_composite_keys_on_partitioned_tables() {
         assert_eq!(cell(&r.rows("SELECT count(*) FROM field"), 0, 0), "2", "{restore}: cascaded");
     }
 }
+
+/// `pg_restore -j` starts what the dump's dependencies allow: a partition's
+/// index is attached once both keys are made, a foreign key is added once
+/// the key it refers to is, and the parent's key may be added at the same
+/// moment as a partition's own. Catches: `relation "pr_pk" does not exist`
+/// and `multiple primary keys for table "pr1" are not allowed`.
+#[test]
+fn a_parallel_restore_keeps_every_key() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_parallel");
+    let mut pg = Pg::connect(port, "postgres");
+    pg.rows("CREATE TABLE pr (id INT, k INT NOT NULL, t TEXT, CONSTRAINT pr_pk PRIMARY KEY (id, k)) PARTITION BY RANGE (k)");
+    for i in 1..=6 {
+        pg.rows(&format!("CREATE TABLE pr{i} PARTITION OF pr FOR VALUES FROM ({}) TO ({})", i * 10, i * 10 + 10));
+        pg.rows(&format!("CREATE TABLE up{i} (id INT PRIMARY KEY, t TEXT)"));
+        pg.rows(&format!("INSERT INTO up{i} SELECT g, 't' || g FROM generate_series(1, 2000) g"));
+        pg.rows(&format!("CREATE TABLE down{i} (id INT PRIMARY KEY, up INT REFERENCES up{i}, k INT, FOREIGN KEY (up, k) REFERENCES pr)"));
+    }
+    pg.rows("INSERT INTO pr SELECT g, 10 + g % 60, 't' || g FROM generate_series(1, 600) g");
+    pg.rows("INSERT INTO down3 SELECT g, g, 10 + g % 60 FROM generate_series(1, 600) g");
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let custom = cleanup.0.join("parallel.custom");
+    let mut c = tool("pg_dump");
+    c.args(["-Fc", "--no-owner", "-d", "postgres", "-f"]).arg(&custom);
+    run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump: {e}"));
+    let keys = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) FROM pg_constraint \
+                WHERE contype IN ('p', 'f') ORDER BY 1, 2, 3";
+    let want = pg.rows(keys);
+    assert_eq!(want.len(), 7 + 12 + 12, "{want:?}");
+    for round in 0..3 {
+        pg.rows(&format!("CREATE DATABASE parallel{round}"));
+        let mut c = tool("pg_restore");
+        c.args(["--no-owner", "--exit-on-error", "-j", "4", "-d", &format!("parallel{round}")]).arg(&custom);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {round}: {e}"));
+        let mut r = Pg::connect(port, &format!("parallel{round}"));
+        assert_eq!(r.rows(keys), want, "{round}");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM pr"), 0, 0), "600");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM down3"), 0, 0), "600");
+    }
+}
