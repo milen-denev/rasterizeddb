@@ -50,8 +50,9 @@ pub(crate) async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId
         .collect();
     let relations = Box::pin(user_types::relations_of(database, sql, tx)).await?;
     let of_domains = Relations {
-        tables: relations.tables.iter().map(|(table, columns)| (table.clone(), of_domains(database, table, columns))).collect(),
+        tables: relations.tables.iter().map(|(table, columns)| (table.clone(), of_domains(database, relations.kept(table), columns))).collect(),
         views: relations.views.clone(),
+        temporary: Vec::new(),
     };
     let found = relations.resolved(&enums);
     let labelled = enum_order::types_in(sql, &enums, &|name| found.get(name).cloned(), false);

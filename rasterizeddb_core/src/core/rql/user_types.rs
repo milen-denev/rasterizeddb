@@ -915,9 +915,17 @@ pub(super) struct Relations {
     /// whether the column is an array of it.
     pub(super) tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
     pub(super) views: Vec<crate::core::rql::views::ViewDef>,
+    /// The session's temporary tables among them, each with the name it is
+    /// kept under: the statement still has the session's.
+    pub(super) temporary: Vec<(String, String)>,
 }
 
 impl Relations {
+    /// The name the table `name` is kept under.
+    pub(super) fn kept<'a>(&'a self, name: &'a str) -> &'a str {
+        self.temporary.iter().find(|(own, _)| own == name).map_or(name, |(_, real)| real)
+    }
+
     fn types(&self) -> Vec<String> {
         self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.as_ref().map(|(t, _)| t.clone()))).collect()
     }
@@ -960,17 +968,29 @@ impl Relations {
 }
 
 pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
-    let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
+    let references = crate::core::rql::lock_set::relation_references(sql);
     // The references read by clause leave out what a MERGE writes.
-    names.extend(crate::core::rql::merge::targets(sql));
+    let merged = crate::core::rql::merge::targets(sql);
+    let mut out = Relations::default();
+    // (`public.t` is the permanent one.)
+    let own = references.iter().filter(|r| {
+        let written = &sql[r.span.clone()];
+        !written.contains('.') || written.to_ascii_lowercase().starts_with("pg_temp")
+    });
+    for name in own.map(|r| &r.name).chain(&merged) {
+        if let Some(real) = crate::core::rql::own_temporaries::real_name(name) {
+            out.temporary.push((name.clone(), real));
+        }
+    }
+    let mut names: Vec<String> = references.into_iter().map(|r| r.name).collect();
+    names.extend(merged);
     names.sort();
     names.dedup();
-    let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
         // The views named, then the views and tables those read.
         let mut from = 0;
         loop {
-            let views: Vec<String> = names[from..].iter().filter(|n| database.views.contains(n.as_str())).cloned().collect();
+            let views: Vec<String> = names[from..].iter().filter(|n| out.kept(n) == n.as_str() && database.views.contains(n.as_str())).cloned().collect();
             from = names.len();
             if views.is_empty() {
                 break;
@@ -992,7 +1012,7 @@ pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option
         if out.views.iter().any(|v| v.name == name) {
             continue;
         }
-        let Some(view) = database.schema_view(&name) else { continue };
+        let Some(view) = database.schema_view(out.kept(&name)) else { continue };
         let schema = view.schema();
         let enums: Vec<(String, (String, bool))> = schema
             .checks
