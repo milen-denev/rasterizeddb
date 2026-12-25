@@ -984,6 +984,93 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     Ok(PlBlock { declarations, body, settings: Vec::new(), conflict })
 }
 
+/// What of the function's body is refused where it is written, and not first
+/// when it is run: only what no body PostgreSQL takes can come to. Any other
+/// that [`parse_plpgsql`] refuses may be one it does not know.
+pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routine) -> Option<Refusal> {
+    let body = without_comments(&routine.body);
+    let body = crate::core::sql_scan::normalize_string_literals(&body).ok()?;
+    let options = match compile_options(&body) {
+        Ok((end, _)) => end,
+        Err(refusal) => return Some(refusal),
+    };
+    if let Some(refusal) = unknown_alias(&body[options..], routine) {
+        return Some(refusal);
+    }
+    let (code, message) = parse_plpgsql(&routine.body).err()?;
+    const BEGINNINGS: &[&str] = &[
+        "diagnostics item ",
+        "unrecognized GET DIAGNOSTICS item ",
+        "FETCH statement cannot return multiple rows",
+        "too few parameters specified for RAISE",
+        "too many parameters specified for RAISE",
+        "too many arguments for cursor ",
+        "not enough arguments for cursor ",
+        "cursor FOR loop must ",
+    ];
+    let of_a_cursor = message.starts_with("cursor \"") && message.contains("\" has ")
+        || message.starts_with("value for parameter \"") && message.ends_with(" specified more than once")
+        || message.ends_with("must be of type cursor or refcursor");
+    (of_a_cursor || BEGINNINGS.iter().any(|b| message.starts_with(b))).then_some((code, message))
+}
+
+/// The refusal of an `x ALIAS FOR y` before the body's block, where nothing
+/// ahead of it is called `y`.
+fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> Option<Refusal> {
+    let mut text = text.trim_start();
+    if text.starts_with("<<") {
+        text = text[text.find(">>")? + 2..].trim_start();
+    }
+    if head(text) != "DECLARE" || !crate::core::sql_scan::contains_ignore_ascii_case(text, b"alias") {
+        return None;
+    }
+    let begin = keyword_at(text, "BEGIN")?;
+    let mut known: Vec<String> = routine.arg_names.iter().filter(|name| !name.is_empty()).cloned().collect();
+    known.push("found".to_string());
+    if routine.return_type == "trigger" {
+        const OF_A_TRIGGER: &[&str] = &[
+            "new",
+            "old",
+            "tg_name",
+            "tg_when",
+            "tg_level",
+            "tg_op",
+            "tg_relid",
+            "tg_relname",
+            "tg_table_name",
+            "tg_table_schema",
+            "tg_nargs",
+            "tg_argv",
+        ];
+        known.extend(OF_A_TRIGGER.iter().map(|name| name.to_string()));
+    }
+    // The columns of `RETURNS TABLE (…)` are variables too, and have numbers
+    // behind the parameters'.
+    let columns = routine.table_columns().ok()?.unwrap_or_default();
+    let numbers = 1..=routine.arg_types.len() + columns.len();
+    known.extend(columns.into_iter().map(|(name, _)| name));
+    for decl in statements(text.get(7..begin)?) {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let Some((new, old)) = plpgsql_statements::alias(decl) else {
+            known.push(plpgsql_statements::declaration(decl).ok()?.0);
+            continue;
+        };
+        let named = name_of(&old);
+        let there = match old.strip_prefix('$') {
+            Some(number) => number.parse::<usize>().is_ok_and(|n| numbers.contains(&n)),
+            None => old.contains('.') || known.iter().any(|name| name.eq_ignore_ascii_case(&named)),
+        };
+        if !there {
+            return Some(("42704", format!("variable \"{}\" does not exist", if old.starts_with('$') { &old } else { &named })));
+        }
+        known.push(new);
+    }
+    None
+}
+
 /// The `#option` lines a body starts with: where they end, and what they say
 /// of a name that is a variable's and a column's.
 fn compile_options(body: &str) -> Result<(usize, Conflict), Refusal> {

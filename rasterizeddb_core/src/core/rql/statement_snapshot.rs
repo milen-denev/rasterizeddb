@@ -51,6 +51,8 @@ struct Reads {
     /// A target whose snapshot is settled under its table's write lock
     /// ([`defer_target`], [`settle_target`]).
     pending: Option<Pending>,
+    /// No statement's: each read takes its own ([`outside`]).
+    outside: bool,
 }
 
 /// What [`settle_target`] needs: the target (by its `max_writer`), the
@@ -68,11 +70,11 @@ tokio::task_local! {
     static READ: parking_lot::Mutex<Reads>;
     /// Present inside [`write_scope`]: only there is a write handed the
     /// snapshot its statement's reads took ([`target_visibility`]).
-    static WRITE: ();
+    static WRITE: bool;
 }
 
 fn fresh_reads() -> parking_lot::Mutex<Reads> {
-    parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None })
+    parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None, outside: false })
 }
 
 tokio::task_local! {
@@ -106,7 +108,7 @@ pub fn of_source<F: std::future::Future>(f: F) -> impl std::future::Future<Outpu
 pub fn under<F: std::future::Future>(snapshot: Option<Visibility>, f: F) -> impl std::future::Future<Output = F::Output> {
     match snapshot {
         Some(snapshot) => {
-            let reads = Reads { snapshots: smallvec::smallvec![snapshot], tables: None, pending: None };
+            let reads = Reads { snapshots: smallvec::smallvec![snapshot], tables: None, pending: None, outside: false };
             futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), f))
         }
         None => futures::future::Either::Right(f),
@@ -159,7 +161,7 @@ pub fn scope<F: std::future::Future>(f: F) -> impl std::future::Future<Output = 
 /// statement, and is never handed that statement's snapshot: scanned under
 /// it, its rows conflicted with every version committed since.
 pub fn write_scope<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    READ.scope(fresh_reads(), WRITE.scope((), f))
+    READ.scope(fresh_reads(), WRITE.scope(true, f))
 }
 
 /// Runs `f`, a read the engine makes for itself while it prepares a
@@ -174,9 +176,21 @@ pub fn apart<F: std::future::Future>(f: F) -> impl std::future::Future<Output = 
     READ.scope(fresh_reads(), f)
 }
 
+/// Runs `f`, the body of a `VOLATILE` function, as though no statement ran
+/// around it: each of its statements sees what the ones before it wrote. Called
+/// from another function's statement, it read under that one's snapshot, and
+/// an `UPDATE` of its own was not in the `SELECT` after it.
+pub fn outside<F: std::future::Future>(volatile: bool, f: F) -> impl std::future::Future<Output = F::Output> {
+    if !volatile || READ.try_with(|_| ()).is_err() {
+        return futures::future::Either::Right(f);
+    }
+    let reads = Reads { outside: true, ..Reads::default() };
+    futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), WRITE.scope(false, f)))
+}
+
 /// Whether the caller runs inside [`write_scope`].
 pub(crate) fn in_write_scope() -> bool {
-    WRITE.try_with(|_| ()).is_ok()
+    WRITE.try_with(|writes| *writes).unwrap_or(false)
 }
 
 /// The statement's snapshot for a table whose transactions `manager` keeps,
@@ -268,6 +282,9 @@ pub fn get_or_take_noting(
     let writes = in_write_scope();
     let kept = READ.try_with(|read| {
         let mut read = read.lock();
+        if read.outside {
+            return None;
+        }
         if writes {
             match (noting, read.tables.as_mut()) {
                 (Noting::Table(writer), Some(tables)) => {
@@ -279,18 +296,18 @@ pub fn get_or_take_noting(
                 _ => {}
             }
         }
-        read.snapshots.iter().find(|v| matches!(v, Visibility::AsOf { manager: m, .. } if Arc::ptr_eq(m, manager))).cloned()
+        Some(read.snapshots.iter().find(|v| matches!(v, Visibility::AsOf { manager: m, .. } if Arc::ptr_eq(m, manager))).cloned())
     });
-    match kept {
-        Ok(Some(visibility)) => visibility,
-        Ok(None) => {
+    match kept.ok().flatten() {
+        Some(Some(visibility)) => visibility,
+        Some(None) => {
             let visibility = take();
             if matches!(visibility, Visibility::AsOf { .. }) {
                 let _ = READ.try_with(|read| read.lock().snapshots.push(visibility.clone()));
             }
             visibility
         }
-        Err(_) => take(),
+        None => take(),
     }
 }
 
@@ -402,7 +419,7 @@ pub fn settle_target(target: &Arc<AtomicU64>, tx: crate::core::mvcc::TxId, fresh
 /// snapshot the statement already reads under (the native protocol's
 /// statement path, run inside pgwire's for a native block, asks).
 pub(crate) fn in_scope() -> bool {
-    READ.try_with(|_| ()).is_ok()
+    READ.try_with(|read| !read.lock().outside).unwrap_or(false)
 }
 
 /// Whether `sql` only reads, so its pieces may share one snapshot.
@@ -586,6 +603,42 @@ mod tests {
             let _ = get_or_take(&m, take(&m));
             apart(async { assert_eq!(mark(), 0, "handed the statement's snapshot") }).await;
             assert_eq!(mark(), 1);
+        })
+        .await;
+    }
+
+    /// A body's statements do not read under the snapshot of the one that
+    /// calls it; one of them has its own again.
+    #[tokio::test]
+    async fn a_body_is_read_outside_of_the_statement_that_calls_it() {
+        let m = Arc::new(TransactionManager::in_memory());
+        let take = |m: &Arc<TransactionManager>| {
+            let m = m.clone();
+            move || Visibility::for_snapshot(m.snapshot(crate::core::mvcc::transaction::FROZEN_TX), m)
+        };
+        write_scope(async {
+            let _ = get_or_take(&m, take(&m));
+            outside(true, async {
+                assert!(!in_scope() && !in_write_scope());
+                let mut taken = 0;
+                for _ in 0..2 {
+                    let _ = get_or_take(&m, || {
+                        taken += 1;
+                        take(&m)()
+                    });
+                }
+                assert_eq!((taken, mark()), (2, 0));
+                scope(async {
+                    assert!(in_scope() && !in_write_scope());
+                    let _ = get_or_take(&m, take(&m));
+                    let _ = get_or_take(&m, || panic!("the statement's snapshot was replaced"));
+                })
+                .await;
+            })
+            .await;
+            assert!(in_write_scope());
+            assert_eq!(mark(), 1);
+            outside(false, async { assert!(in_write_scope()) }).await;
         })
         .await;
     }

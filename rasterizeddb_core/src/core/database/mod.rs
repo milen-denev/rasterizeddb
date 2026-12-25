@@ -9703,6 +9703,10 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         );
     }
 
+    if let Some(message) = crate::core::rql::lexer_alter::misplaced_in_index(stmt) {
+        return error_response(&message);
+    }
+
     // A unique index is a constraint here, as on pgwire.
     let unique;
     let stmt = match crate::core::rql::lexer_alter::unique_index_as_constraint(stmt) {

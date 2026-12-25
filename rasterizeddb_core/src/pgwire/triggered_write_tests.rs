@@ -312,7 +312,8 @@ async fn stars_that_double_at_each_level_are_refused() {
     assert_eq!(cells(&db, &mut s, "SELECT x.*, x.* FROM stars x").await, ["1|2|1|2"]);
     let nested = format!("{}stars x{}", "SELECT x.*, x.* FROM (".repeat(12), ") x".repeat(12));
     let sql = format!("SELECT count(*) FROM ({}) x", nested.replacen("(stars x)", "stars", 1));
-    assert!(send(&db, &mut s, &sql).await.is_err());
+    let e = send(&db, &mut s, &sql).await.unwrap_err();
+    assert!(e.contains("target lists can have at most 1664 entries"), "{e}");
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM stars").await, "1");
 }
 

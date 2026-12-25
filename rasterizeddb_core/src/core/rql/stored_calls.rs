@@ -97,6 +97,12 @@ impl Known {
         Known { routines, loaded, resolved: Mutex::new(HashMap::new()) }
     }
 
+    /// Whether these are `loaded`, as they would be read now. One that looks
+    /// for the permanent relations first is spelled by those there are.
+    fn is_of(&self, loaded: &[Routine]) -> bool {
+        self.loaded == loaded && !loaded.iter().any(Routine::temporaries_last)
+    }
+
     /// `text` with every call of these functions put in; `None` when it
     /// calls none of them.
     fn resolve(&self, text: &str) -> Result<Option<StdArc<str>>, String> {
@@ -157,7 +163,7 @@ pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
     TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
     // Read again every other second: what was resolved stays when nothing
     // was replaced.
-    if KNOWN.get(&database.id).is_some_and(|known| known.loaded == loaded) {
+    if KNOWN.get(&database.id).is_some_and(|known| known.is_of(&loaded)) {
         return;
     }
     KNOWN.insert(database.id, StdArc::new(Known::of(database, loaded)));
@@ -168,7 +174,7 @@ pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
 pub(super) fn install_own(database: &Database, root: TxId, generation: u64, read_at: u64, loaded: Vec<Routine>) {
     TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
     let key = (database.id, root);
-    let same = OWN.get(&key).filter(|own| own.known.loaded == loaded).map(|own| own.known.clone());
+    let same = OWN.get(&key).filter(|own| own.known.is_of(&loaded)).map(|own| own.known.clone());
     let known = same.unwrap_or_else(|| StdArc::new(Known::of(database, loaded)));
     OWN.insert(key, Own { known, generation, read_at });
 }

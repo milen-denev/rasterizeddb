@@ -118,7 +118,7 @@ async fn on_conflict_meets_an_exclusion_by_its_name() {
         ("INSERT INTO oc VALUES (1, 1)", ""),
         ("INSERT INTO oc VALUES (1, 2), (2, 2) ON CONFLICT DO NOTHING", ""),
         ("INSERT INTO oc VALUES (1, 3), (3, 3) ON CONFLICT ON CONSTRAINT oc_a_excl DO NOTHING", ""),
-        ("INSERT INTO oc VALUES (1, 4) ON CONFLICT (a) DO NOTHING", "!42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification"),
+        ("INSERT INTO oc VALUES (1, 4) ON CONFLICT (a) DO NOTHING", "!42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification: no unique key of \"oc\" is exactly (a)"),
         ("INSERT INTO oc VALUES (1, 4) ON CONFLICT ON CONSTRAINT oc_a_excl DO UPDATE SET b = 9", "!42809 ON CONFLICT DO UPDATE not supported with exclusion constraints"),
         ("SELECT * FROM oc ORDER BY a", "1|1 / 2|2 / 3|3"),
         ("CREATE TABLE ref (a int REFERENCES oc (a))", "!42830 there is no unique constraint matching given keys for referenced table \"oc\""),
@@ -173,6 +173,13 @@ async fn added_beside_other_changes() {
         ("CREATE TABLE m2 (a int, EXCLUDE (a WITH =) INCLUDE (nope))", "!42703 column \"nope\" named in key does not exist"),
         ("ALTER TABLE m1 ADD EXCLUDE USING hash (a WITH =) INCLUDE (b)", "!0A000 access method \"hash\" does not support included columns"),
         ("ALTER TABLE m1 ADD EXCLUDE (a WITH =) NOT ENFORCED", "!0A000 EXCLUDE constraints cannot be marked NOT ENFORCED"),
+        ("ALTER TABLE m1 ADD CONSTRAINT u UNIQUE (a) NOT ENFORCED", "!0A000 UNIQUE constraints cannot be marked NOT ENFORCED"),
+        ("ALTER TABLE m1 ADD PRIMARY KEY (a) NOT VALID", "!0A000 PRIMARY KEY constraints cannot be marked NOT VALID"),
+        ("ALTER TABLE m1 ADD COLUMN zz int UNIQUE NOT ENFORCED", "!42601 misplaced NOT ENFORCED clause"),
+        // (Of a foreign key, which PostgreSQL takes and the engine does not.)
+        ("ALTER TABLE m1 ALTER CONSTRAINT nope NOT ENFORCED", "!0A000 NOT ENFORCED constraints are not supported"),
+        ("CREATE TABLE ne AS SELECT q.enforced FROM (SELECT false AS enforced) q WHERE NOT enforced", ""),
+        ("SELECT count(*) FROM ne", "1"),
         ("CREATE TABLE m2 (a int, EXCLUDE (a WITH =) NO INHERIT)", "!0A000 EXCLUDE constraints cannot be marked NO INHERIT"),
     ])
     .await;

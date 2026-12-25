@@ -5215,6 +5215,7 @@ impl<S: StorageIO> Table<S> {
     /// `name`. An error to be tried again where the second is of a
     /// transaction that has not ended.
     pub(crate) async fn key_held_twice(&self, name: &str, values: &[(String, Vec<u8>)], tx: TxId) -> Result<bool> {
+        self.data()?;
         let found = self.schema.unique_keys.iter().enumerate().find(|(_, k)| !k.is_deleted && k.name.eq_ignore_ascii_case(name));
         let Some((position, _)) = found else { return Ok(false) };
         let mut tuple: Vec<(&SchemaField, &[u8])> = Vec::with_capacity(values.len());
