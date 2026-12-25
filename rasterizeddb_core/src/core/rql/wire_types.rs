@@ -527,7 +527,7 @@ pub(crate) fn own_name(ty: usize) -> Option<String> {
     let of = oid(ty & !ARRAY);
     // The engine has the array of whole numbers `VALUES` or a `CASE` gives as
     // one of the widest.
-    let kept_as_another = matches!(of, CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR | REFCURSOR)
+    let kept_as_another = matches!(of, CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR | REFCURSOR | VOID)
         || shows_a_name(of)
         || (ty & ARRAY != 0 && matches!(of, INT2 | INT4 | INT8 | NUMERIC));
     (ty != UNKNOWN && kept_as_another).then(|| shown(ty)).flatten()
@@ -1002,6 +1002,16 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
         || (open(&[25]) && (has(b"pg_sleep") || has(b"pg_notify") || has(b"pg_advisory_") || database.functions.some_void()))
         || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"xid") || has(b"cid") || has(b"xmin") || has(b"pg_") || !views::names_no_view(database, sql)))
         || (open(&[20, 23]) && crate::pgwire::names_reg_types() && (has(b"reg") || super::type_modifier::has_reg_columns()))
+}
+
+/// The first of the `fields` `sql` puts out that is a `void`, which no
+/// relation has a column of.
+pub(crate) async fn first_void(database: &Arc<Database>, sql: &str, tx: Option<TxId>, fields: &[(String, DbType)]) -> Option<usize> {
+    let has = |word: &[u8]| contains_ignore_ascii_case(sql, word);
+    if !(has(b"pg_sleep") || has(b"pg_notify") || has(b"pg_advisory_") || database.functions.some_void()) {
+        return None;
+    }
+    told(database, sql, tx, fields).await?.iter().position(|ty| ty.is_some_and(|(oid, _)| oid == VOID))
 }
 
 /// The types of `fields`, what `sql` puts out, that are not the engine's own.

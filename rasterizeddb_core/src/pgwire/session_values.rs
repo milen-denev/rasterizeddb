@@ -47,6 +47,8 @@ pub(crate) struct Session<'a> {
     pub setting: &'a dyn Fn(&str) -> Option<String>,
     /// The session's cursors, asked for only by a statement on `pg_cursors`.
     pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
+    /// Its prepared statements, by one on `pg_prepared_statements`.
+    pub prepared: &'a dyn Fn() -> Vec<super::sql_prepare::Listed>,
     /// Whether the session's running statement is rewritten: only then may it
     /// be let read what its role may ([`slot_calls`]).
     #[cfg_attr(not(feature = "logical_replication"), allow(dead_code))]
@@ -107,6 +109,7 @@ pub(crate) fn names_any(sql: &str) -> bool {
         xact: 0,
         setting: &nothing,
         cursors: &no_cursors,
+        prepared: &|| Vec::new(),
         runs: false,
     };
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
@@ -130,6 +133,7 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         xact: 0,
         setting: &empty,
         cursors: &no_cursors,
+        prepared: &|| Vec::new(),
         runs: false,
     };
     rewrite(sql, &session).ok().flatten()
@@ -797,6 +801,7 @@ pub(crate) fn put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static st
         xact,
         setting: &setting,
         cursors: &no_cursors,
+        prepared: &|| Vec::new(),
         runs: false,
     };
     Some(rewrite(sql, &session).map(|text| text.unwrap_or_else(|| sql.to_string())))
@@ -993,6 +998,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_stat_",
             "pg_locks",
             "pg_cursors",
+            "pg_prepared_statements",
             "pg_control_system",
             "rdb_sessions",
             "sessions",
@@ -1058,8 +1064,12 @@ pub(super) fn listed_settings() -> Vec<&'static str> {
 /// current_schema()`, TypeORM's first statement).
 const SCALAR_RELATIONS: &[&str] = &[
     "current_schema", "current_database", "current_user", "session_user", "current_catalog", "version", "now",
-    "pg_backend_pid", "current_setting",
+    "pg_backend_pid", "current_setting", "txid_current", "txid_current_if_assigned", "pg_current_xact_id",
+    "pg_current_xact_id_if_assigned", "pg_is_in_recovery", "inet_client_addr", "inet_client_port",
 ];
+
+/// Those SQL writes without parentheses, there too.
+const SCALAR_NAMES: &[&str] = &["current_schema", "current_user", "current_role", "session_user", "current_catalog"];
 
 /// The relation named at `at`: where its name ends, and the name. A
 /// `pg_catalog` schema in front is left out, and either word may be quoted
@@ -1097,6 +1107,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         || contains_ignore_ascii_case(sql, b"pg_stat_")
         || contains_ignore_ascii_case(sql, b"pg_locks")
         || contains_ignore_ascii_case(sql, b"pg_cursors")
+        || contains_ignore_ascii_case(sql, b"pg_prepared_statements")
         || contains_ignore_ascii_case(sql, b"pg_control_system")
         || contains_ignore_ascii_case(sql, b"rdb_sessions")
         || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
@@ -1144,6 +1155,8 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         // the word it leaves behind it.
         let (j, word) = match quoted {
             true => (skip_quoted(bytes, i).unwrap_or(i + 1).max(i + 1), String::new()),
+            // (`x IS DISTINCT FROM current_user` names no relation.)
+            false if sql[i..j].eq_ignore_ascii_case("from") && previous.as_deref() == Some("distinct") => (j, String::new()),
             false => (j, sql[i..j].to_ascii_lowercase()),
         };
         let in_call = opens
@@ -1158,6 +1171,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         let name_start = i;
         let rest = &sql[name_end..];
         let call = rest.trim_start().starts_with('(');
+        let bare = !call && !quoted && SCALAR_NAMES.contains(&name.as_str());
         let derived = if let Some(derived) = (!call).then(|| statistics_relation(&name, session)).flatten() {
             Some(derived)
         } else if name == "pg_control_system" && call {
@@ -1201,8 +1215,10 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
                     rows.join(", ")
                 ))
             } else {
-                Some(format!("(SELECT {name}{args} AS \"{name}\")"))
+                Some(format!("(SELECT {name}{args} AS {})", scalar_column(&name, &sql[name_end..])))
             }
+        } else if bare {
+            Some(format!("(SELECT {name} AS {})", scalar_column(&name, rest)))
         } else {
             None
         };
@@ -1242,6 +1258,23 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         out = crate::core::rql::catalog_views::rewrite_reg_casts(&out);
     }
     Some(out)
+}
+
+/// The column of the function `name` read as a relation, `rest` being what
+/// follows it: the relation's alias, where it has one (`FROM now() n`).
+fn scalar_column(name: &str, rest: &str) -> String {
+    let item = format!("SELECT 1 FROM f() {rest}");
+    let alias = crate::core::rql::lock_set::function_references(&item).first().filter(|f| f.aliased).and_then(|f| {
+        let after = item[f.span.end..].trim_start();
+        let after = if crate::core::sql_scan::starts_with_keyword(after, "AS") { after[2..].trim_start() } else { after };
+        let end = if after.starts_with('"') {
+            skip_quoted(after.as_bytes(), 0)?
+        } else {
+            after.bytes().take_while(|b| is_identifier_byte(*b)).count()
+        };
+        after.get(..end).filter(|alias| !alias.is_empty()).map(str::to_string)
+    });
+    alias.unwrap_or_else(|| format!("\"{name}\""))
 }
 
 /// Whether `sql` is `SHOW SESSIONS` (any case, any spacing, a `;` after).
@@ -1374,6 +1407,9 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
 /// - `pg_cursors`: the session's own cursors.
+/// - `pg_prepared_statements`: its prepared statements. The types are texts,
+///   an array of `regtype` being none a relation has here; the protocol's
+///   runs are not counted.
 /// - `pg_locks`: the locks held and waited for, with PostgreSQL's columns.
 ///   Advisory ones (`advisory::listed`): `classid` and `objid` are the key's
 ///   high and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair.
@@ -1384,6 +1420,38 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 fn statistics_relation(name: &str, session: &Session) -> Option<String> {
     Some(match name {
         "rdb_sessions" => sessions_relation(session),
+        "pg_prepared_statements" => {
+            let columns = [
+                ("name", "text"), ("statement", "text"), ("prepare_time", "timestamptz"), ("parameter_types", "text[]"),
+                ("result_types", "text[]"), ("from_sql", "boolean"), ("generic_plans", "bigint"), ("custom_plans", "bigint"),
+            ];
+            let array = |types: &[String]| {
+                let types: Vec<String> = types
+                    .iter()
+                    .map(|ty| match ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'[' | b']')) {
+                        true => ty.clone(),
+                        false => format!("\"{}\"", ty.replace('\\', "\\\\").replace('"', "\\\"")),
+                    })
+                    .collect();
+                literal(&format!("{{{}}}", types.join(",")))
+            };
+            let rows = (session.prepared)()
+                .into_iter()
+                .map(|p| {
+                    vec![
+                        literal(&p.name),
+                        literal(&p.statement),
+                        timestamp_sql(p.made),
+                        array(&p.parameters),
+                        p.results.as_deref().map_or_else(|| "NULL".to_string(), array),
+                        p.from_sql.to_string(),
+                        p.plans.0.to_string(),
+                        p.plans.1.to_string(),
+                    ]
+                })
+                .collect();
+            typed_relation(&columns, rows)
+        }
         "pg_cursors" => {
             let columns = [
                 ("name", "text"), ("statement", "text"), ("is_holdable", "boolean"), ("is_binary", "boolean"),
@@ -2104,6 +2172,7 @@ mod tests {
                 xact: 7,
                 setting: &|_| None,
                 cursors: &|| Vec::new(),
+                prepared: &|| Vec::new(),
                 runs: false,
             };
             session.sees()(of)
@@ -2139,6 +2208,7 @@ mod tests {
             xact: 7,
             setting: &|_| None,
             cursors: &|| Vec::new(),
+                prepared: &|| Vec::new(),
             runs: false,
         };
         let asked = |args: &str| privilege_answer("has_table_privilege", args, &session);
@@ -2176,6 +2246,7 @@ mod tests {
                 xact: 7,
                 setting: &setting,
                 cursors: &|| Vec::new(),
+                prepared: &|| Vec::new(),
                 runs: false,
             },
         )

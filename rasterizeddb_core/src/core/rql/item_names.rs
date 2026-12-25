@@ -72,11 +72,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         let nested = up != usize::MAX;
         if nested {
             // A derived table's or a `WITH` query's own list.
-            let named = up + 1 == i
-                && up > 0
-                && (text.t[up - 1].kind == Kind::Comma
-                    || ["FROM", "JOIN", "LATERAL", "USING", "AS", "MATERIALIZED"].iter().any(|w| text.is(up - 1, w)));
-            if !named {
+            if !lists_a_relation(&text, i) {
                 continue;
             }
         } else if !std::mem::take(&mut first) {
@@ -85,8 +81,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         }
         let hi = if nested { text.t[up].mate } else { text.t.len() };
         let from = after_quantifier(&text, i + 1);
-        let ends = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO"];
-        let mut to = text.find(from, hi, &ends).unwrap_or(hi);
+        let mut to = text.find(from, hi, LIST_ENDS).unwrap_or(hi);
         while to > from && text.text(to - 1) == ";" {
             to -= 1;
         }
@@ -127,6 +122,63 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         }
     }
     if edits.is_empty() { None } else { Some(with_edits(sql, edits)) }
+}
+
+/// A query that reads a derived table's unnamed column, `s."?column?"`, with
+/// that column named as the engine stores such a name
+/// (`sql_scan::stored_identifier`), and read by it: a condition cuts a name at
+/// its `?`. It is shown as it was written. `None` for any other statement.
+pub(crate) fn read_as_stored(sql: &str) -> Option<String> {
+    if !sql.contains(UNNAMED) || crate::core::statement_clock::front_end() || starts_with_keyword(sql.trim_start(), "CREATE") {
+        return None;
+    }
+    let text = Text::new(sql)?;
+    if !reads_unnamed(&text) {
+        return None;
+    }
+    const STORED: &str = "\"_0x3f_column_0x3f_\"";
+    let mut edits = Vec::new();
+    for i in 1..text.t.len() {
+        let up = text.t[i].up;
+        if !text.is(i, "SELECT") || up == usize::MAX || !lists_a_relation(&text, i) {
+            continue;
+        }
+        let from = after_quantifier(&text, i + 1);
+        let to = text.find(from, text.t[up].mate, LIST_ENDS).unwrap_or(text.t[up].mate);
+        for (l, h) in text.split(from, to) {
+            let star = h > l && text.t[h - 1].kind == Kind::Star;
+            if h > l && !star && crate::core::rql::cte::item_label(text.span(l, h)).is_none() {
+                let at = text.t[h - 1].end;
+                edits.push((at, at, format!(" AS {STORED}")));
+            }
+        }
+    }
+    // (Else it is a stored view's column, which has the name itself. The columns
+    // of a `VALUES` have others, which the read is told of.)
+    if edits.is_empty() && !(1..text.t.len()).any(|i| text.is(i, "VALUES") && lists_a_relation(&text, i)) {
+        return None;
+    }
+    for i in (0..text.t.len()).filter(|&i| text.text(i) == UNNAMED) {
+        edits.push((text.t[i].start, text.t[i].end, STORED.to_string()));
+    }
+    Some(with_edits(sql, edits))
+}
+
+/// The name of a column that has none.
+const UNNAMED: &str = "\"?column?\"";
+
+const LIST_ENDS: &[&str] = &[
+    "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO",
+];
+
+/// Whether the `SELECT` at `i` is that of a derived table or a `WITH` query.
+fn lists_a_relation(text: &Text<'_>, i: usize) -> bool {
+    let up = text.t[i].up;
+    up != usize::MAX
+        && up + 1 == i
+        && up > 0
+        && (text.t[up - 1].kind == Kind::Comma
+            || ["FROM", "JOIN", "LATERAL", "USING", "AS", "MATERIALIZED"].iter().any(|w| text.is(up - 1, w)))
 }
 
 /// Whether the item in `l..h` is a subquery and nothing more.

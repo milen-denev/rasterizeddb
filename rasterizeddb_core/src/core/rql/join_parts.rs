@@ -93,7 +93,7 @@ async fn rows_in(table: &Table<DbStorageProvider>) -> u64 {
 }
 
 /// How many rows a relation has.
-async fn rows_about(database: &rclite::Arc<Database>, table: &str) -> u64 {
+pub(super) async fn rows_about(database: &rclite::Arc<Database>, table: &str) -> u64 {
     match database.relation(table) {
         Some(Relation::Plain(t)) => rows_in(&t).await,
         // Of the partitions open now, as if the others were like them: a

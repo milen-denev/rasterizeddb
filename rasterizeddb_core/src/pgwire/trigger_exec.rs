@@ -404,8 +404,9 @@ pub(super) fn wire_onward<'a>(
     // Nobody keeps the reply: what is read of it is charged to no one.
     let was_held = state.reply_held.take();
     let before = super::told_keys::body_begins(state, sql, client_text);
-    let ran =
-        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    let zone = state.zone;
+    let run = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false)));
+    let ran = super::function_settings::in_zone(zone, run).await;
     super::told_keys::body_ends(state, before);
     state.reply_held = was_held;
     state.native_capture = was_capturing;
@@ -2750,6 +2751,8 @@ async fn run_function_body(
         .await?;
     let void = routine.return_type.eq_ignore_ascii_case("void");
     match ran {
+        // (A `void` has one value in PostgreSQL, which is no NULL.)
+        Ok(Some(Returned::Value(_) | Returned::Nothing) | None) if void && ctx.returned.is_none() => Ok(Ok(Some(String::new()))),
         Ok(Some(Returned::Value(v))) => Ok(Ok(if void { None } else { v })),
         Ok(Some(Returned::Leave { exit, .. })) => Ok(Err(plpgsql_statements::outside_a_loop(exit))),
         Ok(_) if !outputs.is_empty() && ctx.returned.is_some() => {
@@ -2914,7 +2917,11 @@ pub(super) async fn run_plpgsql_calls(
                 before.len().checked_sub("pg_typeof".len()).and_then(|at| before.get(at..)).is_some_and(|w| w.eq_ignore_ascii_case("pg_typeof"))
             })
             && stmt[call.span.end..].trim_start().starts_with(')');
-        let replacement = match crate::core::rql::functions::object_identifier(&call.routine, &call.routine.return_type) {
+        let void = call.routine.return_type.eq_ignore_ascii_case("void").then(|| "void".to_string());
+        let named = void.or_else(|| {
+            crate::core::rql::functions::object_identifier(&call.routine, &call.routine.return_type).map(|ty| ty.to_string())
+        });
+        let replacement = match named {
             Some(ty) if asked => replacement.map(|value| format!("{value}, '{}{ty}'", crate::core::rql::output_types::NAMED)),
             _ => replacement,
         };
@@ -2937,7 +2944,7 @@ pub(super) struct RanValues {
 /// The text in a call's place once it returned `value`.
 fn standing_for(call: &crate::core::rql::functions::RunCall, value: &Option<String>) -> Result<String, (&'static str, String)> {
     let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
-        "CAST(NULL AS text)".to_string()
+        format!("CAST({} AS text)", literal(value, None))
     } else {
         crate::core::rql::functions::returned_as(&call.routine, &literal(value, None), &call.routine.return_type)?
     };

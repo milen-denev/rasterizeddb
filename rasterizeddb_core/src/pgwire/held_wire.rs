@@ -44,6 +44,8 @@ pub(crate) struct HeldWire {
     left: usize,
     /// How many values the first row has.
     width: Option<usize>,
+    /// The `RowDescription` of a query's rows.
+    description: Vec<u8>,
     /// Bytes of the blocks there was no file for.
     in_memory: u64,
     room: crate::core::large_memory::Growth,
@@ -83,6 +85,7 @@ impl HeldWire {
             at: 0,
             left: 0,
             width: None,
+            description: Vec::new(),
             in_memory: 0,
             room: Default::default(),
             keeps_all: false,
@@ -118,6 +121,8 @@ impl HeldWire {
                     at += message.len();
                     if kept.is_ok() && message[0] == b'D' {
                         kept = held.push(message);
+                    } else if message[0] == b'T' && held.description.is_empty() {
+                        held.description = message.to_vec();
                     }
                 }
                 read.drain(..at);
@@ -184,6 +189,18 @@ impl HeldWire {
     /// How many values the first row has; `None` where there was no row.
     pub(super) fn width(&self) -> Option<usize> {
         self.width
+    }
+
+    /// The names of a query's columns, and their types' OIDs.
+    pub(super) fn columns(&self) -> (Vec<String>, Vec<u32>) {
+        let read = super::trigger_exec::decode(&self.description);
+        (read.names, read.types)
+    }
+
+    /// The values of the next row; `None` after the last.
+    pub(super) fn next_row(&mut self) -> Result<Option<Vec<Option<String>>>, String> {
+        let text = |value: Option<&[u8]>| value.map(|v| String::from_utf8_lossy(v).into_owned());
+        Ok(self.next()?.map(|row| super::copy::data_row_fields(row).into_iter().map(text).collect()))
     }
 
     /// The next message; `None` after the last there is now.

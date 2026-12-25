@@ -1603,7 +1603,9 @@ fn names_given_in(query: &str) -> Vec<String> {
     let toks = tokens_spanned(query).0;
     // (`WHERE t.id` has a word before it too, and a dot behind.)
     for i in 1..toks.len() {
-        let follows = matches!(&toks[i - 1], Tok::Word { .. } | Tok::Punct(')'));
+        // (`FROM t x` leaves `t` to the query around it.)
+        let begins = ["FROM", "JOIN", "ONLY", "LATERAL"].iter().any(|w| is_kw(&toks[i - 1], w));
+        let follows = !begins && matches!(&toks[i - 1], Tok::Word { .. } | Tok::Punct(')'));
         let qualifies = toks.get(i + 1) == Some(&Tok::Punct('.'));
         if follows && !qualifies && !is_kw(&toks[i], "AS") && skip_alias(&toks, i) > i {
             if let Tok::Word { text, .. } = &toks[i] {

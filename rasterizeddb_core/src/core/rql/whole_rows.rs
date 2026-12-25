@@ -413,6 +413,9 @@ pub(super) struct Reader<'a> {
     target: std::cell::Cell<bool>,
     /// How deep the query being named is.
     depth: std::cell::Cell<u32>,
+    /// By where a pair of parentheses begins, how far it was read for its
+    /// clauses, and the last there ([`Reader::clause_of`]).
+    clauses: std::cell::RefCell<std::collections::HashMap<usize, (usize, Option<usize>)>>,
     /// Whether the text asks a field of something: `(…).a`.
     fields: bool,
     /// The queries named so far, by their bounds: each is asked for wherever
@@ -438,6 +441,7 @@ impl<'a> Reader<'a> {
             stored: Default::default(),
             target: Default::default(),
             depth: Default::default(),
+            clauses: Default::default(),
             known: Default::default(),
         }
     }
@@ -1601,8 +1605,14 @@ impl<'a> Reader<'a> {
 
     /// The word that opens the clause token `at` is in, at its depth.
     fn clause_of(&self, at: usize) -> Option<usize> {
-        let mut clause = None;
-        let mut i = self.levels(at)[0].0;
+        // On from where the last one asked for here was: each row of a long
+        // `VALUES` looked at all of those before it.
+        let from = match self.t[at].up {
+            NONE => 0,
+            up => up + 1,
+        };
+        let mut read = self.clauses.borrow_mut();
+        let (mut i, mut clause) = read.get(&from).copied().filter(|(upto, _)| *upto <= at).unwrap_or((from, None));
         while i < at {
             if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"])
                 // `IS DISTINCT FROM`.
@@ -1612,6 +1622,7 @@ impl<'a> Reader<'a> {
             }
             i = self.next(i);
         }
+        read.insert(from, (i, clause));
         clause
     }
 

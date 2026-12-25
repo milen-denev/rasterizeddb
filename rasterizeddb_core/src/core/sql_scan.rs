@@ -1087,7 +1087,9 @@ fn three_part_name(bytes: &[u8]) -> bool {
 /// `table_functions`', a `CREATE FUNCTION`'s own its body's, and the
 /// session's values `session_values`'; none of those is touched. One whose
 /// arguments read a column of an item before it (`FROM t, lower(t.a) x`) is
-/// the `LATERAL` subquery it means; an unqualified column is left as it is.
+/// the `LATERAL` subquery it means. `CAST(1 AS int)`, `EXTRACT(…)` and
+/// `current_date`, which have no parentheses or words between them, are such
+/// functions too.
 fn scalar_functions_as_relations(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     // A name right after FROM or JOIN and right before a parenthesis.
@@ -1097,7 +1099,9 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         let before = head[..name_at].trim_end().as_bytes();
         name_at < head.len()
             && before.len() >= 4
-            && [&b"FROM"[..], b"JOIN"].iter().any(|w| before[before.len() - 4..].eq_ignore_ascii_case(w))
+            && [&b"FROM"[..], b"JOIN", b"LATERAL"]
+                .iter()
+                .any(|w| before.len() >= w.len() && before[before.len() - w.len()..].eq_ignore_ascii_case(w))
     };
     // Or right after a comma, past the first FROM.
     let listed = |from: usize| {
@@ -1108,18 +1112,34 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         };
         memchr::memchr_iter(b'(', &bytes[from..]).any(|at| after_comma(from + at))
     };
-    if !memchr::memchr_iter(b'(', bytes).any(called)
+    let values = contains_ignore_ascii_case(sql, b"current_")
+        || contains_ignore_ascii_case(sql, b"localtime")
+        || contains_ignore_ascii_case(sql, b"session_user");
+    if !values
+        && !memchr::memchr_iter(b'(', bytes).any(called)
         && !memchr::memchr2_iter(b'f', b'F', bytes)
             .find(|&at| bytes.get(at..at + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"FROM")))
             .is_some_and(listed)
     {
         return None;
     }
-    const NOT_HERE: &[&str] = &["now", "version", "pg_sleep", "pg_sleep_for", "pg_sleep_until"];
+    const NOT_HERE: &[&str] = &["now", "version"];
+    const SPELLED: &[&str] = &["cast", "extract", "gen_random_uuid", "uuidv4", "uuidv7"];
+    const VALUES: &[&str] = &[
+        "current_date", "current_time", "current_timestamp", "current_user", "current_role", "current_catalog", "current_schema",
+        "session_user", "localtime", "localtimestamp",
+    ];
     // Drawn from once, as the one row is.
     const OF_A_SEQUENCE: &[&str] = &["nextval", "currval", "setval", "lastval"];
     let mut edits = Vec::new();
-    for f in crate::core::rql::lock_set::function_references(sql) {
+    let mut found = crate::core::rql::lock_set::function_references(sql);
+    if values {
+        // (Quoted, it is a relation's name.)
+        found.extend(crate::core::rql::lock_set::relation_references(sql).into_iter().filter(|r| {
+            !r.is_written() && VALUES.iter().any(|v| sql[r.span.clone()].eq_ignore_ascii_case(v))
+        }));
+    }
+    for f in found {
         let call = &sql[f.span.clone()];
         let lower = f.name.to_ascii_lowercase();
         if !call.get(..f.name.len()).is_some_and(|w| w.eq_ignore_ascii_case(&f.name))
@@ -1136,15 +1156,15 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
             if !arguments.is_empty() && !split_top_level(arguments, b',').into_iter().all(constant) {
                 continue;
             }
-        } else if !crate::core::rql::expr::is_function(&lower) {
+        } else if !crate::core::rql::expr::is_function(&lower) && !SPELLED.contains(&lower.as_str()) && !VALUES.contains(&lower.as_str()) {
             continue;
         } else if !constant(call) {
+            // (`LATERAL lower(t.a) x` says it already.)
             let before = sql[..f.span.start].trim_end();
-            let after_another = before.ends_with(',') || before.len() >= 4 && before.as_bytes()[before.len() - 4..].eq_ignore_ascii_case(b"JOIN");
-            if !after_another || !reads_a_qualified_column(call) {
-                continue;
+            let last = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+            if (before.ends_with(',') || last.eq_ignore_ascii_case("JOIN")) && names_a_column(call) {
+                lateral = "LATERAL ";
             }
-            lateral = "LATERAL ";
         }
         let tail = &sql[f.span.end..];
         let mut after = tail.trim_start();
@@ -1160,7 +1180,10 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         let mut numbered = if ordinality { ", 1::bigint AS ordinality".to_string() } else { String::new() };
         if !aliased {
             let (end, space) = if ordinality { (sql.len() - after.len(), " ") } else { (f.span.end, "") };
-            edits.push((f.span.start, end, format!("{lateral}(SELECT {call} AS {lower}{numbered}) {lower}{space}")));
+            // `CAST(1 AS int)` is called `int4`, `TRIM(x)` `btrim`.
+            let own = crate::core::rql::distinct_on::figure_name(call);
+            let name = if own == lower && !VALUES.contains(&lower.as_str()) { own } else { crate::core::rql::views::quote_ident(&own) };
+            edits.push((f.span.start, end, format!("{lateral}(SELECT {call} AS {name}{numbered}) {name}{space}")));
             continue;
         }
         // `[AS] alias [(column)]`.
@@ -1198,22 +1221,25 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
     if edits.is_empty() { None } else { with_edits(sql, edits) }
 }
 
-/// Whether `text` has a name with a qualifier before it, `t.a`.
-fn reads_a_qualified_column(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'"' && let Some(end) = skip_quoted(bytes, i) {
-            i = end.max(i + 1);
-            continue;
+/// Whether `text` has a word that may be a column: one that is no call, no
+/// type and none of the language's own.
+fn names_a_column(text: &str) -> bool {
+    use crate::core::rql::lock_set::{tokens_spanned, Tok};
+    let (toks, _) = tokens_spanned(text);
+    (0..toks.len()).any(|i| {
+        let after = |what: char| toks.get(i + 1) == Some(&Tok::Punct(what));
+        let follows = |what: char| i > 0 && toks[i - 1] == Tok::Punct(what);
+        match &toks[i] {
+            Tok::Word { quoted: true, .. } => !after('('),
+            Tok::Word { text, .. } => {
+                !after('(')
+                    && !follows(':')
+                    && !(i > 0 && matches!(&toks[i - 1], Tok::Word { text, quoted: false } if text.eq_ignore_ascii_case("AS")))
+                    && !["AS", "FROM", "NULL", "TRUE", "FALSE", "AND", "OR", "NOT", "IS", "IN"].iter().any(|w| text.eq_ignore_ascii_case(w))
+            }
+            _ => false,
         }
-        let name = |b: Option<&u8>| b.is_some_and(|&b| b == b'"' || is_identifier_byte(b) && !b.is_ascii_digit());
-        if bytes[i] == b'.' && i > 0 && (bytes[i - 1] == b'"' || is_identifier_byte(bytes[i - 1])) && name(bytes.get(i + 1)) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    })
 }
 
 /// `SELECT row_to_json(t) FROM (SELECT a, b FROM …) t`: the row of a derived
@@ -2302,7 +2328,12 @@ fn outer_named_windows(sql: &str, most: usize) -> Result<Option<String>, String>
         if name.is_empty() || !rest.starts_with('(') || matching_close(rest, 0) != Some(rest.len() - 1) {
             return Ok(None);
         }
-        let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows, most.saturating_sub(held))?;
+        let own = rest[1..rest.len() - 1].trim();
+        // (After a call: a column may be named `over`.)
+        if find_keyword(own, "OVER", 0).is_some_and(|over| own[..over].trim_end().ends_with(')')) {
+            return Err("42P20: window functions are not allowed in window definitions".to_string());
+        }
+        let spec = expand_window_spec(own, &windows, most.saturating_sub(held))?;
         held += spec.len();
         if windows.contains_key(&name) {
             return Err(format!("42P20: window \"{name}\" is already defined"));
@@ -5651,6 +5682,26 @@ pub fn in_own_parentheses(text: &str) -> String {
     if !inner.is_empty() && at >= inner.len() || call { inner.to_string() } else { format!("({inner})") }
 }
 
+/// Whether the parenthesis at `open` holds the arguments of a call: a name is
+/// before it, and no word of the language that a query follows.
+fn is_a_calls(sql: &str, open: usize) -> bool {
+    const WORDS: &[&str] = &[
+        "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "EXCEPT", "EXISTS", "FROM", "HAVING", "ILIKE",
+        "IN", "INTERSECT", "IS", "JOIN", "LATERAL", "LIKE", "LIMIT", "MATERIALIZED", "NOT", "OFFSET", "ON", "OR", "RETURNING", "SELECT",
+        "SOME", "SYMMETRIC", "THEN", "UNION", "USING", "VALUES", "WHEN", "WHERE",
+    ];
+    let before = sql[..open].trim_end();
+    if before.ends_with('"') {
+        return true;
+    }
+    let start = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |at| at + 1);
+    // (`INSERT INTO s.t ((SELECT …))`.)
+    let named = before.bytes().rposition(|b| !is_identifier_byte(b) && b != b'.').map_or(0, |at| at + 1);
+    let head = before[..named].trim_end();
+    let target = head.len() >= 4 && head.as_bytes()[head.len() - 4..].eq_ignore_ascii_case(b"INTO");
+    start < before.len() && !target && !WORDS.iter().any(|word| before[start..].eq_ignore_ascii_case(word))
+}
+
 /// The words that begin a clause after the parentheses around a query.
 const OUTER_CLAUSES: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
 
@@ -5704,6 +5755,13 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
             i += 1;
             continue;
         };
+        // `sum((SELECT … UNION …))`: a pair is the call's, the other the
+        // subquery's.
+        let inside = text[i + 1..close].trim();
+        if inside.starts_with('(') && matching_close(inside, 0) == Some(inside.len() - 1) && is_a_calls(text, i) {
+            i += 1;
+            continue;
+        }
         if let Cow::Owned(plain) = plain_branch_parentheses(&text[i + 1..close]) {
             if starts_with_keyword(plain.trim_start(), "SELECT") {
                 crate::core::cancel::text_read(text.len());
@@ -11597,6 +11655,10 @@ mod branch_parentheses_tests {
         assert_eq!(nested("SELECT a FROM t WHERE a IN ((SELECT 1) UNION (SELECT 2))"), "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)");
         assert_eq!(nested("SELECT EXISTS ((SELECT 1) EXCEPT (SELECT 1))"), "SELECT EXISTS (SELECT 1 EXCEPT SELECT 1)");
         assert_eq!(nested("SELECT ((SELECT 1) UNION (SELECT 1)) AS one"), "SELECT (SELECT 1 UNION SELECT 1) AS one");
+        // The parentheses of a call are its own.
+        assert_eq!(nested("SELECT sum((SELECT 1 UNION SELECT 1)) FROM t"), "SELECT sum((SELECT 1 UNION SELECT 1)) FROM t");
+        assert_eq!(nested("SELECT sum(((SELECT 1) UNION (SELECT 1))) FROM t"), "SELECT sum((SELECT 1 UNION SELECT 1)) FROM t");
+        assert_eq!(nested("SELECT 1 IN ((SELECT 1 UNION SELECT 1))"), "SELECT 1 IN (SELECT 1 UNION SELECT 1)");
         assert_eq!(nested("SELECT a FROM t WHERE a IN (SELECT 1 UNION (SELECT b FROM u))"), "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT b FROM u)");
         // A group inside a group.
         assert_eq!(

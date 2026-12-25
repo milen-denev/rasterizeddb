@@ -1068,7 +1068,6 @@ pub(crate) fn arguments_query(
     call: &std::ops::Range<usize>,
     arguments: &[String],
     columns: &[String],
-    most: usize,
 ) -> Option<(String, bool)> {
     let t = Text::new(sql)?;
     let at = t.t.iter().position(|token| token.start == call.start)?;
@@ -1219,7 +1218,7 @@ pub(crate) fn arguments_query(
         false => format!(" WHERE ({})", terms.join(") AND (")),
     };
     let list: Vec<String> = arguments.iter().enumerate().map(|(n, a)| format!("{a} AS __rdb_a{}", n + 1)).collect();
-    let query = format!("{with}SELECT DISTINCT {} FROM {}{filter} LIMIT {most}", list.join(", "), read);
+    let query = format!("{with}SELECT DISTINCT {} FROM {}{filter}", list.join(", "), read);
     Some((query, levels.len() == 1))
 }
 
@@ -1429,58 +1428,58 @@ mod tests {
     #[test]
     fn the_arguments_of_a_call_are_read_from_the_items_before_it() {
         for (sql, want) in [
-            ("SELECT * FROM st, f(st.n) x WHERE st.id = 1 AND x.a > 2", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 1) LIMIT 9")),
+            ("SELECT * FROM st, f(st.n) x WHERE st.id = 1 AND x.a > 2", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 1)")),
             (
                 "SELECT * FROM st LEFT JOIN LATERAL f(st.n) AS x(p, q) ON p = 1 WHERE q = 1 AND id BETWEEN 1 AND 2",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (id BETWEEN 1 AND 2) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (id BETWEEN 1 AND 2)"),
             ),
             (
                 "WITH w AS (SELECT 1 AS n) SELECT * FROM w JOIN st ON st.id = n CROSS JOIN f(st.n) WHERE st.id = 1 OR w.n = 2 ORDER BY 1",
-                Some("WITH w AS (SELECT 1 AS n) SELECT DISTINCT st.n AS __rdb_a1 FROM w JOIN st ON st.id = n WHERE (st.id = 1 OR w.n = 2) LIMIT 9"),
+                Some("WITH w AS (SELECT 1 AS n) SELECT DISTINCT st.n AS __rdb_a1 FROM w JOIN st ON st.id = n WHERE (st.id = 1 OR w.n = 2)"),
             ),
             (
                 "SELECT * FROM st, f(st.n) x, su WHERE su.id = st.id AND v = 'x' AND st.id = 3",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 3) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id = 3)"),
             ),
-            ("SELECT (SELECT max(a) FROM f(st.n) x) FROM st", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9")),
+            ("SELECT (SELECT max(a) FROM f(st.n) x) FROM st", Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st")),
             (
                 "SELECT id FROM st, su WHERE su.id = st.id AND EXISTS (SELECT 1 FROM f(st.n) x WHERE x.a > su.id)",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, su WHERE (su.id = st.id) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st, su WHERE (su.id = st.id)"),
             ),
             (
                 "SELECT * FROM st, LATERAL (SELECT max(a) FROM sv, f(st.n) x WHERE sv.id = st.id) l WHERE st.id = 1",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st"),
             ),
             // A table that goes by its alias is not the one around it.
             (
                 "SELECT (SELECT count(*) FROM st q, f(st.n) x WHERE q.id = st.id) FROM st",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st"),
             ),
             (
                 "SELECT (SELECT count(*) FROM g(st.id) AS y, f(st.n) x) FROM st",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st"),
             ),
             (
                 "SELECT (SELECT count(*) FROM (SELECT st.id AS a) y, f(st.n) x WHERE y.a = 1 AND st.id = 2) FROM st WHERE st.id > 0",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id > 0) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st WHERE (st.id > 0)"),
             ),
             (
                 "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM su q WHERE q.id = st.id AND q.id > 2) FROM st",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM st"),
             ),
             (
                 "SELECT (SELECT (SELECT count(*) FROM f(st.n) x) FROM st WHERE st.id > 2) FROM su",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM su, st WHERE (st.id > 2) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM su, st WHERE (st.id > 2)"),
             ),
             (
                 "SELECT (SELECT count(*) FROM (sv JOIN st ON st.id = sv.id), f(st.n) x WHERE sv.id > 1) FROM su",
-                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM (sv JOIN st ON st.id = sv.id) WHERE (sv.id > 1) LIMIT 9"),
+                Some("SELECT DISTINCT st.n AS __rdb_a1 FROM (sv JOIN st ON st.id = sv.id) WHERE (sv.id > 1)"),
             ),
             ("SELECT * FROM st JOIN su ON su.id IN (SELECT a FROM f(st.n) x)", None),
             ("SELECT * FROM su RIGHT JOIN f(st.n) x ON true", None),
         ] {
             let start = sql.find("f(st.n)").unwrap();
-            let found = arguments_query(sql, &(start..start + 7), &["st.n".to_string()], &["a".to_string()], 9);
+            let found = arguments_query(sql, &(start..start + 7), &["st.n".to_string()], &["a".to_string()]);
             assert_eq!(found.as_ref().map(|(text, _)| text.as_str()), want, "{sql}");
         }
     }
@@ -1493,32 +1492,32 @@ mod tests {
             (
                 "SELECT (SELECT count(*) FROM st q, f(q.n) x WHERE q.id = st.id) FROM st",
                 "CAST((q.n) AS text)",
-                "SELECT DISTINCT CAST((q.n) AS text) AS __rdb_a1 FROM st, st q WHERE (q.id = st.id) LIMIT 9",
+                "SELECT DISTINCT CAST((q.n) AS text) AS __rdb_a1 FROM st, st q WHERE (q.id = st.id)",
             ),
             (
                 "SELECT (SELECT count(*) FROM (SELECT st.id AS a) y, f(y.a) x) FROM st",
                 "y.a",
-                "SELECT DISTINCT y.a AS __rdb_a1 FROM st, LATERAL (SELECT st.id AS a) y LIMIT 9",
+                "SELECT DISTINCT y.a AS __rdb_a1 FROM st, LATERAL (SELECT st.id AS a) y",
             ),
             (
                 "SELECT (SELECT count(*) FROM (su JOIN (SELECT st.id AS a) y ON su.id IN (SELECT 1)), g(y.a, 2) z, f(y.a) x) FROM st",
                 "y.a + st.n",
-                "SELECT DISTINCT y.a + st.n AS __rdb_a1 FROM st, (su JOIN LATERAL (SELECT st.id AS a) y ON su.id IN (SELECT 1)), g(y.a, 2) z LIMIT 9",
+                "SELECT DISTINCT y.a + st.n AS __rdb_a1 FROM st, (su JOIN LATERAL (SELECT st.id AS a) y ON su.id IN (SELECT 1)), g(y.a, 2) z",
             ),
             (
                 "SELECT (SELECT count(*) FROM (SELECT id FROM su) y, f(y.id) x WHERE y.id = st.id) FROM st",
                 "y.id",
-                "SELECT DISTINCT y.id AS __rdb_a1 FROM st, (SELECT id FROM su) y WHERE (y.id = st.id) LIMIT 9",
+                "SELECT DISTINCT y.id AS __rdb_a1 FROM st, (SELECT id FROM su) y WHERE (y.id = st.id)",
             ),
             (
                 "SELECT (SELECT count(*) FROM su q, f(q.n) x WHERE q.id = st.id AND st.id < 3 AND q.id > 1) FROM st",
                 "q.n + st.n",
-                "SELECT DISTINCT q.n + st.n AS __rdb_a1 FROM st, su q WHERE (q.id = st.id) AND (q.id > 1) LIMIT 9",
+                "SELECT DISTINCT q.n + st.n AS __rdb_a1 FROM st, su q WHERE (q.id = st.id) AND (q.id > 1)",
             ),
         ] {
             let start = sql.find("f(").unwrap();
             let end = start + sql[start..].find(')').unwrap() + 1;
-            let found = arguments_query(sql, &(start..end), &[argument.to_string()], &["a".to_string()], 9);
+            let found = arguments_query(sql, &(start..end), &[argument.to_string()], &["a".to_string()]);
             assert_eq!(found.as_ref().map(|(text, _)| text.as_str()), Some(want), "{sql}");
         }
     }

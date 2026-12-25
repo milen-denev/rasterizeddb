@@ -588,7 +588,9 @@ async fn pseudo_typed(
             _ => None,
         })
         .collect();
-    let first = *records.first()?;
+    let Some(&first) = records.first() else {
+        return crate::core::rql::wire_types::first_void(database, query, tx, fields).await.map(|at| (at, "void"));
+    };
     if kind != ViewKind::View {
         return Some(first);
     }
@@ -651,7 +653,7 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
-    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
+    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None, made: None };
     if let Err((code, message)) = super::sql_prepare::bind("", &without, &[], None) {
         return fail_statement(state, stream, code, &message).await;
     }

@@ -1894,6 +1894,7 @@ async fn fill_keyed_relation(
         // for itself, and a grouped query or a batch that was stopped above
         // is not one to run a value at a time.
         crate::core::rql::join::cancel_reason()?;
+        let before = nested_temps.len();
         // A `WITH` inside that read the outer row (a recursion over it): its
         // value is written in now, so it is built as any other one is. The
         // recursion was read as a table ("Table not found").
@@ -1922,6 +1923,11 @@ async fn fill_keyed_relation(
                 Err(stopped) => stopped,
                 Ok(()) => crate::core::notice::within(&format!("{subject} failed"), &e),
             })?;
+        // (Its rows are its own by now. Kept to the end, the relations of a
+        // hundred thousand runs filled the memory and slowed every look-up of
+        // a name.)
+        let made = nested_temps.split_off(before);
+        drop_temps(database, &made, tx).await;
         if scales.is_none() {
             scales = got_scales;
         }
@@ -2504,11 +2510,15 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
         }
     };
     let recursed = |d: &CteDef| d.recursive && names_itself(&d.body, &d.name);
+    // `r AS (WITH RECURSIVE r AS (…) … FROM r)`: the name is the inner one's.
+    let given_again = |d: &CteDef| {
+        matches!(split_with(&d.body), Ok(Some((own, _))) if own.first().is_some_and(|o| o.name == d.name && (o.recursive || !names_itself(&o.body, &o.name))))
+    };
     let mut all: Vec<CteDef> = Vec::new();
     let mut moved = false;
     for mut def in defs {
         // A recursion's own working rows are not there before it.
-        let own = recursed(&def).then(|| def.name.clone());
+        let own = (recursed(&def) && !given_again(&def)).then(|| def.name.clone());
         // In its parentheses, so that a body which is a `WITH` itself is
         // found as one inside it is.
         let mut body = format!("({})", def.body);
