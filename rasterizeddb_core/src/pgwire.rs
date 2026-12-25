@@ -8853,6 +8853,8 @@ async fn describe_query_text(
     let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    // A label `from`, the same way.
+    let flat = crate::core::rql::lock_set::quoted_from_labels(&flat).unwrap_or(flat);
     let flat = Box::pin(returned_rows(database, &[], &flat, None)).await.unwrap_or(flat);
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
@@ -14659,6 +14661,12 @@ pub(crate) fn rewrite_statement_text<'a>(
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT 1 AS from, a FROM t`: a `FROM` that is a label in quotes, so
+    // that what looks for the word below finds the clause
+    // (`rql::lock_set::quoted_from_labels`).
+    if let Some(text) = crate::core::rql::lock_set::quoted_from_labels(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `RETURNING WITH (OLD AS o) o.a` as `RETURNING old.a`
