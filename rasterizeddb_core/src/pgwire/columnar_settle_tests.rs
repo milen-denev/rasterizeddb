@@ -448,12 +448,13 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for sql in [
-        "ALTER TABLE carts ADD COLUMN doc JSON",
-        "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7, ALTER COLUMN n TYPE BIGINT USING n + 1",
+    // (A type is given before a column is added, in PostgreSQL too.)
+    for (sql, code, said) in [
+        ("ALTER TABLE carts ADD COLUMN doc JSON", "0A000", "settling table"),
+        ("ALTER TABLE carts ADD COLUMN n INT DEFAULT 7, ALTER COLUMN n TYPE BIGINT USING n + 1", "42703", "\"n\" does not exist"),
     ] {
         let e = failed(&db, &mut s, sql).await;
-        assert!(e.contains("0A000") && e.contains("settling table"), "{sql}: {e}");
+        assert!(e.contains(code) && e.contains(said), "{sql}: {e}");
     }
     // The settled side's columns are the table's to say.
     let e = failed(&db, &mut s, "ALTER TABLE carts_settled RENAME COLUMN v TO w").await;

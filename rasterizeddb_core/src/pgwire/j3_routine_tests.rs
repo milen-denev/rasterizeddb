@@ -183,10 +183,37 @@ async fn a_strict_function_is_not_asked_for_null() {
         ("select * from s(null)", &[]),
         ("select * from s(1) order by 1", &["1", "2"]),
         ("select t.id, x from t, s(t.v) as x order by 1, 2", &["1,1", "1,2", "3,1", "3,2"]),
+        ("create function sw(a int) returns setof int language sql strict as 'with w as (select 3 as n) select n + 1 from w'", &[]),
+        ("select * from sw(1)", &["4"]),
+        ("select sw from sw(1)", &["4"]),
+        ("create function sp(a int) returns setof int language sql strict as '(select 1) union all (select 2)'", &[]),
+        ("select sp from sp(1) order by sp", &["1", "2"]),
         ("create function loose(a int) returns int language sql as 'select 1'", &[]),
         ("select loose(null)", &["1"]),
         ("alter function loose(int) strict", &[]),
         ("select loose(null)", &["NULL"]),
+    ])
+    .await;
+}
+
+/// A function that another one calls sees what it wrote itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_called_function_reads_its_own_writes() {
+    agree(&[
+        ("create table t (id int primary key, v int)", &[]),
+        ("insert into t values (1, 1)", &[]),
+        ("create function adds() returns bigint language plpgsql as $$ begin update t set v = v + 1; return (select sum(v) from t); end $$", &[]),
+        ("create function returns_it() returns bigint language plpgsql as $$ begin return adds(); end $$", &[]),
+        ("create function selects_it() returns bigint language plpgsql as $$ declare x bigint; begin select adds() into x; return x; end $$", &[]),
+        ("create function performs_it() returns bigint language plpgsql as $$ declare x bigint; begin perform adds(); select sum(v) into x from t; return x; end $$", &[]),
+        ("select returns_it()", &["2"]),
+        ("select selects_it()", &["3"]),
+        ("select performs_it()", &["4"]),
+        ("begin", &[]),
+        ("select returns_it()", &["5"]),
+        ("select selects_it()", &["6"]),
+        ("commit", &[]),
+        ("select v from t", &["6"]),
     ])
     .await;
 }
@@ -251,6 +278,8 @@ async fn a_cursor_of_a_body_is_opened_read_and_closed() {
         ("select * from t order by id", &["1,a", "2,x", "3,c", "4,d"]),
         ("create function f9() returns int language plpgsql as $$ declare c cursor (a int) for select 1; begin open c; return 1; end $$", &["!42601"]),
         ("create function f9() returns int language plpgsql as $$ declare c cursor for select 1; a int; begin open c; fetch all from c into a; return a; end $$", &["!0A000"]),
+        ("create function f9() returns int language plpgsql as $$ declare n int; begin close n; return 1; end $$", &["!42804"]),
+        ("create function f9() returns int language plpgsql as $$ begin raise notice 'a %'; return 1; end $$", &["!42601"]),
     ])
     .await;
 }
@@ -289,6 +318,10 @@ async fn a_name_is_told_by_its_blocks_label() {
         ("create function h(int, y text) returns text language plpgsql as $$ declare x alias for $1; z alias for y; begin z := z || '!'; return x || y || z || $2; end $$", &[]),
         ("select h(4, 'q')", &["4q!q!q!"]),
         ("create function k(int) returns text language plpgsql as $$ declare x alias for nope; begin return x; end $$", &["!42704"]),
+        ("create function k(int) returns text language plpgsql as $$ declare x alias for $2; begin return x; end $$", &["!42704"]),
+        ("create function k(int) returns text language plpgsql as $$ declare x alias for y; y int := 1; begin return x; end $$", &["!42704"]),
+        ("create function k(int) returns text language plpgsql as $$ declare y int := 1; x alias for y; z alias for x; begin return z; end $$", &[]),
+        ("select k(0)", &["1"]),
         ("create function f2(a int) returns int language plpgsql as $$ begin return f2.a * 2; end $$", &[]),
         ("select f2(id) from t order by id", &["2", "4"]),
     ])
@@ -359,7 +392,9 @@ async fn deferrable_keys_are_told() {
         ("create table g (id int not null deferrable)", &["!42601"]),
         ("create table g (id int primary key not deferrable initially deferred)", &["!42601"]),
         ("create table g (id int primary key deferrable deferrable)", &["!42601"]),
+        ("create table g (id int primary key deferrable initially deferred initially immediate)", &["!42601"]),
         ("create unique index gi on d (id) deferrable", &["!42601"]),
+        ("create index gi on d (id) with (fillfactor = 70) include (id)", &["!42601"]),
     ])
     .await;
 }
