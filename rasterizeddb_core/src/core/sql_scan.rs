@@ -5556,6 +5556,27 @@ pub fn without_outer_parentheses(text: &str) -> &str {
     text
 }
 
+/// `text`, a condition or a key, as PostgreSQL prints one that stands alone:
+/// a name and a call bare, all else in one pair of parentheses, however many
+/// it was written in. A pair added to those there grew by one at each dump.
+pub fn in_own_parentheses(text: &str) -> String {
+    let inner = without_outer_parentheses(text);
+    let bytes = inner.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        at = match bytes[at] {
+            b'"' => skip_quoted(bytes, at).unwrap_or(bytes.len()).max(at + 1),
+            b if is_identifier_byte(b) || b == b'.' => at + 1,
+            _ => break,
+        };
+    }
+    let call = at > 0
+        && bytes.get(at) == Some(&b'(')
+        && matching_close(inner, at) == Some(inner.len() - 1)
+        && !["NOT", "ROW", "IN"].iter().any(|word| inner[..at].eq_ignore_ascii_case(word));
+    if !inner.is_empty() && at >= inner.len() || call { inner.to_string() } else { format!("({inner})") }
+}
+
 /// The words that begin a clause after the parentheses around a query.
 const OUTER_CLAUSES: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
 
@@ -10705,6 +10726,18 @@ mod tests {
             catalog_syntax("SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = p.proargtypes[0]"),
             "SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = CAST(nullif(split_part(p.proargtypes, ' ', 1), '') AS bigint)"
         );
+        for (text, shown) in [
+            ("((a > 5))", "(a > 5)"),
+            ("(a > 5) AND (b < 3)", "((a > 5) AND (b < 3))"),
+            ("(flag)", "flag"),
+            ("t.\"Odd (one\"", "t.\"Odd (one\""),
+            ("(is_ok(a, ')'))", "is_ok(a, ')')"),
+            ("is_ok(a) OR is_ok(b)", "(is_ok(a) OR is_ok(b))"),
+            ("not (a)", "(not (a))"),
+        ] {
+            assert_eq!(in_own_parentheses(text), shown);
+            assert_eq!(in_own_parentheses(shown), shown);
+        }
         assert_eq!(catalog_syntax("SELECT 'r'::\"char\", c.oid::oid, t.oidx"), "SELECT 'r'::text, c.oid::bigint, t.oidx");
         assert_eq!(catalog_syntax("SELECT 'a'::name, b::pg_catalog.name, c::names"), "SELECT 'a'::varchar(63), b::varchar(63), c::names");
         assert_eq!(

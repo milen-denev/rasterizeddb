@@ -81,10 +81,7 @@ impl UserTypes {
         UserTypes {
             enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
             domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
-            collated: match collations.is_empty() {
-                true => Vec::new(),
-                false => crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
-            },
+            collated: crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
             collations,
         }
     }
@@ -528,6 +525,7 @@ pub(crate) struct ProcRow {
     pub volatility: char,
     /// `proconfig`: `Routine::settings`.
     pub settings: Vec<String>,
+    pub planning: crate::core::rql::functions::Planning,
 }
 
 /// What a parameter of `mode` is written with before its name: a function's
@@ -612,6 +610,25 @@ impl ProcRow {
         out
     }
 
+    /// `procost`.
+    pub(crate) fn cost(&self) -> String {
+        self.planning.cost.clone().unwrap_or_else(|| "100".to_string())
+    }
+
+    /// `prorows`: 0 for one that returns no set.
+    pub(crate) fn rows(&self) -> String {
+        match &self.planning.rows {
+            _ if !self.returns_set => "0".to_string(),
+            Some(rows) => rows.clone(),
+            None => "1000".to_string(),
+        }
+    }
+
+    /// `proparallel`.
+    pub(crate) fn parallel(&self) -> char {
+        self.planning.parallel.unwrap_or('u')
+    }
+
     /// `IMMUTABLE STRICT SECURITY DEFINER`: what is not the default.
     pub(crate) fn attributes(&self) -> String {
         let mut words = Vec::new();
@@ -620,13 +637,27 @@ impl ProcRow {
             's' => words.push("STABLE"),
             _ => {}
         }
+        match self.planning.parallel {
+            Some('s') => words.push("PARALLEL SAFE"),
+            Some('r') => words.push("PARALLEL RESTRICTED"),
+            _ => {}
+        }
         if self.strict {
             words.push("STRICT");
         }
         if self.definer {
             words.push("SECURITY DEFINER");
         }
-        words.join(" ")
+        if self.planning.leakproof {
+            words.push("LEAKPROOF");
+        }
+        let mut out = words.join(" ");
+        for (word, number) in [("COST", &self.planning.cost), ("ROWS", &self.planning.rows)] {
+            if let Some(number) = number {
+                out.push_str(&format!(" {word} {number}"));
+            }
+        }
+        out.trim_start().to_string()
     }
 }
 
@@ -770,6 +801,7 @@ pub(super) async fn procs(
                 strict: r.strict,
                 volatility: r.volatility,
                 settings: r.settings,
+                planning: r.planning,
             }
         })
         .collect()
@@ -854,7 +886,7 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
         if pretty { "" } else { schema },
         quote_ident(table),
         if t.row_level { "ROW" } else { "STATEMENT" },
-        if t.when.is_empty() { String::new() } else { format!(" WHEN (({}))", t.when) },
+        if t.when.is_empty() { String::new() } else { format!(" WHEN ({})", crate::core::sql_scan::in_own_parentheses(&t.when)) },
         trigger_action(t, qualified)
     )
 }

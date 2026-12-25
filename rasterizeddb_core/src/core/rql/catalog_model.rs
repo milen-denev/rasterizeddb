@@ -26,7 +26,7 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::{SchemaField, TableSchema};
-use crate::core::sql_scan::same_stored_name;
+use crate::core::sql_scan::{in_own_parentheses, same_stored_name};
 
 mod built_in;
 mod objects;
@@ -571,11 +571,12 @@ pub(crate) struct Column {
 }
 
 /// [`Rel::replica`] of a table, whose columns these are.
-fn replica_of(schema: &TableSchema, columns: &[Column]) -> (&'static str, Vec<i64>) {
+fn replica_of(schema: &TableSchema, columns: &[Column]) -> (&'static str, Vec<i64>, String) {
     use crate::core::rql::replica_identity;
     let of = replica_identity::index_columns(&schema.type_modifiers);
     let keys = columns.iter().filter(|c| of.iter().any(|name| c.name.eq_ignore_ascii_case(name))).map(|c| c.attnum).collect();
-    (replica_identity::letter(&schema.type_modifiers), keys)
+    let name = replica_identity::index_name(&schema.type_modifiers).unwrap_or_default().to_string();
+    (replica_identity::letter(&schema.type_modifiers), keys, name)
 }
 
 /// An index, as `pg_index` and `pg_class` list it.
@@ -589,6 +590,10 @@ pub(crate) struct Index {
     pub primary: bool,
     pub ready: bool,
     pub keys: Vec<i64>,
+    /// The columns of its `INCLUDE` (`rql::index_forms`).
+    pub included: Vec<i64>,
+    /// The type of each key that is an expression, in their order.
+    pub expression_types: Vec<i64>,
     pub method: &'static str,
     pub definition: String,
     /// A partial index's predicate (`pg_index.indpred`), as written.
@@ -602,6 +607,51 @@ impl Index {
         let texts: Vec<String> =
             (0..self.keys.len()).filter(|at| self.keys[*at] == 0).filter_map(|at| expression_of(&self.definition, at)).collect();
         (!texts.is_empty()).then(|| texts.join(", "))
+    }
+
+    /// `pg_index.indkey`.
+    fn attributes(&self) -> Vec<i64> {
+        self.keys.iter().chain(&self.included).copied().collect()
+    }
+
+    /// Its columns as `pg_attribute` lists them: each a name of its own and,
+    /// of an expression, its type.
+    fn columns(&self, table: &[Column]) -> Vec<Column> {
+        let mut out: Vec<Column> = Vec::new();
+        let mut types = self.expression_types.iter();
+        for (at, attnum) in self.attributes().into_iter().enumerate() {
+            let mut column = match table.iter().find(|c| c.attnum == attnum) {
+                Some(column) => column.clone(),
+                None => {
+                    let type_oid = types.next().copied().unwrap_or(25);
+                    let len = type_len(type_oid);
+                    let key = key_text(&self.definition, at).unwrap_or_default();
+                    Column {
+                        attnum: 0,
+                        name: crate::core::rql::expression_key::label(key),
+                        type_oid,
+                        typmod: -1,
+                        len,
+                        not_null: false,
+                        default: None,
+                        identity: "",
+                        generated: "",
+                        collation: if matches!(type_oid, 25 | 1042 | 1043) { 100 } else { 0 },
+                        compression: String::new(),
+                    }
+                }
+            };
+            let name = column.name.clone();
+            let mut nth = 0;
+            while out.iter().any(|c| c.name == column.name) {
+                nth += 1;
+                column.name = format!("{name}{nth}");
+            }
+            column.attnum = at as i64 + 1;
+            (column.not_null, column.default, column.identity, column.generated) = (false, None, "", "");
+            out.push(column);
+        }
+        out
     }
 
     /// `pg_index.indoption`: 1 for a key declared `DESC`, and 2 for one with
@@ -700,7 +750,7 @@ pub(crate) struct Rel {
     /// Row-level security on, and forced on its owner (R3).
     pub rls: (bool, bool),
     /// `relreplident`, and the columns of the index that is it, by number.
-    pub replica: (&'static str, Vec<i64>),
+    pub replica: (&'static str, Vec<i64>, String),
     /// Its `search_text` columns, as `pg_rdb_search_columns` lists them:
     /// (column, configuration, embedding, declaration, pending). The
     /// embedding is `none`, `background` or `immediate`; pending is how many
@@ -718,7 +768,8 @@ impl Rel {
     pub(crate) fn replica_index(&self) -> Option<i64> {
         let of = &self.replica.1;
         let is = |i: &&Index| i.unique && i.predicate.is_none() && i.keys.len() == of.len() && i.keys.iter().all(|k| of.contains(k));
-        (!of.is_empty()).then(|| self.indexes.iter().find(is).map(|i| i.oid)).flatten()
+        let named = self.indexes.iter().filter(is).find(|i| i.name.eq_ignore_ascii_case(&self.replica.2));
+        (!of.is_empty()).then(|| named.or_else(|| self.indexes.iter().find(is)).map(|i| i.oid)).flatten()
     }
 }
 
@@ -1024,7 +1075,7 @@ fn temporary_sequence(oid: i64, name: &str, owner: i64) -> Rel {
         options: Vec::new(),
         acl: Vec::new(),
         rls: (false, false),
-        replica: ("n", Vec::new()),
+        replica: ("n", Vec::new(), String::new()),
         search: Vec::new(),
         columnar: false,
         column_only: false,
@@ -1437,6 +1488,20 @@ pub(crate) async fn role_oids(database: &Arc<Database>) -> Vec<(i64, String)> {
     roles(database, &acl).await.into_iter().map(|r| (r.oid, r.name)).collect()
 }
 
+/// `pg_type.typlen` of a built-in type.
+fn type_len(oid: i64) -> i64 {
+    match oid {
+        16 | 18 => 1,
+        21 => 2,
+        23 | 26 | 700 | 1082 => 4,
+        20 | 701 | 1083 | 1114 | 1184 => 8,
+        1266 => 12,
+        1186 | 2950 => 16,
+        19 => 64,
+        _ => -1,
+    }
+}
+
 /// A column's type oid, modifier and storage length.
 fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
     use crate::core::rql::type_modifier::TextTypmod;
@@ -1499,8 +1564,11 @@ pub(crate) fn column_type_oid(field: &SchemaField, schema: &TableSchema) -> i64 
     column_type(field, schema).0
 }
 
-/// The oid of a collation a client made.
+/// The oid of a collation a client made, or of PostgreSQL's own.
 pub(crate) fn collation_oid(name: &str) -> i64 {
+    if let Some((oid, _)) = COLLATIONS.iter().find(|(_, known)| *known == name) {
+        return *oid;
+    }
     crate::core::rql::user_types::oid_of(&format!("collation {name}"))
 }
 
@@ -1902,12 +1970,14 @@ fn table_indexes(
             .map_or("btree", |d| d.method.name());
         let column_list = resolved
             .iter()
-            .map(|(attnum, n)| if *attnum == 0 { n.clone() } else { quote_ident(n) })
+            .map(|(attnum, n)| if *attnum == 0 { crate::core::rql::expression_key::as_key(n) } else { quote_ident(n) })
             .collect::<Vec<_>>()
             .join(", ");
         let oid = index_oid(name, &index_name);
         let nulls_equal = unique && crate::core::rql::unique_key::nulls_equal_in(schema, &index_name);
         indexes.push(Index {
+            included: Vec::new(),
+            expression_types: Vec::new(),
             nulls_equal,
             oid,
             name: index_name.clone(),
@@ -1926,10 +1996,10 @@ fn table_indexes(
                 if nulls_equal { " NULLS NOT DISTINCT" } else { "" },
                 predicate
                     .as_ref()
-                    .map(|p| format!(" WHERE ({p})"))
+                    .map(|p| format!(" WHERE {}", in_own_parentheses(p)))
                     .unwrap_or_default()
             ),
-            predicate: predicate.as_ref().map(|p| format!("({p})")),
+            predicate: predicate.as_deref().map(in_own_parentheses),
         });
         // A unique index under a predicate is an index, not a constraint, and
         // so is one `CREATE UNIQUE INDEX` made: PostgreSQL gives either no
@@ -1993,6 +2063,8 @@ fn table_indexes(
         let operators = fields.iter().zip(&exclusion.operators).map(|(f, op)| operator(f, op.text()).unwrap_or(0)).collect();
         let oid = index_oid(name, &key.name);
         indexes.push(Index {
+            included: Vec::new(),
+            expression_types: Vec::new(),
             nulls_equal: false,
             oid,
             name: key.name.clone(),
@@ -2044,6 +2116,8 @@ fn table_indexes(
             _ => String::new(),
         };
         indexes.push(Index {
+            included: Vec::new(),
+            expression_types: Vec::new(),
             nulls_equal: false,
             oid: index_oid(name, &decl.name),
             name: decl.name.clone(),
@@ -2132,8 +2206,8 @@ fn table_indexes(
             on_delete: "a",
             match_type: " ",
             foreign_columns: Vec::new(),
-            definition: format!("CHECK (({})){}", written.trim(), if check.not_valid { " NOT VALID" } else { "" }),
-            expression: Some(format!("({})", written.trim())),
+            definition: format!("CHECK ({}){}", in_own_parentheses(&written), if check.not_valid { " NOT VALID" } else { "" }),
+            expression: Some(in_own_parentheses(&written)),
             delete_columns: Vec::new(),
             deferral: Default::default(),
             operators: Vec::new(),
@@ -2295,6 +2369,8 @@ pub(crate) async fn build_model(
             }
             let method = ["hash", "gin", "hnsw"].into_iter().find(|m| definition.contains(&format!(" USING {m} (")));
             indexes.push(Index {
+                included: Vec::new(),
+                expression_types: Vec::new(),
                 nulls_equal: false,
                 oid: index_oid(name, &index_name),
                 name: index_name,
@@ -2425,7 +2501,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
-            replica: ("n", Vec::new()),
+            replica: ("n", Vec::new(), String::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,
@@ -2467,7 +2543,7 @@ pub(crate) async fn build_model(
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
-            replica: ("n", Vec::new()),
+            replica: ("n", Vec::new(), String::new()),
             owner: owner(name),
             columns: Vec::new(),
             indexes: Vec::new(),
@@ -2523,6 +2599,8 @@ pub(crate) async fn build_model(
             })
             .collect();
         rel.indexes.push(Index {
+            included: Vec::new(),
+            expression_types: Vec::new(),
             nulls_equal: false,
             oid: index_oid(&d.table, &d.name),
             name: d.name.clone(),
@@ -2536,10 +2614,37 @@ pub(crate) async fn build_model(
                 quote_ident(&d.name),
                 quote_ident(&d.table),
                 d.items,
-                d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
+                d.predicate.as_ref().map(|p| format!(" WHERE {}", in_own_parentheses(p))).unwrap_or_default()
             ),
-            predicate: d.predicate.as_ref().map(|p| format!("({p})")),
+            predicate: d.predicate.as_deref().map(in_own_parentheses),
         });
+    }
+    for form in Box::pin(crate::core::rql::index_forms::load(database, tx)).await {
+        let Some(rel) = rels.iter_mut().find(|r| r.name == form.table) else { continue };
+        let columns = &rel.columns;
+        let Some(index) = rel.indexes.iter_mut().find(|i| i.name == form.name) else { continue };
+        let has = |column: &str| columns.iter().any(|c| c.name == column);
+        index.definition = form.applied(&index.definition, &has);
+        index.included = form.included.iter().filter_map(|name| columns.iter().find(|c| c.name == *name).map(|c| c.attnum)).collect();
+        if let (Some(kept), Some(written)) = (&mut index.predicate, &form.predicate) {
+            *kept = in_own_parentheses(written);
+        }
+        let of_it = |c: &&mut Constraint| c.index == index.oid && matches!(c.contype, "p" | "u" | "x");
+        if let Some(constraint) = rel.constraints.iter_mut().find(of_it) {
+            constraint.definition = form.applied(&constraint.definition, &has);
+        }
+    }
+    for rel in rels.iter_mut() {
+        if !rel.indexes.iter().any(|i| i.keys.contains(&0)) {
+            continue;
+        }
+        let fields = database.schema_view(&rel.name).map(|v| v.schema().fields.clone()).unwrap_or_default();
+        for index in rel.indexes.iter_mut() {
+            index.expression_types = (0..index.keys.len())
+                .filter(|at| index.keys[*at] == 0)
+                .map(|at| expression_type(expression_of(&index.definition, at).as_deref().unwrap_or_default(), &fields, &procs))
+                .collect();
+        }
     }
     let owned_sequences = {
         use crate::core::rql::sequence_catalog;
@@ -3061,7 +3166,7 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
     let model = lookup()?;
     let (rel, index) = model.index(oid)?;
     if column > 0 {
-        let attnum = *index.keys.get(column as usize - 1)?;
+        let attnum = *index.attributes().get(column as usize - 1)?;
         if attnum == 0 {
             return expression_of(&index.definition, column as usize - 1);
         }
@@ -3072,6 +3177,19 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
             .map(|c| quote_ident(&c.name));
     }
     Some(index.definition.clone())
+}
+
+/// The oid of the type of `text`, an index's key over `fields`; that of
+/// `text` where it cannot be told.
+fn expression_type(text: &str, fields: &[SchemaField], procs: &[ProcRow]) -> i64 {
+    let called = text.split('(').next().unwrap_or_default().trim();
+    let of_it = |p: &&ProcRow| p.kind == "f" && p.name.eq_ignore_ascii_case(called);
+    if crate::core::rql::expression_key::is_call(text)
+        && let Some(p) = procs.iter().find(of_it)
+    {
+        return p.result_oid;
+    }
+    crate::core::rql::expr::parse(text, fields).map_or(25, |e| crate::core::rql::expr::static_type(&e).pg_oid() as i64)
 }
 
 /// The key at `at` of the list in `definition`, a `CREATE INDEX`, as written.
@@ -3107,7 +3225,7 @@ pub fn constraint_definition(oid: i64) -> Option<String> {
         .map(|(domain, _, name, expression)| {
             let Some(expression) = expression else { return "NOT NULL".to_string() };
             let not_valid = if model.domain_check_is_valid(domain, &name) { "" } else { " NOT VALID" };
-            format!("CHECK (({})){not_valid}", expression.trim())
+            format!("CHECK ({}){not_valid}", in_own_parentheses(expression))
         })
 }
 
@@ -3993,13 +4111,12 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(&p.body),
                     V::B(p.definer),
                     V::B(p.strict),
-                    // PostgreSQL's defaults for a routine that names neither.
-                    V::I(100),
-                    V::I(if p.returns_set { 1000 } else { 0 }),
+                    t(p.cost()),
+                    t(p.rows()),
                     V::I(p.variadic),
                     t("-"),
-                    V::B(false),
-                    t("u"),
+                    V::B(p.planning.leakproof),
+                    t(p.parallel()),
                     V::I(p.defaults.len() as i64),
                     types,
                     modes,
@@ -4033,9 +4150,11 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             let column_grants = model.acl.iter().any(|a| a.privilege.contains(':'));
             let mut rows = Vec::new();
             for rel in model.listed() {
-                for c in &rel.columns {
+                let of_indexes = rel.indexes.iter().flat_map(|i| i.columns(&rel.columns).into_iter().map(move |c| (i.oid, std::borrow::Cow::Owned(c))));
+                for (oid, c) in rel.columns.iter().map(|c| (rel.oid, std::borrow::Cow::Borrowed(c))).chain(of_indexes) {
+                    let of_a_table = oid == rel.oid;
                     rows.push(vec![
-                        V::I(rel.oid),
+                        V::I(oid),
                         t(&c.name),
                         V::I(c.type_oid),
                         V::I(c.len),
@@ -4056,7 +4175,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(&c.compression),
                         V::B(c.len > 0 && c.len <= 8),
                         t(alignment(c.len)),
-                        if column_grants { array_or_null(model.column_acl(model.name_kept(rel), &c.name)) } else { V::N },
+                        if column_grants && of_a_table { array_or_null(model.column_acl(model.name_kept(rel), &c.name)) } else { V::N },
                         V::N,
                         V::N,
                         V::N,
@@ -4608,7 +4727,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(false),
                         V::B(false),
                         t(persistence),
-                        V::I(index.keys.len() as i64),
+                        V::I(index.attributes().len() as i64),
                         V::I(0),
                         V::B(false),
                         V::B(false),
@@ -4637,7 +4756,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     vec![
                         V::I(i.oid),
                         V::I(rel.oid),
-                        V::I(i.keys.len() as i64),
+                        V::I(i.attributes().len() as i64),
                         V::B(i.unique),
                         V::B(i.primary),
                         V::B(true),
@@ -4655,7 +4774,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(false),
                         V::B(false),
                         V::B(rel.replica_index() == Some(i.oid)),
-                        V::A(i.keys.clone()),
+                        V::A(i.attributes()),
                         V::A(vec![0; i.keys.len()]),
                         V::A(i.options()),
                         V::A(vec![0; i.keys.len()]),
@@ -4962,13 +5081,15 @@ mod tests {
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
-            replica: ("d", Vec::new()),
+            replica: ("d", Vec::new(), String::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,
         };
         let mut table = rel("orders", "r");
         table.indexes.push(Index {
+            included: Vec::new(),
+            expression_types: Vec::new(),
             nulls_equal: false,
             oid: index_oid("orders", "orders_pkey"),
             name: "orders_pkey".to_string(),
@@ -5053,6 +5174,7 @@ mod tests {
                 definer: false,
                 volatility: 'i',
                 settings: vec!["search_path=public, pg_temp".to_string()],
+                planning: Default::default(),
             }],
             triggers: vec![triggers::TriggerDef {
                 name: "orders_touch".to_string(),

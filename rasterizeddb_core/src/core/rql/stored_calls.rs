@@ -823,8 +823,8 @@ pub(crate) fn is_declaration(sql: &str) -> bool {
     let index = word(1) == "INDEX" || (word(1) == "UNIQUE" && word(2) == "INDEX");
     if index {
         // The predicate of an index the engine builds is kept as it is
-        // evaluated (`unique_key`).
-        return crate::core::rql::join::find_keyword(sql, "WHERE", 0).is_none();
+        // evaluated (`unique_key`): a unique one's.
+        return word(1) == "INDEX" || crate::core::rql::join::find_keyword(sql, "WHERE", 0).is_none();
     }
     let table = words.iter().skip(1).take(5).find(|w| {
         !matches!(w.as_str(), "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL" | "UNLOGGED" | "ANALYTICS" | "LEDGER")
@@ -922,6 +922,7 @@ mod tests {
             volatility: 'v',
             types: StdArc::default(),
             settings: Vec::new(),
+            planning: Default::default(),
         }
     }
 
@@ -1027,6 +1028,7 @@ mod tests {
             "ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (f(a)) STORED",
             "CREATE UNIQUE INDEX i ON t (f(a))",
             "CREATE INDEX ON t (f(a))",
+            "CREATE INDEX i ON t (a) WHERE f(a) > 0",
         ] {
             assert!(is_declaration(sql), "{sql}");
         }

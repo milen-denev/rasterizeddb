@@ -18,6 +18,9 @@ use crate::core::rql::type_modifier::TypeModifier;
 /// the code. No column has the name, and a binary that predates it never
 /// reads it.
 const MARKER: &str = "\u{1}replident:";
+/// The prefix of the record naming the index chosen, of the several there may
+/// be over its columns. Only shown: one renamed since is found by those.
+const INDEX_MARKER: &str = "\u{1}replindex:";
 /// The prefix of a record saying a column is of the index chosen.
 pub const COLUMN_MARKER: &str = "\u{1}replcolumn:";
 
@@ -83,6 +86,12 @@ pub fn index_columns(modifiers: &[TypeModifier]) -> Vec<&str> {
     columns
 }
 
+/// The name the index chosen had then.
+pub fn index_name(modifiers: &[TypeModifier]) -> Option<&str> {
+    let chosen = modifiers.iter().rev().find(|m| m.column.starts_with(INDEX_MARKER) && !m.is_deleted)?;
+    (code(modifiers) == INDEX).then(|| &chosen.column[INDEX_MARKER.len()..])
+}
+
 /// The columns the stream names an old row of `schema`'s table by; none where
 /// it sends the whole row, as it does of a table that has no key.
 pub fn stream_key(schema: &TableSchema) -> Vec<String> {
@@ -128,12 +137,28 @@ pub(crate) async fn records(database: &Arc<Database>, table: &str, schema: &Tabl
             INDEX
         }
     };
+    let named = match wanted {
+        Wanted::Index(name) => format!("{INDEX_MARKER}{name}"),
+        _ => String::new(),
+    };
+    let mut had_names: Vec<&String> = Vec::new();
+    for m in schema.type_modifiers.iter().filter(|m| m.column.starts_with(INDEX_MARKER) && !m.is_deleted && m.column != named) {
+        if !had_names.contains(&&m.column) {
+            had_names.push(&m.column);
+        }
+    }
+    let had_names: Vec<TypeModifier> = had_names.into_iter().map(|had| record(had.clone(), 0)).collect();
     let mut out: Vec<TypeModifier> = index_columns(&schema.type_modifiers)
         .into_iter()
         .filter(|had| !columns.iter().any(|c| c == had))
         .map(|had| record(format!("{COLUMN_MARKER}{had}"), 0))
         .collect();
     out.extend(columns.into_iter().map(|c| record(format!("{COLUMN_MARKER}{c}"), 1)));
+    out.extend(had_names);
+    // (A name too long for a record is left to the columns.)
+    if !named.is_empty() && named.len() <= 120 {
+        out.push(record(named, 1));
+    }
     out.push(record(MARKER.to_string(), to));
     Ok(out)
 }

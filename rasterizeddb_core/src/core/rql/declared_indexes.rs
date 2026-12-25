@@ -217,7 +217,7 @@ fn words(text: &str, qualifiers: bool) -> Vec<Word> {
 }
 
 /// `text` with the column `from` called `to`; `None` when it does not name it.
-fn with_column(text: &str, from: &str, to: &str) -> Option<String> {
+pub(crate) fn with_column(text: &str, from: &str, to: &str) -> Option<String> {
     replaced(text, words(text, false), from, to)
 }
 

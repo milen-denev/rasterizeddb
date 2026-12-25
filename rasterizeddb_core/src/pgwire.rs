@@ -12016,6 +12016,11 @@ where
         false => None,
         true => Box::pin(crate::core::rql::collations::given(database, stmt)).await,
     };
+    // And what it says of an index that the engine does not build it from.
+    let index_forms = match !state.system_catalog && !state.view_internal && crate::core::rql::index_forms::may_give(stmt) {
+        false => None,
+        true => Box::pin(crate::core::rql::index_forms::given(database, stmt, state.current_tx())).await,
+    };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
@@ -12483,6 +12488,13 @@ where
         && let Err(e) = Box::pin(crate::core::rql::collations::note(database, given, state.current_tx())).await
     {
         log::warn!("the collations of a table's columns were not kept by name: {e}");
+    }
+    if let Some(given) = index_forms
+        && result.is_ok()
+        && !state.statement_failed
+        && let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await
+    {
+        log::warn!("the columns an index includes were not kept: {e}");
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.

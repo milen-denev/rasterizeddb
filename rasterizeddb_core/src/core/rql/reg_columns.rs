@@ -353,12 +353,19 @@ pub(crate) async fn renamed(database: &Arc<Database>, from: &str, to: &str, tx: 
 pub(crate) async fn index_renamed(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<(), String> {
     use super::catalog_model::index_oid;
     use super::lexer_alter::{AlterAction, parse_alter_table_actions};
-    if !has_reg_columns() && !has_defaults() {
+    let kept = database.has_table(super::comments::COMMENT_TABLE);
+    if !kept && !has_reg_columns() && !has_defaults() || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"rename") {
         return Ok(());
     }
     for alter in parse_alter_table_actions(sql).unwrap_or_default() {
         let (AlterAction::RenameConstraint { from, to } | AlterAction::RenameIndex { from, to }) = &alter.action else { continue };
         let table = &alter.table_name;
+        if kept {
+            match &alter.action {
+                AlterAction::RenameIndex { .. } => super::comments::rename_index(database, from, to, tx).await?,
+                _ => super::comments::rename_constraint(database, table, from, to, tx).await?,
+            }
+        }
         swap(database, "regclass", &[(index_oid(table, from), index_oid(table, to))], tx).await?;
     }
     Ok(())

@@ -372,14 +372,7 @@ impl UniqueKey {
     pub fn predicate_display(&self) -> Option<String> {
         // A call of a JavaScript function as the client wrote it.
         let text = super::stored_calls::as_written(self.predicate.as_deref()?.trim());
-        let inner = strip_outer_parens(&text);
-        let bare = !inner.is_empty()
-            && inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '"');
-        Some(if bare {
-            inner.to_string()
-        } else {
-            format!("({})", inner)
-        })
+        Some(crate::core::sql_scan::in_own_parentheses(&text))
     }
 }
 

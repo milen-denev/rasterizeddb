@@ -544,6 +544,11 @@ impl EngineCollation {
     }
 }
 
+/// PostgreSQL's collations a column is given by name: `"C"` and `"POSIX"`.
+fn named_collations() -> impl Iterator<Item = (i64, &'static str)> {
+    catalog_model::COLLATIONS.iter().copied().filter(|(_, name)| *name != "default")
+}
+
 /// The columns of `model`'s tables under a collation of the engine's own, not
 /// one that a client made, which is held in the same way.
 fn engine_collations(database: &Database, model: &Model) -> HashMap<(i64, String), &'static EngineCollation> {
@@ -1591,14 +1596,14 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("prosecdef", flag(p.definer)),
                     ("lanname", s(p.language.to_ascii_lowercase())),
                     ("proconfig", settings_text(&p.settings)),
-                    ("procost", s(100)),
-                    ("prorows", s(if p.returns_set { 1000 } else { 0 })),
+                    ("procost", s(p.cost())),
+                    ("prorows", s(p.rows())),
                     ("funcargs", s(routine_arguments(dm, p, true))),
                     ("funciargs", s(routine_arguments(dm, p, false))),
                     ("funcresult", if p.kind == "p" { None } else { s(routine_result(dm, p)) }),
-                    ("proleakproof", flag(false)),
+                    ("proleakproof", flag(p.planning.leakproof)),
                     ("protrftypes", None),
-                    ("proparallel", s("u")),
+                    ("proparallel", s(p.parallel())),
                     ("prokind", s(p.kind)),
                     ("prosupport", s("-")),
                     // NULL: the body is `prosrc`, a string.
@@ -1684,6 +1689,17 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("collencoding", s(-1)),
                 ]);
             }
+            let of_columns = |oid: i64| dm.model.rels.iter().any(|r| r.columns.iter().any(|c| c.collation == oid));
+            for (oid, name) in named_collations().filter(|(oid, _)| of_columns(*oid)) {
+                rows.push(vec![
+                    ("tableoid", s(PG_COLLATION)),
+                    ("oid", s(oid)),
+                    ("collname", s(name)),
+                    ("collnamespace", s(catalog_model::NS_CATALOG)),
+                    ("collowner", s(catalog_model::BOOTSTRAP_ROLE)),
+                    ("collencoding", s(-1)),
+                ]);
+            }
             for c in dm.used_engine_collations() {
                 rows.push(vec![
                     ("tableoid", s(PG_COLLATION)),
@@ -1720,7 +1736,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::Attributes => {
-            let own_collations: Vec<i64> = dm.model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name)).collect();
+            let made = dm.model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name));
+            let own_collations: Vec<i64> = made.chain(named_collations().map(|(oid, _)| oid)).collect();
             for rel in listed(dm, &listed_oids(sql)) {
                 for c in &rel.columns {
                     let storage = if c.len == -1 { "x" } else { "p" };
@@ -1819,7 +1836,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     if part_of.is_none() && above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
                         continue;
                     }
-                    let keys = index.keys.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
+                    let keys = index.keys.iter().chain(&index.included).map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(index.name.clone());
                     entries.push(index_row(
                         rel,
@@ -2080,7 +2097,7 @@ fn index_row(
         ("indisreplident", flag(rel.replica_index() == Some(oid))),
         ("parentidx", s(part_of)),
         ("indnkeyatts", s(count)),
-        ("indnatts", s(count)),
+        ("indnatts", s(keys.split(' ').count())),
         ("indstatcols", None),
         ("indstatvals", None),
         ("indnullsnotdistinct", flag(nulls_equal)),

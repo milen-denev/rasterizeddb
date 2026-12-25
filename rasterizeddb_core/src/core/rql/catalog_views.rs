@@ -1977,7 +1977,9 @@ fn information_column(
         V::N,
         V::N,
         facts.collation.map_or(V::N, |_| text(database)),
-        facts.collation.map_or(V::N, |_| text(SCHEMA)),
+        facts.collation.map_or(V::N, |name| {
+            text(if crate::core::rql::catalog_model::COLLATIONS.iter().any(|(_, own)| *own == name) { "pg_catalog" } else { SCHEMA })
+        }),
         facts.collation.map_or(V::N, text),
         if domain { text(database) } else { V::N },
         if domain { text(SCHEMA) } else { V::N },
@@ -2645,6 +2647,11 @@ async fn build(
                 (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
             ))
             .await;
+            let forms = Box::pin(crate::core::rql::index_forms::load(
+                database,
+                (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
+            ))
+            .await;
             for name in &tables {
                 let Some(relation) = database.relation(name) else {
                     continue;
@@ -2659,11 +2666,14 @@ async fn build(
                             SCHEMA,
                             pg_ident(name),
                             d.items,
-                            d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
+                            d.predicate.as_ref().map(|p| format!(" WHERE {}", crate::core::sql_scan::in_own_parentheses(p))).unwrap_or_default()
                         ),
                     ));
                 }
-                for (index_name, def) in defs {
+                for (index_name, mut def) in defs {
+                    if let Some(form) = forms.iter().find(|f| f.table == *name && f.name == index_name) {
+                        def = form.applied(&def, &|column| relation.schema().fields.iter().any(|f| !f.is_deleted && f.name == column));
+                    }
                     rows.push(format!(
                         "INSERT INTO {} (schemaname, tablename, indexname, tablespace, indexdef) \
                          VALUES ('{}', '{}', '{}', '', '{}')",
@@ -3033,7 +3043,8 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
                 // An expression of a unique index, as it was
                 // written (`rql::expression_key`).
                 None if crate::core::rql::expression_key::is_column(&f.name) => {
-                    crate::core::rql::expression_key::shown(&f.name, &schema.generated)
+                    let expression = crate::core::rql::expression_key::shown(&f.name, &schema.generated);
+                    crate::core::rql::expression_key::as_key(&expression)
                 }
                 None => pg_ident(&f.name),
             })

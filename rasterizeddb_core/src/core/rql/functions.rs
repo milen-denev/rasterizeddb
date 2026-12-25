@@ -96,6 +96,88 @@ pub struct Declared {
     pub ty: String,
 }
 
+/// What PostgreSQL plans a call by. Nothing here reads it: it is kept for the
+/// catalogues and a dump. A number is as `real` prints it, and `None` is the
+/// default (100 for a call, 1000 for the rows of a set).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Planning {
+    pub cost: Option<String>,
+    pub rows: Option<String>,
+    /// `s` safe, `r` restricted; unsafe when it is neither.
+    pub parallel: Option<char>,
+    pub leakproof: bool,
+}
+
+impl Planning {
+    /// Takes the clause `word`, in capitals, with its `value`.
+    pub(crate) fn set(&mut self, word: &str, value: &str) -> Result<(), Refusal> {
+        match word {
+            "PARALLEL" => {
+                self.parallel = match value.to_ascii_lowercase().as_str() {
+                    "safe" => Some('s'),
+                    "restricted" => Some('r'),
+                    "unsafe" => None,
+                    _ => return Err(("22023", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string())),
+                };
+            }
+            "COST" | "ROWS" => {
+                let number = value.parse::<f32>().ok().filter(|n| n.is_finite());
+                let number = number.ok_or_else(|| ("42601", format!("syntax error at or near \"{value}\"")))?;
+                if number <= 0.0 {
+                    return Err(("22023", format!("{word} must be positive")));
+                }
+                let (kept, default) = if word == "COST" { (&mut self.cost, 100.0) } else { (&mut self.rows, 1000.0) };
+                *kept = (number != default).then(|| number.to_string());
+            }
+            _ => self.leakproof = value != "NOT",
+        }
+        Ok(())
+    }
+
+    /// As [`Routine::kind_code`] keeps it: in capitals, for the attributes
+    /// before it are found by their letter.
+    fn code(&self) -> String {
+        let mut code = String::new();
+        for (letter, number) in [('C', &self.cost), ('R', &self.rows)] {
+            if let Some(number) = number {
+                code.push(letter);
+                code.push_str(number);
+            }
+        }
+        if let Some(parallel) = self.parallel {
+            code.push('P');
+            code.push(parallel.to_ascii_uppercase());
+        }
+        if self.leakproof {
+            code.push('L');
+        }
+        code
+    }
+
+    fn read(attributes: &str) -> Planning {
+        let mut planning = Planning::default();
+        let mut rest = attributes;
+        while let Some(letter) = rest.chars().next() {
+            rest = &rest[letter.len_utf8()..];
+            let number = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').len();
+            match letter {
+                'C' => planning.cost = Some(rest[..number].to_string()),
+                'R' => planning.rows = Some(rest[..number].to_string()),
+                'P' => {
+                    planning.parallel = rest.chars().next().map(|c| c.to_ascii_lowercase());
+                    rest = rest.get(1..).unwrap_or_default();
+                }
+                'L' => planning.leakproof = true,
+                _ => {}
+            }
+            if matches!(letter, 'C' | 'R') {
+                rest = &rest[number..];
+            }
+        }
+        planning
+    }
+}
+
 /// A stored routine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routine {
@@ -137,6 +219,7 @@ pub struct Routine {
     /// (`rql::routine_settings`); of a statement just read, a name alone for
     /// `FROM CURRENT`.
     pub settings: Vec<String>,
+    pub planning: Planning,
 }
 
 impl Routine {
@@ -237,7 +320,8 @@ impl Routine {
 
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
-    /// default, then after a `~` what is around the body ([`spaces_code`]),
+    /// default, and what it is planned by ([`Planning::code`]), then after a
+    /// `~` what is around the body ([`spaces_code`]),
     /// then after a `#` the parameters' modes, `n` for in, when one
     /// is not `IN`. A row written before the attributes were kept reads as a
     /// plain `f` or `p`, and a release from before them reads these as it
@@ -252,6 +336,7 @@ impl Routine {
             's' => code.push('t'),
             _ => {}
         }
+        code.push_str(&self.planning.code());
         let (before, after) = &self.around;
         if !(before.is_empty() && after.is_empty()) && before.len() + after.len() <= MOST_AROUND {
             code.push_str(&format!("~{}|{}", spaces_code(before), spaces_code(after)));
@@ -980,6 +1065,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let mut security_definer = false;
     let mut strict = false;
     let mut volatility = 'v';
+    let (mut planning, mut rows_given) = (Planning::default(), false);
     let mut language: Option<String> = None;
     let mut body: Option<String> = None;
     let mut settings: Vec<String> = Vec::new();
@@ -1008,7 +1094,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                     }
                     // The type runs to the next clause keyword.
                     let upper = tail.to_ascii_uppercase();
-                    let end = [" LANGUAGE ", " AS ", " IMMUTABLE", " STABLE", " VOLATILE", " STRICT", " RETURN ", " BEGIN ", " SECURITY ", " COST ", " PARALLEL ", " CALLED ", " LEAKPROOF", " SET ", " RETURNS NULL"]
+                    let end = [" LANGUAGE ", " AS ", " IMMUTABLE", " STABLE", " VOLATILE", " STRICT", " RETURN ", " BEGIN ", " SECURITY ", " COST ", " ROWS ", " PARALLEL ", " CALLED ", " LEAKPROOF", " NOT LEAKPROOF", " SET ", " RETURNS NULL"]
                         .iter()
                         .filter_map(|k| upper.find(k))
                         .min()
@@ -1060,7 +1146,10 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 strict = true;
                 tail = tail[word_end..].trim_start();
             }
-            "LEAKPROOF" => tail = tail[word_end..].trim_start(),
+            "LEAKPROOF" => {
+                planning.leakproof = true;
+                tail = tail[word_end..].trim_start();
+            }
             "NOT" if upper.starts_with("NOT LEAKPROOF") => tail = tail["NOT LEAKPROOF".len()..].trim_start(),
             "CALLED" if upper.starts_with("CALLED ON NULL INPUT") => {
                 strict = false;
@@ -1074,6 +1163,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
             "PARALLEL" | "COST" | "ROWS" => {
                 let after = tail[word_end..].trim_start();
                 let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                if kind == RoutineKind::Procedure {
+                    return Err(("42P13", "invalid attribute in procedure definition".to_string()));
+                }
+                planning.set(word, &after[..end])?;
+                rows_given |= word == "ROWS";
                 tail = after[end..].trim_start();
             }
             "WINDOW" => return Err(("0A000", "window functions defined by CREATE FUNCTION are not supported".to_string())),
@@ -1104,6 +1198,9 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
+    }
+    if rows_given && !returns_set {
+        return Err(("22023", "ROWS is not applicable when function does not return a set".to_string()));
     }
     // (A JavaScript function's result is rounded to what it declares.)
     let (mut arg_types, return_type) = match language == crate::core::js::LANGUAGE {
@@ -1144,6 +1241,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         volatility,
         types: std::sync::Arc::default(),
         settings,
+        planning,
     };
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
@@ -1283,6 +1381,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 language,
                 types: std::sync::Arc::default(),
                 settings: settings.collect(),
+                planning: Planning::read(attributes),
             };
             routine.read_more();
             routine
