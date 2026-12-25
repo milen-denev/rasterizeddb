@@ -337,6 +337,18 @@ pub(crate) fn asked(sql: &str, columns: Columns<'_>) -> Vec<(Option<usize>, Stri
         .collect()
 }
 
+/// The write that `sql`, an `INSERT`, `UPDATE` or `DELETE` with no `WITH`,
+/// is, as [`asked`] gives one.
+pub(crate) fn written(sql: &str) -> Option<(Option<usize>, String)> {
+    let (toks, spans) = tokens_spanned(sql);
+    if !verb_at(&toks, 0) || is_kw(&toks[0], "MERGE") {
+        return None;
+    }
+    let at = if is_kw(&toks[0], "UPDATE") { 1 } else { 2 };
+    let (_, start, _) = relation_span_at(&toks, at)?;
+    crate::core::rql::policies::write_at(sql, spans[start].start)
+}
+
 /// `sql` for one who asks what it answers with: each write [`asked`] finds as
 /// a query of its table, whose columns have their types. `None` when it has
 /// none.

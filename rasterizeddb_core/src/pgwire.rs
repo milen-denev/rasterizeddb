@@ -4443,6 +4443,8 @@ struct SessionState {
     /// run: by partition, the rows those with triggers have written, which
     /// its `ON CONFLICT DO UPDATE` may not meet again.
     pieces_upserted: Option<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    /// Of the write about to be made a row at a time, which takes it.
+    as_it_goes: trigger_exec::AsItGoes,
     /// The next statement this session runs was written by the engine for
     /// tables by their own names (`view_statements::run_resolved`): none in
     /// it is a temporary table's by the name the session writes. Taken by
@@ -5199,6 +5201,7 @@ impl SessionState {
             client_text: false,
             partition_internal: false,
             pieces_upserted: None,
+            as_it_goes: Default::default(),
             names_resolved: false,
             through: None,
             merge_target: None,
@@ -16929,6 +16932,11 @@ where
         false => stmt,
     };
     let without_bodies = stmt;
+    // What of a write is to see the rows it has written so far.
+    let as_it_goes = match crate::core::rql::functions::has_functions(database) {
+        true => Box::pin(trigger_exec::as_it_goes(database, state, stmt)).await,
+        false => Default::default(),
+    };
     // A function's arguments given by name, or left out, in their places.
     let named_calls;
     let ordered = if crate::core::rql::functions::may_complete_calls(database, stmt) {
@@ -17281,6 +17289,7 @@ where
                     *capture = learned_write::Capture::Spoiled;
                 }
                 crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                state.as_it_goes = as_it_goes;
                 let write = trigger_exec::view_instead::Write { text: &text, verb, view: &view, through: through.as_deref() };
                 return Box::pin(trigger_exec::view_instead::run(database, state, stream, write, result_formats, omit_description)).await;
             }
@@ -17695,7 +17704,9 @@ where
             use crate::core::rql::functions::{ViewColumns, columns_of};
             crate::core::rql::returning_rows::asked(stmt, &|table: &str| columns_of(database, &ViewColumns::new(), table))
         };
-        for (part, table) in of_rows {
+        // (Or calls a function that is to see the rows before each.)
+        let of_calls = as_it_goes.by_row.then(|| crate::core::rql::returning_rows::written(stmt)).flatten();
+        for (part, table) in of_rows.into_iter().chain(of_calls) {
             if !rls_checks.iter().any(|check| check.part == part) {
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
@@ -17735,6 +17746,7 @@ where
         // on the partition its rows go to.
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
+        state.as_it_goes = as_it_goes;
         let ran = trigger_exec::run_triggered_write_checked(
             database, state, stream, stmt, &rls_checks, result_formats, omit_description, source,
         )
@@ -17751,6 +17763,7 @@ where
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
+        state.as_it_goes = as_it_goes;
         let ran =
             trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
         state.partition_internal = was_partition;

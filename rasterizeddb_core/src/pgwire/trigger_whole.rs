@@ -48,8 +48,10 @@ pub(super) struct StatementTriggers {
     many_writes: bool,
     /// See [`Self::returns_under`]; of a statement that is no part of a `WITH`.
     returns: Option<Visibility>,
-    /// See [`returns_as_of_now`].
+    /// See [`AsItGoes::returning`].
     returns_now: bool,
+    /// See [`AsItGoes::values`].
+    values_now: bool,
 }
 
 /// What the parts of a `WITH` share, each of which reads as if it were alone.
@@ -368,15 +370,22 @@ impl StatementTriggers {
                     many_writes: false,
                     returns: None,
                     returns_now: false,
+                    values_now: false,
                 }
             }
         }
     }
 
     /// Those of a statement whose `RETURNING` reads tables under `returns`, or
-    /// as they are `now`.
-    pub(super) fn returning_under(self, returns: Option<Visibility>, now: bool) -> StatementTriggers {
-        StatementTriggers { returns, returns_now: now, ..self }
+    /// as they are now, where that and its values do as it `goes`.
+    pub(super) fn returning_under(self, returns: Option<Visibility>, goes: AsItGoes) -> StatementTriggers {
+        StatementTriggers { returns, returns_now: goes.returning, values_now: goes.values, ..self }
+    }
+
+    /// Whether the rows of an `INSERT`'s `VALUES` are worked out one by one,
+    /// each when those before it are written.
+    pub(super) fn values_one_by_one(&self) -> bool {
+        self.values_now
     }
 
     /// The snapshot from before the statement's first write, which a query in
@@ -1130,25 +1139,74 @@ pub(in crate::pgwire) fn open_mark(database: &Arc<Database>, state: &mut Session
     Some((id, began))
 }
 
-/// Whether the `RETURNING` of the write `stmt` calls a `VOLATILE` function that
-/// reads a table and is put into the list: it is to see what is written by
-/// then. (One that is run reads as of now by itself.)
-pub(in crate::pgwire) async fn returns_as_of_now(database: &Arc<Database>, state: &SessionState, stmt: &str) -> bool {
+/// What of a write calls a `VOLATILE` function that reads a table and is put
+/// into the statement: it is to see what is written by then. (One that is run
+/// reads as of now by itself.) Beside a query of the statement's own or of a
+/// `STABLE` function, which is not to see that, neither is told.
+#[derive(Clone, Copy, Default)]
+pub(in crate::pgwire) struct AsItGoes {
+    pub returning: bool,
+    /// The rows of an `INSERT … VALUES`.
+    pub values: bool,
+    /// The function may read the table that is written, so the write is made a
+    /// row at a time for it.
+    pub by_row: bool,
+}
+
+/// [`AsItGoes`] of `stmt`, before any function is put into it.
+pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &SessionState, stmt: &str) -> AsItGoes {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    let mut goes = AsItGoes::default();
+    if !["INSERT", "UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt, verb))
+        || crate::core::rql::functions::called_routines(database, stmt).is_empty()
+    {
+        return goes;
+    }
+    let written = crate::core::rql::lock_set::relation_references(stmt).into_iter().find(|r| r.is_written()).map(|r| r.name);
+    let asks = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, b"select");
+    let (head, list) = crate::core::rql::lexer_ir::returning_split(stmt).unwrap_or((stmt, ""));
+    if !asks(list) {
+        let (reads, reaches) = calls_a_reader(database, state, list, written.as_deref()).await;
+        (goes.returning, goes.by_row) = (reads, reaches);
+    }
+    if crate::core::sql_scan::starts_with_keyword(stmt, "INSERT") && !asks(head) {
+        let (reads, reaches) = calls_a_reader(database, state, head, written.as_deref()).await;
+        goes.values = reads;
+        goes.by_row |= reaches;
+    }
+    goes
+}
+
+/// Whether `text` calls a `VOLATILE` function that reads a table and is put
+/// into the statement, and whether that may be the table `written`.
+async fn calls_a_reader(database: &Arc<Database>, state: &SessionState, text: &str, written: Option<&str>) -> (bool, bool) {
     use crate::core::rql::functions;
-    let Some((_, list)) = crate::core::rql::lexer_ir::returning_split(stmt) else { return false };
-    for name in functions::called_routines(database, list) {
+    let mut found = (false, false);
+    for name in functions::called_routines(database, text) {
         let loaded = Box::pin(functions::load(database, Some(&name), state.current_tx())).await.unwrap_or_default();
         let put_in = |r: &functions::Routine| match r.language.as_str() {
             "sql" => crate::core::rql::run_form::is_one_query(&r.body),
             "plpgsql" => functions::plpgsql_return_expression(&r.body).is_some(),
             _ => false,
         };
-        let reads = |r: &functions::Routine| crate::core::sql_scan::contains_ignore_ascii_case(&r.body, b"from");
-        if loaded.iter().any(|r| r.volatility == 'v' && reads(r) && put_in(r)) {
-            return true;
+        let holds = |r: &functions::Routine, word: &str| crate::core::sql_scan::contains_ignore_ascii_case(&r.body, word.as_bytes());
+        // By its name, a view, or a function called in turn.
+        let reaches = |r: &functions::Routine| {
+            written.is_none_or(|table| holds(r, table))
+                || !functions::called_routines(database, &r.body).is_empty()
+                || crate::core::rql::call_scope::Text::new(&r.body).relations().iter().any(|n| database.views.contains(n))
+        };
+        for routine in loaded.iter().filter(|r| holds(r, "from")) {
+            if routine.volatility != 'v' {
+                // It reads as of the statement's start.
+                return (false, false);
+            }
+            if put_in(routine) {
+                found = (true, found.1 || reaches(routine));
+            }
         }
     }
-    false
+    found
 }
 
 /// [`open_mark`] for the write `stmt` whose `RETURNING` may read a table: its

@@ -1197,3 +1197,42 @@ async fn a_query_in_returning_reads_what_was_there_before() {
     }
     assert_eq!(cells(&db, &mut s, "DELETE FROM p RETURNING (SELECT count(*) FROM p)").await, ["6"; 6]);
 }
+
+/// A `VOLATILE` function in the `VALUES` or the `RETURNING` of a write sees
+/// the rows it has written by then, a `STABLE` one and a query none of them;
+/// one in an `UPDATE` of a table without a key is run for each row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volatile_function_sees_the_rows_written_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT)",
+        "CREATE FUNCTION cv() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'",
+        "CREATE FUNCTION cs() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM t'",
+        "CREATE FUNCTION cp(k int) RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM t WHERE id <= k); END'",
+        "CREATE TABLE s (id INT, v INT)",
+        "INSERT INTO s VALUES (1, 10), (2, 20)",
+        "CREATE TABLE k (id INT, a FLOAT8)",
+        "INSERT INTO k VALUES (1, 0), (2, 0)",
+        "CREATE FUNCTION fv(k int) RETURNS float8 LANGUAGE sql AS 'SELECT v + random() FROM s WHERE s.id = k'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        ("INSERT INTO t VALUES (1, cv()), (2, cv()), (3, 2) RETURNING id, n, cv()", &["1,0,1", "2,1,2", "3,2,3"][..]),
+        ("INSERT INTO t (id) VALUES (4), (5) RETURNING cv(), cp(4)", &["4,4", "5,4"]),
+        ("INSERT INTO t (n, id) VALUES (cv(), 6), (cp(6), 7) RETURNING n", &["5", "6"]),
+        ("INSERT INTO t (id, n) VALUES (8, cs()), (9, cs()) RETURNING n, cs()", &["7,7", "7,7"]),
+        ("UPDATE t SET n = 0 WHERE id > 6 RETURNING id, cv()", &["7,9", "8,9", "9,9"]),
+        ("DELETE FROM t WHERE id > 7 RETURNING id, cs()", &["8,9", "9,9"]),
+        ("DELETE FROM t WHERE id > 5 RETURNING id, cv()", &["6,6", "7,5"]),
+        ("INSERT INTO t VALUES (1, cv()), (9, cv()) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING id, n", &["1,5", "9,5"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    ok(&db, &mut s, "UPDATE k SET a = fv(id)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM k ORDER BY id").await, ["1,10", "2,20"]);
+    // Two rows alike, which are to have values of their own.
+    ok(&db, &mut s, "INSERT INTO k VALUES (3, 0), (3, 0)").await;
+    assert_eq!(refused(&db, &mut s, "UPDATE k SET a = fv(id)").await.0, "0A000");
+}

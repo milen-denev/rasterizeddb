@@ -460,10 +460,10 @@ where
     // statement for each row.
     let notices = crate::core::notice::hold();
     let mut out = HeldWire::new(database);
-    let now = trigger_whole::returns_as_of_now(database, state, write.text).await;
-    let opened = if now { None } else { trigger_whole::open_returning_mark(database, state, write.text, None) };
+    let goes = std::mem::take(&mut state.as_it_goes);
+    let opened = if goes.returning { None } else { trigger_whole::open_returning_mark(database, state, write.text, None) };
     let (mark, began) = opened.unzip();
-    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, now);
+    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, goes);
     // Its rights are asked: of what is read below, before it is.
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
     let mut ran = Box::pin(write_rows(database, state, &mut out, &write, &fired, result_formats, omit_description)).await;
@@ -607,7 +607,7 @@ async fn write_rows(
         return Ok(Err(e));
     }
     if write.verb == Verb::Insert {
-        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true)).await? {
+        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true, false)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };
