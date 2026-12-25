@@ -1235,6 +1235,13 @@ async fn a_volatile_function_sees_the_rows_written_before() {
     // Two rows alike, which are to have values of their own.
     ok(&db, &mut s, "INSERT INTO k VALUES (3, 0), (3, 0)").await;
     assert_eq!(refused(&db, &mut s, "UPDATE k SET a = fv(id)").await.0, "0A000");
+    // A key that may be NULL names the rows for as long as none is.
+    ok(&db, &mut s, "CREATE TABLE ku (id INT UNIQUE, a FLOAT8)").await;
+    ok(&db, &mut s, "INSERT INTO ku VALUES (1, 0), (2, 0)").await;
+    ok(&db, &mut s, "UPDATE ku SET a = fv(id)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM ku ORDER BY id").await, ["1,10", "2,20"]);
+    ok(&db, &mut s, "INSERT INTO ku VALUES (NULL, 0), (NULL, 0)").await;
+    assert_eq!(refused(&db, &mut s, "UPDATE ku SET a = fv(id)").await.0, "0A000");
 }
 
 /// `ON CONFLICT DO NOTHING` that meets a row its block's snapshot does not

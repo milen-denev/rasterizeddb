@@ -4051,8 +4051,9 @@ pub(crate) fn exists_other_than_for_tests(inner: &str, outer: &[String], negated
 /// `sql`, an `UPDATE` or `DELETE`, rewritten by
 /// `correlated::rewrite_write_where` when its `WHERE` holds a correlated
 /// subquery, after an `EXISTS` that compares the row by anything but `=` is
-/// counted (`exists_as_counts`); `None` when it holds none.
-fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> Option<Result<WriteWhere, String>> {
+/// counted (`exists_as_counts`); `None` when it holds none. `by_values`: see
+/// [`has_null_key`].
+fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool, by_values: bool) -> Option<Result<WriteWhere, String>> {
     let in_from = subquery_select_list_functions(sql);
     let sql = in_from.as_deref().unwrap_or(sql);
     let qualified = qualify_outer_function_args(sql);
@@ -4071,9 +4072,8 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let key = match database.schema_view(&target) {
         Some(view) => {
             let schema = view.schema();
-            // (A `UNIQUE` that may be NULL does not find every row.)
             let named = identifying_key(schema)
-                .filter(|k| k.names_every_row(schema))
+                .filter(|_| !by_values)
                 .map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
             crate::core::rql::correlated::RowKey::of(&schema.fields, named)
         }
@@ -4089,6 +4089,36 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
         // it now reads. Left as it was, it was refused.
         None => counted.or(as_exists).map(|plain| Ok(WriteWhere::Plain(plain))),
     }
+}
+
+/// [`correlated_write_where`], each row named by all its values where the key
+/// does not name every row there is.
+async fn write_where(sql: &str, database: &Arc<Database>, delete: bool, tx: TxId) -> Option<Result<WriteWhere, String>> {
+    let made = correlated_write_where(sql, database, delete, false);
+    if !matches!(made, Some(Ok(WriteWhere::Joined(_)))) {
+        return made;
+    }
+    let target = sql.split_whitespace().nth(if delete { 2 } else { 1 }).unwrap_or("").trim_matches('"');
+    match Box::pin(has_null_key(target, database, tx)).await {
+        Ok(false) => made,
+        Ok(true) => correlated_write_where(sql, database, delete, true),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Whether a row of `table` has a NULL for the nullable `UNIQUE` that stands
+/// for its key, which then does not find it. Asked, as rows compared by all
+/// their values are compared each with each.
+async fn has_null_key(table: &str, database: &Arc<Database>, tx: TxId) -> Result<bool, String> {
+    use crate::core::rql::views::quote_ident;
+    let sql = {
+        let Some(view) = database.schema_view(table) else { return Ok(false) };
+        let schema = view.schema();
+        let Some(key) = identifying_key(schema).filter(|key| !key.names_every_row(schema)) else { return Ok(false) };
+        let nulls: Vec<String> = key.names().map(|name| format!("{} IS NULL", quote_ident(name))).collect();
+        format!("SELECT 1 FROM {} WHERE {} LIMIT 1", quote_ident(&schema.name), nulls.join(" OR "))
+    };
+    Ok(!run_subquery_for(&sql, database, tx, SubqueryNeed::Existence).await?.is_empty())
 }
 
 /// What [`correlated_write_where`] made of a write.
@@ -13195,7 +13225,7 @@ async fn delete_using_join(
     // through the partitioned `DELETE`, each routed by the key to its one
     // partition (§1b).
     let mut keyed = true;
-    let mut told_by_key = false;
+    let told_by_key;
     let key = {
         let table_ref = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = table_ref
@@ -38774,7 +38804,7 @@ async fn execute_with_need_inner(
             // values (`correlated::rewrite_write_where`). It was refused ("a
             // correlated EXISTS can compare an outer column only with `=`").
             if let QueryPurpose::UpdateRow(sql) = &query {
-                match correlated_write_where(sql, &database, false) {
+                match Box::pin(write_where(sql, &database, false, tx)).await {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
                         let rewritten = match Box::pin(fold_joined_condition(rewritten, false, &database, tx)).await {
                             Ok(folded) => folded,
@@ -38828,11 +38858,15 @@ async fn execute_with_need_inner(
                 if crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
                 {
                     let target = sql.split_whitespace().nth(1).unwrap_or("").trim_matches('"').to_string();
+                    let by_values = match Box::pin(has_null_key(&target, &database, tx)).await {
+                        Ok(by_values) => by_values,
+                        Err(e) => return ddl_error(&e),
+                    };
                     let key = match database.schema_view(&target) {
                         Some(view) => {
                             let schema = view.schema();
                             let named = identifying_key(schema)
-                                .filter(|k| k.names_every_row(schema))
+                                .filter(|_| !by_values)
                                 .map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
                             crate::core::rql::correlated::RowKey::of(&schema.fields, named)
                         }
@@ -39619,7 +39653,7 @@ async fn execute_with_need_inner(
             // A correlated subquery in the WHERE, as `DELETE … USING` over
             // its values: see the UPDATE arm.
             if let QueryPurpose::DeleteRow(sql) = &query {
-                match correlated_write_where(sql, &database, true) {
+                match Box::pin(write_where(sql, &database, true, tx)).await {
                     Some(Ok(WriteWhere::Joined(rewritten))) => {
                         let rewritten = match Box::pin(fold_joined_condition(rewritten, true, &database, tx)).await {
                             Ok(folded) => folded,
