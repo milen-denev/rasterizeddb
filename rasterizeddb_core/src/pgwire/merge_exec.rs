@@ -690,6 +690,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let WithMerge { defs, rest, makes } = statement;
+    // Each is read as it is run: one that cannot be, before any of them is.
+    for def in &defs {
+        if let Some(Err((code, message))) = parse_merge(crate::core::sql_scan::after_leading_comments(def.body.trim())) {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     if let Some(crate::core::rql::merge::Makes { head, with_data: false }) = &makes {
         // The table is made as the query is described, which is not run.
         let mut of_views = OfViews::new();

@@ -5,6 +5,7 @@
 //! `merge_action()`). Parsed here; run by `pgwire::merge_exec`.
 
 use crate::core::rql::join::find_keyword;
+use crate::core::rql::lock_set::{Tok, is_kw, past_parens, reserved, tokens_spanned};
 
 /// A refusal: its SQLSTATE and message.
 pub type Refusal = (&'static str, String);
@@ -69,19 +70,152 @@ fn ident(word: &str) -> String {
     }
 }
 
-/// `name [AS] alias` (or `name`): the relation and its alias.
-fn relation_and_alias(text: &str) -> Option<(String, String)> {
-    let text = text.trim();
-    let mut words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
+/// PostgreSQL's refusal of the token at `at` of `text`, or of its end.
+fn near(text: &str, spans: &[std::ops::Range<usize>], at: usize) -> Refusal {
+    let message = match spans.get(at).and_then(|span| text.get(span.clone())) {
+        Some(word) => format!("syntax error at or near \"{word}\""),
+        None => "syntax error at end of input".to_string(),
+    };
+    ("42601", message)
+}
+
+/// `name [*] [[AS] alias]`: the relation and its alias. A word more is no
+/// part of either: `MERGE INTO t AS a WHERE a.id = 1 USING …` lost its
+/// condition.
+fn relation_and_alias(text: &str) -> Result<(String, String), Refusal> {
+    let (toks, spans) = tokens_spanned(text);
+    let word = |i: usize| matches!(toks.get(i), Some(Tok::Word { .. }));
+    if toks.first().is_some_and(|t| is_kw(t, "ONLY")) && word(1) {
+        return Err(("0A000", "MERGE INTO ONLY is not supported".to_string()));
     }
-    let name = ident(crate::core::sql_scan::last_name_segment(words.remove(0)));
-    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
-        words.remove(0);
+    if !word(0) {
+        return Err(near(text, &spans, 0));
     }
-    let alias = words.first().map(|a| ident(a)).unwrap_or_else(|| name.clone());
-    Some((name, alias))
+    let mut at = 0;
+    while toks.get(at + 1) == Some(&Tok::Punct('.')) && word(at + 2) {
+        at += 2;
+    }
+    let name = ident(&text[spans[at].clone()]);
+    at += 1;
+    if toks.get(at) == Some(&Tok::Punct('*')) {
+        at += 1;
+    }
+    let named = toks.get(at).is_some_and(|t| is_kw(t, "AS"));
+    at += usize::from(named);
+    let mut alias = name.clone();
+    match toks.get(at) {
+        Some(t @ Tok::Word { .. }) if names_a_relation(t, named) => {
+            alias = ident(&text[spans[at].clone()]);
+            at += 1;
+        }
+        None if !named => {}
+        _ => return Err(near(text, &spans, at)),
+    }
+    if at < toks.len() { Err(near(text, &spans, at)) } else { Ok((name, alias)) }
+}
+
+/// Whether the word can be an alias, after `AS` or without it.
+fn names_a_relation(word: &Tok<'_>, named: bool) -> bool {
+    !reserved(word) || is_kw(word, "CONFLICT") || (named && (is_kw(word, "SET") || is_kw(word, "VALUES")))
+}
+
+/// The refusal of what is written after a source's alias: `USING u AS s WHERE
+/// …`. A join is read as it is by who runs it.
+fn after_source(text: &str) -> Option<Refusal> {
+    let (toks, spans) = tokens_spanned(text);
+    let mut depth = 0usize;
+    for tok in &toks {
+        match tok {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            t if depth == 0 && ["JOIN", "LATERAL", "ORDINALITY", "TABLESAMPLE", "ROWS"].iter().any(|w| is_kw(t, w)) => return None,
+            _ => {}
+        }
+    }
+    let is = |i: usize, c: char| toks.get(i) == Some(&Tok::Punct(c));
+    let mut at = usize::from(toks.first().is_some_and(|t| is_kw(t, "ONLY")));
+    if !is(at, '(') {
+        while is(at + 1, '.') {
+            at += 2;
+        }
+        at += 1;
+    }
+    if is(at, '(') {
+        at = past_parens(&toks, at);
+    }
+    at += usize::from(is(at, '*'));
+    let named = toks.get(at).is_some_and(|t| is_kw(t, "AS"));
+    at += usize::from(named);
+    let alias = matches!(toks.get(at), Some(t @ Tok::Word { .. }) if names_a_relation(t, named));
+    at += usize::from(alias);
+    // Its columns, or a function's: `f() AS (a int)`.
+    if (alias || named) && is(at, '(') {
+        at = past_parens(&toks, at);
+    }
+    (at < toks.len()).then(|| near(text, &spans, at))
+}
+
+/// The refusal of a token at the top level of the expression `text` that
+/// belongs to no expression: a comma, a clause's word (`ON t.id = s.id WHERE
+/// …`), a `WHEN` of no `CASE`.
+fn past_expression(text: &str) -> Option<Refusal> {
+    const CLAUSES: &[&str] =
+        &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "WINDOW"];
+    // After one of these an operand stands, which may be a column of such a
+    // name, or a name for one.
+    const BEFORE_AN_OPERAND: &[&str] =
+        &["AS", "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "TO", "BETWEEN", "FROM", "ESCAPE", "CASE", "WHEN", "THEN", "ELSE", "WITHIN", "SYMMETRIC"];
+    let (toks, spans) = tokens_spanned(text);
+    let (mut depth, mut cases) = (0usize, 0usize);
+    for (i, tok) in toks.iter().enumerate() {
+        let before = i.checked_sub(1).map(|p| &toks[p]);
+        match tok {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            _ if depth > 0 || before == Some(&Tok::Punct('.')) => {}
+            Tok::Punct(',' | ';') => return Some(near(text, &spans, i)),
+            t if is_kw(t, "CASE") => cases += 1,
+            t if is_kw(t, "END") => cases = cases.saturating_sub(1),
+            t if is_kw(t, "WHEN") && cases == 0 => return Some(near(text, &spans, unknown_when(&toks, i))),
+            t if CLAUSES.iter().any(|w| is_kw(t, w)) => {
+                let operand = match before {
+                    None => !is_kw(t, "WHERE"),
+                    Some(Tok::Punct(c)) => !matches!(c, ')' | ']'),
+                    Some(Tok::Other) => false,
+                    Some(word) => BEFORE_AN_OPERAND.iter().any(|w| is_kw(word, w)),
+                };
+                if !operand {
+                    return Some(near(text, &spans, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The token of the clause at `at` that PostgreSQL would stop at: in a `WHEN`
+/// no reader took for a clause's, the word that is not `MATCHED`.
+fn unknown_when(toks: &[Tok<'_>], at: usize) -> usize {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    match (kw(at, "WHEN"), kw(at + 1, "NOT")) {
+        (true, true) => at + 2,
+        (true, false) => at + 1,
+        _ => at,
+    }
+}
+
+/// The parts of a comma list, none of them empty.
+fn listed(text: &str) -> Result<Vec<&str>, Refusal> {
+    let parts = crate::core::sql_scan::split_top_level(text, b',');
+    // The splitter leaves out an empty last one.
+    if parts.is_empty() || tokens_spanned(text).0.last() == Some(&Tok::Punct(',')) {
+        return Err(("42601", "syntax error at or near \")\"".to_string()));
+    }
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(("42601", "syntax error at or near \",\"".to_string()));
+    }
+    Ok(parts)
 }
 
 /// The alias a `USING` source is known by: the word after it (past a column
@@ -204,11 +338,14 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
     let syntax = |what: &str| ("42601", format!("syntax error in MERGE: {what}"));
     let into = find_keyword(text, "INTO", 0).ok_or_else(|| syntax("expected INTO"))? + 4;
     let using = find_keyword(text, "USING", into).ok_or_else(|| syntax("expected USING"))?;
-    let (target, target_alias) = relation_and_alias(&text[into..using]).ok_or_else(|| syntax("expected a target table"))?;
+    let (target, target_alias) = relation_and_alias(&text[into..using])?;
     let on = find_keyword(text, "ON", using).ok_or_else(|| syntax("expected ON"))?;
     let source = text[using + 5..on].trim().to_string();
     if source.is_empty() {
         return Err(syntax("expected a source"));
+    }
+    if let Some(refusal) = after_source(&source) {
+        return Err(refusal);
     }
     let source_alias = source_alias(&source).ok_or_else(|| {
         // One with a table whose columns are not known where it is read
@@ -217,29 +354,47 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
     })?;
     let first_when = crate::core::rql::join::find_outside_case(text, "WHEN", on).ok_or_else(|| syntax("expected WHEN"))?;
     let on_cond = text[on + 2..first_when].trim().to_string();
+    // Without one every row of the target matched.
+    if tokens_spanned(&on_cond).0.is_empty() {
+        return Err(("42601", format!("syntax error at or near \"{}\"", &text[first_when..first_when + 4])));
+    }
+    if let Some(refusal) = past_expression(&on_cond) {
+        return Err(refusal);
+    }
     let returning_at = find_keyword(text, "RETURNING", first_when);
     let clauses_text = &text[first_when..returning_at.unwrap_or(text.len())];
     let returning = returning_at.map(|at| text[at + 9..].trim().to_string());
+    if let Some(list) = &returning {
+        let end = |_| ("42601", "syntax error at end of input".to_string());
+        if let Some(refusal) = listed(list).map_err(end)?.into_iter().find_map(past_expression) {
+            return Err(refusal);
+        }
+    }
 
     // Each clause runs from its WHEN to the next top-level WHEN that opens
     // a clause (`WHEN [NOT] MATCHED`), not a CASE's WHEN.
     let mut starts = Vec::new();
     let mut from = 0;
     while let Some(at) = crate::core::rql::join::find_outside_case(clauses_text, "WHEN", from) {
-        let after = clauses_text[at + 4..].trim_start().to_ascii_uppercase();
-        let whole = |word: &str| after.strip_prefix(word).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
-        if whole("MATCHED") || after.starts_with("NOT MATCHED") || after.starts_with("NOT\n") {
+        use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+        let mut after = after_leading_comments(&clauses_text[at + 4..]);
+        if starts_with_keyword(after, "NOT") {
+            after = after_leading_comments(&after[3..]);
+        }
+        if starts_with_keyword(after, "MATCHED") {
             starts.push(at);
         }
         from = at + 4;
+    }
+    // One before the first that is read would be lost.
+    if starts.first() != Some(&0) {
+        let (toks, spans) = tokens_spanned(clauses_text);
+        return Err(near(clauses_text, &spans, unknown_when(&toks, 0)));
     }
     let mut clauses = Vec::new();
     for (i, start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(clauses_text.len());
         clauses.push(clause(clauses_text[start + 4..end].trim())?);
-    }
-    if clauses.is_empty() {
-        return Err(syntax("expected WHEN [NOT] MATCHED"));
     }
     Ok(Merge { target, target_alias, source, source_alias, on: on_cond, clauses, returning })
 }
@@ -299,11 +454,12 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
             return Err(syntax("expected NOT MATCHED"));
         }
         let after = after[7..].trim_start();
-        let upper_after = after.to_ascii_uppercase();
-        if upper_after.starts_with("BY SOURCE") {
-            (WhenKind::NotMatchedBySource, &after[9..])
-        } else if upper_after.starts_with("BY TARGET") {
-            (WhenKind::NotMatchedByTarget, &after[9..])
+        let (toks, spans) = tokens_spanned(after);
+        let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+        if kw(0, "BY") && kw(1, "SOURCE") {
+            (WhenKind::NotMatchedBySource, &after[spans[1].end..])
+        } else if kw(0, "BY") && kw(1, "TARGET") {
+            (WhenKind::NotMatchedByTarget, &after[spans[1].end..])
         } else {
             (WhenKind::NotMatchedByTarget, after)
         }
@@ -315,21 +471,49 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
     let condition = if head.is_empty() {
         None
     } else if head.len() >= 3 && head.as_bytes()[..3].eq_ignore_ascii_case(b"AND") {
-        Some(head[3..].trim().to_string())
+        let condition = head[3..].trim();
+        if !head[3..].starts_with(|c: char| c.is_whitespace() || !(c.is_alphanumeric() || c == '_')) {
+            return Err(syntax(&format!("unexpected \"{head}\"")));
+        }
+        if tokens_spanned(condition).0.is_empty() {
+            return Err(("42601", "syntax error at or near \"THEN\"".to_string()));
+        }
+        if let Some(refusal) = past_expression(condition) {
+            return Err(refusal);
+        }
+        Some(condition.to_string())
     } else {
         return Err(syntax(&format!("unexpected \"{head}\"")));
     };
     let action_text = rest[then + 4..].trim();
-    let upper = action_text.to_ascii_uppercase();
-    let action = if upper.starts_with("DO NOTHING") {
+    // Every word of it is read: `DELETE WHERE …`, or a misspelt `WHEN` after
+    // it, was left out and the action done to every row that matched.
+    let (toks, spans) = tokens_spanned(action_text);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let ends = |at: usize| if at < toks.len() { Err(near(action_text, &spans, unknown_when(&toks, at))) } else { Ok(()) };
+    let action = if kw(0, "DO") {
+        if !kw(1, "NOTHING") {
+            return Err(near(action_text, &spans, 1));
+        }
+        ends(2)?;
         Action::Nothing
-    } else if upper.starts_with("DELETE") {
+    } else if kw(0, "DELETE") {
+        ends(1)?;
         Action::Delete
-    } else if upper.starts_with("UPDATE") {
-        let set = find_keyword(action_text, "SET", 0).ok_or_else(|| syntax("UPDATE needs SET"))? + 3;
+    } else if kw(0, "UPDATE") {
+        if !kw(1, "SET") {
+            return Err(near(action_text, &spans, 1));
+        }
+        let set = spans[1].end;
         let mut assignments = Vec::new();
-        for piece in crate::core::sql_scan::split_top_level(&action_text[set..], b',') {
+        for piece in listed(&action_text[set..]).map_err(|_| syntax("SET needs column = expression"))? {
             let (column, expr) = piece.split_once('=').ok_or_else(|| syntax("SET needs column = expression"))?;
+            if tokens_spanned(expr).0.is_empty() {
+                return Err(syntax("SET needs column = expression"));
+            }
+            if let Some(refusal) = past_expression(expr) {
+                return Err(refusal);
+            }
             let column = column.trim();
             if column.starts_with('(') {
                 assignments.extend(row_assignment(column, expr.trim())?);
@@ -338,28 +522,35 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
             assignments.push((ident(crate::core::sql_scan::last_name_segment(column)), expr.trim().to_string()));
         }
         Action::Update(assignments)
-    } else if upper.starts_with("INSERT") {
-        let rest = action_text[6..].trim();
-        let (columns, rest) = if rest.starts_with('(') {
-            let close = crate::core::sql_scan::matching_close(rest, 0).ok_or_else(|| syntax("unbalanced INSERT column list"))?;
-            let columns = crate::core::sql_scan::split_top_level(&rest[1..close], b',').into_iter().map(ident).collect();
-            (Some(columns), rest[close + 1..].trim())
-        } else {
-            (None, rest)
+    } else if kw(0, "INSERT") {
+        // What stands between the parenthesis at `open` and its own, and the
+        // token past that.
+        let between = |open: usize| -> Result<(&str, usize), Refusal> {
+            let past = past_parens(&toks, open);
+            match toks[open + 1..past].last() {
+                Some(Tok::Punct(')')) => Ok((&action_text[spans[open].end..spans[past - 1].start], past)),
+                _ => Err(syntax("unbalanced parentheses in INSERT")),
+            }
         };
-        let upper_rest = rest.to_ascii_uppercase();
-        if upper_rest.starts_with("OVERRIDING") {
+        let (columns, at) = if toks.get(1) == Some(&Tok::Punct('(')) {
+            let (list, past) = between(1)?;
+            (Some(listed(list)?.into_iter().map(ident).collect()), past)
+        } else {
+            (None, 1)
+        };
+        if kw(at, "OVERRIDING") {
             return Err(("0A000", "MERGE INSERT OVERRIDING is not supported yet".to_string()));
         }
-        if upper_rest.starts_with("DEFAULT VALUES") {
+        if kw(at, "DEFAULT") && kw(at + 1, "VALUES") {
+            ends(at + 2)?;
             Action::Insert { columns, values: None }
-        } else if upper_rest.starts_with("VALUES") {
-            let open = rest.find('(').ok_or_else(|| syntax("VALUES needs a tuple"))?;
-            let close = crate::core::sql_scan::matching_close(rest, open).ok_or_else(|| syntax("unbalanced VALUES"))?;
-            let values = crate::core::sql_scan::split_top_level(&rest[open + 1..close], b',')
-                .into_iter()
-                .map(|v| v.trim().to_string())
-                .collect();
+        } else if kw(at, "VALUES") {
+            if toks.get(at + 1) != Some(&Tok::Punct('(')) {
+                return Err(near(action_text, &spans, at + 1));
+            }
+            let (list, past) = between(at + 1)?;
+            ends(past)?;
+            let values = listed(list)?.into_iter().map(|v| v.trim().to_string()).collect();
             Action::Insert { columns, values: Some(values) }
         } else {
             return Err(syntax("INSERT needs VALUES or DEFAULT VALUES"));
@@ -382,6 +573,84 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Words the clauses do not have: each was left out, and the action done
+    /// to every row that matched.
+    #[test]
+    fn a_word_of_no_clause_is_refused() {
+        let refusal = |sql: &str| parse_merge(sql).unwrap().err();
+        for (then, word) in [
+            ("MATCHED THEN DELETE WHERE t.id = 2", "WHERE"),
+            ("MATCHED THEN DELETE LIMIT 1", "LIMIT"),
+            ("MATCHED THEN DELETE AND t.id = 2", "AND"),
+            ("MATCHED THEN DELETE junk", "junk"),
+            ("MATCHED THEN DELETE WHEN MATCHD AND t.id = 3 THEN DO NOTHING", "MATCHD"),
+            ("MATCHED THEN DELETE WHEN NOT MATCHD THEN INSERT (id) VALUES (s.id)", "MATCHD"),
+            ("MATCHD THEN DO NOTHING WHEN MATCHED THEN DELETE", "MATCHD"),
+            ("MATCHED THEN DO NOTHING junk", "junk"),
+            ("MATCHED THEN DO junk", "junk"),
+            ("MATCHED THEN UPDATE WHERE t.id = 1 SET v = 1", "WHERE"),
+            ("MATCHED THEN UPDATE t SET v = 1", "t"),
+            ("MATCHED THEN UPDATE SET v = 1 WHERE t.id = 2", "WHERE"),
+            ("MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHD THEN DELETE", "MATCHD"),
+            ("MATCHED AND t.id = 1 WHERE true THEN DELETE", "WHERE"),
+            ("MATCHED AND t.id = 1, THEN DELETE", ","),
+            ("NOT MATCHED THEN INSERT (id, v) VALUES (s.id, 1) WHERE s.id > 5", "WHERE"),
+            ("NOT MATCHED THEN INSERT (id, v) VALUES (1, 1), (2, 2)", ","),
+            ("NOT MATCHED THEN INSERT (id, v) junk VALUES (1, 1)", ""),
+            ("NOT MATCHED THEN INSERT VALUES junk (1, 1)", "junk"),
+            ("NOT MATCHED THEN INSERT (id,) VALUES (1)", ")"),
+            ("MATCHED AND THEN DELETE", ""),
+            ("MATCHED THEN UPDATE SET v = 1,", ""),
+            ("MATCHED THEN UPDATE SET", ""),
+            ("MATCHED THEN UPDATE SET v =", ""),
+            ("MATCHED THEN DELETE RETURNING t.id WHERE t.id = 1", "WHERE"),
+            ("NOT MATCHED THEN INSERT (id, v) VALUES (1,, 2)", ","),
+            ("NOT MATCHED THEN INSERT () VALUES (1)", ")"),
+            ("NOT MATCHED THEN INSERT DEFAULT VALUES junk", "junk"),
+        ] {
+            let sql = format!("MERGE INTO t USING s ON t.id = s.id WHEN {then}");
+            let (code, message) = refusal(&sql).unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(code, "42601", "{sql}");
+            assert!(word.is_empty() || message == format!("syntax error at or near \"{word}\""), "{sql}: {message}");
+        }
+        for (head, word) in [
+            ("t AS a WHERE a.id = 1 USING s ON a.id = s.id", "WHERE"),
+            ("t a junk USING s ON a.id = s.id", "junk"),
+            ("t WHERE USING s ON t.id = s.id", "WHERE"),
+            ("t AS USING s ON t.id = s.id", ""),
+            ("t USING s x junk ON t.id = x.id", "junk"),
+            ("t USING s WHERE s.id = 1 ON t.id = s.id", "WHERE"),
+            ("t USING (SELECT 1 AS id) x junk ON t.id = x.id", "junk"),
+            ("t USING s ON", "WHEN"),
+            ("t USING s ON /* n */", "WHEN"),
+            ("t USING s ON WHERE t.id = s.id", "WHERE"),
+            ("t USING s ON t.id = s.id WHERE s.id = 1", "WHERE"),
+            ("t USING s ON t.id = s.id,", ","),
+        ] {
+            let sql = format!("MERGE INTO {head} WHEN MATCHED THEN DELETE");
+            let (code, message) = refusal(&sql).unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(code, "42601", "{sql}");
+            assert!(word.is_empty() || message == format!("syntax error at or near \"{word}\""), "{sql}: {message}");
+        }
+        assert_eq!(refusal("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING").unwrap().0, "42601");
+        for sql in [
+            "MERGE INTO t * AS a USING s ON a.id = s.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO public.t \"A b\" USING public.s AS x (k, v) ON \"A b\".id = x.k AND x.v IN (1, 2) WHEN MATCHED THEN DELETE",
+            "MERGE INTO t USING generate_series(1, 4) g(id) ON t.id = g.id WHEN NOT MATCHED THEN INSERT VALUES (g.id, DEFAULT)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN NOT  MATCHED  BY  TARGET THEN INSERT (id) VALUES (s.id)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND (t.v > 1 OR s.v IS DISTINCT FROM t.v) THEN DELETE;",
+            "MERGE INTO t USING s ON t.id = CASE WHEN s.id > 1 THEN 1 ELSE 2 END WHEN MATCHED THEN DO NOTHING",
+            "MERGE INTO t USING s ON t.id = s.id AND t.tags = ARRAY[1, 2] WHEN MATCHED THEN UPDATE SET v = s.limit, w = t.v + limit",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT x, y FROM u WHERE u.id = s.id ORDER BY x LIMIT 1)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN /* gone */ DELETE -- all\n WHEN NOT MATCHED THEN DO NOTHING",
+            "MERGE INTO t USING a JOIN b ON a.id = b.id ON t.id = a.id WHEN MATCHED THEN DELETE",
+            "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE RETURNING *",
+            "MERGE INTO t USING (SELECT a.id FROM a JOIN b ON a.id = b.id) AS x (id) ON t.id = x.id WHEN MATCHED THEN DELETE RETURNING t.id AS limit, CASE WHEN t.v > 1 THEN 1 END",
+        ] {
+            assert_eq!(refusal(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn a_merge_is_read() {
