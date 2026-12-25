@@ -35,7 +35,7 @@ impl Rows<'_> {
     }
 }
 
-fn ident(b: u8) -> bool {
+pub(crate) fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
@@ -129,12 +129,12 @@ fn comment(b: &[u8], i: usize) -> Option<(usize, bool)> {
 }
 
 /// The end of the quoted run or comment that starts at `i`.
-fn skip(b: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn skip(b: &[u8], i: usize) -> Option<usize> {
     quoted(b, i).or_else(|| comment(b, i)).map(|(end, _)| end)
 }
 
 /// Past the white space and the comments at `i`.
-fn gap(b: &[u8], mut i: usize) -> usize {
+pub(crate) fn gap(b: &[u8], mut i: usize) -> usize {
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
             i += 1;
@@ -253,6 +253,50 @@ pub fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
             }
         }
         None
+    })
+}
+
+/// The words of `text` outside its comments, those in its quotes among them: a
+/// body, or a statement given to a function, is a string.
+pub fn words_in_quotes_too(text: &str) -> impl Iterator<Item = &str> {
+    let b = text.as_bytes();
+    // `quoted_to`: where the quote that `i` is in ends. A comment is one
+    // outside of quotes alone.
+    let (mut i, mut quoted_to) = (0usize, 0usize);
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            if i >= quoted_to {
+                if let Some((end, _)) = comment(b, i) {
+                    i = end;
+                    continue;
+                }
+                if let Some((end, _)) = quoted(b, i) {
+                    quoted_to = end;
+                    i += 1;
+                    continue;
+                }
+            }
+            if ident(b[i]) {
+                let from = i;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                return Some(&text[from..i]);
+            }
+            i += 1;
+        }
+        None
+    })
+}
+
+/// The statements of `text`, each without its `;`.
+pub fn statements(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let end = find(text, b';');
+        rest = end.map(|at| &text[at + 1..]);
+        Some(&text[..end.unwrap_or(text.len())])
     })
 }
 
@@ -516,6 +560,10 @@ mod tests {
         let read = |sql: &'static str| words(sql).map(|(_, w)| w).collect::<Vec<_>>();
         assert_eq!(read("a 'b' \"c\" /* d */ -- e\rf $$g$$ $x$h$x$ i"), ["a", "f", "i"]);
         assert_eq!(find("\"a(\" /* ( */ (", b'('), Some(13));
+        let read = |sql: &'static str| words_in_quotes_too(sql).collect::<Vec<_>>();
+        assert_eq!(read("a 'b -- c' /* 'd */ \"e\" -- f\r$x$ g /* h $x$ 'open i"), ["a", "b", "c", "e", "x", "g", "h", "x", "open", "i"]);
+        let read = |sql: &'static str| statements(sql).collect::<Vec<_>>();
+        assert_eq!(read("a ';' -- ;\r;$$ ; $$ /* ; */; "), ["a ';' -- ;\r", "$$ ; $$ /* ; */", " "]);
     }
 
     #[test]

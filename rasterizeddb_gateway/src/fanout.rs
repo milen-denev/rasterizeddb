@@ -2983,69 +2983,73 @@ fn type_name(oid: u32) -> &'static str {
 }
 
 /// `text` with every table in `renames` written as its temporary, outside
-/// string literals. A dotted name is read part by part:
+/// strings and comments. A dotted name is read part by part:
 /// - `t` is a relation;
 /// - `public.t` is a relation (the schema dropped: temporaries are not in it);
 /// - `t.c` is a column of `t` (the qualifier renamed);
 /// - `s.t.c` likewise.
 fn rename_tables(text: &str, renames: &[(String, String)]) -> String {
+    use crate::split::{gap, ident, skip};
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 64);
-    let mut i = 0;
+    let (mut i, mut copied) = (0usize, 0usize);
     let temp_of = |part: &str| {
-        let name = if part.starts_with('"') { part.trim_matches('"').to_string() } else { part.to_ascii_lowercase() };
+        let name = match part.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted).replace("\"\"", "\""),
+            None => part.to_ascii_lowercase(),
+        };
         renames.iter().find(|(t, _)| *t == name).map(|(_, temp)| quote_ident(temp))
     };
+    let begins = |c: u8| c == b'"' || (ident(c) && !c.is_ascii_digit());
     while i < b.len() {
         let c = b[i];
-        if c == b'\'' {
-            let end = b[i + 1..].iter().position(|&x| x == b'\'').map_or(b.len(), |p| i + 2 + p);
-            out.push_str(&text[i..end.min(b.len())]);
-            i = end;
-            continue;
-        }
-        let ident_start = (c.is_ascii_alphabetic() || c == b'_' || c == b'"') && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'));
-        if !ident_start {
-            out.push(c as char);
-            i += 1;
-            continue;
+        if c != b'"' {
+            if let Some(end) = skip(b, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            if !begins(c) || (i > 0 && (ident(b[i - 1]) || b[i - 1] == b'$')) {
+                i += 1;
+                continue;
+            }
         }
         // The dotted chain's parts.
         let mut parts: Vec<&str> = Vec::new();
-        let mut j = i;
-        loop {
-            let s = j;
-            if j < b.len() && b[j] == b'"' {
-                j += 1 + b[j + 1..].iter().position(|&x| x == b'"').map_or(b.len() - j - 1, |p| p + 1);
-            } else {
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
+        let mut from = i;
+        let end = loop {
+            let to = match b[from] {
+                b'"' => skip(b, from).unwrap_or(b.len()),
+                _ => from + b[from..].iter().take_while(|c| ident(**c)).count(),
+            };
+            parts.push(&text[from..to]);
+            let dot = gap(b, to);
+            let next = gap(b, dot + 1);
+            if b.get(dot) != Some(&b'.') || !b.get(next).is_some_and(|c| begins(*c)) {
+                break to;
             }
-            parts.push(&text[s..j.min(text.len())]);
-            if j < b.len() && b[j] == b'.' && b.get(j + 1).is_some_and(|n| n.is_ascii_alphabetic() || *n == b'_' || *n == b'"') {
-                j += 1;
-                continue;
-            }
-            break;
-        }
-        let is_public = |p: &str| p.eq_ignore_ascii_case("public") || p == "\"public\"";
-        let rendered: Vec<String> = match parts.len() {
-            1 => vec![temp_of(parts[0]).unwrap_or_else(|| parts[0].to_string())],
-            2 if is_public(parts[0]) => match temp_of(parts[1]) {
-                Some(t) => vec![t],
-                None => parts.iter().map(|p| p.to_string()).collect(),
-            },
-            2 => vec![temp_of(parts[0]).unwrap_or_else(|| parts[0].to_string()), parts[1].to_string()],
-            _ if is_public(parts[0]) => match temp_of(parts[1]) {
-                Some(t) => std::iter::once(t).chain(parts[2..].iter().map(|p| p.to_string())).collect(),
-                None => parts.iter().map(|p| p.to_string()).collect(),
-            },
-            _ => parts.iter().map(|p| p.to_string()).collect(),
+            from = next;
         };
-        out.push_str(&rendered.join("."));
-        i = j;
+        let is_public = |p: &str| p.eq_ignore_ascii_case("public") || p == "\"public\"";
+        // What the temporary stands for: the schema and the table, or the
+        // table alone.
+        let (table, stands_for) = match parts.len() {
+            1 => (Some(parts[0]), 1),
+            _ if is_public(parts[0]) => (Some(parts[1]), 2),
+            2 => (Some(parts[0]), 1),
+            _ => (None, 0),
+        };
+        if let Some(temp) = table.and_then(temp_of) {
+            out.push_str(&text[copied..i]);
+            out.push_str(&temp);
+            for part in &parts[stands_for..] {
+                out.push('.');
+                out.push_str(part);
+            }
+            copied = end;
+        }
+        i = end;
     }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -3066,6 +3070,26 @@ mod gather_tests {
             "SELECT \"rdb_gather_1_orders\".id, \"rdb_gather_1_orders\".v FROM \"rdb_gather_1_orders\""
         );
         assert_eq!(rename_tables("SELECT x.orders FROM t x", &r), "SELECT x.orders FROM t x", "a column named like the table");
+    }
+
+    /// Strings, comments and names end where the shards end them, and all that
+    /// is no table's name stays as it was written.
+    #[test]
+    fn gather_reads_strings_and_comments_as_the_shards_do() {
+        let r = vec![("orders".to_string(), "tmp_o".to_string()), ("items".to_string(), "tmp_i".to_string()), ("a\"b".to_string(), "tmp_q".to_string())];
+        for (sql, is) in [
+            ("SELECT 1 FROM orders WHERE note = E'it\\'s orders now'", "SELECT 1 FROM \"tmp_o\" WHERE note = E'it\\'s orders now'"),
+            ("SELECT 1 FROM orders WHERE note = 'a\\' AND orders.id = 1", "SELECT 1 FROM \"tmp_o\" WHERE note = 'a\\' AND \"tmp_o\".id = 1"),
+            ("SELECT 1 FROM orders WHERE note = $$my orders$$ OR note = $x$ $$orders $x$", "SELECT 1 FROM \"tmp_o\" WHERE note = $$my orders$$ OR note = $x$ $$orders $x$"),
+            ("SELECT 1 FROM orders o -- it's all\n JOIN items i ON true", "SELECT 1 FROM \"tmp_o\" o -- it's all\n JOIN \"tmp_i\" i ON true"),
+            ("SELECT 1 FROM orders -- it's\r, items /* 'items /* */ orders */", "SELECT 1 FROM \"tmp_o\" -- it's\r, \"tmp_i\" /* 'items /* */ orders */"),
+            ("SELECT café, 'é', caféorders FROM\"orders\"", "SELECT café, 'é', caféorders FROM\"tmp_o\""),
+            ("SELECT x . orders, public /* a */ . orders.v FROM \"a\"\"b\", orders", "SELECT x . orders, \"tmp_o\".v FROM \"tmp_q\", \"tmp_o\""),
+            ("SELECT orders.*, $1 FROM public.orders WHERE s.orders.id = 1.5", "SELECT \"tmp_o\".*, $1 FROM \"tmp_o\" WHERE s.orders.id = 1.5"),
+            ("SELECT 'orders", "SELECT 'orders"),
+        ] {
+            assert_eq!(rename_tables(sql, &r), is, "{sql}");
+        }
     }
 }
 
