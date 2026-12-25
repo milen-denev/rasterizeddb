@@ -607,7 +607,7 @@ async fn write_rows(
         return Ok(Err(e));
     }
     if write.verb == Verb::Insert {
-        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true, false)).await? {
+        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, fired.began(), true, false, None)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };

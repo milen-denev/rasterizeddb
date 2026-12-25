@@ -52,6 +52,10 @@ pub(super) struct StatementTriggers {
     returns_now: bool,
     /// See [`AsItGoes::values`].
     values_now: bool,
+    /// See [`AsItGoes::set`].
+    set_now: bool,
+    /// What was taken out of its text.
+    later: Option<std::sync::Arc<LaterCalls>>,
 }
 
 /// What the parts of a `WITH` share, each of which reads as if it were alone.
@@ -65,6 +69,8 @@ struct Parts {
     /// The tables that several parts write, one of them not just new rows.
     shared: Vec<String>,
     done: parking_lot::Mutex<Done>,
+    /// [`parts_as_they_go`].
+    goes: Vec<(String, AsItGoes)>,
 }
 
 /// What the parts that have run wrote.
@@ -371,6 +377,8 @@ impl StatementTriggers {
                     returns: None,
                     returns_now: false,
                     values_now: false,
+                    set_now: false,
+                    later: None,
                 }
             }
         }
@@ -379,20 +387,35 @@ impl StatementTriggers {
     /// Those of a statement whose `RETURNING` reads tables under `returns`, or
     /// as they are now, where that and its values do as it `goes`.
     pub(super) fn returning_under(self, returns: Option<Visibility>, goes: AsItGoes) -> StatementTriggers {
-        StatementTriggers { returns, returns_now: goes.returning, values_now: goes.values, ..self }
+        StatementTriggers { returns, returns_now: goes.returning, values_now: goes.values, set_now: goes.set, later: None, ..self }
     }
 
-    /// Whether the rows of an `INSERT`'s `VALUES` are worked out one by one,
-    /// each when those before it are written.
+    /// Those of a statement whose text `later` was taken out of.
+    pub(super) fn with_later(self, later: Option<std::sync::Arc<LaterCalls>>) -> StatementTriggers {
+        StatementTriggers { later, ..self }
+    }
+
+    /// Whether the rows of an `INSERT` are worked out one by one, each when
+    /// those before it are written.
     pub(super) fn values_one_by_one(&self) -> bool {
-        self.values_now
+        self.values_now || self.later.as_ref().is_some_and(|later| !later.values.is_empty())
+    }
+
+    /// Whether what an `UPDATE` sets by a query, all of them functions', is
+    /// worked out for each row when those before it are written.
+    pub(super) fn sets_one_by_one(&self) -> bool {
+        self.set_now
+    }
+
+    pub(super) fn later(&self) -> Option<&std::sync::Arc<LaterCalls>> {
+        self.later.as_ref()
     }
 
     /// The snapshot from before the statement's first write, which a query in
     /// its `RETURNING` reads under: it sees none of the statement's rows.
     pub(super) fn returns_under(&self) -> Option<Visibility> {
         if self.returns_now {
-            return self.began();
+            return None;
         }
         self.parts.as_ref().map(|p| p.began.clone()).or_else(|| self.returns.clone())
     }
@@ -1070,6 +1093,7 @@ where
     if let Some(capture) = state.write_capture.as_mut() {
         *capture = learned_write::Capture::Spoiled;
     }
+    let goes = std::mem::take(&mut state.parts_go);
     let mut shapes = shapes_of(defs, rest);
     if let Err(e) = with_partitions(database, state.current_tx(), &mut shapes).await {
         return answer(database, state, stream, own_block, &[], Err(failure(e))).await;
@@ -1090,6 +1114,7 @@ where
         meet: meet(database, &shapes),
         shared: shared_tables(&shapes),
         done: parking_lot::Mutex::new(Done { any_table: whole_began.is_some(), ..Done::default() }),
+        goes,
         began: whole_began.unwrap_or(began),
     });
     let mut ran = Box::pin(with_parts(
@@ -1146,8 +1171,10 @@ pub(in crate::pgwire) fn open_mark(database: &Arc<Database>, state: &mut Session
 #[derive(Clone, Copy, Default)]
 pub(in crate::pgwire) struct AsItGoes {
     pub returning: bool,
-    /// The rows of an `INSERT … VALUES`.
+    /// The rows of an `INSERT`.
     pub values: bool,
+    /// What an `UPDATE` sets.
+    pub set: bool,
     /// The function may read the table that is written, so the write is made a
     /// row at a time for it.
     pub by_row: bool,
@@ -1171,6 +1198,23 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
         let (reads, reaches) = calls_a_reader(database, state, list, written.as_deref()).await;
         (goes.returning, goes.by_row) = (reads, reaches);
     }
+    if crate::core::sql_scan::starts_with_keyword(stmt, "UPDATE")
+        && let Some(target) = crate::core::rql::policies::write_target(head)
+        && target.joined.is_none()
+        && !asks(target.set)
+    {
+        let (reads, reaches) = calls_a_reader(database, state, target.set, written.as_deref()).await;
+        goes.set = reads;
+        goes.by_row |= reaches;
+    }
+    if crate::core::sql_scan::starts_with_keyword(stmt, "INSERT")
+        && let Some(list) = later_calls::list_of_insert(head)
+        && !asks(list)
+    {
+        let (reads, reaches) = calls_a_reader(database, state, list, written.as_deref()).await;
+        goes.values = reads;
+        goes.by_row |= reaches;
+    }
     // (The only row of a write sees none before it.)
     let several = crate::core::rql::join::find_keyword(head, "VALUES", 0).is_some_and(|at| {
         let tuples = head[at + "VALUES".len()..].trim_start();
@@ -1185,6 +1229,45 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
     goes
 }
 
+/// [`as_it_goes`] of the parts of the `WITH` `stmt` that write, by the names
+/// of their definitions ("" for the statement after them).
+pub(in crate::pgwire) async fn parts_as_they_go(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Vec<(String, AsItGoes)> {
+    let mut all = Vec::new();
+    let Some((defs, rest)) = written_with(stmt) else { return all };
+    for at in 0..=defs.len() {
+        let (name, body) = defs.get(at).map_or(("", rest.as_str()), |d| (d.name.as_str(), d.body.as_str()));
+        let goes = as_it_goes(database, state, body).await;
+        if goes.returning || goes.values || goes.set {
+            all.push((name.to_string(), goes));
+        }
+    }
+    all
+}
+
+/// The parts of the `WITH` `stmt`, and the tables they write, that are written
+/// a row at a time: those `goes` says so of, and an `INSERT` of `VALUES` with a
+/// query among them, which the engine reads as constants in a definition.
+pub(in crate::pgwire) fn parts_by_row(database: &Arc<Database>, stmt: &str, goes: &[(String, AsItGoes)]) -> Vec<(Option<usize>, String)> {
+    use crate::core::rql::join::find_keyword;
+    let Some((defs, rest)) = written_with(stmt) else { return Vec::new() };
+    let asks = |body: &str| {
+        let head = crate::core::rql::lexer_ir::returning_split(body).map_or(body, |(head, _)| head);
+        event_of(head) == Some(Event::Insert) && find_keyword(head, "VALUES", 0).is_some_and(|at| later_calls::asks(&head[at..]))
+    };
+    let shapes = shapes_of(&defs, &rest);
+    let mut found = Vec::new();
+    for (at, shape) in shapes.into_iter().enumerate() {
+        let (name, body) = defs.get(at).map_or(("", rest.as_str()), |d| (d.name.as_str(), d.body.as_str()));
+        let body = crate::core::sql_scan::after_leading_comments(body.trim());
+        let (Some((table, _)), Some(_)) = (shape.target, shape.verb) else { continue };
+        let waits = goes.iter().any(|(of, goes)| of == name && goes.by_row) || (at < defs.len() && asks(body));
+        if waits && !database.declared_partitions.contains(&table) {
+            found.push(((at < defs.len()).then_some(at), table));
+        }
+    }
+    found
+}
+
 /// Whether `text` calls a `VOLATILE` function that reads a table and is put
 /// into the statement, and whether that may be the table `written`.
 async fn calls_a_reader(database: &Arc<Database>, state: &SessionState, text: &str, written: Option<&str>) -> (bool, bool) {
@@ -1192,25 +1275,13 @@ async fn calls_a_reader(database: &Arc<Database>, state: &SessionState, text: &s
     let mut found = (false, false);
     for name in functions::called_routines(database, text) {
         let loaded = Box::pin(functions::load(database, Some(&name), state.current_tx())).await.unwrap_or_default();
-        let put_in = |r: &functions::Routine| match r.language.as_str() {
-            "sql" => crate::core::rql::run_form::is_one_query(&r.body),
-            "plpgsql" => functions::plpgsql_return_expression(&r.body).is_some(),
-            _ => false,
-        };
-        let holds = |r: &functions::Routine, word: &str| crate::core::sql_scan::contains_ignore_ascii_case(&r.body, word.as_bytes());
-        // By its name, a view, or a function called in turn.
-        let reaches = |r: &functions::Routine| {
-            written.is_none_or(|table| holds(r, table))
-                || !functions::called_routines(database, &r.body).is_empty()
-                || crate::core::rql::call_scope::Text::new(&r.body).relations().iter().any(|n| database.views.contains(n))
-        };
-        for routine in loaded.iter().filter(|r| holds(r, "from")) {
+        for routine in loaded.iter().filter(|r| crate::core::sql_scan::contains_ignore_ascii_case(&r.body, b"from")) {
             if routine.volatility != 'v' {
                 // It reads as of the statement's start.
                 return (false, false);
             }
-            if put_in(routine) {
-                found = (true, found.1 || reaches(routine));
+            if later_calls::is_put_in(routine) {
+                found = (true, found.1 || later_calls::may_read(database, routine, written));
             }
         }
     }
@@ -1598,7 +1669,9 @@ fn with_parts<'a>(
         let mut reply = Vec::<u8>::new();
         if let Some((event, table, all)) = by_row {
             let with = clause(&known, body);
-            let mine = StatementTriggers { apart: meets, ..fired.clone() };
+            let name = def.map_or("", |def| def.name.as_str());
+            let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
+            let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes);
             let ran = fresh(Box::pin(fire_in_block(
                 database, state, &mut reply, body, event, &table, &all, formats, undescribed, check, &with, &mine, source,
             )));
