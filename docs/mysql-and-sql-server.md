@@ -556,14 +556,16 @@ a filtered index that is not unique is built over every row.
 - **A parameter or variable that is a column** of `SELECT … INTO`, or of a
   `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
   `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
-- **A whole-number parameter** (`tinyint`, `smallint`, `int`, `bigint`) has
-  its declared type in what a query answers: `@p + 1` over an `int` is an
-  `int`, and past it error 8115 as in SQL Server (`@p * 100000`; declare it
-  `bigint`, or cast it). A value its declared type does not hold is a
-  `bigint`, and so is each such parameter of a statement that also reads a
-  variable declared `bigint`, `decimal`, `money`, `float` or `real` (or
-  `SCOPE_IDENTITY()`, `@@IDENTITY`, `ROWCOUNT_BIG()`). A blank string that
-  stands for one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0.
+- **A number's parameter or variable** has its declared type wherever a
+  statement reads it, whatever its value: `@f / 2` over a `float` 5 is 2.5 in
+  a select list, a `WHERE`, a `SET` or a procedure, and `@p + 1` over an
+  `int` is an `int`, and past it error 8115 as in SQL Server (`@p * 100000`;
+  declare it `bigint`, or cast it). A value sent for a parameter that its
+  whole-number type does not hold is a `bigint`; one assigned to a variable is
+  held as the variable is declared (`DECLARE @i int = 2.7` is 2, a `decimal`
+  is rounded to its places) or is an error. A blank string that stands for
+  one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0, but for a
+  `decimal`, which SQL Server refuses too.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`

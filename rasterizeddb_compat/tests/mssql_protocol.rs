@@ -6216,7 +6216,7 @@ async fn tiberius_a_whole_number_parameter_keeps_its_type() {
     // Beside a bigint column, compared or added, a bigint.
     let r = c.query("SELECT B + @P1 FROM Wp WHERE B > @P1 ORDER BY B", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
     assert_eq!(r.iter().map(|r| r.get::<i64, _>(0)).collect::<Vec<_>>(), [Some(3_000_000_005)]);
-    // Beside a variable of a wider type, whose small value is written bare.
+    // Beside a variable of a wider type.
     for (sql, by, want) in [
         ("DECLARE @big bigint = 100000; SELECT @big * @P1", 50000i32, 5_000_000_000i64),
         ("DECLARE @big bigint = 1; SELECT @big + @P1", 5, 6),
@@ -6239,6 +6239,87 @@ async fn tiberius_a_whole_number_parameter_keeps_its_type() {
     // sp_executesql's own declarations.
     let r = batch(&mut c, "EXEC sp_executesql N'SELECT @a + 1', N'@a INTEGER', @a = 4").await.unwrap();
     assert_eq!(int(&r[0]), [5]);
+}
+
+/// A float, real, decimal or bigint has its declared type wherever it is
+/// read: a whole value was written as an int, and `SET F = @f / 2` over 5
+/// stored 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_number_keeps_its_declared_type_everywhere() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Ft (Id int PRIMARY KEY, B bigint, F float, D decimal(10, 2)); \
+         INSERT INTO Ft VALUES (1, 500000000000, 2.5, 2.5), (2, 5, 5, 5), (3, -7, -7, -7)",
+    )
+    .await
+    .unwrap();
+    let float = |r: &tiberius::Row| r.try_get::<f64, _>(0).unwrap();
+    for (sql, by, want) in [
+        ("SELECT @P1 / 2", Some(5f64), Some(2.5)),
+        ("SELECT @P1 / 2", Some(-5.0), Some(-2.5)),
+        ("SELECT @P1 / 2", Some(1e300), Some(5e299)),
+        ("SELECT @P1 / 2", None, None),
+        ("SELECT @P1", None, None),
+        ("SELECT @P1 / 2 FROM Ft WHERE Id = 1", Some(5.0), Some(2.5)),
+        ("SELECT CASE WHEN Id = 1 THEN @P1 ELSE 0 END / 2 FROM Ft WHERE Id = 1", Some(5.0), Some(2.5)),
+        ("SELECT ISNULL(@P1, 0) / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE F = @P1 / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE F = @P1", Some(5.0), Some(5.0)),
+        ("SELECT F FROM Ft WHERE D = @P1 / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE B = @P1", Some(5.0), Some(5.0)),
+        ("SELECT F FROM Ft WHERE F IN (99, @P1)", Some(-7.0), Some(-7.0)),
+        ("DECLARE @x float = 5; SELECT @x / 2 + @P1", Some(0.0), Some(2.5)),
+    ] {
+        let r = c.query(sql, &[&by]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.iter().map(float).collect::<Vec<_>>(), [want], "{sql} {by:?}");
+    }
+    let r = c.query("SELECT @P1 / 2", &[&5f32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r[0].get::<f32, _>(0), Some(2.5));
+
+    // Each is 1 where the value has its type.
+    for sql in [
+        "DECLARE @x float = 5; SELECT CASE WHEN @x / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x real = 5; SELECT CASE WHEN @x / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @y decimal(10, 0) = 5; SELECT CASE WHEN @y / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @y decimal(10, 0) = 4.6; SELECT CASE WHEN @y = 5 THEN 1 ELSE 0 END",
+        "DECLARE @m money = 5; SELECT CASE WHEN @m / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x float = 5; DECLARE @y float; SET @y = @x / 2; SELECT CASE WHEN @y = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x float = 5; IF @x / 2 > 2.4 SELECT 1 ELSE SELECT 0",
+        "DECLARE @i int = 5; SELECT @i / 5",
+        "DECLARE @i int = 1.9; SELECT @i",
+        "EXEC sp_executesql N'SELECT CASE WHEN @a / 2 = 2.5 THEN 1 ELSE 0 END', N'@a float', @a = 5",
+        "EXEC sp_executesql N'SELECT CASE WHEN @a / 2 = 2.5 THEN 1 ELSE 0 END', N'@a decimal(10, 0)', @a = 5",
+        "DECLARE @b bigint = 5000000; SELECT Id FROM Ft WHERE B = @b * 100000",
+        "DECLARE @x float = 5; SELECT Id FROM Ft WHERE F = @x / 2",
+        "DECLARE @n bigint = 1; SELECT TOP (@n) Id FROM Ft ORDER BY Id",
+        "DECLARE @n bigint = 1; SELECT Id FROM Ft ORDER BY Id OFFSET @n - 1 ROWS FETCH NEXT @n ROWS ONLY",
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(int(r.last().unwrap()), [1], "{sql}");
+    }
+    let e = batch(&mut c, "DECLARE @t tinyint = 300; SELECT @t").await.unwrap_err();
+    assert_eq!(number(&e), Some(8115), "{e}");
+
+    // What is stored: by a statement, a MERGE and a procedure.
+    batch(&mut c, "CREATE PROCEDURE HalfOf @id int, @f float AS UPDATE Ft SET F = @f / 2 WHERE Id = @id").await.unwrap();
+    batch(&mut c, "EXEC HalfOf @id = 3, @f = 9").await.unwrap();
+    c.execute("UPDATE Ft SET F = @P1 / 2, D = @P1 / 4 WHERE Id = 1", &[&5f64]).await.unwrap();
+    c.execute("INSERT INTO Ft (Id, F, D) VALUES (4, @P1 / 2, @P1)", &[&7f64]).await.unwrap();
+    c.execute("UPDATE Ft SET B = @P1 * 100000 WHERE Id = 2", &[&5_000_000i64]).await.unwrap();
+    batch(
+        &mut c,
+        "DECLARE @x float = 5; MERGE Ft AS t USING (SELECT 2 AS k) AS s ON t.Id = s.k WHEN MATCHED THEN UPDATE SET F = @x / 2;",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT F FROM Ft ORDER BY Id; SELECT CAST(D AS float) FROM Ft WHERE Id IN (1, 4) ORDER BY Id; SELECT B FROM Ft WHERE Id = 2")
+        .await
+        .unwrap();
+    assert_eq!(r[0].iter().map(float).collect::<Vec<_>>(), [Some(2.5), Some(2.5), Some(4.5), Some(3.5)]);
+    assert_eq!(r[1].iter().map(float).collect::<Vec<_>>(), [Some(1.25), Some(7.0)]);
+    assert_eq!(r[2][0].get::<i64, _>(0), Some(500_000_000_000));
 }
 
 /// What drivers and tools SET at connect is taken; a name that is no option

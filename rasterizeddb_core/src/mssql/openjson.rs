@@ -193,7 +193,9 @@ fn inlined(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
             let string = env.param(name).is_none_or(|p| p.string);
             let mut value = match text {
                 None => Token::word("NULL"),
-                Some(v) if !string && v.parse::<f64>().is_ok() => Token::new(Tok::Num(v)),
+                Some(v) if !string && v.parse::<f64>().is_ok() => {
+                    super::translate::variable_token(&Value::Num(v), env.declared_type(name).as_deref(), false)
+                }
                 Some(v) => Token::new(Tok::Str(v.into_bytes())),
             };
             value.space = t.space;
