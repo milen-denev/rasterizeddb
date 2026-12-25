@@ -660,6 +660,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
         if database.has_table(&r.name)
             || database.views.contains(&r.name)
             || crate::core::rql::views::cte_names(sql).contains(&r.name.to_ascii_lowercase())
+            || crate::core::rql::catalog_views::is_the_catalogues(&sql[r.span.clone()])
         {
             continue;
         }

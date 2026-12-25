@@ -1715,7 +1715,10 @@ async fn check_reading_within(
         if anothers_temporary(rows, session, &r.name) && relation_exists(database, &r.name, tx).await {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
-        if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+        if not_asked(&rows, &r.name)
+            || !r.is_written() && crate::core::rql::catalog_views::is_the_catalogues(&stmt[r.span.clone()])
+            || !relation_exists(database, &r.name, tx).await
+        {
             continue;
         }
         // (Noted already, as far as that step goes.)
@@ -3502,7 +3505,10 @@ fn view_owner_refusal<'a>(
                     let refusal = ("42501", format!("permission denied for table {}", r.name));
                     return walk.settle(key, Some(refusal));
                 }
-                if not_asked(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+                if not_asked(rows, &r.name)
+                    || crate::core::rql::catalog_views::is_the_catalogues(&view.definition[r.span.clone()])
+                    || !relation_exists(database, &r.name, tx).await
+                {
                     continue;
                 }
                 if let Some(owner) = owner
@@ -3743,6 +3749,9 @@ fn views_refusal<'a>(
                 return refusal;
             }
         }
+            if crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]) {
+                continue;
+            }
         None
     })
 }

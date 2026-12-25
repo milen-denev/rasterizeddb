@@ -415,7 +415,7 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
         if database.has_table(&r.name) || database.views.contains(&r.name) || queries.contains(&r.name.to_ascii_lowercase()) {
             continue;
         }
-        if privileges::open_to_all(&rows, &r.name) {
+        if privileges::open_to_all(&rows, &r.name) || crate::core::rql::catalog_views::is_the_catalogues(&stmt[r.span.clone()]) {
             continue;
         }
         let relation = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {

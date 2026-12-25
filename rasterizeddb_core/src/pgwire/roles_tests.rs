@@ -3994,3 +3994,23 @@ async fn a_sequences_value_is_told_to_who_may_read_it() {
         assert!(e.contains(&format!("permission denied for sequence {sequence}")), "{e}");
     }
 }
+
+/// A view or a sequence with the name of a catalogue's relation is read by
+/// its schema alone, whoever reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_named_like_the_catalogues_is_read_as_the_one_in_public() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["eve", "ann"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO eve").await;
+    act_as(&mut s, Some("eve"));
+    ok(&db, &mut s, "CREATE VIEW pg_tables AS SELECT 'eves'::text AS tablename").await;
+    ok(&db, &mut s, "GRANT SELECT ON pg_tables TO PUBLIC").await;
+    for role in [Some("eve"), Some("ann"), None] {
+        act_as(&mut s, role);
+        for (relation, rows) in [("pg_tables", "0"), ("pg_catalog.pg_tables", "0"), ("public.pg_tables", "1")] {
+            let sql = format!("SELECT count(*) FROM {relation} WHERE tablename = 'eves'");
+            assert_eq!(first_cell(&db, &mut s, &sql).await.as_deref(), Some(rows), "{role:?}: {sql}");
+        }
+    }
+}

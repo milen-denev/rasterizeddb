@@ -934,6 +934,14 @@ impl Opens {
                     (r.name, text.bits | used)
                 })
                 .collect();
+            // (No view of those names is read, `views::expand`.)
+            let (mut catalogues, mut others) = (HashSet::new(), HashSet::new());
+            for r in &read {
+                match text.sql.get(r.span.clone()).is_some_and(crate::core::rql::catalog_views::is_the_catalogues) {
+                    true => catalogues.insert(r.name.clone()),
+                    false => others.insert(r.name.clone()),
+                };
+            }
             if text.whole {
                 // (Not a word that is a column's, or a name the query gives.)
                 named.extend(
@@ -953,7 +961,7 @@ impl Opens {
                 }
             }
             if views::may_name_a_view(database, &text.sql).await {
-                let mut names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+                let mut names: Vec<String> = named.iter().map(|(n, _)| n.clone()).filter(|n| !catalogues.contains(n) || others.contains(n)).collect();
                 names.sort();
                 names.dedup();
                 for view in views::load(database, Some(&names), tx).await? {

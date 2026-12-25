@@ -421,6 +421,18 @@ pub fn is_catalog_view(name: &str) -> bool {
         .any(|v| v.eq_ignore_ascii_case(bare) && (qualified || !needs_qualifier(v)))
 }
 
+/// Whether a relation written so in a statement is the catalogue's, whatever
+/// view or sequence a database keeps by its last name: `pg_tables`,
+/// `information_schema.tables`. PostgreSQL finds `pg_catalog` first; the one
+/// in `public` is `public.pg_tables`.
+pub(crate) fn is_the_catalogues(written: &str) -> bool {
+    let plain: String = written.chars().filter(|c| *c != '"' && !c.is_whitespace()).collect();
+    match plain.rsplit_once('.') {
+        Some((schema, _)) if !["information_schema", "pg_catalog"].iter().any(|s| s.eq_ignore_ascii_case(schema)) => false,
+        _ => is_catalog_view(&plain),
+    }
+}
+
 /// Builds every catalogue relation the statement names and points it at them.
 ///
 /// Returns `None` when the statement names none, which is the ordinary case and

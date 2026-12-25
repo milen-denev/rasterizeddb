@@ -910,6 +910,7 @@ pub async fn expand(
             .into_iter()
             .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
             .filter(|r| database.views.names.contains_key(&r.name))
+            .filter(|r| !crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]))
             .collect();
         if refs.is_empty() {
             return Ok(changed.then_some(text));

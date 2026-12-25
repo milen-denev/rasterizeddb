@@ -87,6 +87,7 @@ This release keeps the databases of different customers on one server further ap
 - **A `CHECK` or an index that calls a function which reads a table is refused** (0A000). 1.2.9 took it and kept `CHECK (1 = 1)`, which lets every row in, so a dump from another server that has one now stops there. Use a foreign key or a trigger. Constraints that a 1.2.9 server took this way are still in its tables and still hold nothing: look for `1 = 1` in `pg_get_constraintdef`.
 - **A name in a function's argument is never read as a column of the function's own tables.** `greet(secret)` answered with the function's `secret` where the calling query has no such column. It is an error now (42703), as in PostgreSQL.
 - **A domain or an enum with the name of the engine's own type is written `public.name`**, as in PostgreSQL. A `text` or `int4` made with `CREATE DOMAIN` or `CREATE TYPE` took the place of the engine's in every role's casts and tables.
+- **A view or a sequence with the name of a catalogue's relation is written `public.name`**, as in PostgreSQL: `pg_tables` and `information_schema.tables` are the catalogue's, whatever a role has made by those names.
 
 ### Going back to 1.2.9
 
