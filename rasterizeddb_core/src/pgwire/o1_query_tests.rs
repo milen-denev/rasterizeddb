@@ -424,3 +424,17 @@ async fn a_table_reads_itself_inside_a_derived_table() {
     .await;
 }
 
+/// PostgreSQL's cast functions, by their types' names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cast_may_be_written_as_a_call() {
+    agree(&[
+        ("create table t (id int primary key, a int)", &[]),
+        ("insert into t values (1,1),(2,2)", &[]),
+        ("select int4(3.7), int8(5), float8(2), text(3)", &["4,5,2,3"]),
+        ("select id, text(a) || 'x', int4(id::text || a::text) from t where int8(a) > 1", &["2,2x,22"]),
+        ("select int4(text(a)) from t order by int4(a) desc", &["2", "1"]),
+        ("select int4('x')", &["!22P02"]),
+    ])
+    .await;
+}
+

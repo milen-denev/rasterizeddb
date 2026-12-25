@@ -8819,6 +8819,7 @@ async fn describe_query_text(
     let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     let flat = crate::core::rql::output_names::sort_operators(&flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::with_ties::rewrite(&flat).ok().flatten().unwrap_or(flat);
+    let flat = crate::core::rql::literal_spellings::cast_calls(&flat).unwrap_or(flat);
     let flat = crate::core::rql::literal_spellings::constant_tests(&flat).unwrap_or(flat);
     let flat = crate::core::rql::item_names::read_as_stored(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
@@ -14610,6 +14611,11 @@ pub(crate) fn rewrite_statement_text<'a>(
         stmt = Cow::Owned(text);
     }
     if let Some(text) = crate::core::rql::with_ties::rewrite(&stmt).map_err(|e| ("42601", e))? {
+        stmt = Cow::Owned(text);
+    }
+    if !crate::core::statement_clock::front_end()
+        && let Some(text) = crate::core::rql::literal_spellings::cast_calls(&stmt)
+    {
         stmt = Cow::Owned(text);
     }
     if let Some(text) = crate::core::rql::literal_spellings::constant_tests(&stmt) {

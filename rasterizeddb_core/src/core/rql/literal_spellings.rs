@@ -305,8 +305,79 @@ pub(crate) fn constant_tests(sql: &str) -> Option<String> {
     (!edits.is_empty()).then(|| with_edits(sql, edits))
 }
 
+/// `sql` with each cast PostgreSQL has as a function, `int4(x)`, as the cast
+/// it is, `(x)::int4`. `None` where there is none.
+pub(crate) fn cast_calls(sql: &str) -> Option<String> {
+    use super::distinct_on::word_positions;
+    use super::whole_rows::{Kind, NONE, Text, with_edits};
+    const CASTS: &[&str] = &["int2", "int4", "int8", "float4", "float8", "text"];
+    // Words a value follows, and clauses whose commas part no values.
+    const BEFORE: &[&str] = &[
+        "SELECT", "DISTINCT", "ALL", "WHERE", "AND", "OR", "NOT", "ON", "WHEN", "THEN", "ELSE", "BY", "HAVING", "BETWEEN", "LIKE",
+        "ILIKE", "RETURNING",
+    ];
+    const NO_VALUES: &[&str] = &["FROM", "ON", "USING", "WITH", "INTO", "TABLE"];
+    const CLAUSES: &[&str] = &[
+        "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "SET", "VALUES", "RETURNING", "LIMIT", "WINDOW", "FROM", "ON", "USING", "WITH",
+        "INTO", "TABLE",
+    ];
+    if !CASTS.iter().any(|name| word_positions(sql, name).any(|at| sql[at + name.len()..].trim_start().starts_with('('))) {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    // (An index's expression that is no call needs parentheses of its own.)
+    if t.is(0, "CREATE") && (t.is_any(1, &["INDEX"]) || t.is(2, "INDEX")) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    for i in 1..t.t.len() {
+        if !t.is_any(i, CASTS) || !t.paren(i + 1) {
+            continue;
+        }
+        let close = t.t[i + 1].mate;
+        let one = close > i + 2 && t.split(i + 2, close).len() == 1 && t.kind(i + 2) != Some(Kind::Star);
+        let stands = match t.kind(i - 1) {
+            Some(Kind::Word) => t.is_any(i - 1, BEFORE),
+            Some(Kind::Open) => true,
+            Some(Kind::Comma) => {
+                let mut clause = None;
+                let mut k = if t.t[i].up == NONE { 0 } else { t.t[i].up + 1 };
+                while k < i {
+                    if t.is_any(k, CLAUSES) {
+                        clause = Some(k);
+                    }
+                    k = t.next(k);
+                }
+                !clause.is_some_and(|k| t.is_any(k, NO_VALUES))
+            }
+            Some(Kind::Star) => true,
+            Some(Kind::Other) => matches!(t.text(i - 1), "=" | "<" | ">" | "+" | "-" | "/" | "%" | "|"),
+            _ => false,
+        };
+        if one && stands {
+            edits.push((t.t[i].start, t.t[i].end, String::new()));
+            edits.push((t.t[close].end, t.t[close].end, format!("::{}", t.text(i).to_ascii_lowercase())));
+        }
+    }
+    (!edits.is_empty()).then(|| with_edits(sql, edits))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cast_written_as_a_call_is_one() {
+        for (sql, want) in [
+            ("SELECT int4(3.7), a + float8(text(a)) FROM t", Some("SELECT (3.7)::int4, a + ((a)::text)::float8 FROM t")),
+            ("SELECT id FROM t WHERE INT4(a) = 1", Some("SELECT id FROM t WHERE (a)::int4 = 1")),
+            ("INSERT INTO text (a) VALUES (1)", None),
+            ("CREATE TABLE t (text text, b int4)", None),
+            ("WITH a AS (SELECT 1), text(n) AS (SELECT 2) SELECT * FROM a, text(1)", None),
+            ("SELECT 'int4(1)', text(a, b)", None),
+        ] {
+            assert_eq!(super::cast_calls(sql).as_deref(), want, "{sql}");
+        }
+    }
+
     #[test]
     fn a_constant_tested_for_null_is_what_it_is() {
         let read = |sql: &str| super::constant_tests(sql).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
