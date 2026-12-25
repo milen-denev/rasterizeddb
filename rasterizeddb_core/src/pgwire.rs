@@ -15707,12 +15707,7 @@ where
         && ran.is_ok()
         && !state.statement_failed
     {
-        // In the place of its completion, where that is held back: outside a
-        // block, and not for a statement run for another.
-        if INTERNAL_RUN.try_with(|_| ()).is_err() {
-            let _ = crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
-        }
-        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        fail_in_place_of_completion(state, stream, &e).await?;
     }
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
@@ -18538,7 +18533,8 @@ where
             } else if !wrote {
                 let family = database.commit_transaction(tx);
                 if let Err(e) = database.publish_transaction(family).await {
-                    return Err(io::Error::other(e));
+                    result?;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
             } else {
                 // Commit locally, make the outcome durable, and only then
@@ -18561,13 +18557,7 @@ where
                     flush_outcomes(database);
                     // (Its client is gone.)
                     result?;
-                    // In the place of its completion, as after a failed
-                    // `sequence_catalog::flush`: the client may try again.
-                    if INTERNAL_RUN.try_with(|_| ()).is_err() {
-                        let _ = crate::core::cancel::STATEMENT_CANCEL
-                            .try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
-                    }
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
                 let family = match database.commit_written_transaction(tx) {
                     Ok(family) => family,
@@ -18575,38 +18565,49 @@ where
                         log::error!("Could not make the written rows durable: {}", e);
                         database.abort_transaction(tx);
                         flush_outcomes(database);
-                        return Err(io::Error::other(format!(
-                            "could not commit: the rows written could not be made durable ({})",
-                            e
-                        )));
+                        result?;
+                        let e = format!("could not commit: the rows written could not be made durable ({e})");
+                        return fail_in_place_of_completion(state, stream, &e).await;
                     }
                 };
                 if let Err(e) = database.log_committed(tx, &family) {
                     log::error!("Could not record the transaction outcome: {}", e);
                     database.abort_transaction(tx);
-                    return Err(io::Error::other(format!(
-                        "could not commit: the transaction outcome could not be made durable ({})",
-                        e
-                    )));
+                    result?;
+                    let e = format!("could not commit: the transaction outcome could not be made durable ({e})");
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
                 if state.synchronous_commit() {
                     if let Err(e) = database.sync_own_location() {
                         log::error!("Could not make the written rows durable: {}", e);
                         database.abort_transaction(tx);
                         flush_outcomes(database);
-                        return Err(io::Error::other(format!(
-                            "could not commit: the rows written could not be made durable ({})",
-                            e
-                        )));
+                        result?;
+                        let e = format!("could not commit: the rows written could not be made durable ({e})");
+                        return fail_in_place_of_completion(state, stream, &e).await;
                     }
                 }
                 if let Err(e) = database.publish_transaction(family).await {
-                    return Err(io::Error::other(e));
+                    result?;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
             }
         }
     }
     result
+}
+
+/// Fails a statement that has answered, with an error its end came to: in the
+/// place of its completion, where that is held back, which is outside a block
+/// and not for a statement run for another.
+async fn fail_in_place_of_completion<S>(state: &mut SessionState, stream: &mut S, message: &str) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        let _ = crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
+    }
+    fail_statement(state, stream, sqlstate_for(message), message).await
 }
 
 async fn execute_single_statement_inner<S>(
