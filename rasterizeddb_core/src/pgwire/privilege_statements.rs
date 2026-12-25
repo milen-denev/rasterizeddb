@@ -2266,16 +2266,20 @@ pub(super) struct Object {
     left: Vec<String>,
 }
 
-/// Asked by the CREATE of a routine that finds one of the name it was to make
-/// (`made`), committed by another session since [`object_ddl_gate`] looked: it
-/// is changed, not made, which takes its owner.
-pub(super) async fn made_meanwhile(
+/// Asked by the CREATE of a routine (`kind`, `name`) when it finds one of the
+/// name, right before it writes: it is changed, not made, which takes its
+/// owner. [`object_ddl_gate`] asked too, but another session may have
+/// committed one since either of its two looks, so what it told (`made`) is
+/// not relied on here.
+pub(super) async fn found_routine_refusal(
     database: &Arc<Database>,
     state: &SessionState,
+    kind: &str,
+    name: &str,
     made: &mut Option<Object>,
 ) -> Option<(&'static str, String)> {
-    let Object { kind, name, .. } = made.take()?;
-    if state.principal.may_administer() {
+    *made = None;
+    if !state.role_rights() || state.principal.may_administer() {
         return None;
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {

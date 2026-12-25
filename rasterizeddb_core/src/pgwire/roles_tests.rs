@@ -1117,6 +1117,29 @@ async fn an_object_made_by_two_sessions_at_once_is_the_firsts() {
     ok(&db, &mut a, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 4'").await;
 }
 
+/// One committed after the statement was checked is asked about again before
+/// it is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routine_found_when_it_is_written_is_its_owners() {
+    use crate::core::rql::functions::{load, parse_routine_statement};
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    roles(&db, &mut a, &["alice", "bob"]).await;
+    ok(&db, &mut a, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut a, Some("alice"));
+    act_as(&mut b, Some("bob"));
+    ok(&db, &mut a, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    let replace = "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'";
+    for (s, replaced) in [(&mut b, false), (&mut a, true)] {
+        let parsed = parse_routine_statement(replace).unwrap();
+        s.state.statement_failed = false;
+        Box::pin(routine_statements::handle_routine_statement(&db, &mut s.state, &mut s.server, parsed, &mut None)).await.unwrap();
+        assert_eq!(!s.state.statement_failed, replaced);
+        let body = load(&db, Some("f"), None).await.unwrap()[0].body.clone();
+        assert_eq!(body.contains('2'), replaced, "{body}");
+    }
+}
+
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
 /// owner or a role that may MAINTAIN it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

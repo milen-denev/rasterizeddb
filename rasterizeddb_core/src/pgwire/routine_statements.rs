@@ -10,7 +10,7 @@ pub(super) async fn handle_routine_statement<S>(
     stream: &mut S,
     parsed: Result<RoutineStatement, functions::Refusal>,
     // What a CREATE makes, for its owner to be recorded; none left when it
-    // replaces one ([`privilege_statements::made_meanwhile`]).
+    // replaces one ([`privilege_statements::found_routine_refusal`]).
     made: &mut Option<privilege_statements::Object>,
 ) -> io::Result<()>
 where
@@ -58,8 +58,8 @@ where
                 }
             }
             if named
-                && made.is_some()
-                && let Some((code, message)) = Box::pin(privilege_statements::made_meanwhile(database, state, made)).await
+                && let Some((code, message)) =
+                    Box::pin(privilege_statements::found_routine_refusal(database, state, routine.kind.noun(), &routine.name, made)).await
             {
                 return fail_statement(state, stream, code, &message).await;
             }
