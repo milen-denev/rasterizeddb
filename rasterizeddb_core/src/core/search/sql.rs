@@ -1016,15 +1016,87 @@ fn is_search(toks: &[Tok<'_>], condition: &std::ops::Range<usize>) -> bool {
     past + 2 == condition.end && toks[past] == Tok::Punct('=') && lock_set::is_kw(&toks[past + 1], "TRUE")
 }
 
-/// Whether a `WHERE` clause keeps only rows one search finds, the search
-/// being one of the conditions it joins with `AND`: `Some(true)` when it is
-/// the only one, `Some(false)` with others beside it.
+/// `where_clause` with each search lifted for the expression evaluator
+/// (`predicate_rewrite::LIFTED_OPEN`), which the executor holds compared
+/// with `1`, as [`rewrite_query`] writes it: `__rdb_search_match(…) = TRUE`.
+/// Another lifted operand becomes a `NULL`, a value like any other here.
+fn searches_written_back(where_clause: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, read_lifted};
+    let bytes = where_clause.as_bytes();
+    if !bytes.contains(&LIFTED_OPEN) {
+        return std::borrow::Cow::Borrowed(where_clause);
+    }
+    let mut out = String::with_capacity(where_clause.len());
+    let (mut copied, mut at) = (0, 0);
+    while at < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, at) {
+            at = end.max(at + 1);
+            continue;
+        }
+        let Some((text, end)) = read_lifted(where_clause, at) else {
+            at += 1;
+            continue;
+        };
+        out.push_str(&where_clause[copied..at]);
+        (copied, at) = (end, end);
+        let (toks, _) = lock_set::tokens_spanned(&text);
+        let call = toks.len() > 2
+            && lock_set::is_kw(&toks[0], super::MATCH_FUNCTION)
+            && toks[1] == Tok::Punct('(')
+            && lock_set::past_parens(&toks, 1) == toks.len();
+        if !call {
+            out.push_str("NULL");
+            continue;
+        }
+        out.push_str(&text);
+        let one = where_clause[end..].trim_start().strip_prefix('=').and_then(|rest| rest.trim_start().strip_prefix('1'));
+        if let Some(rest) = one.filter(|rest| !rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))) {
+            out.push_str(" = TRUE");
+            copied = where_clause.len() - rest.len();
+            at = copied;
+        }
+    }
+    out.push_str(&where_clause[copied.min(where_clause.len())..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether a `WHERE` clause, as it is written or as the executor holds it,
+/// keeps only rows one search finds, the search being one of the conditions
+/// it joins with `AND`: `Some(true)` when it is the only one, `Some(false)`
+/// with others beside it. The guard the rewriter puts beside a search of one
+/// nullable column drops no row the search finds, and is no condition.
 pub fn search_condition(where_clause: &str) -> Option<bool> {
-    let (toks, _) = lock_set::tokens_spanned(where_clause);
+    let clause = searches_written_back(where_clause);
+    let (toks, spans) = lock_set::tokens_spanned(&clause);
     let mut conditions = Vec::new();
     conjuncts(&toks, 0..toks.len(), &mut conditions);
-    let searches = conditions.iter().filter(|c| is_search(&toks, c)).count();
-    (searches > 0).then_some(conditions.len() == 1)
+    let mut searches = conditions.iter().filter(|c| is_search(&toks, c));
+    let search = searches.next()?;
+    let guarded = match searches.next() {
+        None => only_column(&clause, &toks, &spans, search.start),
+        Some(_) => None,
+    };
+    let guard = |c: &std::ops::Range<usize>| match (&toks[c.clone()], &guarded) {
+        ([Tok::Word { text, quoted }, Tok::Punct('='), Tok::Other], Some(column)) => {
+            &clause[spans[c.end - 1].clone()] == "0"
+                && crate::core::rql::nullable::is_flag_name_of(&lock_set::word_text(text, *quoted), column)
+        }
+        _ => false,
+    };
+    Some(conditions.iter().filter(|&c| !guard(c)).count() == 1)
+}
+
+/// The column the search whose name is the token `at` reads, when it is one.
+fn only_column(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize) -> Option<String> {
+    let (args, _) = arguments(toks, at + 1)?;
+    let options = Options::decode(&unquoted_literal(text_between(sql, spans, args.first()?))?)?;
+    if options.columns.len() != 1 {
+        return None;
+    }
+    match toks[args.get(2)?.clone()].last()? {
+        Tok::Word { text, quoted } => Some(lock_set::word_text(text, *quoted)),
+        _ => None,
+    }
 }
 
 /// What [`held_conditions`] says of a query's `WHERE`.
@@ -1754,6 +1826,32 @@ mod tests {
         assert_eq!(with("CASE WHEN @s THEN x = 1 ELSE true END"), None);
         assert_eq!(with("x = 1"), None);
         assert_eq!(search_condition(""), None);
+    }
+
+    /// The executor's clause holds the search lifted for the evaluator, and
+    /// asks the same of it.
+    #[test]
+    fn a_search_is_seen_in_the_executors_clause() {
+        use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, rewrite_scan_where};
+        let schema: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> = table().fields.into_iter().collect();
+        let held = |clause: &str| {
+            let out = rewrite_scan_where(&clause.replace("@s", CALL), &schema).unwrap();
+            assert_eq!(out.as_bytes().contains(&LIFTED_OPEN), clause.contains("@s"), "{out:?}");
+            search_condition(&out)
+        };
+        assert_eq!(held("@s"), Some(true));
+        assert_eq!(held("@s AND tenant_id = 1"), Some(false));
+        assert_eq!(held("tenant_id = 2 AND @s"), Some(false));
+        assert_eq!(held("@s AND tenant_id % 61 = 5"), Some(false));
+        assert_eq!(held("(@s OR tenant_id = 1)"), None);
+        assert_eq!(held("NOT @s"), None);
+        assert_eq!(held("tenant_id = 1"), None);
+        // The guard of the one column it reads is no condition; another's is.
+        let with = |clause: &str| search_condition(&clause.replace("@s", CALL));
+        assert_eq!(with("(__null_body = 0 AND @s)"), Some(true));
+        assert_eq!(with("(__null_body = 0 AND @s) AND tenant_id = 0"), Some(false));
+        assert_eq!(with("__null_tags = 0 AND @s"), Some(false));
+        assert_eq!(with("__null_body = 1 AND @s"), Some(false));
     }
 
     fn table() -> crate::core::row::schema::TableSchema {
