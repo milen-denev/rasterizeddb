@@ -4565,6 +4565,17 @@ impl Session {
                         return Ok(());
                     }
                 };
+                // `CREATE TABLE … SELECT ?`: the column has the type bound.
+                let makes = {
+                    use crate::sqlcompat::kw;
+                    kw(&tokens, 0, "CREATE") && (kw(&tokens, 1, "TABLE") || kw(&tokens, 2, "TABLE"))
+                };
+                let tokens = if makes {
+                    let types = &prepared.param_types;
+                    crate::sqlcompat::typed_outputs(tokens, |t, beside| made_column(t, beside, types, &values))
+                } else {
+                    tokens
+                };
                 let tokens: Vec<Token> = tokens
                     .into_iter()
                     .map(|t| match t.tok {
@@ -6850,6 +6861,37 @@ fn decode_params(
         out.push(Some(v));
     }
     Ok(out)
+}
+
+/// A `?` that is a column of the table a query makes, with the type it was
+/// bound with; `None` leaves it to its value (a string, an unsigned number
+/// past `bigint`, a NULL bound with no type or as a decimal, whose scale is
+/// not known). As a literal a date or a NULL made a text column.
+fn made_column(t: &Token, beside_operator: bool, types: &[(u8, bool)], values: &[Option<ParamValue>]) -> Option<Vec<Token>> {
+    use results::*;
+    let Tok::Param(k) = t.tok else { return None };
+    let ty = match (types.get(k)?.0, values.get(k)?) {
+        (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, None) => "SIGNED",
+        (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, Some(ParamValue::Num(n))) if n.parse::<i64>().is_ok() => "SIGNED",
+        (T_FLOAT, _) => "FLOAT",
+        (T_DOUBLE, _) => "DOUBLE",
+        (T_DECIMAL | T_NEWDECIMAL, Some(ParamValue::Text(n))) if crate::pg_params::is_numeric_literal(n) => {
+            return Some(vec![Token::new(num_token(n.trim()))]);
+        }
+        // What an operator means of these is read from the value.
+        _ if beside_operator => return None,
+        (T_DATE, _) => "DATE",
+        (T_DATETIME | T_TIMESTAMP, _) => "DATETIME",
+        (T_TIME, _) => "TIME",
+        (T_TINY_BLOB | T_BLOB | T_MEDIUM_BLOB | T_LONG_BLOB, None) => "BINARY",
+        (T_TINY_BLOB | T_BLOB | T_MEDIUM_BLOB | T_LONG_BLOB, Some(ParamValue::Bytes(b))) => {
+            return Some(vec![Token::new(Tok::Hex(b.clone()))]);
+        }
+        _ => return None,
+    };
+    let mut open = Token::op("(");
+    open.space = false;
+    Some(vec![Token::word("CAST"), open, t.clone(), Token::word("AS"), Token::word(ty), Token::op(")")])
 }
 
 /// A numeric parameter as a token: a negative one in parentheses, so

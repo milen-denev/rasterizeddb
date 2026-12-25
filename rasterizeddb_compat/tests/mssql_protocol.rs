@@ -6071,6 +6071,94 @@ async fn tiberius_with_in_front_of_a_merge() {
     assert_eq!(number(&e), Some(40000), "{e}");
 }
 
+/// A parameter or a variable that is a column of the table a query makes has
+/// its declared type there, a NULL too: a MERGE's sources and CTEs, each a
+/// table filled first, and SELECT INTO. It was text (`s.k + 1`: 50000).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_parameter_keeps_its_type_in_a_made_table() {
+    let s = start();
+    let pg = postgres(&s).await;
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Mp (Id int PRIMARY KEY, V int); INSERT INTO Mp VALUES (1, 10), (2, 20)").await.unwrap();
+    let mut want = 20;
+    for source in [
+        "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (VALUES (@P1)) AS s(k) ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (SELECT @P1 AS k UNION ALL SELECT @P1 + 40) AS s ON t.Id = s.k + 1",
+        "WITH n AS (SELECT @P1 AS i) MERGE Mp AS t USING (SELECT i + 1 AS k FROM n) AS s ON t.Id = s.k",
+    ] {
+        let sql = format!("{source} WHEN MATCHED THEN UPDATE SET V = V + @P2;");
+        let n = c.execute(sql.as_str(), &[&1i32, &5i32]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(n.total(), 1, "{sql}");
+        want += 5;
+        let r = batch(&mut c, "SELECT V FROM Mp WHERE Id = 2").await.unwrap();
+        assert_eq!(int(&r[0]), [want], "{sql}");
+    }
+    // A NULL is one of its type: it matches nothing, and fails nothing.
+    let n = c
+        .execute(
+            "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1 WHEN MATCHED THEN UPDATE SET V = 0;",
+            &[&Option::<i32>::None],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n.total(), 0);
+
+    let names = ["i", "b", "s", "d", "n", "t", "u", "vb", "bi"];
+    let types = "@i int, @b bigint, @s smallint, @d decimal(9, 2), @n nvarchar(20), @t datetime2, @u uniqueidentifier, @vb varbinary(8), @bi bit";
+    let values = [
+        ("5", "6", "7", "1.50", "N'007'", "'2024-01-02 03:04:05.5'", "'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "0x0102", "1"),
+        ("NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"),
+    ];
+    let list = names.map(|n| format!("@{n} AS {n}")).join(", ");
+    let made = [
+        "integer",
+        "bigint",
+        "smallint",
+        "numeric(9,2)",
+        "character varying(20)",
+        "timestamp without time zone",
+        "uuid",
+        "bytea",
+        "boolean",
+    ];
+    for (k, v) in values.iter().enumerate() {
+        let v = [v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8];
+        let given = names.iter().zip(v).map(|(n, v)| format!("@{n} = {v}")).collect::<Vec<_>>().join(", ");
+        let declared = types
+            .split(", @")
+            .zip(v)
+            .map(|(d, v)| format!("DECLARE @{} = {v};", d.trim_start_matches('@')))
+            .collect::<String>();
+        for (table, sql) in [
+            (format!("mp_param{k}"), format!("EXEC sp_executesql N'SELECT {list} INTO mp_param{k}', N'{types}', {given}")),
+            (format!("mp_var{k}"), format!("{declared} SELECT {list} INTO mp_var{k}")),
+        ] {
+            batch(&mut c, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let columns = format!(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attnum > 0 AND NOT attisdropped AND attrelid = '{table}'::regclass ORDER BY attnum"
+            );
+            let got: Vec<String> = pg.query(columns.as_str(), &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+            assert_eq!(got, made, "{table}");
+        }
+    }
+    let r = batch(&mut c, "SELECT n FROM mp_param0; SELECT COUNT(*) FROM mp_param1 WHERE i IS NULL AND t IS NULL AND vb IS NULL").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("007".to_string())]);
+    assert_eq!(int(&r[1]), [1]);
+
+    // A seventh digit: kept by a MERGE, and refused where the new table's
+    // column would not have it.
+    let finer = "DECLARE @t datetime2 = '2024-01-01 10:00:00.1234567';";
+    batch(&mut c, "CREATE TABLE Mt (Id int PRIMARY KEY, T datetime2)").await.unwrap();
+    let sql = format!("{finer} MERGE Mt AS m USING (SELECT 1 AS k, @t AS t) AS s ON m.Id = s.k WHEN NOT MATCHED THEN INSERT (Id, T) VALUES (s.k, s.t);");
+    batch(&mut c, &sql).await.unwrap();
+    let r = batch(&mut c, "SELECT CONVERT(varchar(30), T, 121) FROM Mt").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("2024-01-01 10:00:00.1234567".to_string())]);
+    let e = batch(&mut c, &format!("{finer} SELECT @t AS t INTO mp_finer")).await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
+}
+
 /// What drivers and tools SET at connect is taken; a name that is no option
 /// is 195 and a value the engine does not work by is refused, where both
 /// were passed over.

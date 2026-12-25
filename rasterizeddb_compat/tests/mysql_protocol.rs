@@ -2097,6 +2097,25 @@ async fn mysql_create_table_as_select() {
     assert_eq!(a, [2, 3]);
     let b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ct2").fetch_one(&mut c).await.unwrap();
     assert_eq!(b, 3);
+    // A `?` that is a column has the type it was bound with.
+    let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+    sqlx::query("CREATE TABLE ct3 AS SELECT ? AS n, ? AS d, ? AS s, ? AS x")
+        .bind(5i32)
+        .bind(day)
+        .bind("007")
+        .bind(1.5f64)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    let types: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_NAME = 'ct3' ORDER BY ORDINAL_POSITION",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!((types[0].as_str(), types[1].as_str(), types[3].as_str()), ("bigint", "date", "double"), "{types:?}");
+    let s: String = sqlx::query_scalar("SELECT s FROM ct3").fetch_one(&mut c).await.unwrap();
+    assert_eq!(s, "007");
 }
 
 /// A DELETE joining three tables (Hibernate's bulk delete across two

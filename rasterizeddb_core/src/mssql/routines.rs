@@ -33,6 +33,8 @@ pub(crate) struct ProcParam {
     pub(crate) name: String,
     /// The declared type's name, upper case (`NVARCHAR`, `INT`, …).
     pub(crate) ty: String,
+    /// The type as declared, with its length or precision.
+    pub(crate) declared: std::sync::Arc<[Token]>,
     pub(crate) default: Option<Vec<Token>>,
     pub(crate) output: bool,
 }
@@ -188,6 +190,7 @@ fn parse_param(part: &[Token]) -> Result<ProcParam, TsqlError> {
         .get(k)
         .and_then(|t| t.upper())
         .ok_or_else(|| TsqlError::syntax(format!("parameter @{name} needs a type")))?;
+    let declared = super::translate::type_tokens(&part[k..]);
     k += 1;
     if part.get(k).is_some_and(|t| t.is_op("(")) {
         k = crate::sqlcompat::matching_paren(part, k)
@@ -232,6 +235,7 @@ fn parse_param(part: &[Token]) -> Result<ProcParam, TsqlError> {
     Ok(ProcParam {
         name: name.clone(),
         ty,
+        declared,
         default,
         output,
     })

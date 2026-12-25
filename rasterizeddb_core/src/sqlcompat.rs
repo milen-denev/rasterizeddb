@@ -471,6 +471,95 @@ pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<
     None
 }
 
+/// Where a query's token stands, for [`typed_outputs`].
+#[derive(Clone, Copy, Default)]
+struct Outputs {
+    /// In a select list or a `VALUES` row, whose values are columns. A
+    /// `GROUP BY` counts too: its terms are matched with the list's.
+    list: bool,
+    /// The same from the next comma on (a call's later arguments).
+    rest: bool,
+    /// In a `CASE`'s condition.
+    when: bool,
+}
+
+/// Whether the first and the later things in the parentheses after `word`
+/// are values the query gives out as they are.
+fn outputs_after(word: &str) -> (bool, bool) {
+    match word {
+        "VALUES" | "ROW" | "SELECT" | "DISTINCT" | "ALL" | "BY" | "THEN" | "ELSE" | "CASE" | "OVER" | "GROUP" | "SETS"
+        | "ROLLUP" | "CUBE" | "UNION" | "EXCEPT" | "INTERSECT" => (true, true),
+        // Calls whose answer has their arguments' type.
+        "ISNULL" | "IFNULL" | "COALESCE" | "NULLIF" | "GREATEST" | "LEAST" | "MIN" | "MAX" | "SUM" | "AVG" | "ABS"
+        | "CEILING" | "FLOOR" | "SQUARE" | "FIRST_VALUE" | "LAST_VALUE" => (true, true),
+        "ROUND" => (true, false),
+        "IIF" | "IF" | "CHOOSE" => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// `tokens`, a query a table is made from, with each parameter or variable
+/// that gives one of its columns a type replaced by what `typed` makes of it
+/// (`CAST(@p AS int)`); `None` leaves it. `typed` is told whether it stands
+/// beside an operator. The engine is sent a bound value as a literal, and
+/// the column made of it had the literal's type, not the declared one.
+///
+/// Not one a condition, a `LIMIT` or a call of any other kind reads: those
+/// give the value a type themselves.
+pub(crate) fn typed_outputs(tokens: Vec<Token>, mut typed: impl FnMut(&Token, bool) -> Option<Vec<Token>>) -> Vec<Token> {
+    let value = |t: &Token| matches!(t.tok, Tok::Param(_) | Tok::UserVar(_));
+    if !tokens.iter().any(value) {
+        return tokens;
+    }
+    let mut outer: Vec<Outputs> = Vec::new();
+    let mut at = Outputs::default();
+    let mut out = Vec::with_capacity(tokens.len());
+    for (i, t) in tokens.iter().enumerate() {
+        let before = i.checked_sub(1).map(|k| &tokens[k]);
+        let after = tokens.get(i + 1);
+        if t.is_op("(") {
+            outer.push(at);
+            let listed = at.list && !at.when;
+            let (first, later) = match before {
+                Some(b) if b.ident().is_some() || matches!(b.tok, Tok::Raw(_)) => outputs_after(&b.upper().unwrap_or_default()),
+                _ => (true, true),
+            };
+            at = Outputs { list: listed && first, rest: listed && later, when: false };
+        } else if t.is_op(")") {
+            at = outer.pop().unwrap_or_default();
+        } else if t.is_op(",") {
+            at.list = at.rest;
+        } else if value(t) {
+            let read = before.and_then(Token::upper).is_some_and(|w| {
+                matches!(
+                    w.as_str(),
+                    "LIKE" | "BETWEEN" | "AND" | "OR" | "NOT" | "IS" | "REGEXP" | "RLIKE" | "ESCAPE" | "INTERVAL" | "TOP" | "SEPARATOR"
+                )
+            }) || after.is_some_and(|t| t.is_word("PRECEDING") || t.is_word("FOLLOWING"));
+            if at.list && !at.when && !read {
+                let operator = |t: Option<&Token>| t.is_some_and(|t| matches!(&t.tok, Tok::Op(o) if !matches!(o.as_str(), "(" | ")" | "," | ";")));
+                if let Some(cast) = typed(t, operator(before) || operator(after)) {
+                    out.extend(cast);
+                    continue;
+                }
+            }
+        } else if let Some(word) = t.upper().filter(|_| !before.is_some_and(|b| b.is_op("."))) {
+            match word.as_str() {
+                "SELECT" | "VALUES" | "BY" => at = Outputs { list: true, rest: true, when: false },
+                // `a IS DISTINCT FROM b`.
+                "FROM" if before.is_some_and(|b| b.is_word("DISTINCT")) => {}
+                "FROM" | "WHERE" | "ON" | "HAVING" | "JOIN" | "USING" | "SET" | "INTO" | "LIMIT" | "FETCH" => at = Outputs::default(),
+                "OFFSET" if after.is_some_and(|t| value(t) || t.is_op("(") || matches!(t.tok, Tok::Num(_))) => at = Outputs::default(),
+                "WHEN" => at.when = true,
+                "THEN" | "ELSE" | "END" => at.when = false,
+                _ => {}
+            }
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
 pub(crate) fn wrap(inner: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(inner.len() + 2);
     out.push(Token::op("("));
