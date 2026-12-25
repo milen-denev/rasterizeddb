@@ -8845,6 +8845,8 @@ async fn describe_query_text(
     // The text-only passes `rewrite_statement_text` opens with, so what is
     // described is the statement that runs: a statement laid out over lines,
     // catalogue syntax, `ARRAY(SELECT …)` and the shorthands.
+    let joined = crate::core::rql::whole_clauses::strings_over_lines(stmt);
+    let stmt = joined.as_deref().unwrap_or(stmt);
     let uncommented = if stmt.contains("--") || stmt.contains("/*") {
         std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(stmt))
     } else {

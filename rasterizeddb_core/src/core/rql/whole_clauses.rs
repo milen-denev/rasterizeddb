@@ -241,6 +241,13 @@ const NO_ALIAS: &[&str] = &[
     "VARIADIC", "VERBOSE", "WHEN", "WHERE", "WINDOW", "WITH",
 ];
 
+/// Those of them that are a value, which a `FROM` list may read as a relation
+/// of one row (`FROM current_date d`).
+const VALUE_WORDS: &[&str] = &[
+    "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+    "CURRENT_USER", "LOCALTIME", "LOCALTIMESTAMP", "SESSION_USER", "SYSTEM_USER", "USER",
+];
+
 /// Those no translator writes as an alias either.
 const NO_ALIAS_ANYWHERE: &[&str] = &[
     "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT",
@@ -257,6 +264,10 @@ const AFTER_FROM: &[&str] = &[
 
 /// What may follow the list of a joined write.
 const AFTER_WRITE: &[&str] = &["WHERE", "RETURNING"];
+
+/// The clauses of a query that a write has not.
+const OF_QUERIES: &[&str] =
+    &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
 
 const JOINS: &[&str] = &["NATURAL", "CROSS", "INNER", "LEFT", "RIGHT", "FULL", "JOIN"];
 const QUERY: &[&str] = &["SELECT", "WITH", "VALUES", "TABLE"];
@@ -385,6 +396,11 @@ impl<'a> Reader<'a> {
 
     fn on_conflict(&self, i: usize) -> bool {
         self.kw(i, &["ON"]) && self.kw(i + 1, &["CONFLICT"]) && !self.punct(i + 2, '.')
+    }
+
+    /// Whether the word at `i` is a name whatever it says: `a.end`, `AS end`.
+    fn label_at(&self, i: usize) -> bool {
+        i.checked_sub(1).is_some_and(|before| self.punct(before, '.') || self.kw(before, &["AS"]))
     }
 
     /// The end of a clause, or one of `words`.
@@ -613,9 +629,11 @@ impl<'a> Reader<'a> {
     fn past_case(&self, mut i: usize) -> Read<usize> {
         let mut depth = 0usize;
         while i < self.toks.len() {
-            if self.kw(i, &["CASE"]) {
+            // (`e.end` is a column.)
+            let named = self.label_at(i);
+            if !named && self.kw(i, &["CASE"]) {
                 depth += 1;
-            } else if self.kw(i, &["END"]) {
+            } else if !named && self.kw(i, &["END"]) {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(i + 1);
@@ -680,7 +698,7 @@ impl<'a> Reader<'a> {
         if self.punct(i, '(') {
             i = self.past(i)?;
         } else if self.word(i) {
-            if self.no_alias(i) && !self.punct(i + 1, '.') && !self.punct(i + 1, '(') {
+            if self.no_alias(i) && !self.kw(i, VALUE_WORDS) && !self.punct(i + 1, '.') && !self.punct(i + 1, '(') {
                 return Err(self.near(i));
             }
             if self.kw(i, &["ROWS"]) && self.kw(i + 1, &["FROM"]) && self.punct(i + 2, '(') {
@@ -770,11 +788,13 @@ impl<'a> Reader<'a> {
                     }
                 } else if self.kw(i, &["ON"]) && !self.on_conflict(i) {
                     i += 1;
-                    while !(self.over(i)
-                        || self.punct(i, ',')
-                        || self.joins(i)
-                        || self.kw(i, &["ON", "USING"])
-                        || self.kw(i, ends))
+                    // (`a.left = b.right` are columns.)
+                    while !self.over(i)
+                        && (self.label_at(i)
+                            || !(self.punct(i, ',')
+                                || self.joins(i)
+                                || self.kw(i, &["ON", "USING"])
+                                || self.kw(i, ends)))
                     {
                         i = self.on(i)?;
                     }
@@ -847,11 +867,74 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The `WHERE` and the `RETURNING` a write ends with, and nothing of a
+    /// query behind them: on a table with row triggers `DELETE FROM t WHERE
+    /// v > 0 GROUP BY id` and `DELETE FROM t RETURNING id WHERE id = 1` ran
+    /// without the rest.
+    fn rest(&self, mut i: usize) -> Read<()> {
+        self.ended(i, AFTER_WRITE)?;
+        if self.front_end {
+            return Ok(());
+        }
+        let (mut condition, mut returning) = (false, false);
+        while !self.over(i) {
+            // (`WHERE offset = 1`: a column, to this engine.)
+            if !self.label_at(i) && (self.operand_before(i) || !condition && !returning) {
+                if self.kw(i, OF_QUERIES)
+                    || self.kw(i, &["WHERE"]) && (condition || returning)
+                    || self.kw(i, &["RETURNING"]) && returning
+                {
+                    return Err(self.near(i));
+                }
+                condition |= self.kw(i, &["WHERE"]);
+                returning |= self.kw(i, &["RETURNING"]);
+            }
+            i = self.on(i)?;
+        }
+        Ok(())
+    }
+
+    /// Whether what stands before `i` ends an operand or a `*`.
+    fn operand_before(&self, i: usize) -> bool {
+        let Some(before) = i.checked_sub(1) else { return false };
+        if self.punct(before, '*') {
+            return before > 0
+                && (self.kw(before - 1, &["RETURNING"]) || self.punct(before - 1, '.') || self.punct(before - 1, ','));
+        }
+        self.literal(before)
+            || self.punct(before, ')')
+            || self.punct(before, ']')
+            || self.word(before)
+                && (self.label_at(before)
+                    || !self.kw(before, &[
+                        "WHERE", "RETURNING", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "SYMMETRIC", "FROM", "TO",
+                        "ESCAPE", "ZONE", "CASE", "WHEN", "THEN", "ELSE",
+                    ]))
+    }
+
+    /// The names of the columns in the brackets that open at `i`: no word
+    /// stands behind one.
+    fn columns(&self, mut i: usize) -> Read<()> {
+        while self.word(i + 1) {
+            i = self.path(i + 1);
+            while self.punct(i, '[') {
+                i = self.past(i)?;
+            }
+            if self.word(i) || self.literal(i) {
+                return Err(self.near(i));
+            }
+            if !self.punct(i, ',') {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The rest of a joined write, from the first of its other relations on.
     fn joined(&self, i: usize, target: Label) -> Read<()> {
         let mut labels = vec![target];
         let i = self.relations(i, AFTER_WRITE, &mut labels)?;
-        self.ended(i, AFTER_WRITE)?;
+        self.rest(i)?;
         self.each_once(&labels)
     }
 
@@ -860,7 +943,7 @@ impl<'a> Reader<'a> {
         if self.kw(i, &["USING"]) {
             return self.joined(i + 1, target);
         }
-        self.ended(i, AFTER_WRITE)
+        self.rest(i)
     }
 
     fn update(&self, i: usize) -> Read<()> {
@@ -876,13 +959,14 @@ impl<'a> Reader<'a> {
         if self.kw(i, &["FROM"]) {
             return self.joined(i + 1, target);
         }
-        self.ended(i, AFTER_WRITE)
+        self.rest(i)
     }
 
     /// Past the `c = …, (a, b) = …` at `i`.
     fn assignments(&self, mut i: usize) -> Read<usize> {
         loop {
             if self.punct(i, '(') {
+                self.columns(i)?;
                 i = self.past(i)?;
             } else if self.word(i) && !self.kw(i, &["WHERE", "FROM", "RETURNING"]) {
                 i = self.path(i);
@@ -922,6 +1006,7 @@ impl<'a> Reader<'a> {
             i += 1;
         }
         if self.punct(i, '(') && !self.kw(i + 1, QUERY) && !self.punct(i + 1, '(') {
+            self.columns(i)?;
             i = self.past(i)?;
         }
         if self.kw(i, &["OVERRIDING"]) {
@@ -955,6 +1040,9 @@ impl<'a> Reader<'a> {
             if self.on_conflict(i) {
                 return self.conflict(i + 2);
             }
+            if self.kw(i, &["RETURNING"]) && !self.label_at(i) {
+                return self.rest(i);
+            }
             i = self.on(i)?;
         }
         Ok(())
@@ -965,7 +1053,13 @@ impl<'a> Reader<'a> {
         if self.on_conflict(i) {
             return self.conflict(i + 2);
         }
-        self.ended(i, &["RETURNING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"])
+        if self.kw(i, &["RETURNING"]) {
+            return self.rest(i);
+        }
+        if self.kw(i, &["ORDER"]) && !self.kw(i + 1, &["BY"]) || self.kw(i, &["LIMIT", "OFFSET", "FETCH"]) && self.over(i + 1) {
+            return Err(self.near(i + 1));
+        }
+        self.ended(i, &["ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"])
     }
 
     /// An `ON CONFLICT`, from behind these words on.
@@ -974,7 +1068,7 @@ impl<'a> Reader<'a> {
         if self.punct(i, '(') {
             i = self.past(i)?;
             if self.kw(i, &["WHERE"]) {
-                while !self.over(i) && !self.kw(i, &["DO"]) {
+                while !self.over(i) && (self.label_at(i) || !self.kw(i, &["DO"])) {
                     i = self.on(i)?;
                 }
             }
@@ -987,7 +1081,8 @@ impl<'a> Reader<'a> {
             return Err(self.near(i));
         }
         if self.kw(i + 1, &["NOTHING"]) {
-            return self.ended(i + 2, &["RETURNING"]);
+            self.ended(i + 2, &["RETURNING"])?;
+            return self.rest(i + 2);
         }
         if !self.kw(i + 1, &["UPDATE"]) {
             return Err(self.near(i + 1));
@@ -996,7 +1091,7 @@ impl<'a> Reader<'a> {
             return Err(self.near(i + 2));
         }
         let end = self.assignments(i + 3)?;
-        self.ended(end, AFTER_WRITE)?;
+        self.rest(end)?;
         // (MySQL's `ON DUPLICATE KEY UPDATE` names no key.)
         if !named && !self.front_end {
             let message = "ON CONFLICT DO UPDATE requires inference specification or constraint name";
@@ -1079,13 +1174,17 @@ impl<'a> Reader<'a> {
 /// `'a'`, a line break and `'b'` are `'ab'`. `None` when it has none.
 pub(crate) fn strings_over_lines(sql: &str) -> Option<String> {
     let b = sql.as_bytes();
-    let first_after = |at: usize| b[at..].iter().find(|c| !c.is_ascii_whitespace());
-    // A line that begins with a quote, behind one that ends with one (or with
-    // a comment): a list's ends with its comma.
-    let possible = memchr::memchr_iter(b'\n', b).any(|line| {
-        first_after(line) == Some(&b'\'')
-            && (b[..line].iter().rfind(|c| !c.is_ascii_whitespace()) == Some(&b'\'')
-                || memchr::memmem::find(&b[memchr::memrchr(b'\n', &b[..line]).map_or(0, |p| p + 1)..line], b"--").is_some())
+    // A quote that begins a line, behind a line that ends with one (or with a
+    // comment): a list's ends with its comma. Read from each quote back, so
+    // that a run of blanks is read once.
+    let possible = memchr::memchr_iter(b'\'', b).any(|quote| {
+        let blank = |c: &u8| c.is_ascii_whitespace();
+        let Some(last) = b[..quote].iter().rposition(|c| !blank(c)) else { return false };
+        if !b[last + 1..quote].iter().any(|c| matches!(c, b'\n' | b'\r')) {
+            return false;
+        }
+        let line = b[..last].iter().rposition(|c| matches!(c, b'\n' | b'\r')).map_or(0, |p| p + 1);
+        b[last] == b'\'' || memchr::memmem::find(&b[line..=last], b"--").is_some()
     });
     if !possible {
         return None;
@@ -1104,7 +1203,7 @@ pub(crate) fn strings_over_lines(sql: &str) -> Option<String> {
             let (mut next, mut line) = (end, false);
             while next < b.len() {
                 if b[next].is_ascii_whitespace() {
-                    line |= b[next] == b'\n';
+                    line |= matches!(b[next], b'\n' | b'\r');
                     next += 1;
                 } else if b[next..].starts_with(b"--") {
                     next = sql_scan::skip_comment(b, next).unwrap_or(b.len());
@@ -1180,6 +1279,15 @@ mod tests {
             ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET s = 'x' WHRE t.id = 1", "WHRE"),
             ("INSERT INTO t SELECT 1 ON CONFLICT (id) DO UPDATE SET s = 'x' WHRE t.id = 1", "WHRE"),
             ("INSERT INTO t OVERRIDING FOO VALUE VALUES (1)", "FOO"),
+            ("INSERT INTO t (id v, s) VALUES (1, 'x')", "v"),
+            ("INSERT INTO t SELECT 1 RETURNING id WHERE id = 1", "WHERE"),
+            ("UPDATE t SET (v junk) = (1)", "junk"),
+            ("DELETE FROM t USING u WHERE t.id = u.id LIMIT 1", "LIMIT"),
+            ("DELETE FROM t WHERE v > 0 GROUP BY id", "GROUP"),
+            ("DELETE FROM t WHERE v IS NULL ORDER BY id LIMIT 1", "ORDER"),
+            ("DELETE FROM t RETURNING id WHERE id = 1", "WHERE"),
+            ("DELETE FROM t RETURNING * LIMIT 1", "LIMIT"),
+            ("UPDATE t SET s = 'x' WHERE id = 1 WHERE id = 2", "WHERE"),
         ] {
             assert_eq!(said(sql), near(word), "{sql}");
         }
@@ -1206,6 +1314,10 @@ mod tests {
             "UPDATE t SET v = (SELECT count(*) FILTER (WHERE x > 1) FROM u), w = 5 OPERATOR(pg_catalog.+) 3",
             "UPDATE t SET v = u.v FROM u LEFT JOIN w ON w.id = u.id, LATERAL (SELECT 1) l(a) WHERE t.id = u.id",
             "UPDATE t SET v = u.v FROM u WHERE CURRENT OF c",
+            "UPDATE t SET v = CASE WHEN a.end > 1 THEN a.case ELSE 3 END FROM a JOIN b ON a.left = b.right WHERE t.id = a.id",
+            "UPDATE t SET v = 1 FROM current_date d, user WHERE t.d = d.d",
+            "DELETE FROM t WHERE offset = 1 AND limit > 2 OR t.group = 'x' RETURNING t.where, id AS order, v IS DISTINCT FROM 1",
+            "DELETE FROM t WHERE (SELECT count(*) FROM u GROUP BY v ORDER BY 1 LIMIT 1) = 1 RETURNING (SELECT 1 LIMIT 1), *",
             "DELETE FROM t USING u, f(1) WITH ORDINALITY AS g(a, b), (VALUES (1)) v(x) WHERE t.id = u.id",
             "DELETE FROM t USING u JOIN w USING (id) RETURNING t.*",
             "DELETE FROM a.t USING b.t WHERE true",
@@ -1232,6 +1344,7 @@ mod tests {
     #[test]
     fn strings_on_several_lines_are_one() {
         assert_eq!(strings_over_lines("SELECT 'a'\n  'b' -- c\n 'd', 'e'").as_deref(), Some("SELECT 'abd', 'e'"));
+        assert_eq!(strings_over_lines("SELECT 'a' -- c\n -- d\n\n 'b'\r'c'").as_deref(), Some("SELECT 'abc'"));
         assert_eq!(strings_over_lines("SELECT E'a\\'' \n 'b\\'c'").as_deref(), Some("SELECT E'a\\'b\\'c'"));
         for sql in ["SELECT 'a' 'b'", "SELECT 'a',\n'b'", "SELECT 'a\n''b'", "SELECT $$'a'\n'b'$$", "SELECT 'a' ||\n'b'"] {
             assert_eq!(strings_over_lines(sql), None, "{sql}");
