@@ -2553,7 +2553,7 @@ pub(super) async fn run_function(
     if too_deep(depth) {
         return Ok(Err(("54001".into(), "stack depth limit exceeded: PL/pgSQL functions call each other too deep".into())));
     }
-    let block = match triggers::parse_to_run(&routine.body) {
+    let block = match routine.parse_to_run() {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };

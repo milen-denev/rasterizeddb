@@ -164,6 +164,10 @@ async fn run_each(
     outermost: bool,
     of_views: Option<&OfViews<'_>>,
 ) -> io::Result<Result<Answers, Failure>> {
+    // (Said with the statement's answer: `notice::hold`. What this query has
+    // to say, the statement says.)
+    let _notices = crate::core::notice::hold();
+    let said = crate::core::notice::kept();
     let read = match of_views {
         None => Box::pin(query_resolved_as_caller(database, state, query, &[])).await?,
         Some(views) => match Box::pin(read_of_views(database, state, query, views)).await? {
@@ -171,6 +175,7 @@ async fn run_each(
             Err(refusal) => return Ok(Err(refusal)),
         },
     };
+    crate::core::notice::forget_since(said);
     let found = match read {
         Ok(found) => found,
         Err(message) => {
