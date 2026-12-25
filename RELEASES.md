@@ -70,6 +70,7 @@ This release keeps the databases of different customers on one server further ap
 
 ### Queries
 
+- **A window function over a join takes aliases without `AS`**: `SELECT a.id n, CASE … END c, rank() OVER (…) FROM a JOIN b …`. It was refused, and so was a `CASE … END c` beside a window over an expression or an enum.
 - **`id=ANY(ARRAY[1, 2])` works without a space before `ANY`, `SOME` or `ALL`.** It was refused (`0A000`, function 'ANY' is not supported yet).
 - **`EXPLAIN EXECUTE name(args)` shows the plan of the prepared statement**, and with `ANALYZE` runs it. It answered `Utility statement: execute`.
 - **A search for `c++`, `c#`, `notepad++` or `.net` finds those words.** The punctuation was dropped, so `c++` found every text with a `c`, and `notepad++` every `notepad`. `+` and `#` after a word and a dot before it now count, in a phrase and after a minus too. Indexes and stored columns do not change ([docs/search.md](docs/search.md)).

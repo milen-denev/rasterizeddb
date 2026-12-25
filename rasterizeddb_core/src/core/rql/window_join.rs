@@ -576,6 +576,15 @@ fn split_alias(item: &str) -> (&str, Option<&str>) {
             return (item[..at].trim(), Some(name));
         }
     }
+    // Without its `AS` (`a.id n`, `CASE … END c`) it was read as part of the
+    // expression.
+    if let (expr, Some(_)) = super::lexer_query::split_alias(item) {
+        let end = expr.as_ptr() as usize - item.as_ptr() as usize + expr.len();
+        let name = item[end..].trim();
+        if is_identifier(name) {
+            return (expr.trim(), Some(name));
+        }
+    }
     (item, None)
 }
 
@@ -782,6 +791,22 @@ mod tests {
         )
         .unwrap();
         assert!(got.ends_with("ORDER BY g DESC"), "{got}");
+    }
+
+    /// Breaks when an alias without `AS` is read as part of its expression.
+    #[test]
+    fn an_alias_without_as_names_the_output() {
+        let got = rewrite_statement(
+            "SELECT a.id n, a.id + b.id \"S\", CASE WHEN a.id > 3 THEN 1 ELSE 2 END c, a.id IS NULL, rank() OVER (ORDER BY b.w) r FROM a JOIN b ON a.id = b.id ORDER BY n",
+            &columns,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "SELECT __w0 AS n, __w0 + __w1 AS \"S\", CASE WHEN __w0 > 3 THEN 1 ELSE 2 END AS c, __w0 IS NULL AS \"?column?\", \
+             rank() OVER (ORDER BY __w2) AS r \
+             FROM (SELECT a.id AS __w0, b.id AS __w1, b.w AS __w2 FROM a JOIN b ON a.id = b.id) __w ORDER BY n"
+        );
     }
 
     #[test]
