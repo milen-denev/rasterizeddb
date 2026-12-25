@@ -5521,6 +5521,9 @@ pub(crate) struct DeferredSelfReferences {
     /// Keys onto other tables wait too: another part of the statement may
     /// write the parent ([`one_of_several_writes`]).
     of_any_table: bool,
+    /// The statement, by a number of its own, once a peer was told of it
+    /// ([`checks_put_off`]); 0 before.
+    statement: u64,
 }
 
 impl DeferredSelfReferences {
@@ -6512,8 +6515,7 @@ async fn putting_off<F: std::future::Future>(
     let mut children = std::mem::take(&mut checks.children);
     children.of_any_table = table.is_none();
     if checks.statement == 0 {
-        static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        checks.statement = STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        checks.statement = next_statement();
     }
     let (out, put_off, children) = ROW_BY_ROW
         .scope(
@@ -6612,13 +6614,36 @@ impl ChecksLeft {
     }
 }
 
+/// A number for a client's statement whose checks wait for its end.
+fn next_statement() -> u64 {
+    static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The number of the client's statement the one running has put checks off
-/// to the end of, or 0 (`triggers::marked`).
+/// to the end of, or 0 (`triggers::marked`). The rows of a plain `INSERT` are
+/// sent as a statement each, too: one that references a later row of it was
+/// refused at the peer.
 pub(crate) fn checks_put_off() -> u64 {
-    ROW_BY_ROW
+    let of_several = ROW_BY_ROW
         .try_with(|(_, statement, held, _)| {
             let any = !held.lock().is_empty() || deferred_mark().is_some_and(|checks| checks > 0);
             if any { *statement } else { 0 }
+        })
+        .unwrap_or(0);
+    if of_several != 0 {
+        return of_several;
+    }
+    DEFERRED_SELF_REFERENCES
+        .try_with(|deferred| {
+            let mut deferred = deferred.borrow_mut();
+            if deferred.checks.is_empty() {
+                return 0;
+            }
+            if deferred.statement == 0 {
+                deferred.statement = next_statement();
+            }
+            deferred.statement
         })
         .unwrap_or(0)
 }

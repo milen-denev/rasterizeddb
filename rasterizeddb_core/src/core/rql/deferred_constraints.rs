@@ -25,6 +25,9 @@
 //! `foreign_keys.deferral` switch ([`set_enabled`]) turns it off: every key
 //! is then checked at once, as before.
 //!
+//! A peer's transaction that is applied ([`begin_applied`]) waits so under
+//! every deferrable key.
+//!
 //! # `DEFERRABLE` keys: UNIQUE and PRIMARY KEY
 //!
 //! One is checked as the statement ends, or at COMMIT where it is deferred.
@@ -186,9 +189,9 @@ struct Block {
     named: HashMap<String, bool>,
     /// Keys noted for COMMIT, each once.
     pending: PutOff,
-    /// It is a transaction of another node that is applied: that node has
-    /// checked its references, and its DEFERRABLE keys are looked at as it
-    /// ends, whenever they were there.
+    /// It is a transaction of another node that is applied: what it wrote
+    /// under a DEFERRABLE key, or a foreign key that is one, is looked at as
+    /// it ends, whenever that was there.
     applied: bool,
 }
 
@@ -206,19 +209,17 @@ pub fn begin_block(database: &Database, tx: TxId) {
 
 /// `tx` applies a transaction of another node.
 pub(crate) fn begin_applied(database: &Database, tx: TxId) {
-    if any_key() {
-        BLOCKS.lock().insert(key(database, tx), Block { applied: true, ..Default::default() });
-    }
+    BLOCKS.lock().insert(key(database, tx), Block { applied: true, ..Default::default() });
 }
 
 /// Every statement of the transaction `tx` applies was run.
 pub(crate) async fn applied(database: &Arc<Database>, tx: TxId) -> Result<(), String> {
-    if !any_key() {
-        return Ok(());
-    }
     let put_off = take_pending(database, tx);
     end_block(database, tx);
-    check_keys(database, tx, put_off.keys.iter()).await
+    if put_off.is_empty() {
+        return Ok(());
+    }
+    validate_all(database, tx, &put_off).await
 }
 
 /// The block ended, committed or not: what it noted is forgotten.
@@ -239,7 +240,9 @@ pub fn forget(database_id: u64, tx: TxId) {
 
 /// Whether `fk` waits for COMMIT in `tx` now.
 fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
-    !block.applied && deferred_in(block, &fk.name, fk.deferral)
+    // (Whether that transaction moved the key is not told: a child written
+    // before its parent stopped the stream.)
+    block.applied && fk.deferral.deferrable() || deferred_in(block, &fk.name, fk.deferral)
 }
 
 fn deferred_in(block: &Block, name: &str, deferral: Deferral) -> bool {
