@@ -35,7 +35,8 @@
 //! written explicitly above the counter is passed over after a restart, where
 //! PostgreSQL's sequence would run into it. And a `setval` reaches the disk
 //! with the next write to the table or the clean stop, whichever is first, so
-//! a crash straight after one forgets it.
+//! a crash straight after one forgets it. Not in a Raft group, where it is
+//! written down for the next leader ([`crate::core::rql::serial_records`]).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -268,6 +269,21 @@ pub(crate) fn times_placed(key: &str) -> u64 {
     PLACED.get(key).map_or(0, |n| *n)
 }
 
+/// Puts an implicit counter at `last`, further on or back, and counts that in
+/// [`PLACED`].
+pub(crate) fn place(database: u64, name: &str, last: i64) {
+    SEQUENCES.insert(key(database, name), AtomicI64::new(last));
+    // After the counter: a write that sees the mark records what it finds
+    // there.
+    *PLACED.entry(key(database, name)).or_insert(0) += 1;
+}
+
+/// The name in a [`counter_key`] of `database`'s; `None` for another's.
+pub(crate) fn name_in_key(database: u64, at: &str) -> Option<&str> {
+    let (of, name) = at.split_once('\u{0}')?;
+    (of.parse::<u64>() == Ok(database)).then_some(name)
+}
+
 /// Records where a sequence resumes: never below `last`.
 ///
 /// `last` is the largest value a table already stores (its floor), so the next
@@ -427,6 +443,11 @@ struct Restarted {
     before: Before,
     /// The sequence was dropped, or took another name.
     gone: bool,
+    /// A `nextval` or `setval` of the block has moved the counter since, which
+    /// has no row: its commit is to record that ([`moved_in`]).
+    moved: bool,
+    /// How far the commit's record says the counter got ([`moved_to`]).
+    recorded: Option<i64>,
 }
 
 /// See [`Restarted::before`].
@@ -522,7 +543,7 @@ pub fn restart(database: u64, name: &str, tx: u64, block: u64) {
     let at = key(database, name);
     // Noted before the counter is another ([`take`]), and with what was in it
     // once nobody takes a value of that any more.
-    add_changes(at.clone(), [Restarted { tx, block, owner: asking(), before: Before::Counter(0), gone: false }]);
+    add_changes(at.clone(), [Restarted { tx, block, owner: asking(), before: Before::Counter(0), gone: false, moved: false, recorded: None }]);
     CHANGES.fetch_add(1, Ordering::SeqCst);
     let before = SEQUENCES.insert(at.clone(), AtomicI64::new(0)).map_or(0, AtomicI64::into_inner);
     if let Some(mut changes) = RESTARTED.get_mut(&at)
@@ -582,7 +603,7 @@ fn note(database: u64, name: &str, tx: u64, block: u64, gone: bool) {
     // meanwhile may put another in the place of the one found here.
     CHANGES.fetch_add(1, Ordering::SeqCst);
     let before = Before::Row(explicit(database, name));
-    add_changes(key(database, name), [Restarted { tx, block, owner: asking(), before, gone }]);
+    add_changes(key(database, name), [Restarted { tx, block, owner: asking(), before, gone, moved: false, recorded: None }]);
     forget_floors(database, name);
     CHANGES.fetch_add(1, Ordering::SeqCst);
 }
@@ -622,10 +643,54 @@ pub(crate) fn before_changes(database: u64, name: &str) -> Option<Option<std::sy
 /// Whether `database`'s sequence `name` is changed by a transaction that is
 /// not the asking statement's; `None` when it is by none. One whose owner is
 /// not known is not refused.
-fn is_anothers(database: u64, name: &str) -> Option<bool> {
+pub(crate) fn is_anothers(database: u64, name: &str) -> Option<bool> {
     let own = asking();
     let changes = RESTARTED.get(&key(database, name))?;
     changes.last().map(|c| own.is_some_and(|own| c.block != own && c.owner != Some(own)))
+}
+
+/// Whether the open change of `database`'s sequence `name` is `block`'s or
+/// the asking statement's own; `None` when there is none. Unlike
+/// [`is_anothers`], one of whom nothing is known is somebody else's.
+pub(crate) fn is_own(database: u64, name: &str, block: Option<u64>) -> Option<bool> {
+    if !any_changed() {
+        return None;
+    }
+    let own = asking();
+    let changes = RESTARTED.get(&key(database, name))?;
+    changes.last().map(|c| Some(c.block) == block || own.is_some_and(|own| c.block == own || c.owner == Some(own)))
+}
+
+/// Notes [`Restarted::moved`]: in all of the block's changes, as a savepoint's
+/// goes with its rollback and the values do not.
+fn note_moved(database: u64, name: &str) {
+    if let Some(mut changes) = RESTARTED.get_mut(&key(database, name)) {
+        changes.iter_mut().for_each(|c| c.moved = true);
+    }
+}
+
+/// The sequences that the open transaction `block` changed and then moved
+/// with `nextval` or `setval`, of those that had no row of their own then.
+pub(crate) fn moved_in(database: u64, block: u64) -> Vec<String> {
+    if !any_changed() {
+        return Vec::new();
+    }
+    let prefix = key(database, "");
+    RESTARTED
+        .iter()
+        .filter(|e| e.value().last().is_some_and(|c| c.block == block) && e.value().iter().any(|c| c.moved))
+        .filter_map(|e| e.key().strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+/// The block that changed `database`'s sequence `name` has written how far its
+/// counter got, `last`, which is so once it has committed.
+pub(crate) fn moved_to(database: u64, name: &str, last: i64) {
+    if let Some(mut changes) = RESTARTED.get_mut(&key(database, name))
+        && let Some(change) = changes.last_mut()
+    {
+        change.recorded = Some(last);
+    }
 }
 
 /// Whether the transaction `block`, or a savepoint of it, restarted
@@ -680,13 +745,23 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
             settled = true;
         }
         // (A savepoint is committed with its block, or when it is released.)
+        let mut recorded = None;
         while let Some(change) = changes.pop_if(|c| ended(c.tx) == Some(true)) {
             // Dropped for good. A statement that read the rows before the drop
             // was committed may have put it back.
             if change.gone && !settled {
                 EXPLICIT.remove(at);
             }
+            // What was written down for the next leader is of before it.
+            if matches!(change.before, Before::Counter(_)) {
+                crate::core::rql::serial_records::outdated(database, at, None);
+            }
+            recorded = recorded.or(change.recorded);
             settled = true;
+        }
+        // But for what the transaction wrote down itself.
+        if let Some(last) = recorded {
+            crate::core::rql::serial_records::recorded(database, at, last);
         }
         if settled {
             CHANGES.fetch_add(1, Ordering::SeqCst);
@@ -706,9 +781,15 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
 /// row another transaction has inserted and not yet committed is not one of
 /// them. See [`owned_by`] for which names a table takes with it.
 pub fn forget(database: u64, names: &[String]) {
+    forget_in(database, names, asking());
+}
+
+/// [`forget`] in the transaction `block`, which may still roll back.
+pub(crate) fn forget_in(database: u64, names: &[String], block: Option<u64>) {
     for name in names {
         SEQUENCES.remove(&key(database, name));
         PLACED.remove(&key(database, name));
+        crate::core::rql::serial_records::outdated(database, &key(database, name), block);
         // Found rolled back later, a restart of the old table would put its
         // count into a new one of the name. A sequence with a row of its own
         // is not the table's by its name alone, and one that is goes in a
@@ -728,6 +809,7 @@ pub fn forget_database(database: u64) {
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
     PLACED.retain(|name, _| !name.starts_with(&prefix));
+    crate::core::rql::serial_records::forget_database(database);
     retain_changes(|name, _| !name.starts_with(&prefix));
 }
 
@@ -876,6 +958,11 @@ pub fn follow_rename(
 /// The larger of the two wins if `to` already counts, so no value either has
 /// handed out is handed out again.
 pub fn rename(database: u64, from: &str, to: &str) {
+    rename_in(database, from, to, asking());
+}
+
+/// [`rename`] in the transaction `block`, which may still roll back.
+pub(crate) fn rename_in(database: u64, from: &str, to: &str, block: Option<u64>) {
     // The tables that floored `from` go with it: a table that later reads
     // the name afresh seeds it from its own rows.
     forget_floors(database, from);
@@ -896,6 +983,7 @@ pub fn rename(database: u64, from: &str, to: &str) {
         .or_insert_with(|| AtomicI64::new(last))
         .value()
         .fetch_max(last, Ordering::SeqCst);
+    crate::core::rql::serial_records::renamed(database, &key(database, from), &key(database, to), block);
 }
 
 /// The largest value stored in a column, as the seed for its sequence.
@@ -1185,6 +1273,23 @@ pub fn reserve_needed(s: &ExplicitSequence) -> Option<i64> {
     short.then(|| reserve_target(s, last))
 }
 
+/// Whether the next value of `database`'s sequence `name`, one with a row of
+/// its own, is not covered by that row: it says just where the sequence is
+/// after a `setval`, a `CREATE SEQUENCE` or a start. Not when there is no next
+/// value, nor for one that begins again at its other end.
+///
+/// One load in a process without such sequences.
+pub(crate) fn is_used_up(database: u64, name: &str) -> bool {
+    ANY_EXPLICIT.load(Ordering::Acquire) && EXPLICIT.get(&key(database, name)).is_some_and(|s| next_is_uncovered(&s))
+}
+
+fn next_is_uncovered(s: &ExplicitSequence) -> bool {
+    let last = s.last.load(Ordering::SeqCst);
+    let next = if s.called.load(Ordering::SeqCst) { last.checked_add(s.increment) } else { Some(last) };
+    let reserved = s.reserved.load(Ordering::SeqCst);
+    next.is_some_and(|next| (s.min..=s.max).contains(&next) && if s.increment > 0 { next > reserved } else { next < reserved })
+}
+
 /// The sequences of `database` with a row of their own that the open
 /// transaction `block` has changed.
 pub fn changed_in(database: u64, block: u64) -> Vec<(String, std::sync::Arc<ExplicitSequence>)> {
@@ -1335,7 +1440,7 @@ fn draw(database: u64, name: &str) -> Result<(i64, u64, Option<std::sync::Arc<Ex
     }
 }
 
-fn changed_meanwhile(name: &str) -> String {
+pub(crate) fn changed_meanwhile(name: &str) -> String {
     format!(
         "40001: could not serialize access: another transaction changed the sequence \"{name}\" while this statement took values of \
          it; retry"
@@ -1347,6 +1452,8 @@ fn changed_meanwhile(name: &str) -> String {
 pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Result<i64, String> {
     session::may_take(database, name, true)?;
     let of = explicit(database, name);
+    // Before the counter is moved (`serial_records`).
+    let since = if of.is_none() { crate::core::rql::serial_records::log_end() } else { 0 };
     match &of {
         Some(sequence) => {
             if value < sequence.min || value > sequence.max {
@@ -1362,15 +1469,15 @@ pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Resu
             sequence.log_cnt.store(0, Ordering::Relaxed);
         }
         None => {
-            let last = if is_called { value } else { value - 1 };
-            SEQUENCES.insert(key(database, name), AtomicI64::new(last));
-            // After the counter: a write that sees the mark records what it
-            // finds there.
-            *PLACED.entry(key(database, name)).or_insert(0) += 1;
+            place(database, name, if is_called { value } else { value.saturating_sub(1) });
         }
     }
     // (Changed since it was asked.)
     session::may_take(database, name, false)?;
+    match &of {
+        Some(of) => session::set(database, name, of),
+        None => session::counted(database, name, value, Some(since)),
+    }
     if is_called {
         session::record(database, name, value, of);
     } else {
@@ -1397,6 +1504,30 @@ pub mod session {
         /// sequence's row covers it. By where the counter is, which `of`
         /// keeps there.
         pub drawn: HashMap<usize, Drawn>,
+        /// The sequences with a row of their own that `setval` moved since
+        /// then, by where the counter is: the row is to say so.
+        pub set: HashMap<usize, (String, Arc<super::ExplicitSequence>)>,
+        /// The counters without one that a `nextval` or `setval` moved since
+        /// then, by name, in a Raft group (`serial_records`).
+        pub counted: HashMap<String, Counted>,
+    }
+
+    /// See [`SessionSequences::counted`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Counted {
+        /// The last value taken, or set.
+        pub value: i64,
+        /// It was set, with the group's log as long as this.
+        pub set: Option<u64>,
+    }
+
+    /// How many entries the `set` of all sessions have, for the statements of
+    /// a server on its own that moved none.
+    static SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Whether some session moved a sequence that is to be written yet.
+    pub(crate) fn any_set() -> bool {
+        SET.load(std::sync::atomic::Ordering::SeqCst) != 0
     }
 
     /// See [`SessionSequences::drawn`].
@@ -1415,6 +1546,31 @@ pub mod session {
                 .entry(Arc::as_ptr(&of) as usize)
                 .and_modify(|last| last.value = value)
                 .or_insert_with(|| Drawn { name: name.to_string(), value, of });
+        }
+
+        /// What the session's statement took and moved, for the write of it.
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn take_moved(
+            &mut self,
+        ) -> (HashMap<usize, Drawn>, HashMap<usize, (String, Arc<super::ExplicitSequence>)>, HashMap<String, Counted>) {
+            let set = std::mem::take(&mut self.set);
+            SET.fetch_sub(set.len(), std::sync::atomic::Ordering::SeqCst);
+            (std::mem::take(&mut self.drawn), set, std::mem::take(&mut self.counted))
+        }
+
+        /// Leaves `set` to the write after a later statement.
+        pub(crate) fn put_back(&mut self, set: HashMap<usize, (String, Arc<super::ExplicitSequence>)>) {
+            for (at, moved) in set {
+                if self.set.insert(at, moved).is_none() {
+                    SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    impl Drop for SessionSequences {
+        fn drop(&mut self) {
+            SET.fetch_sub(self.set.len(), std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1540,10 +1696,56 @@ pub mod session {
         SCOPE
             .try_with(|s| {
                 follows(signs, called)?;
+                // (A default's goes to the others in its row.)
+                if called && of.is_none() && signs & super::ELSEWHERE != 0 {
+                    count(s, signs, database, name, value, None);
+                }
                 keep(s, signs, database, name, value, true, of);
                 Ok(())
             })
             .unwrap_or(Ok(()))
+    }
+
+    /// Notes that a statement moved the sequence `of`, whose row is to say so
+    /// (`sequence_catalog::flush`).
+    pub(super) fn set(database: u64, name: &str, of: &Arc<super::ExplicitSequence>) {
+        let _ = SCOPE.try_with(|s| {
+            // Its own block's: with its commit (`sequence_catalog::reserve_with`).
+            if super::signs() >= super::CHANGED && super::is_anothers(database, name) == Some(false) {
+                return;
+            }
+            if let Ok(mut values) = s.values.lock()
+                && values.set.insert(Arc::as_ptr(of) as usize, (name.to_string(), of.clone())).is_none()
+            {
+                SET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// Notes a value that `setval` gave a counter without a row
+    /// ([`SessionSequences::counted`]).
+    pub(super) fn counted(database: u64, name: &str, value: i64, since: Option<u64>) {
+        let signs = super::signs();
+        if signs & super::ELSEWHERE != 0 {
+            let _ = SCOPE.try_with(|s| count(s, signs, database, name, value, since));
+        }
+    }
+
+    fn count(scope: &Scope, signs: u64, database: u64, name: &str, value: i64, set: Option<u64>) {
+        // A temporary table's is this session's alone.
+        if name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+            return;
+        }
+        // One the statement's own block started again is written with its
+        // commit (`serial_records::record_with`).
+        if signs >= super::CHANGED && super::is_anothers(database, name) == Some(false) {
+            super::note_moved(database, name);
+            return;
+        }
+        if let Ok(mut values) = scope.values.lock() {
+            let now = values.counted.entry(name.to_string()).or_insert(Counted { value, set });
+            *now = Counted { value, set: set.or(now.set) };
+        }
     }
 
     /// Whether a session's statement may take or set a value of the sequence

@@ -2407,6 +2407,19 @@ impl PartitionedTable {
         Ok(self.live()?.parts.board.serials.resume(name, committed))
     }
 
+    /// Before a row that another leader wrote is written here: its ids are
+    /// recorded, though no value of the counters was taken here yet
+    /// (`serial::SerialSource::see`).
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn see_serials(&self) -> io::Result<()> {
+        let schema = &self.shell().schema;
+        if schema.defaults.is_empty() || crate::core::shard::certified::enabled() {
+            return Ok(());
+        }
+        self.live()?.parts.board.serials.see(|| super::serial::sequences_read(schema));
+        Ok(())
+    }
+
     /// Notes that `tx`'s `TRUNCATE … RESTART IDENTITY` begins `SERIAL`
     /// sequence `name` again: its reservation is no floor once that commits.
     pub(crate) fn restart_serial(&self, name: &str, tx: TxId) -> io::Result<()> {

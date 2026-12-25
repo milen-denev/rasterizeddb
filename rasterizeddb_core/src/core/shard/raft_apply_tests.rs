@@ -241,6 +241,163 @@ async fn a_serial_goes_on_after_the_ids_other_leaders_gave() {
     }
 }
 
+/// The next id of `table`, as an insert here takes it.
+async fn next_id(db: &Arc<Database>, table: &str, columns: &str, values: &str) -> i64 {
+    exec(db, &format!("INSERT INTO {table} ({columns}, n) VALUES ({values}, 77)"), None).await.unwrap();
+    let out = exec(db, &format!("SELECT max(id) FROM {table} WHERE n = 77"), None).await.unwrap();
+    let rows = crate::core::row::row::vec_into_rows(&out[1..]).unwrap();
+    i64::from_le_bytes(rows[0].columns[0].data.into_slice().try_into().unwrap())
+}
+
+/// What a leader took or set of the counter behind a `SERIAL` column with no
+/// row to say so is in its record (`rql::serial_records`), which is followed
+/// here: ahead for a `nextval`, and to the value itself for a `setval`, but
+/// not below an id that came after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serial_follows_the_records_of_other_leaders() {
+    use crate::core::rql::serial_records::{RECORD_TABLE, RECORD_TABLE_DDL};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    machine.apply(1, &entry(900, Op::Ddl { sql: RECORD_TABLE_DDL.to_string() })).unwrap();
+    let record = |table: &str, last: i64, was_set: bool, since: u64| {
+        let name = crate::core::rql::sequence::sequence_name(table, "id");
+        let row = image(
+            &db,
+            RECORD_TABLE,
+            &[
+                ("name", name.into_bytes()),
+                ("last_value", last.to_le_bytes().to_vec()),
+                ("was_set", vec![u8::from(was_set)]),
+                ("since", since.to_le_bytes().to_vec()),
+            ],
+        );
+        Op::Insert { table: RECORD_TABLE.to_string(), row }
+    };
+    let mut index = 1;
+    // (`raced`: a row takes the value after the one set, and comes first.)
+    for (table, last, was_set, raced, next) in
+        [("taken", 41, false, false, 42), ("set_on", 500, true, false, 501), ("set_back", 3, true, false, 4), ("set_raced", 3, true, true, 5)]
+    {
+        exec(&db, &format!("CREATE TABLE {table} (id BIGSERIAL PRIMARY KEY, k INT NOT NULL, n INT NOT NULL)"), None).await.unwrap();
+        let row = |id: i64| {
+            image(&db, table, &[("id", id.to_le_bytes().to_vec()), ("k", 0i32.to_le_bytes().to_vec()), ("n", 0i32.to_le_bytes().to_vec())])
+        };
+        let mut apply = |op: Op| {
+            index += 1;
+            machine.apply(index, &entry(900 + index, op)).unwrap();
+            index
+        };
+        for id in 1..=9 {
+            apply(Op::Insert { table: table.to_string(), row: row(id) });
+        }
+        let mut since = 0;
+        for id in 1..=9 {
+            since = apply(Op::Delete { table: table.to_string(), old: row(id) });
+        }
+        if raced {
+            apply(Op::Insert { table: table.to_string(), row: row(4) });
+        }
+        apply(record(table, last, was_set, since));
+        assert_eq!(next_id(&db, table, "k", "0").await, next, "{table}");
+    }
+    // Started again in a block, which then took one: what the block recorded
+    // is of the new count. Mutation: `entry_applied` that does not settle the
+    // restart first, and takes the record out again with it.
+    exec(&db, "CREATE TABLE fresh (id BIGSERIAL PRIMARY KEY, k INT NOT NULL, n INT NOT NULL)", None).await.unwrap();
+    assert_eq!(next_id(&db, "fresh", "k", "0").await, 1);
+    let ops = vec![Op::Ddl { sql: "TRUNCATE fresh RESTART IDENTITY".to_string() }, record("fresh", 5, false, 0)];
+    let both = Command { origin_node: 2, origin_tx: 990, database: DATABASE.to_string(), ops, cert: None, clock: 0 };
+    machine.apply(index + 1, &capture::encode(&both)).unwrap();
+    assert_eq!(next_id(&db, "fresh", "k", "0").await, 6);
+}
+
+/// Rows of a table attached as a partition, whose own column reads no
+/// sequence, have their ids from the parent's: they raise its counter here,
+/// those of the entry that attached it too. And after a start, when only the
+/// rows there say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_partitions_ids_raise_its_parents_counter() {
+    use crate::core::rql::declared_partitions::{PART_TABLE, PART_TABLE_DDL};
+    use crate::core::rql::executor::ready_sequence;
+    use crate::core::rql::sequence::{forget, next_checked};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    for sql in [
+        PART_TABLE_DDL,
+        "CREATE TABLE numbering (id BIGSERIAL, n INT NOT NULL)",
+        "CREATE TABLE attached (id BIGINT NOT NULL, n INT NOT NULL)",
+    ] {
+        exec(&db, sql, None).await.unwrap();
+    }
+    let counter = "numbering_id_seq";
+    ready_sequence(&db, counter, None).await.unwrap();
+    assert_eq!((next_checked(db.id, counter), next_checked(db.id, counter)), (Ok(1), Ok(2)));
+    let text = |v: &str| v.as_bytes().to_vec();
+    let listed = image(
+        &db,
+        PART_TABLE,
+        &[
+            ("name", text("attached")),
+            ("parent", text("numbering")),
+            ("strategy", text("range")),
+            ("key_column", text("n")),
+            ("bound", text("")),
+            ("recipe", text("")),
+        ],
+    );
+    let held = image(&db, "attached", &[("id", 7i64.to_le_bytes().to_vec()), ("n", 0i32.to_le_bytes().to_vec())]);
+    let ops = vec![
+        Op::Insert { table: PART_TABLE.to_string(), row: listed },
+        Op::Insert { table: "attached".to_string(), row: held },
+    ];
+    let both = Command { origin_node: 2, origin_tx: 900, database: DATABASE.to_string(), ops, cert: None, clock: 0 };
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    machine.apply(1, &capture::encode(&both)).unwrap();
+    assert_eq!(next_checked(db.id, counter), Ok(8));
+    forget(db.id, &[counter.to_string()]);
+    ready_sequence(&db, counter, None).await.unwrap();
+    assert_eq!(next_checked(db.id, counter), Ok(8), "the partition's rows were not read");
+}
+
+/// A hash-partitioned table on a member that has only followed: the ids that
+/// came are reserved on disk, though it took none itself, and a member that
+/// starts again goes on after one whose row was deleted before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ids_a_follower_saw_of_a_hashed_table_are_kept() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let make = "CREATE TABLE hashed (k BIGINT NOT NULL, id BIGSERIAL, n INT NOT NULL, PRIMARY KEY (k, id)) PARTITION BY HASH (k) PARTITIONS 4";
+    exec(&db, make, None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    let row = |id: i64| {
+        image(&db, "hashed", &[("k", id.to_le_bytes().to_vec()), ("id", id.to_le_bytes().to_vec()), ("n", 0i32.to_le_bytes().to_vec())])
+    };
+    for id in 1..=9i64 {
+        machine.apply(id as u64, &entry(900 + id as u64, Op::Insert { table: "hashed".to_string(), row: row(id) })).unwrap();
+    }
+    machine.apply(10, &entry(910, Op::Delete { table: "hashed".to_string(), old: row(9) })).unwrap();
+    let pt = db.partitioned_table("hashed").unwrap();
+    let reserved = pt.serial_reserved("hashed_id_seq").expect("nothing is reserved");
+    assert!(reserved >= 9, "{reserved}");
+    // All a start leaves of the counter is what is on disk.
+    crate::core::rql::sequence::forget(db.id, &["hashed_id_seq".to_string()]);
+    let next = next_id(&db, "hashed", "k", "1").await;
+    assert_eq!((next, pt.serial_max_scans()), (reserved + 1, 1), "the partitions are still read once");
+}
+
 /// The same for a session's open block, which has nobody else to end it. One
 /// whose own entry is on its way to the group is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

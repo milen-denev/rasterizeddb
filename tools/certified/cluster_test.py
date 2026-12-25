@@ -48,6 +48,18 @@ Leader mode (a shard's Raft group, only the leader serving):
                  values, and alters, makes, renames and drops sequences; it
                  follows and leads again: no value is given twice, SERIAL ids
                  included, and the sequences are what the other left.
+  leader-serial-moved  values a client took with nextval of a SERIAL
+                 column's sequence, and setval of one, or of a sequence back
+                 to a value that is reserved: the next leader knows of them.
+                 Also in a block that started the counter again, and when the
+                 table was renamed since.
+  leader-serial-prepared  a transaction with SERIAL ids is prepared, another
+                 member leads and gives ids, and it is committed: no id
+                 twice.
+  leader-serial-followed  ids a member only applied, their rows deleted:
+                 those of a partition attached without a default of its own,
+                 when it leads again, and of a hash-partitioned table, when
+                 it was started again and leads for the first time.
   leader-block   a block that took SERIAL ids before another member led does
                  not commit them once that one has given the same.
   leader-cut-off  a leader without its followers gives a client no value of
@@ -613,6 +625,113 @@ def leads_again(c, old, lead):
         stopped, lead = lead, another_leads(c, lead)
         os.killpg(stopped.proc.pid, signal.SIGCONT)
     assert lead is old, "the old leader was not elected again"
+
+
+def leader_serial_moved(c):
+    """No row held them, and the next leader gave the first again and went on
+    from before the others."""
+    old = c.leader()
+    old.sql("CREATE TABLE taken (id BIGSERIAL, k INT); CREATE TABLE ident (id BIGINT GENERATED ALWAYS AS IDENTITY, k INT);"
+            "CREATE TABLE hashed (id BIGSERIAL, k INT PRIMARY KEY) PARTITION BY HASH (k);"
+            "CREATE TABLE back (id BIGSERIAL, k INT); CREATE SEQUENCE sq; CREATE SEQUENCE sf;")
+    last = int(old.sql("SELECT nextval('taken_id_seq');" * 40).split()[-1])
+    old.sql("SELECT setval('hashed_id_seq', 500); SELECT setval('ident_id_seq', 700, false);")
+    old.sql("INSERT INTO back (k) SELECT g FROM generate_series(1, 60) g; DELETE FROM back; SELECT setval('back_id_seq', 5);")
+    old.sql("SELECT nextval('sq'), nextval('sf') FROM generate_series(1, 9); SELECT setval('sq', 3); SELECT setval('sf', 4, false);")
+    # Taken of a counter the block itself had started again, with no record
+    # of it from before.
+    old.sql("CREATE TABLE again (id BIGSERIAL, k INT); CREATE TABLE again_set (id BIGSERIAL, k INT);"
+            "INSERT INTO again (k) VALUES (1), (2); INSERT INTO again_set (k) VALUES (1), (2);")
+    again = int(old.sql("BEGIN; TRUNCATE again RESTART IDENTITY; SELECT nextval('again_id_seq'); COMMIT;").split()[-1])
+    assert again == 1, f"{again} after the restart"
+    old.sql("BEGIN; TRUNCATE again_set RESTART IDENTITY; SELECT setval('again_set_id_seq', 1000); COMMIT;")
+    old.sql("CREATE TABLE named (id BIGSERIAL, k INT);")
+    named = int(old.sql("SELECT nextval('named_id_seq');" * 40).split()[-1])
+    old.sql("BEGIN; ALTER TABLE named RENAME TO renamed; COMMIT;")
+    c.same("SELECT count(*) FROM renamed;")
+    c.same("SELECT count(*) FROM back;")
+    old.stop(signal.SIGKILL)
+    assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
+    new = c.leader()
+
+    def given(table):
+        return int(new.sql(f"INSERT INTO {table} (k) VALUES (1000) RETURNING id;"))
+
+    got = given("taken")
+    assert got > last, f"id {got}, and a client was given {last}"
+    got = given("hashed")
+    assert got > 500, f"id {got} after setval 500"
+    got = given("ident")
+    assert got >= 700, f"id {got} after setval 700, false"
+    got = given("back")
+    assert 5 < got < 60, f"id {got} after setval 5"
+    got = given("again")
+    assert got > again, f"id {got}, and a client was given {again} since the restart"
+    got = given("again_set")
+    assert got > 1000, f"id {got} after setval 1000 in the block of a restart"
+    got = given("renamed")
+    assert got > named, f"id {got} after the rename, and a client was given {named}"
+    got = new.sql("SELECT nextval('sq'); SELECT nextval('sf');").split()
+    assert got == ["4", "4"], f"{got} after setval 3, and 4, false"
+    # A counter that starts again leaves what was recorded of it.
+    new.sql("SELECT nextval('taken_id_seq'); TRUNCATE taken RESTART IDENTITY;")
+    assert given("taken") == 1
+    old.start()
+    leads_again(c, old, new)
+    got = int(old.sql("INSERT INTO taken (k) VALUES (1) RETURNING id;"))
+    assert 1 < got < last, f"id {got} after 1 since the restart"
+
+
+def leader_serial_prepared(c):
+    """The next leader knew nothing of the ids a prepared transaction holds."""
+    old = c.leader()
+    old.sql("CREATE TABLE t (id BIGSERIAL, k TEXT); INSERT INTO t (k) SELECT 'first' FROM generate_series(1, 5) g;")
+    old.sql("BEGIN; INSERT INTO t (k) SELECT 'prepared' FROM generate_series(1, 50) g; PREPARE TRANSACTION 'ids';")
+    try:
+        new = another_leads(c, old)
+        new.sql("INSERT INTO t (k) SELECT 'new' FROM generate_series(1, 80) g;")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM t;", check=False) == "85\n", 60), "the old leader does not follow"
+    leads_again(c, old, new)
+    old.sql("COMMIT PREPARED 'ids';")
+    twice = "SELECT count(*), count(DISTINCT id) FROM t;"
+    assert old.sql(twice) == "135|135\n", old.sql(twice)
+    c.same(twice)
+
+
+def leader_serial_followed(c):
+    old = c.leader()
+    old.sql("CREATE TABLE ranged (id BIGSERIAL, k INT NOT NULL) PARTITION BY RANGE (k);"
+            "CREATE TABLE apart (id BIGINT NOT NULL, k INT NOT NULL);"
+            "ALTER TABLE ranged ATTACH PARTITION apart FOR VALUES FROM (0) TO (1000);"
+            "INSERT INTO ranged (k) SELECT g FROM generate_series(1, 5) g;")
+    try:
+        new = another_leads(c, old)
+        new.sql("INSERT INTO ranged (k) SELECT g FROM generate_series(11, 30) g;")
+        top = int(new.sql("SELECT max(id) FROM ranged;"))
+        new.sql("DELETE FROM ranged WHERE k > 25;")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM ranged;", check=False) == "20\n", 60), "the old leader does not follow"
+    leads_again(c, old, new)
+    got = int(old.sql("INSERT INTO ranged (k) VALUES (100) RETURNING id;"))
+    assert got > top, f"id {got} after {top} on the leader between"
+    # No other member has led since this table is there.
+    old.sql("CREATE TABLE hashed (id BIGSERIAL, k INT PRIMARY KEY) PARTITION BY HASH (k);"
+            "INSERT INTO hashed (k) SELECT g FROM generate_series(1, 40) g;")
+    top = int(old.sql("SELECT max(id) FROM hashed;"))
+    old.sql(f"DELETE FROM hashed WHERE id > {top - 10};")
+    c.same("SELECT count(*) FROM hashed;")
+    for n in c.nodes:
+        if n is not old:
+            n.stop(signal.SIGKILL)
+            n.start()
+            c.same("SELECT count(*) FROM hashed;")
+    old.stop(signal.SIGKILL)
+    assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
+    got = int(c.leader().sql("INSERT INTO hashed (k) VALUES (1000) RETURNING id;"))
+    assert got > top, f"id {got} after {top}, whose row was deleted"
 
 
 def leader_block(c):
@@ -1355,7 +1474,7 @@ def leader_refused(c):
     assert c.same(rows) == "1|one+later\n", c.same(rows)
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-columnar-crash", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-block", "leader-cut-off", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-columnar-crash", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-serial-moved", "leader-serial-prepared", "leader-serial-followed", "leader-block", "leader-cut-off", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
@@ -1369,6 +1488,8 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-columnar-crash", leader_columnar_crash),
              ("leader-failover", leader_failover), ("leader-sequence", leader_sequence), ("leader-sequence-again", leader_sequence_again),
+             ("leader-serial-moved", leader_serial_moved), ("leader-serial-prepared", leader_serial_prepared),
+             ("leader-serial-followed", leader_serial_followed),
              ("leader-block", leader_block), ("leader-cut-off", leader_cut_off),
              ("leader-names", leader_names),
              ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),

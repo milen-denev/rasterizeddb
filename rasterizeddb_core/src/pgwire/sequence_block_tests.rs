@@ -86,6 +86,94 @@ async fn ids_of_a_committed_restart_are_not_given_again_after_a_crash() {
     assert!(next < 100, "{next}: the restart was lost");
 }
 
+/// A `setval` to a value the reservation covers already, or back: known to the
+/// counter in memory alone, the sequence went on after the reservation.
+///
+/// Mutation: `flush` without `record_set` (38 and 33 or more).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setval_is_there_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_set_crash").await;
+        let mut a = session(&db);
+        for name in ["back", "again"] {
+            ok(&db, &mut a, &format!("CREATE SEQUENCE {name}")).await;
+            assert_eq!(one(&db, &mut a, &format!("SELECT nextval('{name}') FROM generate_series(1, 5)")).await, "1,2,3,4,5");
+        }
+        assert_eq!(one(&db, &mut a, "SELECT setval('back', 3)").await, "3");
+        assert_eq!(one(&db, &mut a, "SELECT setval('again', 7, false)").await, "7");
+        // No clean stop.
+    }
+    {
+        let db = on_disk(dir.path(), "seq_set_crash").await;
+        let mut a = session(&db);
+        assert_eq!(one(&db, &mut a, "SELECT nextval('back')").await, "4");
+        assert_eq!(one(&db, &mut a, "SELECT nextval('again')").await, "7");
+    }
+    // And what was taken since is not given again.
+    let db = on_disk(dir.path(), "seq_set_crash").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "SELECT nextval('back')").await.parse().unwrap();
+    assert!(next > 4, "{next} was given before the crash");
+}
+
+/// The first ids after a `setval` or a `CREATE SEQUENCE` are reserved before
+/// their row commits, not by the end of the statement, which a crash may
+/// come before.
+///
+/// Mutation: `has_unseeded_sequence` that does not ask `is_used_up` (the row
+/// of the sequence says 200 when that of the table has 201).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_is_reserved_before_its_row_commits() {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose, sequence_catalog};
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_reserve_first").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE SEQUENCE s").await;
+    ok(&db, &mut a, "CREATE TABLE t (id bigint DEFAULT nextval('s'), k int)").await;
+    for set in [100i64, 200] {
+        ok(&db, &mut a, &format!("SELECT setval('s', {set})")).await;
+        // The statement alone, without what a session does after it.
+        let insert = recognize_query_purpose("INSERT INTO t (k) VALUES (1)").unwrap();
+        let done = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, insert, db.clone()).await;
+        assert_ne!(done.first(), Some(&3), "{}", String::from_utf8_lossy(&done));
+        let row = sequence_catalog::load(&db, Some(&["s".to_string()]), None).await.unwrap().remove(0);
+        assert!(row.is_called && row.last_value > set, "{} is all that is reserved", row.last_value);
+        assert_eq!(one(&db, &mut a, "SELECT max(id) FROM t").await, (set + 1).to_string());
+    }
+}
+
+/// A sequence that `setval` moved and that the same block then changed, as a
+/// trigger may within the statement: the write of the first waited for the
+/// block it is in. It comes after the block, when that rolls back.
+///
+/// Mutations: `flush` that hands `record_set` those of its own block (it
+/// waits for ever), or that forgets them (9 or more in place of 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setval_does_not_wait_for_its_own_block() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_set_own").await;
+        let mut a = session(&db);
+        ok(&db, &mut a, "CREATE SEQUENCE s").await;
+        assert_eq!(one(&db, &mut a, "SELECT nextval('s') FROM generate_series(1, 5)").await, "1,2,3,4,5");
+        let of = crate::core::rql::sequence::explicit(db.id, "s").unwrap();
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "ALTER SEQUENCE s INCREMENT 2").await;
+        // As the statement leaves it that set the value and then ran the ALTER.
+        of.last.store(3, std::sync::atomic::Ordering::SeqCst);
+        let set = std::collections::HashMap::from([(std::sync::Arc::as_ptr(&of) as usize, ("s".to_string(), of.clone()))]);
+        a.state.sequence_values.lock().unwrap().put_back(set);
+        tokio::time::timeout(SOON, ok(&db, &mut a, "SELECT 1")).await.expect("the block waited for itself");
+        ok(&db, &mut a, "ROLLBACK").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        // No clean stop.
+    }
+    let db = on_disk(dir.path(), "seq_set_own").await;
+    let mut a = session(&db);
+    assert_eq!(one(&db, &mut a, "SELECT nextval('s')").await, "4");
+}
+
 /// Mutations: `wait_until_free` that returns at once (values of a block that
 /// rolls back are handed out by it and again after it).
 #[tokio::test(flavor = "multi_thread")]

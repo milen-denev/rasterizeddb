@@ -2220,6 +2220,9 @@ pub(super) async fn counters_follow_rename(database: &Arc<Database>, state: &mut
     if database.has_table(sequence_catalog::SEQUENCE_TABLE) && sequence_catalog::ensure_loaded(database).await.is_err() {
         return;
     }
+    if Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await.is_err() {
+        return;
+    }
     let mut tables = vec![to.clone()];
     tables.extend(loaded.partition_names());
     let own: std::collections::HashSet<String> = sequence::named_by(&loaded.schema.defaults).collect();
@@ -2236,7 +2239,11 @@ pub(super) async fn counters_follow_rename(database: &Arc<Database>, state: &mut
     if moves.is_empty() {
         return;
     }
-    let moved = move_counters(database, state, &tables, &moves).await;
+    let carried = Box::pin(crate::core::rql::serial_records::carry(database, &moves)).await;
+    let moved = match carried {
+        Ok(()) => move_counters(database, state, &tables, &moves).await,
+        Err(e) => Ok(Err((sqlstate_for(&e).to_string(), e))),
+    };
     let failed = match moved {
         Ok(Ok(())) => return,
         Ok(Err((_, message))) => message,
@@ -2340,7 +2347,7 @@ async fn move_counter(
             return Ok(Err(e));
         }
     }
-    sequence::rename(database.id, old, new);
+    sequence::rename_in(database.id, old, new, state.current_tx().map(|tx| database.transactions.top_level(tx)));
     // Onto itself, which forgets which tables it was raised above: a
     // statement here may have asked for it while only one of them read it.
     sequence::rename(database.id, new, new);

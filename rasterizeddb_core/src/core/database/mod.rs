@@ -9516,7 +9516,7 @@ async fn run_native_query_in(
         }
     };
     let values = session.map(|session| session.sequence_scope().values);
-    let flushing = crate::core::rql::sequence_catalog::flush(&database, values.as_deref());
+    let flushing = crate::core::rql::sequence_catalog::flush(&database, values.as_deref(), None);
     let flushed = match stop {
         Some(signal) => crate::core::cancel::STATEMENT_CANCEL.scope(signal, flushing).await,
         None => flushing.await,

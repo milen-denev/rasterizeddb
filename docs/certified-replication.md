@@ -195,14 +195,35 @@ certified mode, since other nodes may be further than the one that runs it.
 
 `SERIAL` and identity columns have no such row. In leader mode a follower
 raises its counter to the ids of the rows it applies, so it goes on after them
-when it leads, deleted ones included. In certified mode each node counts its
-own class of values and needs nothing of the others'.
+when it leads, deleted ones included; for a hash-partitioned table it reserves
+them on disk as it applies them. Rows of a partition that was attached without
+a `nextval` default of its own raise the parent's counter. In certified mode
+each node counts its own class of values and needs nothing of the others'.
+
+What no row says, a leader records in a table of the engine's own,
+`__rdb_serials`, before the client is answered: how far `nextval` got (32
+values ahead), where `setval` put the counter, and, at `PREPARE TRANSACTION`,
+how far the ids of the prepared transaction reach. What a block takes or sets
+after a `TRUNCATE … RESTART IDENTITY` of its own is recorded with its `COMMIT`,
+which fails when it cannot be. A table that is renamed has its record under the
+new name before; the old one goes once the rename has committed. The other
+members receive it as rows, so that a 1.2.9 member keeps it, but such a member
+does not go by it when it leads. An insert's own ids cost nothing more: their
+rows are the record.
+
+`setval` of a `CREATE SEQUENCE` sequence is written to its row as it is, also
+to a lower value or one that is reserved already, before the client is answered,
+on a server of its own too. Not in certified mode, nor with statement
+replication, where the other nodes take values at the same time. The first
+value after it is reserved before the row that takes it commits.
 
 The ids an open block has taken are known to nobody before it commits. In
 leader mode a block that took some, and whose node followed another leader
 that wrote ids meanwhile, is refused at `COMMIT` or `PREPARE TRANSACTION`
-(`40001`): run it again. One that is prepared already is not: `COMMIT PREPARED`
-goes through, and may then hold an id that a leader gave in between.
+(`40001`): run it again. One that is prepared already is not: the group knows
+how far its ids reach before `PREPARE TRANSACTION` answers, and leaders after
+that go on past them. (`57P03` when that could not be recorded; the transaction
+is rolled back.)
 
 While a transaction has changed a sequence (`CREATE`, `ALTER`, `DROP
 SEQUENCE`, `TRUNCATE … RESTART IDENTITY`), its values are that transaction's.
@@ -212,7 +233,8 @@ A statement that was already taking values when the change came fails
 
 A leader that cannot record how far a sequence got, because it has lost its
 quorum, refuses the statement that took the values (`57P03`): the next leader
-gives them to someone else.
+gives them to someone else. The same goes for a `setval`, which this node may
+follow all the same: set it again.
 
 In leader mode only the leader takes values: `nextval` and `setval` on a
 follower are refused (`25006`). `last_value` read there is what the row says,
@@ -441,6 +463,10 @@ Tests:
   - leader-sequence-again, sequence-altered: a leader that followed for a
     while goes on after what the one between gave out, `SERIAL` ids too; an
     altered, new, moved or dropped sequence is so on every node;
+  - leader-serial-moved, leader-serial-prepared, leader-serial-followed:
+    `nextval` and `setval` of a `SERIAL` column's sequence, the ids of a
+    prepared transaction, and those of attached and hash partitions are
+    known to the next leader;
   - leader-block, leader-cut-off: ids of a block left open while another
     member led, and values a leader could not record, are not kept twice;
   - restart: a node restarts and catches up, and each node in turn is
@@ -462,14 +488,17 @@ Tests:
   other data node to lead.
 - Snapshot copies of databases with storage locations outside the data
   directory point those at the follower's same paths.
-- `setval` and a bare `nextval` of a `SERIAL` or identity column's sequence
-  are not sent to the other nodes until a row holds such a value: a leader that
-  takes over before that does not know of them. `setval` to a lower value of a
-  `CREATE SEQUENCE` sequence, or to one its reservation covers already, is
-  known only to the node it ran on: after a crash or a change of leader the
-  sequence goes on after the reservation.
-- A partition attached without a `nextval` default of its own does not raise
-  the parent's counter on a follower by the ids in its rows.
+- A `setval` of a `SERIAL` or identity column's sequence to a lower value holds
+  with the next leader only above the rows there are, and not for a
+  hash-partitioned table, nor on a member that was started again since: these
+  go on after the ids they have on disk. No id is given twice for it.
+- `setval` to a lower value of a `CREATE SEQUENCE` sequence, or to one its
+  reservation covers, is known only to its node in certified mode and with
+  statement replication.
+- The ids of a hash-partitioned table's rows that were deleted before a member
+  first applied one with 1.2.10 are not known to it once it was started again.
+  Nor, after a start, are ids of an attached partition without a default of its
+  own that were taken by inserts and deleted.
 - In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose
   own reservation the restarted sequence has reached already. It goes on with
   values of its own class from where it was, which no other node gives.

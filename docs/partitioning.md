@@ -1769,6 +1769,10 @@ sequence name, the reserved value, CRC-framed and rewritten in place as
 one logged write. `seed_sequences` resumes a partitioned table's sequence
 from it, scanning nothing; a sequence with no entry (an older table, a
 renamed sequence) seeds from the maximum once and is reserved from there.
+A member of a Raft group that follows reserves the ids it applies under an
+entry that says only what was *seen* (its name in the file has a `0x01`
+before it, and 1.2.9 prunes it): its first own value is past that and past the
+maximum, which is still read once.
 The write watch covers the counters before any stamp: a counter past its
 reservation raises it to the counter plus 1024, logged in the root log
 before the row that took the value, so a committed value is never above a

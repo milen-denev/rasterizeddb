@@ -15565,7 +15565,7 @@ where
     {
         temp_tables::follow_rename(database, state, &ddl);
     }
-    if let Err(e) = crate::core::rql::sequence_catalog::flush(database, Some(&*state.sequence_values)).await
+    if let Err(e) = crate::core::rql::sequence_catalog::flush(database, Some(&*state.sequence_values), state.current_tx()).await
         && ran.is_ok()
         && !state.statement_failed
     {
@@ -22517,6 +22517,11 @@ async fn check_before_prepare(
     deferred_keys_hold(database, state, tx).await?;
     crate::core::rql::deferred_constraints::end_block(database, tx);
     if let Err(message) = Box::pin(crate::core::rql::sequence_catalog::reserve_with(database, tx)).await {
+        return Err((sqlstate_for(&message), message));
+    }
+    // Another member may lead before it is committed, and give ids.
+    #[cfg(feature = "sharding_raft")]
+    if let Err(message) = Box::pin(crate::core::rql::serial_records::reserve_for_prepare(database, tx)).await {
         return Err((sqlstate_for(&message), message));
     }
     if !database.transactions.ssi.precommit(tx) {
