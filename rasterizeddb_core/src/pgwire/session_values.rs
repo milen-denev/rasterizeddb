@@ -915,6 +915,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_backend_pid",
             // rewrite_values
             "pg_blocking_pids",
+            "pg_safe_snapshot_blocking_pids",
             "inet_client_",
             "pg_is_in_recovery",
             "_wal_",
@@ -931,7 +932,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
 /// What [`rewrite_values`] looks for before it reads a statement.
 const VALUE_WORDS: &[&str] = &[
     "current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role", "_wal_", "txid_current",
-    "inet_client_", "pg_blocking_pids",
+    "inet_client_", "pg_blocking_pids", "pg_safe_snapshot_blocking_pids",
 ];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
