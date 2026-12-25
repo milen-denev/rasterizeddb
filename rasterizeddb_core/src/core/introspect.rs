@@ -1337,7 +1337,7 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
     push(
         "forgetting_held_by",
         database.partition_maintenance().broken_pins().join(", "),
-        "partitioned tables that cannot open and hold the forgotten horizon where they were refused",
+        "tables that are not open and hold the forgotten horizon where they were left",
     );
     push(
         "partition_compaction_held_by",

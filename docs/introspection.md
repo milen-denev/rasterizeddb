@@ -120,11 +120,12 @@ persisted bit-sliced filter checkpoint, not a B-tree.
 
 `forgotten_below` is the transaction id below which outcomes are no longer
 looked up (every row stamped below it has been proven free of aborted ids by
-vacuum's forget sweeps), and `forgetting_held_by` names the hash-partitioned
-tables that cannot be opened and therefore hold it where it was when they were
-refused: until such a table opens or is dropped the transaction status log
-grows (2 bits per transaction), and the server also logs a warning naming it
-every ten minutes. `partition_compaction_held_by` names the hash-partitioned
+vacuum's forget sweeps), and `forgetting_held_by` names the tables that are not
+open (a storage location that is missing or not confirmed, a schema that cannot
+be read, a hash-partitioned table that was refused) and therefore hold it where
+it was when they were left: until such a table opens or is dropped the
+transaction status log grows (2 bits per transaction), and the server also logs
+a warning naming it every ten minutes. `partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first
