@@ -474,7 +474,7 @@ async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Re
     while let Some(name) = reached.get(at).cloned() {
         at += 1;
         definer |= privileges::is_definer(&rows, &format!("@function:{name}"));
-        for routine in all.iter().filter(|r| r.name == name) {
+        for routine in all.iter().filter(|r| r.name == super::overloads::own_name(&name)) {
             names |= crate::pgwire::with_user(&routine.body, "").is_some();
             for called in functions::called_routines(database, &routine.body) {
                 if !reached.contains(&called) {

@@ -111,13 +111,13 @@ where
                     return fail_statement(state, stream, code, &message).await.map(|()| None);
                 }
             }
-            // (A declaration names the function it calls and keeps no types.)
+            // (A declaration's call that leaves arguments out has no more of
+            // its function than the name.)
             if existing.is_none()
-                && let Some(user) = declared_with_either(database, state, &routine, &named)
+                && let Some(user) = declared_with_fewer(database, state, &routine, &named)
             {
                 let message = format!(
-                    "a second function {} that the calls of {user} may be of is not supported: they are told by the number of \
-                     their arguments",
+                    "a second function {} that takes the arguments {user} gives the first, which has more, is not supported",
                     routine.name
                 );
                 return fail_statement(state, stream, "0A000", &message).await.map(|()| None);
@@ -206,7 +206,13 @@ where
             }
             if existing.is_some()
                 && routine.kind == RoutineKind::Function
-                && let Err((code, message)) = super::routine_users::drop_left(database, state, &routine, false).await?
+                && let Err((code, message)) = super::routine_users::drop_left(database, state, &routine).await?
+            {
+                return fail_statement(state, stream, &code, &message).await.map(|()| None);
+            }
+            if existing.is_none()
+                && !named.is_empty()
+                && let Err((code, message)) = Box::pin(super::routine_users::pin(database, &routine.name, tx)).await
             {
                 return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
@@ -246,7 +252,6 @@ where
             }
             for (name, types) in targets {
                 let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
-                let overloads = found.len();
                 let of_the_kind = found.iter().filter(|r| r.kind == kind).count();
                 let matching: Vec<_> = found
                     .into_iter()
@@ -265,21 +270,11 @@ where
                     return fail_statement(state, stream, "42883", &format!("{} {name}({shown}) does not exist", kind.noun())).await.map(|()| None);
                 }
                 if types.is_none() && matching.len() > 1 {
-                    return fail_statement(
-                        state,
-                        stream,
-                        "42725",
-                        &format!("{} name \"{name}\" is not unique (name its argument types)", kind.noun()),
-                    )
-                    .await
-                    .map(|()| None);
+                    return fail_statement(state, stream, "42725", &format!("{} name \"{name}\" is not unique", kind.noun())).await.map(|()| None);
                 }
-                // By its number of arguments, which is how a call picks one of
-                // several, or as the last of the name.
-                let last = matching.len() == overloads;
                 for routine in &matching {
                     if kind == RoutineKind::Function
-                        && let Err((code, message)) = super::routine_users::let_go(database, state, routine, last, cascade).await?
+                        && let Err((code, message)) = super::routine_users::let_go(database, state, routine, cascade).await?
                     {
                         return fail_statement(state, stream, &code, &message).await.map(|()| None);
                     }
@@ -557,15 +552,18 @@ async fn run_sql_procedure(
     })
 }
 
-/// A declaration of a table whose call, by its number of arguments, may be of
-/// `routine` and of one of `named`, the functions of its name.
-fn declared_with_either(database: &Database, state: &SessionState, routine: &functions::Routine, named: &[functions::Routine]) -> Option<String> {
-    use crate::core::rql::stored_calls::{User, users_of};
+/// A declaration of a table with a call that leaves arguments out of one of
+/// `named`, the functions of the name of `routine`, and that `routine`, which
+/// is about to be made, would take as it is (`stored_calls::settled`).
+pub(super) fn declared_with_fewer(database: &Database, state: &SessionState, routine: &functions::Routine, named: &[functions::Routine]) -> Option<String> {
+    use crate::core::rql::stored_calls::{User, users};
     let functions = || named.iter().filter(|r| r.kind == RoutineKind::Function);
-    if routine.kind != RoutineKind::Function || functions().next().is_none() {
+    let given = routine.arg_types.len();
+    if routine.kind != RoutineKind::Function || functions().next().is_none() || functions().any(|r| r.arg_types.len() == given) {
         return None;
     }
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    let either = |args: usize| routine.takes(args) && functions().any(|r| r.takes(args));
-    users_of(database, &routine.name, &either, &going).iter().find(|user| !matches!(user, User::Unused { .. })).map(User::told)
+    let fewer = |args: usize| args == given && functions().any(|r| r.takes(args));
+    let calls = |text: &str| functions::calls_function(text, &routine.name, &fewer);
+    users(database, &calls, &going).iter().find(|user| !matches!(user, User::Unused { .. })).map(User::told)
 }

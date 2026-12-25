@@ -536,14 +536,15 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     return None;
                 }
             };
-            let of_the_table = nulls_equal || deferral.deferrable();
+            let primary = constraints.primary_key;
+            let word = if primary { "PRIMARY" } else { "UNIQUE" };
+            let written = tokens[1 + tokens_used..]
+                .windows(3)
+                .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case(word))
+                .map(|w| crate::core::rql::unique_key::stored_name(&crate::core::sql_scan::bare_name(w[1])));
+            // Nor for a name of its own.
+            let of_the_table = nulls_equal || deferral.deferrable() || written.is_some();
             if of_the_table {
-                let primary = constraints.primary_key;
-                let word = if primary { "PRIMARY" } else { "UNIQUE" };
-                let written = tokens[1 + tokens_used..]
-                    .windows(3)
-                    .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case(word))
-                    .map(|w| crate::core::rql::unique_key::stored_name(&crate::core::sql_scan::bare_name(w[1])));
                 unique_keys.push(crate::core::rql::unique_key::UniqueKey {
                     nulls_equal,
                     deferral,

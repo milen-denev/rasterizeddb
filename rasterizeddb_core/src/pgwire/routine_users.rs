@@ -5,7 +5,8 @@
 use super::type_statements::{self, Dropping};
 use super::*;
 use crate::core::rql::catalog_views::pg_ident;
-use crate::core::rql::functions::{self, Routine, RoutineKind, calls_function};
+use crate::core::rql::functions::{self, Routine, RoutineKind};
+use crate::core::rql::overloads;
 use crate::core::rql::stored_calls::{User, users_of};
 use crate::core::rql::views::{self, ViewDef, quote_ident};
 use crate::core::rql::{declared_indexes, declared_partitions, policies, triggers};
@@ -34,17 +35,61 @@ struct Found {
 }
 
 /// Whether `routine`, a function that is to go, may; with `cascade`, what
-/// calls it goes first. `last` is said of the last function of its name:
-/// every call of the name is one of it, else the calls with its number of
-/// arguments are.
+/// calls it goes first.
 pub(super) fn let_go<'a>(
     database: &'a Arc<Database>,
     state: &'a mut SessionState,
     routine: &'a Routine,
-    last: bool,
     cascade: bool,
 ) -> Running<'a> {
-    Box::pin(clear(database, state, routine, last, cascade))
+    Box::pin(clear(database, state, routine, cascade))
+}
+
+/// A policy's expression as a query over its table.
+pub(super) fn as_query(policy: &policies::Policy, expression: &str) -> String {
+    format!("SELECT ({expression}) FROM {}", quote_ident(&policy.table))
+}
+
+/// Keeps what the views and the policies call by the name `name` as it is:
+/// another function of the name is about to be made, and a call says nothing
+/// of which it means but the types it is given (`overloads::pinned`).
+pub(super) async fn pin(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), Failure> {
+    let failed = |e: String| (sqlstate_for(&e).to_string(), e);
+    let mut found = functions::load(database, Some(name), tx).await.map_err(failed)?;
+    found.retain(|r| r.kind == RoutineKind::Function);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let named = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes());
+    for mut view in views::load_every(database, tx).await.map_err(failed)? {
+        if !named(&view.definition) {
+            continue;
+        }
+        // (One that no longer reads is left as it is.)
+        if let Ok(Some(text)) = overloads::pinned(database, &view.definition, name, &found, tx).await {
+            view.definition = text;
+            views::store(database, &view, true, tx).await.map_err(failed)?;
+        }
+    }
+    for mut policy in policies::load(database, None, tx).await.map_err(failed)? {
+        let mut changed = false;
+        for expression in [policy.using.clone(), policy.check.clone()].into_iter().enumerate() {
+            let (at, Some(expression)) = expression else { continue };
+            if !named(&expression) {
+                continue;
+            }
+            let query = as_query(&policy, &expression);
+            let (head, tail) = query.split_once(expression.as_str()).unwrap_or_default();
+            let Ok(Some(text)) = overloads::pinned(database, &query, name, &found, tx).await else { continue };
+            let Some(text) = text.strip_prefix(head).and_then(|t| t.strip_suffix(tail)) else { continue };
+            *(if at == 0 { &mut policy.using } else { &mut policy.check }) = Some(text.to_string());
+            changed = true;
+        }
+        if changed {
+            policies::store(database, &policy, tx).await.map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// `routine` and what calls it, dropped with a type it is declared with.
@@ -57,7 +102,7 @@ pub(super) fn drop_with_users<'a>(database: &'a Arc<Database>, state: &'a mut Se
             Err(e) => return failed(e),
         };
         if routine.kind == RoutineKind::Function
-            && let Err(refusal) = let_go(database, state, routine, of_the_name.len() == 1, true).await?
+            && let Err(refusal) = let_go(database, state, routine, true).await?
         {
             return Ok(Err(refusal));
         }
@@ -81,10 +126,9 @@ async fn clear(
     database: &Arc<Database>,
     state: &mut SessionState,
     routine: &Routine,
-    last: bool,
     cascade: bool,
 ) -> io::Result<Result<(), Failure>> {
-    let mut found = match find(database, state, routine, last).await {
+    let mut found = match find(database, state, routine).await {
         Ok(found) => found,
         Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
     };
@@ -100,7 +144,7 @@ async fn clear(
     }
     told.extend(found.views.iter().map(named));
     if told.is_empty() {
-        return drop_unused(database, state, routine, last).await;
+        return drop_unused(database, state, routine).await;
     }
     if !cascade {
         let function = format!("function {}", signature(routine));
@@ -122,15 +166,15 @@ async fn clear(
     if let Err(refusal) = undone? {
         return Ok(Err(refusal));
     }
-    let done = drop_unused(database, state, routine, last).await;
+    let done = drop_unused(database, state, routine).await;
     drop(notices);
     done
 }
 
 /// [`drop_unused`], where `routine` changes: an index made later over the same
 /// call takes the column that is there, with the values it had.
-pub(super) fn drop_left<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, routine: &'a Routine, last: bool) -> Running<'a> {
-    Box::pin(drop_unused(database, state, routine, last))
+pub(super) fn drop_left<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, routine: &'a Routine) -> Running<'a> {
+    Box::pin(drop_unused(database, state, routine))
 }
 
 /// Drops the columns that indexes over a call of `routine` left when they were
@@ -139,16 +183,18 @@ async fn drop_unused(
     database: &Arc<Database>,
     state: &mut SessionState,
     routine: &Routine,
-    last: bool,
 ) -> io::Result<Result<(), Failure>> {
-    let of = |args: usize| last || routine.takes(args);
+    let failed = |e: String| Ok(Err((sqlstate_for(&e).to_string(), e)));
+    let beside = match functions::load(database, Some(&routine.name), state.current_tx()).await {
+        Ok(beside) => beside,
+        Err(e) => return failed(e),
+    };
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    let unused = users_of(database, &routine.name, &of, &going).into_iter().filter_map(|user| match user {
+    let unused = users_of(database, routine, &beside, &going).into_iter().filter_map(|user| match user {
         User::Unused { table, column } => Some((table, column)),
         _ => None,
     });
     let unused: Vec<(String, String)> = unused.collect();
-    let failed = |e: String| Ok(Err((sqlstate_for(&e).to_string(), e)));
     let unused = match type_statements::without_partitions(database, state, &unused).await {
         Ok(unused) => unused,
         Err(e) => return failed(e),
@@ -164,14 +210,13 @@ async fn drop_unused(
     Ok(Ok(()))
 }
 
-async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine, last: bool) -> Result<Found, String> {
+async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine) -> Result<Found, String> {
     let tx = state.current_tx();
-    let name = routine.name.as_str();
-    let of = |args: usize| last || routine.takes(args);
-    let calls = |text: &str| calls_function(text, name, &of);
+    let beside = functions::load(database, Some(&routine.name), tx).await?;
+    let calls = |text: &str| crate::core::rql::stored_calls::calls(text, routine, &beside);
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
     // A partition has its parent's.
-    let every = users_of(database, name, &of, &going);
+    let every = users_of(database, routine, &beside, &going);
     let mut declared: Vec<User> = Vec::with_capacity(every.len());
     for user in &every {
         let parent = match declared_partitions::is_no_partition(database, user.table()) {
@@ -196,15 +241,22 @@ async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine,
     let indexes = declared_indexes::try_load(database, tx).await?;
     let indexes = indexes.into_iter().filter(|d| calls(&d.items) || d.predicate.as_deref().is_some_and(calls));
     let indexes = indexes.filter(|d| !going.iter().any(|t| t.eq_ignore_ascii_case(&d.table))).map(|d| d.name).collect();
-    let policies = policies::load(database, None, tx).await?;
-    let policies = policies.into_iter().filter(|p| [&p.using, &p.check].into_iter().flatten().any(|e| calls(e))).collect();
+    let mut policies = Vec::new();
+    for policy in policies::load(database, None, tx).await? {
+        for expression in [&policy.using, &policy.check].into_iter().flatten() {
+            if overloads::is_kept(database, &as_query(&policy, expression), routine, &beside, tx).await {
+                policies.push(policy.clone());
+                break;
+            }
+        }
+    }
     let triggers = triggers::load(database, None, tx).await?;
     let runs = |t: &triggers::TriggerDef| t.function == routine.name && routine.arg_types.is_empty();
     let triggers = triggers.into_iter().filter(|t| runs(t) || calls(&t.when)).collect();
     let all = views::load_every(database, tx).await?;
     let mut found: Vec<ViewDef> = Vec::new();
-    for view in all.iter().filter(|v| calls(&v.definition)) {
-        if last || !routine.several || crate::core::rql::overloads::is_called(database, &view.definition, routine, tx).await {
+    for view in &all {
+        if overloads::is_kept(database, &view.definition, routine, &beside, tx).await {
             found.push(view.clone());
         }
     }

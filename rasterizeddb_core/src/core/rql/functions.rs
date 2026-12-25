@@ -326,7 +326,11 @@ impl Routine {
     /// The body to be run, the lines counted as they were written.
     pub(crate) fn parse_to_run(&self) -> Result<super::triggers::PlBlock, Refusal> {
         let before = self.around.0.bytes().filter(|b| *b == b'\n').count();
-        super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))
+        let mut block = super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))?;
+        for (_, ty, _) in block.declarations.iter_mut().filter(|(_, ty, _)| ty == super::plpgsql_statements::RESULT) {
+            *ty = self.return_type.clone();
+        }
+        Ok(block)
     }
 
     /// The kind and the attributes as the `kind` column keeps them: `f` or
@@ -525,6 +529,8 @@ pub struct FunctionRegistry {
     parameters: dashmap::DashMap<String, Vec<CallParameters>>,
     /// Whether one that returns `void` was among them.
     void: std::sync::atomic::AtomicBool,
+    /// Whether one of a session's own (`pg_temp`) was among them.
+    temporary: std::sync::atomic::AtomicBool,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -572,6 +578,12 @@ impl CallParameters {
 
 impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
+        if routine.language == "plpgsql" && crate::core::sql_scan::contains_ignore_ascii_case(&routine.body, b"PG_CONTEXT") {
+            super::plpgsql_statements::ASKS_CONTEXT.store(true, Ordering::Relaxed);
+        }
+        if super::temp_views::session_of(&routine.name).is_some() {
+            self.temporary.store(true, Ordering::Relaxed);
+        }
         let rows = routine.may_give_rows();
         self.names.entry(routine.name.clone()).and_modify(|r| *r |= rows).or_insert(rows);
         if routine.variadic || routine.left_out() > 0 {
@@ -666,6 +678,21 @@ impl FunctionRegistry {
         }
     }
 
+    /// Whether a routine may be meant by `name`, its own name or one of
+    /// `overloads`': what is kept has those (`overloads::pinned`).
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.names.contains_key(name) || {
+            let own = super::overloads::own_name(name);
+            own.len() < name.len() && self.names.contains_key(own)
+        }
+    }
+
+    /// Whether a call by `name` may give more than one plain value.
+    fn may_give_rows(&self, name: &str) -> bool {
+        let of = |name: &str| self.names.get(name).map(|rows| *rows);
+        of(name).or_else(|| of(super::overloads::own_name(name))).unwrap_or(false)
+    }
+
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
     /// own that has committed.
     fn wrote(&self, tx: Option<TxId>) {
@@ -715,10 +742,19 @@ impl FunctionRegistry {
         self.names.iter().filter(|name| name.key().starts_with(prefix)).map(|name| name.key().clone()).collect()
     }
 
+    /// Whether `session` has functions of its own, in `pg_temp`; one it has
+    /// dropped may count.
+    pub(crate) fn any_of_session(&self, session: u64) -> bool {
+        self.temporary.load(Ordering::Relaxed) && {
+            let prefix = super::temp_views::real_name(session, "");
+            self.names.iter().any(|name| name.key().starts_with(&prefix))
+        }
+    }
+
     /// Whether a routine may be named `name` (lowercased as [`ident`]
     /// reads an unquoted name): a superset, as the registry is.
     pub(crate) fn may_hold(&self, name: &str) -> bool {
-        self.names.contains_key(name)
+        self.holds(name)
     }
 }
 
@@ -1653,6 +1689,11 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
 /// after the call for its own; and its quoted names as they are stored.
 pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
     let mut found = load(database, Some(name), tx).await?;
+    for routine in found.iter_mut().filter(|r| r.language != crate::core::js::LANGUAGE) {
+        if let Some(body) = crate::pgwire::with_own_routines(database, &routine.name, &routine.body) {
+            routine.body = body;
+        }
+    }
     found.iter_mut().for_each(|routine| with_stored_names(database, routine));
     found.iter_mut().for_each(|routine| with_spelled_defaults(database, routine));
     for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {
@@ -2208,7 +2249,7 @@ pub(crate) fn calls_function(text: &str, name: &str, of: &dyn Fn(usize) -> bool)
 
 /// The names of the routines of `database` that `sql` calls.
 pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
-    let known = |n: &str| database.functions.names.contains_key(n);
+    let known = |n: &str| database.functions.holds(n);
     let mut out: Vec<String> = calls_in(sql, &known).into_iter().map(|c| c.name).collect();
     out.sort();
     out.dedup();
@@ -2220,7 +2261,7 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
 pub(crate) async fn functions_called(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
     // (What no function takes is the statement's to report.)
     let told = Box::pin(named_calls(database, sql, tx)).await.ok().flatten();
-    let known = |n: &str| database.functions.names.contains_key(n);
+    let known = |n: &str| database.functions.holds(n);
     let mut calls: Vec<(String, usize)> =
         calls_in(told.as_deref().unwrap_or(sql), &known).into_iter().map(|call| (call.name, call.args.len())).collect();
     calls.sort();
@@ -2605,7 +2646,7 @@ pub async fn plpgsql_calls_to_run(
     if !may_call_a_routine(database, sql).await {
         return Ok(Vec::new());
     }
-    let known = |n: &str| database.functions.names.contains_key(n);
+    let known = |n: &str| database.functions.holds(n);
     let outermost = outermost_calls(sql, &known);
     let mut out = Vec::new();
     let mut from_items: Option<Vec<crate::core::rql::lock_set::RelationRef>> = None;
@@ -2764,7 +2805,7 @@ pub(crate) async fn runs_by_value(
     if names_routines(sql) || !may_call_a_routine(database, sql).await {
         return Ok(Vec::new());
     }
-    let known = |n: &str| database.functions.names.contains_key(n);
+    let known = |n: &str| database.functions.holds(n);
     let mut asked: Vec<(String, usize)> = Vec::new();
     let mut out = Vec::new();
     let calls = calls_in(sql, &known);
@@ -2951,13 +2992,13 @@ pub fn has_functions(database: &Database) -> bool {
 
 /// Whether `sql` may call a function that gives rows, by the names read last.
 pub fn may_call_for_rows(database: &Database, sql: &str) -> bool {
-    let names = &database.functions.names;
-    !names.is_empty() && a_call_may_be_of(sql, &|name| names.get(name).is_some_and(|rows| *rows))
+    let registry = &database.functions;
+    !registry.names.is_empty() && a_call_may_be_of(sql, &|name| registry.may_give_rows(name))
 }
 
 /// Whether a call of `name` may give rows or a row, by the names read last.
 pub(super) fn may_give_rows(database: &Database, name: &str) -> bool {
-    database.functions.names.get(name).is_some_and(|rows| *rows)
+    database.functions.may_give_rows(name)
 }
 
 /// Whether a word before a `(` of `sql` is one of `names`. One walk of the
@@ -3054,7 +3095,7 @@ pub async fn call_by_row(
     tx: Option<TxId>,
     role: Option<&str>,
 ) -> Result<Option<CallByRow>, Refusal> {
-    let known = |n: &str| database.functions.names.get(n).is_some_and(|rows| *rows);
+    let known = |n: &str| database.functions.may_give_rows(n);
     let calls = outermost_calls(sql, &known);
     if calls.iter().all(|c| c.args.iter().all(|a| is_constant(a))) {
         return Ok(None);
@@ -4144,7 +4185,7 @@ async fn inline_calls_of(
         || (bodies.is_some_and(|bodies| bodies.callers)
             && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER"));
     'pass: for _ in 0..MAX_DEPTH {
-        let known = |n: &str| database.functions.names.contains_key(n);
+        let known = |n: &str| database.functions.holds(n);
         // The outermost calls this pass: one inside another's arguments is
         // put into that body and inlined by the next.
         let calls: Vec<Call> = outermost_calls(&text, &known);
@@ -4451,7 +4492,7 @@ fn argument_type(arg: &str) -> String {
 pub fn may_complete_calls(database: &Database, sql: &str) -> bool {
     sql.contains("=>") || has_functions(database) && {
         let registry = &database.functions;
-        registry.due() || !registry.uneven.is_empty() && a_call_may_be_of(sql, &|name| registry.uneven.contains_key(name))
+        registry.due() || !registry.uneven.is_empty() && a_call_may_be_of(sql, &|name| registry.uneven.contains_key(super::overloads::own_name(name)))
     }
 }
 
@@ -4511,7 +4552,7 @@ async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every
     if names_routines(sql) && !alters_a_table() || !may_call_a_routine(database, sql).await || !may_complete_calls(database, sql) {
         return Ok(None);
     }
-    let known = |n: &str| database.functions.names.contains_key(n);
+    let known = |n: &str| database.functions.holds(n);
     let mut found: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
     let mut text: Option<String> = None;
     // A default may call a function with defaults of its own.

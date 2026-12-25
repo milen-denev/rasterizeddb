@@ -29978,7 +29978,8 @@ async fn add_check_constraint(
     let mut expression = check_in_this_zone(&expression, &field_kinds(&schema.fields));
     // The calls of functions put in, and the client's text beside them.
     let mut written = None;
-    if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_check(database, &mut expression, &mut written, tx)).await {
+    let columns = crate::core::rql::stored_calls::Columns::of_a_table(schema);
+    if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_check(database, &mut expression, &mut written, &columns, tx)).await {
         return ddl_error(&e);
     }
     // One that asks more than its row is judged with values in the place of
@@ -31331,8 +31332,9 @@ async fn alter_table_action(
             // client wrote.
             let written_generated = generated.clone();
             if let Some(expression) = generated.as_mut() {
+                let columns = crate::core::rql::stored_calls::Columns::of_a_table(&schema);
                 if let Err(e) =
-                    Box::pin(crate::core::rql::stored_calls::declare(database, expression, &mut generated_written, tx)).await
+                    Box::pin(crate::core::rql::stored_calls::declare(database, expression, &mut generated_written, &columns, tx)).await
                 {
                     return ddl_error(&e);
                 }
@@ -32582,7 +32584,10 @@ async fn alter_table_action(
                     if unnamed && !primary && constraint_name_taken(&schema, &plan.table_name, &key.name) {
                         let stem = match read {
                             Some(read) => read.stem,
-                            None => crate::core::rql::unique_key::key_stem(&plan.table_name, &key.columns),
+                            None => crate::core::rql::unique_key::key_stem(
+                                &plan.table_name,
+                                &crate::core::rql::unique_key::with_included(&key.columns, &description),
+                            ),
                         };
                         let label = if key.exclusion.is_some() { crate::core::rql::exclusion::LABEL } else { "_key" };
                         key.name = match crate::core::rql::unique_key::choose_name(&stem, label, |candidate| {

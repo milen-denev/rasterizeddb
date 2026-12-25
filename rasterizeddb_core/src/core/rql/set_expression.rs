@@ -66,7 +66,8 @@ pub(super) async fn run(
     // Kept as `ADD COLUMN … GENERATED` keeps it.
     entry.expression =
         freeze_words_over(entry.expression, Some(&field.literal_type()), &schema.fields, generated::MAX_EXPRESSION_LEN);
-    Box::pin(crate::core::rql::stored_calls::declare(database, &mut entry.expression, &mut entry.written, tx)).await?;
+    let columns = crate::core::rql::stored_calls::Columns::of_a_table(schema);
+    Box::pin(crate::core::rql::stored_calls::declare(database, &mut entry.expression, &mut entry.written, &columns, tx)).await?;
     if crate::core::rql::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > generated::MAX_EXPRESSION_LEN {
         return Err(format!("a generation expression may be at most {} characters", generated::MAX_EXPRESSION_LEN));
     }

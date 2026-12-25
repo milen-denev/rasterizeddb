@@ -210,7 +210,7 @@ async fn make(
 async fn create(database: &Arc<Database>, table: &str, relation: &str, tx: TxId) -> Result<(), (&'static str, String)> {
     let engine = |message: String| (sqlstate_for(&message), message);
     let like = format!("CREATE TABLE {relation} (LIKE its_table)");
-    let mut sql = match crate::core::rql::create_like::expand(database, &like, &|_: &str| table.to_string()) {
+    let mut sql = match crate::core::rql::create_like::expand(database, &like, &|_: &str| table.to_string(), &Default::default()) {
         Some(Ok((sql, _))) => sql,
         Some(Err(refusal)) => return Err(refusal),
         None => return Err(("XX000", format!("the columns of \"{table}\" cannot be told"))),

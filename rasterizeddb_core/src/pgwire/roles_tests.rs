@@ -985,7 +985,9 @@ async fn a_dropped_overload_leaves_the_grants_of_the_others() {
     roles(&db, &mut s, &["app"]).await;
     ok(&db, &mut s, "CREATE FUNCTION ov(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
     ok(&db, &mut s, "CREATE FUNCTION ov(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
-    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION ov FROM PUBLIC").await;
+    let e = refused(&db, &mut s, "REVOKE EXECUTE ON FUNCTION ov FROM PUBLIC").await;
+    assert!(e.contains("is not unique"), "{e}");
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION ov(int), ov(int, int) FROM PUBLIC").await;
     ok(&db, &mut s, "DROP FUNCTION ov(int)").await;
     act_as(&mut s, Some("app"));
     let e = refused(&db, &mut s, "SELECT ov(1, 2)").await;

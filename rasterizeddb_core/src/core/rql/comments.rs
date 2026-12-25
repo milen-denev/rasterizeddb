@@ -633,6 +633,10 @@ impl Objects {
                     _ => Target::Index { table, name },
                 }
             }
+            // (A temporary table's, which no list of relations has.)
+            Target::Unenforced { table, name } if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && database.has_table(table) => {
+                Target::Unenforced { table: table.clone(), name: name.clone() }
+            }
             Target::Unenforced { table, name } => Target::Unenforced { table: self.relation(database, table, tx).await?.0, name: name.clone() },
             Target::Sequence(name) => {
                 if self.sequences.is_none() {
@@ -830,11 +834,15 @@ pub(crate) async fn refused(database: &Arc<Database>, target: &Target, tx: Optio
             }
             of(name, format!("sequence {name}"))
         }
-        Target::Routine { name, .. } => {
-            if privileges::owns(&rows, me, &format!("@procedure:{name}")) {
-                return None;
-            }
-            of(&format!("@function:{name}"), format!("function {name}"))
+        Target::Routine { name, args } => {
+            // The owner of that one of the functions with the name.
+            let found = match Box::pin(crate::core::rql::functions::load(database, Some(name), tx)).await {
+                Ok(found) => found,
+                Err(e) => return Some(privileges::unreadable("routine", &e)),
+            };
+            let routine = found.iter().find(|r| args.as_ref().is_none_or(|args| *args == r.arg_types));
+            let key = routine.map_or_else(|| format!("@function:{name}"), crate::core::rql::routine_rights::key);
+            of(&key, format!("{} {name}", routine.map_or("function", |r| r.kind.noun())))
         }
         Target::Type(name) | Target::DomainConstraint { domain: name, .. } => {
             if privileges::owns(&rows, me, &format!("@domain:{name}")) {
@@ -1049,6 +1057,19 @@ pub(crate) fn forms(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Res
     })
 }
 
+/// Deletes what is kept of the constraints of `table`, a temporary one that
+/// is gone.
+pub(crate) fn forget_unenforced<'a>(database: &'a Arc<Database>, table: &'a str) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        for stored in try_all(database, None).await? {
+            if matches!(&stored.target, Target::Unenforced { table: of, .. } if of == table) {
+                delete_row(database, &stored.target, None).await?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The columns kept as given the collation `from` have it as `to`.
 pub(crate) fn rename_collation<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
     Box::pin(async move {
@@ -1210,12 +1231,20 @@ pub(crate) fn rename<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str
 
 /// The comments on the index or constraint `from`, once it is called `to`: a
 /// key's index and the constraint are one name.
-pub(crate) fn rename_index<'a>(database: &'a Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
-    let (from, to) = (from.to_string(), to.to_string());
+pub(crate) fn rename_index<'a>(
+    database: &'a Arc<Database>,
+    table: &str,
+    from: &str,
+    to: &str,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
     follow(database, tx, move |target| {
         let mut target = target.clone();
         match &mut target {
             Target::Index { name, .. } | Target::IndexForm { name, .. } if name.eq_ignore_ascii_case(&from) => *name = to.clone(),
+            // (A name of another table's constraint may be the same.)
+            Target::Constraint { table: t, name } if t.eq_ignore_ascii_case(&table) && name.eq_ignore_ascii_case(&from) => *name = to.clone(),
             _ => return None,
         }
         Some(target)
@@ -1258,7 +1287,8 @@ pub(crate) fn rename_column<'a>(
 ) -> Boxed<'a, Result<(), String>> {
     if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
         let done = database.views.temporary.rename_commented(database, table, from, to, tx);
-        return Box::pin(async move { done });
+        let texts = in_texts(database, table.to_string(), from.to_string(), to.to_string(), tx);
+        return Box::pin(async move { done.and(texts.await) });
     }
     let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
     let texts = in_texts(database, table.clone(), from.clone(), to.clone(), tx);

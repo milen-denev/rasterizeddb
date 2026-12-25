@@ -939,13 +939,15 @@ fn column_grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel], gra
 }
 
 /// Each role's default privileges per kind (`@default:role[:kind]`), as
-/// aclitems, PUBLIC's EXECUTE taken away where a marker says so.
-fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<(i64, &'static str, Vec<String>)> {
+/// aclitems, PUBLIC's EXECUTE taken away where a marker says so; and those
+/// given `IN SCHEMA`, with what they add alone.
+fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<DefaultAcl> {
     use crate::core::rql::privileges::{DefaultKind, NOEXECUTE};
     let mut out = Vec::new();
     for role in roles {
-        for (kind, letter) in [(DefaultKind::Tables, "r"), (DefaultKind::Sequences, "S"), (DefaultKind::Functions, "f")] {
-            let key = kind.relation(&role.name);
+        let kinds = [(DefaultKind::Tables, "r"), (DefaultKind::Sequences, "S"), (DefaultKind::Functions, "f")];
+        for (kind, letter, in_schema) in [false, true].into_iter().flat_map(|of| kinds.map(|(kind, letter)| (kind, letter, of))) {
+            let key = if in_schema { kind.relation_in_schema(&role.name) } else { kind.relation(&role.name) };
             let rows: Vec<&crate::core::rql::privileges::AclRow> = acl.iter().filter(|a| a.relation == key).collect();
             if rows.is_empty() {
                 continue;
@@ -963,7 +965,7 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
             }
             // PostgreSQL lists what an object gets in all, the owner's own
             // among it: a dump writes what is missing here as a REVOKE.
-            if kind == DefaultKind::Functions && !rows.iter().any(|r| r.privilege == NOEXECUTE) {
+            if !in_schema && kind == DefaultKind::Functions && !rows.iter().any(|r| r.privilege == NOEXECUTE) {
                 items.push(format!("=X/{}", acl_name(&role.name)));
             }
             let own = match kind {
@@ -971,16 +973,24 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
                 DefaultKind::Sequences => "rwU",
                 _ => "arwdDxtm",
             };
-            items.push(format!("{0}={own}/{0}", acl_name(&role.name)));
+            if !in_schema {
+                items.push(format!("{0}={own}/{0}", acl_name(&role.name)));
+            }
             for (grantee, letters) in by_grantee {
                 let grantee = if grantee == "public" { String::new() } else { acl_name(grantee) };
                 items.push(format!("{grantee}={letters}/{}", acl_name(&role.name)));
             }
-            out.push((role.oid, letter, items));
+            if !items.is_empty() {
+                out.push((role.oid, if in_schema { NS_PUBLIC } else { 0 }, letter, items));
+            }
         }
     }
     out
 }
+
+/// A row of `pg_default_acl`: the role, the schema (0 for every), the kind of
+/// object and the items.
+type DefaultAcl = (i64, i64, &'static str, Vec<String>);
 
 /// Where `pg_auth_members` row oids start: above the fixed catalogue oids,
 /// below the hashed oids of user objects' usual range.
@@ -1023,6 +1033,9 @@ pub(crate) struct Model {
     pub temporaries: Vec<Rel>,
     /// The real name of each of those, by its oid.
     pub real_names: Vec<(i64, String)>,
+    /// The constraints of temporary tables that are not enforced, by the
+    /// table's real name: name and definition.
+    pub unenforced_of_temporaries: Vec<(String, String, String)>,
     pub roles: Vec<RoleRow>,
     /// `ALTER DATABASE … SET` values, `param=value`.
     pub database_config: Vec<String>,
@@ -1039,7 +1052,7 @@ pub(crate) struct Model {
     pub policies: Vec<crate::core::rql::policies::Policy>,
     /// Default privileges, as `pg_default_acl` lists them: (owner oid,
     /// object type letter, aclitems).
-    pub default_acls: Vec<(i64, &'static str, Vec<String>)>,
+    pub default_acls: Vec<DefaultAcl>,
     pub procs: Vec<ProcRow>,
     /// The enum types and the domains.
     pub types: UserTypes,
@@ -1206,9 +1219,12 @@ impl Model {
                 }
             }
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+            let unenforced = self.unenforced_of_temporaries.iter().filter(|(table, ..)| table == real);
+            constraints.extend(unenforced.filter_map(|(_, name, definition)| unenforced_constraint(real, name, definition, &columns)));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
             // (A serial column's reads the sequence named after the table.)
             columns.iter_mut().filter_map(|c| c.default.as_mut()).for_each(written);
+            crate::core::rql::pg_spelling::print_conditions(&columns, &mut constraints, &mut indexes);
             for index in &mut indexes {
                 written(&mut index.name);
                 written(&mut index.definition);
@@ -1280,9 +1296,9 @@ impl Model {
             .find_map(|r| r.indexes.iter().find(|i| i.oid == oid).map(|i| (r, i)))
     }
 
-    fn constraint(&self, oid: i64) -> Option<&Constraint> {
+    fn constraint(&self, oid: i64) -> Option<(&Rel, &Constraint)> {
         self.listed()
-            .find_map(|r| r.constraints.iter().find(|c| c.oid == oid))
+            .find_map(|r| r.constraints.iter().find(|c| c.oid == oid).map(|c| (r, c)))
     }
 
     /// Each domain's checks: the domain's name and oid, the check's name and
@@ -1303,6 +1319,16 @@ impl Model {
             (d.name.as_str(), crate::core::rql::user_types::oid_of(&d.name), name, None)
         });
         self.domain_checks().map(|(domain, oid, name, expression)| (domain, oid, name.to_string(), Some(expression))).chain(not_null)
+    }
+
+    /// The check `expression` of a domain as `pg_get_expr` prints it, and as
+    /// it does for a person to read.
+    fn domain_check_printed(&self, domain: i64, expression: &str) -> (String, String) {
+        let base = self.types.domains.iter().find(|d| crate::core::rql::user_types::oid_of(&d.name) == domain).map_or(0, |d| self.types.base_of(d).0);
+        crate::core::rql::pg_spelling::domain_check(expression, base).unwrap_or_else(|| {
+            let peeled = crate::core::rql::column_default::peel_enclosing_parens(expression);
+            (in_own_parentheses(expression).to_string(), peeled.to_string())
+        })
     }
 
     /// Whether a domain's check has been tested against the rows stored
@@ -1396,12 +1422,12 @@ impl Model {
         tables.iter().filter(since).flat_map(|name| names_of_table(name)).collect()
     }
 
-    /// Each default ACL's oid, role, kind of object and items.
-    pub fn default_acl_rows(&self) -> impl Iterator<Item = (i64, i64, &'static str, &[String])> + '_ {
+    /// Each default ACL's oid, role, schema, kind of object and items.
+    pub fn default_acl_rows(&self) -> impl Iterator<Item = (i64, i64, i64, &'static str, &[String])> + '_ {
         self.default_acls
             .iter()
             .enumerate()
-            .map(|(i, (role, kind, items))| (DEFAULT_ACL_OID_BASE + i as i64, *role, *kind, items.as_slice()))
+            .map(|(i, (role, schema, kind, items))| (DEFAULT_ACL_OID_BASE + i as i64, *role, *schema, *kind, items.as_slice()))
     }
 
     pub fn role_name(&self, oid: i64) -> Option<String> {
@@ -2176,7 +2202,7 @@ fn table_indexes(
             definition: crate::core::rql::exclusion::definition(key, shown).unwrap_or_default(),
             expression: None,
             delete_columns: Vec::new(),
-            deferral: Default::default(),
+            deferral: key.deferral,
             operators,
         });
     }
@@ -2558,8 +2584,14 @@ pub(crate) async fn build_model(
     }
     // (One whose referenced table was dropped went with it.)
     let there: Vec<i64> = rels.iter().map(|r| r.oid).collect();
+    let mut unenforced_of_temporaries = Vec::new();
     for (table, kept) in Box::pin(crate::core::rql::unenforced::load(database, tx)).await {
-        let Some(rel) = rels.iter_mut().find(|r| r.name == table) else { continue };
+        let Some(rel) = rels.iter_mut().find(|r| r.name == table) else {
+            if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                unenforced_of_temporaries.push((table, kept.name, kept.definition));
+            }
+            continue;
+        };
         let row = unenforced_constraint(&table, &kept.name, &kept.definition, &rel.columns);
         rel.constraints.extend(row.filter(|c| c.contype != "f" || there.contains(&c.foreign_table)));
     }
@@ -2783,6 +2815,9 @@ pub(crate) async fn build_model(
                 .collect();
         }
     }
+    for rel in rels.iter_mut() {
+        crate::core::rql::pg_spelling::print_conditions(&rel.columns, &mut rel.constraints, &mut rel.indexes);
+    }
     let owned_sequences = {
         use crate::core::rql::sequence_catalog;
         let column_of = |table: &str, column: &str| -> Option<(i64, i64, bool)> {
@@ -2827,6 +2862,7 @@ pub(crate) async fn build_model(
         rels,
         temporaries: Vec::new(),
         real_names: Vec::new(),
+        unenforced_of_temporaries,
         roles,
         database_config,
         memberships,
@@ -3112,11 +3148,12 @@ static MODELS: Mutex<Option<HashMap<u64, StdArc<Model>>>> = Mutex::new(None);
 
 pub(crate) fn publish(database: u64, model: StdArc<Model>) {
     // A session's temporary tables are listed to that session only.
-    let model = match model.temporaries.is_empty() {
+    let model = match model.temporaries.is_empty() && !model.procs.iter().any(|p| p.temporary) {
         true => model,
         false => {
             crate::core::rql::own_temporaries::keep_model(model.clone());
             let mut shared = Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) };
+            shared.procs.retain(|p| !p.temporary);
             shared.sequences.retain(|s| !s.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
             StdArc::new(shared)
         }
@@ -3299,7 +3336,7 @@ pub fn default_grants(kind: &str, owner: &str) -> Option<String> {
 /// `pg_get_indexdef(oid[, column, pretty])`: the index's `CREATE INDEX`, or
 /// with a column number, that key column's name or expression. `None` (NULL)
 /// for an oid that names no index.
-pub fn index_definition(oid: i64, column: i64) -> Option<String> {
+pub fn index_definition(oid: i64, column: i64, plain: bool) -> Option<String> {
     let model = lookup()?;
     let (rel, index) = model.index(oid)?;
     if column > 0 {
@@ -3313,14 +3350,30 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
             .find(|c| c.attnum == attnum)
             .map(|c| quote_ident(&c.name));
     }
-    Some(index.definition.clone())
+    if !plain {
+        return Some(index.definition.clone());
+    }
+    let definition = index.definition.replacen(" ON public.", " ON ", 1);
+    let Some(predicate) = &index.predicate else { return Some(definition) };
+    let shown = crate::core::rql::pg_spelling::plain(predicate, &rel.columns);
+    Some(match definition.strip_suffix(predicate.as_str()) {
+        Some(before) => format!("{before}{shown}"),
+        None => definition,
+    })
+}
+
+/// `pg_get_expr(text, relation, true)`.
+pub fn plain_expression(text: &str, relation: i64) -> String {
+    let model = lookup();
+    let columns = model.as_ref().and_then(|m| m.listed().find(|r| r.oid == relation)).map_or(&[][..], |rel| rel.columns.as_slice());
+    crate::core::rql::pg_spelling::plain(text, columns)
 }
 
 /// The oid of the type of `text`, an index's key over `fields`; that of
 /// `text` where it cannot be told.
 fn expression_type(text: &str, fields: &[SchemaField], procs: &[ProcRow]) -> i64 {
     let called = text.split('(').next().unwrap_or_default().trim();
-    let of_it = |p: &&ProcRow| p.kind == "f" && p.name.eq_ignore_ascii_case(called);
+    let of_it = |p: &&ProcRow| p.kind == "f" && !p.temporary && p.name.eq_ignore_ascii_case(called);
     if crate::core::rql::expression_key::is_call(text)
         && let Some(p) = procs.iter().find(of_it)
     {
@@ -3350,19 +3403,25 @@ fn expression_of(definition: &str, at: usize) -> Option<String> {
     Some(item.to_string())
 }
 
-/// `pg_get_constraintdef(oid)`.
-pub fn constraint_definition(oid: i64) -> Option<String> {
+/// `pg_get_constraintdef(oid[, pretty])`.
+pub fn constraint_definition(oid: i64, plain: bool) -> Option<String> {
     let model = lookup()?;
-    if let Some(c) = model.constraint(oid) {
+    if let Some((rel, c)) = model.constraint(oid) {
+        if let (true, Some(kept)) = (plain, &c.expression)
+            && let Some(rest) = c.definition.strip_prefix(&format!("CHECK ({kept})"))
+        {
+            return Some(format!("CHECK ({}){rest}", crate::core::rql::pg_spelling::plain(kept, &rel.columns)));
+        }
         return Some(c.definition.clone());
     }
     model
         .domain_constraints()
         .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
-        .map(|(domain, _, name, expression)| {
+        .map(|(domain, of, name, expression)| {
             let Some(expression) = expression else { return "NOT NULL".to_string() };
             let not_valid = if model.domain_check_is_valid(domain, &name) { "" } else { " NOT VALID" };
-            format!("CHECK ({}){not_valid}", in_own_parentheses(expression))
+            let (printed, shown) = model.domain_check_printed(of, expression);
+            format!("CHECK ({}){not_valid}", if plain { shown } else { printed })
         })
 }
 
@@ -4265,7 +4324,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 rows.push(vec![
                     V::I(p.oid),
                     t(&p.name),
-                    V::I(NS_PUBLIC),
+                    V::I(p.schema().0),
                     V::I(p.owner),
                     V::I(p.language_oid()),
                     t(p.kind),
@@ -4627,7 +4686,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(false),
                     V::N,
                     V::N,
-                    expression.map_or(V::N, |e| t(format!("({})", e.trim()))),
+                    expression.map_or(V::N, |e| t(model.domain_check_printed(oid, e).0)),
                     V::N,
                     V::N,
                     V::N,
@@ -4697,7 +4756,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .collect(),
         "pg_default_acl" => model
             .default_acl_rows()
-            .map(|(oid, role, kind, items)| vec![V::I(oid), V::I(role), V::I(0), t(kind), V::TA(items.to_vec())])
+            .map(|(oid, role, schema, kind, items)| vec![V::I(oid), V::I(role), V::I(schema), t(kind), V::TA(items.to_vec())])
             .collect(),
         "pg_auth_members" => model
             .memberships
@@ -4804,8 +4863,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             ],
         ]
         .into_iter()
-        // The session's temporary tables', while it has any.
-        .chain((!model.temporaries.is_empty()).then(|| {
+        // That of the session's temporary tables and functions, while it has any.
+        .chain((!model.temporaries.is_empty() || model.procs.iter().any(|p| p.temporary)).then(|| {
             use crate::core::rql::own_temporaries::{SCHEMA, SCHEMA_OID};
             vec![V::I(SCHEMA_OID), t(SCHEMA), V::I(BOOTSTRAP_ROLE), V::N]
         }))
@@ -5286,6 +5345,7 @@ mod tests {
             rels: vec![table, rel("big_orders", "v"), rel("ticket_no", "S")],
             temporaries: Vec::new(),
             real_names: Vec::new(),
+            unenforced_of_temporaries: Vec::new(),
             roles: vec![RoleRow {
                 oid: BOOTSTRAP_ROLE,
                 name: "postgres".to_string(),
@@ -5314,6 +5374,7 @@ mod tests {
             procs: vec![ProcRow {
                 oid: routine_oid("add_vat", &["numeric".to_string()]),
                 name: "add_vat".to_string(),
+                temporary: false,
                 key: "@function:add_vat".to_string(),
                 owner: BOOTSTRAP_ROLE,
                 acl: Vec::new(),

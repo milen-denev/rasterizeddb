@@ -100,6 +100,30 @@ impl DefaultKind {
         }
     }
 
+    /// Those of `ALTER DEFAULT PRIVILEGES … IN SCHEMA`, which PostgreSQL keeps
+    /// beside the role's and gives an object as well. (There is one schema
+    /// objects are made in, whichever a statement names.)
+    pub fn relation_in_schema(self, role: &str) -> String {
+        match self {
+            DefaultKind::Tables | DefaultKind::Other => format!("@default:{role}:tables:public"),
+            DefaultKind::Sequences => format!("@default:{role}:sequences:public"),
+            DefaultKind::Functions => format!("@default:{role}:functions:public"),
+        }
+    }
+
+    /// What an object of this kind that `role` makes is given, from the rows of
+    /// the catalogue.
+    pub(crate) fn given_by<'r>(self, role: &str, rows: &'r [AclRow]) -> Vec<&'r AclRow> {
+        let (own, in_schema) = (self.relation(role), self.relation_in_schema(role));
+        let to_public = |r: &&AclRow| r.relation == in_schema && r.grantee == "public" && r.privilege == "EXECUTE";
+        // (PUBLIC has it unless the mark says no.)
+        let executes = rows.iter().any(|r| to_public(&r));
+        rows.iter()
+            .filter(|r| r.relation == own || r.relation == in_schema)
+            .filter(|r| !to_public(r) && !(executes && r.privilege == NOEXECUTE))
+            .collect()
+    }
+
     /// The privileges an object of this kind takes.
     pub fn privileges(self) -> &'static [&'static str] {
         match self {
@@ -111,8 +135,9 @@ impl DefaultKind {
 }
 
 /// Every ACL relation `role`'s default privileges are kept under.
-pub fn default_relations(role: &str) -> [String; 3] {
-    [DefaultKind::Tables.relation(role), DefaultKind::Sequences.relation(role), DefaultKind::Functions.relation(role)]
+pub fn default_relations(role: &str) -> Vec<String> {
+    let kinds = [DefaultKind::Tables, DefaultKind::Sequences, DefaultKind::Functions];
+    kinds.iter().flat_map(|kind| [kind.relation(role), kind.relation_in_schema(role)]).collect()
 }
 
 /// The privileges a broker topic (or queue) takes: writing records to it,
@@ -487,7 +512,16 @@ pub enum PrivilegeStatement {
     /// `None` for the current role. `grant` false for REVOKE. `kind`
     /// [`DefaultKind::Other`] for types and schemas (accepted, unenforced).
     /// `grant_option`: `WITH GRANT OPTION`, or a REVOKE of the option alone.
-    DefaultPrivileges { for_role: Option<String>, grant: bool, privileges: Vec<String>, grantees: Vec<String>, kind: DefaultKind, grant_option: bool },
+    /// `in_schema`: with `IN SCHEMA`.
+    DefaultPrivileges {
+        for_role: Option<String>,
+        in_schema: bool,
+        grant: bool,
+        privileges: Vec<String>,
+        grantees: Vec<String>,
+        kind: DefaultKind,
+        grant_option: bool,
+    },
     /// `ALTER TABLE | VIEW | SEQUENCE … OWNER TO role`.
     /// `tag` is the command tag PostgreSQL answers for the form written.
     OwnerTo { relation: String, owner: String, tag: &'static str },
@@ -770,6 +804,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
     if upper.starts_with("ALTER DEFAULT PRIVILEGES") {
         let mut rest = text[24..].trim();
         let mut for_role = None;
+        let mut in_schema = false;
         loop {
             let u = rest.to_ascii_uppercase();
             if u.starts_with("FOR ROLE ") || u.starts_with("FOR USER ") {
@@ -778,9 +813,14 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
                 for_role = Some(ident(after[..end].trim_end_matches(',')));
                 rest = after[end..].trim_start();
             } else if u.starts_with("IN SCHEMA ") {
-                let after = rest[10..].trim_start();
-                let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                rest = after[end..].trim_start();
+                in_schema = true;
+                rest = rest[10..].trim_start();
+                loop {
+                    let end = rest.find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len());
+                    rest = rest[end..].trim_start();
+                    let Some(next) = rest.strip_prefix(',') else { break };
+                    rest = next.trim_start();
+                }
             } else {
                 break;
             }
@@ -808,6 +848,9 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
             "FUNCTIONS" | "ROUTINES" => DefaultKind::Functions,
             _ => DefaultKind::Other,
         };
+        if in_schema && objects == "SCHEMAS" {
+            return Some(Err(("0LP01", "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS".to_string())));
+        }
         let mut grantees_text = body[sep + if grant { 2 } else { 4 }..].trim().to_string();
         for suffix in ["WITH GRANT OPTION", "CASCADE", "RESTRICT"] {
             if let Some(at) = grantees_text.to_ascii_uppercase().find(suffix) {
@@ -826,6 +869,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         };
         return Some(Ok(PrivilegeStatement::DefaultPrivileges {
             for_role,
+            in_schema,
             grant,
             privileges,
             grantees: grantee_list(&grantees_text),
@@ -1471,12 +1515,10 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
         return Ok(());
     }
     let filter = format!(
-        "grantee = {f} OR relation = {m} OR relation = {d0} OR relation = {d1} OR relation = {d2} OR (grantor = {f} AND relation <> {a})",
+        "grantee = {f} OR relation = {m} OR {d} OR (grantor = {f} AND relation <> {a})",
         f = quote(from),
         m = quote(&member),
-        d0 = quote(&defaults[0]),
-        d1 = quote(&defaults[1]),
-        d2 = quote(&defaults[2]),
+        d = defaults.iter().map(|d| format!("relation = {}", quote(d))).collect::<Vec<_>>().join(" OR "),
         a = quote(ROLE_ATTR_RELATION),
     );
     delete_where(database, &filter, tx).await?;
@@ -2065,6 +2107,7 @@ mod tests {
             parse_privilege_statement("ALTER DEFAULT PRIVILEGES FOR ROLE owner IN SCHEMA public GRANT SELECT ON TABLES TO app").unwrap().unwrap(),
             PrivilegeStatement::DefaultPrivileges {
                 for_role: Some("owner".into()),
+                in_schema: true,
                 grant: true,
                 privileges: vec!["SELECT".into()],
                 grantees: vec!["app".into()],

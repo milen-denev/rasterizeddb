@@ -346,6 +346,9 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
 /// Writes `policy`, replacing one of its table and name.
 pub async fn store(database: &Arc<Database>, policy: &Policy, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    for expression in [&policy.using, &policy.check].into_iter().flatten() {
+        database.may_keep_calls(expression)?;
+    }
     if !database.has_table(POLICY_TABLE) {
         crate::core::rql::user_types::there_now(database, POLICY_TABLE, run(database, POLICY_TABLE_DDL, None).await)?;
     }

@@ -129,6 +129,12 @@ pub const EXCLUSION_V1: &str = "exclusion_constraints_v1";
 /// key: it would read the parent as a table with no rows.
 pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
 
+/// A view, a policy or a declaration of a table in the directory calls one
+/// function of several of its name, or a polymorphic one, under the name that
+/// means it alone (`rql::overloads::pinned`). A build before 1.2.10 finds no
+/// function of that name.
+pub const NAMED_CALLS_V1: &str = "calls_by_signature_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -171,6 +177,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
     (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
+    (NAMED_CALLS_V1, "views, policies, defaults, checks and indexes that call one function of several of its name"),
 ];
 
 /// The first released version that opens a directory carrying each flag. A
@@ -194,6 +201,7 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
     (UNIQUE_NULLS_V1, [1, 2, 10]),
     (EXCLUSION_V1, [1, 2, 10]),
     (PARTITION_KEY_TYPES_V1, [1, 2, 10]),
+    (NAMED_CALLS_V1, [1, 2, 10]),
 ];
 
 /// What a directory with no flag answers: the first version that reads the
@@ -295,6 +303,7 @@ fn built_in() -> &'static [&'static str] {
         k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1, UNIQUE_NULLS_V1]);
         k.push(PARTITION_KEY_TYPES_V1);
         k.push(EXCLUSION_V1);
+        k.push(NAMED_CALLS_V1);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -603,6 +612,11 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
         (crate::core::rql::declared_partitions::PART_TABLE, "\ntime_unit=", ANALYTICS_TIME_UNIT_V1),
         (crate::core::rql::declared_partitions::PART_TABLE, crate::core::rql::declared_partitions::LATER_KEY_TYPES, PARTITION_KEY_TYPES_V1),
         (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
+        (crate::core::rql::views::VIEW_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::policies::POLICY_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_DEF", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_GEN", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_CHK", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
     ] {
         for database in directories_with(dir, catalogue, text)? {
             require(&database, flag)?;
@@ -717,9 +731,18 @@ mod tests {
             std::fs::write(at.join("__rdb_partitions.db"), setting).unwrap();
         }
         std::fs::write(without.join("__rdb_views.db"), r#"c{"every":null,"distinct":[{"value":"v"}]}"#).unwrap();
+        for (at, file) in [("c", "__rdb_views.db"), ("d", "__rdb_policy.db"), ("e", "t_schema_CHK.db")] {
+            let at = dir.path().join(at);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
+            std::fs::write(at.join(file), "SELECT f__rdb_of_17(a)").unwrap();
+        }
         fence_restored_directory(dir.path()).unwrap();
         assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
         assert_eq!(flags(&without), Ok(vec![ROLLUP_DISTINCT_V1.to_string()]));
+        for at in ["c", "d", "e"] {
+            assert_eq!(flags(&dir.path().join(at)), Ok(vec![NAMED_CALLS_V1.to_string()]), "{at}");
+        }
         assert_eq!(check(&with), Ok(()));
     }
 

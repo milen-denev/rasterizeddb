@@ -1031,10 +1031,17 @@ fn read_body(body: &str, numbered: bool) -> Result<PlBlock, Refusal> {
     }
     if head(&text) == "DECLARE" {
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
-        let aliases: Vec<(String, String)> = statements(&text[7..begin]).iter().filter_map(|decl| plpgsql_statements::alias(decl)).collect();
+        let mut aliases: Vec<(String, String)> = statements(&text[7..begin]).iter().filter_map(|decl| plpgsql_statements::alias(decl)).collect();
         if !aliases.is_empty() {
-            let kept: Vec<String> =
+            let mut kept: Vec<String> =
                 statements(&text[7..begin]).into_iter().filter(|decl| plpgsql_statements::alias(decl).is_none()).collect();
+            // `$0` is a variable of the type returned: declared by the first
+            // of its names, and the others are that one's.
+            if let Some(first) = aliases.iter().position(|(_, old)| old == plpgsql_statements::RESULT) {
+                let name = super::catalog_views::pg_ident(&aliases.remove(first).0).to_string();
+                kept.insert(0, format!(" {name} {}", plpgsql_statements::RESULT));
+                aliases.iter_mut().filter(|(_, old)| old == plpgsql_statements::RESULT).for_each(|(_, old)| *old = name.clone());
+            }
             text = plpgsql_statements::without_aliases(&format!("DECLARE {};\n{}", kept.join(";"), &text[begin..]), &aliases);
         }
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
@@ -1091,6 +1098,9 @@ pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routi
         return Some(refusal);
     }
     let (code, message) = parse_plpgsql(&routine.body).err()?;
+    if let Some(message) = left_open(&message) {
+        return Some((code, message));
+    }
     const BEGINNINGS: &[&str] = &[
         "diagnostics item ",
         "unrecognized GET DIAGNOSTICS item ",
@@ -1105,6 +1115,26 @@ pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routi
         || message.starts_with("value for parameter \"") && message.ends_with(" specified more than once")
         || message.ends_with("must be of type cursor or refcursor");
     (of_a_cursor || BEGINNINGS.iter().any(|b| message.starts_with(b))).then_some((code, message))
+}
+
+/// What PostgreSQL says of a body whose block does not end where the body
+/// does, by what [`parse_plpgsql`] says of it: `BEGIN RETURN 1 END`, whose
+/// `RETURN` takes the `END`.
+fn left_open(message: &str) -> Option<String> {
+    let word = |text: &str| text.split(|c: char| c.is_whitespace() || c == ';').find(|w| !w.is_empty()).map(str::to_string);
+    let near = match message.strip_prefix("BEGIN without END") {
+        Some("") => return Some("syntax error at end of input".to_string()),
+        Some(found) => {
+            let found = found.strip_prefix(": found ")?;
+            // (`END IF`, `END LOOP`: it is the second word that is not taken.)
+            if head(found) == "END" { word(found.get(3..)?)? } else { return None }
+        }
+        None => {
+            let after = message.strip_suffix("\" after the body's END")?;
+            word(after.strip_prefix("syntax error at or near \"")?)?
+        }
+    };
+    Some(format!("syntax error at or near \"{near}\""))
 }
 
 /// The refusal of an `x ALIAS FOR y` before the body's block, where nothing
@@ -1141,6 +1171,8 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
     // behind the parameters'.
     let columns = routine.table_columns().ok()?.unwrap_or_default();
     let numbers = 1..=routine.arg_types.len() + columns.len();
+    // (PostgreSQL has a `$0` for a polymorphic result alone.)
+    let result = super::overloads::is_polymorphic(&routine.return_type) && routine.out_variables().is_empty();
     known.extend(columns.into_iter().map(|(name, _)| name));
     for decl in statements(text.get(7..begin)?) {
         let decl = decl.trim();
@@ -1153,6 +1185,7 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
         };
         let named = name_of(&old);
         let there = match old.strip_prefix('$') {
+            _ if old == plpgsql_statements::RESULT => result,
             Some(number) => number.parse::<usize>().is_ok_and(|n| numbers.contains(&n)),
             None => old.contains('.') || known.iter().any(|name| name.eq_ignore_ascii_case(&named)),
         };

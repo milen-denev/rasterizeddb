@@ -3461,15 +3461,19 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 Some(v) => int_of(v, "the column number")?,
                 None => 0,
             };
-            match crate::core::rql::catalog_model::index_definition(int_of(&args[0], "the index's oid")?, column) {
+            let plain = args.get(2).map_or(Ok(false), bool_argument)?;
+            match crate::core::rql::catalog_model::index_definition(int_of(&args[0], "the index's oid")?, column, plain) {
                 Some(text) => text_value(text),
                 None => Value::Null,
             }
         }
-        PgGetConstraintDef => match crate::core::rql::catalog_model::constraint_definition(int_of(&args[0], "the constraint's oid")?) {
-            Some(text) => text_value(text),
-            None => Value::Null,
-        },
+        PgGetConstraintDef => {
+            let plain = args.get(1).map_or(Ok(false), bool_argument)?;
+            match crate::core::rql::catalog_model::constraint_definition(int_of(&args[0], "the constraint's oid")?, plain) {
+                Some(text) => text_value(text),
+                None => Value::Null,
+            }
+        }
         PgGetPartKeyDef => match crate::core::rql::catalog_model::partition_key_definition(int_of(&args[0], "the relation's oid")?) {
             Some(text) => text_value(text),
             None => Value::Null,
@@ -3486,7 +3490,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
         }
         // `pg_get_expr(adbin, relid)`: a stored expression is its text here.
-        PgGetExpr => text_value(s(0)),
+        PgGetExpr => text_value(match args.get(2).map_or(Ok(false), bool_argument)? {
+            true => crate::core::rql::catalog_model::plain_expression(&s(0), int_of(&args[1], "the relation's oid").unwrap_or(0)),
+            false => s(0),
+        }),
         PgEncodingToChar => text_value(more::encoding_name(int_of(&args[0], "the encoding")?).to_string()),
         Description => Value::Null,
         RelationIsPublishable => data(vec![crate::core::rql::catalog_model::relation_is_publishable(int_of(&args[0], "the relation's oid")?) as u8], DbType::BOOL),

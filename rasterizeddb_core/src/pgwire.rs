@@ -69,7 +69,7 @@ mod table_oids;
 mod temp_sequences;
 mod temp_tables;
 mod temp_views;
-pub(crate) use temp_tables::permanent_first;
+pub(crate) use temp_tables::{drop_left_routines, permanent_first, with_own_routines};
 pub(crate) use temp_views::{in_a_body, in_a_default, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
@@ -340,6 +340,8 @@ mod m1_feature_tests;
 mod n1_catalog_tests;
 #[cfg(test)]
 mod n1_function_tests;
+#[cfg(test)]
+mod o1_name_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
@@ -4632,6 +4634,9 @@ struct SessionState {
     /// Where in the bodies that ran the error under way was raised, the
     /// innermost first (`plpgsql_context`), until the client is told.
     raised_in: Vec<String>,
+    /// The bodies under way and the statement each is at, the outermost
+    /// first, while one may ask (`plpgsql_context::enter`).
+    called_in: Vec<(usize, Vec<String>)>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -5270,6 +5275,7 @@ impl SessionState {
             failing_row: None,
             copy_place: None,
             raised_in: Vec::new(),
+            called_in: Vec::new(),
             key_settled: None,
             body_text: None,
             error_base: Some(0),
@@ -6888,7 +6894,8 @@ async fn describe_in_session(
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
     let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
-    describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
+    let described = Box::pin(describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)));
+    crate::core::rql::own_temporaries::of_session(temp_tables::with_routines(database, state), described).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -12595,9 +12602,8 @@ where
     if let Some(given) = index_forms
         && result.is_ok()
         && !state.statement_failed
-        && let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await
     {
-        log::warn!("the columns an index includes were not kept: {e}");
+        note_index_forms(database, state, given).await;
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.
@@ -14044,9 +14050,11 @@ where
     // it is shown of temporary tables by the session.
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let temporaries = temp_tables::listed_to(database, state, stmt);
+    let of_its_own = temp_tables::with_routines(database, state);
     if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
         let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+        let run = crate::core::rql::own_temporaries::of_session(of_its_own, run);
         return crate::core::cancel::reading_as(reader, run).await;
     }
     run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
@@ -14237,8 +14245,10 @@ where
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let temporaries = temp_tables::listed_to(database, state, stmt);
+    let of_its_own = temp_tables::with_routines(database, state);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+    let run = crate::core::rql::own_temporaries::of_session(of_its_own, run);
     let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
@@ -15364,6 +15374,13 @@ fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) 
     keys
 }
 
+/// Keeps what a statement that has run said of its indexes.
+async fn note_index_forms(database: &Arc<Database>, state: &SessionState, given: crate::core::rql::index_forms::Given) {
+    if let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await {
+        log::warn!("the columns an index includes were not kept: {e}");
+    }
+}
+
 /// The foreign keys `NOT ENFORCED` other tables have on `names`, which are
 /// being dropped: the table referred to, the key's own table and its name.
 async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Vec<(String, String, String)> {
@@ -15374,7 +15391,8 @@ async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, name
     let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
     let mut keys = Vec::new();
     for (child, key) in crate::core::rql::unenforced::load(database, state.current_tx()).await {
-        let Some(parent) = key.parent() else { continue };
+        // (A partition's goes with its parent's.)
+        let Some(parent) = key.parent().filter(|_| !key.inherited) else { continue };
         let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
         if let Some(table) = names.iter().find(|n| **n == parent).filter(|_| !going) {
             keys.push((table.clone(), child, key.name));
@@ -16581,6 +16599,12 @@ where
         }
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     }
+    // The functions an enum type tells apart, while it is still written.
+    let with_told_calls = Box::pin(crate::core::rql::overloads::told_by_enums(database, stmt, state.current_tx())).await;
+    if with_told_calls.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_told_calls.as_deref().unwrap_or(stmt);
     // Enum types (`user_types`): a column, a cast and an `ORDER BY` of one
     // in their stored form, read in this statement's transaction so a type
     // the block created is seen.
@@ -16632,12 +16656,13 @@ where
     // `CREATE TABLE t (LIKE s …)`: written out as `s`'s columns, then run
     // as written; the indexes `INCLUDING INDEXES` copies are made after it
     // (`rql::create_like`).
+    let beside = Box::pin(crate::core::rql::create_like::beside(database, stmt, state.current_tx())).await;
     let like = {
         let temps = &state.temp_tables;
         let source = |name: &str| {
             temps.iter().find(|t| !resolved && t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone())
         };
-        crate::core::rql::create_like::expand(database, stmt, &source)
+        crate::core::rql::create_like::expand(database, stmt, &source, &beside)
     };
     // It reads them: PostgreSQL asks SELECT of who copies a table's columns.
     if like.is_some()
@@ -16677,9 +16702,17 @@ where
                 Box::pin(privilege_statements::about_to_create(database, state, &text)).await
             };
             state.names_resolved = resolved;
+            // (What it says of its indexes: `stmt` does not.)
+            let forms = match crate::core::rql::index_forms::may_give(&text) {
+                true => Box::pin(crate::core::rql::index_forms::given(database, &text, state.current_tx())).await,
+                false => None,
+            };
             Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
             if there || state.statement_failed {
                 return Ok(());
+            }
+            if let Some(given) = forms {
+                note_index_forms(database, state, given).await;
             }
             // Its owner's before its indexes are made: only an owner may make
             // them.
@@ -16687,7 +16720,16 @@ where
                 Box::pin(privilege_statements::record_owner(database, state, name)).await;
             }
             for sql in after {
-                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else { continue };
+                let forms = match crate::core::rql::index_forms::may_give(&sql) {
+                    true => Box::pin(crate::core::rql::index_forms::given(database, &sql, state.current_tx())).await,
+                    false => None,
+                };
+                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else {
+                    if let Some(given) = forms {
+                        note_index_forms(database, state, given).await;
+                    }
+                    continue;
+                };
                 // All of it or nothing. (A block's ROLLBACK undoes it there.)
                 if state.transaction.is_none()
                     && let Some(made) = &made
@@ -16752,6 +16794,15 @@ where
     if !resolved && let Err(e) = Box::pin(temp_tables::owned_from_here(database, state, stmt)).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    // Their constraints, by the names stored.
+    let temp_constraints_named;
+    let stmt = match if resolved { None } else { temp_tables::with_constraints(database, &state.temp_tables, stmt) } {
+        Some(text) => {
+            temp_constraints_named = text;
+            temp_constraints_named.as_str()
+        }
+        None => stmt,
+    };
     // And the sequences of their columns.
     let temp_sequences_named;
     let stmt = match if resolved { None } else { temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, stmt) } {
@@ -18010,6 +18061,18 @@ where
     if let Some((code, message)) = index_refusal(database, stmt) {
         return fail_statement(state, stream, code, &message).await;
     }
+    let told_index = match crate::core::rql::expression_key::is_statement(stmt) {
+        true => {
+            let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+            Box::pin(crate::core::rql::expression_key::with_told_calls(database, stmt, tx)).await
+        }
+        false => Ok(None),
+    };
+    let told_index = match told_index {
+        Ok(told) => told,
+        Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+    };
+    let stmt = told_index.as_deref().unwrap_or(stmt);
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,
         Ok(Some(plan)) => {

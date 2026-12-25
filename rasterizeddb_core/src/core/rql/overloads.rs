@@ -8,8 +8,10 @@
 //! `enforce_generic_type_consistency`), and the call is written with the name
 //! of that one function ([`code_of`]): `f__rdb_of_17(x)`. Whoever reads the
 //! function by that name (`functions::load`) is given it alone, its
-//! polymorphic types as those of the call. The name is in no text that is
-//! kept, and is shown nowhere ([`shown`]).
+//! polymorphic types as those of the call. What is kept (a table's
+//! declaration, a view, a policy) has it where another function of the name
+//! might be meant later ([`pinned`]); it is shown nowhere ([`shown`],
+//! [`uncoded`]).
 
 use super::functions::{self, Call, Refusal, Routine, RoutineKind};
 use super::wire_types;
@@ -19,7 +21,7 @@ use crate::core::rql::catalog_model;
 use rclite::Arc;
 
 /// Between a function's own name and what tells the one that is called.
-const OF: &str = "__rdb_of_";
+pub(crate) const OF: &str = "__rdb_of_";
 
 /// The type of an argument that has none yet: a literal, `NULL`.
 pub(super) const UNKNOWN: &str = "unknown";
@@ -29,6 +31,45 @@ pub(super) const UNKNOWN: &str = "unknown";
 pub(crate) fn shown(name: &str) -> &str {
     let name = name.rfind(OF).map_or(name, |at| &name[..at]);
     super::temp_views::shown_name(name).unwrap_or(name)
+}
+
+/// `text`, which is kept, with its calls as their author wrote them.
+pub(crate) fn uncoded(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(OF) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(OF) {
+        let after = &rest[at + OF.len()..];
+        let code = after.bytes().take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_').count();
+        let next = after[code..].strip_prefix('"').unwrap_or(&after[code..]);
+        // (A name, that is, and no text that happens to have the mark in it.)
+        let end = if next.trim_start().starts_with('(') { at } else { at + OF.len() + code };
+        out.push_str(&rest[..end]);
+        rest = &after[code..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// The name of the function that `name`, of [`code_of`] or its own, is of.
+pub(crate) fn own_name(name: &str) -> &str {
+    name.rfind(OF).map_or(name, |at| &name[..at])
+}
+
+/// The name that means `routine` alone, whatever others of its name there are.
+pub(super) fn alone(routine: &Routine) -> String {
+    if routine.called.is_empty() { code_of(routine, &Bound::default()) } else { routine.called.clone() }
+}
+
+/// Where the name of `call` is written in `text`.
+pub(super) fn name_span(text: &str, call: &Call) -> Option<std::ops::Range<usize>> {
+    let open = text[call.span.clone()]
+        .match_indices('(')
+        .map(|(at, _)| call.span.start + at)
+        .find(|open| crate::core::sql_scan::matching_close(text, *open) == Some(call.span.end - 1))?;
+    Some(call.span.start..open)
 }
 
 // ---------------------------------------------------------------------------
@@ -567,29 +608,95 @@ pub(super) async fn resolved(
     let given = argument_types(database, text, call, tx).await;
     let Some(routine) = meant(RoutineKind::Function, &call.name, found, &names, &|| given.clone(), call.variadic)? else { return Ok(None) };
     let (routine, args) = functions::called_function(&call.name, &routine, &call.args, call.variadic)?;
-    let own = shown(&call.name);
     if !routine.called.is_empty() {
         database.functions.also_called(&routine);
     } else if args == call.args && routine.variadic == call.variadic {
         return Ok(None);
     }
-    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.starts_with(|c: char| c.is_ascii_digit());
-    let name = match routine.called_as() {
-        name if plain(name) && !routine.called.is_empty() => name.to_string(),
-        name => crate::core::rql::views::quote_ident(name),
+    let name = match routine.called.is_empty() {
+        false => written_name(&routine.called),
+        true => crate::core::rql::views::quote_ident(&routine.name),
     };
     let mut written = format!("{name}({})", functions::argument_list(&routine, &args));
     // The function's own name for what is named after it.
+    if !routine.called.is_empty() {
+        written.push_str(&own_alias(text, call));
+    }
+    Ok(Some(format!("{}{written}{}", &text[..call.span.start], &text[call.span.end..])))
+}
+
+/// `sql`, before its enum types are written as they are kept, with the calls
+/// that an enum type tells apart in it: after that a label is a plain text,
+/// but for a column's. `None` where there is none; what cannot be told here is
+/// told, or refused, when the other calls are.
+pub(crate) async fn told_by_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<String> {
+    if database.types.is_empty() || !functions::may_complete_calls(database, sql) || super::stored_calls::is_declaration(sql) {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let calls = functions::outermost_or_nested_calls(sql, &|name: &str| database.functions.holds(name));
+    for call in calls {
+        if seen.contains(&call.name) {
+            continue;
+        }
+        let found = functions::load(database, Some(&call.name), tx).await.ok()?;
+        let of_an_enum = |r: &Routine| printed(&r.arg_types).iter().any(|ty| category(ty) == 'E' || ty == "anyenum");
+        if told_by_type(&found) && found.iter().any(of_an_enum) {
+            return Box::pin(functions::named_calls(database, sql, tx)).await.ok().flatten();
+        }
+        seen.push(call.name);
+    }
+    None
+}
+
+/// `name` as a statement writes it.
+fn written_name(name: &str) -> String {
+    let plain = name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !name.starts_with(|c: char| c.is_ascii_digit());
+    if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
+}
+
+/// ` AS f` for a call of `f` in `text` whose column or relation is named after
+/// it, "" for any other: it is about to be written with another name.
+fn own_alias(text: &str, call: &Call) -> String {
     let from = crate::core::rql::lock_set::function_references(text).into_iter().find(|r| r.span.start == call.span.start);
     let after = text[call.span.end..].trim_start();
     let named = match from {
         Some(item) => !item.aliased && !crate::core::sql_scan::starts_with_keyword(after, "WITH"),
         None => functions::bare_select_item(text, &call.span),
     };
-    if named && !routine.called.is_empty() {
-        written.push_str(&format!(" AS {}", crate::core::rql::views::quote_ident(own)));
+    if named { format!(" AS {}", crate::core::rql::views::quote_ident(shown(&call.name))) } else { String::new() }
+}
+
+/// `text`, a query that is kept, with each call by the name `name` written as
+/// the one of `found`, the functions of that name, which it means now: another
+/// is about to have the name. `None` where it calls none of them.
+pub(crate) async fn pinned(
+    database: &Arc<Database>,
+    text: &str,
+    name: &str,
+    found: &[Routine],
+    tx: Option<TxId>,
+) -> Result<Option<String>, Refusal> {
+    let of_name = |n: &str| n == name;
+    let mut now = text.to_string();
+    // From the last: those before it stay where they are, and one among
+    // another's arguments comes first.
+    let mut left = functions::outermost_or_nested_calls(&now, &of_name).len();
+    while left > 0 {
+        left -= 1;
+        let Some(call) = functions::outermost_or_nested_calls(&now, &of_name).into_iter().nth(left) else { break };
+        if let Some(told) = Box::pin(resolved(database, &now, &call, found, tx)).await? {
+            now = told;
+            continue;
+        }
+        let names: Vec<Option<String>> = call.args.iter().map(|a| functions::named_argument(a).map(|(name, _)| name)).collect();
+        let one = candidates(RoutineKind::Function, found, &names, call.variadic);
+        let ([one], Some(span)) = (one.as_slice(), name_span(&now, &call)) else { continue };
+        let alias = own_alias(&now, &call);
+        let edits = vec![(span, written_name(&alone(&found[one.at]))), (call.span.end..call.span.end, alias)];
+        now = crate::core::sql_scan::put_in(&now, edits);
     }
-    Ok(Some(format!("{}{written}{}", &text[..call.span.start], &text[call.span.end..])))
+    Ok((now != text).then_some(now))
 }
 
 /// Whether `text`, a query that calls the name of `routine`, calls that one:
@@ -600,6 +707,19 @@ pub(crate) async fn is_called(database: &Arc<Database>, text: &str, routine: &Ro
     let others = |at: usize| told[at + own.len()..].bytes().next().is_some_and(|b| b.is_ascii_hexdigit()) || told[at + own.len()..].starts_with("_x");
     let next = |at: usize| told[at + own.len()..].as_bytes().get(..2).is_some_and(|b| b[0] == b'_' && b[1] != b'_');
     !told.contains(OF) || told.match_indices(own.as_str()).any(|(at, _)| !others(at) && !next(at))
+}
+
+/// Whether `text`, a query that is kept, calls `routine`, one of `beside`,
+/// the routines of its name.
+pub(crate) async fn is_kept(database: &Arc<Database>, text: &str, routine: &Routine, beside: &[Routine], tx: Option<TxId>) -> bool {
+    let types = printed(&routine.arg_types);
+    let alone = beside.iter().filter(|r| r.kind == routine.kind).count() <= 1;
+    let calls = functions::outermost_or_nested_calls(text, &|name: &str| own_name(name) == routine.name);
+    if calls.iter().any(|call| signature_of(&call.name).is_some_and(|(_, of)| of == types)) {
+        return true;
+    }
+    let plain = calls.iter().any(|call| call.name == routine.name && (alone || routine.takes(call.args.len())));
+    plain && (alone || is_called(database, text, routine, tx).await)
 }
 
 /// The value of an argument, without the name written before it, and where it
@@ -634,7 +754,7 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         return untold();
     }
     // What tells its type by itself needs no table.
-    let mut types: Vec<Option<String>> = values.iter().map(|v| by_itself(&text[v.clone()])).collect();
+    let mut types: Vec<Option<String>> = values.iter().map(|v| of_a_label(&text[v.clone()]).or_else(|| by_itself(&text[v.clone()]))).collect();
     if types.iter().all(Option::is_some) {
         return types.into_iter().flatten().collect();
     }
@@ -644,7 +764,11 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         let (start, end) = (value.start.wrapping_add_signed(moved), value.end.wrapping_add_signed(moved));
         let of_argument = typing.arguments.iter().find(|(span, ty)| span.start == start && span.end == end && ty.is_some());
         let of_column = typing.columns.iter().find(|(span, _)| span.start == start && span.end == end).map(|(_, ty)| ty.clone());
-        types[n] = match of_argument.and_then(|(_, ty)| ty.clone()).or(of_column) {
+        let told = match of_argument.and_then(|(_, ty)| ty.clone()).or(of_column) {
+            Some(ty) => Some(ty),
+            None => returned_by(database, &text[value.clone()], tx).await,
+        };
+        types[n] = match told {
             Some(ty) => Some(ty),
             None => {
                 let mut columns: Vec<(std::ops::Range<usize>, String)> = typing
@@ -760,6 +884,39 @@ fn sources_of(text: &str, call: &std::ops::Range<usize>, value: &std::ops::Range
         out.push((text[..with].to_string(), format!(" FROM {sources}")));
     }
     out
+}
+
+/// The enum type `value` is held to, where a body has been put in with it
+/// (`domains::checked`): its cast is to the text a label is kept as.
+fn of_a_label(value: &str) -> Option<String> {
+    let mut value = value.trim();
+    loop {
+        let open = "__rdb_domain_value".len();
+        let rest = value.strip_prefix("__rdb_domain_value")?;
+        if !rest.starts_with('(') || crate::core::sql_scan::matching_close(value, open)? + 1 != value.len() {
+            return None;
+        }
+        let given = crate::core::sql_scan::split_top_level(&value[open + 1..value.len() - 1], b',');
+        let label = format!("'{}", crate::core::rql::user_types::CONSTRAINT_PREFIX);
+        if given.iter().skip(3).any(|check| check.trim_start().starts_with(&label)) {
+            return Some(given.get(1)?.trim().strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'"));
+        }
+        // (A domain over one.)
+        value = given.first()?.trim();
+    }
+}
+
+/// The type the function returns that `value` is one call of: an enum's
+/// function was described as the text it is kept as.
+async fn returned_by(database: &Arc<Database>, value: &str, tx: Option<TxId>) -> Option<String> {
+    let value = value.trim();
+    let calls = functions::outermost_or_nested_calls(value, &|name: &str| database.functions.holds(name));
+    let call = calls.iter().find(|call| call.span == (0..value.len()))?;
+    let found = functions::load(database, Some(&call.name), tx).await.ok()?;
+    let mut of_it = found.iter().filter(|r| r.kind == RoutineKind::Function && r.takes(call.args.len()));
+    let (Some(routine), None) = (of_it.next(), of_it.next()) else { return None };
+    let given = printed(std::slice::from_ref(&routine.return_type)).pop()?;
+    (category(&given) == 'E').then_some(given)
 }
 
 /// The type of an expression that reads no column, where it says it.

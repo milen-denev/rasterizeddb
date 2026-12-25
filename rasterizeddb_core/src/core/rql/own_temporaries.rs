@@ -15,7 +15,8 @@ pub(crate) const SCHEMA: &str = "pg_temp_3";
 pub(crate) const SCHEMA_OID: i64 = 16_383;
 
 /// The temporary tables, by database and real name, that have rows of their
-/// own in the catalogue's tables: a trigger, a policy, an owner and grants.
+/// own in the catalogue's tables: a trigger, a policy, an owner and grants, a
+/// constraint that is not enforced.
 /// Whoever drops one takes those out with it.
 static WITH_ROWS: std::sync::LazyLock<dashmap::DashSet<(u64, String)>> = std::sync::LazyLock::new(dashmap::DashSet::new);
 
@@ -39,6 +40,7 @@ pub(crate) async fn delete_rows(database: &rclite::Arc<crate::core::database::Da
     let mut deleted = triggers::remove_table(database, real, None).await;
     deleted = deleted.and(policies::remove(database, real, None, None).await);
     deleted = deleted.and(privileges::delete_where(database, &filter, None).await);
+    deleted = deleted.and(crate::core::rql::comments::forget_unenforced(database, real).await);
     match deleted {
         Ok(()) => _ = WITH_ROWS.remove(&(database.id, real.to_string())),
         Err(e) => log::warn!("the triggers, policies and grants of a temporary table that is gone could not be deleted: {e}"),
@@ -52,6 +54,24 @@ tokio::task_local! {
     static OWN: Own;
     /// The catalogue's model of the running statement, when it lists them.
     static MODEL: Mutex<Option<Arc<Model>>>;
+    /// The session that runs the statement, when it has functions in
+    /// `pg_temp`.
+    static SESSION: u64;
+}
+
+/// Runs `run` with `session` for [`session`]; `None` leaves what there is.
+pub(crate) async fn of_session<F: std::future::Future>(session: Option<u64>, run: F) -> F::Output {
+    match session {
+        Some(session) => SESSION.scope(session, run).await,
+        None => run.await,
+    }
+}
+
+/// The number of the running statement's session, when it has functions in
+/// `pg_temp`: a body calls one by a name that is another function's in
+/// another session.
+pub(crate) fn session() -> Option<u64> {
+    SESSION.try_with(|session| *session).ok()
 }
 
 /// Runs `run` with `own` for [`all`]; `None` leaves what there is.

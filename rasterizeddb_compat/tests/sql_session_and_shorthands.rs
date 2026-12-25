@@ -1205,7 +1205,7 @@ async fn partial_and_expression_indexes_are_listed() {
         [
             "ed_bj_pkey|CREATE UNIQUE INDEX ed_bj_pkey ON public.ed_bj USING btree (id)",
             "ed_ex_sub|CREATE INDEX ed_ex_sub ON public.ed_bj USING btree (name, substr(value, 1, 255))",
-            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE (status = 'running')",
+            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE ((status)::text = 'running'::text)",
         ]
     );
     assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);

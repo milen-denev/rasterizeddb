@@ -1017,6 +1017,8 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let mut depth = 0usize;
     let mut quoted = false;
     let mut named = false;
+    // (`CASE … ELSE NULL END`: its words are its own.)
+    let mut cases = 0usize;
     for (i, c) in after.char_indices() {
         match c {
             '\'' if !named => quoted = !quoted,
@@ -1025,13 +1027,26 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
             '(' if !quoted => depth += 1,
             ')' if !quoted => depth = depth.saturating_sub(1),
             _ if !quoted && depth == 0 => {
+                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                let is = |w: &str| {
+                    after_upper.as_bytes()[i..].starts_with(w.as_bytes())
+                        && (i == 0 || !word(after.as_bytes()[i - 1]))
+                        && after.as_bytes().get(i + w.len()).is_none_or(|&b| !word(b))
+                };
+                if is("CASE") {
+                    cases += 1;
+                } else if is("END") {
+                    cases = cases.saturating_sub(1);
+                }
+                if cases > 0 {
+                    continue;
+                }
                 if let Some(t) = TERMINATORS
                     .iter()
                     .find(|t| after_upper.as_bytes()[i..].starts_with(t.as_bytes()))
                 {
                     // Only a whole word: `NULLABLE` is not `NULL`, and
                     // neither is the end of a name (`t_a_not_null`).
-                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
                     let before_ok = i == 0 || !word(after.as_bytes()[i - 1]);
                     let after_ok = after.as_bytes().get(i + t.len()).is_none_or(|&b| !word(b));
                     if before_ok && after_ok {

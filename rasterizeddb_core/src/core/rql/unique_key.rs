@@ -561,6 +561,19 @@ impl UniqueKey {
     }
 }
 
+/// `columns` and those the clause of a key, `UNIQUE (…) INCLUDE (…)`, includes:
+/// all of them are in the name of one written without.
+pub(crate) fn with_included(columns: &[String], clause: &str) -> Vec<String> {
+    let mut all = columns.to_vec();
+    if let Some(at) = crate::core::rql::join::find_keyword(clause, "INCLUDE", 0)
+        && let Some(open) = clause[at..].find('(').map(|open| at + open)
+        && let Some(close) = list_close(&clause[open..])
+    {
+        all.extend(split_items(&clause[open + 1..open + close]).into_iter().filter_map(|c| key_column(c).ok()).filter(|c| !c.is_empty()));
+    }
+    all
+}
+
 /// `<table>_<col>_<col>…`, what an unnamed UNIQUE's `_key` follows.
 pub fn key_stem(table: &str, columns: &[String]) -> String {
     let mut name = table.to_string();
@@ -1330,7 +1343,7 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         if rest_upper.starts_with("PRIMARY KEY") {
             pkey_name(table)
         } else {
-            name_with_label(&key_stem(table, &columns), "_key")
+            name_with_label(&key_stem(table, &with_included(&columns, rest)), "_key")
         }
     });
     Ok(Some(UniqueKey {

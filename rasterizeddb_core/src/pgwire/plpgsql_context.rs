@@ -35,6 +35,30 @@ pub(super) fn of_body(state: &mut SessionState, ctx: &Context<'_>, doing: &str) 
     }
 }
 
+/// Keeps where the body of `ctx` is, for a function that `stmts[at]` calls to
+/// tell with its own (`GET DIAGNOSTICS … = PG_CONTEXT`).
+pub(super) fn enter(state: &mut SessionState, ctx: &Context<'_>, stmts: &[PlStmt], at: usize, vars: &[(String, String, Option<String>)]) {
+    if !crate::core::rql::plpgsql_statements::ASKS_CONTEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    let raised = std::mem::take(&mut state.raised_in);
+    let placed = ctx.placed.swap(false, Ordering::Relaxed);
+    of_statement(state, ctx, stmts, at, "00000", vars);
+    ctx.placed.store(placed, Ordering::Relaxed);
+    let here = std::mem::replace(&mut state.raised_in, raised);
+    // One for each body: a branch's statement stands for the `IF` it is in.
+    let body = std::ptr::from_ref(ctx) as usize;
+    match state.called_in.last_mut().filter(|(of, _)| *of == body) {
+        Some((_, lines)) => *lines = here,
+        None => state.called_in.push((body, here)),
+    }
+}
+
+/// `PG_CONTEXT`: where each body under way is, the innermost first.
+pub(super) fn now(state: &SessionState) -> String {
+    state.called_in.iter().rev().flat_map(|(_, lines)| lines.iter().map(String::as_str)).collect::<Vec<_>>().join("\n")
+}
+
 /// Whether the body is that of an SQL function (`rql::run_form`), whose
 /// CONTEXT tells the number of its statement.
 pub(super) fn is_sql(ctx: &Context<'_>) -> bool {
@@ -66,7 +90,7 @@ pub(super) fn of_declaration(
 /// that is run. Only then has the error a line that tells the expression.
 fn is_planned(ctx: &Context<'_>, text: &str, vars: &[(String, String, Option<String>)]) -> bool {
     let (toks, _) = crate::core::rql::lock_set::tokens_spanned(text);
-    if toks.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "SELECT")) {
+    if toks.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "SELECT")) || divides_constants_by_zero(text) {
         return true;
     }
     let is_variable = |word: &str| {
@@ -74,6 +98,31 @@ fn is_planned(ctx: &Context<'_>, text: &str, vars: &[(String, String, Option<Str
     };
     let reads = toks.iter().any(|t| matches!(t, crate::core::rql::lock_set::Tok::Word { text, .. } if is_variable(text)));
     !reads && !text.contains('$') && crate::core::rql::functions::called_routines(ctx.database, text).is_empty()
+}
+
+/// Whether a part of `text` that is of numbers alone divides by zero: `1/0`
+/// in `x + 1/0`, which the planner works out first, and not in `x * 1/0`.
+fn divides_constants_by_zero(text: &str) -> bool {
+    use crate::core::rql::lock_set::Tok;
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(text);
+    let number = |i: usize| {
+        let word = spans.get(i).and_then(|span| text.get(span.clone()))?;
+        (toks.get(i) == Some(&Tok::Other) && word.starts_with(|c: char| c.is_ascii_digit() || c == '.')).then(|| word.trim().parse::<f64>().ok())?
+    };
+    let divides = |i: usize| matches!(toks[i], Tok::Punct('/' | '%'));
+    (1..toks.len()).filter(|i| divides(*i) && number(i + 1) == Some(0.0)).any(|sign| {
+        let mut at = sign - 1;
+        loop {
+            if number(at).is_none() {
+                return false;
+            }
+            match at.checked_sub(1).map(|before| &toks[before]) {
+                Some(Tok::Punct('*' | '/' | '%')) if at >= 2 => at -= 2,
+                Some(Tok::Punct('*' | '/' | '%' | '^' | '.' | ':' | '$' | '@' | '~')) => return false,
+                _ => return true,
+            }
+        }
+    })
 }
 
 /// Adds the expression `text`, or the assignment `whole`, that failed with

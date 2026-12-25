@@ -2320,7 +2320,8 @@ async fn build(
                             default,
                             identity,
                             sequence,
-                            generated: generated.map(|g| g.to_string()),
+                            // (Kept beside a default, printed as one is.)
+                            generated: generated.map(|g| column.and_then(|c| c.default.clone()).unwrap_or_else(|| g.to_string())),
                             updatable: true,
                             collation: types
                                 .collated
@@ -2671,6 +2672,7 @@ async fn build(
                 (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
             ))
             .await;
+            let types = Box::pin(UserTypes::load(database, (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx))).await;
             for name in &tables {
                 let Some(relation) = database.relation(name) else {
                     continue;
@@ -2692,6 +2694,11 @@ async fn build(
                 for (index_name, mut def) in defs {
                     if let Some(form) = forms.iter().find(|f| f.table == *name && f.name == index_name) {
                         def = form.applied(&def, &|column| relation.schema().fields.iter().any(|f| !f.is_deleted && f.name == column));
+                    }
+                    // As `pg_get_indexdef` prints it.
+                    if def.contains(" WHERE ") {
+                        let columns = crate::core::rql::catalog_model::typed_columns(&relation.schema(), &types);
+                        def = crate::core::rql::pg_spelling::index_definition(&def, &columns).map_or(def, |(printed, _)| printed);
                     }
                     rows.push(format!(
                         "INSERT INTO {} (schemaname, tablename, indexname, tablespace, indexdef) \

@@ -1420,7 +1420,9 @@ async fn run_statements(
     vars: &mut Vec<(String, String, Option<String>)>,
 ) -> io::Result<Result<Option<Returned>, Failure>> {
     let mut at = 0;
+    let around = state.called_in.len();
     let ran = run_each(database, state, ctx, stmts, new, old, vars, &mut at).await;
+    state.called_in.truncate(around);
     if let Ok(Err((code, _))) = &ran {
         plpgsql_context::of_statement(state, ctx, stmts, at, code, vars);
     }
@@ -1467,6 +1469,7 @@ async fn run_each(
             return Ok(Err(stopped(e)));
         }
         ctx.learn(database, state, stmt, vars).await;
+        plpgsql_context::enter(state, ctx, stmts, n, vars);
         match stmt {
             PlStmt::Null | PlStmt::Line(..) => {}
             // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.

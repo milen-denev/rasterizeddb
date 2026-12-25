@@ -5074,8 +5074,10 @@ impl<S: StorageIO> Table<S> {
             if let Some(exclusion) = &key.exclusion {
                 let compared = tuple.iter().zip(&exclusion.operators).map(|((f, v), op)| (*f, *v, *op)).collect();
                 let excluding = Excluding { compared, existing: Vec::new() };
-                let met = Box::pin(self.excluded(position, excluding, exclude_id, visibility, written_by, own.as_deref_mut(), condition))
-                    .await?;
+                let changes = assigned.is_some();
+                let met =
+                    Box::pin(self.excluded(position, excluding, exclude_id, visibility, written_by, own.as_deref_mut(), condition, changes))
+                        .await?;
                 if let Some((message, unseen)) = met {
                     violations.push(key.columns.clone(), &key.name, message, unseen);
                 }
@@ -5146,6 +5148,7 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         own: Option<&mut OwnKeys>,
         condition: Option<&crate::core::rql::expr::Cond>,
+        changes: bool,
     ) -> Result<Option<(String, bool)>> {
         use crate::core::rql::exclusion::Operator;
         let key = &self.schema.unique_keys[position];
@@ -5155,7 +5158,17 @@ impl<S: StorageIO> Table<S> {
         // (A column-only table takes none: `Database::add_table`.)
         let found =
             self.find_row_with_tuple(&equal, exclude_id, stale, visibility, written_by, condition, Some(&mut row)).await?;
+        let later = |row: &Excluding<'_>, changes: bool, in_flight: bool| {
+            let noted = || {
+                let values: Vec<(String, Vec<u8>)> = row.compared.iter().map(|(field, value, _)| (field.name.clone(), value.to_vec())).collect();
+                (values, self.exclusion_message(key, row))
+            };
+            self.asked_later(key, noted, written_by, changes, in_flight)
+        };
         if let Some(Holder { row: existing, in_flight, unseen }) = found {
+            if later(&row, changes, in_flight) {
+                return Ok(None);
+            }
             if in_flight {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -5173,6 +5186,7 @@ impl<S: StorageIO> Table<S> {
             && own
                 .meets(Self::unique_key_constraint(position), &mut row)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            && !later(&row, true, false)
         {
             return Ok(Some((self.exclusion_message(key, &row), false)));
         }
@@ -5220,6 +5234,22 @@ impl<S: StorageIO> Table<S> {
         changes: bool,
         in_flight: bool,
     ) -> bool {
+        let noted = || {
+            let values: Vec<(String, Vec<u8>)> = tuple.iter().map(|(field, value)| (field.name.clone(), value.to_vec())).collect();
+            (values, self.duplicate_key(&self.shown_key_name(key), tuple, Some(row_write)))
+        };
+        self.asked_later(key, noted, written_by, changes, in_flight)
+    }
+
+    /// [`Self::puts_off`] of the key and the message `noted` gives.
+    fn asked_later(
+        &self,
+        key: &crate::core::rql::unique_key::UniqueKey,
+        noted: impl FnOnce() -> (Vec<(String, Vec<u8>)>, String),
+        written_by: TxId,
+        changes: bool,
+        in_flight: bool,
+    ) -> bool {
         use crate::core::rql::deferred_constraints::{KeyValue, put_off};
         if !key.deferral.deferrable() {
             return false;
@@ -5229,28 +5259,31 @@ impl<S: StorageIO> Table<S> {
         let mut scope = self.cache_scope.split('\0');
         let Some(Ok(database)) = scope.next().map(str::parse::<u64>) else { return false };
         let Some(table) = scope.next() else { return false };
-        let value = || KeyValue {
-            table: table.to_string(),
-            name: key.name.clone(),
-            values: tuple.iter().map(|(field, value)| (field.name.clone(), value.to_vec())).collect(),
-            message: self.duplicate_key(&self.shown_key_name(key), tuple, Some(row_write)),
+        let value = || {
+            let (values, message) = noted();
+            KeyValue { table: table.to_string(), name: key.name.clone(), values, message }
         };
         put_off(database, manager.top_level(written_by), key.deferral, changes, in_flight, value, &key.name)
     }
 
-    /// Whether two rows that `tx` sees have the value `values` of the key
-    /// `name`. An error to be tried again where the second is of a
-    /// transaction that has not ended.
-    pub(crate) async fn key_held_twice(&self, name: &str, values: &[(String, Vec<u8>)], tx: TxId) -> Result<bool> {
+    /// What is said when two rows that `tx` sees have the value `values` of
+    /// the key `name`, or conflict where it is an exclusion constraint's:
+    /// `None` when they do not, nothing where it is what was noted. An error
+    /// to be tried again where the second is of a transaction that has not
+    /// ended.
+    pub(crate) async fn key_held_twice(&self, name: &str, values: &[(String, Vec<u8>)], tx: TxId) -> Result<Option<String>> {
         self.data()?;
         let found = self.schema.unique_keys.iter().enumerate().find(|(_, k)| !k.is_deleted && k.name.eq_ignore_ascii_case(name));
-        let Some((position, _)) = found else { return Ok(false) };
+        let Some((position, key)) = found else { return Ok(None) };
         let mut tuple: Vec<(&SchemaField, &[u8])> = Vec::with_capacity(values.len());
         for (column, value) in values {
             let Some(field) = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) else {
-                return Ok(false);
+                return Ok(None);
             };
             tuple.push((field, value.as_slice()));
+        }
+        if key.exclusion.is_some() {
+            return Box::pin(self.still_excluded(position, &tuple, tx)).await;
         }
         // As an insert of the value looks for it (`index_probe`).
         let stripe = Self::constraint_stripe(Self::unique_key_constraint(position), tuple.iter().copied());
@@ -5266,7 +5299,7 @@ impl<S: StorageIO> Table<S> {
                 held += 1;
             }
             if held > 1 {
-                return Ok(true);
+                return Ok(Some(String::new()));
             }
         }
         if held == 1 && waits {
@@ -5275,7 +5308,62 @@ impl<S: StorageIO> Table<S> {
                 format!("UNIQUE constraint {name} is being written by another transaction{}", Self::CONFLICT_RETRYABLE),
             ));
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// [`Self::key_held_twice`] of the exclusion constraint at `position`:
+    /// whether a row still has the key `values`, and another conflicts with it.
+    async fn still_excluded(&self, position: usize, values: &[(&SchemaField, &[u8])], tx: TxId) -> Result<Option<String>> {
+        use crate::core::rql::exclusion::Operator;
+        let key = &self.schema.unique_keys[position];
+        let operators = match &key.exclusion {
+            Some(exclusion) if exclusion.operators.len() == values.len() => &exclusion.operators,
+            _ => return Ok(None),
+        };
+        // (One whose predicate no longer compiles is not enforced.)
+        let Ok(condition) = key.condition(&self.schema.fields) else { return Ok(None) };
+        let equal: Vec<(&SchemaField, &[u8])> =
+            values.iter().zip(operators).filter(|(_, op)| **op == Operator::Equal).map(|(value, _)| *value).collect();
+        // As a writer of the key takes it (`excluded`).
+        let stripe = Self::constraint_stripe(Self::unique_key_constraint(position), equal.iter().copied());
+        let _write = self.unique_lock.lock(&[stripe]).await;
+        let visibility = self.visibility_for(tx);
+        // The rows with the key itself: `<>` and `-|-` do not find them.
+        let mut own = std::collections::HashSet::new();
+        let mut met = std::collections::HashSet::new();
+        let mut same = Excluding { compared: values.iter().map(|(f, v)| (*f, *v, Operator::Equal)).collect(), existing: Vec::new() };
+        while let Some(Holder { row, in_flight, .. }) =
+            self.find_row_with_tuple(&equal, None, Some(&met), &visibility, tx, condition, Some(&mut same)).await?
+        {
+            met.insert(row);
+            if !in_flight {
+                own.insert(row);
+            }
+        }
+        if own.is_empty() {
+            return Ok(None);
+        }
+        let compared = values.iter().zip(operators).map(|((f, v), op)| (*f, *v, *op)).collect();
+        let mut asked = Excluding { compared, existing: Vec::new() };
+        let mut waits = false;
+        met.clear();
+        while let Some(Holder { row, in_flight, .. }) =
+            self.find_row_with_tuple(&equal, None, Some(&met), &visibility, tx, condition, Some(&mut asked)).await?
+        {
+            met.insert(row);
+            if in_flight {
+                waits = true;
+            } else if own.len() > 1 || !own.contains(&row) {
+                return Ok(Some(self.exclusion_message(key, &asked)));
+            }
+        }
+        if waits {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("exclusion constraint {} is being written by another transaction{}", key.describe(), Self::CONFLICT_RETRYABLE),
+            ));
+        }
+        Ok(None)
     }
 
     /// Id of a live row whose whole tuple equals `tuple`, other than

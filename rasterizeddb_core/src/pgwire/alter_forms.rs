@@ -47,7 +47,7 @@ pub(super) async fn read(database: &Arc<Database>, state: &SessionState, stmt: &
     {
         let taken = Some(&refusal).filter(|(_, message)| message == NOT_ENFORCED).and_then(|_| unenforced::taken(text));
         return Some(match taken {
-            Some(taken) => without_unenforced(database, state, taken).await,
+            Some(taken) => without_unenforced(database, taken),
             None => Err(refusal),
         });
     }
@@ -144,12 +144,23 @@ async fn kept_step(database: &Arc<Database>, state: &mut SessionState, step: &St
             if let Some(refusal) = comments::refused(database, &target, tx).await {
                 return Ok(Err(owned(refusal)));
             }
+            // (A partition attached with it has a row of its own.)
+            for partition in unenforced::partitions_of(database, table, tx).await {
+                if let Err(e) = comments::note(database, of(&partition, name), None, tx).await {
+                    return Ok(Err(unread(e)));
+                }
+            }
             Ok(comments::note(database, target, None, tx).await.map_err(unread))
         }
         Step::Rename { table, from, to } => {
             let tx = state.current_tx();
             if let Some(refusal) = comments::refused(database, &of(table, from), tx).await {
                 return Ok(Err(owned(refusal)));
+            }
+            for partition in unenforced::partitions_of(database, table, tx).await {
+                if let Err(e) = comments::rename_constraint(database, &partition, from, to, tx).await {
+                    return Ok(Err(unread(e)));
+                }
             }
             Ok(comments::rename_constraint(database, table, from, to, tx).await.map_err(unread))
         }
@@ -179,6 +190,10 @@ async fn kept_step(database: &Arc<Database>, state: &mut SessionState, step: &St
             }
             let body = made.definition.strip_suffix(" NOT VALID").unwrap_or(&made.definition);
             let body = format!("{body}{}", unenforced::MARK);
+            // (Whoever drops a temporary table takes this out with it.)
+            if stored.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                crate::core::rql::own_temporaries::note_rows(database.id, &stored);
+            }
             Ok(comments::note(database, Target::Unenforced { table: stored, name }, Some(&body), state.current_tx()).await.map_err(unread))
         }
     }
@@ -201,12 +216,10 @@ fn already_there(name: &str, table: &str) -> Failure {
 
 /// A statement whose constraints marked `NOT ENFORCED` are `taken` out of it,
 /// as the statement and then each of those.
-async fn without_unenforced(database: &Arc<Database>, state: &SessionState, taken: unenforced::Taken) -> Result<Meant, Failure> {
+fn without_unenforced(database: &Arc<Database>, taken: unenforced::Taken) -> Result<Meant, Failure> {
     let creates = taken.statement.as_deref().is_some_and(|s| starts_with_keyword(s, "CREATE"));
     let tag = if creates { "CREATE TABLE" } else { "ALTER TABLE" };
-    if taken.table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) || state.temp_tables.iter().any(|t| t.real == taken.table) {
-        return Err(("0A000", NOT_ENFORCED.to_string()));
-    }
+
     // (Another mark that has no place.)
     if let Some(refusal) = taken.statement.as_deref().and_then(unmarkable) {
         return Err(refusal);
@@ -235,6 +248,8 @@ async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &st
     let (head, table, actions) = unenforced::actions(text)?;
     let table = database.schema_view(&table).map(|v| v.schema().name.clone())?;
     let kept = unenforced::of_table(database, &table, state.current_tx()).await;
+    let mut forms = Box::pin(crate::core::rql::index_forms::load(database, state.current_tx())).await;
+    forms.retain(|form| form.table == table && !form.included.is_empty());
     let mut steps = Vec::with_capacity(actions.len());
     let mut meant = false;
     for action in actions {
@@ -250,8 +265,14 @@ async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &st
         // (One the engine keeps of the same name is what is meant.)
         let dropped = named(if is(2, "IF") { 4 } else { 2 }).filter(|k| !names_of_constraints(database, &table).contains(&k.name));
         if is(0, "DROP") && on_constraint && let Some(k) = dropped {
+            if k.inherited {
+                return Some(Err(("42P16", format!("cannot drop inherited {}", of(&k.name)))));
+            }
             steps.push(forget(k));
         } else if is(0, "RENAME") && on_constraint && is(3, "TO") && let Some(k) = named(2) {
+            if k.inherited {
+                return Some(Err(("42P16", format!("cannot rename inherited constraint \"{}\"", shown_spaces(&k.name)))));
+            }
             let Some(to) = w.get(4).map(|w| name_of(w)) else { return Some(Err(near(None))) };
             if named(4).is_some() || names_of_constraints(database, &table).contains(&to) {
                 return Some(Err(already_there(&to, &table)));
@@ -313,8 +334,18 @@ async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &st
             at += if is(at, "IF") { 2 } else { 0 };
             let gone = w.get(at).filter(|_| is(0, "DROP") && !on_constraint).map(|c| name_of(c));
             let over: Vec<Step> = gone.iter().flat_map(|c| kept.iter().filter(move |k| k.reads(c))).map(forget).collect();
-            meant |= !over.is_empty();
+            // (And an index that carries it, which PostgreSQL drops whole.)
+            let carrying = gone.iter().flat_map(|c| forms.iter().filter(move |f| f.included.iter().any(|i| i.eq_ignore_ascii_case(c))));
+            let keys = constraints_of(database, &table).map(|(_, all)| all).unwrap_or_default();
+            let with_it: Vec<Step> = carrying
+                .map(|form| match keys.iter().any(|k| matches!(k.contype, "p" | "u" | "x") && k.name == form.name) {
+                    true => Step::Run(format!("{head} DROP CONSTRAINT {}", quote_ident(&form.name))),
+                    false => Step::Run(format!("DROP INDEX {}", quote_ident(&form.name))),
+                })
+                .collect();
+            meant |= !over.is_empty() || !with_it.is_empty();
             steps.extend(over);
+            steps.extend(with_it);
             steps.push(Step::Run(format!("{head} {action}")));
             continue;
         }

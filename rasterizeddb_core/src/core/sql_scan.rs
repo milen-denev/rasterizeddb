@@ -8689,9 +8689,14 @@ pub(crate) fn joined_name(name: String) -> String {
 /// with only its spaces stood in for (`Price_0x20_(EUR)`) too: no name holds
 /// a space, and hardly a text of SQL has none. A string is the user's own
 /// text and stays as it is, but for one that names a relation
-/// (`nextval('a_0x20_b_seq')`).
+/// (`nextval('a_0x20_b_seq')`). A call kept with the types of its function is
+/// shown as it was written (`overloads::uncoded`).
 pub(crate) fn shown_sql(text: &str) -> std::borrow::Cow<'_, str> {
-    shown_with(text, true, true)
+    use std::borrow::Cow;
+    match crate::core::rql::overloads::uncoded(text) {
+        Cow::Borrowed(text) => shown_with(text, true, true),
+        Cow::Owned(text) => Cow::Owned(shown_with(&text, true, true).into_owned()),
+    }
 }
 
 /// The capital the stand-in at `bytes[i..]` is for ([`capital_stand_in`]).

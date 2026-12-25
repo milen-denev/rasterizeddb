@@ -81,6 +81,7 @@ impl Database {
         database
             .kept_names
             .get_or_init(|| async {
+                Box::pin(crate::pgwire::drop_left_routines(database)).await;
                 let mut kept = HashSet::new();
                 let mut note = |name: &str| {
                     if as_written(name) {

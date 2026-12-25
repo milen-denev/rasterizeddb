@@ -436,13 +436,14 @@ async fn with_attributes(
     // A table's declaration has the call put in, and is not run under them.
     if routine.kind == RoutineKind::Function && routine.runs_under_settings() {
         let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-        let users = crate::core::rql::stored_calls::users_of(database, &routine.name, &|n| routine.takes(n), &going);
+        let beside = functions::load(database, Some(&routine.name), state.current_tx()).await.map_err(internal)?;
+        let users = crate::core::rql::stored_calls::users_of(database, &routine, &beside, &going);
         if let Some(user) = users.iter().find(|user| !matches!(user, User::Unused { .. })) {
             let user = user.told();
             return Err(("0A000", format!("cannot give function {} settings of its own (SET): {user} calls it", routine.name)));
         }
         if !users.is_empty() {
-            let gone = super::routine_users::drop_left(database, state, &routine, false).await;
+            let gone = super::routine_users::drop_left(database, state, &routine).await;
             gone.map_err(|e| internal(e.to_string()))?.map_err(|(code, message)| (code_of(&code, &message), message))?;
         }
     }
@@ -465,7 +466,7 @@ async fn alter_routine(
     let of = |r: &&functions::Routine| kind.is_none_or(|k| r.kind == k) && types.as_ref().is_none_or(|types| r.is_of(types));
     let mut found: Vec<functions::Routine> = named.iter().filter(of).cloned().collect();
     if found.len() > 1 {
-        return Err(("42725", format!("{noun} name \"{name}\" is not unique (name its argument types)")));
+        return Err(("42725", format!("{noun} name \"{name}\" is not unique")));
     }
     let Some(routine) = found.pop() else {
         return Err(("42883", format!("{noun} {name}({}) does not exist", types.unwrap_or_default().join(", "))));
@@ -510,7 +511,7 @@ async fn alter_routine(
     }
     // A view keeps its query as text, and so does a policy: the call in it
     // would no longer be found.
-    let calls = |sql: &str| functions::called_routines(database, sql).iter().any(|f| f == name);
+    let calls = |sql: &str| functions::called_routines(database, sql).iter().any(|f| crate::core::rql::overloads::own_name(f) == name);
     let views = crate::core::rql::views::load_every(database, tx).await.map_err(|e| internal(e.to_string()))?;
     if let Some(view) = views.iter().find(|v| calls(&v.definition)) {
         return Err(("0A000", format!("cannot rename function {name}: view {} calls it by name", view.name)));
@@ -525,17 +526,23 @@ async fn alter_routine(
     // And a table its declarations (`stored_calls`): those that call this
     // one of the functions of the name.
     let others = named.iter().filter(|r| r.kind == routine.kind).count() > 1;
-    let called = |args: usize| !others || routine.takes(args);
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    let users = crate::core::rql::stored_calls::users_of(database, name, &called, &going);
+    let users = crate::core::rql::stored_calls::users_of(database, &routine, &named, &going);
     if let Some(user) = users.iter().find(|user| !matches!(user, User::Unused { .. })) {
         return Err(("0A000", format!("cannot rename function {name}: {} calls it by name", user.told())));
     }
     // What a dropped index left goes, or an index over a later function of
     // the old name would be made of this one's values.
     if !users.is_empty() && routine.kind == RoutineKind::Function {
-        let gone = super::routine_users::drop_left(database, state, &routine, !others).await;
+        let gone = super::routine_users::drop_left(database, state, &routine).await;
         gone.map_err(|e| internal(e.to_string()))?.map_err(|(code, message)| (code_of(&code, &message), message))?;
+    }
+    if let Some(user) = super::routine_statements::declared_with_fewer(database, state, &routine, &there) {
+        return Err(("0A000", format!("cannot rename function {name} to {to}: it would take the arguments {user} gives the {to} there is")));
+    }
+    if !there.is_empty() {
+        let pinned = Box::pin(super::routine_users::pin(database, &to, tx)).await;
+        pinned.map_err(|(code, message)| (code_of(&code, &message), message))?;
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
     let mut renamed = functions::Routine { name: to.clone(), ..routine.clone() };

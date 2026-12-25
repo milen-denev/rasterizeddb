@@ -765,9 +765,10 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
+        let definition = crate::core::rql::overloads::uncoded(&def.definition);
         let typed = match enums.is_empty() {
-            true => std::borrow::Cow::Borrowed(def.definition.as_str()),
-            false => std::borrow::Cow::Owned(crate::core::rql::user_types::qualify_types(&def.definition, enums)),
+            true => definition,
+            false => std::borrow::Cow::Owned(crate::core::rql::user_types::qualify_types(&definition, enums)),
         };
         view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&typed, &names), &functions), deps));
     }
@@ -2122,16 +2123,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::DefaultAcls => {
-            for (oid, role, kind, items) in dm.model.default_acl_rows() {
+            for (oid, role, schema, kind, items) in dm.model.default_acl_rows() {
                 let owner = dm.model.role_name(role).unwrap_or_else(|| catalog_model::user_by_id(role));
                 rows.push(vec![
                     ("oid", s(oid)),
                     ("tableoid", s(PG_DEFAULT_ACL)),
                     ("defaclrole", s(role)),
-                    ("defaclnamespace", s(0)),
+                    ("defaclnamespace", s(schema)),
                     ("defaclobjtype", s(kind)),
                     ("defaclacl", acl_text(items, &dm.role_text(role))),
-                    ("acldefault", default_acl_text(if kind == "S" { "s" } else { kind }, &owner)),
+                    ("acldefault", if schema == 0 { default_acl_text(if kind == "S" { "s" } else { kind }, &owner) } else { s("{}") }),
                 ]);
             }
         }

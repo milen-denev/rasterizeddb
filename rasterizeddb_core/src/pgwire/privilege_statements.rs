@@ -106,9 +106,11 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
                     let (noun, types) = (if kind == "routine" { "function" } else { kind }, types.map(|types| format!("({})", types.join(", "))));
                     return Err(("42883", format!("{noun} {name}{} does not exist", types.unwrap_or_default())));
                 };
+                if types.is_none() && matching.len() > 1 {
+                    return Err(("42725", format!("{kind} name \"{name}\" is not unique")));
+                }
                 let noun = first.kind.noun();
-                // One of several has rights of its own from here on; all of
-                // them those given to the name.
+                // One of several has rights of its own from here on.
                 let apart = match types.is_some() {
                     true => routine_rights::apart(database, noun, &name, None, tx).await,
                     false => routine_rights::are_apart(database, noun, &name, tx).await,
@@ -376,6 +378,23 @@ fn grantor_of(rows: &[AclRow], me: &str, admin: bool, key: &str) -> String {
     }
 }
 
+/// Whether `me`, who does not administer, may call each of the functions
+/// `objects` and may grant none: PostgreSQL warns it then, and refuses only
+/// who has no right at all.
+fn may_only_call(rows: &[AclRow], me: &str, objects: &[(String, String)]) -> bool {
+    let only = |key: &str| !privileges::may_grant(rows, me, key, "EXECUTE") && privileges::may_execute(rows, me, key);
+    !objects.is_empty() && objects.iter().all(|(key, _)| only(key))
+}
+
+/// Warns that nothing was done for `objects`, once for each name.
+fn warn_of_none(code: &'static str, what: &str, objects: &[(String, String)]) {
+    let mut names: Vec<&str> = objects.iter().map(|(_, shown)| shown.as_str()).collect();
+    names.dedup();
+    for shown in names {
+        crate::core::notice::push("WARNING", code, format!("{what} for \"{shown}\""));
+    }
+}
+
 /// `CREATE/ALTER/DROP POLICY` and `ALTER TABLE … ROW LEVEL SECURITY`
 /// (R3): the table's owner's, or a superuser's.
 pub(super) async fn handle_policy_statement<S>(
@@ -543,9 +562,11 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
-                    for (_, shown) in &tables {
-                        crate::core::notice::push("WARNING", "01007", format!("no privileges were granted for \"{shown}\""));
-                    }
+                    warn_of_none("01007", "no privileges were granted", &tables);
+                    return Ok("GRANT");
+                }
+                if label == "function" && !admin && may_only_call(&rows, &me, &tables) {
+                    warn_of_none("01007", "no privileges were granted", &tables);
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -625,9 +646,11 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
-                    for (_, shown) in &tables {
-                        crate::core::notice::push("WARNING", "01006", format!("no privileges could be revoked for \"{shown}\""));
-                    }
+                    warn_of_none("01006", "no privileges could be revoked", &tables);
+                    return Ok("REVOKE");
+                }
+                if label == "function" && !admin && may_only_call(&rows, &me, &tables) {
+                    warn_of_none("01006", "no privileges could be revoked", &tables);
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -787,7 +810,7 @@ where
                 }
                 Ok("REVOKE ROLE")
             }
-            PrivilegeStatement::DefaultPrivileges { for_role, grant, privileges: privs, grantees, kind, grant_option } => {
+            PrivilegeStatement::DefaultPrivileges { for_role, in_schema, grant, privileges: privs, grantees, kind, grant_option } => {
                 let role = for_role.unwrap_or_else(|| me.clone());
                 if !admin && role != me {
                     return Err(fail("42501", "permission denied to change default privileges".to_string()));
@@ -795,15 +818,16 @@ where
                 if kind == privileges::DefaultKind::Other {
                     return Ok("ALTER DEFAULT PRIVILEGES");
                 }
-                let relation = kind.relation(&role);
+                let relation = if in_schema { kind.relation_in_schema(&role) } else { kind.relation(&role) };
                 for grantee in grantees.iter().chain(std::iter::once(&role)) {
                     must_be_role(database, &rows, &me, grantee, tx).await?;
                 }
                 for grantee in &grantees {
                     for p in &privs {
                         // PUBLIC's EXECUTE: the default is to have it, so
-                        // a REVOKE is a marker the creation copies.
-                        if p == "EXECUTE" && grantee == "public" {
+                        // a REVOKE is a marker the creation copies. (One in a
+                        // schema takes back what was granted there.)
+                        if p == "EXECUTE" && grantee == "public" && !in_schema {
                             if grant_option {
                                 if grant {
                                     return Err(fail("0LP01", "grant options can only be granted to roles".to_string()));
@@ -1269,7 +1293,17 @@ fn makes_temp_view(words: &[String]) -> bool {
         .is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
 }
 
-/// Whether `stmt` creates a temporary table, view or sequence.
+/// Whether `words`, as [`makes_temp_view`] has them, make a routine in
+/// `pg_temp`, which has the name the engine gave it by now.
+fn makes_temp_routine(words: &[String]) -> bool {
+    let name = match words {
+        [kind, name, ..] if matches!(kind.as_str(), "FUNCTION" | "PROCEDURE") => name.strip_prefix('"'),
+        _ => None,
+    };
+    name.is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
+}
+
+/// Whether `stmt` creates a temporary table, view, sequence or routine.
 fn creates_temp_object(stmt: &str) -> bool {
     let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
     if words.first().map(String::as_str) != Some("CREATE") {
@@ -1282,7 +1316,7 @@ fn creates_temp_object(stmt: &str) -> bool {
     if matches!(rest.first().map(String::as_str), Some("GLOBAL" | "LOCAL")) {
         rest = &rest[1..];
     }
-    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest)
+    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) || makes_temp_routine(rest)
 }
 
 /// Whether `stmt` creates an object of the schema: a table (not a temporary
@@ -1298,7 +1332,7 @@ fn creates_schema_object(stmt: &str) -> bool {
     if rest.first().map(String::as_str) == Some("OR") {
         rest = rest.get(2..).unwrap_or(&[]);
     }
-    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) {
+    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) || makes_temp_routine(rest) {
         return false;
     }
     while matches!(rest.first().map(String::as_str), Some("UNLOGGED" | "GLOBAL" | "LOCAL" | "RECURSIVE" | "MATERIALIZED" | "LEDGER" | "FOREIGN")) {
@@ -1631,14 +1665,14 @@ fn expression_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, table
     functions_of_expressions(database, table, privilege, rest)
         .into_iter()
         .find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}")))
-        .map(|name| ("42501", format!("permission denied for function {name}")))
+        .map(|name| ("42501", format!("permission denied for function {}", crate::core::rql::overloads::shown(&name))))
 }
 
 /// The `CREATE FUNCTION` functions of [`expression_refusal`]. An `UPDATE`
 /// computes a generated column or an index's key when it assigns a column of
 /// it; each `CHECK` is tested by any write.
 fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &str, rest: &str) -> Vec<String> {
-    use crate::core::rql::functions;
+    use crate::core::rql::{functions, stored_calls};
     if !functions::has_functions(database) || privilege == "UPDATE" && finds_no_row(rest) {
         return Vec::new();
     }
@@ -1646,11 +1680,14 @@ fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &s
     let schema = view.schema();
     let checks = schema.checks.iter().filter(|c| !c.is_deleted).filter_map(|c| c.written.as_deref());
     let computed: Vec<&str> = schema.generated.iter().filter(|g| !g.is_deleted).filter_map(|g| g.written.as_deref()).collect();
-    let mut out: Vec<String> = checks.flat_map(|text| functions::called_routines(database, text)).collect();
+    // (Each with the types of the function a call of it means, where several
+    // have the name.)
+    let called = |text: &str| functions::called_routines(database, &stored_calls::as_meant(database.id, text));
+    let mut out: Vec<String> = checks.flat_map(called).collect();
     if !computed.is_empty() {
         let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
         let changed = computed.into_iter().filter(|text| assigned.as_ref().is_none_or(|assigned| names_one_of(text, assigned)));
-        out.extend(changed.flat_map(|text| functions::called_routines(database, text)));
+        out.extend(changed.flat_map(called));
     }
     out
 }
@@ -1671,7 +1708,7 @@ async fn computed_index_refusal(
     privilege: &str,
     rest: &str,
 ) -> Option<(&'static str, String)> {
-    use crate::core::rql::{declared_indexes, functions};
+    use crate::core::rql::{declared_indexes, functions, overloads, stored_calls};
     if !functions::has_functions(database) || !database.has_table(declared_indexes::DECL_TABLE) || privilege == "UPDATE" && finds_no_row(rest) {
         return None;
     }
@@ -1692,8 +1729,8 @@ async fn computed_index_refusal(
         if assigned.as_ref().is_some_and(|assigned| !names_one_of(&text, assigned)) {
             continue;
         }
-        if let Some(name) = functions::called_routines(database, &text).into_iter().find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}"))) {
-            return Some(("42501", format!("permission denied for function {name}")));
+        if let Some(name) = functions::called_routines(database, &stored_calls::as_meant(database.id, &text)).into_iter().find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}"))) {
+            return Some(("42501", format!("permission denied for function {}", overloads::shown(&name))));
         }
     }
     None
@@ -2484,8 +2521,8 @@ pub(super) async fn own_new(database: &Arc<Database>, state: &SessionState, kind
     // A function or procedure takes its creator's default privileges for
     // functions (R2), PUBLIC's EXECUTE marker among them.
     if kind == "function" || kind == "procedure" {
-        let defaults = privileges::DefaultKind::Functions.relation(me);
-        for d in privileges::load_shared(database, tx).await?.iter().filter(|r| r.relation == defaults) {
+        let rows = privileges::load_shared(database, tx).await?;
+        for d in privileges::DefaultKind::Functions.given_by(me, &rows) {
             let row = AclRow { relation: relation.clone(), grantor: me.clone(), ..d.clone() };
             privileges::put(database, &row, tx).await?;
         }
@@ -3002,15 +3039,12 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
         .await
         .is_ok_and(|s| !s.is_empty());
     let kind = if is_sequence { privileges::DefaultKind::Sequences } else { privileges::DefaultKind::Tables };
-    let relation = kind.relation(&me);
-    let defaults: Vec<AclRow> = privileges::load(database, tx)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.relation == relation)
-        .collect();
+    let rows = privileges::load(database, tx).await.unwrap_or_default();
+    // (An option given by one of the two is not taken by the other.)
+    let mut defaults = kind.given_by(&me, &rows);
+    defaults.sort_by_key(|d| d.grantable);
     for d in defaults {
-        let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: d.grantable };
+        let row = AclRow { relation: name.to_string(), grantor: me.clone(), ..d.clone() };
         let _ = privileges::put(database, &row, tx).await;
     }
 }

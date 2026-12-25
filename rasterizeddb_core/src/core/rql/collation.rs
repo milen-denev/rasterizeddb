@@ -1432,8 +1432,11 @@ pub fn constraint_on_keys(
         // Without a name it stays so, with what its name is derived from.
         let name = if read.named { format!("CONSTRAINT {} ", ident(&read.key.name)) } else { String::new() };
         let included = if read.included.is_empty() { String::new() } else { format!(" INCLUDE ({})", render(&read.included)) };
-        return Ok(crate::core::rql::exclusion::definition(&read.key, shown)
-            .map(|clause| format!("{tolerance}{name}{clause}{included}")));
+        // (When it is checked is said last.)
+        let mut key = read.key;
+        let when = std::mem::take(&mut key.deferral).sql();
+        return Ok(crate::core::rql::exclusion::definition(&key, shown)
+            .map(|clause| format!("{tolerance}{name}{clause}{included}{when}")));
     }
     if let Some(fk) = find("FOREIGN", 0) {
         let Some(child_span) = list_after(fk) else { return Ok(None) };

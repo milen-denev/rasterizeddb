@@ -857,9 +857,9 @@ PostgreSQL.
   same values under the `=` columns, found by an index over those. A constraint with
   no `=` compares it with every row of the table, one writer at a time: give a large
   table one with `=`.
-- `DEFERRABLE` and `INITIALLY DEFERRED` are accepted, and the constraint is checked
-  at once. `INCLUDE (…)`, `WITH (…)` and `USING INDEX TABLESPACE` are accepted and
-  not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
+- One that is `DEFERRABLE` is checked as the statement ends, or at `COMMIT` where it
+  is deferred ([`DEFERRABLE` keys](#deferrable-keys)). `INCLUDE (…)`, `WITH (…)` and
+  `USING INDEX TABLESPACE` are accepted and not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
   (`0A000`), as in PostgreSQL.
 - An expression (`lower(name) WITH =`) is kept in a hidden stored column, as a unique
   index's is ([indexes.md](indexes.md)). `DROP CONSTRAINT` leaves that column, which
@@ -946,8 +946,9 @@ tablespace, a column or an option that is not there is PostgreSQL's error.
 `FOREIGN KEY` that is `NOT ENFORCED` (PostgreSQL 18) is declared, listed and
 dumped, and asked of no row; `ALTER CONSTRAINT … ENFORCED` makes a foreign key
 one that is, after a check of the rows there are. PostgreSQL has no other
-constraint of the kind, and its refusals are given for those. On a temporary
-table it is refused (0A000), and `LIKE … INCLUDING CONSTRAINTS` does not copy it.
+constraint of the kind, and its refusals are given for those. A partition has
+those of its parent, a temporary table takes them, and `LIKE … INCLUDING
+CONSTRAINTS` copies a check.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
@@ -1095,7 +1096,7 @@ the second goes on when the first ends, with 23505 if it committed.
 
 ## `DEFERRABLE` keys
 
-`UNIQUE` and `PRIMARY KEY` constraints may be `DEFERRABLE [INITIALLY
+`UNIQUE`, `PRIMARY KEY` and `EXCLUDE` constraints may be `DEFERRABLE [INITIALLY
 DEFERRED]`, and `SET CONSTRAINTS` moves them as it does a foreign key. Such a
 key is checked as the statement ends (`UPDATE t SET id = id + 1` works, and so
 does a `MERGE` that swaps two values), or at `COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
@@ -2604,8 +2605,9 @@ source) all run now and are no longer gaps. What is still missing:
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with every item but `PG_CONTEXT`
-  (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
+  DIAGNOSTICS` with every item (`PG_CONTEXT` leaves out a function run as one
+  expression;
+  `PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
   sends neither with the error; `PG_EXCEPTION_CONTEXT` ends at the function
   that asks), an error's CONTEXT with its function, line and statement (not of a
   function run as one expression, nor the expression's own text),
@@ -2791,10 +2793,20 @@ Refused by name rather than run in part:
 - **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
   OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
   too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The
-  owner and the grants of a function are kept by its name, for all its
-  overloads. A function that a view or a policy calls is not renamed (0A000):
-  they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
-  there is one schema.
+  owner and the grants are those of the one function of several that the
+  statement names by its types; without them a name that several have is
+  refused (42725), in `GRANT`, `REVOKE` and `COMMENT` too. A function that a
+  view or a policy calls is not renamed (0A000): they keep their query as
+  text. `ALTER SCHEMA … RENAME TO` is refused, as there is one schema.
+- **Functions in what is kept**: a `DEFAULT`, a `CHECK`, a generated column,
+  a unique index on an expression, a view and a policy go on calling the
+  function that their call meant when it was written, whatever others of the
+  name are made later, and `DROP FUNCTION` knows which one that is. Refused
+  (0A000): a second function that takes just the arguments a kept call gives
+  the first one, whose other parameters have defaults.
+  A server older than 1.2.10 does not open a data directory in which such a
+  call was told by the types of its arguments, and a Raft group takes one
+  once every member runs 1.2.10.
 - **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
   and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
   1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:

@@ -5785,6 +5785,17 @@ impl Database {
         self.require_on_disk(incompat::EXCLUSION_V1)
     }
 
+    /// [`Self::may_have_equal_nulls`], of `text`, which is to be kept and may
+    /// name a function by its signature (`rql::overloads`).
+    pub(crate) fn may_keep_calls(&self, text: &str) -> Result<(), String> {
+        if crate::core::rql::overloads::uncoded(text) == text {
+            return Ok(());
+        }
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_name_a_function(&crate::core::rql::overloads::uncoded(text))?;
+        self.require_on_disk(incompat::NAMED_CALLS_V1).map_err(|e| e.to_string())
+    }
+
     /// Before `table` is given a DEFERRABLE key: refused where its check
     /// cannot be put off.
     pub(crate) fn may_defer_keys(&self, table: &str, special: crate::core::row::schema::SpecialTable, partitioned: bool) -> io::Result<()> {
@@ -9811,7 +9822,8 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     }
     // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
     // (`rql::create_like`): the table as written out, then its indexes.
-    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+    let beside = Box::pin(crate::core::rql::create_like::beside(&database, stmt, None)).await;
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string(), &beside) {
         Some(Err((_, message))) => return error_response(&message),
         Some(Ok((text, after))) => {
             let reply = Box::pin(run_native_query_body(&text, database.clone())).await;

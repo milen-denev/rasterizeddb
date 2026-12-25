@@ -167,7 +167,8 @@ impl UserTypes {
     /// A domain's default, as [`Self::constant_shown`] prints one.
     pub(crate) fn domain_default(&self, d: &Domain) -> Option<String> {
         let written = d.default.as_ref()?;
-        Some(self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone()))
+        let shown = self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone());
+        Some(crate::core::rql::pg_spelling::default_of(&shown, self.base_of(d).0).unwrap_or(shown))
     }
 
     /// The default `written` of a column of the type `oid` as PostgreSQL's
@@ -356,6 +357,7 @@ pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Colu
             c.default = Some(shown);
         }
     }
+    crate::core::rql::pg_spelling::print_defaults(&mut columns);
     columns
 }
 
@@ -565,6 +567,8 @@ fn settle(columns: &mut [Column], origins: Option<&[Option<ColumnOrigin>]>, type
 pub(crate) struct ProcRow {
     pub oid: i64,
     pub name: String,
+    /// The session's own, in `pg_temp`.
+    pub temporary: bool,
     /// The key its privileges are kept under (`@function:f`).
     pub key: String,
     pub owner: i64,
@@ -644,6 +648,15 @@ fn shown_default(written: &str, ty: &str) -> String {
 }
 
 impl ProcRow {
+    /// The schema it is in.
+    pub(crate) fn schema(&self) -> (i64, &'static str) {
+        use crate::core::rql::own_temporaries;
+        match self.temporary {
+            true => (own_temporaries::SCHEMA_OID, own_temporaries::SCHEMA),
+            false => (super::NS_PUBLIC, "public"),
+        }
+    }
+
     /// The types of the parameters a call gives a value: not the `OUT` ones.
     pub(crate) fn given_oids(&self) -> Vec<i64> {
         let given = |n: usize| self.arg_modes.as_bytes().get(n) != Some(&b'o');
@@ -663,7 +676,7 @@ impl ProcRow {
     /// `pg_get_functiondef`: the statement that makes the routine again.
     pub(crate) fn definition(&self) -> String {
         let (word, tag) = if self.kind == "p" { ("PROCEDURE", "$procedure") } else { ("FUNCTION", "$function") };
-        let mut out = format!("CREATE OR REPLACE {word} public.{}({})\n", quote_ident(&self.name), self.arguments);
+        let mut out = format!("CREATE OR REPLACE {word} {}.{}({})\n", self.schema().1, quote_ident(&self.name), self.arguments);
         if self.kind != "p" {
             out.push_str(&format!(" RETURNS {}\n", self.result));
         }
@@ -767,11 +780,12 @@ pub(super) async fn procs(
     acl: &[AclRow],
     roles: &[RoleRow],
 ) -> Vec<ProcRow> {
+    let session = crate::core::rql::own_temporaries::session();
     let routines = Box::pin(crate::core::rql::functions::load(database, None, tx)).await.unwrap_or_default();
     routines
         .into_iter()
-        // (A session's own in `pg_temp`: a dump has none.)
-        .filter(|r| crate::core::rql::temp_views::shown_name(&r.name).is_none())
+        // (Another session's own in `pg_temp` is listed to nobody.)
+        .filter(|r| crate::core::rql::temp_views::session_of(&r.name).is_none_or(|of| session == Some(of)))
         .map(|r| {
             let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
             // Every parameter, as declared: mode, name, type.
@@ -848,7 +862,8 @@ pub(super) async fn procs(
                 acl: routine_acl(acl, &key),
                 definer: privileges::is_definer(acl, &key),
                 key,
-                name: r.name.clone(),
+                name: crate::core::rql::temp_views::shown_name(&r.name).unwrap_or(&r.name).to_string(),
+                temporary: crate::core::rql::temp_views::session_of(&r.name).is_some(),
                 kind: if procedure { "p" } else { "f" },
                 result,
                 result_oid: match table_columns.as_slice() {

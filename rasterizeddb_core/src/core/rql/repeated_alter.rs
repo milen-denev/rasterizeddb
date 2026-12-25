@@ -491,12 +491,14 @@ pub(super) fn one_for_all(database: &Database, table: &str, declared: &ColumnDef
 /// Refuses `ALTER COLUMN column TYPE … USING using` on a table with rows that
 /// other nodes change again, when each would compute other values.
 pub(super) async fn same_everywhere(database: &Arc<Database>, table: &str, column: &str, using: &str, tx: TxId) -> Result<(), String> {
+    use crate::core::rql::stored_calls::Columns;
     if !repeats(database, table, tx) {
         return Ok(());
     }
+    let columns = database.schema_view(table).map_or_else(Columns::none, |view| Columns::of_a_table(view.schema()));
     // With the functions it calls put in: a STABLE one may read the clock.
     let (mut whole, mut written) = (using.to_string(), None);
-    let _ = Box::pin(crate::core::rql::stored_calls::declare(database, &mut whole, &mut written, tx)).await;
+    let _ = Box::pin(crate::core::rql::stored_calls::declare(database, &mut whole, &mut written, &columns, tx)).await;
     // (One in JavaScript is not read, and is taken at its word: a STABLE one
     // may ask for the time.)
     let unread = whole.contains(crate::core::js::CALL_FUNCTION);
