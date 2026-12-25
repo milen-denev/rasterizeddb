@@ -49,6 +49,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+mod nullable_locks;
 pub(crate) mod view_catalogue;
 mod view_writes;
 mod byte_collations;
@@ -15942,6 +15943,9 @@ where
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
     let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    if let Some((code, message)) = view_locks::named(database, stmt) {
+        return fail_statement(state, stream, &code, &message).await;
+    }
     // A row lock inside an `EXISTS` read as an aggregate
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
     let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
@@ -15952,9 +15956,6 @@ where
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
     // Over a view or a derived table that is done below (`view_locks`).
-    if let Some((code, message)) = view_locks::named(stmt) {
-        return fail_statement(state, stream, &code, &message).await;
-    }
     let one_lock = crate::core::sql_scan::one_locking_clause(stmt);
     let stmt = one_lock.as_deref().unwrap_or(stmt);
     let no_rows = view_locks::without_rows(stmt);

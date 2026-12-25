@@ -397,3 +397,93 @@ async fn object_identifiers_that_are_computed_are_shown_by_name() {
     .await;
     all_refused(&db, &mut s, &[("SELECT ('nosuch' || id)::regclass FROM rr1", "42P01", "relation \"nosuch1\" does not exist")]).await;
 }
+
+/// Where a locking clause is refused over an outer join, as PostgreSQL 18
+/// does: a condition no row of NULLs passes makes the join an inner one.
+#[tokio::test]
+async fn an_outer_joins_nullable_side_is_locked_where_its_rows_are_there() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TABLE rt (id int PRIMARY KEY, v int, g int)",
+        "CREATE TABLE ru (rid int PRIMARY KEY, id int, w int, g int)",
+        "INSERT INTO rt VALUES (1, 7, 1), (2, 8, 2), (3, 7, 2)",
+        "INSERT INTO ru VALUES (1, 1, 5, 2), (2, 2, 6, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "select rt.id from rt left join ru on rt.id=ru.id for update of rt",
+        "select rt.id from rt left join ru on rt.id=ru.id where w = 5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w = 5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.rid=1 or ru.rid=2 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where abs(ru.w)=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.id is null) = false for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where not (rt.v=7 or ru.id is null) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where not (ru.id is null) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.id is not null for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.id notnull for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w + 1 > 2 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w between 5 and 5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w in (5,6) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w not in (5) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w = any(array[5]) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5) is true for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5) is not unknown for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where rt.v = ru.w + 2 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w::text like '5%' for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w in (select 5) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where exists (select 1 where ru.w=5) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w, ru.g) = (5,2) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w, rt.g) is not null for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 and rt.v=7 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5 and rt.v=7) or ru.w=6 for update",
+        "select rt.id from ru full join rt on rt.id=ru.id where rt.v=7 for update of rt",
+        "select rt.id from ru full join rt on rt.id=ru.id where rt.v=7 and ru.w=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id join ru r2 on r2.id=ru.id for update",
+        "select rt.id from rt left join ru on rt.id=ru.id left join ru r2 on r2.id=ru.id where r2.w=5 for update",
+        "select rt.id from rt left join ru using (id) where rid=1 for update",
+        "select rt.id from rt left join (select * from ru) u on rt.id=u.id where u.w=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 for share of ru nowait",
+        "select rt.id from rt left join ru on rt.id=ru.id where not ru.w=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=ru.g for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 or ru.g=1 for update",
+    ] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let refused = [
+        "select rt.id from rt left join ru on rt.id=ru.id for update",
+        "select rt.id from rt left join ru on rt.id=ru.id for update of ru",
+        "select rt.id from rt left join ru on rt.id=ru.id where v = 7 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.rid=1 or ru.rid is null for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where coalesce(ru.w,1)=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.id is null) is false for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where not (rt.v=7 and ru.id is null) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where case when ru.w=5 then true else false end for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w is distinct from 5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w is not distinct from 5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5) is not true for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5) is not false for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5) is unknown for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where nullif(ru.w,1)=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where greatest(ru.w,1)=5 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where concat(ru.w,'')='5' for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where (ru.w=5 and rt.v=7) or rt.v=8 for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 and false for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where false for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where null for update",
+        "select rt.id from ru right join rt on rt.id=ru.id for update",
+        "select rt.id from ru full join rt on rt.id=ru.id for update",
+        "select rt.id from ru full join rt on rt.id=ru.id where rt.v=7 for update",
+        "select rt.id from ru full join rt on rt.id=ru.id where rt.v=7 for update of ru",
+        "select rt.id from rt left join ru using (id) where id=1 for update",
+        "select rt.id from rt natural left join ru for update",
+        "select rt.id from rt left join (select * from ru) u on rt.id=u.id for update",
+        "select id from rt where exists (select 1 from rt a left join ru on a.id=ru.id for update)",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru is not null for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru is null for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where coalesce(ru.w=5,false) for update",
+        "select rt.id from rt left join ru on rt.id=ru.id where ru.w=5 or rt.v=7 for update",
+    ];
+    let refused = refused.map(|sql| (sql, "0A000", "FOR UPDATE cannot be applied to the nullable side of an outer join"));
+    all_refused(&db, &mut s, &refused).await;
+}

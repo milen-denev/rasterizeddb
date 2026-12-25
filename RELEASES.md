@@ -169,6 +169,8 @@ This release keeps the databases of different customers on one server further ap
 - A text column cast to `regtype` gives the type's own name: `'int4'` is `integer`.
 - A `regclass` made of a text the query computes (`('a' || n)::regclass`) is shown as the relation's name, where it was its number, and one that names no relation is refused (42P01).
 - A PL/pgSQL function that returns `regclass`, `regtype` or one of their kin, or rows of them, can be called; it was refused with "cast to 'regclass' is not supported yet".
+- `FOR UPDATE` and its kin over an outer join are refused exactly where PostgreSQL refuses them. A condition a row of NULLs passes (`WHERE a.v = 7`, `b.id = 1 OR b.id IS NULL`, `coalesce(b.w, 1) = 5`) let the clause through, and one written another way (`NOT (a.v = 7 OR b.id IS NULL)`) was refused.
+- `SELECT … FROM a JOIN b USING (id) … FOR UPDATE` and one over a `NATURAL` join lock their rows; they were refused as a syntax error.
 
 ### Functions a table calls
 

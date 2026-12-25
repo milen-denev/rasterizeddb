@@ -544,51 +544,10 @@ fn without_queries(list: &str) -> String {
     out
 }
 
-/// Whether PostgreSQL may read the outer join that leaves `label` without a
-/// row as an inner one, whose rows it locks: a condition of the query names it
-/// and is not one a NULL passes. Told from the words, and in doubt it may: a
-/// row that is not there is not locked.
-fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> bool {
-    // Words of a condition that are no column's name.
-    const OF_A_CONDITION: [&str; 13] =
-        ["IS", "NULL", "ISNULL", "NOTNULL", "TRUE", "FALSE", "IN", "LIKE", "ILIKE", "BETWEEN", "ANY", "ALL", "SOME"];
-    let word = |i: usize| match toks.get(i) {
-        Some(Tok::Word { text, quoted }) => Some(lock_set::column_key(text, *quoted)),
-        _ => None,
-    };
-    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
-    // `NOT c IS NULL`, `NOT (… c IS NULL …)`: no NULL passes it.
-    let negated = |at: usize| {
-        let mut depth = 0usize;
-        (conditions.start..at).rev().any(|i| {
-            match toks[i] {
-                Tok::Punct(')') => depth += 1,
-                Tok::Punct('(') if depth > 0 => depth -= 1,
-                Tok::Punct('(') => return i > conditions.start && is(i - 1, "NOT"),
-                _ => return i + 1 == at && is(i, "NOT"),
-            }
-            false
-        })
-    };
-    conditions.clone().any(|i| {
-        let Some(name) = word(i) else { return false };
-        if lock_set::reserved(&toks[i]) || OF_A_CONDITION.iter().any(|w| is(i, w)) || toks.get(i + 1) == Some(&Tok::Punct('(')) {
-            return false;
-        }
-        let qualified = toks.get(i + 1) == Some(&Tok::Punct('.'));
-        // The column of another item, or the end of a name read already.
-        if qualified && name != label || i > conditions.start && toks[i - 1] == Tok::Punct('.') {
-            return false;
-        }
-        let after = if qualified { i + 3 } else { i + 1 };
-        !(is(after, "IS") && is(after + 1, "NULL") || is(after, "ISNULL")) || negated(i)
-    })
-}
-
 /// PostgreSQL's refusal of a locking clause, anywhere in `stmt`, whose `OF`
 /// names what its query's `FROM` does not have, or that is over what has no
 /// rows to lock. The names were not looked at: every row was locked, or none.
-pub(super) fn named(stmt: &str) -> Option<Failure> {
+pub(super) fn named(database: &Database, stmt: &str) -> Option<Failure> {
     if !may_lock(stmt) || !crate::core::sql_scan::names_a_locking_clause(stmt) {
         return None;
     }
@@ -637,27 +596,33 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
             let end = lock_set::find_at_depth(&toks, from + 1..at, |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(at);
             let wanted = of.as_ref().map(|(names, _)| names);
             let found = items_of(&toks, &spans, from + 1..end, true).unwrap_or_default();
-            let locked = |item: &&Item| {
+            let mut locked = |item: &&Item| {
                 item.nullable && item.source != Source::Function && wanted.is_none_or(|names| names.contains(&item.label)) && {
                     let ctes = ctes.get_or_insert_with(|| lock_set::cte_items(&toks));
                     !matches!(&item.source, Source::Relation(name) if lock_set::cte_at(ctes, name, from).is_some())
                 }
             };
-            if let Some(item) = found.iter().find(locked) {
+            if found.iter().any(|item| locked(&item)) {
                 let rest = lock_set::find_at_depth(&toks, end..at, |i| ["ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|w| is(i, w))).unwrap_or(at);
-                // (The `ON` of a join after it may leave it no empty row too.)
-                let past = spans.partition_point(|s| s.start < item.span.end);
-                // (That of its own join, where it stands on the left, may not.)
-                let next = |from: usize| lock_set::find_at_depth(&toks, from..end, |i| is(i, "JOIN")).unwrap_or(end);
-                let empties = |join: usize| {
-                    let kind = if is(join - 1, "OUTER") { join - 2 } else { join - 1 };
-                    join < end && (is(kind, "RIGHT") || is(kind, "FULL"))
+                let condition = if is(end, "WHERE") && end < rest { end + 1..rest } else { rest..rest };
+                let ctes = lock_set::cte_items(&toks);
+                let columns = |item: &Item| match &item.source {
+                    Source::Relation(name) if lock_set::cte_at(&ctes, name, from).is_none() => {
+                        crate::core::rql::wire_types::table(database, name).map(|columns| columns.into_iter().map(|(name, _)| name).collect())
+                    }
+                    _ => None,
                 };
-                let mut own = next(past);
-                while empties(own) {
-                    own = next(own + 1);
-                }
-                if !may_be_joined(&toks, end..rest, &item.label) && !may_be_joined(&toks, own..end, &item.label) {
+                let rels: Vec<nullable_locks::Rel> = found
+                    .iter()
+                    .map(|item| nullable_locks::Rel {
+                        label: item.label.clone(),
+                        at: spans.partition_point(|s| s.start < item.span.start),
+                        columns: columns(item),
+                    })
+                    .collect();
+                let made = |name: &str| database.functions.may_hold(name);
+                let empty = nullable_locks::without_rows(&toks, &rels, from + 1..end, condition, &made);
+                if found.iter().enumerate().any(|(n, item)| locked(&item) && empty.as_ref().is_none_or(|empty| empty.contains(&n))) {
                     return Some(("0A000".into(), format!("{clause} cannot be applied to the nullable side of an outer join")));
                 }
             }
@@ -901,7 +866,9 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
         let joined = items.len() > 1;
         // One table under several clauses, which no other path reads.
         let several = !joined && clauses.len() > 1;
-        let skips = several || joined && (LockingClause::skips(&clauses) || limited || nested);
+        // (The split reads no `USING`.)
+        let merges = (from + 1..end).any(|i| is(i, "USING") || is(i, "NATURAL"));
+        let skips = several || joined && (LockingClause::skips(&clauses) || limited || nested || merges);
         // What stands beside a table and has no rows to lock is passed over
         // here: a WITH item, and under a clause without names a function.
         let beside = joined && (is(0, "WITH") || wanted.is_none() && items.iter().any(|item| item.source == Source::Function));
@@ -2511,8 +2478,9 @@ mod tests {
 
     /// Catches a name read as one the FROM has, or a FROM read as having
     /// none.
-    #[test]
-    fn a_name_after_of_is_one_of_the_from() {
+    #[tokio::test]
+    async fn a_name_after_of_is_one_of_the_from() {
+        let db = super::super::feature_round_tests::db_for("").await;
         for (sql, code) in [
             ("SELECT * FROM t FOR UPDATE OF zz", "42P01"),
             ("SELECT * FROM t b FOR SHARE OF t", "42P01"),
@@ -2524,7 +2492,7 @@ mod tests {
             ("SELECT * FROM t FOR UPDATE OF t, zz LIMIT 1", "42P01"),
             ("SELECT * FROM t FOR UPDATE OF t FOR SHARE OF zz", "42P01"),
         ] {
-            assert_eq!(named(sql).map(|(code, _)| code).as_deref(), Some(code), "{sql}");
+            assert_eq!(named(&db, sql).map(|(code, _)| code).as_deref(), Some(code), "{sql}");
         }
         for sql in [
             "SELECT * FROM t FOR UPDATE OF t",
@@ -2534,9 +2502,9 @@ mod tests {
             "SELECT 'x for update of zz' FROM t",
             "SELECT * FROM t WHERE a = ANY (SELECT 1 FROM u) FOR UPDATE OF t",
         ] {
-            assert_eq!(named(sql), None, "{sql}");
+            assert_eq!(named(&db, sql), None, "{sql}");
         }
-        let (_, message) = named("SELECT * FROM t FOR NO KEY UPDATE OF zz").unwrap();
+        let (_, message) = named(&db, "SELECT * FROM t FOR NO KEY UPDATE OF zz").unwrap();
         assert_eq!(message, "relation \"zz\" in FOR NO KEY UPDATE clause not found in FROM clause");
     }
 
