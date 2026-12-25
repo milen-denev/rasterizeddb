@@ -218,7 +218,14 @@ pub(crate) fn opening_branches(sql: &str) -> Option<String> {
 pub(crate) fn unnamed_queries(sql: &str) -> Option<String> {
     use super::whole_rows::{CLAUSES, NO_ALIAS, Text};
     use crate::core::sql_scan::contains_ignore_ascii_case;
-    if !sql.contains('(') || !contains_ignore_ascii_case(sql, b"from") && !contains_ignore_ascii_case(sql, b"using") {
+    // Nearly every statement ends here, before it is taken apart.
+    let opens = |at: usize| {
+        let inside = sql[at + 1..].trim_start();
+        inside.starts_with("--") || inside.starts_with("/*") || ["SELECT", "VALUES", "WITH"].iter().any(|word| starts_with_keyword(inside, word))
+    };
+    if !memchr::memchr_iter(b'(', sql.as_bytes()).any(opens)
+        || !contains_ignore_ascii_case(sql, b"from") && !contains_ignore_ascii_case(sql, b"using")
+    {
         return None;
     }
     let text = Text::new(sql)?;
