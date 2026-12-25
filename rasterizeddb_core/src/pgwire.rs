@@ -14700,6 +14700,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::nested_branch_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `ORDER BY (x)` as `ORDER BY x` (`rql::output_names`).
+    if let Some(text) = crate::core::rql::output_names::bare_terms(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `(SELECT … LIMIT 1) LIMIT 2`, which has no meaning.
     if let Some(message) = crate::core::sql_scan::repeated_clause(&stmt) {
         return Err(("42601", message));

@@ -317,8 +317,12 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(us
         return None;
     }
     // `ORDER BY (id)` may name an output column, which the subquery does not.
-    let sorts = t.is(open.wrapping_sub(1), "BY") || clause_of(t, open).is_some_and(|c| t.is_any(c, &["ORDER", "GROUP"]));
-    whole |= sorts && items.iter().any(|(e, _)| e.bytes().all(crate::core::sql_scan::is_identifier_byte));
+    let of_a_list = |word: &str| {
+        t.is(open.wrapping_sub(1), "BY") && t.is(open.wrapping_sub(2), word) || clause_of(t, open).is_some_and(|c| t.is(c, word))
+    };
+    let named = items.iter().any(|(e, _)| e.bytes().all(crate::core::sql_scan::is_identifier_byte));
+    whole |= named && of_a_list("GROUP");
+    let sorts = named && !whole && of_a_list("ORDER");
     if whole {
         let at = t.t[list_end].start;
         return Some((at, at, format!(" {ONE_ROW} ")));
@@ -342,6 +346,8 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(us
             }
             let mut text = match condition {
                 Some(c) => format!("({})", of_items(&|e| format!("CASE WHEN {c} THEN ({e}) END"))),
+                // No name alone, which is the output column's first.
+                None if sorts => format!("({})", of_items(&|e| format!("CASE WHEN TRUE THEN {e} END"))),
                 None => format!("({})", of_items(&|e| e.to_string())),
             };
             // `SET (v) = (…)`: a row of one, which parentheses alone are not.
@@ -728,7 +734,11 @@ mod tests {
             ),
             (
                 "SELECT id FROM cu ORDER BY (SELECT v)",
-                "SELECT id FROM cu ORDER BY (SELECT v FROM (SELECT 1 AS __rdb_none) AS __rdb_rows )",
+                "SELECT id FROM cu ORDER BY (CASE WHEN TRUE THEN v END)",
+            ),
+            (
+                "SELECT v FROM cu GROUP BY (SELECT v)",
+                "SELECT v FROM cu GROUP BY (SELECT v FROM (SELECT 1 AS __rdb_none) AS __rdb_rows )",
             ),
         ] {
             assert_eq!(seen(sql), expected, "{sql}");

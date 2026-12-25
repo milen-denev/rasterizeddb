@@ -6,6 +6,7 @@
 //! first. `GROUP BY x` is refused the same way where no input column is
 //! called `x` (an input column is meant before an output one there).
 
+use super::whole_rows::{Kind, Text, with_edits};
 use super::distinct_on::{as_identifier, figure_name, norm, phrase_end, sort_term, strip_word};
 use crate::core::rql::join::{find_keyword, find_phrase};
 use crate::core::rql::lexer_ct::split_definitions;
@@ -39,6 +40,107 @@ pub(crate) fn ambiguous(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<Strin
         i += 1;
     }
     of_query(&sql[find_keyword(sql, "SELECT", 0)?..], columns_of)
+}
+
+/// `sql` with each term of an `ORDER BY`, a `GROUP BY` or a `DISTINCT ON` that
+/// is a name or a position in parentheses written without them: they say
+/// nothing, so `ORDER BY (x)` sorts by the output column `x` too. A group in
+/// `GROUP BY (x, y)` is its columns, each such a term. `None` where there is
+/// none.
+pub(crate) fn bare_terms(sql: &str) -> Option<String> {
+    if !lists_terms(sql) {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    // Words an expression goes on with after its first operand.
+    const GOES_ON: &[&str] = &[
+        "AND", "OR", "IS", "IN", "NOT", "LIKE", "ILIKE", "SIMILAR", "BETWEEN", "COLLATE", "AT", "OVERLAPS", "ISNULL", "NOTNULL", "OPERATOR",
+    ];
+    let mut edits = Vec::new();
+    // The terms in `lo..hi`, up to the clause after them.
+    let mut terms = |lo: usize, hi: usize, groups: bool| {
+        let mut i = lo;
+        let mut starts = true;
+        while i < hi {
+            if starts && t.paren(i) {
+                let end = t.t[i].mate;
+                let ends = match t.kind(end + 1) {
+                    None | Some(Kind::Comma | Kind::Close) => true,
+                    Some(Kind::Word) => !t.is_any(end + 1, GOES_ON),
+                    _ => t.text(end + 1) == ";",
+                };
+                let (mut open, mut close) = (i, end);
+                while t.paren(open + 1) && t.t[open + 1].mate + 1 == close {
+                    (open, close) = (open + 1, close - 1);
+                }
+                let parts = t.split(open + 1, close);
+                if ends && !parts.is_empty() && (groups || parts.len() == 1) && parts.iter().all(|&(lo, hi)| is_plain(&t, lo, hi)) {
+                    edits.push((t.t[i].start, t.t[end].end, format!(" {} ", t.span(open + 1, close))));
+                }
+            }
+            starts = t.kind(i) == Some(Kind::Comma);
+            if t.is_any(i, &["LIMIT", "OFFSET", "FETCH", "FOR", "HAVING", "WINDOW", "ORDER", "ROWS", "RANGE", "UNION", "INTERSECT", "EXCEPT"]) {
+                break;
+            }
+            i = t.next(i);
+        }
+    };
+    for i in 1..t.t.len() {
+        if t.is(i, "BY") && t.is_any(i - 1, &["ORDER", "GROUP"]) {
+            terms(i + 1, t.levels(i)[0].1, t.is(i - 1, "GROUP"));
+        } else if t.is(i, "ON") && t.is(i - 1, "DISTINCT") && t.paren(i + 1) {
+            terms(i + 2, t.t[i + 1].mate, false);
+        }
+    }
+    (!edits.is_empty()).then(|| with_edits(sql, edits))
+}
+
+/// Whether the tokens `lo..hi` are a column's name, qualified or not, or a
+/// position.
+fn is_plain(t: &Text<'_>, lo: usize, hi: usize) -> bool {
+    const VALUES: &[&str] = &[
+        "NULL", "TRUE", "FALSE", "DEFAULT", "USER", "SESSION_USER", "SYSTEM_USER", "LOCALTIME", "LOCALTIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
+        "CURRENT_TIMESTAMP", "CURRENT_USER", "CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA",
+    ];
+    if hi == lo + 1 && t.text(lo).bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    hi > lo
+        && (hi - lo) % 2 == 1
+        && (lo..hi).all(|i| match (i - lo) % 2 {
+            0 => match t.kind(i) {
+                Some(Kind::Quoted) => true,
+                Some(Kind::Word) => {
+                    t.text(i).starts_with(|c: char| c.is_alphabetic() || c == '_') && !t.is_any(i, VALUES)
+                }
+                _ => false,
+            },
+            _ => t.kind(i) == Some(Kind::Dot),
+        })
+}
+
+/// Whether `sql` may have such a list: one look over its bytes.
+fn lists_terms(sql: &str) -> bool {
+    use crate::core::sql_scan::is_identifier_byte;
+    let bytes = sql.as_bytes();
+    let ends_with = |text: &[u8], word: &[u8]| text.len() >= word.len() && text[text.len() - word.len()..].eq_ignore_ascii_case(word);
+    memchr::memchr_iter(b'(', bytes).next().is_some()
+        && memchr::memchr2_iter(b'y', b'Y', bytes).any(|at| {
+            at > 1
+                && bytes[at - 1].eq_ignore_ascii_case(&b'b')
+                && bytes.get(at + 1).is_none_or(|b| !is_identifier_byte(*b))
+                && bytes[at - 2].is_ascii_whitespace()
+                && {
+                    let before = bytes[..at - 1].trim_ascii_end();
+                    ends_with(before, b"order") || ends_with(before, b"group")
+                }
+        })
+        || memchr::memchr2_iter(b't', b'T', bytes).any(|at| {
+            ends_with(&bytes[..=at], b"distinct") && {
+                let after = bytes[at + 1..].trim_ascii_start();
+                after.len() > 2 && after[..2].eq_ignore_ascii_case(b"on") && after[2..].trim_ascii_start().starts_with(b"(")
+            }
+        })
 }
 
 fn of_query(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
@@ -200,6 +302,31 @@ mod tests {
 
     fn says(sql: &str) -> Option<String> {
         ambiguous(sql, &|t| (t == "rb").then(|| ["k", "g", "v", "s"].map(str::to_string).to_vec()))
+    }
+
+    #[test]
+    fn a_name_in_parentheses_is_the_name() {
+        let plain = |sql: &str| bare_terms(sql).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        for (sql, expected) in [
+            ("SELECT -id AS id FROM t ORDER BY (id)", "SELECT -id AS id FROM t ORDER BY id"),
+            ("SELECT id FROM t ORDER BY ((t.id)) DESC, (2), (a + b) LIMIT 1", "SELECT id FROM t ORDER BY t.id DESC, 2 , (a + b) LIMIT 1"),
+            ("SELECT x, y FROM t GROUP BY (x, y), (z) HAVING (x) > 1", "SELECT x, y FROM t GROUP BY x, y , z HAVING (x) > 1"),
+            ("SELECT DISTINCT ON ((x)) x FROM t ORDER BY (\"X y\")", "SELECT DISTINCT ON ( x ) x FROM t ORDER BY \"X y\""),
+            ("SELECT * FROM (SELECT id FROM t ORDER BY (id)) s", "SELECT * FROM (SELECT id FROM t ORDER BY id ) s"),
+        ] {
+            assert_eq!(plain(sql).as_deref(), Some(expected), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t ORDER BY (id) + 1",
+            "SELECT id FROM t ORDER BY (id)::text, (id) COLLATE \"C\", (id) IS NULL",
+            "SELECT id FROM t ORDER BY (id, a)",
+            "SELECT id FROM t GROUP BY (), rollup (a), f(a)",
+            "SELECT id FROM t ORDER BY (SELECT id), (NULL), (current_date)",
+            "SELECT id FROM t WHERE (id) = 1",
+            "SELECT 'ORDER BY (id)'",
+        ] {
+            assert_eq!(plain(sql), None, "{sql}");
+        }
     }
 
     #[test]

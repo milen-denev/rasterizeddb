@@ -44,3 +44,35 @@ async fn branches_without_a_from_read_the_row_around_them() {
     .await;
 }
 
+
+/// ORDER BY (x), GROUP BY (x) and DISTINCT ON ((x)) take the name x as they do bare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_in_parentheses_sorts_by_what_the_name_does() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text)", &[]),
+        ("insert into t values (1,10,'x'),(2,20,'y'),(3,30,null)", &[]),
+        ("select -id as id from t order by (id)", &["-3", "-2", "-1"]),
+        ("select -id as id from t order by ((id)) desc", &["-1", "-2", "-3"]),
+        ("select -id as id from t order by (t.id)", &["-1", "-2", "-3"]),
+        ("select -id as id from t order by (id) + 0", &["-1", "-2", "-3"]),
+        ("select a as x from t order by (x) desc", &["30", "20", "10"]),
+        ("select a as x from t order by (1) desc", &["30", "20", "10"]),
+        ("select a as \"X y\" from t order by (\"X y\") desc", &["30", "20", "10"]),
+        ("select a % 20 as x, count(*) from t group by (x) order by (x)", &["0,1", "10,2"]),
+        ("select a % 20 as x, count(*) from t group by ((x)) order by (2), (1) desc", &["0,1", "10,2"]),
+        ("select a % 20 as x, b, count(*) from t group by (x, b) order by 1, (b)", &["0,y,1", "10,x,1", "10,NULL,1"]),
+        ("select distinct on ((x)) a % 20 as x, id from t order by (x), (id) desc", &["0,2", "10,3"]),
+        ("select -id as id from t union select 5 order by (id)", &["-3", "-2", "-1", "5"]),
+        ("select -id as id from t union select 5 order by (1) desc", &["5", "-1", "-2", "-3"]),
+        ("select * from (select -id as id from t order by (id) limit 1) q", &["-3"]),
+        ("select array(select -id as id from t order by (id))", &["{-3,-2,-1}"]),
+        ("select -id as id, row_number() over (order by (id)) from t order by (id)", &["-3,3", "-2,2", "-1,1"]),
+        ("select a as x, b as x from t order by (x)", &["!42702"]),
+        ("select a as x from t order by (x) + 1", &["!42703"]),
+        ("select a as x from t order by (y)", &["!42703"]),
+        ("select -id as id from t order by (select id)", &["-1", "-2", "-3"]),
+        ("select id from t order by (select id) desc", &["3", "2", "1"]),
+        ("select -id as id from t order by (select -id)", &["-3", "-2", "-1"]),
+    ])
+    .await;
+}
