@@ -10003,7 +10003,7 @@ async fn delete_using_join(
     // `scales` gives. Normalising to the engine's nine places rounded a
     // `NUMERIC(20,12)` key, so two rows deduplicated into one written back
     // by a value matching neither (`DELETE 0` where 2 were due).
-    let (rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (rows, scales) = crate::core::rights::finding_rows_of(table, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false)).await?;
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
         // RowDescription even when nothing matched, as dedd503 gives an
@@ -10303,7 +10303,7 @@ async fn update_from_join(
 
     // Unnormalised, as `delete_using_join` reads its join: every carried
     // value is written back at the scale it is stored at (`scales`).
-    let (rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (rows, scales) = crate::core::rights::finding_rows_of(table, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false)).await?;
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
         // RowDescription even when nothing matched, as dedd503 gives an
@@ -12437,7 +12437,7 @@ async fn apply_conflict_update(
             .collect();
         if !legacy.is_empty() {
             let probe = format!("SELECT 1 FROM {} WHERE {} LIMIT 2", table_name, predicates.join(" AND "));
-            match run_subquery(&probe, database, tx).await {
+            match crate::core::rights::finding_rows_of(table_name, run_subquery(&probe, database, tx)).await {
                 Ok(rows) if rows.len() > 1 => {
                     return ddl_error(&format!(
                         "ON CONFLICT DO UPDATE command cannot affect row a second time: more than one row of \
@@ -13571,7 +13571,7 @@ async fn refuse_write_to_locked_rows(
     // Unnormalised, so each key cell is at its declared scale, as the
     // locker's are: normalising rounded a `NUMERIC(20,12)` key to nine places
     // and the writer met no lock.
-    let (rows, _) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (rows, _) = crate::core::rights::finding_rows_of(table_name, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false)).await?;
 
     for row in &rows {
         let cells: Vec<&crate::core::row::row::Column> = row.columns.iter().collect();

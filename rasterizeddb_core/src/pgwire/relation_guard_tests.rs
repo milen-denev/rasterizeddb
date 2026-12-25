@@ -435,3 +435,76 @@ async fn policies_on_one_table_leave_the_others_settled() {
         assert!(!rights.may_read_now("ruled") && !rights.may_read_now("ruled_p1"), "{sql}");
     }
 }
+
+/// A right to write a table is none to read it: a source of the write that
+/// reads the table is refused as it is opened, and the write itself runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_right_to_write_is_none_to_read() {
+    const K: &str = "guard_kept_e";
+    let (db, mut s) = with_kept(K).await;
+    ok(&db, &mut s, &format!("GRANT INSERT ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, &format!("INSERT INTO {K} VALUES (3, 30)")).await;
+    ok(&db, &mut s, &format!("INSERT INTO {K} SELECT id + 10, n FROM mine")).await;
+    for sql in [
+        format!("SELECT * FROM {K}"),
+        format!("INSERT INTO {K} SELECT id + 20, n FROM {K}"),
+        format!("INSERT INTO mine SELECT id + 20, n FROM {K}"),
+        format!("INSERT INTO mine VALUES (50, (SELECT max(n) FROM {K}))"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, &format!("REVOKE INSERT ON {K} FROM worker")).await;
+    ok(&db, &mut s, &format!("GRANT UPDATE, DELETE ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    // The rows a joined write finds are read by the right to write them.
+    ok(&db, &mut s, &format!("UPDATE {K} SET n = m.n FROM mine m WHERE m.id = {K}.id AND m.id = 1")).await;
+    ok(&db, &mut s, &format!("DELETE FROM {K} USING mine m WHERE m.id = {K}.id AND m.id = 2")).await;
+    for sql in [format!("SELECT * FROM {K}"), format!("UPDATE mine SET n = k.n FROM {K} k WHERE k.id = mine.id")] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE (id = 1 AND n = 1) OR id IN (3, 11, 12)")).await, 4);
+}
+
+/// The writes of roles with no right to read, or to a few columns only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_run_with_the_rights_they_need() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["adder", "fixer"]).await;
+    for sql in [
+        "CREATE TABLE wr (id INT PRIMARY KEY, a INT UNIQUE, b INT DEFAULT 7, doc JSONB)",
+        "CREATE TABLE wr_src (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO wr_src VALUES (1, 100), (2, 200)",
+        "GRANT INSERT ON wr TO adder",
+        "GRANT SELECT ON wr_src TO adder, fixer",
+        "GRANT SELECT (id, a), UPDATE (b) ON wr TO fixer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("adder"));
+    for sql in [
+        "INSERT INTO wr (id, a, doc) VALUES (1, 1, '{\"x\": {\"y\": 1}}')",
+        "INSERT INTO wr (id, a) SELECT id + 10, a FROM wr_src",
+        "INSERT INTO wr (id, a) VALUES (9, 1) ON CONFLICT DO NOTHING",
+        "WITH src AS (SELECT id + 20 AS id, a + 1 AS a FROM wr_src) INSERT INTO wr (id, a) SELECT id, a FROM src",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("fixer"));
+    for sql in [
+        "UPDATE wr SET b = 1",
+        "UPDATE wr SET b = 2 WHERE a = 1",
+        "UPDATE wr SET b = s.a FROM wr_src s WHERE s.a = wr.a",
+        "UPDATE wr SET b = (SELECT max(s.a) FROM wr_src s WHERE s.a = wr.a) WHERE a = 100",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM wr").await, 5);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM wr WHERE b = a AND a IN (100, 200)").await, 2);
+}

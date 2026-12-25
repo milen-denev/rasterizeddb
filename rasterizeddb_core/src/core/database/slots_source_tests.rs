@@ -735,6 +735,16 @@ const UNASKED_LOOKUPS: &[(&str, &str, usize)] = &[
     ("core/rql/fk_composite.rs", "tuples_now_fut", 1),
 ];
 
+/// Every query that finds the rows of a write's target, which is read by the
+/// right to write it.
+const FINDS: &[(&str, &str, usize)] = &[
+    ("core/rights.rs", "finding_rows_of", 1),
+    (EXEC, "apply_conflict_update", 1),
+    (EXEC, "delete_using_join", 1),
+    (EXEC, "refuse_write_to_locked_rows", 1),
+    (EXEC, "update_from_join", 1),
+];
+
 /// Where the pgwire front end hands the executor something to run, by the
 /// entry's name. All but the last two are inside `rights::held`.
 const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
@@ -780,6 +790,7 @@ fn every_way_past_the_rights_of_an_open_is_listed() {
     };
     assert_eq!(callers("engine_step", ""), owned(ENGINE_STEPS), "a step of the engine's own is asked for no right: say here why it needs none");
     assert_eq!(callers("relation_for_check", ""), owned(UNASKED_LOOKUPS), "relation_for_check asks for no right: use relation_for");
+    assert_eq!(callers("finding_rows_of", ""), owned(FINDS), "a query that reads by the right to write: only one that finds the write's own rows");
     let entries: std::collections::BTreeSet<&str> = HAND_OVERS.iter().map(|(entry, ..)| *entry).collect();
     for entry in entries {
         let listed: Vec<(&str, &str, usize)> = HAND_OVERS.iter().filter(|(e, ..)| *e == entry).map(|(_, r, f, n)| (*r, *f, *n)).collect();

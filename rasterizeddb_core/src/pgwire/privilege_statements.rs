@@ -1545,7 +1545,12 @@ async fn check_reading(
         if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
-        let mut allowed = rights::READ;
+        // A right to write is noted as one to read only for a role that may
+        // read some of the table: which columns is weighed here.
+        let readable = !r.is_written()
+            || privileges::allows(rows, me, &r.name, "SELECT")
+            || !privileges::granted_columns(rows, me, &r.name, "SELECT").is_empty();
+        let mut allowed = if readable { rights::READ } else { 0 };
         // What this reference does, from the keyword written before it, so
         // a data-modifying CTE (`WITH d AS (DELETE FROM t …) SELECT …`)
         // needs DELETE on t, not SELECT (roles plan R1).

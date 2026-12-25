@@ -71,17 +71,23 @@ const DEPTH: usize = 32;
 enum Need {
     /// The lock a table is opened under.
     Open(TableMode),
+    /// Opened for reading by the write whose target it is, to find the rows
+    /// to write ([`finding_rows_of`]).
+    Find,
     /// Rows written by one verb: a lock does not say which.
     Write(u8),
 }
 
 impl Need {
-    /// Whether what is noted is enough. The rows a write finds are read, so
-    /// a right to write is one to open for reading. A text the engine wrote
-    /// may carry a write out as another (`engine_text`).
+    /// Whether what is noted is enough. A right to write a table is none to
+    /// read it, but for the rows the write itself finds. A text the engine
+    /// wrote may carry a write out as another, and read what it writes
+    /// (`engine_text`).
     fn met_by(self, bits: u8, engine_text: bool) -> bool {
         let enough = match self {
-            Need::Open(TableMode::AccessShare) => READ | WRITES | LOCK | CHANGE,
+            Need::Open(TableMode::AccessShare) if engine_text => READ | WRITES | LOCK | CHANGE,
+            Need::Open(TableMode::AccessShare) => READ | CHANGE,
+            Need::Find => READ | WRITES | LOCK | CHANGE,
             Need::Open(TableMode::RowExclusive | TableMode::Share) => WRITES | LOCK | CHANGE,
             Need::Open(TableMode::AccessExclusive) => CHANGE,
             Need::Write(_) if engine_text => WRITES | CHANGE,
@@ -252,6 +258,8 @@ pub(crate) struct Opens {
     engine_text: bool,
     /// The text is held to the role's policies.
     asks_policies: bool,
+    /// The table whose rows a write is finding ([`finding_rows_of`]).
+    finding: Option<StdArc<str>>,
     #[cfg(any(test, feature = "test_tokens"))]
     statement: StdArc<str>,
 }
@@ -282,6 +290,7 @@ impl Opens {
             tx,
             engine_text,
             asks_policies,
+            finding: None,
             #[cfg(any(test, feature = "test_tokens"))]
             statement: statement.into(),
         }
@@ -325,6 +334,18 @@ pub(crate) fn engine_step<F: Future>(step: Step, fut: F) -> impl Future<Output =
     held(Runs::Unasked(step), fut)
 }
 
+/// Runs `fut`, a query the executor made to find the rows of `table` a write
+/// is to write: that table is opened by the right to write it. The others
+/// the query reads are asked about as they are.
+pub(crate) fn finding_rows_of<F: Future>(table: &str, fut: F) -> impl Future<Output = F::Output> {
+    use futures::future::Either;
+    let opens = OPENS.try_with(Clone::clone).ok().flatten();
+    match opens {
+        Some(opens) => Either::Right(OPENS.scope(Some(Opens { finding: Some(table.into()), ..opens }), fut)),
+        None => Either::Left(fut),
+    }
+}
+
 /// The rest of a check that has to wait. Boxed as a `dyn`: it reads the
 /// catalogues through the executor, which opens tables.
 pub(crate) type Asking = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -342,16 +363,16 @@ pub(crate) fn writes(database: &Database, name: &str, verb: u8) -> Option<Asking
 }
 
 fn asked(database: &Database, name: &str, need: Need) -> Option<Asking> {
-    let opens = OPENS
-        .try_with(|opens| match opens {
-            Some(opens)
-                if mode() != Mode::Off
-                    && !(opens.database.id == database.id
-                        && opens.rights.allows(name, need, opens.engine_text, opens.asks_policies)) =>
-            {
-                Some(opens.clone())
-            }
-            _ => None,
+    let (opens, need) = OPENS
+        .try_with(|opens| {
+            let opens = opens.as_ref().filter(|_| mode() != Mode::Off)?;
+            let need = match (need, &opens.finding) {
+                (Need::Open(TableMode::AccessShare), Some(target)) if target.eq_ignore_ascii_case(name) => Need::Find,
+                _ => need,
+            };
+            let settled = opens.database.id == database.id
+                && opens.rights.allows(name, need, opens.engine_text, opens.asks_policies);
+            (!settled).then(|| (opens.clone(), need))
         })
         .ok()
         .flatten()?;
@@ -555,7 +576,7 @@ impl Opens {
                 .into_iter()
                 .map(|r| {
                     let used = match (r.is_written(), r.locking) {
-                        (true, _) => READ | WRITES | LOCK,
+                        (true, _) => WRITES | LOCK,
                         (false, true) => READ | LOCK,
                         (false, false) => READ,
                     };

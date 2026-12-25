@@ -15,7 +15,8 @@ fn an_open_is_met_by_the_rights_it_needs() {
     let share = Need::Open(TableMode::Share);
     let change = Need::Open(TableMode::AccessExclusive);
     for (need, enough, not_enough) in [
-        (read, READ | WRITES | LOCK | CHANGE, HELD | FREE),
+        (read, READ | CHANGE, WRITES | LOCK | HELD | FREE),
+        (Need::Find, READ | WRITES | LOCK | CHANGE, HELD | FREE),
         (write, WRITES | LOCK | CHANGE, READ | HELD | FREE),
         (share, WRITES | LOCK | CHANGE, READ | HELD | FREE),
         (change, CHANGE, READ | WRITES | LOCK | HELD | FREE),
@@ -33,6 +34,9 @@ fn an_open_is_met_by_the_rights_it_needs() {
         }
         assert!(!need.met_by(0, false) && !need.met_by(0, true), "{need:?} by nothing");
     }
+    // What the engine wrote reads what it writes.
+    assert!(read.met_by(INSERT, true));
+    assert!(!read.met_by(HELD | FREE, true));
     // A write the engine wrote out as another.
     assert!(Need::Write(DELETE).met_by(UPDATE, true));
     assert!(!Need::Write(DELETE).met_by(READ, true));
