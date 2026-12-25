@@ -250,7 +250,7 @@ pub struct Config {
     /// `session_state_lost = end | keep`. `end` (the default): shards are
     /// asked what a session holds, a new shard session is given the settings
     /// and prepared statements the client's had, and a client whose
-    /// temporary tables, advisory locks or cursors went with its shard's
+    /// temporary tables or sequences, advisory locks or cursors went with its shard's
     /// restart is told so (`57P01`) and disconnected. `keep`: nothing is
     /// asked and the session goes on without them, as before 1.2.10.
     pub end_lost_sessions: bool,

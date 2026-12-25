@@ -680,3 +680,70 @@ async fn an_error_tells_where_in_plpgsql_it_was_raised() {
     assert_eq!(one(&db, &mut s, "SELECT g7()").await, taken);
     assert_eq!(one(&db, &mut s, "SELECT g6(1)").await, "!2F005 control reached end of function without RETURN");
 }
+
+/// Breaks when a read-only transaction refuses a value of a temporary
+/// sequence, which PostgreSQL gives, or gives one of a permanent sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_transaction_advances_a_temporary_sequence_alone() {
+    let no = |f: &str| format!("!25006 cannot execute {f}() in a read-only transaction");
+    let (nextval, setval) = (no("nextval"), no("setval"));
+    let (nextval, setval) = (nextval.as_str(), setval.as_str());
+    in_order(&[
+        ("CREATE SEQUENCE kept", ""),
+        ("CREATE TEMP SEQUENCE own", ""),
+        ("CREATE TEMP TABLE tt (id serial, v int)", ""),
+        ("BEGIN READ ONLY", ""),
+        ("SELECT nextval('own')", "1"),
+        ("SELECT nextval('pg_temp.own')", "2"),
+        ("SELECT setval('own', 10)", "10"),
+        ("SELECT CASE WHEN true THEN nextval('own') END", "11"),
+        ("SELECT currval('own')", "11"),
+        ("SELECT nextval('tt_id_seq')", "1"),
+        ("SELECT nextval('kept')", nextval),
+        ("ROLLBACK", ""),
+        ("BEGIN", ""),
+        ("SET TRANSACTION READ ONLY", ""),
+        ("SELECT nextval('own')", "12"),
+        // One of the two is permanent.
+        ("SELECT nextval('own'), nextval('kept')", nextval),
+        ("ROLLBACK", ""),
+        ("SET default_transaction_read_only = on", ""),
+        ("SELECT setval('own', 20, false)", "20"),
+        ("SELECT nextval('own')", "20"),
+        ("SELECT setval('kept', 5)", setval),
+        ("SELECT CASE WHEN true THEN nextval('kept') END", nextval),
+        ("SET default_transaction_read_only = off", ""),
+        ("SELECT nextval('kept')", "1"),
+        ("DROP SEQUENCE own", ""),
+        // The name is the permanent one's again, and so is the rule.
+        ("CREATE SEQUENCE own", ""),
+        ("BEGIN READ ONLY", ""),
+        ("SELECT nextval('own')", nextval),
+        ("ROLLBACK", ""),
+    ])
+    .await;
+}
+
+/// Breaks when a change of the session's own sequences is taken for one of
+/// the shard's schema, or one of a permanent sequence for the session's.
+#[cfg(feature = "sharding")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_the_sessions_own_sequences_is_told_from_the_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["CREATE SEQUENCE kept", "CREATE TEMP SEQUENCE own", "CREATE TEMP SEQUENCE own2", "CREATE TEMP TABLE tt (id serial)"] {
+        assert_eq!(one(&db, &mut s, sql).await, "", "{sql}");
+    }
+    let own = |sql: &str| temp_sequences::changes_own_alone(&db, s.state.temp_session, &s.state.temp_tables, sql);
+    for sql in [
+        "ALTER SEQUENCE own RESTART",
+        "DROP SEQUENCE IF EXISTS own, own2 CASCADE",
+        "drop sequence pg_temp.anything",
+        "ALTER SEQUENCE tt_id_seq RESTART WITH 5",
+    ] {
+        assert!(own(sql), "{sql}");
+    }
+    for sql in ["ALTER SEQUENCE kept RESTART", "DROP SEQUENCE own, kept", "DROP SEQUENCE public.own", "DROP TABLE own", "CREATE SEQUENCE own"] {
+        assert!(!own(sql), "{sql}");
+    }
+}

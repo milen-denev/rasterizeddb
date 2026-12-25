@@ -702,8 +702,11 @@ shards can half-apply. It is a resumable procedure.
    sent it to a shard of its own choice (a `DO` block, a function call, a
    native request without `route=`): the gateway tells the shard when its
    client named it by a route key (`SET rdb.shard_named = on`), and only then
-   does the shard run it. Temporary tables, a map of one shard, a pinned role
-   and a database the shard holds whole are exempt.
+   does the shard run it. Temporary tables and sequences, a map of one shard, a
+   pinned role and a database the shard holds whole are exempt. So is a
+   database that no other shard has: the gateway asks them (`Classify`, which
+   answers `3D000`) and says so (`SET rdb.shard_named = alone`); the shard then
+   refuses only what is about roles or other databases.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and

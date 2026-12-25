@@ -2249,6 +2249,10 @@ impl Session {
     /// `REVOKE` on a table only the home shard holds is skipped where the
     /// table does not exist. Outside a transaction block only. The gateway's
     /// cached login keys are dropped, so a new password counts at once.
+    ///
+    /// `None` too for a privilege in a database that no other shard has
+    /// (`alone`): it goes to the home shard as any schema change of it does.
+    /// The others refused the database after the home shard had taken it.
     pub(crate) async fn role_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
         // (One shard takes the statement as it takes any.)
@@ -2260,6 +2264,9 @@ impl Session {
             return Ok(None);
         };
         if self.login.pinned.is_some() {
+            return Ok(None);
+        }
+        if kind == RoleKind::Privilege && crate::alone::changes(text) && (self.goes_alone() || Box::pin(self.ask_alone()).await) {
             return Ok(None);
         }
         if self.txn.status != b'I' {
@@ -2507,7 +2514,7 @@ fn push_query(out: &mut Vec<u8>, sql: &str) {
 pub(crate) struct OneStatement {
     /// The batch's own Parse message, if it had one.
     pub(crate) parse: Option<Vec<u8>>,
-    bind: pg::BindAll,
+    pub(crate) bind: pg::BindAll,
     /// `b'S'` or `b'P'`.
     pub(crate) describe: Option<u8>,
     pub(crate) text: String,

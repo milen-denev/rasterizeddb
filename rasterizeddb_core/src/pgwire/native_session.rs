@@ -2305,7 +2305,7 @@ impl NativeSession {
         let temporary = {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
             temps.iter().any(|t| self.database.has_table(&t.real))
-        };
+        } || !super::temp_sequences::made(&self.database, self.temp_session).is_empty();
         // (Another request of a shared connection may hold it: told then.)
         let Ok(slot) = self.state.try_lock() else { return Vec::new() };
         self.gateway_told.lock().unwrap_or_else(|e| e.into_inner()).native(slot.as_ref(), temporary)
@@ -2968,6 +2968,30 @@ mod tests {
         assert!(failed(&Box::pin(native.run_alone(compact)).await));
         assert!(!failed(&Box::pin(native.run_alone("DISCARD ALL")).await));
         assert!(!failed(&Box::pin(native.run_alone(compact)).await));
+    }
+
+    /// A sequence made with `CREATE TEMP SEQUENCE` keeps the session with its
+    /// shard as a temporary table does. Breaks when a gateway is not told of
+    /// one, or not that it is gone.
+    #[cfg(feature = "sharding")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateway_is_told_of_a_temporary_sequence() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        for (sql, told) in [
+            ("SELECT 1", &[] as &[&str]),
+            ("CREATE TEMP SEQUENCE own", &["t"]),
+            ("SELECT nextval('own')", &[]),
+            ("DROP SEQUENCE own", &[""]),
+            ("CREATE TEMP SEQUENCE own", &["t"]),
+            ("DISCARD ALL", &[""]),
+        ] {
+            let answer = Box::pin(native.run_alone(sql)).await;
+            assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+            let said: Vec<String> =
+                native.reports().into_iter().filter(|(of, _)| *of == rasterizeddb_router::rshard::SESSION_STATE).map(|(_, holds)| holds).collect();
+            assert_eq!(said, told, "{sql}");
+        }
     }
 
     /// Two requests of a shared connection run at once: each one's temporary

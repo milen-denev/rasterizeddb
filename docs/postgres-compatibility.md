@@ -2520,6 +2520,9 @@ source) all run now and are no longer gaps. What is still missing:
     is refused (0A000).
   - `CREATE TEMPORARY SEQUENCE` makes a sequence that goes with its session
     and is listed in `pg_class`. `OWNED BY` a column is refused (0A000) for it.
+    `nextval` and `setval` of a temporary sequence, a temporary table's too,
+    work in a read-only transaction, as in PostgreSQL; of any other they are
+    refused (25006).
   - `GRANT`, `REVOKE`, triggers and policies work on temporary tables.
     `COMMENT` on one, on a constraint, a trigger or a policy of it is refused
     (`0A000`).

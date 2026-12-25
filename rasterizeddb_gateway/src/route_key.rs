@@ -13,6 +13,10 @@ use crate::session::{Local, Outcome, Session, begins_with_word, first_words, loc
 /// before them is taken as that of the block's start.
 const SAVEPOINTS: usize = 256;
 
+/// A Sync, and the length of the ReadyForQuery that answers it.
+const END: &[u8] = &[b'S', 0, 0, 0, 4];
+const READY: usize = 6;
+
 /// What the open block changed of the route key.
 #[derive(Default)]
 pub(crate) struct KeyChanges {
@@ -189,6 +193,33 @@ impl Session {
         self.local_key = None;
     }
 
+    /// Before a batch that changes the session's key outside a block. The
+    /// statements up to a Sync are one transaction, also those a Flush sent
+    /// ahead: what the key was is kept until it ends.
+    pub(crate) fn keep_key(&mut self) {
+        if self.txn.status == b'I' && self.key_at_sync.is_none() {
+            self.key_at_sync = Some(self.route_key.clone());
+        }
+    }
+
+    /// After a batch, or at the Sync behind one that failed: the key kept by
+    /// [`Self::keep_key`] is back if it failed (`ok`), and forgotten once the
+    /// transaction is `over`. A block that opened meanwhile has the change in
+    /// it, and its end decides.
+    pub(crate) fn settle_key_at_sync(&mut self, ok: bool, over: bool) {
+        let Some(key) = self.key_at_sync.take() else { return };
+        if self.txn.status != b'I' {
+            match self.keys.before.first_mut() {
+                Some((0, route_key, _)) => *route_key = key,
+                _ => self.keys.before.insert(0, (0, key, None)),
+            }
+        } else if !ok {
+            self.route_key = key;
+        } else if !over {
+            self.key_at_sync = Some(key);
+        }
+    }
+
     /// `DISCARD ALL` and `RESET ALL`: the gateway's settings too are as they
     /// were at the login. A pooler sends one between two clients.
     fn forget_own_settings(&mut self) {
@@ -257,6 +288,13 @@ impl Session {
     /// Sent to a shard like any other, it changed nothing here: a `RESET
     /// rdb.route_key` was answered, and the key stayed.
     pub(crate) fn own_setting_prepared(&mut self, batch: &[u8]) -> Option<Outcome> {
+        self.own_setting_ran(batch, false)
+    }
+
+    /// `ahead`: other statements follow in the client's batch. A `BEGIN` is
+    /// deferred then though its shard is known: a key set after it may name
+    /// another.
+    fn own_setting_ran(&mut self, batch: &[u8], ahead: bool) -> Option<Outcome> {
         // A failed block's shard refuses it (25P02).
         if batch.len() > 4096 || self.txn.status == b'E' {
             return None;
@@ -270,7 +308,7 @@ impl Session {
         let answer = if matches!(local, Local::Begin) {
             // As a simple query's: opened by the statement that shows its
             // shard. Sent to the home shard, a route key set in it was refused.
-            if self.txn.status != b'I' || self.target_known().is_some() {
+            if self.txn.status != b'I' || (!ahead && self.target_known().is_some()) {
                 return None;
             }
             self.defer_begin(&simple_query(&one.text)).map(|()| Answer::Set("BEGIN"))
@@ -308,6 +346,82 @@ impl Session {
         }
         pg::ready(&mut self.out, self.txn.status);
         Some(Outcome::Done { error: false })
+    }
+
+    /// Where each of the gateway's own settings ends that `batch` begins with,
+    /// when one of them is the route key and the batch goes on after them; a
+    /// `BEGIN` may be the first. Nothing is done yet.
+    fn settings_ahead(&self, batch: &[u8]) -> Option<Vec<usize>> {
+        let mut ends = Vec::new();
+        let (mut from, mut at) = (0, 0);
+        let mut parsed: Vec<&str> = Vec::new();
+        let mut keyed = false;
+        for (t, m) in pg::messages(batch) {
+            at += m.len();
+            // Nothing longer is one of them, nor so many.
+            if at > 4096 {
+                break;
+            }
+            match t {
+                b'P' if from + m.len() == at => {}
+                b'B' | b'D' => {}
+                b'E' => {
+                    let one = [&batch[from..at], END].concat();
+                    let Some(one) = self.one_statement(&one) else { break };
+                    match pg::messages(&batch[from..at]).next() {
+                        Some((b'P', p)) => parsed.extend(pg::parse_parse(p).map(|(name, _)| name)),
+                        // (Which text the name has is not known before the
+                        // Parse of it earlier here is taken in.)
+                        _ if parsed.contains(&one.bind.statement.as_str()) => break,
+                        _ => {}
+                    }
+                    match local_of(&one.text) {
+                        Local::SetRouteKey { .. } => keyed = true,
+                        Local::Begin if ends.is_empty() && self.txn.status == b'I' => {}
+                        Local::SetUnrouted(_)
+                        | Local::SetUnroutedWrites(_)
+                        | Local::SetSplitBulkWrites(_)
+                        | Local::SetConsistentFanout(_)
+                        | Local::ShowRouteKey
+                        | Local::ShowSetting(_) => {}
+                        _ => break,
+                    }
+                    ends.push(at);
+                    from = at;
+                }
+                _ => break,
+            }
+        }
+        keyed.then_some(ends)
+    }
+
+    /// Answers the gateway's own settings that a batch begins with, so that a
+    /// route key is there for the statements behind it: how much of the batch
+    /// is answered, and whether the last of it failed. `None` where it begins
+    /// with none, or sets no key among them.
+    pub(crate) fn answer_ahead(&mut self, batch: &[u8]) -> Option<(usize, bool)> {
+        if self.login.pinned.is_some() || self.txn.status == b'E' {
+            return None;
+        }
+        let ends = self.settings_ahead(batch)?;
+        let mut from = 0;
+        for end in ends {
+            let one = [&batch[from..end], END].concat();
+            let Some(text) = self.one_statement(&one).map(|one| one.text) else { break };
+            let was = self.txn.status;
+            let Some(outcome) = self.own_setting_ran(&one, true) else { break };
+            let ok = matches!(outcome, Outcome::Done { error: false });
+            if ok {
+                // The Sync is the client's, behind the rest.
+                self.out.truncate(self.out.len() - READY);
+            }
+            self.note_ran(&[text], was, ok, true);
+            from = end;
+            if !ok {
+                return Some((from, true));
+            }
+        }
+        (from > 0).then_some((from, false))
     }
 
     /// The answer to a batch that only prepares a statement of the gateway's:
@@ -509,6 +623,77 @@ mod tests {
             after(&mut s, &["SAVEPOINT s"]);
         }
         assert_eq!(after(&mut s, &["ROLLBACK TO first"]), "");
+    }
+
+    /// A change no Sync has ended yet goes with an error before the Sync, or
+    /// with the block that opened behind it.
+    #[test]
+    fn a_route_key_set_before_a_flush_goes_with_what_fails_behind_it() {
+        // (What follows the Flush, and the key then.)
+        for (block, ok, key) in [(None, true, "i:2"), (None, false, "i:1"), (Some("COMMIT"), true, "i:2"), (Some("ROLLBACK"), true, "i:1")] {
+            let mut s = crate::session::tests::session_of(crate::config::Config::default(), None);
+            after(&mut s, &["SET rdb.route_key = 1"]);
+            s.keep_key();
+            assert_eq!(after(&mut s, &["SET rdb.route_key = 2"]), "i:2");
+            s.settle_key_at_sync(true, false);
+            // The key of the first change is the one that comes back.
+            s.keep_key();
+            if block.is_some() {
+                after(&mut s, &["BEGIN"]);
+            }
+            s.settle_key_at_sync(ok, true);
+            assert!(s.key_at_sync.is_none());
+            assert_eq!(after(&mut s, block.as_slice()), key, "{block:?} {ok}");
+            // Over: a later failure takes nothing back.
+            s.settle_key_at_sync(false, true);
+            assert_eq!(after(&mut s, &[]), key, "{block:?} {ok}, later");
+        }
+    }
+
+    /// Parse, Bind, Describe and Execute of `sql`.
+    fn run_of(sql: &str) -> Vec<u8> {
+        let mut m = Vec::new();
+        pg::encode_parse(&mut m, "", sql, &[]);
+        pg::encode_bind(&mut m, &pg::parse_bind_all(&[b'B', 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+        pg::encode_describe(&mut m, b'P');
+        pg::encode_execute(&mut m);
+        m
+    }
+
+    #[test]
+    fn a_route_key_is_there_for_what_follows_it_in_its_batch() {
+        let batch = |of: &[&str]| of.iter().flat_map(|sql| run_of(sql)).chain(END.iter().copied()).collect::<Vec<u8>>();
+        let tags = |out: &[u8]| pg::messages(out).map(|(t, _)| t as char).collect::<String>();
+        let key = |s: &Session| s.local_key.as_ref().or(s.route_key.as_ref()).map(|k| k.show()).unwrap_or_default();
+        for (sql, ahead, said, is, status) in [
+            (&["SET rdb.route_key = 1", "INSERT INTO t VALUES (1)"][..], 1, "12nC", "i:1", b'I'),
+            (&["BEGIN", "SET LOCAL rdb.route_key = 1", "INSERT INTO t VALUES (1)"], 2, "12nC12nC", "i:1", b'T'),
+            (&["SET rdb.route_key = 1", "SHOW rdb.route_key"], 2, "12nC12TDC", "i:1", b'I'),
+            (&["SET rdb.route_key = 1", "SELECT 1", "RESET rdb.route_key"], 1, "12nC", "i:1", b'I'),
+            // No key is set before the first of the others.
+            (&["INSERT INTO t VALUES (1)", "SET rdb.route_key = 1"], 0, "", "", b'I'),
+            (&["SET rdb.unrouted = 'refuse'", "SELECT 1"], 0, "", "", b'I'),
+            (&["BEGIN", "SELECT 1"], 0, "", "", b'I'),
+        ] {
+            let mut s = crate::session::tests::session_of(crate::config::Config::default(), None);
+            let until: usize = sql[..ahead].iter().map(|q| run_of(q).len()).sum();
+            assert_eq!(s.answer_ahead(&batch(sql)), (ahead > 0).then_some((until, false)), "{sql:?}");
+            assert_eq!((tags(&s.out).as_str(), key(&s).as_str(), s.txn.status), (said, is, status), "{sql:?}");
+        }
+        // A `BEGIN` with a key known already is held back for the next one.
+        let mut s = crate::session::tests::session_of(crate::config::Config::default(), None);
+        after(&mut s, &["SET rdb.route_key = 1"]);
+        s.out.clear();
+        assert!(s.answer_ahead(&batch(&["BEGIN", "SET LOCAL rdb.route_key = 2", "SELECT 1"])).is_some());
+        assert_eq!((key(&s).as_str(), s.txn.pending_queries), ("i:2", 1));
+        // One that fails is the last of the batch.
+        let mut s = crate::session::tests::session_of(crate::config::Config::default(), None);
+        let bad = ["SET rdb.route_key = 'i:x'", "SELECT 1"];
+        assert_eq!(s.answer_ahead(&batch(&bad)), Some((run_of(bad[0]).len(), true)));
+        assert_eq!(tags(&s.out), "12nEZ");
+        // A login kept to its shard has no key to set.
+        let mut s = crate::session::tests::session_of(crate::config::Config::default(), Some(0));
+        assert_eq!(s.answer_ahead(&batch(&["SET rdb.route_key = 1", "SELECT 1"])), None);
     }
 
     #[test]

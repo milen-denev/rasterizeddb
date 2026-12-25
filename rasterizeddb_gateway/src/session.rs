@@ -13,6 +13,7 @@ use rasterizeddb_router::rshard::{self, Merge, Refusal, Request, Response, Route
 use rasterizeddb_router::shard_map::ShardMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::alone::Named;
 use crate::config::Consistent;
 use crate::config::{Unrouted, UnroutedWrites};
 use crate::core::{CallError, Core};
@@ -79,12 +80,12 @@ pub(crate) struct VSession {
     pub pin: Option<crate::schema::Pin>,
     /// What the shard said the session holds, not taken yet.
     pub told: crate::core::Told,
-    /// The shard was told that the client named it ([`Session::tell_named`]).
-    named: bool,
+    /// What the shard was told of who chose it ([`Session::tell_named`]).
+    named: Named,
 }
 
-/// A shard session that holds what no other can be given: a temporary table,
-/// an advisory lock or a cursor.
+/// A shard session that holds what no other can be given: a temporary table
+/// or sequence, an advisory lock or a cursor.
 struct Bound {
     session: u64,
     connection: u64,
@@ -94,7 +95,7 @@ struct Bound {
 
 /// What a client is told whose [`Bound`] session is gone.
 pub(crate) const STATE_LOST: &str =
-    "the server behind this connection restarted; its temporary tables, advisory locks and open cursors are gone";
+    "the server behind this connection restarted; its temporary tables and sequences, advisory locks and open cursors are gone";
 
 /// A prepared statement as the client defined it.
 pub(crate) struct Stmt {
@@ -533,6 +534,9 @@ pub struct Session {
     pub(crate) local_key: Option<OwnedKey>,
     /// What the open block changed of the two.
     pub(crate) keys: crate::route_key::KeyChanges,
+    /// The session's route key before statements that no Sync has ended yet
+    /// changed it, outside a block ([`Self::keep_key`]).
+    pub(crate) key_at_sync: Option<Option<OwnedKey>>,
     pub(crate) unrouted: Unrouted,
     pub(crate) unrouted_writes: UnroutedWrites,
     /// Fan-out reads take one snapshot across shards (B6.1).
@@ -643,6 +647,11 @@ pub struct Session {
     /// ...because this shard reads it another way than the home shard.
     pub(crate) schema_differs: Option<u32>,
     pub(crate) schema_rounds: u32,
+    /// The one shard that has the session's database, once the others said
+    /// that they have not, for the statement or the block being run
+    /// (`alone`); and whether they were asked.
+    pub(crate) alone: Option<u32>,
+    pub(crate) alone_asked: bool,
     /// Who this session is, for an observer (`hooks::Observer`).
     pub client: crate::hooks::ClientInfo,
     /// Bytes written to the client so far, and the first error's SQLSTATE
@@ -849,6 +858,7 @@ impl Session {
             route_key: None,
             local_key: None,
             keys: Default::default(),
+            key_at_sync: None,
             unrouted,
             unrouted_writes: UnroutedWrites::Refuse,
             consistent_fanout: Consistent::Off,
@@ -906,6 +916,8 @@ impl Session {
             schema_moved: false,
             schema_differs: None,
             schema_rounds: 0,
+            alone: None,
+            alone_asked: false,
             client: crate::hooks::ClientInfo {
                 session: 0,
                 database: String::new(),
@@ -1840,6 +1852,7 @@ impl Session {
                         let _ = self.flush(conn).await;
                         break Ok(());
                     }
+                    self.settle_key_at_sync(false, true);
                     let status = self.txn.status;
                     pg::ready(&mut self.out, status);
                     self.flush(conn).await?;
@@ -1895,10 +1908,14 @@ impl Session {
                     Err(e) => Some(("08007".to_string(), format!("the outcome of the statements before this one is unknown: {e}"))),
                 };
                 if let Some((code, message)) = failed {
+                    self.settle_key_at_sync(false, true);
                     self.error_ready(&code, &message);
                     self.flush(conn).await?;
                     continue;
                 }
+            }
+            if matches!(t, b'Q' | b'F') {
+                self.settle_key_at_sync(t == b'Q', true);
             }
             // The gateway failed the block: its shards hear of it first.
             if self.txn.refused && matches!(t, b'Q' | b'S' | b'H') {
@@ -1955,6 +1972,7 @@ impl Session {
                             batch_started = None;
                             let message = refused.message(&self.login.database);
                             if t == b'S' {
+                                self.settle_key_at_sync(false, true);
                                 self.error_ready(crate::limits::Refused::SQLSTATE, &message);
                             } else {
                                 pg::error(&mut self.out, "ERROR", crate::limits::Refused::SQLSTATE, &message);
@@ -2140,6 +2158,9 @@ impl Session {
     /// A simple Query, and what it did to the gateway's own settings.
     async fn query<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8]) -> io::Result<Outcome> {
         let was = self.txn.status;
+        if was == b'I' && self.part.is_none() {
+            self.look_again();
+        }
         let outcome = self.run_query(conn, msg).await?;
         if let Some(text) = pg::parse_query(msg) {
             self.note_ran(&[text], was, matches!(outcome, Outcome::Done { error: false }), true);
@@ -2374,7 +2395,8 @@ impl Session {
     }
 
     /// The shard a statement goes to without looking at it: pinned, the
-    /// transaction's, an explicit key's, or the configured fixed shard.
+    /// transaction's, an explicit key's, the only one with the database
+    /// (`alone`), or the configured fixed shard.
     pub(crate) fn target_known(&self) -> Option<u32> {
         if let Some(p) = self.login.pinned {
             return Some(p);
@@ -2385,7 +2407,7 @@ impl Session {
         if let Some(k) = self.local_key.as_ref().or(self.route_key.as_ref()) {
             return Some(map.shard_of_block(k.block()));
         }
-        self.core.shared.cfg.fixed_shard
+        self.alone.or(self.core.shared.cfg.fixed_shard)
     }
 
     /// A session-level SET (or DISCARD ALL): run on the home shard and on
@@ -2489,6 +2511,9 @@ impl Session {
             self.error_ready(&code, &m);
             return Ok(Outcome::Done { error: true });
         }
+        if self.part.is_none() {
+            self.ask_before(text).await;
+        }
         self.stale_retried = false;
         let mut attempt = 0;
         loop {
@@ -2498,6 +2523,10 @@ impl Session {
             let (target, tkey) = self.decide_simple(&map, text).await;
             let outcome = match target {
                 Target::Refuse { sqlstate, message } => {
+                    // A schema change that no other shard could miss.
+                    if sqlstate == "0A000" && self.part.is_none() && crate::alone::changes(text) && Box::pin(self.ask_alone()).await {
+                        continue;
+                    }
                     let mut ran = None;
                     if sqlstate == "0A000" {
                         // Refused by a template, which may be of a schema
@@ -2561,6 +2590,9 @@ impl Session {
     /// The target of a simple query, and the template text it was decided
     /// by (for refutation).
     pub(crate) async fn decide_simple(&mut self, map: &ShardMap, text: &str) -> (Target, Option<Rc<str>>) {
+        if self.goes_alone() && crate::alone::of_the_server(text) {
+            return (needs_key(), None);
+        }
         if let Some(s) = self.target_known() {
             return (Target::Shard(s), None);
         }
@@ -2787,7 +2819,7 @@ impl Session {
             && let Some(idle) = self.core.take_idle(&self.session_key(shard), link.connection.get())
         {
             let told = self.core.told(idle.id);
-            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None, told, named: false });
+            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None, told, named: Named::No });
             if let Ok(mut t) = self.login.cancel.lock() {
                 t.push((shard, idle.backend_key));
             }
@@ -2819,7 +2851,7 @@ impl Session {
         match opened {
             Ok(Response::SessionOpened { backend_key, .. }) => {
                 let told = self.core.told(id);
-                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None, told, named: false });
+                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None, told, named: Named::No });
                 if let Ok(mut t) = self.login.cancel.lock() {
                     t.push((shard, backend_key));
                 }
@@ -2922,7 +2954,8 @@ impl Session {
     /// it by a route key of its own: only then does the shard run DDL that
     /// reads or empties a spread table's rows, on its own part of them. A
     /// client that named none is refused there (`RDB02`), since the other
-    /// shards would keep their rows and their schema. `false`: the shard
+    /// shards would keep their rows and their schema; not where no other
+    /// shard has the database (`alone`), and it is told that. `false`: the shard
     /// could not be told that it is no longer named, and its session is gone.
     ///
     /// Asked for when a statement starts, never between two of one batch or
@@ -2932,13 +2965,15 @@ impl Session {
         let map = self.core.map();
         // `fixed_shard`: the operator gave this gateway's clients one shard.
         let named = match key {
-            Some(k) => map.shard_of_block(k.block()) == shard,
-            None => self.login.pinned.is_none() && self.core.shared.cfg.fixed_shard == Some(shard) && map.shards().len() > 1,
+            Some(k) if map.shard_of_block(k.block()) == shard => Named::ByKey,
+            None if self.login.pinned.is_none() && self.alone == Some(shard) => Named::Alone,
+            None if self.login.pinned.is_none() && self.core.shared.cfg.fixed_shard == Some(shard) && map.shards().len() > 1 => Named::ByKey,
+            _ => Named::No,
         };
         if self.part.is_some() || self.txn.status == b'E' || self.vs.get(&shard).is_none_or(|vs| vs.named == named) {
             return true;
         }
-        let ask = crate::fanout::query_message(if named { "SET rdb.shard_named = on" } else { "SET rdb.shard_named = off" });
+        let ask = crate::fanout::query_message(named.told());
         match self.send_discarding(shard, &ask).await {
             Ok(()) => {
                 if let Some(vs) = self.vs.get_mut(&shard) {
@@ -2947,7 +2982,7 @@ impl Session {
                 true
             }
             // Its DDL is refused; the statement meets what this one met.
-            Err(_) if named => true,
+            Err(_) if named != Named::No => true,
             Err(e) => {
                 log::warn!("shard {shard} was not told that the client names it no more: {e}");
                 if let Some(vs) = self.drop_vs(shard)
@@ -2965,10 +3000,10 @@ impl Session {
     /// (a fan-out). `Some`: a shard could not be told, and the transaction
     /// open there is gone.
     pub(crate) async fn name_no_more(&mut self) -> Option<Outcome> {
-        if self.copy_shard.is_some() || !self.vs.values().any(|vs| vs.named) {
+        if self.copy_shard.is_some() || !self.vs.values().any(|vs| vs.named != Named::No) {
             return None;
         }
-        let named: Vec<u32> = self.vs.iter().filter(|(_, vs)| vs.named).map(|(s, _)| *s).collect();
+        let named: Vec<u32> = self.vs.iter().filter(|(_, vs)| vs.named != Named::No).map(|(s, _)| *s).collect();
         for shard in named {
             let inside = self.txn.shard == Some(shard) || self.txn.shards.contains(&shard);
             if !self.tell_named(shard).await && inside {
@@ -3277,7 +3312,13 @@ impl Session {
                 self.part = Some(shard);
                 let _ = Box::pin(self.end_part(true)).await;
             }
+            let of_one_shard = crate::alone::refused_on_one_shard(bytes);
             route::refute(&self.core, &self.login.database, src, text);
+            // A change to one shard of several, which is all of them for a
+            // database the others have not: sent again as such.
+            if of_one_shard {
+                Box::pin(self.ask_alone()).await;
+            }
             return Ok(Outcome::Retry);
         }
         let mut error = false;
@@ -3741,19 +3782,64 @@ impl Session {
     /// ReadyForQuery is not passed on. Any other goes as it is, and its shard
     /// keeps it open up to the client's Sync ([`Self::part`]).
     async fn batch<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &mut [u8], sync: bool) -> io::Result<Outcome> {
+        if self.txn.status == b'I' && self.part.is_none() {
+            self.look_again();
+        }
+        let noted = self.noted_in(batch);
+        if noted.iter().any(|text| matches!(local_of(text), Local::SetRouteKey { .. } | Local::Discard)) {
+            self.keep_key();
+        }
+        // A COMMIT ends the transaction as a Sync does.
+        let ends = noted.last().is_some_and(|text| matches!(local_of(text), Local::End { .. }));
+        let outcome = self.batch_from(conn, batch, noted, sync).await?;
+        // (The Sync behind the start of a COPY ends nothing.)
+        let over = ends || (sync && self.copy_shard.is_none() && self.copy_split.is_none());
+        self.settle_key_at_sync(matches!(outcome, Outcome::Done { error: false }), over);
+        Ok(outcome)
+    }
+
+    /// [`Self::batch`] but for what an error takes back of the route key;
+    /// `noted`: [`Self::noted_in`] it.
+    async fn batch_from<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &mut [u8], noted: Vec<String>, sync: bool) -> io::Result<Outcome> {
+        // A route key set ahead of the statement that needs it is known
+        // before that one is routed.
+        if self.part.is_none()
+            && self.copy_shard.is_none()
+            && self.copy_split.is_none()
+            && noted.iter().any(|text| matches!(local_of(text), Local::SetRouteKey { .. }))
+            && self.one_statement(batch).is_none()
+            && self.room_to_keep(named_cost(batch)).is_ok()
+        {
+            if let Some((ahead, failed)) = self.answer_ahead(batch) {
+                let rest = &mut batch[ahead..];
+                let outcome = if failed {
+                    Outcome::Done { error: true }
+                } else if matches!(rest.first(), Some(b'S' | b'H')) {
+                    if sync {
+                        let status = self.txn.status;
+                        pg::ready(&mut self.out, status);
+                    }
+                    Outcome::Done { error: false }
+                } else {
+                    let noted = self.noted_in(rest);
+                    self.batch_of(conn, rest, noted, sync).await?
+                };
+                return Ok(outcome);
+            }
+        }
+        self.batch_of(conn, batch, noted, sync).await
+    }
+
+    /// [`Self::batch`], or what of one the gateway has not answered yet;
+    /// `noted`: [`Self::noted_in`] it.
+    async fn batch_of<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &mut [u8], noted: Vec<String>, sync: bool) -> io::Result<Outcome> {
         let n = batch.len();
         if !sync && n >= 5 && !self.leaves_open(batch) {
             batch[n - 5] = b'S';
         }
         // The named statements it prepares are kept: refused before any of
         // the batch runs when there is no room for them.
-        let new: usize = pg::messages(batch)
-            .filter(|(t, _)| *t == b'P')
-            .filter_map(|(_, m)| pg::cstr(pg::body(m)).map(|(name, _)| (name, m)))
-            .filter(|(name, _)| !name.is_empty())
-            .map(|(name, m)| parse_cost(name, m))
-            .sum();
-        let noted = self.noted_in(batch);
+        let new = named_cost(batch);
         let was = self.txn.status;
         let start = self.out.len();
         let own = if self.part.is_some() || self.room_to_keep(new).is_err() {
@@ -3853,6 +3939,9 @@ impl Session {
         if self.part.is_none() && let Some(outcome) = self.name_no_more().await {
             return Ok(outcome);
         }
+        if self.part.is_none() {
+            self.ask_before_batch(batch).await;
+        }
         self.stale_retried = false;
         self.schema_rounds = 0;
         let mut attempt = 0;
@@ -3866,6 +3955,13 @@ impl Session {
             let (target, needs, tkey) = match self.decide_extended(&map, batch).await {
                 Ok(v) => v,
                 Err((code, msg)) => {
+                    if code == "0A000"
+                        && self.part.is_none()
+                        && self.batch_has(batch, crate::alone::changes)
+                        && Box::pin(self.ask_alone()).await
+                    {
+                        continue;
+                    }
                     // A fan-out whose parts were refused for a moving map
                     // goes again, as a routed statement does.
                     let mut ran = None;
@@ -4016,6 +4112,12 @@ impl Session {
                         }
                     }
                     if known.is_some() {
+                        // What the other shards have too is not one shard's.
+                        if self.goes_alone()
+                            && parsed.or_else(|| self.statements.get(name).map(|s| &*s.text)).is_some_and(crate::alone::of_the_server)
+                        {
+                            return Err(no_key());
+                        }
                         continue;
                     }
                     let (text, template) = match parsed {
@@ -4340,6 +4442,17 @@ fn fenced_for_a_move(reply: &[u8]) -> bool {
         }
     }
     error
+}
+
+/// What the named statements that `batch` prepares take of what a session
+/// keeps.
+fn named_cost(batch: &[u8]) -> usize {
+    pg::messages(batch)
+        .filter(|(t, _)| *t == b'P')
+        .filter_map(|(_, m)| pg::cstr(pg::body(m)).map(|(name, _)| (name, m)))
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, m)| parse_cost(name, m))
+        .sum()
 }
 
 /// Whether a shard's whole reply is one RDB02 refusal and nothing that took
@@ -4751,7 +4864,7 @@ pub(crate) mod tests {
         // A failed attempt ends the unnamed statement.
         s.after_extended(&parse("", 10), 0, 0, false);
         assert!(!s.statements.contains_key(""));
-        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None, told: s.core.told(1), named: false });
+        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None, told: s.core.told(1), named: Named::No });
         s.after_extended(&parse("", 10), 0, 1, true);
         s.deallocate(None, Some(1));
         assert!(!s.statements.contains_key("a") && s.statements.contains_key(""), "the unnamed one stays");
@@ -4786,7 +4899,7 @@ pub(crate) mod tests {
     fn on_shard(s: &mut Session, reports: &[(&'static str, String)]) {
         if !s.vs.contains_key(&0) {
             let told = s.core.told(1);
-            s.vs.insert(0, VSession { id: 1, connection: 7, parsed: HashMap::new(), backend_key: 0, pin: None, told, named: false });
+            s.vs.insert(0, VSession { id: 1, connection: 7, parsed: HashMap::new(), backend_key: 0, pin: None, told, named: Named::No });
         }
         s.core.tell(1, reports);
         s.take_reports();

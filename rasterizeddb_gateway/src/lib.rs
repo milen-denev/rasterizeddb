@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+mod alone;
 mod answers;
 #[cfg(feature = "config_api")]
 pub mod api;

@@ -108,6 +108,36 @@ fn declared(session: u64, made: &[TempTable], sql: &str) -> Option<String> {
     (!edits.is_empty()).then(|| sql_scan::put_in(sql, edits))
 }
 
+/// Whether `sql` is an `ALTER` or a `DROP SEQUENCE` of the session's own
+/// alone: no other session, and no other shard, has any of them.
+#[cfg(feature = "sharding")]
+pub(super) fn changes_own_alone(database: &Database, session: u64, temps: &[TempTable], sql: &str) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(1, "SEQUENCE") && (kw(0, "ALTER") || kw(0, "DROP"))) {
+        return false;
+    }
+    let (made, of_tables) = (made(database, session), of(database, temps));
+    let own = |name: &str| {
+        // (By its real name, where the statement was rewritten before.)
+        sequence_catalog::name_of_temporary(name).is_some()
+            || made.iter().any(|s| s.name == name)
+            || of_tables.iter().any(|s| s.named.name == name)
+    };
+    let mut at = if kw(2, "IF") { 4 } else { 2 };
+    while let Some((name, first, next)) = lock_set::relation_span_at(&toks, at) {
+        let qualified = next - first > 1;
+        if !(if qualified { toks.get(first).is_some_and(temp_tables::is_own_schema) } else { own(&name) }) {
+            return false;
+        }
+        if kw(0, "ALTER") || toks.get(next) != Some(&Tok::Punct(',')) {
+            return true;
+        }
+        at = next + 1;
+    }
+    false
+}
+
 /// Whether `sql` may name one: a look at its text.
 pub(super) fn may_name(temps: &[TempTable], sql: &str) -> bool {
     !temps.is_empty()

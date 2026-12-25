@@ -1495,6 +1495,9 @@ pub struct SessionCancel {
     /// (`SET rdb.shard_named`).
     #[cfg(feature = "sharding")]
     named: std::sync::atomic::AtomicBool,
+    /// ...or its gateway did, as no other shard has the database.
+    #[cfg(feature = "sharding")]
+    alone: std::sync::atomic::AtomicBool,
     /// The session's zone, and whether it is a MySQL or SQL Server client's
     /// (`statement_clock::front_end`), and may sum a boolean
     /// (`aggregate::booleans_are_numbers`): what its statements' parts on the
@@ -1581,6 +1584,8 @@ impl SessionCancel {
             #[cfg(feature = "sharding")]
             named: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
+            alone: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "sharding")]
             read_by: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "sharding")]
             reports: std::sync::Mutex::new(None),
@@ -1637,7 +1642,24 @@ impl SessionCancel {
     /// Whether the gateway's client named this shard itself.
     #[cfg(feature = "sharding")]
     pub(crate) fn shard_named(&self, named: bool) {
-        self.connection().named.store(named, std::sync::atomic::Ordering::Release);
+        let c = self.connection();
+        c.alone.store(false, std::sync::atomic::Ordering::Release);
+        c.named.store(named, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The gateway found the database on this shard alone: as if its client
+    /// had named the shard, but for what concerns more than the database.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn has_the_database_alone(&self) {
+        let c = self.connection();
+        c.alone.store(true, std::sync::atomic::Ordering::Release);
+        c.named.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// See [`Self::has_the_database_alone`].
+    #[cfg(feature = "sharding")]
+    pub(crate) fn is_for_a_database_alone(&self) -> bool {
+        self.connection().alone.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether a gateway chose this shard for its client, who does not know
