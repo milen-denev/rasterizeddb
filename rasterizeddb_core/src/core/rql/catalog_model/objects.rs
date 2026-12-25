@@ -839,7 +839,7 @@ pub(super) async fn procs(
             };
             let table_columns: Vec<(String, i64)> =
                 table.unwrap_or_default().into_iter().map(|(n, ty)| (n, types.oid_named(&ty))).collect();
-            let key = crate::core::rql::routine_rights::key(r);
+            let key = crate::core::rql::routine_rights::key(&r);
             ProcRow {
                 oid: routine_oid(&r.name, &r.arg_types),
                 owner: privileges::owner_of(acl, &key)
