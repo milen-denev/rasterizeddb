@@ -14589,6 +14589,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::at_local::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `ORDER BY x USING >` as `ORDER BY x DESC` (`rql::output_names`).
+    if let Some(text) = crate::core::rql::output_names::sort_operators(&stmt).map_err(|e| ("42809", e))? {
+        stmt = Cow::Owned(text);
+    }
     // `"Report Id"`: a quoted name's spaces as the stand-in every reader
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.

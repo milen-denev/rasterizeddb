@@ -95,6 +95,47 @@ pub(crate) fn bare_terms(sql: &str) -> Option<String> {
     (!edits.is_empty()).then(|| with_edits(sql, edits))
 }
 
+/// `sql` with `ORDER BY x USING <` written as the direction it is, `ASC`, and
+/// `USING >` as `DESC`; the refusal for an operator that sorts nothing.
+pub(crate) fn sort_operators(sql: &str) -> Result<Option<String>, String> {
+    if !super::distinct_on::has_word(sql, "USING") {
+        return Ok(None);
+    }
+    let Some(t) = Text::new(sql) else { return Ok(None) };
+    let mut edits = Vec::new();
+    for i in 1..t.t.len() {
+        if !t.is(i, "USING") {
+            continue;
+        }
+        // `OPERATOR(pg_catalog.<)`.
+        let spelled = t.is(i + 1, "OPERATOR") && t.paren(i + 2);
+        let mut lo = i + 1;
+        if spelled {
+            lo = if t.kind(i + 4) == Some(Kind::Dot) { i + 5 } else { i + 3 };
+        }
+        let mut hi = lo;
+        while t.kind(hi) == Some(Kind::Other)
+            && matches!(t.text(hi), "<" | ">" | "=" | "~")
+            && (hi == lo || t.t[hi - 1].end == t.t[hi].start)
+        {
+            hi += 1;
+        }
+        if hi == lo || spelled && hi != t.t[i + 2].mate {
+            continue;
+        }
+        let direction = match t.span(lo, hi) {
+            "<" => "ASC",
+            ">" => "DESC",
+            "~<~" => "COLLATE \"C\" ASC",
+            "~>~" => "COLLATE \"C\" DESC",
+            other => return Err(format!("operator {other} is not a valid ordering operator")),
+        };
+        let end = if spelled { hi } else { hi - 1 };
+        edits.push((t.t[i].start, t.t[end].end, format!(" {direction} ")));
+    }
+    Ok((!edits.is_empty()).then(|| with_edits(sql, edits)))
+}
+
 /// Whether the tokens `lo..hi` are a column's name, qualified or not, or a
 /// position.
 fn is_plain(t: &Text<'_>, lo: usize, hi: usize) -> bool {
@@ -327,6 +368,24 @@ mod tests {
         ] {
             assert_eq!(plain(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_sort_operator_is_a_direction() {
+        let read = |sql: &str| {
+            sort_operators(sql).map(|text| text.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")))
+        };
+        for (sql, expected) in [
+            ("SELECT a FROM t ORDER BY a USING <, b USING > NULLS LAST", "SELECT a FROM t ORDER BY a ASC , b DESC NULLS LAST"),
+            ("SELECT a FROM t ORDER BY a USING OPERATOR(pg_catalog.>)", "SELECT a FROM t ORDER BY a DESC"),
+            ("SELECT a FROM t ORDER BY a USING ~<~", "SELECT a FROM t ORDER BY a COLLATE \"C\" ASC"),
+        ] {
+            assert_eq!(read(sql), Ok(Some(expected.to_string())), "{sql}");
+        }
+        for sql in ["SELECT a FROM t JOIN u USING (a)", "CREATE INDEX i ON t USING btree (a)", "SELECT 'x using <'"] {
+            assert_eq!(read(sql), Ok(None), "{sql}");
+        }
+        assert_eq!(read("SELECT a FROM t ORDER BY a USING ="), Err("operator = is not a valid ordering operator".to_string()));
     }
 
     #[test]

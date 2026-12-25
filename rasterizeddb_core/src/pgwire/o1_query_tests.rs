@@ -76,3 +76,49 @@ async fn a_name_in_parentheses_sorts_by_what_the_name_does() {
     ])
     .await;
 }
+/// `lag` and `lead` have one type with their default, the wider of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_of_another_type_gives_the_wider() {
+    agree(&[
+        ("create table t (id int primary key, a int, b text, p numeric(6,2), s smallint, d date)", &[]),
+        ("insert into t values (1,10,'x',1.50,1,'2020-01-01'),(2,20,'y',2.25,2,'2020-01-02'),(3,30,null,3,3,'2020-01-03')", &[]),
+        ("select id, lag(a,1,1.5) over (order by id) from t order by id", &["1,1.5", "2,10", "3,20"]),
+        ("select id, lead(a,1,id+0.5) over (order by id desc) from t order by id", &["1,1.5", "2,10", "3,20"]),
+        ("select id, lag(p,1,0) over (order by id), lag(p,1,null) over (order by id), lead(p,1,'7') over (order by id) from t order by id", &["1,0,NULL,2.25", "2,1.50,1.50,3.00", "3,2.25,2.25,7"]),
+        ("select id, lag(p,1,0.555) over (partition by id%2 order by id) from t order by id", &["1,0.555", "2,0.555", "3,1.50"]),
+        ("select id, lag(s,1,100000) over (order by id) from t order by id", &["1,100000", "2,1", "3,2"]),
+        ("select id, lag(a,id,1.5) over (order by id) from t order by id", &["1,1.5", "2,1.5", "3,1.5"]),
+        ("select id, lag(a,-1,1.5) over (order by id) from t order by id", &["1,20", "2,30", "3,1.5"]),
+        ("select id, 1 + coalesce(lag(a,1,2.5) over (order by id), 0) as x from t order by x", &["1,3.5", "2,11", "3,21"]),
+        ("select id, lag(d,1,timestamp '2021-02-03 04:05:06') over (order by id) from t order by id", &["1,2021-02-03 04:05:06", "2,2020-01-01 00:00:00", "3,2020-01-02 00:00:00"]),
+        ("select pg_typeof(lag(a,1,2.5) over (order by id)), pg_typeof(lag(a,1,2::bigint) over (order by id)), pg_typeof(lag(s,1,0) over (order by id)) from t limit 1", &["numeric,bigint,integer"]),
+        ("select sum(x) from (select lag(a,1,1.5) over (order by id) x from t) q", &["31.5"]),
+        ("select id, lag(a,1,'x'::text) over (order by id) from t", &["!42883"]),
+        ("select id, lag(b,1,5) over (order by id) from t", &["!42883"]),
+        ("select id, lag(id>1,1,5) over (order by id) from t", &["!42883"]),
+        ("select id, lag(b,1,b||'q') over (order by id desc) from t order by id", &["1,y", "2,NULL", "3,NULL"]),
+    ])
+    .await;
+}
+
+/// `ORDER BY … USING`, and frames that cannot be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sort_operator_sorts() {
+    agree(&[
+        ("create table t (id int primary key, a int, b text)", &[]),
+        ("insert into t values (1,10,'x'),(2,20,'y'),(3,30,null)", &[]),
+        ("select id from t order by b using > nulls last", &["2", "1", "3"]),
+        ("select id, sum(a) over (order by b using >) from t order by id using >", &["3,30", "2,50", "1,60"]),
+        ("select string_agg(b, ',' order by b using >) from t", &["y,x"]),
+        ("select id from t order by a using operator(pg_catalog.>)", &["3", "2", "1"]),
+        ("select id from t order by b using =", &["!42809"]),
+        ("select id, sum(a) over (order by id rows id preceding) from t", &["!42P10"]),
+        ("select id, sum(a) over (order by id rows between current row and 1 preceding) from t", &["!42P20"]),
+        ("select id, sum(a) over (order by id rows 1 following) from t", &["!42P20"]),
+        ("select id, sum(a) over (w order by a) from t window w as (order by b)", &["!42P20"]),
+        ("select id, nth_value(a,0) over (order by id) from t", &["!22016"]),
+        ("select id, ntile(0) over (order by id) from t", &["!22014"]),
+    ])
+    .await;
+}
+

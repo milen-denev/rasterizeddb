@@ -654,6 +654,18 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         };
     }
 
+    match wider_defaults(expr, schema) {
+        Ok(None) => {}
+        Ok(Some(text)) => {
+            let label = alias.unwrap_or_else(|| name.to_ascii_lowercase());
+            return parse_around(&text, Some(label.clone()), schema).or_else(|| {
+                // (A NULL default, left out: still one call.)
+                parse(&text, schema).map(|read| read.map(|spec| WindowSpec { label, ..spec }))
+            });
+        }
+        Err(e) => return Some(Err(e)),
+    }
+
     let args_text = expr[open + 1..close].trim();
     if starts_with_word(args_text, "DISTINCT") {
         return Some(Err("DISTINCT is not implemented for window functions".to_string()));
@@ -773,8 +785,8 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         )));
     }
 
-    // A literal of the argument's type. A NUMERIC argument's cells are at
-    // its column's scale, which a literal is not encoded at; refused.
+    // A literal of the argument's type: [`wider_defaults`] wrote the others,
+    // and those of a NUMERIC, whose cells are at its column's scale.
     let mut default_expr = None;
     let default = match (arguments.get(2), &argument) {
         (None, _) | (_, None) => None,
@@ -835,6 +847,135 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         spec.collation = collation;
         spec
     }))
+}
+
+/// `expr` with each `lag` and `lead` whose default is of a wider type than
+/// its first argument written as the choice it is: the two have one type in
+/// PostgreSQL, the wider, and a window's values are stored as the argument's.
+fn wider_defaults(expr: &str, schema: &[SchemaField]) -> Result<Option<String>, String> {
+    use crate::core::rql::expr::{parse as read, static_type, yields_timestamp, Expr};
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (start, end) in window_calls(expr) {
+        let call = &expr[start..end];
+        let Some(open) = call.find('(') else { continue };
+        let name = call[..open].trim();
+        let lags = name.eq_ignore_ascii_case("lag");
+        if !lags && !name.eq_ignore_ascii_case("lead") {
+            continue;
+        }
+        let Some(close) = matching_paren(call, open) else { continue };
+        let arguments = split_arguments(&call[open + 1..close]);
+        let after = call[close + 1..].trim_start();
+        let &[value, n, default] = arguments.as_slice() else { continue };
+        if !starts_with_word(after, "OVER") {
+            continue;
+        }
+        let Some(window) = after["OVER".len()..].trim().strip_prefix('(').and_then(|w| w.strip_suffix(')')) else { continue };
+        let window = window.trim();
+        // (An argument or a default that is not read is refused by `parse`.)
+        let (Ok(field), Ok(parsed)) = (resolve_column(value, schema), read(default, schema)) else { continue };
+        let quoted = default.starts_with('\'')
+            && crate::core::sql_scan::skip_quoted(default.as_bytes(), 0) == Some(default.len());
+        let own = field.literal_type();
+        let given = match static_type(&parsed) {
+            DbType::DATETIME if yields_timestamp(&parsed) => DbType::TIMESTAMP,
+            ty => ty,
+        };
+        if matches!(parsed, Expr::Null) {
+            // (It is what a call without one gives.)
+            if own == DbType::DECIMAL {
+                out.push_str(&expr[cursor..start]);
+                out.push_str(&format!("{name}({value}, {n}) OVER ({window})"));
+                cursor = end;
+            }
+            continue;
+        }
+        let literal = matches!(parsed, Expr::Literal { .. });
+        let (taken, other) = match (kind_and_rank(&own), kind_and_rank(&given)) {
+            (Some((kind, _)), _) if quoted && kind != Kind::Number => continue,
+            _ if quoted && own != DbType::DECIMAL => continue,
+            _ if quoted => (String::new(), format!("CAST({default} AS numeric)")),
+            (Some((kind, _)), Some((of, _))) if kind != of => {
+                let shown = crate::core::value_codec::pg_input_type_name;
+                let offset = read(n, schema).map_or(DbType::I32, |e| static_type(&e));
+                return Err(format!(
+                    "function {}({}, {}, {}) does not exist",
+                    name.to_ascii_lowercase(),
+                    shown(&own),
+                    shown(&offset),
+                    shown(&given)
+                ));
+            }
+            (Some((Kind::Number, rank)), Some((_, of))) => {
+                let kept = own != DbType::DECIMAL && (rank == of || rank > of && (literal || rank <= 3));
+                if kept {
+                    continue;
+                }
+                (String::new(), format!("({default})"))
+            }
+            (Some((Kind::Moment, rank)), Some((_, of))) if rank != of => {
+                let ty = if rank.max(of) == 3 { "timestamp with time zone" } else { "timestamp" };
+                (ty.to_string(), format!("CAST({default} AS {ty})"))
+            }
+            _ => continue,
+        };
+        let value = format!("{name}({value}, {n}) OVER ({window})");
+        let value = if taken.is_empty() { value } else { format!("CAST({value} AS {taken})") };
+        // Whether the row that far away is one of the partition's.
+        let upper = window.to_ascii_uppercase();
+        let ends = ["ORDER BY", "ROWS", "RANGE", "GROUPS"].iter().filter_map(|word| find_word(&upper, word)).min();
+        let partition = window[..ends.unwrap_or(window.len())].trim();
+        let there = match n.parse::<i64>() {
+            Ok(n) if lags && n >= 0 => format!("row_number() OVER ({window}) > {n}"),
+            _ => format!(
+                "row_number() OVER ({window}) {} ({n}) BETWEEN 1 AND count(*) OVER ({partition})",
+                if lags { '-' } else { '+' }
+            ),
+        };
+        let unknown = if n.parse::<i64>().is_ok() { String::new() } else { format!("WHEN ({n}) IS NULL THEN NULL ") };
+        out.push_str(&expr[cursor..start]);
+        // (Alone it is the whole item; elsewhere the parentheses keep it one.)
+        let whole = start == 0 && end == expr.len();
+        out.push_str(if whole { "" } else { "(" });
+        out.push_str(&format!("CASE {unknown}WHEN {there} THEN {value} ELSE {other} END"));
+        out.push_str(if whole { "" } else { ")" });
+        cursor = end;
+    }
+    if cursor == 0 {
+        return Ok(None);
+    }
+    out.push_str(&expr[cursor..]);
+    Ok(Some(out))
+}
+
+/// The types among which `lag` and `lead` find one for a value and its
+/// default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Number,
+    Moment,
+    Text,
+    Truth,
+}
+
+/// The kind of `ty`, and how wide it is among its own; `None` for a type
+/// whose defaults are left to the cast.
+fn kind_and_rank(ty: &DbType) -> Option<(Kind, u8)> {
+    Some(match ty {
+        DbType::I16 => (Kind::Number, 1),
+        DbType::I32 => (Kind::Number, 2),
+        DbType::I64 => (Kind::Number, 3),
+        DbType::DECIMAL => (Kind::Number, 4),
+        DbType::F32 => (Kind::Number, 5),
+        DbType::F64 => (Kind::Number, 6),
+        DbType::DATE => (Kind::Moment, 1),
+        DbType::TIMESTAMP => (Kind::Moment, 2),
+        DbType::DATETIME => (Kind::Moment, 3),
+        DbType::STRING => (Kind::Text, 1),
+        DbType::BOOL => (Kind::Truth, 1),
+        _ => return None,
+    })
 }
 
 /// The offset of `LAG`/`LEAD`, the place of `NTH_VALUE` or the bucket count
@@ -1006,7 +1147,14 @@ fn build(
     let frame = match frame_at {
         None => Frame::default_for(!order_by.is_empty()),
         Some(_) if first.is_some() => Frame::default_for(!order_by.is_empty()),
-        Some(at) => parse_frame(&body[at..], order_by.first().map(|(f, _, _)| &f.db_type))?,
+        Some(at) => parse_frame(&body[at..], order_by.first().map(|(f, _, _)| &f.db_type)).map_err(|e| {
+            let words = frame_words(&body[at..]);
+            let reads = |word: &String| schema.iter().any(|f| f.name.eq_ignore_ascii_case(word.rsplit('.').next().unwrap_or(word)));
+            match words.first().filter(|_| !e.starts_with("42P20: ") && !e.starts_with("22")) {
+                Some(mode) if words[1..].iter().any(reads) => format!("42P10: argument of {mode} must not contain variables"),
+                _ => e,
+            }
+        })?,
     };
     // PostgreSQL's refusals of a frame its ORDER BY cannot carry (42P20).
     if frame.mode == FrameMode::Groups && order_by.is_empty() {
@@ -1110,7 +1258,14 @@ pub fn parse_around(expr: &str, alias: Option<String>, schema: &[SchemaField]) -
     match calls.as_slice() {
         [] => None,
         [(start, end)] if *start == 0 && *end == expr.len() => None,
-        _ => Some(around_calls(expr, &calls, alias, schema)),
+        _ => match wider_defaults(expr, schema) {
+            Ok(None) => Some(around_calls(expr, &calls, alias, schema)),
+            Ok(Some(text)) => {
+                let alias = alias.unwrap_or_else(|| crate::core::rql::distinct_on::figure_name(expr));
+                Some(around_calls(&text, &window_calls(&text), Some(alias), schema))
+            }
+            Err(e) => Some(Err(e)),
+        },
     }
 }
 
