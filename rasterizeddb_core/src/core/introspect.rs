@@ -3991,7 +3991,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG analytics.delete_marks = off",
         options: "on, off",
-        help: "whether a DELETE with a condition notes the rows it takes out of a column-only table's row groups, which a server before 1.2.10 cannot read, or writes each group that holds one again without them (rows noted already are left out either way; VACUUM FULL takes them away)",
+        help: "whether a DELETE with a condition notes the rows it takes out of a column-only table's row groups, which a server before 1.3.0 cannot read, or writes each group that holds one again without them (rows noted already are left out either way; VACUUM FULL takes them away)",
     },
     ConfigKey {
         section: "analytics",

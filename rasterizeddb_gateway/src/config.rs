@@ -148,7 +148,7 @@ pub struct Config {
     pub template_cache_per_core: usize,
     /// Statements routed by a template are refused by a shard whose schema
     /// has moved since, and routed again ([`crate::schema`]). On; off is
-    /// what gateways did before 1.2.10.
+    /// what gateways did before 1.3.0.
     pub schema_check: bool,
     pub template_cache_shared: usize,
     pub auth_cache_secs: u64,
@@ -252,7 +252,7 @@ pub struct Config {
     /// and prepared statements the client's had, and a client whose
     /// temporary tables or sequences, advisory locks or cursors went with its shard's
     /// restart is told so (`57P01`) and disconnected. `keep`: nothing is
-    /// asked and the session goes on without them, as before 1.2.10.
+    /// asked and the session goes on without them, as before 1.3.0.
     pub end_lost_sessions: bool,
     /// Per-database fair use (limits.rs), the defaults every database gets
     /// unless the configuration API gave it its own: client sessions on

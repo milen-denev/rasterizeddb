@@ -33,7 +33,7 @@ redis-cli -p 6379 -a secret PING
 | `--kv-eviction POLICY` | `noeviction` | Redis's `maxmemory-policy` |
 | `--kv-persist` | off | Save periodically and on clean shutdown |
 | `--kv-save-interval-secs N` | `300` | Interval between periodic saves |
-| `--kv-warm-restart` | off | Keep the store over a clean stop, for the next start only (since 1.2.10); nothing beside `--kv-persist` |
+| `--kv-warm-restart` | off | Keep the store over a clean stop, for the next start only (since 1.3.0); nothing beside `--kv-persist` |
 
 The Redis port serves every database of the server. Each database has a store
 of its own, and a client picks one when it logs in: `AUTH alice@shop <password>`
@@ -264,7 +264,7 @@ never half loaded. With `--kv-persist` the sweeper also saves every
 That is Redis's RDB without the AOF: a crash loses what changed since the last
 save.
 
-**Over an update.** With `--kv-warm-restart` (since 1.2.10) a clean stop writes
+**Over an update.** With `--kv-warm-restart` (since 1.3.0) a clean stop writes
 every database's store to `kv.warm` in that database's directory, once its
 connections have ended, and the next start reads it. Nothing is written while
 the server runs.

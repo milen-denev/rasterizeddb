@@ -69,7 +69,7 @@ transaction, from its start.
 | 40001 (serialization failure), 40P01 (deadlock) | true |
 | no connection could be opened, or it closed before the statement was sent | true |
 | a transaction's connection lost before its `COMMIT` was sent (`TransactionLost`, `CommitOutcomeUnknown` false) | true |
-| 57P03 from a gateway that says its refusals are exact (1.2.10 and later) | true |
+| 57P03 from a gateway that says its refusals are exact (1.3.0 and later) | true |
 | 57P03 from anything else | false |
 | 57P01, 08006, 08007, a timeout, a connection lost after a statement outside a transaction was sent | false |
 | a `COMMIT` that was sent and not answered (`CommitOutcomeUnknown`) | false |

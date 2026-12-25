@@ -110,22 +110,22 @@ pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
 pub const ROLLUP_DISTINCT_V1: &str = "rollup_distinct_v1";
 
 /// A column-only table in the directory has a PRIMARY KEY or a UNIQUE
-/// constraint (`columnar::store::keys`). A build before 1.2.10 would write
+/// constraint (`columnar::store::keys`). A build before 1.3.0 would write
 /// rows into it without looking for their keys in its row groups.
 pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
 
 /// A table in the directory has a `UNIQUE NULLS NOT DISTINCT` constraint or
-/// index (`UniqueKey::nulls_equal`). A build before 1.2.10 would take it for
+/// index (`UniqueKey::nulls_equal`). A build before 1.3.0 would take it for
 /// a plain one and let the second NULL in.
 pub const UNIQUE_NULLS_V1: &str = "unique_nulls_not_distinct_v1";
 
 /// A table in the directory has an exclusion constraint
-/// (`UniqueKey::exclusion`). A build before 1.2.10 would hold its columns
+/// (`UniqueKey::exclusion`). A build before 1.3.0 would hold its columns
 /// unique, which refuses rows that may stand.
 pub const EXCLUSION_V1: &str = "exclusion_constraints_v1";
 
 /// A table in the directory is partitioned by a `numeric`, `double
-/// precision`, `time` or `bytea` column. A build before 1.2.10 knows no such
+/// precision`, `time` or `bytea` column. A build before 1.3.0 knows no such
 /// key: it would read the parent as a table with no rows.
 pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
 
@@ -188,12 +188,12 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
     (CUSTOMER_KEYS_V1, [1, 2, 0]),
     (NUMERIC_WIDE_V1, [1, 2, 9]),
     (COLUMNAR_V1, [1, 2, 9]),
-    (ANALYTICS_TIME_UNIT_V1, [1, 2, 10]),
-    (ROLLUP_DISTINCT_V1, [1, 2, 10]),
-    (COLUMN_ONLY_KEYS_V1, [1, 2, 10]),
-    (UNIQUE_NULLS_V1, [1, 2, 10]),
-    (EXCLUSION_V1, [1, 2, 10]),
-    (PARTITION_KEY_TYPES_V1, [1, 2, 10]),
+    (ANALYTICS_TIME_UNIT_V1, [1, 3, 0]),
+    (ROLLUP_DISTINCT_V1, [1, 3, 0]),
+    (COLUMN_ONLY_KEYS_V1, [1, 3, 0]),
+    (UNIQUE_NULLS_V1, [1, 3, 0]),
+    (EXCLUSION_V1, [1, 3, 0]),
+    (PARTITION_KEY_TYPES_V1, [1, 3, 0]),
 ];
 
 /// What a directory with no flag answers: the first version that reads the
@@ -754,9 +754,9 @@ mod tests {
         assert_eq!(oldest_version(root.path()), Ok("1.1.0".to_string()));
         write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n"));
         assert_eq!(oldest_version(root.path()), Ok("1.2.9".to_string()));
-        // Compared as numbers: 1.2.10 is later than 1.2.9.
+        // The latest of them, compared as numbers.
         write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n{ROLLUP_DISTINCT_V1}\n"));
-        assert_eq!(oldest_version(root.path()), Ok("1.2.10".to_string()));
+        assert_eq!(oldest_version(root.path()), Ok("1.3.0".to_string()));
 
         write(&customer, &format!("{HEADER}\n"));
         let base = database(&format!("{}/b.0", super::BRANCH_BASES_DIR));

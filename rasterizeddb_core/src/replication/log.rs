@@ -1320,7 +1320,7 @@ const INTENTS_TRIM_AT: u64 = 1 << 20;
 /// has a schema change that nothing undoes, and that it was started. See
 /// [`AppliedState::mark_schema`].
 const SCHEMA_MARK: u64 = u64::MAX - 1;
-/// The mark of a release before 1.2.10, on any record of schema changes: all
+/// The mark of a release before 1.3.0, on any record of schema changes: all
 /// that the record had made stayed.
 const OLD_SCHEMA_MARK: u64 = u64::MAX;
 
@@ -1556,7 +1556,7 @@ pub struct InFlight {
     seq: u64,
     /// It was in flight when this node last stopped: how far is not known.
     pub found: bool,
-    /// A release before 1.2.10 had begun it, and left all it had made.
+    /// A release before 1.3.0 had begun it, and left all it had made.
     pub all_stayed: bool,
     /// The places in it of the statements this process has made since, which
     /// nothing undoes.

@@ -1384,7 +1384,7 @@ the budget it derives with the SIMD line. A unit whose hard limit is low
 proportionally smaller budget; set `LimitNOFILE` to at least 43,008 (or
 size `partition.open_budget` to it).
 
-*Since 1.2.10* an open partition holds four descriptors, and the budget counts
+*Since 1.3.0* an open partition holds four descriptors, and the budget counts
 it as four. The soft limit is still raised for ten each, which leaves room for
 staging files and spills; under a low hard limit the full budget of 4,096
 partitions needs 2,048 + 4,096 × 4 = 18,432, and what plain tables hold.
@@ -3275,7 +3275,7 @@ with a 125-byte name on both kinds:
   - A record an older binary wrote ASCII-filtered (`mykey`) cannot be
     dropped by its original name (`"my key"`: 42704), only by the stored
     one.
-  - `EXCLUDE` was accepted and not stored. (Enforced since 1.2.10.)
+  - `EXCLUDE` was accepted and not stored. (Enforced since 1.3.0.)
   - After `RENAME TO`, a one-column primary key is matched as
     `<new>_pkey`, where PostgreSQL keeps the constraint's name
     `<old>_pkey`. A composite one keeps its sidecar name `<old>_pkey`, so

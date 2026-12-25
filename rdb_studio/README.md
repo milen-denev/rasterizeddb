@@ -380,7 +380,7 @@ the server will say.
 
 ### Marks
 
-Where the server has them (1.2.10), the panel under the catalogue lists the
+Where the server has them (1.3.0), the panel under the catalogue lists the
 marks: when each was taken, whether its log is archived, whether a snapshot can
 be restored to it, and on a cluster the shard and the map it belongs to. **TAKE
 MARK** (`CLUSTER BACKUP MARK`) and **DROP** ask first. A press on a mark aims
@@ -401,7 +401,7 @@ Members and splits are changed with `rdb-shard`.
 
 ## Broker
 
-READ (`BROKER READ`) and SELECT (`broker_read`, 1.2.10) take nothing; POP takes
+READ (`BROKER READ`) and SELECT (`broker_read`, 1.3.0) take nothing; POP takes
 and acknowledges. SELECT opens the query in the editor, to filter, join and
 export there. PUBLISH sends at once; IN A TRANSACTION opens the statement in the
 editor between `BEGIN` and `COMMIT`, and the message is sent at the commit.

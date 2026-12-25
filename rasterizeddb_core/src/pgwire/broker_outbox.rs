@@ -25,7 +25,7 @@
 //! sends what it left behind once it leads again ([`follow_leadership`]).
 //!
 //! `SET broker.publish_in_transaction = 'immediate'` sends at the statement,
-//! as every release before 1.2.10 did, whatever becomes of the block.
+//! as every release before 1.3.0 did, whatever becomes of the block.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};

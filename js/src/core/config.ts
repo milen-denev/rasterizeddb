@@ -57,7 +57,7 @@ export interface ClientConfig {
   database?: string;
   /** The role a trust connection runs as. */
   role?: string;
-  /** What `pg_stat_activity` lists the connections as (`application_name`). Default `rastcp`; servers before 1.2.10 always say `rastcp`. */
+  /** What `pg_stat_activity` lists the connections as (`application_name`). Default `rastcp`; servers before 1.3.0 always say `rastcp`. */
   applicationName?: string;
   /** Default: `password` when a password is given, else `trust`. */
   login?: 'password' | 'peer' | 'trust';

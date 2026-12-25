@@ -525,7 +525,7 @@ pub struct HelloAck {
     pub knows: u32,
 }
 
-/// The statements of 1.2.10, in [`HelloAck::knows`].
+/// The statements of 1.3.0, in [`HelloAck::knows`].
 pub const KNOWS_1_2_10: u32 = 1;
 
 impl HelloAck {

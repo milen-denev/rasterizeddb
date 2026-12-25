@@ -514,8 +514,8 @@ Tests:
   reservation covers, is known only to its node in certified mode and with
   statement replication.
 - The ids of a hash-partitioned table's rows that were deleted before a member
-  first applied one with 1.2.10 are not known to it once it was started again,
-  unless a leader of 1.2.10 has been stopped cleanly since, which records them.
+  first applied one with 1.3.0 are not known to it once it was started again,
+  unless a leader of 1.3.0 has been stopped cleanly since, which records them.
   Nor, after a start, are ids of an attached partition without a default of its
   own that were taken by inserts and deleted.
 - In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose

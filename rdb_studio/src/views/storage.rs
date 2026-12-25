@@ -24,7 +24,7 @@
 //! operator would want to be interrupted about: a primary below the free-space
 //! floor, and a table that is not reaching a backup the pool has.
 //!
-//! # Storage limits (1.2.10)
+//! # Storage limits (1.3.0)
 //!
 //! `SHOW DATABASE QUOTA` answers for the session's own database, and for an
 //! administrator also for every other one with a limit. The page lists them

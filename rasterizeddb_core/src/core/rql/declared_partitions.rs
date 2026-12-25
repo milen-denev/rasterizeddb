@@ -333,7 +333,7 @@ impl Kind {
         !matches!(self, Kind::Text | Kind::Padded | Kind::Uuid)
     }
 
-    /// Whether a build before 1.2.10 has no such key
+    /// Whether a build before 1.3.0 has no such key
     /// (`incompat::PARTITION_KEY_TYPES_V1`).
     fn is_later(self) -> bool {
         matches!(self, Kind::Numeric | Kind::Double | Kind::Time | Kind::Bytes)
@@ -2417,7 +2417,7 @@ pub(crate) fn referencing_now<'a>(
         let Some(parent) = partition_of(database, table, tx).await? else { return Ok((own, None)) };
         let (itself, mut keys): (Vec<_>, Vec<_>) =
             database.referencing_keys(&parent).into_iter().partition(|(child, _)| child.eq_ignore_ascii_case(&parent));
-        // A partition made before 1.2.10 names itself where the parent does.
+        // A partition made before 1.3.0 names itself where the parent does.
         if !itself.is_empty() {
             let partitions: Vec<String> = database
                 .declared_partitions
@@ -2445,7 +2445,7 @@ pub(crate) fn referencing_now<'a>(
 }
 
 /// The foreign key `fk` of the partition `table` onto itself, as the one onto
-/// its parent it stands for: what a partition made before 1.2.10 has. `None`
+/// its parent it stands for: what a partition made before 1.3.0 has. `None`
 /// for any other key.
 pub(crate) fn onto_the_parent<'a>(
     database: &'a Arc<Database>,

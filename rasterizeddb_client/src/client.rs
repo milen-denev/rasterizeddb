@@ -93,7 +93,7 @@ pub struct Options {
     /// What the client calls itself: the `application_name` its connections
     /// are listed under in `pg_stat_activity`. `None` (the default) is
     /// `rastcp`. The server keeps the first 63 bytes. A server older than
-    /// 1.2.10 does not know the request and lists `rastcp` as before.
+    /// 1.3.0 does not know the request and lists `rastcp` as before.
     pub application_name: Option<String>,
 }
 

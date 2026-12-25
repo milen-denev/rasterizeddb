@@ -31091,7 +31091,7 @@ async fn alter_table_action(
         // A foreign key's rows checked now, as `ADD` would have checked
         // them without `NOT VALID` (23503 for the first orphan, and nothing
         // written); its record says so then. One that does not say it was
-        // added `NOT VALID` is checked all the same: a release before 1.2.10
+        // added `NOT VALID` is checked all the same: a release before 1.3.0
         // kept no mark of it. A CHECK is the same. A UNIQUE or
         // primary key was checked when it was added: a no-op. A name no
         // constraint has is 42704, as in PostgreSQL (P4 round 3): reported as
@@ -33414,7 +33414,7 @@ async fn alter_table_action(
                         if !rows_go_to_groups(database, tx) && row_count > 0 {
                             return ddl_error(&format!(
                                 "0A000: ALTER TABLE … DROP NOT NULL is not supported on column-only table \"{}\" while rows wait in its \
-                                 row files: they are not moved into row groups until every member of the Raft group runs 1.2.10",
+                                 row files: they are not moved into row groups until every member of the Raft group runs 1.3.0",
                                 plan.table_name
                             ));
                         }
@@ -39911,14 +39911,14 @@ async fn execute_with_need_inner(
                                         Ok(left) if left.rows == 0 && left.closed => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",
-                                            format!("a server before 1.2.10 cannot read \"{name}\": what was deleted from its row groups stays on record here"),
+                                            format!("a server before 1.3.0 cannot read \"{name}\": what was deleted from its row groups stays on record here"),
                                         ),
                                         Ok(left) if left.rows > 0 => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",
                                             format!(
                                                 "\"{name}\" keeps {} deleted rows in its row groups that a transaction may still see; \
-                                                 a server before 1.2.10 cannot read the table until VACUUM FULL has run without one",
+                                                 a server before 1.3.0 cannot read the table until VACUUM FULL has run without one",
                                                 left.rows
                                             ),
                                         ),

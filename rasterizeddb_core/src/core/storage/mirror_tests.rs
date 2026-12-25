@@ -110,7 +110,7 @@ async fn appends_at_once_land_alike_in_every_copy() {
     assert!(pair.notes().is_empty(), "{:?}", pair.notes());
 }
 
-/// A copy a version before 1.2.10 left with the records in another order: the
+/// A copy a version before 1.3.0 left with the records in another order: the
 /// same length, and no mark. Compared and rebuilt at the first open, and not
 /// compared again at the second.
 #[tokio::test(flavor = "multi_thread")]

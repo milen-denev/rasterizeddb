@@ -15,7 +15,7 @@
 //! own, and an `UPDATE` or `DELETE` of several rows is one savepoint more.
 //! All of them are recorded prepared in one write of the status log, and a
 //! line names them, `<gid> <id>` and, for a transaction that has any,
-//! `<TAB><savepoint>,<savepoint>…`. A server older than 1.2.10 refuses a file
+//! `<TAB><savepoint>,<savepoint>…`. A server older than 1.3.0 refuses a file
 //! with such a line ("a malformed id") in each PREPARE, COMMIT PREPARED and
 //! ROLLBACK PREPARED: it would commit the first id's rows alone.
 //!
@@ -558,7 +558,7 @@ impl Database {
                     }
                 }
                 Ok(None) => log::warn!(
-                    "prepared transaction \"{gid}\" has no record of its locks (it was prepared by a server older than 1.2.10, \
+                    "prepared transaction \"{gid}\" has no record of its locks (it was prepared by a server older than 1.3.0, \
                      or restored at a backup mark): until it ends, rows it only locked and the tables it wrote are not protected, \
                      and a serializable transaction is not checked against it"
                 ),

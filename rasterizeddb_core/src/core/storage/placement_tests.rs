@@ -1372,7 +1372,7 @@ async fn labels_in(dir: &std::path::Path, table: &str) -> String {
 
 /// A backup location has the outcomes of its rows' transactions with it, so
 /// opened as a database it shows what the original did: rows written, changed
-/// and deleted, and none of an undone transaction. It had none before 1.2.10:
+/// and deleted, and none of an undone transaction. It had none before 1.3.0:
 /// every table read as empty, and a vacuum then deleted the rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_opened_as_a_database_shows_the_same_rows() {
@@ -1399,7 +1399,7 @@ async fn a_backup_opened_as_a_database_shows_the_same_rows() {
 }
 
 /// A copy with rows and no record of which transactions committed, as every
-/// backup location written before 1.2.10 is, is not opened, and not changed.
+/// backup location written before 1.3.0 is, is not opened, and not changed.
 /// With the two files the refusal names it opens with its rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_without_the_outcomes_is_refused_and_left_alone() {

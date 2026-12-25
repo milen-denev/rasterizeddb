@@ -845,7 +845,7 @@ pub fn parse_statement_records(grid: &Grid) -> Vec<StatementRecord> {
 }
 
 pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
-    // A server from before 1.2.10 has neither column.
+    // A server from before 1.3.0 has neither column.
     let kept = |row, column: &str| {
         grid.column_index(column)?;
         Some(grid.value(row, column).unwrap_or_default().trim().to_string())
@@ -1209,7 +1209,7 @@ pub fn rollover_sql() -> &'static str {
     "BACKUP ROLLOVER"
 }
 
-/// The named points of the archive (RasterizedDB 1.2.10). An older server
+/// The named points of the archive (RasterizedDB 1.3.0). An older server
 /// answers it as a parameter it does not know; see [`parse_backup_marks`].
 pub const BACKUP_MARKS_SQL: &str = "SHOW CLUSTER MARKS";
 
@@ -1257,7 +1257,7 @@ pub fn drop_mark_sql(name: &str) -> Result<String, String> {
     Ok(format!("CLUSTER BACKUP DROP MARK {}", mark_name(name)?))
 }
 
-/// What the database holds and what it may (RasterizedDB 1.2.10); `None`
+/// What the database holds and what it may (RasterizedDB 1.3.0); `None`
 /// where there is no such statement.
 pub fn database_quota_sql(flavor: Flavor) -> Option<&'static str> {
     matches!(flavor, Flavor::Rasterized).then_some("SHOW DATABASE QUOTA")
@@ -1989,7 +1989,7 @@ pub const SHOW_SHARD_LOAD_SQL: &str = "SHOW SHARD LOAD";
 /// Two-phase parts prepared on the shard reached.
 pub const SHOW_PREPARED_SQL: &str = "SHOW PREPARED TRANSACTIONS";
 /// The reached shard's Raft group, the clone split it is a side of, and its
-/// commit clock (1.2.10). Read only: `rdb-shard` changes members and splits.
+/// commit clock (1.3.0). Read only: `rdb-shard` changes members and splits.
 pub const SHOW_SHARD_MEMBERS_SQL: &str = "SHOW SHARD MEMBERS";
 pub const SHOW_SHARD_SPLIT_SQL: &str = "SHOW SHARD SPLIT";
 pub const SHOW_SHARD_CLOCK_SQL: &str = "SHOW SHARD CLOCK";
@@ -5108,7 +5108,7 @@ pub fn broker_select_probe_sql(topic: &str) -> String {
     format!("SELECT count(*) FROM broker_read({}, max_rows => 0)", broker_quote(topic))
 }
 
-/// A `SELECT` of a topic's messages (RasterizedDB 1.2.10) from the read
+/// A `SELECT` of a topic's messages (RasterizedDB 1.3.0) from the read
 /// controls. It takes nothing from any subscription.
 pub fn broker_select_sql(topic: &str, form: &BrokerReadForm) -> Result<String, String> {
     let mut arguments = broker_name("A topic", topic)?;

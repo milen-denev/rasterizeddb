@@ -424,7 +424,7 @@ pub struct BackupConfig {
     /// between snapshots. The price is one object per piece: more requests,
     /// and a catalogue entry for each (manifest version 7).
     pub incremental_chunk_bytes: u64,
-    /// What came with 1.2.10, every part of it off by default.
+    /// What came with 1.3.0, every part of it off by default.
     pub options: BackupOptions,
 }
 

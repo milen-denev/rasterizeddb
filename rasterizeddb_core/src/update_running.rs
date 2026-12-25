@@ -2,7 +2,7 @@
 //! program now at its path ([`crate::handover`]) and says what became of it.
 //!
 //! It asks before it does anything: the running server whether it reports a
-//! handover (`--supports handover-report`; one before 1.2.10 is ended by
+//! handover (`--supports handover-report`; one before 1.3.0 is ended by
 //! `SIGUSR2`), and that server asks the new program. Then it sends the signal
 //! and waits. The server reports to a datagram socket this process holds
 //! ([`crate::handover::report_name`]); a report counts only when the kernel
@@ -200,7 +200,7 @@ mod linux {
         loop {
             match child.try_wait() {
                 Ok(Some(s)) if s.success() => return Ok(()),
-                Ok(Some(_)) => return Err((RESTART, format!("process {pid} runs a version before 1.2.10"))),
+                Ok(Some(_)) => return Err((RESTART, format!("process {pid} runs a version before 1.3.0"))),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
                 other => {
                     let _ = child.kill();

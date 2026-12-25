@@ -118,9 +118,9 @@ record absolute offsets, so they are valid against any copy. That is what makes
 a backup directory directly usable rather than only an archive.
 
 One lock per file keeps that order: a write to the primary and the same write to
-each backup are made under it. Before 1.2.10 there was none, and two sessions
+each backup are made under it. Before 1.3.0 there was none, and two sessions
 writing to one table at once could leave a backup with their records the other
-way round, at the same length. See "The first start of 1.2.10" below.
+way round, at the same length. See "The first start of 1.3.0" below.
 
 Backup appends always take the immediate path, whatever the caller asked for.
 The deferred path stages into a per-file temp buffer that a background task
@@ -152,7 +152,7 @@ avoid. `__mirror_compared` in the backup location lists the files it is known of
 They are compared again when either file is another one than it was (a restore),
 when the location is added, enabled or made a backup again, and when the copy's
 record of committed transactions is not the original's, as after a power cut or
-after a version before 1.2.10 has written to the database.
+after a version before 1.3.0 has written to the database.
 
 A rebuild writes the new copy as `__mirror_new.<name>` and puts it in the old
 one's place when it is whole and on disk, so a crash leaves one of the two. The
@@ -164,7 +164,7 @@ that replaced the primary's file, for one. `__mirror_incomplete` (below) is ther
 until that is done and on disk, since a copy cut off in between has neither the
 old bytes nor the new ones.
 
-#### The first start of 1.2.10
+#### The first start of 1.3.0
 
 The first start after the upgrade compares every mirrored file with its copy and
 rebuilds those that differ. It takes as long as reading the database twice, and
@@ -182,7 +182,7 @@ primary disk. Those are different failures.
 ### Opening a copy
 
 When the original is gone, its backup location is a database: point `--location`
-at it. Since 1.2.10 it holds, besides the files of the mirrored tables and the
+at it. Since 1.3.0 it holds, besides the files of the mirrored tables and the
 catalogue, the record of which transactions committed (`db_transactions.status`),
 the mark of the ids in use (`db_transactions.next`) and the on-disk features they
 need (`incompat_features`). Indexes that are files are not copied, and are built
@@ -196,12 +196,12 @@ Two kinds of copy are **not opened**. Both are refused before the log is replaye
 or anything in the directory is written, and the error says what to do:
 
 - **It holds rows and has no `db_transactions.status`.** Every backup location a
-  version before 1.2.10 wrote is one. Opened, each row would read as never
+  version before 1.3.0 wrote is one. Opened, each row would read as never
   committed: the tables look empty, and the first vacuum deletes what is in them,
   which is what those versions did. Its rows may also be in another order than
   their pointers say (see above). Stop the original, copy
   `db_transactions.status` and `db_transactions.next` from its directory into the
-  copy, and start again. Better, start the original with 1.2.10 once, while it is
+  copy, and start again. Better, start the original with 1.3.0 once, while it is
   there: it adds both.
 - **It has a file `__mirror_incomplete`.** Its files are not of one moment: the
   location was added, enabled or made a backup and the original was not started
@@ -250,7 +250,7 @@ before the location existed and cannot be swapped underneath a live table. The
 
 Partitioned tables are not mirrored, and a database with a mirror opens none. So
 a database that has one is refused a backup location, whether it is added, turned
-into one, enabled or confirmed. Before 1.2.10 it was accepted, and the tables did
+into one, enabled or confirmed. Before 1.3.0 it was accepted, and the tables did
 not open after the next restart until it was dropped.
 
 ## S3 backups

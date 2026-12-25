@@ -470,7 +470,7 @@ outcome, over a restart too (`rdb_prepared.<id>`). Which others it had
 dependencies with is not known after the restart, so, as in PostgreSQL, it
 counts as having them both ways: until it ends, a serializable transaction that
 reads what it wrote or writes what it read gets 40001. One that was prepared by
-a server older than 1.2.10 has no such record and is not checked; the server log
+a server older than 1.3.0 has no such record and is not checked; the server log
 names it at the start.
 
 Only serializable transactions are tracked and only they are failed;

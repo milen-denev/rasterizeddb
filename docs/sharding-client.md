@@ -212,7 +212,7 @@ how long. `--snapshot` takes a full snapshot of every shard first.
 
 Before the shards are marked, `backup` waits until every decided transaction
 is finished on every shard, in every database of the backup. A server older
-than 1.2.10 lists one database's at a time, so there the tool connects to each
+than 1.3.0 lists one database's at a time, so there the tool connects to each
 with the login it was given. It warns of the databases that do not take the
 login, or do not let it list them, and goes on: a transaction of theirs may then be in the backup on some
 shards only.

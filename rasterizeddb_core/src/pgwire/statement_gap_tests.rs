@@ -1,5 +1,5 @@
 //! Statements that were refused, or answered otherwise than by PostgreSQL,
-//! until 1.2.10. Every answer is PostgreSQL 18's, written as in
+//! until 1.3.0. Every answer is PostgreSQL 18's, written as in
 //! `type_round_tests`.
 
 use super::feature_round_tests::{db, db_for, q};

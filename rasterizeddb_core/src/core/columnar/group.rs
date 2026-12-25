@@ -16,12 +16,12 @@
 //!   says which (`super::store::Changes`).
 //! - `MARKS` (kind 4): group id, a transaction, and the rows of the group it
 //!   deleted ([`super::marks`]). Only a column-only table has them, and only
-//!   once some of a group's rows were deleted; a server before 1.2.10
+//!   once some of a group's rows were deleted; a server before 1.3.0
 //!   refuses a table with such a record.
 //! - `FILL` (kind 5): a schema field's write order, a transaction, and the
 //!   value the rows of every group written without that field have in it
 //!   ([`Fill`]). Only a column-only table has them, and only once a column
-//!   was added with a `DEFAULT` to the rows it had; a server before 1.2.10
+//!   was added with a `DEFAULT` to the rows it had; a server before 1.3.0
 //!   refuses a table with such a record.
 //!
 //! Records are framed by [`crate::core::framed_log`] (length, CRC, torn-tail
@@ -340,7 +340,7 @@ pub struct Manifest {
     pub marks: HashMap<u64, Marks>,
     /// What the groups written without a field have in it, oldest first.
     pub fills: Vec<Fill>,
-    /// Whether it has a record a server before 1.2.10 does not read (of
+    /// Whether it has a record a server before 1.3.0 does not read (of
     /// deleted rows, or a [`Fill`]), one that still says something or not.
     pub marked: bool,
     /// Bytes of intact records; a torn tail after it is cut before appending.

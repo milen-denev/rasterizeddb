@@ -173,7 +173,7 @@ would store values no query could match.
 **`json[]` and `jsonb[]` columns.** Each element is a document: one that is not
 JSON is refused (22P02), and `to_json` of the array nests them. A `jsonb[]` is
 compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
-`{"a": 1.0}` are one. A column declared before 1.2.10 holds `text[]`, compares
+`{"a": 1.0}` are one. A column declared before 1.3.0 holds `text[]`, compares
 as that and still reads as that; `ALTER TABLE t ALTER COLUMN c TYPE jsonb[] USING
 c::jsonb[]` makes it one of documents.
 
@@ -195,7 +195,7 @@ are `bigint` and `text`, so:
 
 - a column that a table declares `oid`, `name` or `"char"` is described as one,
   and an `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger
-  number is 22003); one declared before 1.2.10 stays `bigint` or `text` until
+  number is 22003); one declared before 1.3.0 stays `bigint` or `text` until
   `ALTER COLUMN ... TYPE oid`. A `name` is cut at 63 bytes and a `"char"` at
   one where a column takes it. A cast to `name` counts 63 characters, and
   `"char"` values past ASCII (`\303`) sort as that text;
@@ -232,7 +232,7 @@ are `bigint` and `text`, so:
     and the row or key in an error's DETAIL, have the number, not the name;
   - there are no columns of `regoper`, `regoperator`, `regcollation`,
     `regconfig` or `regdictionary`, nor of an array of any of these types;
-  - a server before 1.2.10 reads such a column as a `bigint`;
+  - a server before 1.3.0 reads such a column as a `bigint`;
   - `CREATE TABLE ... AS` of an array of them makes a `text[]` of the names;
   - a column of these types that a PL/pgSQL function gives (`RETURNS TABLE (c
     regclass)`, `RETURNS SETOF regtype`) is the name as a `text`: compare it
@@ -319,7 +319,7 @@ An interval is read in PostgreSQL's forms: units, the SQL standard's (`'1-2'`,
 `'3 4:05:06'`, `INTERVAL '1 2' DAY TO HOUR`) and ISO 8601's, with and without
 its letters. `interval <fields>` says what a number without a unit is, in a cast,
 a typed literal and a value written for such a column: `'5'` is five hours in an
-`interval hour` column, where before 1.2.10 it was stored as none.
+`interval hour` column, where before 1.3.0 it was stored as none.
 
 A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
 the ends of their range as in PostgreSQL, on the wire too, and an `interval`
@@ -327,7 +327,7 @@ holds them as PostgreSQL 17 does: `age` and the difference of two timestamps are
 infinite where one of them is. A `numeric` has no infinity here, so `extract` of
 a field that only grows (`year`, `epoch`, `julian`) of an infinite value is
 refused; `date_part`, whose answer is a `double precision`, gives `Infinity`.
-Releases before 1.2.10 refused to store an infinity, and one of them shows an
+Releases before 1.3.0 refused to store an infinity, and one of them shows an
 infinite interval as `178956970 years 7 mons …`. The MySQL and SQL Server front ends have none: they refuse the
 word, and show one stored by a PostgreSQL client as the word.
 
@@ -336,7 +336,7 @@ varying(n)` one up to `n` (22001), on every write path; the length is in
 `format_type`, `information_schema` and a dump. A bare `bit` is `bit(1)` in
 PostgreSQL and has no length here, since an older dump says `bit` for every
 `bit(n)`; it is shown, and dumped, as `"bit"`, PostgreSQL's own spelling of a
-`bit` with no length. A `bit(n)` column created before 1.2.10 has none either:
+`bit` with no length. A `bit(n)` column created before 1.3.0 has none either:
 `ALTER TABLE … ALTER COLUMN c TYPE bit(n)` gives it one, and is refused while a
 stored value has another length. The length of an array's elements (`bit(3)[]`)
 is kept to, and is not shown, as with every array.
@@ -344,7 +344,7 @@ is kept to, and is not shown, as with every array.
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
 `::bit(n)` fills with zeros at the right (and cuts), a bare `::bit` is
-`::bit(1)` (it kept every bit before 1.2.10; `::"bit"` keeps them),
+`::bit(1)` (it kept every bit before 1.3.0; `::"bit"` keeps them),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
 so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). They work in a
@@ -594,7 +594,7 @@ Where it differs from PostgreSQL:
 - A row's column is typed `text` on the wire.
 - The labels of a type a column has are kept in a constraint of at most 16 KiB,
   as is every CHECK: a column of a type with more is refused. Releases before
-  1.2.10 do not read one of more than 512 bytes.
+  1.3.0 do not read one of more than 512 bytes.
 
 ### Domains
 
@@ -838,8 +838,8 @@ rule, and finds the conflicting row by its arbiter key as the column stores it
 
 `UNIQUE NULLS NOT DISTINCT` works in a table definition, `ALTER TABLE` and
 `CREATE UNIQUE INDEX`, where a `NULL` equals a `NULL`; `ON CONFLICT` finds the
-row by it. A server older than 1.2.10 does not open a data directory that has
-used it, and a Raft group takes it once every member runs 1.2.10.
+row by it. A server older than 1.3.0 does not open a data directory that has
+used it, and a Raft group takes it once every member runs 1.3.0.
 
 **Exclusion constraints** work in a table definition and with `ALTER TABLE …
 ADD`, named or not: `EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT
@@ -872,8 +872,8 @@ PostgreSQL.
   `WITH =`. A column-only table takes no exclusion constraint (`0A000`).
 - `pg_constraint` (`contype` `x`), `pg_index`, `pg_get_constraintdef`, `\d` and
   `pg_dump` show them.
-- A server older than 1.2.10 does not open a data directory that has had one, and a
-  Raft group takes one once every member runs 1.2.10. Up to 1.2.9 the clause was
+- A server older than 1.3.0 does not open a data directory that has had one, and a
+  Raft group takes one once every member runs 1.3.0. Up to 1.2.9 the clause was
   accepted and nothing was kept of it: a table made then has no such constraint
   until it is added.
 
@@ -960,7 +960,7 @@ table it is refused (0A000), and `LIKE … INCLUDING CONSTRAINTS` does not copy 
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
-move it, and since 1.2.10 a `ROLLBACK`, or one to a savepoint, puts it back;
+move it, and since 1.3.0 a `ROLLBACK`, or one to a savepoint, puts it back;
 until the transaction ends other sessions that want a value of it wait, within
 their `lock_timeout`. As in PostgreSQL, a `setval` is not taken back, but for
 one that follows a `RESTART` in the same transaction. A transaction with such a
@@ -1285,7 +1285,7 @@ What a database written by an older binary holds, read by this one:
   name makes it their parent again, and a later `DROP TABLE` of it is refused
   with 2BP01 naming them; drop them (`DROP CONSTRAINT`) or use `DROP TABLE …
   CASCADE`.
-- **A key added `NOT VALID` by a release before 1.2.10 looks like any other
+- **A key added `NOT VALID` by a release before 1.3.0 looks like any other
   key**: those kept no mark of it. A key added since says so
   (`pg_constraint.convalidated`, `pg_get_constraintdef`) until `VALIDATE
   CONSTRAINT` has checked its rows; that checks an older key's rows too, so

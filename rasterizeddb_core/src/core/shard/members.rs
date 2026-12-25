@@ -102,7 +102,7 @@ fn all_said(asked: &[NodeId], known: Option<&BTreeSet<NodeId>>) -> Result<(), St
         // (The next look makes it cheap.)
         None => Ok(()),
         Some(id) => Err(format!(
-            "every member of the Raft group must run 1.2.10 or later for it, and member {id} has not said that it does"
+            "every member of the Raft group must run 1.3.0 or later for it, and member {id} has not said that it does"
         )),
     }
 }
@@ -254,7 +254,7 @@ pub async fn may_join(id: NodeId) -> Result<(), String> {
     let Some(transport) = super::raft_net::transport() else { return Ok(()) };
     match tokio::time::timeout(Duration::from_secs(5), ask(transport, id)).await {
         Ok(Ok(false)) => Err(format!(
-            "55000: member {id} runs a release before 1.2.10, which cannot read every entry of this group; upgrade it first"
+            "55000: member {id} runs a release before 1.3.0, which cannot read every entry of this group; upgrade it first"
         )),
         _ => Ok(()),
     }
@@ -289,7 +289,7 @@ pub fn start(transport: std::sync::Arc<RastcpTransport>, dir: &std::path::Path) 
                         }
                     }
                     Ok(false) if told.insert(id) => log::warn!(
-                        "raft: member {id} runs a release before 1.2.10: UPDATE and DELETE of column-only tables are refused until it is upgraded"
+                        "raft: member {id} runs a release before 1.3.0: UPDATE and DELETE of column-only tables are refused until it is upgraded"
                     ),
                     _ => {}
                 }
@@ -345,7 +345,7 @@ pub(crate) mod tests {
             for (said, silent) in [(vec![], 2), (vec![2], 3), (vec![3], 2)] {
                 let refused = as_leader(&[2, 3], &said, || gate("t")).unwrap_err();
                 assert!(refused.starts_with("0A000: ") && refused.contains(what), "{refused}");
-                assert!(refused.contains(&format!("member {silent} has not said")) && refused.contains("1.2.10"), "{refused}");
+                assert!(refused.contains(&format!("member {silent} has not said")) && refused.contains("1.3.0"), "{refused}");
             }
             assert_eq!(as_leader(&[2, 3], &[2, 3], || gate("t")), Ok(()));
             // One that has left the group may still be known.

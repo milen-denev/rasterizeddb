@@ -947,7 +947,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // partition made from the recipe has sequences of its own.
             let serials: Vec<String> = loaded.schema.defaults.iter().map(|d| d.column.clone()).collect();
             step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &serials).await?);
-            // And a partition made before 1.2.10, when each identity column
+            // And a partition made before 1.3.0, when each identity column
             // counted alone.
             step!(share_counters(database, state, &loaded.parent.name, &loaded.partition_names(), &[]).await?);
             // Column-only from the start: empty, it changes kind at no cost,

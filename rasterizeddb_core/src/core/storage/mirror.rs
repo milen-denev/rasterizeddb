@@ -248,7 +248,7 @@ async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str)
     } else if len == 0 || known {
         None
     } else {
-        // Once per copy: versions before 1.2.10 let the two differ at equal
+        // Once per copy: versions before 1.3.0 let the two differ at equal
         // lengths and left nothing that says so.
         match same_bytes(primary, &path, len).await {
             Ok(true) => None,
@@ -484,7 +484,7 @@ impl Drop for OpenCopies {
 
 /// Which copies in a backup location were once found, or made, the same as
 /// their primaries byte for byte: from then on every write keeps them so or
-/// leaves a mark. Versions before 1.2.10 did not, so a copy not named here is
+/// leaves a mark. Versions before 1.3.0 did not, so a copy not named here is
 /// compared once.
 ///
 /// A line per copy, appended: who the primary's file is, who the copy is, the

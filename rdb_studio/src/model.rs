@@ -1530,7 +1530,7 @@ impl BackupEntry {
 }
 
 /// A named point in the archive that a restore stops at exactly
-/// (`SHOW CLUSTER MARKS`, RasterizedDB 1.2.10).
+/// (`SHOW CLUSTER MARKS`, RasterizedDB 1.3.0).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackupMark {
     pub name: String,
@@ -1550,7 +1550,7 @@ pub struct BackupMark {
     pub points: String,
 }
 
-/// One row of `SHOW DATABASE QUOTA` (RasterizedDB 1.2.10): the session's own
+/// One row of `SHOW DATABASE QUOTA` (RasterizedDB 1.3.0): the session's own
 /// database, then, for an administrator, every other one with a limit.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DatabaseQuota {
@@ -1853,7 +1853,7 @@ pub struct ShardsSnapshot {
     /// status (this role is not in its rebalance_roles, an older gateway).
     pub rebalance_refused: Option<String>,
     /// The reached shard's Raft group; empty without one, and from a server
-    /// before 1.2.10.
+    /// before 1.3.0.
     pub members: Vec<ShardMember>,
     /// The clone split the reached shard is a side of.
     pub split: Vec<ShardSplit>,
@@ -2422,7 +2422,7 @@ pub struct BackupSnapshot {
 }
 
 impl BackupSnapshot {
-    /// Whether the server says if objects are sealed before upload (1.2.10).
+    /// Whether the server says if objects are sealed before upload (1.3.0).
     /// Without it, an object that is not proves nothing worth a column.
     pub fn reports_sealing(&self) -> bool {
         self.metric("encryption").is_some()
@@ -3148,7 +3148,7 @@ pub struct BrokerSnapshot {
     pub bindings: Vec<BrokerBinding>,
     /// `BROKER SHOW GRANTS`; empty on a server without broker permissions.
     pub grants: Vec<BrokerGrant>,
-    /// Whether `SELECT … FROM broker_read(…)` answers, which came in 1.2.10
+    /// Whether `SELECT … FROM broker_read(…)` answers, which came in 1.3.0
     /// with publishing at a transaction's commit. `None` until there is a
     /// topic to ask about.
     pub selects: Option<bool>,

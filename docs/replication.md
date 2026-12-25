@@ -108,7 +108,7 @@ Three details that matter for correctness:
 
 - **The numbers of sequences travel.** A row is sent with the number that its
   `SERIAL`, identity or `nextval(…)` column was given here, and the peer's
-  counter follows it. (Before 1.2.10 each node counted for itself, and a rolled
+  counter follows it. (Before 1.3.0 each node counted for itself, and a rolled
   back insert was enough for one key to name two different rows.) An `UPDATE`
   that calls `nextval` or `setval` is sent whole, so it is refused (`0A000`)
   unless it names one row by its primary key. So is one that reads the
@@ -209,7 +209,7 @@ guarantee:
 The question is asked of the node a client writes to. A transaction that a peer
 sends is applied whatever this node can reach, because its origin has committed
 it: a node that comes back takes its peers' records first and is counted by them
-as soon as it does. (Before 1.2.10 such a node refused them, and restarting a
+as soon as it does. (Before 1.3.0 such a node refused them, and restarting a
 strict cluster node by node could end with every node refusing writes.)
 
 What a server writes for itself as it starts, before it serves anyone (its role
@@ -525,7 +525,7 @@ was restarted. So are the changes of a table that stand before its conversion
 in the record, which nothing can undo once the table is converted. Any other failure of the kind is a conflict,
 at every delivery, wherever the statement stands in its transaction. (A mark
 that a 1.2.9 node left is read as that release meant it: all that the
-transaction had made stayed. 1.2.9 does not read a mark of 1.2.10.)
+transaction had made stayed. 1.2.9 does not read a mark of 1.3.0.)
 
 `ATTACH PARTITION` and `DETACH PARTITION` are not sent as such: the changes and
 catalogue rows they are made of are, and are undone with their record. `SET
@@ -904,10 +904,11 @@ writers of this node until the transaction ends.
 ### 9.8 Nodes of different releases
 
 A node runs each statement again, so it has to know it. Bring every node to
-1.2.10 before you use what is new in it.
+1.3.0 before you use what is new in it. A 1.2.10 node is an older one here, as a
+1.2.9 node is.
 
 Some schema changes are refused (`0A000`) while a peer has not said that it
-runs 1.2.10:
+runs 1.3.0:
 
 - a `DEFAULT` that names the session, is a condition (`(1 = 1)`) or is a number
   outside the range of its column, and a `CHECK`, a `DEFAULT` or a generated
@@ -935,7 +936,7 @@ These are not checked. While a 1.2.9 node is among them:
 - Keep the sessions that write in UTC, and `DateStyle` at `ISO`. A 1.2.9 node
   reads a time written without an offset as UTC, whatever `TimeZone` the
   session has that wrote it, and refuses a date written day first.
-- Do not insert into a table with a stored generated column on a 1.2.10 node.
+- Do not insert into a table with a stored generated column on a 1.3.0 node.
   A 1.2.9 node refuses the row, from another 1.2.9 node as well, and with the
   `abort` policy the stream stops there until it is upgraded.
 - Write a parent row before the rows that reference it, in a transaction with
@@ -943,19 +944,19 @@ These are not checked. While a 1.2.9 node is among them:
   functions (`nextval`, `currval`, `setval`) in statements on the 1.2.9 node.
   The stream stops at such a statement, between two 1.2.9 nodes as well.
 - Run a `setval` on every node. A 1.2.9 node tells nobody of one. It passes over
-  what a 1.2.10 node says of a serial column's sequence, and reads that of a
+  what a 1.3.0 node says of a serial column's sequence, and reads that of a
   `CREATE SEQUENCE` at its next start.
 - Do not drop a table and make another of its name in one transaction on the
   1.2.9 node: it sends the drop after the rest, and the stream stops at the
-  `CREATE TABLE`. A 1.2.9 peer takes such a transaction from a 1.2.10 node. It
+  `CREATE TABLE`. A 1.2.9 peer takes such a transaction from a 1.3.0 node. It
   drops the table at once, and does not have it back if a later statement of the
   transaction fails there.
 - Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
-  takes them and does not enforce them, and a 1.2.10 peer does.
+  takes them and does not enforce them, and a 1.3.0 peer does.
 - Row security policies are kept by a 1.2.9 node and not enforced there.
 - Close the sessions that have temporary tables before you restart a 1.2.9 node:
   it stops at the next statement about one.
 - The temporary tables of sessions on a 1.2.9 node stay on its peers until those
   are started again: it does not say that they are gone, nor that `ON COMMIT
-  DELETE ROWS` emptied one. A 1.2.9 peer drops those of sessions on a 1.2.10
+  DELETE ROWS` emptied one. A 1.2.9 peer drops those of sessions on a 1.3.0
   node.

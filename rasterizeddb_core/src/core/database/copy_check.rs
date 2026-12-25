@@ -7,7 +7,7 @@
 //! - One without `db_transactions.status`. Every row says which transaction
 //!   wrote it, and that file which transactions committed: without it each row
 //!   reads as never committed, the tables look empty, and the first vacuum
-//!   deletes the rows as debris. Versions before 1.2.10 copied everything to a
+//!   deletes the rows as debris. Versions before 1.3.0 copied everything to a
 //!   backup location but that file.
 //! - One whose files are not of one moment: the original was still bringing it
 //!   up to date, or a write to it had failed. [`INCOMPLETE_FILE`] says so.
@@ -206,7 +206,7 @@ pub(crate) fn refuse_without_outcomes(dir: &Path) -> Result<(), String> {
     };
     Err(format!(
         "it holds rows ({file}) but no {STATUS_FILE}, the record of which transactions committed. A backup location \
-         written by a version before 1.2.10 has none, nor has a copy made without it. Opened like this every row reads \
+         written by a version before 1.3.0 has none, nor has a copy made without it. Opened like this every row reads \
          as never committed, and a vacuum deletes it, so it is not opened and nothing in it was changed. Stop the \
          original database, copy {STATUS_FILE} and {RESERVATION_FILE} from its directory into this one, and start again"
     ))

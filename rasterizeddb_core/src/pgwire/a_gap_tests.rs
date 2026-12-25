@@ -1,4 +1,4 @@
-//! Small gaps against PostgreSQL that 1.2.10 closes: a user's own text that
+//! Small gaps against PostgreSQL that 1.3.0 closes: a user's own text that
 //! looks like the engine's, an enum's name, joins that merge columns, lateral
 //! items and `pg_sleep` over rows. Every answer is PostgreSQL 18's, written as
 //! in `type_round_tests`.

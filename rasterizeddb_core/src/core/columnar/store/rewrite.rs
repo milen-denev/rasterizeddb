@@ -758,7 +758,7 @@ pub struct NotWhole {
     /// Rows deleted that some transaction may still see, noted beside their
     /// group.
     pub rows: u64,
-    /// Whether the manifest has records a server before 1.2.10 does not read.
+    /// Whether the manifest has records a server before 1.3.0 does not read.
     pub closed: bool,
 }
 
@@ -804,7 +804,7 @@ mod tests {
     use super::*;
     use crate::core::framed_log::{self, Format};
 
-    /// The records a server before 1.2.10 knows.
+    /// The records a server before 1.3.0 knows.
     const OLDER: Format = Format { known_kind: |k| matches!(k, 1..=3), ..group::FORMAT };
 
     /// How many groups `bytes` add, read as such a server reads them: it

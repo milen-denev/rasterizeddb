@@ -5,7 +5,7 @@
 //! A routine is a row of the system table [`FUNCTION_TABLE`], written in the
 //! statement's transaction as a view's is (`rql::views`). Routines are told
 //! apart by name and argument count; `CREATE OR REPLACE` replaces the one
-//! with the same count. What a release before 1.2.10 has no column for (the
+//! with the same count. What a release before 1.3.0 has no column for (the
 //! defaults, `VARIADIC`, a function's `OUT` parameters) follows the language
 //! in its column ([`Routine::language_code`]).
 //!

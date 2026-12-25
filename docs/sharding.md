@@ -568,7 +568,7 @@ today:
 | Ids below the forgotten horizon read Committed (`status.rs:1090-1091`) | Forgetting never passes a prepared id | an aborted prepared branch never reads Committed *(forget past it)* |
 | A missing settled block reads Committed (`status.rs:1096-1097`) | A prepared id never lands in a settled block | settle while prepared: block stays dense *(settle past it)* |
 
-**As built on one shard** (`core/database/prepared.rs`, 1.2.10):
+**As built on one shard** (`core/database/prepared.rs`, 1.3.0):
 
 - `PREPARE TRANSACTION` records every live id of the transaction PREPARED and
   every rolled-back savepoint Aborted in one write of the status log. A
@@ -906,14 +906,14 @@ per batch). Clock-based leader leases are phase 6, off by default, behind a
 skew-and-pause simulation. Followers serve no reads before phase 6's closed
 timestamps.
 
-**As built (own Raft, 1.2.10).** Every read of a replicated shard is
+**As built (own Raft, 1.3.0).** Every read of a replicated shard is
 linearizable unless `--raft-reads leader` says otherwise:
 
 | `--raft-reads` | The leader's own reads |
 |---|---|
 | `lease` (default) | Answered at once while the leader holds a lease; without one, as `quorum`. |
 | `quorum` | ReadIndex: one heartbeat round confirms the leadership first. Reads that wait at once share a round. |
-| `leader` | Answered without a check, as before 1.2.10. A leader cut off from its group can answer from an old state until check-quorum steps it down. |
+| `leader` | Answered without a check, as before 1.3.0. A leader cut off from its group can answer from an old state until check-quorum steps it down. |
 
 A **lease** is a set of promises. With each heartbeat the leader asks the
 voters not to help elect anyone for 900 ms, and each that agrees answers. Any
@@ -1039,13 +1039,13 @@ Two layers, both alarming on any mismatch (`shard_replica_diff_mismatch`):
   ("vacuum frees visible versions"), under an I/O token bucket
   (`shard_diff_bandwidth`).
 
-### 9.7 Commit timestamps (1.2.10)
+### 9.7 Commit timestamps (1.3.0)
 
 A shard stamps every commit from a hybrid logical clock: 48 bits of
 milliseconds and a 16-bit counter, never going back, across a restart either
 (`rdb_shard_clock`). `--commit-timestamps auto|on|off`; `auto` is on for a
 shard without a Raft group. In a group, turn it `on` once every member runs
-1.2.10: the leader's clock then travels in the log entries, and an older member
+1.3.0: the leader's clock then travels in the log entries, and an older member
 halts at such an entry. `SHOW SHARD CLOCK` reports it.
 
 A prepared transaction keeps its locks until `COMMIT PREPARED` or `ROLLBACK
@@ -1260,7 +1260,7 @@ An average tenant (~800k rows, ~200 MB) moves quickly at any plausible rate; a
 100M-row tenant at an assumed 100k–300k rows/s is 6–17 minutes of copy. Range
 moves are off the capacity-change path, which uses relocation (§11.3).
 
-### 10.2b Splitting a shard by cloning it (1.2.10)
+### 10.2b Splitting a shard by cloning it (1.3.0)
 
 `rdb-shard split --clone` makes the new shard from a replica of the hot one,
 so the split costs a file copy and no row moves:
@@ -1299,7 +1299,7 @@ the hand-off is recorded in the state file, and the same command finishes it.
 Requirements and limits:
 
 - The hot shard runs a Raft group. One member is enough.
-- **Every member runs 1.2.10 or later.** An older one does not know the Split
+- **Every member runs 1.3.0 or later.** An older one does not know the Split
   entry and halts at it.
 - A partition of a table must not cross an edge of the moved blocks. The tool
   checks this first and names the partition to split.
@@ -1562,7 +1562,7 @@ lookups belong in a tenant-led index.
   **decisions**, so every decision is before every marker or after every marker,
   and 2PC recovery resolves restored branches consistently from `__dist_txn`,
   which is inside each snapshot.
-- **As built (1.2.10)**, `rdb-shard backup --mark NAME` drives it, with no
+- **As built (1.3.0)**, `rdb-shard backup --mark NAME` drives it, with no
   authority and no entry in a shard's log:
   1. Commit decisions are held on the anchor and every decided transaction is
      finished on every shard, as for `rdb-shard backup`.
@@ -1775,7 +1775,7 @@ compared with the twin.
    not just lazy open and v1; a few large active tenants can outweigh many
    small ones.
 9. **Clone splits** (a learner detaching at a `Split` entry into a new group)
-   are built in 1.2.10 on our own Raft (§10.2b).
+   are built in 1.3.0 on our own Raft (§10.2b).
 10. **2PC weakens fan-out semantics** until phase 6. Proposed: opt-in, documented,
     refused for tables with a fan-out read SLA.
 11. **Mixed versions.** `route_v1` is frozen, but literal coercion must agree

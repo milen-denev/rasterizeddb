@@ -102,7 +102,7 @@ Above the engine, as views are (`rql::declared_partitions`,
 - A table with an identity column cannot be attached (`55000`): the parent's
   sequence numbers the rows of every partition. `ALTER TABLE t ALTER COLUMN c
   DROP IDENTITY` first. A partition that `DETACH` left has none, and can be
-  attached again; one detached by a release before 1.2.10 may still have its.
+  attached again; one detached by a release before 1.3.0 may still have its.
 - `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
   while its rows are checked against the bound. Making or attaching a
   partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`
@@ -121,7 +121,7 @@ precision`, `date`, `time`, `timestamp`, `timestamptz` or `bytea` columns; a
 `LIST` key is one column, which may also be `text` or `uuid` (PostgreSQL's
 rule: 42P16 for a list of several). `MINVALUE` and `MAXVALUE` are read.
 
-`numeric`, `double precision`, `time` and `bytea` keys are new in 1.2.10. They
+`numeric`, `double precision`, `time` and `bytea` keys are new in 1.3.0. They
 compare as in PostgreSQL: `1.0` and `1.00` are one value, `-0` is `0`, and
 `NaN` is above `infinity`. A key declared `numeric(p, s)`, `timestamp(p)`,
 `timestamptz(p)` or `time(p)` places a row by the rounded value it keeps. A
@@ -164,7 +164,7 @@ INSERT INTO events_2026_01 VALUES (1, '2026-02-03', 'late');
   `UPDATE` of its key.
 
 The bound holds in row, columnar and column-only partitions. This check is new
-in 1.2.10.
+in 1.3.0.
 
 ## Columnar partitions (preview)
 
@@ -220,7 +220,7 @@ RESTART IDENTITY` starts the count again, `TRUNCATE partition RESTART IDENTITY`
 does not, as the sequence is not the partition's. So it does for a `SERIAL`
 column added by `ALTER TABLE`, and for a sequence `OWNED BY` a column.
 
-Before 1.2.10 each partition counted its identity column by itself, so
+Before 1.3.0 each partition counted its identity column by itself, so
 `INSERT INTO parent` gave the same id once per partition. Partitions made then
 join the parent's count with the next partition that is created, or with any
 `ALTER TABLE` of the parent; `ALTER TABLE parent ALTER COLUMN id SET GENERATED

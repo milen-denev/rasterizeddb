@@ -117,7 +117,7 @@ test('a server that refuses connections ran nothing', async () => {
   await c.close();
 });
 
-// Catches 57P03 trusted from a gateway before 1.2.10, which also said it of a
+// Catches 57P03 trusted from a gateway before 1.3.0, which also said it of a
 // statement that may have run.
 test('57P03 is safe only when the gateway says its refusals are exact', async () => {
   for (const [notices, safe] of [[EXACT, true], [simple(['Z', 'I']), false], [errorAnswer('no such request'), false]]) {

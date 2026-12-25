@@ -8,7 +8,7 @@
 //! without one the tests say so and pass. Build it with `sharding_2pc`, as
 //! the releases are: writes of a reference table through a gateway are only
 //! tested on such a one. `RDB_GATEWAY_BIN` runs another gateway (an older
-//! one, against a newer shard: one before 1.2.10 does not tell the shard that
+//! one, against a newer shard: one before 1.3.0 does not tell the shard that
 //! its client named it, and DDL over a spread table's rows is refused then).
 //!
 //! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE. And

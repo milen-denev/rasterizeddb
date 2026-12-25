@@ -992,14 +992,14 @@ impl Replication {
             .collect()
     }
 
-    /// Whether every peer takes the statements that 1.2.10 has and 1.2.9 has
+    /// Whether every peer takes the statements that 1.3.0 has and 1.2.9 has
     /// not; else which one may not. One that has not been reached since this
     /// node started may be of any version, and takes this node's statements
     /// as they are logged now, whatever it is by then.
     pub fn peers_know_1_2_10(&self) -> Result<(), String> {
         let not = |peer: &Arc<PeerHandle>| !peer.knows_1_2_10();
         match self.peers().into_iter().filter(not).map(|peer| peer.name.clone()).min() {
-            Some(name) => Err(format!("replication peer \"{name}\" has not said that it runs 1.2.10 or later")),
+            Some(name) => Err(format!("replication peer \"{name}\" has not said that it runs 1.3.0 or later")),
             None => Ok(()),
         }
     }
@@ -1015,11 +1015,11 @@ impl Replication {
     }
 
     /// Whether no peer has answered this node since it started without saying
-    /// that it runs 1.2.10; else which one has.
+    /// that it runs 1.3.0; else which one has.
     pub fn no_peer_is_older(&self) -> Result<(), String> {
         let older = |peer: &Arc<PeerHandle>| peer.remote_node() != 0 && !peer.knows_1_2_10();
         match self.peers().into_iter().filter(older).map(|peer| peer.name.clone()).min() {
-            Some(name) => Err(format!("replication peer \"{name}\" runs a release before 1.2.10")),
+            Some(name) => Err(format!("replication peer \"{name}\" runs a release before 1.3.0")),
             None => Ok(()),
         }
     }

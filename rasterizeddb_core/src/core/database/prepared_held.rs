@@ -6,16 +6,16 @@
 //! synced before the transaction's line is, removed after it. Its name
 //! becomes durable with the sync of the directory that ends the write of
 //! `rdb_prepared`, which `PREPARE TRANSACTION` waits for. A server older than
-//! 1.2.10 does not look at it.
+//! 1.3.0 does not look at it.
 //!
-//! The first builds of 1.2.10 wrote it without a word on isolation, or on
+//! The first builds of 1.3.0 wrote it without a word on isolation, or on
 //! whether it wrote ([`OLD_MAGIC`]). Such a transaction is taken for a
 //! serializable one that read every table it locked and wrote those it did not
 //! only read: at worst others are told to try again.
 //!
 //! Its last word is the role that prepared it ([`Kept::by`]), which the file
 //! keeps once the group has ended the transaction, too. An earlier build of
-//! 1.2.10 wrote none, and reads no file that has one.
+//! 1.3.0 wrote none, and reads no file that has one.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -426,7 +426,7 @@ mod tests {
         }
     }
 
-    /// As the first builds of 1.2.10 wrote it.
+    /// As the first builds of 1.3.0 wrote it.
     fn encode_old(kept: &Kept) -> Vec<u8> {
         let bare = Kept { statements: None, at: 0, touched: None, ..kept.clone() };
         let new = encode(&bare);

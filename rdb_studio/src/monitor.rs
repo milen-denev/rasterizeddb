@@ -351,7 +351,7 @@ impl Studio {
                         let names = session.query(RELATION_NAMES_SQL).await.unwrap_or_default();
                         snapshot.locks = parse_locks(&grid, &names);
                     }
-                    // A server from before 1.2.10 has no such view.
+                    // A server from before 1.3.0 has no such view.
                     Err(e) if e.contains("pg_locks") && e.contains("does not exist") => snapshot.locks_absent = true,
                     Err(e) => snapshot.locks_error = Some(e),
                 }

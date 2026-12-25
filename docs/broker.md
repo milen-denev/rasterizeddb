@@ -480,7 +480,7 @@ COMMIT;
 - A read-only transaction refuses both statements.
 
 `SET broker.publish_in_transaction = 'immediate'` sends at the statement,
-whatever becomes of the block, as releases before 1.2.10 did. The default is
+whatever becomes of the block, as releases before 1.3.0 did. The default is
 `commit`.
 
 ### Reading a topic

@@ -3,7 +3,7 @@
 //! Every identifier reader in the engine dropped the name at the first inner
 //! quote: `CREATE TABLE "t"" x ""y" (…)` reported success and created a table
 //! named `t`. Such a statement was refused (0A000) until a name could hold any
-//! punctuation (1.2.10); now it means what it says, and never the name cut at
+//! punctuation (1.3.0); now it means what it says, and never the name cut at
 //! the quote. The answers are PostgreSQL 18's. A doubled quote inside a string
 //! is untouched.
 

@@ -1,6 +1,6 @@
 # Zero-downtime upgrades and restarts
 
-How to upgrade a deployment, change its configuration or restart part of it without refusing a connection or failing a statement: the gateway handed over to a new binary, a shard restarted under its clients, a replicating cluster upgraded a node at a time, and a single server replaced by a new one. New in 1.2.7; the single server since 1.2.10. For unplanned failures, see [High availability](high-availability.md).
+How to upgrade a deployment, change its configuration or restart part of it without refusing a connection or failing a statement: the gateway handed over to a new binary, a shard restarted under its clients, a replicating cluster upgraded a node at a time, and a single server replaced by a new one. New in 1.2.7; the single server since 1.3.0. For unplanned failures, see [High availability](high-availability.md).
 
 ## What is possible in each setup
 
@@ -9,11 +9,11 @@ How to upgrade a deployment, change its configuration or restart part of it with
 | A gateway | **No connection refused.** The running gateway hands its listening sockets to the new binary; sessions inside a transaction finish on the old process. |
 | A shard behind a gateway | **A pause.** Statements for the shard wait while it restarts, then run. With a hold, no open transaction is broken either. Unannounced, a transaction open on the shard is lost, and a request can still cross the close of an idle connection (`08007`). |
 | A replicating or certified cluster | **No downtime for the cluster.** One node restarts at a time while the others serve; clients of that node reconnect. |
-| One server, clients connected to it directly | **No connection refused, on Unix, since 1.2.10.** The running server serves on until its open transactions have ended, then hands its listening sockets to the new binary, ends its sessions and closes the data directory; connections made meanwhile wait until the new one has opened it. |
+| One server, clients connected to it directly | **No connection refused, on Unix, since 1.3.0.** The running server serves on until its open transactions have ended, then hands its listening sockets to the new binary, ends its sessions and closes the data directory; connections made meanwhile wait until the new one has opened it. |
 
 ## Handing a gateway over to a new binary
 
-On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every TCP socket it listens on (since 1.2.10; before, those of the `listen` addresses alone). They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
+On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every TCP socket it listens on (since 1.3.0; before, those of the `listen` addresses alone). They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
 
 ```
 install -m 0755 rasterizeddb_gateway.new /usr/local/bin/rasterizeddb_gateway   # replace the file (a rename, not a write in place)
@@ -22,7 +22,7 @@ kill -USR2 <gateway pid>
 systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
 ```
 
-Once the new process serves, the old one stops accepting and, since 1.2.10, **goes on serving the sessions it has** for `handover_linger_secs` (3600): a client that stays connected notices nothing. What the operator changes on the new process meanwhile holds for those sessions too. After that time, or when `POST /v1/handover/drain` tells it to, the old process closes its idle sessions a few at a time. See [Sessions that stay](gateway.md#sessions-that-stay-handover_linger_secs-since-1210).
+Once the new process serves, the old one stops accepting and, since 1.3.0, **goes on serving the sessions it has** for `handover_linger_secs` (3600): a client that stays connected notices nothing. What the operator changes on the new process meanwhile holds for those sessions too. After that time, or when `POST /v1/handover/drain` tells it to, the old process closes its idle sessions a few at a time. See [Sessions that stay](gateway.md#sessions-that-stay-handover_linger_secs-since-1210).
 
 With `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, the old process drains at once: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed with `57P01`. Then it exits 0. `SIGTERM` during the drain ends it within 2 seconds.
 
@@ -30,7 +30,7 @@ With `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, the ol
 - **Under systemd** the old process names the new one as the unit's main process. The unit needs `NotifyAccess=main`; without it the handover is refused and the old process keeps serving.
 - **The configuration store** is closed by the old process and opened by the new one during the handover. Connections to the configuration API wait for that moment; SQL sessions are not affected.
 - **Check the configuration first** with the new binary: `rasterizeddb_gateway --check-config <the same arguments>` reads the map, the certificates and the token and salt files and exits 0 or 1. The new process does the same before the running one gives anything up.
-- **If the new process fails**, the old one keeps serving and logs why. Since 1.2.10 that holds after the configuration store was closed for it too: the old one opens it again. If the new process dies while the old one drains, the old one closes what is left and exits with an error, for the service manager to start the service.
+- **If the new process fails**, the old one keeps serving and logs why. Since 1.3.0 that holds after the configuration store was closed for it too: the old one opens it again. If the new process dies while the old one drains, the old one closes what is left and exits with an error, for the service manager to start the service.
 - **Fixed in 1.2.8: a handover could fail by timing.** In 1.2.7 a message between the two processes could be read without its line ending, so the handover failed, the gateway exited and its service manager restarted it: connections were refused for a few seconds. The fix is on the receiving side, so the handover from a 1.2.7 gateway to 1.2.8 is safe. A handover between two 1.2.7 processes (a configuration change on 1.2.7) can still fail this way.
 - **To or from 1.2.9 and earlier** only the SQL listeners are passed: the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
 
@@ -59,7 +59,7 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
-Since 1.2.10 step 4 is not needed: a hold placed with `{"secs": 60, "until_restarted": true}` ends when the restarted shard answers, and one that takes longer is extended with `{"secs": 60, "renew": true}`. `POST /v1/shards/{id}/prepare-stop` before step 1 does the slow part of the stop while the shard serves. When a transaction does not end, `oldest` in the status says whose it is, and `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends those as old as that, if you decide so. `pinned` counts the sessions that the restart ends although nothing of theirs runs: they have a temporary table, an advisory lock or a `WITH HOLD` cursor on the shard. See [the gateway's page](gateway.md).
+Since 1.3.0 step 4 is not needed: a hold placed with `{"secs": 60, "until_restarted": true}` ends when the restarted shard answers, and one that takes longer is extended with `{"secs": 60, "renew": true}`. `POST /v1/shards/{id}/prepare-stop` before step 1 does the slow part of the stop while the shard serves. When a transaction does not end, `oldest` in the status says whose it is, and `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends those as old as that, if you decide so. `pinned` counts the sessions that the restart ends although nothing of theirs runs: they have a temporary table, an advisory lock or a `WITH HOLD` cursor on the shard. See [the gateway's page](gateway.md).
 
 Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Since 1.2.8 they also cover the gateway's forwarded ports (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports a shard is reached on): a new connection waits while the shard is held, and while it restarts for up to `shard_down_wait_secs`, where it was refused. A connection already open on such a port still ends when the shard stops, and its client reconnects; open forwarded connections are not counted in `busy`, so a long-lived consumer does not keep a hold from reaching 0. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
 
@@ -70,7 +70,7 @@ Measured on one machine with one shard:
 
 What is left without a hold: a gateway connection that sent nothing during the whole stop is closed after 0.4 s, and a request that crosses that close comes back as `08007` (outcome unknown) though nothing of it ran.
 
-A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before. Under a hold on every gateway (1.2.10 on both sides) they have said that they are at rest, and it does not wait.
+A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before. Under a hold on every gateway (1.3.0 on both sides) they have said that they are at rest, and it does not wait.
 
 **From 1.2.6, upgrade the gateways before the shards.** From 1.2.7 on either order is safe ([which to choose](gateway.md#gateways-and-shards-of-different-versions)). A 1.2.6 gateway in front of a 1.2.7 shard passes the shard's `57P01` refusal to the client as an error during a stop, where it reported a lost connection before.
 
@@ -80,7 +80,7 @@ Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
 Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers 503 `stopping: ...` once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
 
-- In a majority cluster, restart nodes one at a time so that a majority always stands, and wait for `/readyz` on each before the next. With strict replication the other nodes take writes meanwhile, and the node that is back does once its links stand. (Before 1.2.10 such a round could end with every node refusing writes.)
+- In a majority cluster, restart nodes one at a time so that a majority always stands, and wait for `/readyz` on each before the next. With strict replication the other nodes take writes meanwhile, and the node that is back does once its links stand. (Before 1.3.0 such a round could end with every node refusing writes.)
 - In a certified cluster, restart the nodes in any order. A Raft leader that is stopped with `SIGTERM` hands leadership to the member furthest along before it goes, and a commit that finds no leader waits up to `--raft-leader-wait-ms` (5000) for one, so clients of the other nodes see a pause and no error. See [certified replication](certified-replication.md).
 - `--stop-delay-secs N` (default 0) keeps a node serving for N seconds after `SIGTERM` while `/readyz` already answers 503, so that a load balancer sends its clients elsewhere before anything closes. Set it to a little more than the balancer's interval times its failure count, and the unit's `TimeoutStopSec` to more than that plus the stop itself. A second `SIGTERM` ends the delay.
 - Nodes of two adjacent releases replicate with each other for the length of an upgrade. Read the release's [upgrade notes](../RELEASES.md) first.
@@ -89,7 +89,7 @@ Upgrade one node at a time. Before each restart, take the node out of the load b
 
 ### Handing a server over to a new binary
 
-New in 1.2.10, on Unix. A running server given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every socket it listens on: PostgreSQL, native, MySQL, SQL Server, Redis, the broker's ports, replication, a shard's port, `--ops-listen`, TCP and unix sockets alike.
+New in 1.3.0, on Unix. A running server given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every socket it listens on: PostgreSQL, native, MySQL, SQL Server, Redis, the broker's ports, replication, a shard's port, `--ops-listen`, TCP and unix sockets alike.
 
 ```
 install -m 0755 rasterizeddb.new /usr/bin/rasterizeddb     # replace the file (a rename, not a write in place)
@@ -103,7 +103,7 @@ rasterizeddb --update-running rasterizeddb.service          # or its process id
 | 0 | The new process serves. |
 | 1 | The update was called off. The server serves on; try again. |
 | 2 | The outcome is not known, or nothing serves: look at the server and its log. |
-| 3 | Only a restart can update this server (it is older than 1.2.10, the new program is, or the setup is one of those below). It serves on. |
+| 3 | Only a restart can update this server (it is older than 1.3.0, the new program is, or the setup is one of those below). It serves on. |
 
 Without it, `kill -USR2 <server pid>` (`systemctl kill -s SIGUSR2 --kill-whom=main rasterizeddb.service`) does the same, and the server's log says what happened.
 
@@ -121,12 +121,12 @@ From step 4 to the end of step 5 a new connection is accepted by the system and 
 
 **When the new process fails after the old server has closed**, by ending or by not serving within `--handover-open-secs` (600), it is killed and the old server's binary, which is kept open whatever is at its path by now, starts again on the same sockets. The connections that were waiting are served by it. It says so on standard error: `handover: FAILED, the server before it is starting again`. A new version that has already changed the data directory's format may leave it unreadable to the old one, as after any upgrade; the release's upgrade notes say when that is so.
 
-- **Ask the new binary first.** `rasterizeddb --supports handover` exits 0 on a build that has it. **The running server must be 1.2.10 or later**: `SIGUSR2` ends an older one.
+- **Ask the new binary first.** `rasterizeddb --supports handover` exits 0 on a build that has it. **The running server must be 1.3.0 or later**: `SIGUSR2` ends an older one.
 - **Under systemd** the unit needs `NotifyAccess=main` (the packaged ones have it); without it the handover is refused. The main process id changes. Under another supervisor that watches the process it started, use a restart: it would take the old process's end for the service's. As the first process of a container, the old process stays to pass on signals until the server ends.
 - **`SIGTERM` during a handover** stops both processes, at any step.
 - **What the clients of other protocols see.** A MySQL connection is closed with error 1053 (`Server shutdown in progress`). A SQL Server connection cut in its transaction gets error 6005 (`SHUTDOWN is in progress.`); an idle one is closed without a message, which `SqlClient` and the JDBC driver take as a reason to reconnect and not as an error. Both hold for every stop, not only for a handover.
 - **Customer-held keys.** The new process asks for the key of every customer-controlled database in step 1, for 20 s at most. If one that is open now could not be opened by it (a key service down, a key revoked), the update is called off and the log names the database. So is one before whose close another customer-controlled database was created or opened, since its key was not tried; ask for the update again. The keys are asked for again when the databases open.
-- **Will the update rebuild indexes?** `rasterizeddb --supports snapshots` prints the versions of the index files a program writes. `NEW --supports snapshots="$(OLD --supports snapshots)"` exits 0 when the new program loads what the old one wrote, and otherwise 1 with the reason: every index of every table would then be built again after the update. 1.2.9 does not answer the first of the two; 1.2.10 loads its snapshots.
+- **Will the update rebuild indexes?** `rasterizeddb --supports snapshots` prints the versions of the index files a program writes. `NEW --supports snapshots="$(OLD --supports snapshots)"` exits 0 when the new program loads what the old one wrote, and otherwise 1 with the reason: every index of every table would then be built again after the update. 1.2.9 does not answer the first of the two; 1.3.0 loads its snapshots.
 - **Refused for** an in-memory server, one started with a restore, and a Raft member (update those one at a time).
 - **Redis and broker connections** finish the commands they had sent and are closed; clients reconnect.
 - **The configuration is read twice**: once to check it before anything is closed, and again once the data directory is free, so a setting saved while the old server closed counts.
@@ -135,7 +135,7 @@ The test in the tree (`rasterizeddb_core/tests/handover.rs`) hands a server unde
 
 ### Preparing a restart
 
-New in 1.2.10. Most of the time a stop takes goes into the index snapshots of the tables written since the last one. A preparation writes them ahead of the stop, while the server serves:
+New in 1.3.0. Most of the time a stop takes goes into the index snapshots of the tables written since the last one. A preparation writes them ahead of the stop, while the server serves:
 
 - It waits for index builds under way, for half its time at most.
 - It writes the snapshot of every changed table, several at once within a quarter of the free memory. A snapshot steps aside for a writer up to three times; only for one of at most 64 MB are writers then held up, for the time it takes to write. Tables whose snapshot would not leave the disk enough room are left out.
@@ -157,11 +157,11 @@ It works on every database of the server, within `--handover-prepare-secs` (60 w
 
 A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. `SELECT rdb_prepare_restart()` just before it makes the stop short. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
 
-**One deadline for the whole stop** (1.2.10): `--stop-deadline-secs` (50) covers ending the sessions, the index snapshots, the last upload to S3 and the checkpoint, so that a service manager's stop timeout does not cut one of them. Keep it below that timeout (`TimeoutStopSec`, `docker stop -t`). What does not fit is left out and logged as a warning, and nothing is lost by it: an index without a snapshot is built again at the next start, a log not checkpointed is replayed, a log not uploaded is uploaded then. `0` leaves each part only its own limit (10 s for sessions, `index_snapshot.shutdown_deadline_secs`, 30 s for the upload). The sessions of all protocols are ended at the same time. With `--stop-delay-secs` the deadline counts from the end of the delay. In a handover it counts from the end of `--handover-drain-secs`, or from a `SIGTERM` that comes meanwhile, and the upload is not waited for: the new process makes it.
+**One deadline for the whole stop** (1.3.0): `--stop-deadline-secs` (50) covers ending the sessions, the index snapshots, the last upload to S3 and the checkpoint, so that a service manager's stop timeout does not cut one of them. Keep it below that timeout (`TimeoutStopSec`, `docker stop -t`). What does not fit is left out and logged as a warning, and nothing is lost by it: an index without a snapshot is built again at the next start, a log not checkpointed is replayed, a log not uploaded is uploaded then. `0` leaves each part only its own limit (10 s for sessions, `index_snapshot.shutdown_deadline_secs`, 30 s for the upload). The sessions of all protocols are ended at the same time. With `--stop-delay-secs` the deadline counts from the end of the delay. In a handover it counts from the end of `--handover-drain-secs`, or from a `SIGTERM` that comes meanwhile, and the upload is not waited for: the new process makes it.
 
 ### Opening faster
 
-New in 1.2.10. How long the new process, or a restarted server, takes until it serves:
+New in 1.3.0. How long the new process, or a restarted server, takes until it serves:
 
 - `--open-parallel N`: how many databases open at once. 0 (the default) decides from the cores and the memory, 8 at most; 1 opens one after the other, as before. The default database opens first and alone. Databases that share a storage location, and those with key/value stores, open in turn.
 - `--warm-ready-wait-ms N` (default 1000): the server reads the types, domains, views, functions, triggers and grants of every database before it serves, for at most this long, so that the first statement of each does not wait for them. What is not read by then is read while it serves. 0 serves at once. It does not wait for indexes that are still loading.
@@ -210,11 +210,11 @@ $ rasterizeddb --data-dir-oldest /var/lib/rasterizeddb
 
 It prints the oldest version that can open everything in the directory, on one line, and exits 0. It reads the default database, every other database and the bases of branches, takes no lock and changes nothing, so it can be asked while the server runs.
 
-- **The version you want is that one or newer:** install it and restart. A handover to an older version works too, when that one is 1.2.10 or later.
+- **The version you want is that one or newer:** install it and restart. A handover to an older version works too, when that one is 1.3.0 or later.
 - **It is older:** do not go back. Keep the new version, or restore a backup made before the update into another directory ([S3 backups](s3-backup.md)).
 - **It prints nothing and exits 1:** there is no answer, and the reason is on standard error: the directory is no data directory, a database cannot be read (its customer's key is missing), or a file is damaged. Do not go back without finding out. It is no permission.
 
-What decides is what the databases use, not which version wrote last: a server of 1.2.10 whose tables use nothing new can go back to 1.2.9. Take the settings out as well that the older version does not know: a gateway of 1.2.9 does not start with a key it cannot name ([Gateways and shards of different versions](gateway.md#gateways-and-shards-of-different-versions)).
+What decides is what the databases use, not which version wrote last: a server of 1.3.0 whose tables use nothing new can go back to 1.2.9. Take the settings out as well that the older version does not know: a gateway of 1.2.9 does not start with a key it cannot name ([Gateways and shards of different versions](gateway.md#gateways-and-shards-of-different-versions)).
 
 `install.sh` keeps the program it replaces beside the new one as `<program>.prev`, and refuses to install a version that is older than the directory allows. `--allow-older` overrides that, when you know better.
 
@@ -226,7 +226,7 @@ What decides is what the databases use, not which version wrote last: a server o
 - A gateway's handover to or from 1.2.9 and earlier passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
 - Sessions open on the old gateway process stay there for `handover_linger_secs` and then close at an idle point; with `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, they close at their next idle point. Their clients reconnect to the new one.
-- Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.2.10 (a server) gets it when its unit file is installed again; until then its update is a restart.
+- Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.3.0 (a server) gets it when its unit file is installed again; until then its update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.
 - Tables kept in memory are empty after their server restarts.

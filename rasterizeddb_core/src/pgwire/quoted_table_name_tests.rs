@@ -4,7 +4,7 @@
 //! not found", and a SELECT answered from `x,` (2026-12-06). It was refused
 //! at CREATE (0A000) until every statement read such a name whole; since
 //! 1.2.7 a name with a space is stored with `_0x20_` where the space is and
-//! is a table like any other. A parenthesis was refused until 1.2.10, which
+//! is a table like any other. A parenthesis was refused until 1.3.0, which
 //! stores any punctuation that way (`_0x28_`): PostgreSQL takes such a name.
 
 use super::correlated_subquery_tests::pg_rows;

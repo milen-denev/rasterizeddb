@@ -3071,7 +3071,7 @@ impl Studio {
                         "This names the present point of every database on this server \"{}\", and archives the \
                          log up to it. A restore can then stop there exactly.\n\nThe bucket keeps the snapshot and \
                          the log bundles the mark needs until the mark is dropped, whatever the retention says.\n\n\
-                         A server older than 1.2.10 that archives to the same prefix removes the marks.",
+                         A server older than 1.3.0 that archives to the same prefix removes the marks.",
                         self.mark_name.trim()
                     ),
                     statement,

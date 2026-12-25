@@ -293,7 +293,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             if gone > 0 {
                 lines.push(format!(
                     "WARNING   {}: {gone} earlier version(s) of rows in the chain are not on disk: removed, or dropped by an \
-                     ALTER TABLE … ADD COLUMN of a server before 1.2.10",
+                     ALTER TABLE … ADD COLUMN of a server before 1.3.0",
                     table.name
                 ));
             }

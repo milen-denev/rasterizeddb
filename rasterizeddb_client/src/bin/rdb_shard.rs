@@ -102,7 +102,7 @@
 //! clone, which then lacks what is written after, is refused from then on:
 //! empty its directory and start over. A failure after it is finished by
 //! running the same command again. The hot shard must run a Raft group (one
-//! member will do), and every member must know the Split entry (1.2.10).
+//! member will do), and every member must know the Split entry (1.3.0).
 //!
 //! Every command that writes a map signs it with `--sign-key FILE` (the
 //! authority's key, `keygen`), writing `MAP.sig` beside it; shards started
@@ -2459,7 +2459,7 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
 enum Parts<'a> {
     /// `SHOW CLUSTER PREPARED` lists them all.
     Shard(&'a Client),
-    /// A server older than 1.2.10 lists those of the connection's database
+    /// A server older than 1.3.0 lists those of the connection's database
     /// alone: the tool's own, and a connection to each of the others.
     Databases(&'a Client, Vec<(String, Client)>),
 }
@@ -2515,7 +2515,7 @@ async fn parts_of<'a>(map: &ShardMap, shards: &'a [(ShardId, Client)], options: 
         if !shut.is_empty() {
             eprintln!(
                 "rdb-shard: warning: shard {id} does not list the prepared transactions of all its databases (a server older than \
-                 1.2.10), and these could not be asked: {}. A transaction over several shards that commits there during the backup \
+                 1.3.0), and these could not be asked: {}. A transaction over several shards that commits there during the backup \
                  may be in it on some shards only",
                 shut.join("; ")
             );

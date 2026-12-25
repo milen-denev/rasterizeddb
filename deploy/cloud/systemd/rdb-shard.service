@@ -24,7 +24,7 @@ RestartSec=2
 OOMPolicy=continue
 # A stop lets sessions finish and the log reach its last checkpoint. The
 # server keeps its whole stop below this (--stop-deadline-secs, 50, since
-# 1.2.10): what is killed here is replayed at the next start.
+# 1.3.0): what is killed here is replayed at the next start.
 KillSignal=SIGTERM
 TimeoutStopSec=60
 LimitNOFILE=1048576

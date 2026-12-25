@@ -271,7 +271,7 @@ fi
 # have HANDOVER_DRAIN_SECS [10] to end, and the new process HANDOVER_OPEN_SECS
 # [45] to open the data and serve before the old one takes it back. Short,
 # because the gateways hold the shard's clients meanwhile. Given only to a
-# server that knows them: one before 1.2.10 does not start with them.
+# server that knows them: one before 1.3.0 does not start with them.
 handover=()
 if rasterizeddb_core_enterprise --supports handover >/dev/null 2>&1; then
   handover=(--handover-drain-secs "${HANDOVER_DRAIN_SECS:-10}" --handover-open-secs "${HANDOVER_OPEN_SECS:-45}")

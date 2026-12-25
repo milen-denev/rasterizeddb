@@ -26,7 +26,7 @@ use crate::core::rql::nullable;
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether an `UPDATE` of many rows of a column-only table changes them from
-/// row group to row group, or through the row files, as before 1.2.10
+/// row group to row group, or through the row files, as before 1.3.0
 /// (`analytics.update_groups`, `RDB_COLUMN_ONLY_UPDATE_GROUPS=0` at start).
 /// What is stored is the same either way.
 pub fn enabled() -> bool {

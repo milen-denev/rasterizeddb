@@ -71,7 +71,7 @@ pub struct PreparedAt {
     pub gid: String,
     pub transaction: u64,
     /// The savepoints in it, whose rows carry their own ids. A restore by a
-    /// server older than 1.2.10 leaves them out, and rolls the transaction
+    /// server older than 1.3.0 leaves them out, and rolls the transaction
     /// back as every restore at a mark does (`rdb-shard resolve`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub savepoints: Vec<u64>,
