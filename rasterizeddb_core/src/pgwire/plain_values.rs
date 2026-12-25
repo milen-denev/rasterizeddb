@@ -873,10 +873,10 @@ fn as_type(of: Given, ty: Ty) -> Option<Given> {
         return None;
     }
     let val = match (&of.val, ty) {
-        (Val::Null | Val::Fails, _) => of.val,
+        (Val::Null | Val::Fails, _) => of.val.clone(),
         (_, Ty::Text) => Val::Text(of.text()?),
         (Val::Text(text), _) => read(ty, text)?,
-        (Val::Truth(_), _) => of.val,
+        (Val::Truth(_), _) => of.val.clone(),
         (_, Ty::Numeric) => Val::Number(of.number()?),
         (Val::Whole(n), _) => return Given::whole(ty, Some(*n), fixed),
         // (A half goes away from zero.)
