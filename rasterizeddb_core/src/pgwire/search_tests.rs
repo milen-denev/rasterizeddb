@@ -709,3 +709,19 @@ async fn the_best_rows_come_from_the_index_and_are_the_same_rows() {
     // Phrases are read in the rows.
     page_is_exact(&db, &mut s, "shop", "search(body, '\"harbour lantern\"')", 5, 0).await;
 }
+
+/// The rows proposed for a page are not the clause's answer: a count of it
+/// after the page counts every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_is_not_kept_as_the_clause_s_answer() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE many (id int PRIMARY KEY, body search_text)").await;
+    ok(&db, &mut s, "INSERT INTO many SELECT g, 'harbour ' || g FROM generate_series(1, 3000) AS g").await;
+    for _ in 0..3 {
+        let page = ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour') ORDER BY search_score() DESC LIMIT 5").await;
+        assert_eq!(page.len(), 5);
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM many WHERE search(body, 'harbour')").await, "3000");
+        assert_eq!(ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour')").await.len(), 3000);
+    }
+}

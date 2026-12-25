@@ -1477,6 +1477,17 @@ pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 /// [`TEMP_TABLE_PREFIX`]'s that lives as long as its session.
 pub const SESSION_TABLE_PREFIX: &str = "__cte_tmp_";
 
+/// Whether `name` is a relation a statement made for itself, read by that
+/// statement alone: not a session's temporary table, which has the same
+/// prefix (`__cte_tmp_<session, 16 digits>_<name>`) and outlives a statement.
+pub(crate) fn is_statement_relation(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_TABLE_PREFIX) else { return false };
+    let of_a_session = rest.strip_prefix("tmp_").map(str::as_bytes).is_some_and(|rest| {
+        rest.len() > 16 && rest[..16].iter().all(u8::is_ascii_hexdigit) && rest[16] == b'_'
+    });
+    !of_a_session
+}
+
 tokio::task_local! {
     /// Set while this module creates one of its own temporaries, and while a
     /// replica applies a peer's statements (the peer's temporaries arrive as
@@ -4809,7 +4820,7 @@ async fn build_table_as(
     }
     // (A statement's own relation keeps the numbers.)
     let table = statement.name.trim_start_matches('"');
-    let lasting = !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX);
+    let lasting = !is_statement_relation(table);
     if lasting {
         for name in names.iter_mut().skip(statement.columns.len()) {
             *name = unnumbered(*name);
@@ -5350,6 +5361,19 @@ mod tests {
         }
         for name in ["orders", "_cte_x", "__ct", "my__cte_x", "__cat_tables_1f", "crdb_stage_loads", "crdb_stage_0123456789", "crdb_stage_0123456789ABCDEF"] {
             assert_eq!(reserved_name_refusal(name), None, "{name}");
+        }
+    }
+
+    /// A CTE called `tmp` is a statement's too.
+    #[test]
+    fn a_sessions_temporary_table_is_no_statements() {
+        for (name, statements) in [
+            ("__cte_x_0_ab12", true),
+            ("__cte_tmp_0_ab12", true),
+            ("__cte_tmp_00000000000000a1_t", false),
+            ("t", false),
+        ] {
+            assert_eq!(is_statement_relation(name), statements, "{name}");
         }
     }
 

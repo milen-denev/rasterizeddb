@@ -3628,8 +3628,7 @@ impl<S: StorageIO> Table<S> {
     /// derived table's), read by that statement alone. Not a session's
     /// temporary table, which shares the prefix and outlives the statement.
     pub(crate) fn is_statement_relation(&self) -> bool {
-        self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
-            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+        crate::core::rql::cte::is_statement_relation(&self.schema.name)
     }
 
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
@@ -3649,9 +3648,7 @@ impl<S: StorageIO> Table<S> {
         };
         // A session's temporary table is read as any table: it outlives the
         // statement, and the transaction that last wrote it.
-        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
-            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
-        {
+        if self.is_statement_relation() {
             // It holds this statement's rows and no others, so it is read as
             // the transaction that filled it: the reader's id may be another
             // of the statement's (none at all for a subquery, a savepoint
