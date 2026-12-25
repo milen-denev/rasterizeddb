@@ -28,6 +28,13 @@ struct Copied {
     indexes: bool,
 }
 
+/// The tables the `LIKE` elements of `sql` read, as they are written there;
+/// one that does not parse is [`expand`]'s to refuse.
+pub(crate) fn sources(sql: &str) -> Vec<String> {
+    let Some((_, open, close)) = element_list(sql) else { return Vec::new() };
+    split_definitions(&sql[open + 1..close]).iter().filter_map(|e| like_element(e)?.ok()).map(|(name, _)| name).collect()
+}
+
 /// The `CREATE TABLE` that `sql` stands for once each `LIKE` is written out,
 /// with the statements to run after it; `None` for a statement with no
 /// `LIKE` element. `source` names the table a `LIKE` reads (a session's
@@ -219,6 +226,8 @@ mod tests {
         let (head, open, close) = element_list(sql).unwrap();
         assert_eq!(table_name(head).as_deref(), Some("n"));
         assert_eq!(&sql[open + 1..close], "LIKE s, x int");
+        assert_eq!(sources("CREATE TABLE n (x int, LIKE public.S INCLUDING ALL, like \"T\")"), vec!["s", "T"]);
+        assert!(sources("CREATE TABLE n (x int)").is_empty());
         assert!(element_list("CREATE TABLE n AS (SELECT 1)").is_none());
         assert!(element_list("SELECT 1").is_none());
         assert_eq!(table_name(element_list("create temp table \"N\" (like s)").unwrap().0).as_deref(), Some("\"N\""));
