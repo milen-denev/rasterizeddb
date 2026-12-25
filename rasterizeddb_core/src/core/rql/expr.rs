@@ -12949,6 +12949,29 @@ mod tests {
         ] {
             assert_eq!(cut(value), want, "{value}");
         }
+        // Of a type it does not know the translator asks: a text that holds
+        // a fraction is refused, not cut.
+        let asked = |value: &str| {
+            let text = format!(
+                "CAST(CASE WHEN pg_typeof({value}) IN ('numeric', 'real', 'double precision', 'boolean') THEN \
+                 CAST(trunc(CAST(replace(replace(CAST(({value}) AS text), 'true', '1'), 'false', '0') AS numeric)) AS bigint) \
+                 ELSE CAST(CAST(({value}) AS text) AS bigint) END AS bigint)"
+            );
+            parse(&text, &schema).and_then(|e| eval(&e, &Row::default(), &[])).map(|v| as_i64(&v))
+        };
+        for (value, want) in [
+            ("5::numeric / 2", Some(2)),
+            ("'-7'::float8 / 2", Some(-3)),
+            ("9007199254740993", Some(9_007_199_254_740_993)),
+            ("'7'::text", Some(7)),
+            ("true", Some(1)),
+            ("NULL", None),
+        ] {
+            assert_eq!(asked(value), Ok(want), "{value}");
+        }
+        for value in ["'2.7'::text", "'true'::text"] {
+            assert!(asked(value).is_err(), "{value}");
+        }
     }
 
     /// A chain read in one pass is the tree that splitting it operator by

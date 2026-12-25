@@ -6339,7 +6339,7 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
     batch(
         &mut c,
         "CREATE VIEW Cqv AS SELECT Id, D AS x, CAST(F / 2 AS int) AS half, CAST(1 AS bit) AS flag, \
-         CAST(9007199254740993 AS bigint) AS big, 'abc' AS word FROM Cq",
+         CAST(9007199254740993 AS bigint) AS big, 'abc' AS word, '1.5' AS part FROM Cq",
     )
     .await
     .unwrap();
@@ -6363,6 +6363,14 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
         ("SELECT CASE WHEN CAST(big AS bigint) = 9007199254740993 THEN 1 ELSE 0 END FROM Cqv WHERE Id = 1", 1),
         ("SELECT ISNULL(TRY_CAST(word AS int), -1) FROM Cqv WHERE Id = 1", -1),
         ("SELECT COUNT(*) FROM Cqv WHERE CAST(x AS int) = 2", 1),
+        // A text with a fraction is no int, wherever it is read of.
+        ("SELECT ISNULL(TRY_CAST(part AS int), -1) FROM Cqv WHERE Id = 1", -1),
+        ("SELECT ISNULL(TRY_CAST(x AS int), -1) FROM Cqv WHERE Id = 1", 2),
+        ("SELECT ISNULL(SUM(TRY_CAST(value AS int)), -1) FROM OPENJSON('[\"1.5\",\"2\"]')", 2),
+        ("SELECT CAST(MAX(x) AS int) FROM Cqv", 2),
+        // The engine's SUM of a bigint is a numeric.
+        ("SELECT CAST(SUM(q.B) / COUNT(*) AS int) FROM (SELECT B + Id + 1 AS B FROM Cq) q", 2),
+        ("SELECT CAST(SUM(B + Id + 1) / COUNT(*) AS int) FROM Cq", 2),
         ("SELECT Id FROM Cq WHERE Id = CAST(@d / 2 AS int)", 2),
         ("SELECT LEN(LEFT('abcde', @d / 2))", 2),
         ("SELECT LEN(SUBSTRING('abcde', 1, @f / 2))", 3),
@@ -6373,6 +6381,12 @@ async fn tiberius_a_fraction_is_cut_to_an_int() {
         let r = batch(&mut c, &format!("{VARS}{sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(int(r.last().unwrap()), [want], "{sql}");
     }
+    batch(&mut c, "SELECT CAST(part AS int) FROM Cqv").await.unwrap_err();
+    batch(&mut c, "UPDATE t SET N = v.part FROM Cq t JOIN Cqv v ON v.Id = t.Id").await.unwrap_err();
+    batch(&mut c, "CREATE TABLE Cqc (Code varchar(9), CHECK (TRY_CAST(Code AS int) IS NOT NULL)); INSERT INTO Cqc VALUES ('2')")
+        .await
+        .unwrap();
+    batch(&mut c, "INSERT INTO Cqc VALUES ('1.5')").await.unwrap_err();
     for (sql, want) in [
         ("UPDATE Cq SET N = @d / 2", [2, 2]),
         ("UPDATE Cq SET N = @g / 2", [-3, -3]),

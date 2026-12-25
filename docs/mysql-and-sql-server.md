@@ -577,9 +577,9 @@ a filtered index that is not unique is built over every row.
   `GROUP BY` or `UNION`. The cut is written with `trunc`, so a view, a
   default or a `CHECK` made this way is read by earlier releases and by
   PostgreSQL. A value of a type not known when the statement is translated
-  (a view's column, an unknown function's result) is cut through its text:
-  there a text with a fraction, `'2.7'`, gives 2, where SQL Server refuses it
-  (and `TRY_CAST` of it is NULL).
+  (a view's column, an unknown function's result) is cut where `pg_typeof`
+  says it is a number; a text that holds a fraction, `'2.7'`, is refused, and
+  NULL to `TRY_CAST`, as in SQL Server.
 - **`ROUND` in a view, a default or a `CHECK`** is kept as an internal
   function that keeps the argument's type and scale, as SQL Server does.
   Every release of the engine reads it; a `pg_dump` of such a definition is

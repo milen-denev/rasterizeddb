@@ -7,7 +7,8 @@
 //! `trunc` is one, but not of every type: of an integer it is a float, which
 //! loses digits past 2^53, and of a text it is an error. So what a value is
 //! gets read from what it is made of ([`Sort`]), its columns through the FROM
-//! clause and the CTEs ([`Level`]).
+//! clause and the CTEs ([`Level`]). Where that does not say it, the text asks
+//! `pg_typeof`: a text that holds a fraction is SQL Server's error, not a cut.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -19,6 +20,9 @@ use super::*;
 pub(super) enum Sort {
     Null,
     Whole,
+    /// A whole number the engine may keep in a type with fractions (its SUM
+    /// of a bigint is a numeric): what is computed of it may have one.
+    Summed,
     /// A text, a time, a bit: SQL Server's conversion of one is the engine's.
     Other,
     /// A decimal or a float.
@@ -30,18 +34,21 @@ pub(super) enum Sort {
     Unknown,
 }
 
-use Sort::{Fraction, Given, Null, Other, Unknown, Whole};
+use Sort::{Fraction, Given, Null, Other, Summed, Unknown, Whole};
 
 impl Sort {
     /// Of a value made of both (operands, a CASE's results).
     pub(super) fn with(self, other: Sort) -> Sort {
         match (self, other) {
-            (a, b) if a == b => a,
             (Null, x) | (x, Null) => x,
+            // Their quotient.
+            (Summed, Summed) => Given,
+            (a, b) if a == b => a,
             (Unknown, _) | (_, Unknown) => Unknown,
-            (Fraction | Given, Other) | (Other, Fraction | Given) => Unknown,
+            (Fraction | Given | Summed, Other) | (Other, Fraction | Given | Summed) => Unknown,
             (Given, _) | (_, Given) => Given,
             (Fraction, _) | (_, Fraction) => Fraction,
+            (Summed, _) | (_, Summed) => Given,
             _ => Whole,
         }
     }
@@ -98,8 +105,30 @@ pub(super) fn cut(value: Vec<Token>, sort: Sort) -> Vec<Token> {
         out.push(Token::op(")"));
         return out;
     }
-    // Through its text, which every type has and which keeps every digit of
-    // it; a bit's is a word.
+    if sort == Given {
+        return cut_text(value);
+    }
+    // Both branches from the text, as a cast that the value's type has not is
+    // refused in the one not taken too.
+    let mut out = vec![Token::raw("CASE WHEN pg_typeof"), open.clone()];
+    out.extend(value.iter().cloned());
+    out.extend([Token::op(")"), Token::raw(format!("{IS_CUT} THEN CAST("))]);
+    out.extend(cut_text(value.clone()));
+    out.extend([Token::raw("AS bigint) ELSE CAST(CAST("), open]);
+    out.extend(value);
+    out.extend([Token::op(")"), Token::raw("AS text) AS bigint) END")]);
+    out
+}
+
+/// Behind `pg_typeof(x)`: whether [`cut_text`] is for `x`. A bit is, whose
+/// text is no number.
+pub(super) const IS_CUT: &str = "IN ('numeric', 'real', 'double precision', 'boolean')";
+
+/// `value`, a number or a bit, cut through its text, which every type has and
+/// which keeps every digit; a bit's is a word.
+pub(super) fn cut_text(value: Vec<Token>) -> Vec<Token> {
+    let mut open = Token::op("(");
+    open.space = false;
     let mut out = vec![Token::raw("trunc(CAST(replace(replace(CAST("), open];
     out.extend(value);
     out.push(Token::op(")"));
@@ -125,6 +154,8 @@ pub(super) struct Level {
     from: Vec<Token>,
     /// Tables beside the FROM clause (what an UPDATE writes): label, name.
     tables: Vec<(String, String)>,
+    /// Columns a CREATE or ALTER TABLE declares, which its CHECKs read.
+    declared: Vec<(String, Sort)>,
     ctes: Ctes,
     outer: Option<Rc<Level>>,
 }
@@ -149,8 +180,28 @@ impl Level {
         Rc::new(Level {
             from: from_of(tokens, at).to_vec(),
             tables,
+            declared: Vec::new(),
             ctes: outer.map_or_else(|| Ctes(Rc::default(), 0), |o| o.ctes.clone()),
             outer: outer.cloned(),
+        })
+    }
+
+    /// Of a table's definitions `parts`: the columns they declare, and those
+    /// `table` has already.
+    pub(super) fn of_definitions(parts: &[Vec<Token>], table: Option<&str>) -> Rc<Level> {
+        let column = |part: &Vec<Token>| {
+            let part = &part[usize::from(part.first().is_some_and(|t| t.is_word("COLUMN")))..];
+            let name = part.first()?.ident()?.to_lowercase();
+            // A decimal IDENTITY is kept as a bigint.
+            let sort = if part.iter().any(|t| t.is_word("IDENTITY")) { Whole } else { Sort::declared(part.get(1..)?) };
+            Some((name, sort))
+        };
+        Rc::new(Level {
+            from: Vec::new(),
+            tables: table.map(|t| (t.to_lowercase(), t.to_lowercase())).into_iter().collect(),
+            declared: parts.iter().filter(|p| !is_constraint_start(p)).filter_map(column).collect(),
+            ctes: Ctes(Rc::default(), 0),
+            outer: None,
         })
     }
 
@@ -178,6 +229,7 @@ impl Level {
         Rc::new(Level {
             from: from.map_or(&[][..], |at| from_of(main, at)).to_vec(),
             tables: Vec::new(),
+            declared: Vec::new(),
             ctes: Ctes(Rc::new(ctes), count),
             outer: outer.cloned(),
         })
@@ -473,8 +525,12 @@ impl Reader<'_> {
         let args = pieces(inner);
         let arg = |k: usize| args.get(k).map_or(Unknown, |a| self.value(a, level));
         let all = |from: usize| args.iter().skip(from).fold(Null, |all, a| all.with(self.value(a, level)));
-        // What the engine makes a number with a fraction of whole ones.
-        let averaged = |sort: Sort| if sort == Whole { Unknown } else { sort };
+        // A number whatever it is of, and never a text.
+        let number = |sort: Sort| if sort == Unknown { Given } else { sort };
+        // Of whole numbers the engine may make one with a fraction.
+        let averaged = |sort: Sort| if sort == Fraction { Fraction } else { Given };
+        // Of whole numbers a whole one, but not of a whole type.
+        let summed = |sort: Sort| if sort == Whole { Summed } else { number(sort) };
         if !alone {
             return self.function(name, args.len());
         }
@@ -483,8 +539,9 @@ impl Reader<'_> {
                 find_top(inner, 0, &["AS"]).map_or(Unknown, |at| Sort::declared(&inner[at + 1..]))
             }
             "CONVERT" | "TRY_CONVERT" => args.first().map_or(Unknown, |ty| Sort::declared(ty)),
-            "MIN" | "MAX" | "SUM" | "ABS" | "ROUND" | "CEILING" | "FLOOR" | "SIGN" | "NULLIF" | "LAG" | "LEAD" | "FIRST_VALUE"
-            | "LAST_VALUE" => arg(0),
+            "MIN" | "MAX" | "NULLIF" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" => arg(0),
+            "ABS" | "ROUND" => number(arg(0)),
+            "SUM" | "CEILING" | "FLOOR" | "SIGN" => summed(arg(0)),
             "AVG" => averaged(arg(0)),
             "POWER" => averaged(all(0)),
             "ISNULL" | "COALESCE" | "GREATEST" | "LEAST" => all(0),
@@ -542,6 +599,9 @@ impl Reader<'_> {
     fn in_level(&self, level: &Level, qualifier: Option<&str>, name: &str) -> Found {
         if self.spent(1 + level.from.len()) {
             return Found::Unsure;
+        }
+        if let Some((_, sort)) = level.declared.iter().find(|(column, _)| column == name) {
+            return Found::Of(*sort);
         }
         let mut each = Vec::new();
         let mut unsure = sources(&level.from, &mut each);
@@ -639,6 +699,7 @@ impl Reader<'_> {
             let level = Rc::new(Level {
                 from: from_of(branch, from).to_vec(),
                 tables: Vec::new(),
+                declared: Vec::new(),
                 ctes: ctes.clone(),
                 outer: outer.cloned(),
             });

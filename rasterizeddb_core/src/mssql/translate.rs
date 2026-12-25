@@ -3437,16 +3437,22 @@ fn binary_to_text(value: &str, target_type: &[Token], style: Option<u32>, target
 /// fail. Guarded by whether `v`'s text reads as a `t`
 /// (`pg_input_is_valid`), so a value converted from another type is judged
 /// by its text. One to a whole-number type is cut first, as `sort` says
-/// ([`whole::cut`]); of an unknown type it may be a text that is no number.
+/// ([`whole::cut`]); of an unknown type it is cut if it is a number, and a
+/// text with a fraction is NULL.
 fn try_cast(value: Vec<Token>, target: &str, sort: whole::Sort) -> Vec<Token> {
+    let tried = |v: &str| {
+        format!("CASE WHEN pg_input_is_valid(CAST(({v}) AS text), {}) THEN CAST(({v}) AS {target}) END", sql_str(target))
+    };
+    if sort != whole::Sort::Unknown {
+        return vec![Token::raw(tried(&render_text(&whole::cut(value, sort))))];
+    }
     let written = render_text(&value);
-    let cut = render_text(&whole::cut(value, sort));
-    let cast = format!("CASE WHEN pg_input_is_valid(CAST(({cut}) AS text), {}) THEN CAST(({cut}) AS {target}) END", sql_str(target));
-    vec![Token::raw(if sort == whole::Sort::Unknown {
-        format!("CASE WHEN pg_input_is_valid(replace(replace(CAST(({written}) AS text), 'true', '1'), 'false', '0'), 'numeric') THEN {cast} END")
-    } else {
-        cast
-    })]
+    vec![Token::raw(format!(
+        "CASE WHEN pg_typeof({written}) {} THEN {} ELSE {} END",
+        whole::IS_CUT,
+        tried(&render_text(&whole::cut_text(value))),
+        tried(&format!("CAST(({written}) AS text)"))
+    ))]
 }
 
 /// What `written`, cast to `target`, is as far as the cast has to cut it: a
@@ -10342,7 +10348,9 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     // And the columns declared non-Unicode (`VARCHAR_MARK`).
     let mut varchar_columns: Vec<String> = Vec::new();
     let mut objects: Vec<(String, String)> = Vec::new();
-    for part in split_commas(&tokens[after + 1..close]) {
+    let parts = split_commas(&tokens[after + 1..close]);
+    cx.level = Some(whole::Level::of_definitions(&parts, None));
+    for part in parts {
         if part.is_empty() {
             continue;
         }
@@ -10466,7 +10474,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlE
         "ADD" => {
             // A column added takes collations as a created one does.
             cx.collations = true;
-            for mut part in split_commas(&tokens[k + 1..]) {
+            let parts = split_commas(&tokens[k + 1..]);
+            cx.level = Some(whole::Level::of_definitions(&parts, Some(&table)));
+            for mut part in parts {
                 if part.is_empty() {
                     continue;
                 }
@@ -11921,14 +11931,20 @@ mod tests {
     }
 
     /// What a value is gets read through what it is a column of; where that
-    /// is not known, the cut goes through the value's text. Mutations: a
-    /// table's column read for a CTE's or a derived table's of that name;
-    /// `trunc` of a bigint, whose digits past 2^53 it loses.
+    /// is not known, the text asks its type. Mutations: a table's column read
+    /// for a CTE's or a derived table's of that name; `trunc` of a bigint,
+    /// whose digits past 2^53 it loses; a SUM taken for a whole type's.
     #[test]
     fn a_cut_follows_a_column_to_its_query() {
         let e = env_with_tables();
         let got = |sql: &str| squashed(&tr(&e, sql));
         let through_text = |v: &str| format!("trunc(cast(replace(replace(cast(({v})astext),'true','1'),'false','0')asnumeric))");
+        let asked = |v: &str| {
+            format!(
+                "casewhenpg_typeof({v})in('numeric','real','doubleprecision','boolean')thencast({}asbigint)elsecast(cast(({v})astext)asbigint)end",
+                through_text(v)
+            )
+        };
         let cast = |v: &str| format!("cast({v}asinteger)");
         for (sql, want) in [
             // Known whole, or a text: bare.
@@ -11948,11 +11964,17 @@ mod tests {
             ("SELECT id FROM d WHERE CAST(v * 1.5 AS int) = 3", cast("trunc(v*1.5)")),
             ("SELECT CAST((SELECT v FROM (SELECT 2.5 AS v) q) AS int) FROM d", "castastrunc".to_string()),
             // Not known: a view's, a table's that is not there.
-            ("SELECT CAST(s.x AS int) FROM some_view s", cast(&through_text("s.x"))),
+            ("SELECT CAST(s.x AS int) FROM some_view s", cast(&asked("s.x"))),
             ("SELECT CAST(AVG(v + 1) AS int) FROM d", cast(&through_text("avg(v+1)"))),
+            // A SUM is whole, and a quotient of it may not be: the engine's
+            // SUM of a bigint is a numeric.
+            ("SELECT CAST(SUM(q.v) AS int) FROM (SELECT v FROM d) q", cast("sum(q.v)")),
+            ("SELECT CAST(SUM(v * 2) / 4 AS int) FROM d", cast(&through_text("sum(v*2)/4"))),
+            ("SELECT CAST(q.s / 2 AS int) FROM (SELECT SUM(v * 2) AS s FROM d) q", cast(&through_text("q.s/2"))),
+            ("SELECT CAST(CEILING(v) / 2 AS int) FROM d", cast(&through_text("ceiling(v)/2"))),
             // A NULL parameter has no type.
             ("UPDATE d SET v = @nul / 2", format!("setv={}", through_text("null::float8/2"))),
-            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},1from", through_text("s.x"))),
+            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},1from", asked("s.x"))),
         ] {
             let got = got(sql);
             // A subquery's text is its own matter: only that it is cut.
@@ -11963,10 +11985,22 @@ mod tests {
             }
             assert!(!got.contains("__rdb_"), "{sql}: {got}");
         }
-        // A text that is no number is NULL, not an error.
+        // Of an unknown type only a number is cut: a text is tried as it is.
         let tried = got("SELECT TRY_CAST(s.x AS int) FROM some_view s");
-        assert!(tried.contains("casewhenpg_input_is_valid(replace(") && tried.contains("'numeric')thencasewhen"), "{tried}");
+        let bare = "elsecasewhenpg_input_is_valid(cast((cast((s.x)astext))astext),'integer')thencast((cast((s.x)astext))asinteger)endend";
+        assert!(tried.contains("casewhenpg_typeof(s.x)in(") && tried.contains(bare), "{tried}");
+        assert!(got("SELECT TRY_CAST(value AS int) FROM OPENJSON('[\"1.5\",\"2\"]')").contains("casewhenpg_typeof("));
         assert!(!got("SELECT TRY_CAST(email AS int) FROM d").contains("trunc"));
+        // A CHECK's columns are those its table declares, or has.
+        for (sql, want) in [
+            ("CREATE TABLE made (code VARCHAR(9), CHECK (TRY_CAST(code AS int) IS NOT NULL))", "check(casewhenpg_input_is_valid(cast((code)astext),'integer')thencast((code)asinteger)endisnotnull)"),
+            ("CREATE TABLE made (b DECIMAL(9, 2) CHECK (CAST(b AS int) > 1))", "check(cast(trunc(b)asinteger)>1)"),
+            ("CREATE TABLE made (b DECIMAL(18, 0) IDENTITY, CHECK (CAST(b AS bigint) > 1))", "check(cast(basbigint)>1)"),
+            ("ALTER TABLE d ADD CHECK (CAST(v AS int) > 1)", "check(cast(vasinteger)>1)"),
+            ("ALTER TABLE d ADD c FLOAT CHECK (CAST(c AS int) > 1)", "check(cast(trunc(c)asinteger)>1)"),
+        ] {
+            assert!(got(sql).contains(want), "{sql}: {}", got(sql));
+        }
     }
 
     /// A definition is kept, dumped and read by older releases.
