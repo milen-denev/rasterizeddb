@@ -2444,3 +2444,57 @@ async fn the_final_semicolon_is_no_part_of_the_last_condition() {
         assert_eq!(affected(&c, &format!("UPDATE line SET price = price + 1 WHERE (quantity > 10 + 10){end}")).await, 1, "{end:?}");
     }
 }
+
+/// A column's default that computes its sequence's name asks who writes the
+/// row on the native path too; one that names it asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computed_default_is_asked_about_over_native() {
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let session = |role: &str| crate::pgwire::NativeSession::new(database.clone(), role, role == "rasterized", true, false);
+    let (admin, na, nb) = (session("rasterized"), session("na"), session("nb"));
+    let ask = |role: &'static str, request: Vec<u8>| {
+        let (context, session) = (context.clone(), match role {
+            "na" => &na,
+            "nb" => &nb,
+            _ => &admin,
+        });
+        async move {
+            let principal = std::sync::Arc::new(rastcp::session::Principal::new(role, role == "rasterized"));
+            process_native_request(context, principal, Some(session), request).await
+        }
+    };
+    for (role, sql) in [
+        ("rasterized", "CREATE ROLE na LOGIN PASSWORD 'pw'"),
+        ("rasterized", "CREATE ROLE nb LOGIN PASSWORD 'pw'"),
+        ("rasterized", "GRANT CREATE ON SCHEMA public TO na"),
+        ("rasterized", "CREATE SEQUENCE ns_seq"),
+        ("na", "CREATE SEQUENCE na_seq"),
+        ("na", "CREATE TABLE nset (id INT, x BIGINT DEFAULT setval(replace('ns_valseq', 'val', ''), 77))"),
+        ("na", "CREATE TABLE nnext (id INT, x BIGINT DEFAULT 1 + nextval(replace('ns_valseq', 'val', '')))"),
+        ("na", "CREATE TABLE nown (id SERIAL, x BIGINT DEFAULT 1 + nextval(replace('na_valseq', 'val', '')), a INT)"),
+        ("na", "CREATE TABLE nnamed (id SERIAL, y BIGINT DEFAULT nextval('na_seq'), a INT)"),
+        ("na", "GRANT INSERT ON nown, nnamed TO nb"),
+    ] {
+        let said = read_simple(&ask(role, simple_request(sql)).await);
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    crate::pgwire::set_native_role_fast_path(true);
+    for (role, sql, refused) in [
+        ("na", "INSERT INTO nset (id) VALUES (1)", true),
+        ("na", "INSERT INTO nnext (id) VALUES (1)", true),
+        ("na", "INSERT INTO nown (a) VALUES (1)", false),
+        ("nb", "INSERT INTO nown (a) VALUES (1)", true),
+        ("nb", "INSERT INTO nnamed (a) VALUES (1)", false),
+    ] {
+        let session = if role == "na" { &na } else { &nb };
+        let taken = session.fast_path_taken();
+        let answer = ask(role, sql.as_bytes().to_vec()).await;
+        assert!(session.fast_path_taken() > taken, "{role}: {sql} ran on the native path");
+        assert_eq!(answer.first() == Some(&3), refused, "{role}: {sql}: {}", text(&answer));
+        assert!(!refused || text(&answer).contains("permission denied for sequence"), "{role}: {sql}: {}", text(&answer));
+    }
+    // Nothing was taken from it.
+    let left = crate::core::rql::sequence::explicit(database.id, "ns_seq").expect("the sequence");
+    assert!(!left.called.load(std::sync::atomic::Ordering::SeqCst));
+}
