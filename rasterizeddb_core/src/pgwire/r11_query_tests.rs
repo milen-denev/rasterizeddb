@@ -76,7 +76,7 @@ async fn a_merge_on_a_key_is_as_one_row_by_row() {
     ok(&db, &mut s, "INSERT INTO ms SELECT g, g FROM generate_series(301, 1100) g").await;
     ok(&db, &mut s, "INSERT INTO ms VALUES (NULL, -1), (NULL, -2)").await;
     let mut left = Vec::new();
-    for on in ["mt.id = s.id", "s.id = mt.id", "mt.id + 0 = s.id"] {
+    for on in ["mt.id = s.id", "(s.id = mt.id)", "mt.id + 0 = s.id"] {
         ok(&db, &mut s, "DROP TABLE IF EXISTS mt").await;
         ok(&db, &mut s, "CREATE TABLE mt (id INT PRIMARY KEY, v INT CHECK (v <> -7), d INT DEFAULT 4, n SERIAL)").await;
         ok(&db, &mut s, "INSERT INTO mt (id, v) SELECT g, 0 FROM generate_series(1, 600) g").await;
@@ -99,6 +99,17 @@ async fn a_merge_on_a_key_is_as_one_row_by_row() {
     assert_eq!(left[0].len(), 1001);
     assert_eq!(left[0], left[2]);
     assert_eq!(left[1], left[2]);
+    // A function in the values, or in a default, sees the rows before its own.
+    ok(&db, &mut s, "CREATE TABLE mf (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "CREATE FUNCTION mf_rows() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM mf); END $$").await;
+    let merge = |new: &str| format!("MERGE INTO mf USING generate_series(1, 4) s(id) ON mf.id = s.id WHEN NOT MATCHED THEN INSERT {new}");
+    let numbered = ["1,0", "2,1", "3,2", "4,3"];
+    ok(&db, &mut s, &merge("VALUES (s.id, mf_rows())")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mf ORDER BY id").await, numbered);
+    ok(&db, &mut s, "DELETE FROM mf").await;
+    ok(&db, &mut s, "ALTER TABLE mf ALTER n SET DEFAULT mf_rows()").await;
+    ok(&db, &mut s, &merge("(id) VALUES (s.id)")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mf ORDER BY id").await, numbered);
 }
 
 /// A row of the upsert's that another transaction is changing is waited for,
