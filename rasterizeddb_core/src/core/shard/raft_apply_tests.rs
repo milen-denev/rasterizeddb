@@ -79,6 +79,75 @@ async fn an_open_block_here_gives_way_to_another_leaders_entry() {
     }
 }
 
+/// A member may have derived a row of the privileges that the others have
+/// not: an entry that deletes one that is not here, or writes one that is,
+/// applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_of_privileges_applies_whatever_a_member_derived() {
+    use crate::core::rql::privileges::{self, ACL_TABLE, AclRow};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let row = |relation: &str, grantee: &str, privilege: &str| AclRow {
+        relation: relation.to_string(),
+        grantee: grantee.to_string(),
+        privilege: privilege.to_string(),
+        grantor: "boss".to_string(),
+        grantable: false,
+    };
+    privileges::put(&db, &row("s", "boss", "OWNER"), None).await.unwrap();
+    privileges::put(&db, &row("s", "app", "USAGE"), None).await.unwrap();
+    // As the leader's storage captures it.
+    let image = |r: &AclRow| -> Image {
+        let id = format!("{}\u{1}{}\u{1}{}", r.relation, r.grantee, r.privilege);
+        let relation = db.relation(ACL_TABLE).unwrap();
+        let cell = |name: &str| match name {
+            "id" => Some(id.clone().into_bytes()),
+            "relation" => Some(r.relation.clone().into_bytes()),
+            "grantee" => Some(r.grantee.clone().into_bytes()),
+            "privilege" => Some(r.privilege.clone().into_bytes()),
+            "grantor" => Some(r.grantor.clone().into_bytes()),
+            "grantable" => Some(vec![0u8]),
+            _ => None,
+        };
+        let fields = relation.schema().fields.iter();
+        fields.filter_map(|f| cell(&f.name).map(|bytes| (f.write_order as u32, f.db_type.to_byte(), bytes))).collect()
+    };
+    let acl = || ACL_TABLE.to_string();
+    let mut machine = ShardMachine::new(catalog.clone(), 7, 0).unwrap();
+    let gone = row("gone", "boss", "OWNER");
+    machine.apply(1, &entry_of(2, 900, Op::Delete { table: acl(), old: image(&gone) })).unwrap();
+    machine.apply(2, &entry_of(2, 901, Op::Insert { table: acl(), row: image(&row("s", "alice", "OWNER")) })).unwrap();
+    machine.apply(3, &entry_of(2, 902, Op::Insert { table: acl(), row: image(&row("s", "app", "USAGE")) })).unwrap();
+    let held = async || {
+        let rows = privileges::load(&db, None).await.unwrap();
+        let mut held: Vec<String> =
+            rows.into_iter().filter(|r| r.relation == "s").map(|r| format!("{} {}", r.grantee, r.privilege)).collect();
+        held.sort();
+        held
+    };
+    assert_eq!(held().await, ["alice OWNER", "app USAGE"]);
+
+    // What this node sends: a derived row's deletion as a statement.
+    let ops = vec![
+        Op::Delete { table: acl(), old: image(&row("s", "alice", "OWNER")) },
+        Op::Insert { table: acl(), row: image(&row("z", "alice", "OWNER")) },
+        Op::Delete { table: acl(), old: image(&row("s", "app", "USAGE")) },
+    ];
+    let (sent, stated) = super::super::certified::as_every_member_applies(&db, ops.clone());
+    assert!(stated);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1..], ops[1..]);
+    let Op::Ddl { sql } = &sent[0] else { panic!("{:?}", sent[0]) };
+    assert_eq!(sql, "DELETE FROM __rdb_acl WHERE relation = 's' AND privilege = 'OWNER'");
+    machine.apply(4, &entry_of(2, 903, sent[0].clone())).unwrap();
+    machine.apply(5, &entry_of(2, 904, sent[0].clone())).unwrap();
+    assert_eq!(held().await, ["app USAGE"]);
+}
+
 /// The entry of a transaction prepared here, whose COMMIT PREPARED had no
 /// answer: it has the rows, and commits with the entry. One that has given
 /// way to another entry is rolled back, and says so.
