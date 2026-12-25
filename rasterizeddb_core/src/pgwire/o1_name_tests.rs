@@ -525,7 +525,7 @@ async fn a_function_of_pg_temp_is_called_from_a_body_and_listed() {
         ("select p.proname, n.nspname like 'pg_temp_%', pg_get_function_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.proname in ('pf', 'pg', 'pl') order by 1", &["pf,t,a integer", "pg,t,a integer", "pl,t,a integer"]),
         ("select prosrc from pg_proc where proname = 'pg'", &["select pg_temp.pf($1) * 10"]),
         ("select routine_name, routine_schema like 'pg_temp_%' from information_schema.routines where routine_name = 'pf'", &["pf,t"]),
-        ("create role o1_t1", &["!42710"]),
+        ("create role o1_t1", &[]),
         ("revoke create on schema public from public", &[]),
         ("set role o1_t1", &[]),
         ("create function public.no() returns int language sql as 'select 1'", &["!42501"]),
