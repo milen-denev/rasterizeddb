@@ -12576,9 +12576,8 @@ where
     if let Some(given) = index_forms
         && result.is_ok()
         && !state.statement_failed
-        && let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await
     {
-        log::warn!("the columns an index includes were not kept: {e}");
+        note_index_forms(database, state, given).await;
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.
@@ -15345,6 +15344,13 @@ fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) 
     keys
 }
 
+/// Keeps what a statement that has run said of its indexes.
+async fn note_index_forms(database: &Arc<Database>, state: &SessionState, given: crate::core::rql::index_forms::Given) {
+    if let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await {
+        log::warn!("the columns an index includes were not kept: {e}");
+    }
+}
+
 /// The foreign keys `NOT ENFORCED` other tables have on `names`, which are
 /// being dropped: the table referred to, the key's own table and its name.
 async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Vec<(String, String, String)> {
@@ -15355,7 +15361,8 @@ async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, name
     let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
     let mut keys = Vec::new();
     for (child, key) in crate::core::rql::unenforced::load(database, state.current_tx()).await {
-        let Some(parent) = key.parent() else { continue };
+        // (A partition's goes with its parent's.)
+        let Some(parent) = key.parent().filter(|_| !key.inherited) else { continue };
         let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
         if let Some(table) = names.iter().find(|n| **n == parent).filter(|_| !going) {
             keys.push((table.clone(), child, key.name));
@@ -16613,12 +16620,13 @@ where
     // `CREATE TABLE t (LIKE s …)`: written out as `s`'s columns, then run
     // as written; the indexes `INCLUDING INDEXES` copies are made after it
     // (`rql::create_like`).
+    let beside = Box::pin(crate::core::rql::create_like::beside(database, stmt, state.current_tx())).await;
     let like = {
         let temps = &state.temp_tables;
         let source = |name: &str| {
             temps.iter().find(|t| !resolved && t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone())
         };
-        crate::core::rql::create_like::expand(database, stmt, &source)
+        crate::core::rql::create_like::expand(database, stmt, &source, &beside)
     };
     // It reads them: PostgreSQL asks SELECT of who copies a table's columns.
     if like.is_some()
@@ -16658,9 +16666,17 @@ where
                 Box::pin(privilege_statements::about_to_create(database, state, &text)).await
             };
             state.names_resolved = resolved;
+            // (What it says of its indexes: `stmt` does not.)
+            let forms = match crate::core::rql::index_forms::may_give(&text) {
+                true => Box::pin(crate::core::rql::index_forms::given(database, &text, state.current_tx())).await,
+                false => None,
+            };
             Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
             if there || state.statement_failed {
                 return Ok(());
+            }
+            if let Some(given) = forms {
+                note_index_forms(database, state, given).await;
             }
             // Its owner's before its indexes are made: only an owner may make
             // them.
@@ -16668,7 +16684,16 @@ where
                 Box::pin(privilege_statements::record_owner(database, state, name)).await;
             }
             for sql in after {
-                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else { continue };
+                let forms = match crate::core::rql::index_forms::may_give(&sql) {
+                    true => Box::pin(crate::core::rql::index_forms::given(database, &sql, state.current_tx())).await,
+                    false => None,
+                };
+                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else {
+                    if let Some(given) = forms {
+                        note_index_forms(database, state, given).await;
+                    }
+                    continue;
+                };
                 // All of it or nothing. (A block's ROLLBACK undoes it there.)
                 if state.transaction.is_none()
                     && let Some(made) = &made
@@ -16733,6 +16758,15 @@ where
     if !resolved && let Err(e) = Box::pin(temp_tables::owned_from_here(database, state, stmt)).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    // Their constraints, by the names stored.
+    let temp_constraints_named;
+    let stmt = match if resolved { None } else { temp_tables::with_constraints(database, &state.temp_tables, stmt) } {
+        Some(text) => {
+            temp_constraints_named = text;
+            temp_constraints_named.as_str()
+        }
+        None => stmt,
+    };
     // And the sequences of their columns.
     let temp_sequences_named;
     let stmt = match if resolved { None } else { temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, stmt) } {

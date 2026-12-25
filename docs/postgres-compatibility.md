@@ -946,8 +946,9 @@ tablespace, a column or an option that is not there is PostgreSQL's error.
 `FOREIGN KEY` that is `NOT ENFORCED` (PostgreSQL 18) is declared, listed and
 dumped, and asked of no row; `ALTER CONSTRAINT … ENFORCED` makes a foreign key
 one that is, after a check of the rows there are. PostgreSQL has no other
-constraint of the kind, and its refusals are given for those. On a temporary
-table it is refused (0A000), and `LIKE … INCLUDING CONSTRAINTS` does not copy it.
+constraint of the kind, and its refusals are given for those. A partition has
+those of its parent, a temporary table takes them, and `LIKE … INCLUDING
+CONSTRAINTS` copies a check.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`

@@ -9811,7 +9811,8 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     }
     // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
     // (`rql::create_like`): the table as written out, then its indexes.
-    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+    let beside = Box::pin(crate::core::rql::create_like::beside(&database, stmt, None)).await;
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string(), &beside) {
         Some(Err((_, message))) => return error_response(&message),
         Some(Ok((text, after))) => {
             let reply = Box::pin(run_native_query_body(&text, database.clone())).await;

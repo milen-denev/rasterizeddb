@@ -776,6 +776,42 @@ pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
     if ddl { rewrite(temps, sql) } else { None }
 }
 
+/// `sql`, an `ALTER TABLE` of a temporary table by its real name, with each
+/// constraint it names by the name the catalogue shows written as the one it
+/// is stored under: one the client gave none is called after the real name.
+pub(super) fn with_constraints(database: &Database, temps: &[TempTable], sql: &str) -> Option<String> {
+    use crate::core::rql::{catalog_model, own_temporaries, views::quote_ident};
+    if temps.is_empty() || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"constraint") {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(0, "ALTER") || !kw(1, "TABLE") {
+        return None;
+    }
+    let mut at = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
+    at += usize::from(kw(at, "ONLY"));
+    let (table, _, _) = lock_set::relation_span_at(&toks, at)?;
+    let temp = temps.iter().find(|t| t.real == table && !t.view)?;
+    let (_, _, constraints) = catalog_model::table_parts(database, &temp.real)?;
+    let mut edits = Vec::new();
+    for i in at + 1..toks.len() {
+        if !kw(i, "CONSTRAINT") || !["DROP", "RENAME", "ALTER", "VALIDATE"].iter().any(|w| kw(i - 1, w)) {
+            continue;
+        }
+        let named = if kw(i + 1, "IF") && kw(i + 2, "EXISTS") { i + 3 } else { i + 1 };
+        let Some(Tok::Word { text, quoted }) = toks.get(named) else { continue };
+        let written = lock_set::word_text(text, *quoted);
+        if constraints.iter().any(|c| c.name == written) {
+            continue;
+        }
+        if let Some(meant) = constraints.iter().find(|c| own_temporaries::as_written(&c.name, &temp.name, &temp.real) == written) {
+            edits.push((spans[named].clone(), quote_ident(&meant.name)));
+        }
+    }
+    written_with(sql, edits)
+}
+
 /// Those of `temps` that the body of a function called where they are known
 /// reads: the rows of a trigger are named in the trigger function's own.
 pub(super) fn of_a_called_body(temps: &[TempTable]) -> std::borrow::Cow<'_, [TempTable]> {

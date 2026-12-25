@@ -362,7 +362,7 @@ pub(crate) async fn index_renamed(database: &Arc<Database>, sql: &str, tx: Optio
         let table = &alter.table_name;
         if kept {
             match &alter.action {
-                AlterAction::RenameIndex { .. } => super::comments::rename_index(database, from, to, tx).await?,
+                AlterAction::RenameIndex { .. } => super::comments::rename_index(database, table, from, to, tx).await?,
                 _ => super::comments::rename_constraint(database, table, from, to, tx).await?,
             }
         }

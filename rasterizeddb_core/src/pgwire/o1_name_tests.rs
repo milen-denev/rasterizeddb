@@ -207,3 +207,115 @@ async fn a_right_is_that_of_the_function_meant() {
     ])
     .await;
 }
+
+/// A temporary table takes a `NOT ENFORCED` constraint, a partition has its
+/// parent's, and `LIKE` copies a check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_is_not_enforced_goes_where_the_table_does() {
+    agree(&[
+        ("create temp table nt(a int check (a > 0) not enforced, b int)", &[]),
+        ("alter table nt add check (b > 1) not enforced", &[]),
+        ("select conname, pg_get_constraintdef(oid), conenforced from pg_constraint where conrelid = 'nt'::regclass order by conname collate \"C\"", &["nt_a_check,CHECK ((a > 0)) NOT ENFORCED,f", "nt_b_check,CHECK ((b > 1)) NOT ENFORCED,f"]),
+        ("insert into nt values (-1, -1)", &[]),
+        ("alter table nt rename column b to c", &[]),
+        ("alter table nt drop constraint nt_a_check", &[]),
+        ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'nt'::regclass", &["nt_b_check,CHECK ((c > 1)) NOT ENFORCED"]),
+        ("create table np(a int, b int) partition by range (a)", &[]),
+        ("create table np1 partition of np for values from (0) to (10)", &[]),
+        ("alter table np add constraint p1 check (b > 0) not enforced", &[]),
+        ("select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid in ('np'::regclass, 'np1'::regclass) order by conrelid::regclass::text collate \"C\", conname collate \"C\"", &["np,p1,CHECK ((b > 0)) NOT ENFORCED", "np1,p1,CHECK ((b > 0)) NOT ENFORCED"]),
+        ("alter table np1 drop constraint p1", &["!42P16"]),
+        ("alter table np1 rename constraint p1 to q", &["!42P16"]),
+        ("alter table np1 add constraint p1 check (b > 1)", &["!42710"]),
+        ("create table np2(a int, b int)", &[]),
+        ("alter table np attach partition np2 for values from (10) to (20)", &["!42804"]),
+        ("alter table np2 add constraint p1 check (b > 1) not enforced", &[]),
+        ("alter table np attach partition np2 for values from (10) to (20)", &["!42804"]),
+        ("alter table np2 drop constraint p1", &[]),
+        ("alter table np2 add constraint p1 check (b > 0) not enforced", &[]),
+        ("alter table np attach partition np2 for values from (10) to (20)", &[]),
+        ("alter table np rename column b to bb", &[]),
+        ("alter table np rename constraint p1 to p2", &[]),
+        ("select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid in ('np'::regclass, 'np1'::regclass, 'np2'::regclass) order by conrelid::regclass::text collate \"C\", conname collate \"C\"", &["np,p2,CHECK ((bb > 0)) NOT ENFORCED", "np1,p2,CHECK ((bb > 0)) NOT ENFORCED", "np2,p2,CHECK ((bb > 0)) NOT ENFORCED"]),
+        ("alter table np detach partition np1", &[]),
+        ("alter table np drop constraint p2", &[]),
+        ("select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid in ('np'::regclass, 'np1'::regclass, 'np2'::regclass) order by conrelid::regclass::text collate \"C\", conname collate \"C\"", &["np1,p2,CHECK ((bb > 0)) NOT ENFORCED"]),
+        ("alter table np1 drop constraint p2", &[]),
+        ("create table ls(a int constraint c1 check (a > 0) not enforced, b int check (b > 0))", &[]),
+        ("create table l1 (like ls including constraints)", &[]),
+        ("create table l2 (like ls)", &[]),
+        ("create temp table l3 (like ls including all)", &[]),
+        ("select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid in ('l1'::regclass, 'l2'::regclass, 'l3'::regclass) order by conrelid::regclass::text collate \"C\", conname collate \"C\"", &["l1,c1,CHECK ((a > 0)) NOT ENFORCED", "l1,ls_b_check,CHECK ((b > 0))", "l3,c1,CHECK ((a > 0)) NOT ENFORCED", "l3,ls_b_check,CHECK ((b > 0))"]),
+    ])
+    .await;
+}
+
+/// One given no name is called after the table the session wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_of_a_temporary_table_by_its_name() {
+    agree(&[
+        ("create temp table x(a int check (a > 0), b int unique)", &[]),
+        ("alter table x drop constraint x_a_check", &[]),
+        ("insert into x values (-1, 1)", &[]),
+        ("alter table x rename constraint x_b_key to y", &[]),
+        ("select conname from pg_constraint where conrelid = 'x'::regclass", &["y"]),
+        ("alter table x drop constraint y", &[]),
+        ("alter table x drop constraint if exists y", &[]),
+        ("alter table x drop constraint y", &["!42704"]),
+    ])
+    .await;
+}
+
+/// `a int CONSTRAINT n PRIMARY KEY`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_written_on_its_column_keeps_its_name() {
+    agree(&[
+        ("create table n1(a int constraint n1x primary key, b text constraint n1u unique not null, c int unique)", &[]),
+        ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'n1'::regclass and contype <> 'n' order by conname collate \"C\"", &["n1_c_key,UNIQUE (c)", "n1u,UNIQUE (b)", "n1x,PRIMARY KEY (a)"]),
+        ("insert into n1 values (1, 'x', 1)", &[]),
+        ("insert into n1 values (1, 'y', 2)", &["!23505"]),
+        ("insert into n1 values (1, 'y', 2) on conflict on constraint n1x do update set c = 9", &[]),
+        ("select * from n1", &["1,x,9"]),
+        ("create table n1c(a int references n1, b text references n1(b))", &[]),
+        ("insert into n1c values (2, 'x')", &["!23503"]),
+        ("alter table n1 drop constraint n1u cascade", &[]),
+        ("alter table n1 drop constraint n1x cascade", &[]),
+        ("insert into n1 values (1, 'x', 3)", &[]),
+    ])
+    .await;
+}
+
+/// `LIKE … INCLUDING INDEXES` copies `INCLUDE`, the name of an unnamed key has the
+/// columns, and a dropped one takes the index along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_index_includes_goes_with_it() {
+    agree(&[
+        ("create table j(a int, b int, c int, d int, unique (d) include (c))", &[]),
+        ("create index on j (a) include (b, c)", &[]),
+        ("alter table j add constraint jp primary key (a) include (c)", &[]),
+        ("alter table j add unique (b) include (a)", &[]),
+        ("create index j_part on j (b) include (d) where a > 0", &[]),
+        ("create table k (like j including all)", &[]),
+        ("select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid = 'k'::regclass order by indexrelid::regclass::text collate \"C\"", &["k_a_b_c_idx,CREATE INDEX k_a_b_c_idx ON public.k USING btree (a) INCLUDE (b, c)", "k_b_a_key,CREATE UNIQUE INDEX k_b_a_key ON public.k USING btree (b) INCLUDE (a)", "k_b_d_idx,CREATE INDEX k_b_d_idx ON public.k USING btree (b) INCLUDE (d) WHERE (a > 0)", "k_d_c_key,CREATE UNIQUE INDEX k_d_c_key ON public.k USING btree (d) INCLUDE (c)", "k_pkey,CREATE UNIQUE INDEX k_pkey ON public.k USING btree (a) INCLUDE (c)"]),
+        ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'k'::regclass and contype <> 'n' order by conname collate \"C\"", &["k_b_a_key,UNIQUE (b) INCLUDE (a)", "k_d_c_key,UNIQUE (d) INCLUDE (c)", "k_pkey,PRIMARY KEY (a) INCLUDE (c)"]),
+        ("alter table j drop column c", &[]),
+        ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key", "j_part"]),
+        ("alter table j drop column d", &[]),
+        ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key"]),
+    ])
+    .await;
+}
+
+/// Under the name `ALTER INDEX … RENAME` gives it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_keeps_its_comment() {
+    agree(&[
+        ("create table ci(a int constraint cik primary key, b int constraint ciu unique)", &[]),
+        ("comment on constraint cik on ci is 'k'", &[]),
+        ("comment on constraint ciu on ci is 'u'", &[]),
+        ("alter index cik rename to cik2", &[]),
+        ("alter table ci rename constraint ciu to ciu2", &[]),
+        ("select conname, obj_description(oid) from pg_constraint where conrelid = 'ci'::regclass and contype <> 'n' order by conname collate \"C\"", &["cik2,k", "ciu2,u"]),
+    ])
+    .await;
+}

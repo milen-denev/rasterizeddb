@@ -3,8 +3,8 @@
 //! anything.
 //!
 //! Kept with the comments, as `comments::Target::Unenforced`: the definition
-//! `pg_get_constraintdef` prints, with its [`MARK`]. A table made by `LIKE`
-//! has none of its own.
+//! `pg_get_constraintdef` prints, with its [`MARK`]. A partition has those of
+//! its parent, told from the parent's rows ([`load`]).
 
 use rclite::Arc;
 
@@ -24,6 +24,8 @@ pub(crate) const MARK: &str = " NOT ENFORCED";
 pub(crate) struct Kept {
     pub name: String,
     pub definition: String,
+    /// A partition's, of its parent.
+    pub inherited: bool,
 }
 
 impl Kept {
@@ -52,13 +54,69 @@ impl Kept {
 /// Every one that `tx` sees, with its table.
 pub(crate) async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<(String, Kept)> {
     let stored = comments::forms(database, tx).await.unwrap_or_default();
-    stored
+    let mut all: Vec<(String, Kept)> = stored
         .into_iter()
         .filter_map(|s| match s.target {
-            comments::Target::Unenforced { table, name } => Some((table, Kept { name, definition: s.body })),
+            comments::Target::Unenforced { table, name } => Some((table, Kept { name, definition: s.body, inherited: false })),
             _ => None,
         })
-        .collect()
+        .collect();
+    let mut tables: Vec<String> = all.iter().map(|(table, _)| table.clone()).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for parent in tables {
+        let partitions = partitions_of(database, &parent, tx).await;
+        if partitions.is_empty() {
+            continue;
+        }
+        let own: Vec<Kept> = all.iter().filter(|(table, _)| *table == parent).map(|(_, kept)| kept.clone()).collect();
+        for partition in partitions {
+            for kept in &own {
+                // (It may have been one of its own when it was attached.)
+                match all.iter_mut().find(|(table, k)| *table == partition && k.name == kept.name) {
+                    Some((_, k)) => k.inherited = true,
+                    None => all.push((partition.clone(), Kept { inherited: true, ..kept.clone() })),
+                }
+            }
+        }
+    }
+    all
+}
+
+/// What the table `child`, with the constraints `own` of any kind (name and
+/// definition), lacks to be a partition of `parent`, if it does: PostgreSQL
+/// asks for each check, enforced or not. (A foreign key it adds.)
+pub(crate) async fn not_attachable(
+    database: &Arc<Database>,
+    parent: &str,
+    child: &str,
+    own: &[(String, String)],
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    let mut all = load(database, tx).await;
+    all.retain(|(table, kept)| table == parent && kept.is_check() || table == child);
+    let says = |definition: &str| {
+        let plain = [MARK, " NOT VALID"].iter().find_map(|mark| definition.strip_suffix(mark)).unwrap_or(definition);
+        plain.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    for (_, kept) in all.iter().filter(|(table, _)| table == parent) {
+        let theirs = own.iter().find(|(name, _)| *name == kept.name).map(|(_, definition)| definition);
+        let theirs = theirs.or_else(|| all.iter().find(|(table, k)| table == child && k.name == kept.name).map(|(_, k)| &k.definition));
+        match theirs {
+            None => return Some(("42804", format!("child table is missing constraint \"{}\"", kept.name))),
+            Some(theirs) if says(theirs) != says(&kept.definition) => {
+                return Some(("42804", format!("child table \"{child}\" has different definition for check constraint \"{}\"", kept.name)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The partitions of `table`, by their stored names.
+pub(crate) async fn partitions_of(database: &Arc<Database>, table: &str, tx: Option<TxId>) -> Vec<String> {
+    let names = Box::pin(crate::core::rql::declared_partitions::partition_names(database, table, tx)).await.unwrap_or_default();
+    names.into_iter().map(|name| database.schema_view(&name).map(|v| v.schema().name.clone()).unwrap_or(name)).collect()
 }
 
 /// Those of `table`.
@@ -282,7 +340,7 @@ mod tests {
 
     #[test]
     fn what_a_kept_constraint_is_over() {
-        let kept = |definition: &str| Kept { name: "k".to_string(), definition: definition.to_string() };
+        let kept = |definition: &str| Kept { name: "k".to_string(), definition: definition.to_string(), inherited: false };
         assert!(kept("CHECK ((a > b)) NOT ENFORCED").reads("b"));
         let key = kept("FOREIGN KEY (a) REFERENCES p(id) NOT ENFORCED");
         assert!(key.reads("a") && !key.reads("id") && !key.is_check());

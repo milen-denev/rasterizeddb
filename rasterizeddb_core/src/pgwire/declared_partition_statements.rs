@@ -1014,6 +1014,13 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if step!(dp::parent_of(database, &name, tx).await.map_err(engine)).is_some() {
                 return Ok(Err(refuse("42809", format!("\"{name}\" is already a partition"))));
             }
+            let own: Vec<(String, String)> = crate::core::rql::catalog_model::table_parts(database, &name)
+                .map(|(_, _, own)| own.into_iter().filter(|c| c.contype == "c").map(|c| (c.name, c.definition)).collect())
+                .unwrap_or_default();
+            let lacking = crate::core::rql::unenforced::not_attachable(database, &loaded.parent.name, &name, &own, tx);
+            if let Some(e) = Box::pin(lacking).await {
+                return Ok(Err(e));
+            }
             if step!(load(database, state, &name).await).is_some() {
                 return Ok(Err(refuse("0A000", "attaching a partitioned table as a partition (sub-partitioning) is not supported")));
             }
@@ -1080,7 +1087,13 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 let sql = format!("ALTER TABLE {} ALTER COLUMN {} DROP IDENTITY", quote_ident(&name), quote_ident(&column));
                 step!(by_the_server(run_plain(database, state, &sql, true)).await?);
             }
-            step!(dp::detach(database, &name, state.current_tx()).await.map_err(engine));
+            // What it had of the parent that no row is held to is its own.
+            let tx = state.current_tx();
+            for kept in Box::pin(crate::core::rql::unenforced::of_table(database, &name, tx)).await.into_iter().filter(|k| k.inherited) {
+                let target = crate::core::rql::comments::Target::Unenforced { table: name.clone(), name: kept.name };
+                step!(crate::core::rql::comments::note(database, target, Some(&kept.definition), tx).await.map_err(engine));
+            }
+            step!(dp::detach(database, &name, tx).await.map_err(engine));
             Ok(Ok(()))
         }
     }

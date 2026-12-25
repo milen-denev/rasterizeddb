@@ -1023,6 +1023,9 @@ pub(crate) struct Model {
     pub temporaries: Vec<Rel>,
     /// The real name of each of those, by its oid.
     pub real_names: Vec<(i64, String)>,
+    /// The constraints of temporary tables that are not enforced, by the
+    /// table's real name: name and definition.
+    pub unenforced_of_temporaries: Vec<(String, String, String)>,
     pub roles: Vec<RoleRow>,
     /// `ALTER DATABASE … SET` values, `param=value`.
     pub database_config: Vec<String>,
@@ -1206,6 +1209,8 @@ impl Model {
                 }
             }
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+            let unenforced = self.unenforced_of_temporaries.iter().filter(|(table, ..)| table == real);
+            constraints.extend(unenforced.filter_map(|(_, name, definition)| unenforced_constraint(real, name, definition, &columns)));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
             // (A serial column's reads the sequence named after the table.)
             columns.iter_mut().filter_map(|c| c.default.as_mut()).for_each(written);
@@ -2558,8 +2563,14 @@ pub(crate) async fn build_model(
     }
     // (One whose referenced table was dropped went with it.)
     let there: Vec<i64> = rels.iter().map(|r| r.oid).collect();
+    let mut unenforced_of_temporaries = Vec::new();
     for (table, kept) in Box::pin(crate::core::rql::unenforced::load(database, tx)).await {
-        let Some(rel) = rels.iter_mut().find(|r| r.name == table) else { continue };
+        let Some(rel) = rels.iter_mut().find(|r| r.name == table) else {
+            if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                unenforced_of_temporaries.push((table, kept.name, kept.definition));
+            }
+            continue;
+        };
         let row = unenforced_constraint(&table, &kept.name, &kept.definition, &rel.columns);
         rel.constraints.extend(row.filter(|c| c.contype != "f" || there.contains(&c.foreign_table)));
     }
@@ -2827,6 +2838,7 @@ pub(crate) async fn build_model(
         rels,
         temporaries: Vec::new(),
         real_names: Vec::new(),
+        unenforced_of_temporaries,
         roles,
         database_config,
         memberships,
@@ -5286,6 +5298,7 @@ mod tests {
             rels: vec![table, rel("big_orders", "v"), rel("ticket_no", "S")],
             temporaries: Vec::new(),
             real_names: Vec::new(),
+            unenforced_of_temporaries: Vec::new(),
             roles: vec![RoleRow {
                 oid: BOOTSTRAP_ROLE,
                 name: "postgres".to_string(),
