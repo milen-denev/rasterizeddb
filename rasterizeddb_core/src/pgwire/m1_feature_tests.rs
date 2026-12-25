@@ -354,3 +354,24 @@ async fn one_parameter_without_a_name_is_listed() {
     ])
     .await;
 }
+
+/// A MERGE whose clauses take the rows by turns writes those of one clause
+/// together: what is updated, deleted and inserted is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_writes_the_rows_of_its_clauses_by_turns() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text, u int unique)", &[]),
+        ("insert into t select g, g, 'x' || g, g from generate_series(1, 700) g", &[]),
+        ("create table s(id int primary key, v int)", &[]),
+        ("insert into s select g + 100, g from generate_series(1, 700) g", &[]),
+        ("merge into t using s on s.id = t.id when matched and t.id % 5 = 0 then delete when matched and t.id % 5 = 1 then update set b = 'one' when matched and t.id % 5 = 2 then do nothing when matched then update set a = s.v, b = b || '!' when not matched and s.id % 2 = 0 then insert values (s.id, s.v, 'new', s.id) when not matched by source and t.id < 11 then delete", &[]),
+        ("select count(*), sum(id), sum(a), count(*) filter (where b = 'one'), count(*) filter (where b like '%!'), count(*) filter (where b = 'new') from t", &["620,234545,205545,120,240,50"]),
+        ("select id, a, b, u from t where id in (10, 11, 101, 102, 103, 105, 700, 702) order by id", &["11,11,x11,11", "101,101,one,101", "102,102,x102,102", "103,3,x103!,103", "702,602,new,702"]),
+        // The row before leaves the value the next one takes.
+        ("create table w(id int primary key, u int unique)", &[]),
+        ("insert into w values (1, 10), (2, 20)", &[]),
+        ("merge into w using (values (1), (2)) s(i) on s.i = w.id when matched and w.id = 1 then delete when matched then update set u = 10", &[]),
+        ("select * from w", &["2,10"]),
+    ])
+    .await;
+}

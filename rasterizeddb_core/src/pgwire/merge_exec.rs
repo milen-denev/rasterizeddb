@@ -1254,6 +1254,20 @@ fn whole_key(field: &SchemaField, value: &Option<String>) -> Option<i64> {
 const ROWS_AT_ONCE: usize = 256;
 const BYTES_AT_ONCE: usize = 1 << 18;
 
+/// Puts the rows of one clause together, the deleted after the updated, with
+/// the inserted staying where they are: one row for one clause and the next
+/// for another was a statement for each. `of` gives a row's clause, and
+/// whether it is inserted.
+fn in_clause_order<'c, T>(rows: &mut [T], of: impl Fn(&T) -> (&'c WhenClause, bool)) {
+    for span in rows.chunk_by_mut(|a, b| of(a).1 == of(b).1).filter(|span| span.first().is_some_and(|row| !of(row).1)) {
+        // (The clauses are one list's: their places tell their order.)
+        span.sort_by_key(|row| {
+            let clause = of(row).0;
+            (clause.action == Action::Delete, std::ptr::from_ref(clause) as usize)
+        });
+    }
+}
+
 /// Whether the expression `text` has a query in it.
 fn has_a_query(text: &str) -> bool {
     crate::core::sql_scan::contains_ignore_ascii_case(text, b"select")
@@ -1454,11 +1468,14 @@ impl Run<'_> {
     }
 
     /// Writes the rows of a table with a key, in the order they were chosen.
-    async fn write_keyed(&mut self, state: &mut SessionState, out: &mut Vec<u8>, chosen: &[Chosen<'_>]) -> io::Result<Result<(), Failure>> {
+    async fn write_keyed(&mut self, state: &mut SessionState, out: &mut Vec<u8>, mut chosen: Vec<Chosen<'_>>) -> io::Result<Result<(), Failure>> {
         let together = self.rows_together().await;
         let inserts = together && !self.inserts_call_a_routine().await;
         // (A check's function sees the rows updated before its own too.)
         let named_by = if inserts { self.one_key(state) } else { None };
+        if named_by.is_some() && self.any_order() {
+            in_clause_order(&mut chosen, |c| (c.clause, matches!(c.clause.action, Action::Insert { .. })));
+        }
         let mut at = 0;
         while let Some(next) = chosen.get(at) {
             let run = if together { chosen[at..].iter().take(ROWS_AT_ONCE).take_while(|c| std::ptr::eq(c.clause, next.clause)).count() } else { 1 };
@@ -1505,6 +1522,26 @@ impl Run<'_> {
             && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
     }
 
+    /// Whether the rows the clauses update and delete may be written in any
+    /// order: no update gives a unique value, which a row deleted or updated
+    /// before may have had, or calls what may read the rows.
+    fn any_order(&self) -> bool {
+        self.schema.generated.is_empty()
+            && self.schema.unique_keys.iter().all(|k| k.is_deleted || k.is_whole())
+            && self.merge.clauses.iter().all(|clause| match &clause.action {
+                Action::Update(set) => set
+                    .iter()
+                    .all(|(column, value)| !self.is_unique(column) && !has_a_query(value) && crate::core::rql::executor::calls_answer_alike(value)),
+                _ => true,
+            })
+    }
+
+    /// Whether `column` is of a key.
+    fn is_unique(&self, column: &str) -> bool {
+        self.fields.iter().any(|f| f.is_unique && f.name.eq_ignore_ascii_case(column))
+            || self.schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
+    }
+
     /// The place of the column whose value names a row, a whole number or a `uuid`: rows
     /// named by a list of them are found by the key.
     fn one_key(&self, state: &SessionState) -> Option<usize> {
@@ -1542,11 +1579,7 @@ impl Run<'_> {
         };
         // A unique value may pass from one row to the next. And a value of a
         // type that is not written with its name would come as text.
-        let unique = |column: &str| {
-            self.fields.iter().any(|f| f.is_unique && f.name.eq_ignore_ascii_case(column))
-                || self.schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
-        };
-        let one_key = self.schema.generated.is_empty() && !set.iter().any(|(column, _)| unique(column) || *column == key.name);
+        let one_key = self.schema.generated.is_empty() && !set.iter().any(|(column, _)| self.is_unique(column) || *column == key.name);
         let typed = self.source.types.iter().all(|oid| cast_of_oid(*oid).is_some()) && self.fields.iter().all(|f| cast_of(f).is_some());
         if !one_key || !typed {
             return Ok(None);
@@ -2286,7 +2319,7 @@ async fn merge_rows(
         id
     });
     let wrote = if keyed {
-        Box::pin(run.write_keyed(state, out, &chosen)).await
+        Box::pin(run.write_keyed(state, out, chosen)).await
     } else {
         Box::pin(run.write_unkeyed(state, out, chosen)).await
     };
