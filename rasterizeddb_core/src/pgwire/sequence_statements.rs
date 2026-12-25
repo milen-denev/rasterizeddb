@@ -264,7 +264,7 @@ pub(super) async fn declared_refusal(database: &Arc<Database>, tx: Option<TxId>,
         return None;
     }
     // (An error of the functions' is the statement's when it writes them out.)
-    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked)).await.ok().flatten();
+    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked), &[asked.role().to_string()]).await.ok().flatten();
     let text = inlined.as_deref().unwrap_or(stmt);
     read_rights(database, tx, Some(&asked), text).await;
     asked.declared(text).err().map(|e| ("42501", e))

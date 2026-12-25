@@ -44,7 +44,7 @@ pub(super) async fn held_refusal_of(
         let mut text = read.clone();
         let mut grown = false;
         // A body that cannot be put in is run instead, and held as it runs.
-        if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
+        if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false, &[role.to_string()]).await {
             text = inlined;
             grown = true;
         }
@@ -53,7 +53,7 @@ pub(super) async fn held_refusal_of(
             Ok(None) => {}
             Ok(Some(expanded)) => {
                 grown = true;
-                text = match functions::inline_calls(database, &expanded, tx, None, false).await {
+                text = match functions::inline_calls(database, &expanded, tx, None, false, &[]).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };
@@ -232,6 +232,7 @@ pub(super) struct BeforeDefiner {
     principal: Principal,
     session_user: Option<Principal>,
     caller: Option<(Principal, Option<Principal>)>,
+    body_writers: Option<Vec<String>>,
 }
 
 /// Marks the session as in a body run as its owner
@@ -242,7 +243,7 @@ fn begin_definer(state: &mut SessionState) -> BeforeDefiner {
     if caller.is_none() {
         state.definer_caller = Some((principal.clone(), session_user.clone()));
     }
-    BeforeDefiner { principal, session_user, caller }
+    BeforeDefiner { principal, session_user, caller, body_writers: state.body_writers.take() }
 }
 
 /// Makes the session the owner of the routine `name` (`kind` a `function` or
@@ -312,7 +313,35 @@ pub(super) fn leave_definer(state: &mut SessionState, before: Option<BeforeDefin
         state.principal = before.principal;
         state.session_user = before.session_user;
         state.definer_caller = before.caller;
+        state.body_writers = before.body_writers;
     }
+}
+
+/// The roles whose text the body about to run is (`SessionState::writers`):
+/// the owner of the routine or the table `key` names, and who calls a routine
+/// that runs as its caller (`called`), whose arguments are in it.
+pub(super) async fn body_writers(database: &Arc<Database>, state: &SessionState, key: &BodyOf<'_>, called: bool) -> Result<Vec<String>, Refusal> {
+    let rows = privileges::load_settled(database, state.current_tx())
+        .await
+        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+    let owner = match *key {
+        BodyOf::Routine(kind, name, args) => {
+            privileges::owner_of(&rows, &crate::core::rql::routine_rights::key_of(&rows, kind, name, args))
+        }
+        BodyOf::Table(name) => privileges::owner_of(&rows, name),
+    };
+    let mut writers: Vec<String> = owner.map(str::to_string).into_iter().collect();
+    if called {
+        writers.extend(state.body_writers.clone().unwrap_or_else(|| vec![state.principal.name.clone()]));
+    }
+    Ok(writers)
+}
+
+/// What a body is of ([`body_writers`]): a routine (its kind, name and number
+/// of arguments), or a table (a trigger's `WHEN`).
+pub(super) enum BodyOf<'a> {
+    Routine(&'a str, &'a str, usize),
+    Table(&'a str),
 }
 
 /// What the statement around a routine's body had set, kept while it runs.
@@ -320,17 +349,20 @@ pub(super) struct AroundBody {
     client_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
+    body_writers: Option<Vec<String>>,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
 /// One fired by a write the engine carried to a partition is no part of that
 /// write, whose privileges were asked of the parent: its own are asked. Nor
-/// does it read with the leave the write's policies had.
-pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
+/// does it read with the leave the write's policies had. `writers` are the
+/// roles whose text it is ([`body_writers`]).
+pub(super) fn enter_body(state: &mut SessionState, writers: Option<Vec<String>>) -> AroundBody {
     AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
+        body_writers: std::mem::replace(&mut state.body_writers, writers),
     }
 }
 
@@ -338,4 +370,5 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
+    state.body_writers = around.body_writers;
 }

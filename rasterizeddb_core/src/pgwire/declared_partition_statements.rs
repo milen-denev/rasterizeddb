@@ -263,8 +263,11 @@ async fn evaluate(
     for chunk in expressions.chunks(VALUES_PER_QUERY) {
         let items: Vec<String> = chunk.iter().map(|(e, cast)| format!("CAST(({e}) AS {cast})")).collect();
         let sql = format!("SELECT {}", items.join(", "));
-        let ran = if client { query_as_caller(database, state, &sql, &[]).await? } else { query(database, state, &sql).await? };
-        match ran {
+        // (Its calls were read with the statement it is of.)
+        let around = state.body_writers.replace(Vec::new());
+        let ran = if client { query_as_caller(database, state, &sql, &[]).await } else { query(database, state, &sql).await };
+        state.body_writers = around;
+        match ran? {
             Ok(rows) => {
                 let mut row = rows.rows.into_iter().next().unwrap_or_default();
                 row.resize(chunk.len(), None);

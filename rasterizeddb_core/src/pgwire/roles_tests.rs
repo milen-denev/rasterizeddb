@@ -4014,3 +4014,70 @@ async fn a_view_named_like_the_catalogues_is_read_as_the_one_in_public() {
         }
     }
 }
+
+/// A role's function with the name of the engine's is called by that name in
+/// what the role itself wrote or runs, and by no other; a superuser's, and
+/// one of a name the engine does not answer, by everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_named_like_the_engines_is_its_owners_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["eve", "ann"]).await;
+    ok(&db, &mut s, "CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO eve, ann, boss").await;
+    act_as(&mut s, Some("eve"));
+    for sql in [
+        "CREATE TABLE hits (n INT)",
+        "CREATE FUNCTION lower(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION initials(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'made'::text $$",
+        "CREATE FUNCTION pi() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO hits VALUES (1); RETURN 4; END $$",
+        "CREATE FUNCTION eve_owned() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lower('ABC') $$",
+        "CREATE VIEW eve_view AS SELECT lower('ABC') AS v",
+        "GRANT SELECT ON eve_view TO PUBLIC",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ann"));
+    for sql in [
+        "CREATE FUNCTION ann_owned() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lower('ABC') $$",
+        "CREATE FUNCTION ann_block() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ DECLARE v text; BEGIN v := lower('ABC'); RETURN v; END $$",
+        "CREATE VIEW ann_view AS SELECT lower('ABC') AS v",
+        "CREATE TABLE ann_rows (id INT PRIMARY KEY, v TEXT, d TEXT DEFAULT lower('ABC'))",
+        "CREATE FUNCTION ann_fired() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := lower(NEW.v); RETURN NEW; END $$",
+        "CREATE TRIGGER ann_t BEFORE INSERT ON ann_rows FOR EACH ROW EXECUTE FUNCTION ann_fired()",
+        "CREATE TABLE ann_held (v TEXT)",
+        "INSERT INTO ann_held VALUES ('abc')",
+        "ALTER TABLE ann_held ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON ann_held USING (v = lower('ABC'))",
+        "GRANT SELECT ON ann_view, ann_held, ann_rows TO PUBLIC",
+        "GRANT INSERT ON ann_rows TO PUBLIC",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("boss"));
+    ok(&db, &mut s, "CREATE FUNCTION upper(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'boss'::text $$").await;
+
+    for (i, role) in [Some("eve"), Some("ann"), None].into_iter().enumerate() {
+        act_as(&mut s, role);
+        let own = if role == Some("eve") { "eves" } else { "abc" };
+        ok(&db, &mut s, &format!("INSERT INTO ann_rows (id, v) VALUES ({i}, 'ABC')")).await;
+        for (sql, answer) in [
+            ("SELECT lower('ABC')", own),
+            ("SELECT initials('ABC')", "made"),
+            ("SELECT upper('abc')", "boss"),
+            ("SELECT eve_owned()", "eves"),
+            ("SELECT v FROM eve_view", "eves"),
+            ("SELECT ann_owned()", "abc"),
+            ("SELECT ann_block()", "abc"),
+            ("SELECT v FROM ann_view", "abc"),
+            ("SELECT v FROM ann_held", "abc"),
+        ] {
+            assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some(answer), "{role:?}: {sql}");
+        }
+        let row = format!("SELECT v || d FROM ann_rows WHERE id = {i}");
+        assert_eq!(first_cell(&db, &mut s, &row).await.as_deref(), Some("abcabc"), "{role:?}");
+        let pi = first_cell(&db, &mut s, "SELECT pi()").await.unwrap();
+        assert_eq!(pi == "4", role == Some("eve"), "{role:?}: {pi}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM hits").await.as_deref(), Some("1"));
+}

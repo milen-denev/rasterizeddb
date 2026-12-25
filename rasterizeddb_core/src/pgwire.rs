@@ -3831,6 +3831,9 @@ struct SessionState {
     /// is its owner: whom its settings go back to, and why it may not change
     /// role (`policy_paths::enter_definer`).
     definer_caller: Option<(Principal, Option<Principal>)>,
+    /// In a routine's body, the roles whose text that is
+    /// (`policy_paths::body_writers`). Read through [`Self::writers`].
+    body_writers: Option<Vec<String>>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// What its prepared statements take, where that has a limit.
@@ -4380,6 +4383,7 @@ impl SessionState {
             settings_scope: false,
             settings_undo: None,
             definer_caller: None,
+            body_writers: None,
             sql_prepared: HashMap::new(),
             kept: Default::default(),
             dump_model: None,
@@ -4407,6 +4411,17 @@ impl SessionState {
     /// engine's own text is not.
     fn role_rights(&self) -> bool {
         !self.view_internal || self.client_text
+    }
+
+    /// The roles whose text the statement running is, whose own routines it
+    /// may mean by a name the engine answers (`functions::marked_for`): none
+    /// for the engine's own, in which each call was read already.
+    fn writers(&self) -> Vec<String> {
+        match (&self.body_writers, self.role_rights() && !self.partition_internal) {
+            (_, false) => Vec::new(),
+            (Some(writers), true) => writers.clone(),
+            (None, true) => vec![self.principal.name.clone()],
+        }
     }
 
     /// Begins the notes of a statement's checks (`core::rights`): none for a
@@ -7645,6 +7660,12 @@ pub(crate) async fn describe_query(
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
         shorthands = text;
     }
+    // The role's own functions of the engine's names, as its run has them.
+    if let Ok(Some(text)) =
+        Box::pin(crate::core::rql::functions::marked_for(database, &shorthands, &crate::core::rights::described_role(), None)).await
+    {
+        shorthands = text;
+    }
     // A PL/pgSQL function that is run before its statement, as its type.
     if let Some(text) = crate::core::rql::functions::described_calls(database, &shorthands).await {
         shorthands = text;
@@ -7673,7 +7694,7 @@ pub(crate) async fn describe_query(
         };
     }
     let inlined_calls;
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false).await {
+    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false, &[]).await {
         Ok(Some(text)) => {
             inlined_calls = text;
             inlined_calls.as_str()
@@ -7684,7 +7705,7 @@ pub(crate) async fn describe_query(
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
             // A function a view's query calls, as the execute path puts it in.
-            expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false).await {
+            expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false, &[]).await {
                 Ok(Some(inlined)) => inlined,
                 _ => text,
             };
@@ -13508,7 +13529,15 @@ where
     if let Some(parsed) = crate::core::rql::privileges::parse_privilege_statement(stmt) {
         return privilege_statements::handle_privilege_statement(database, state, stream, parsed).await;
     }
-    if let Some(parsed) = crate::core::rql::merge::parse_merge(stmt) {
+    // (Its parts are run as the engine's own text: its calls are read here.)
+    let marked_merge = match crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "MERGE") {
+        true => match Box::pin(crate::core::rql::functions::marked_for(database, stmt, &state.writers(), state.current_tx())).await {
+            Ok(marked) => marked,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        },
+        false => None,
+    };
+    if let Some(parsed) = crate::core::rql::merge::parse_merge(marked_merge.as_deref().unwrap_or(stmt)) {
         return match parsed {
             Ok(merge) => merge_exec::run_merge(database, state, stream, merge, result_formats, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
@@ -13615,7 +13644,8 @@ where
     let calls_as = sequence_role.or_else(|| {
         (!state.principal.may_administer() && crate::core::rql::lock_set::is_declaration(stmt)).then_some(state.principal.name.as_str())
     });
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, calls_as.is_some()).await {
+    let writers = state.writers();
+    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, calls_as.is_some(), &writers).await {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -13714,7 +13744,7 @@ where
             return Ok(());
         }
         let asked = crate::core::rql::sequence::session::asked();
-        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref()).await;
+        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref(), &[]).await;
         // What a declaration keeps is read by later statements, and by
         // earlier releases: without the marks of this one.
         let inlined = match (inlined, &asked) {
@@ -13780,7 +13810,7 @@ where
                 // what their bodies read, was asked for with the view
                 // (`privilege_statements::check`).
                 let asked = crate::core::rql::sequence::session::asked();
-                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), asked.as_deref()).await {
+                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), asked.as_deref(), &[]).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;

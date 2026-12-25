@@ -88,6 +88,7 @@ This release keeps the databases of different customers on one server further ap
 - **A name in a function's argument is never read as a column of the function's own tables.** `greet(secret)` answered with the function's `secret` where the calling query has no such column. It is an error now (42703), as in PostgreSQL.
 - **A domain or an enum with the name of the engine's own type is written `public.name`**, as in PostgreSQL. A `text` or `int4` made with `CREATE DOMAIN` or `CREATE TYPE` took the place of the engine's in every role's casts and tables.
 - **A view or a sequence with the name of a catalogue's relation is written `public.name`**, as in PostgreSQL: `pg_tables` and `information_schema.tables` are the catalogue's, whatever a role has made by those names.
+- **A function with the name of the engine's own is called by its owner alone**, unless a superuser owns it. `lower(x)` is the engine's `lower` in what every other role writes, in its functions, views, policies and triggers. PostgreSQL finds its own first for the owner too. A function the engine does not have, which many write as a substitute, is called by every role as before. If roles share a replacement of one the engine has, let a superuser own it: `ALTER FUNCTION … OWNER TO`. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is: look over `column_default` in `information_schema.columns`.
 
 ### Going back to 1.2.9
 
