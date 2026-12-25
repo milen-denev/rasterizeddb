@@ -1568,6 +1568,34 @@ async fn a_relation_called_as_a_key_leaves_the_keys_rows() {
     }
 }
 
+/// `SELECT … INTO` a name with a space makes a table of its maker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_selected_into_a_name_with_a_space_is_its_makers() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE TABLE pay (amount INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON pay TO alice").await;
+    act_as(&mut s, Some("alice"));
+    for name in ["\"__my pay\"", "\"my pay\""] {
+        ok(&db, &mut s, &format!("SELECT amount INTO {name} FROM pay")).await;
+        ok(&db, &mut s, &format!("SELECT amount FROM {name}")).await;
+    }
+    act_as(&mut s, Some("bob"));
+    for name in ["\"__my pay\"", "\"my pay\""] {
+        for sql in [format!("SELECT amount FROM {name}"), format!("DELETE FROM {name}")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    let rows = privileges::load(&db, None).await.unwrap();
+    for name in ["__my_0x20_pay", "my_0x20_pay"] {
+        assert_eq!(privileges::owner_of(&rows, name), Some("alice"), "{name}");
+    }
+}
+
 /// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
 /// start gives it to the database's owner and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

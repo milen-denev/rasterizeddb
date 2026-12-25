@@ -2816,7 +2816,10 @@ pub(super) fn select_into(stmt: &str) -> Option<String> {
         return None;
     }
     let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-    let text = crate::core::sql_scan::statement_shorthands(&plain);
+    // Names as they are kept, first, as `rewrite_statement_text` has them: the
+    // shorthand takes the table's as one word.
+    let spaced = crate::core::sql_scan::spaced_identifiers(&plain);
+    let text = crate::core::sql_scan::statement_shorthands(spaced.as_deref().unwrap_or(&plain));
     starts_with_keyword(&text, "CREATE").then(|| text.into_owned())
 }
 
@@ -3106,6 +3109,15 @@ mod tests {
         ] {
             assert_eq!(key_name_refusal(sql), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn the_table_of_a_select_into_is_read_with_its_spaces() {
+        let made = |sql: &str| select_into(sql).and_then(|text| new_relation_name(&text));
+        assert_eq!(made("SELECT a INTO \"__my pay\" FROM pay").as_deref(), Some("__my_0x20_pay"));
+        assert_eq!(made("/* a */ SELECT a INTO TABLE public.\"My  Pay\" FROM pay").as_deref(), Some("My_0x20__0x20_Pay"));
+        assert_eq!(made("SELECT a INTO pay2 FROM pay").as_deref(), Some("pay2"));
+        assert_eq!(made("SELECT a AS \"into x\" FROM pay"), None);
     }
 
     #[test]
