@@ -12,10 +12,11 @@
 //!
 //! Not refused: what a client that knows its shard sends (a connection to the
 //! shard, `rdb-shard ddl`, a route key), a login kept to one shard, a database
-//! the shard holds whole, a cluster of one shard, temporary tables, and what
+//! the shard holds whole, one a gateway found on no other shard, a cluster of
+//! one shard, temporary tables and sequences, and what
 //! changes nothing (`DROP TABLE IF EXISTS` of a table that is not there).
 
-use super::{SessionState, temp_tables};
+use super::{SessionState, temp_sequences, temp_tables};
 use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::rql::cte::TEMP_TABLE_PREFIX;
@@ -68,14 +69,21 @@ pub(super) async fn refusal(database: &Arc<Database>, state: &SessionState, stmt
 pub(super) fn concerns(database: &Database, stmt: &str) -> bool {
     use std::sync::atomic::Ordering::Acquire;
     // First, as nothing else is a question for any other session.
-    let Some(session) = super::current_session_cancel().filter(|s| s.roams() && s.sent_by_the_gateways_choice()) else { return false };
+    let Some(session) = super::current_session_cancel().filter(|s| s.roams()) else { return false };
+    let several_shards = || map_state::current().is_some_and(|m| m.map.shards().len() > 1) && !database.held_whole();
+    // The database is on no other shard, but a role or another database may be.
+    if session.is_for_a_database_alone() {
+        return ddl::of_the_server(stmt) && several_shards();
+    }
+    if !session.sent_by_the_gateways_choice() {
+        return false;
+    }
     // Part of a write that every shard makes alike: so is what it calls.
     let alike = session.on_every_copy.load(Acquire);
     (ddl::changes_schema(stmt)
         || empties_every_shards(database, stmt, alike)
         || (!alike && classify::reference_written(database, stmt).is_some()))
-        && map_state::current().is_some_and(|m| m.map.shards().len() > 1)
-        && !database.held_whole()
+        && several_shards()
 }
 
 /// Whether `stmt` is a `TRUNCATE` of a table every shard holds: a spread one,
@@ -88,8 +96,12 @@ fn empties_every_shards(database: &Database, stmt: &str, alike: bool) -> bool {
     })
 }
 
-/// Whether all that `stmt` changes is this session's temporary tables.
+/// Whether all that `stmt` changes is this session's temporary tables, or its
+/// temporary sequences.
 fn of_temporaries(database: &Database, state: &SessionState, stmt: &str) -> bool {
+    if temp_sequences::changes_own_alone(database, state.temp_session, &state.temp_tables, stmt) {
+        return true;
+    }
     if state.temp_tables.is_empty() {
         return false;
     }
@@ -249,14 +261,26 @@ async fn is_there(database: &Arc<Database>, kind: &str, name: &str, on: Option<&
     Some(found)
 }
 
+/// Who chose the shard, as a gateway says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// The gateway.
+    Unnamed,
+    /// Its client, by a route key.
+    Named,
+    /// Nobody had to: no other shard has the database.
+    Alone,
+}
+
 /// A gateway's word whether its client named this shard by a route key, so that
 /// DDL of its own runs on this shard's rows: a request of this one text. The
 /// gateway passes none of its client's on (`SET rdb.shard_named` is refused
 /// there), and any other spelling is refused here.
-pub(super) fn mark(query: &str) -> Option<bool> {
+pub(super) fn mark(query: &str) -> Option<Mark> {
     match query {
-        "SET rdb.shard_named = on" => Some(true),
-        "SET rdb.shard_named = off" => Some(false),
+        "SET rdb.shard_named = on" => Some(Mark::Named),
+        "SET rdb.shard_named = off" => Some(Mark::Unnamed),
+        "SET rdb.shard_named = alone" => Some(Mark::Alone),
         _ => None,
     }
 }
@@ -274,8 +298,9 @@ mod tests {
     /// Only the gateway's own request says that the client named the shard.
     #[test]
     fn the_mark_is_one_text() {
-        assert_eq!(super::mark("SET rdb.shard_named = on"), Some(true));
-        assert_eq!(super::mark("SET rdb.shard_named = off"), Some(false));
+        assert_eq!(super::mark("SET rdb.shard_named = on"), Some(super::Mark::Named));
+        assert_eq!(super::mark("SET rdb.shard_named = off"), Some(super::Mark::Unnamed));
+        assert_eq!(super::mark("SET rdb.shard_named = alone"), Some(super::Mark::Alone));
         for sql in ["set rdb.shard_named = on", "SET rdb.shard_named = on;", "SET rdb.shard_named = on; SELECT 1", "SELECT 1"] {
             assert_eq!(super::mark(sql), None, "{sql}");
         }

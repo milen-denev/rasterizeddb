@@ -78,7 +78,11 @@ fn wait_ports(server: &mut Child, ports: &[u16], what: &str) {
 }
 
 async fn connect(port: u16) -> Client {
-    let url = format!("host=127.0.0.1 port={port} user=rasterized password=pw123456 dbname=postgres");
+    connect_to(port, "postgres").await
+}
+
+async fn connect_to(port: u16, database: &str) -> Client {
+    let url = format!("host=127.0.0.1 port={port} user=rasterized password=pw123456 dbname={database}");
     let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login");
     tokio::spawn(conn);
     client
@@ -716,6 +720,8 @@ async fn no_schema_change_reaches_one_shard_alone() {
         "BEGIN; CREATE TEMP TABLE tmp (id INT); ALTER TABLE tmp ADD COLUMN v INT; CREATE INDEX tmp_v ON tmp (v); INSERT INTO tmp VALUES (1, 2); COMMIT",
         "DO $$ BEGIN CREATE TEMP TABLE tmp2 AS SELECT 1 AS x; DROP TABLE tmp2; END $$",
         "BEGIN; TRUNCATE tmp; DROP TABLE tmp; COMMIT",
+        "BEGIN; CREATE TEMP SEQUENCE own_s; ALTER SEQUENCE own_s RESTART WITH 5; DROP SEQUENCE own_s; COMMIT",
+        "DO $$ BEGIN CREATE SEQUENCE pg_temp.own_s; DROP SEQUENCE own_s; END $$",
     ] {
         let got = simple(&c, sql).await;
         r.check(sql, got, "");
@@ -998,4 +1004,152 @@ async fn ddl_through_another_session_of_the_gateway() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ddl_through_another_gateway() {
     matrix(Way::OtherGateway).await;
+}
+
+/// A database that one shard of two has: a schema change of it is whole
+/// there, however it is sent, and needs no route key. Once the other shard
+/// has it too, the same is refused; so is, before that, what the shards have
+/// beside their databases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    r.ddl_home("CREATE DATABASE solo").await;
+    let gateway = r.cluster.gateways[0];
+    let c = connect_to(gateway, "solo").await;
+    for (sql, want) in [
+        ("CREATE TABLE a (id INT)", ""),
+        ("DO $$ BEGIN CREATE TABLE b (id INT); END $$", ""),
+        ("CREATE FUNCTION made() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE c (id INT); RETURN 1; END $$", ""),
+        ("SELECT made()", "1"),
+        ("INSERT INTO a VALUES (1); CREATE TABLE d (id INT)", ""),
+        ("BEGIN; CREATE TABLE e (id INT); COMMIT", ""),
+        ("SELECT id AS id INTO f FROM a", ""),
+        ("SELECT count(*) FROM a, b", "0"),
+    ] {
+        let got = simple(&c, sql).await;
+        r.check(sql, got, want);
+    }
+    // In a block, where a refusal would fail it for good.
+    for sql in ["BEGIN", "INSERT INTO a VALUES (2)", "DO $$ BEGIN ALTER TABLE a ADD COLUMN v INT; END $$", "CREATE INDEX a_v ON a (v)", "COMMIT"] {
+        let got = simple(&c, sql).await;
+        r.check(&format!("{sql}, in a block"), got, "");
+    }
+    for sql in ["CREATE TABLE g (id INT)", "DO $$ BEGIN CREATE TABLE h (id INT); END $$"] {
+        let got = c.execute(sql, &[]).await.map_or_else(|e| format!("ERROR {}", text(&e)), |_| String::new());
+        r.check(&format!("{sql}, prepared"), got, "");
+    }
+    let there = "SELECT string_agg(table_name, ',' ORDER BY table_name) FROM information_schema.tables WHERE table_schema = 'public'";
+    let got = simple(&c, there).await;
+    r.check("the tables", got, "a,b,c,d,e,f,g,h");
+    let refused = |got: String| match got.get(..11) {
+        Some("ERROR RDB02" | "ERROR 0A000") => "refused".to_string(),
+        _ => got,
+    };
+    for sql in ["DO $$ BEGIN CREATE ROLE half; END $$", "CREATE DATABASE half", "SELECT 1; CREATE ROLE half"] {
+        let got = refused(simple(&c, sql).await);
+        r.check(sql, got, "refused");
+    }
+
+    r.ddl[0].simple_query("CREATE DATABASE solo").await.unwrap();
+    for sql in ["CREATE TABLE i (id INT)", "DO $$ BEGIN CREATE TABLE i (id INT); END $$", "BEGIN; CREATE TABLE i (id INT); COMMIT"] {
+        let got = refused(simple(&c, sql).await);
+        let _ = c.simple_query("ROLLBACK").await;
+        r.check(&format!("{sql}, on both shards"), got, "refused");
+    }
+
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
+}
+
+/// A connection logged in, to speak the protocol on by hand: a driver logs
+/// in through a relay, which then keeps the gateway's end.
+async fn raw(gateway: u16) -> tokio::net::TcpStream {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let (over, mut is_over) = tokio::sync::oneshot::channel::<()>();
+    let relayed = tokio::spawn(async move {
+        let (mut client, _) = relay.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(("127.0.0.1", gateway)).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => panic!("the login failed"),
+            _ = &mut is_over => {}
+        }
+        server
+    });
+    let url = format!("host=127.0.0.1 port={port} user=rasterized password=pw123456 dbname=postgres");
+    let (_client, _conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login through the relay");
+    over.send(()).unwrap();
+    relayed.await.unwrap()
+}
+
+/// One batch of `sql`, each statement parsed, bound and executed, and a Sync:
+/// the types of the answers.
+async fn batch(s: &mut tokio::net::TcpStream, sql: &[&str]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let msg = |t: u8, body: &[u8]| [&[t][..], &((body.len() + 4) as i32).to_be_bytes(), body].concat();
+    let mut bytes = Vec::new();
+    for sql in sql {
+        bytes.extend(msg(b'P', format!("\0{sql}\0\0\0").as_bytes()));
+        bytes.extend(msg(b'B', &[0; 8]));
+        bytes.extend(msg(b'E', &[0; 5]));
+    }
+    bytes.extend(msg(b'S', &[]));
+    s.write_all(&bytes).await.unwrap();
+    let mut got = String::new();
+    while !got.ends_with('Z') {
+        let mut head = [0u8; 5];
+        let read = tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut head)).await;
+        assert!(matches!(read, Ok(Ok(_))), "{sql:?}: got {got} and then {read:?}");
+        let mut body = vec![0u8; i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4];
+        s.read_exact(&mut body).await.unwrap();
+        // Notices and settings may come at any time.
+        if !matches!(head[0], b'N' | b'S') {
+            got.push(head[0] as char);
+        }
+    }
+    got
+}
+
+/// A route key holds for the statements behind it in its own batch, and goes
+/// with them when they fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_key_holds_in_the_batch_that_sets_it() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    let key = |shard: usize| (1i64..).find(|k| shard_of(*k) == shard).unwrap();
+    let set = |shard: usize| format!("SET rdb.route_key = {}", key(shard));
+    let local = format!("SET LOCAL rdb.route_key = {}", key(1));
+    let mut s = raw(r.cluster.gateways[0]).await;
+    let make = |name: &str| format!("DO $$ BEGIN CREATE TABLE {name} (id INT); END $$");
+
+    let got = batch(&mut s, &[&set(1), &make("one")]).await;
+    r.check("SET and a DO block", got, "12C12CZ");
+    // Over with its transaction: refused, as nothing names a shard now.
+    let got = batch(&mut s, &["RESET rdb.route_key", &make("two")]).await;
+    r.check("RESET and a DO block", got, "12C12EZ");
+    let got = batch(&mut s, &["RESET rdb.route_key"]).await;
+    r.check("RESET", got, "12CZ");
+    let got = batch(&mut s, &["BEGIN", &local, &make("three"), "COMMIT"]).await;
+    r.check("a block with a key of its own", got, "12C12C12C12CZ");
+    let got = batch(&mut s, &[&make("four")]).await;
+    r.check("after that block", got, "12EZ");
+    // What fails takes the key with it.
+    let got = batch(&mut s, &[&set(1), "SELECT 1/0"]).await;
+    r.check("SET and an error", (got.starts_with("12C") && got.ends_with("EZ")).to_string(), "true");
+    let got = batch(&mut s, &[&make("five")]).await;
+    r.check("after the error", got, "12EZ");
+
+    for (table, want) in [("one", "f,t"), ("two", "f,f"), ("three", "f,t"), ("four", "f,f"), ("five", "f,f")] {
+        let got = r.held(&format!("SELECT to_regclass('{table}') IS NOT NULL")).await.join(",");
+        r.check(&format!("where {table} is"), got, want);
+    }
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
 }

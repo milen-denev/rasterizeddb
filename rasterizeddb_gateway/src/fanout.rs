@@ -2507,7 +2507,7 @@ fn push_query(out: &mut Vec<u8>, sql: &str) {
 pub(crate) struct OneStatement {
     /// The batch's own Parse message, if it had one.
     pub(crate) parse: Option<Vec<u8>>,
-    bind: pg::BindAll,
+    pub(crate) bind: pg::BindAll,
     /// `b'S'` or `b'P'`.
     pub(crate) describe: Option<u8>,
     pub(crate) text: String,

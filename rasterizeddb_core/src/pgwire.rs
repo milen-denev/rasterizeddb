@@ -17031,10 +17031,11 @@ where
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).
     let sequence_role = (!state.principal.may_administer() && state.role_rights()).then_some(state.principal.name.as_str());
-    // A read-only transaction advances no sequence (25006). A write's own
-    // verb is refused further on, and EXPLAIN runs nothing. A call in a CASE
-    // may never be made: it is refused when it is, as one whose sequence is
-    // computed is (`sequence::session::may_call`).
+    // A read-only transaction advances no sequence (25006) but a temporary
+    // one, which has its real name by now. A write's own verb is refused
+    // further on, and EXPLAIN runs nothing. A call in a CASE may never be
+    // made: it is refused when it is, as one whose sequence is computed is
+    // (`sequence::session::may_call`).
     let advances = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
         && crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"val")
         && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"case")
@@ -17042,7 +17043,12 @@ where
             let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start().trim_start_matches('(').trim_start();
             ["SELECT", "WITH", "VALUES"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
         };
-    let advances = advances.then(|| crate::core::rql::sequence_catalog::calls_in(stmt).into_iter().find(|(f, _)| *f != "currval")).flatten();
+    let advances = advances
+        .then(|| {
+            use crate::core::rql::sequence_catalog::{calls_in, name_of_temporary};
+            calls_in(stmt).into_iter().find(|(f, name)| *f != "currval" && name_of_temporary(name).is_none())
+        })
+        .flatten();
     let stmt = match sequence_statements::prepare_statement(database, state.current_tx(), stmt, sequence_role).await {
         Ok(None) => stmt,
         Ok(Some(text)) => {
@@ -21312,9 +21318,12 @@ where
     }
     state.running_portal = None;
     #[cfg(feature = "sharding")]
-    if let Some(named) = one_shard::mark(query) {
+    if let Some(mark) = one_shard::mark(query) {
         if let Some(c) = current_session_cancel() {
-            c.shard_named(named);
+            match mark {
+                one_shard::Mark::Alone => c.has_the_database_alone(),
+                named => c.shard_named(named == one_shard::Mark::Named),
+            }
         }
         send_command_complete(stream, "SET").await?;
         let status = state.ready_status();
@@ -24575,10 +24584,10 @@ where
         return Ok(true);
     }
 
-    // `SET rdb.shard_named = on|off`: nothing on a session no gateway opened.
+    // `SET rdb.shard_named = on|off|alone`: nothing on a session no gateway opened.
     #[cfg(feature = "sharding")]
     if let Some(v) = s_lower.trim_end_matches(';').strip_prefix("set rdb.shard_named = ") {
-        if !matches!(v.trim(), "on" | "off") {
+        if !matches!(v.trim(), "on" | "off" | "alone") {
             return Ok(false);
         }
         // The gateway's own is taken before this (`one_shard::mark`): here it

@@ -187,7 +187,7 @@ use crate::key::KeyFamily;
 /// The startup parameter by which a gateway asks for a session's reports.
 pub const REPORT_STATE: &str = "rdb.report_state";
 /// A report: what the session holds that no other session can be given, a
-/// letter for each: `t` a temporary table, `l` an advisory lock of the
+/// letter for each: `t` a temporary table or sequence, `l` an advisory lock of the
 /// session's, `h` a cursor `WITH HOLD`, `p` a prepared statement too large
 /// to be told ([`REPORTED_TEXT`]). Empty once it holds none.
 pub const SESSION_STATE: &str = "rdb.session_state";

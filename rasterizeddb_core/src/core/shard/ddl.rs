@@ -178,6 +178,30 @@ pub fn changes_schema(stmt: &str) -> bool {
     }
 }
 
+/// Whether `stmt`, one that [`changes_schema`], is about more than its
+/// database: a role, a database or what they are given. The other shards have
+/// these whether they have the database or not.
+pub(crate) fn of_the_server(stmt: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
+    const WHAT: &[&str] = &["ROLE", "USER", "GROUP", "DATABASE", "TABLESPACE", "BRANCH", "SYSTEM"];
+    let text = first_statement(stmt);
+    let head = text.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+    if !matches!(head.as_str(), "CREATE" | "ALTER" | "DROP" | "IMPORT" | "COMMENT" | "GRANT" | "REVOKE") {
+        return false;
+    }
+    let (toks, _) = tokens_spanned(text);
+    let what = |i: usize| toks.get(i).is_some_and(|t| WHAT.iter().any(|w| is_kw(t, w)));
+    match head.as_str() {
+        "COMMENT" => what(2),
+        // A role given to a role; a privilege is `ON` something.
+        "GRANT" | "REVOKE" => match toks.iter().position(|t| is_kw(t, "ON")) {
+            Some(on) => what(on + 1),
+            None => true,
+        },
+        _ => what(1),
+    }
+}
+
 /// `text` from its first word on: past comments, the `;` of statements with
 /// nothing in them, and the parentheses of a query written in some, none of
 /// which a server that runs it minds.
@@ -234,14 +258,44 @@ fn creates_for_good(text: &str) -> bool {
         match word.as_str() {
             "OR" | "REPLACE" | "LOCAL" | "GLOBAL" => rest = &rest[end..],
             "TABLE" => return !crate::core::rql::lock_set::made_in_pg_temp(text),
+            "SEQUENCE" => return !names_pg_temp(&rest[end..]),
             word => return !matches!(word, "TEMP" | "TEMPORARY" | "SCHEMA" | "EXTENSION"),
         }
     }
 }
 
+/// Whether what follows a `CREATE SEQUENCE` is `[IF NOT EXISTS] pg_temp.s`: a
+/// temporary one, as PostgreSQL makes it.
+fn names_pg_temp(rest: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at, tokens_spanned};
+    let (toks, _) = tokens_spanned(rest);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t: &Tok<'_>| is_kw(t, w));
+    let at = if kw(0, "IF") && kw(1, "NOT") && kw(2, "EXISTS") { 3 } else { 0 };
+    kw(at, "pg_temp") && relation_span_at(&toks, at).is_some_and(|(_, first, next)| next - first > 1)
+}
+
 #[cfg(test)]
 mod changes_schema_tests {
-    use super::changes_schema;
+    use super::{changes_schema, of_the_server};
+
+    #[test]
+    fn a_role_or_a_database_is_more_than_the_databases() {
+        for sql in [
+            "CREATE ROLE r",
+            "/* c */ alter user r with password 'x'",
+            "DROP DATABASE d",
+            "CREATE BRANCH b",
+            "COMMENT ON ROLE r IS 'x'",
+            "GRANT a TO b",
+            "REVOKE a FROM b",
+            "GRANT CONNECT ON DATABASE d TO r",
+        ] {
+            assert!(of_the_server(sql), "{sql}");
+        }
+        for sql in ["CREATE TABLE role (id INT)", "DROP TABLE \"user\"", "GRANT SELECT ON t TO r", "COMMENT ON TABLE t IS 'x'", "SELECT 1 AS x INTO t"] {
+            assert!(!of_the_server(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn what_every_shard_holds_alike_is_told_from_the_sessions_own() {
@@ -252,6 +306,9 @@ mod changes_schema_tests {
             "create unlogged table t (id int)",
             "CREATE OR REPLACE VIEW v AS SELECT 1",
             "DROP SEQUENCE s",
+            "CREATE SEQUENCE s",
+            "CREATE SEQUENCE IF NOT EXISTS pg_temp",
+            "CREATE SEQUENCE app.pg_temp",
             "COMMENT ON TABLE t IS 'x'",
             "GRANT SELECT ON t TO r",
             "SELECT 1 AS x INTO t",
@@ -275,6 +332,9 @@ mod changes_schema_tests {
             "CREATE TEMP TABLE t (id INT)",
             "CREATE /* x */ LOCAL TEMPORARY TABLE t (id INT)",
             "create or replace temp view v as select 1",
+            "CREATE TEMP SEQUENCE s",
+            "CREATE SEQUENCE pg_temp.s START 5",
+            "create sequence /* x */ if not exists pg_temp.s",
             "SELECT 1 AS x INTO TEMP t",
             "TRUNCATE t",
             "ANALYZE t",

@@ -35,8 +35,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rasterizeddb_router::rshard::{self, Request, Response, RouteTemplate, Source};
 
@@ -54,9 +54,32 @@ const DISAGREE_WAIT: Duration = Duration::from_millis(50);
 pub struct DbSchema {
     generation: AtomicU64,
     versions: Mutex<HashMap<u32, u64>>,
+    /// Until when it is taken that more than one shard has the database
+    /// (`alone`), in milliseconds of this process.
+    elsewhere_until: AtomicU64,
+}
+
+/// How long that is: the shards of most clusters all have it, and are not
+/// asked at every function call.
+const ELSEWHERE_FOR: Duration = Duration::from_secs(10);
+
+fn process_ms() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 impl DbSchema {
+    /// Whether a shard other than the home shard had the database, or could
+    /// not say, a moment ago.
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        let until = self.elsewhere_until.load(Ordering::Acquire);
+        until > 0 && process_ms() < until
+    }
+
+    pub(crate) fn seen_elsewhere(&self) {
+        self.elsewhere_until.store(process_ms() + ELSEWHERE_FOR.as_millis() as u64, Ordering::Release);
+    }
+
     /// Raised whenever a shard's schema was found to have moved.
     #[inline]
     pub fn generation(&self) -> u64 {
@@ -323,6 +346,16 @@ mod tests {
         assert_eq!(s.still(0, 10), Some(g2), "shard 0 did not move with it");
         assert!(s.note(0, 11) > g2);
         assert_eq!(s.still(0, 10), None);
+    }
+
+    #[test]
+    fn a_database_seen_elsewhere_is_not_asked_about_for_a_while() {
+        let s = DbSchema::default();
+        assert!(!s.is_elsewhere());
+        s.seen_elsewhere();
+        assert!(s.is_elsewhere());
+        s.elsewhere_until.store(process_ms(), Ordering::Release);
+        assert!(!s.is_elsewhere(), "asked again");
     }
 
     #[test]

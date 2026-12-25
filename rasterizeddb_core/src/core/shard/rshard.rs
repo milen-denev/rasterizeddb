@@ -592,6 +592,12 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
         Request::LoginSettings { database, role } => Response::Settings(login_settings(conn, &database, &role).await),
         Request::Classify { database, source, text, .. } => {
             let Some(guard) = conn.catalog.connect(&database) else {
+                // There, but closed with its key: a gateway that asks whether
+                // another shard has the database must not take it for absent.
+                #[cfg(feature = "tde")]
+                if conn.catalog.is_customer_controlled(&database) {
+                    return refuse(FENCED, true, format!("database \"{database}\" is closed: its key is not available"));
+                }
                 return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
             };
             let template = super::classify::classify(guard.database(), source, &text);

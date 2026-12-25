@@ -672,7 +672,7 @@ async fn told_of_its_loss(s: &mut tokio::net::TcpStream) {
     let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut rest)).await;
     assert!(matches!(read, Ok(Ok(_))), "not ended: {read:?}");
     let text = String::from_utf8_lossy(&rest);
-    assert!(rest.first() == Some(&b'E') && text.contains("57P01") && text.contains("temporary tables, advisory locks and open cursors are gone"), "{text}");
+    assert!(rest.first() == Some(&b'E') && text.contains("57P01") && text.contains("temporary tables and sequences, advisory locks and open cursors are gone"), "{text}");
 }
 
 /// After a restart a session is what it was, or its client is told.
@@ -702,6 +702,9 @@ async fn a_session_is_what_it_was_or_is_told_after_a_restart() {
     ask(&mut set, &simple("DEALLOCATE gone"), "CZ").await;
     let mut temp = raw(&c).await;
     ask(&mut temp, &simple("CREATE TEMP TABLE tt (a INT)"), "CZ").await;
+    let mut sequence = raw(&c).await;
+    ask(&mut sequence, &simple("CREATE TEMP SEQUENCE ts"), "CZ").await;
+    ask(&mut sequence, &simple("SELECT nextval('ts')"), "TDCZ").await;
     let mut lock = raw(&c).await;
     ask(&mut lock, &simple("SELECT pg_advisory_lock(7)"), "TDCZ").await;
     let mut cursor = raw(&c).await;
@@ -712,15 +715,22 @@ async fn a_session_is_what_it_was_or_is_told_after_a_restart() {
     let mut dropped = raw(&c).await;
     ask(&mut dropped, &simple("CREATE TEMP TABLE td (a INT)"), "CZ").await;
     ask(&mut dropped, &simple("DROP TABLE td"), "CZ").await;
+    ask(&mut dropped, &simple("CREATE TEMP SEQUENCE ts"), "CZ").await;
+    ask(&mut dropped, &simple("DROP SEQUENCE ts"), "CZ").await;
+    ask(&mut dropped, &simple("CREATE TEMP SEQUENCE ts"), "CZ").await;
+    ask(&mut dropped, &simple("DISCARD TEMP"), "CZ").await;
+    ask(&mut dropped, &simple("BEGIN"), "CZ").await;
+    ask(&mut dropped, &simple("CREATE TEMP SEQUENCE ts"), "CZ").await;
+    ask(&mut dropped, &simple("ROLLBACK"), "CZ").await;
     ask(&mut dropped, &simple("SELECT pg_advisory_lock(8)"), "TDCZ").await;
     ask(&mut dropped, &simple("SELECT pg_advisory_unlock(8)"), "TDCZ").await;
 
     // What a hold says of them: a report is taken in just after its answer.
-    pinned_are(&c, 3).await;
+    pinned_are(&c, 4).await;
 
     tokio::task::block_in_place(|| c.restart_shard());
 
-    for s in [&mut temp, &mut lock, &mut cursor] {
+    for s in [&mut temp, &mut sequence, &mut lock, &mut cursor] {
         told_of_its_loss(s).await;
     }
     // What Npgsql sends for the next user of a pooled connection.
@@ -811,20 +821,24 @@ async fn a_native_session_is_what_it_was_or_ends_after_a_restart() {
     let (mut set, mut temp) = (connect(&listen).await, connect(&listen).await);
     run(&mut set, "SELECT set_config('app.org', 'org-4711', false)").await;
     run(&mut temp, "CREATE TEMP TABLE tt (a INT)").await;
+    let mut sequence = connect(&listen).await;
+    run(&mut sequence, "CREATE TEMP SEQUENCE ts").await;
     let mut told = connect(&listen).await;
     let answer = told.send(b"\x01NOTICES;".to_vec()).await.expect("an answer");
     assert!(String::from_utf8_lossy(&answer).contains("rdb.refusals"), "{answer:?}");
     // Its notice stands in front of the answer (answer 5).
     let noticed = async |s: &mut rastcp::client::TcpClient| s.send(b"DROP TABLE IF EXISTS nothere".to_vec()).await.expect("an answer").first() == Some(&5);
     assert!(noticed(&mut told).await);
-    pinned_are(&c, 1).await;
+    pinned_are(&c, 2).await;
     tokio::task::block_in_place(|| c.restart_shard());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(run(&mut set, "SELECT current_setting('app.org')").await.contains("org-4711"));
     assert!(noticed(&mut told).await, "asked for again");
     // Closed when idle; at the latest its next request says why.
-    if let Ok(answer) = temp.send(b"\x01SIMPLE;SELECT * FROM tt".to_vec()).await {
-        let text = String::from_utf8_lossy(&answer);
-        assert!(answer.first() == Some(&3) && text.contains("57P01"), "{text}");
+    for (s, sql) in [(&mut temp, "SELECT * FROM tt"), (&mut sequence, "SELECT nextval('ts')")] {
+        if let Ok(answer) = s.send(format!("\x01SIMPLE;{sql}").into_bytes()).await {
+            let text = String::from_utf8_lossy(&answer);
+            assert!(answer.first() == Some(&3) && text.contains("57P01"), "{text}");
+        }
     }
 }

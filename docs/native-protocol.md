@@ -152,7 +152,7 @@ and nothing is kept of it. `EXPLAIN` answers on both.
 `pg_terminate_backend` answers `57P01` to every request; the client opens a new connection.
 
 Behind a gateway a connection outlives a restart of its shard, with its settings and its `PREPARE`d
-statements. One that had a temporary table, an advisory lock or a `WITH HOLD` cursor is closed instead
+statements. One that had a temporary table or sequence, an advisory lock or a `WITH HOLD` cursor is closed instead
 (`57P01`; `session_state_lost`, [gateway.md](gateway.md)).
 
 ### `\x01CANCELABLE:` — a native statement that can be stopped

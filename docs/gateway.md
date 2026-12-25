@@ -83,7 +83,7 @@ the file. A dash in a key means the same as an underscore.
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
 | `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
-| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.2.10. |
+| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables or sequences, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.2.10. |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -217,7 +217,7 @@ change) from dropped statements into a pause:
     `SET`, `set_config` or a function made them, `SET ROLE` included;
   - its SQL `PREPARE`d statements, on the shard they were made on.
 
-  A temporary table, a session advisory lock and a `WITH HOLD` cursor cannot
+  A temporary table or sequence, a session advisory lock and a `WITH HOLD` cursor cannot
   be given again. A session that has one is ended with `57P01`, at once also
   when it is idle, and so is one whose settings or prepared statements the
   shard no longer accepts, or that `session_memory` had no room for. It
@@ -268,7 +268,7 @@ change) from dropped statements into a pause:
     waits for, `{"database", "role", "ms"}`, the oldest first; `forwarded`
     counts the forwarded connections that the restart will end.
   - `pinned` counts the sessions that the restart will end though the hold does
-    not wait for them: they have a temporary table, a session advisory lock or
+    not wait for them: they have a temporary table or sequence, a session advisory lock or
     a `WITH HOLD` cursor on the shard (`session_state_lost`). It is null when
     the gateway does not know: with `session_state_lost = keep`, or while the
     process it took over from does not answer. A shard before 1.2.10 tells
@@ -372,8 +372,11 @@ The gateway tries these in order (B1a.6):
    - `RESET rdb.route_key` clears it, and `SHOW rdb.route_key` shows it.
    - It lasts as long as any setting does: `ROLLBACK`, `ROLLBACK TO` a
      savepoint before it, `RESET ALL` and `DISCARD ALL` take it back.
-   - Each of these may be sent as a prepared statement, in a batch of its
-     own. In a batch with others, it holds for the batches after that one.
+   - Each of these may be sent as a prepared statement. At the front of a
+     batch (Parse, Bind, Execute of the `SET`, after a `BEGIN` or not, then the
+     others and one Sync) it holds for the statements behind it too, and is
+     taken back when the batch fails outside a transaction block. Behind
+     another statement of its batch it holds for the batches after that one.
    - DDL, `TRUNCATE` and `VACUUM` over a sharded table with rows run under a
      route key on the shard it names, and on that shard's rows alone: send
      them once for every shard. Without one they are refused (`0A000`, and
@@ -382,11 +385,23 @@ The gateway tries these in order (B1a.6):
      `COMMENT`, `GRANT` and the like), with rows or without: made on one shard
      alone, it would leave the shards with different schemas. `rdb-shard ddl`
      sends one to every shard. A procedure's body and the text an `EXECUTE`
-     runs count too. Temporary tables are the session's own and are made
-     freely, and what changes nothing runs (`DROP TABLE IF EXISTS` of a table
+     runs count too. Temporary tables and sequences are the session's own and
+     are made freely, and what changes nothing runs (`DROP TABLE IF EXISTS` of a table
      that is not there); a `GRANT`, `REVOKE` or role statement sent alone goes to
      every shard. Nothing changes where the map has one shard, for a role
      pinned to a shard, or for a database its shard holds whole.
+   - A database that only the home shard has needs no route key either. Before
+     such a change is refused, the gateway asks the other shards whether they
+     have the database, once for a statement or a transaction block (2 s at
+     most); when each says that it has not, the change runs, in a `DO` block,
+     a function or a request of several statements too. A shard that cannot be
+     asked may have it, and the change stays refused. After an answer of that
+     kind the shards are not asked again for 10 s. Roles and other databases
+     are not one database's: changing them that way stays refused. A trigger's
+     function in a transaction block is not foreseen, and is refused; the
+     native port needs `route=`. A shard of 1.2.9 or older says of a database
+     closed for want of its customer's key that it does not exist: update every
+     shard before the gateway.
    - A write to a reference table in a `DO` block, a function, a procedure, a
      trigger or an `EXECUTE` would change one shard's copy, and is refused
      there without a route key (`RDB02`). Sent as a statement of its own it
@@ -731,7 +746,7 @@ application name `rdb-sql-api`.
 | `54000` | A fan-out result passed `gather_max_bytes`, a message or batch passed `max_message_bytes` or `max_batch_bytes`, or a session would keep more than `session_memory`. With `FATAL`: more notifications waited for the session than `listener_queue_memory`. |
 | `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement, or the database's sessions keep all that `database_session_memory` allows. Nothing was done. Try again. With `FATAL`, the clients of the database have too many large answers unread (`database_reply_memory`): the statement was stopped, and a write in it may have taken effect. Over the native protocol the same is an `ERROR` for a statement that has run: a write in it took effect. |
 | `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached, or the shard has no connection left for the database or the role. The login itself is refused: a login with a route opens its session on the shard before it is answered, so an idle client counts among its database's connections there, as at the shard's own port. With the shard away or held for a restart the login goes on, and the first statement opens the session. A native login is refused in the same way, the code before the message. A login whose role may not connect to the database gets `42501`, and one past its `VALID UNTIL` gets `28P01`, also at the login. |
-| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). Also: the shard restarted, and the session's temporary tables, advisory locks or cursors went with it (`session_state_lost`). |
+| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). Also: the shard restarted, and the session's temporary tables or sequences, advisory locks or cursors went with it (`session_state_lost`). |
 
 These shard refusals are retried without the client seeing them, at most
 `retries` times, and only in autocommit or on a transaction's first

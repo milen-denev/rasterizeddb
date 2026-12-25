@@ -1444,7 +1444,8 @@ pub mod session {
     pub struct Scope {
         pub database: u64,
         pub values: Arc<Mutex<SessionSequences>>,
-        /// Whether the transaction is read-only, which advances no sequence.
+        /// Whether the transaction is read-only, which advances no sequence
+        /// but the session's temporary ones, as in PostgreSQL.
         pub read_only: bool,
         pub computed: Computed,
         /// Whose statement it is (`mvcc::owner`), on a task that has no
@@ -1516,7 +1517,7 @@ pub mod session {
                         return Err(format!("permission denied for sequence {name}"));
                     }
                 }
-                if s.read_only && function != "currval" {
+                if s.read_only && function != "currval" && crate::core::rql::sequence_catalog::name_of_temporary(name).is_none() {
                     return Err(format!("cannot execute {function}() in a read-only transaction"));
                 }
                 Ok(())
