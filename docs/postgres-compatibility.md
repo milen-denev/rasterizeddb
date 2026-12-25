@@ -245,8 +245,7 @@ are `bigint` and `text`, so:
   `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
   A sequence there is refused (0A000);
 - the results of a function made with `CREATE FUNCTION` are described as `bigint`
-  and `text`, and so is a `regclass` column in a cursor's `FETCH`; an enum is
-  `text`, below.
+  and `text`; an enum is `text`, below.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -1094,7 +1093,7 @@ parent row holding all of its key values at once.
   lengths are 42830 too ("number of referencing and referenced columns for
   foreign key disagree"), a referenced column listed twice 42830, a missing
   column 42703, and each pair's types are judged as a one-column key's are
-  (42804). This is stricter than the one-column rule below, on purpose.
+  (42804).
 - `MATCH SIMPLE` (the default): a row with any key column NULL is exempt.
   `MATCH FULL`: the key's columns are all NULL or none is, else 23503 with
   PostgreSQL's "MATCH FULL does not allow mixing of null and nonnull key

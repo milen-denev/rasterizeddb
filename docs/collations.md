@@ -82,8 +82,8 @@ over such a column (name the columns), a `CHECK` reading one, a table
 partitioned `BY HASH` with one, one as the key of `PARTITION BY` or the
 `partition_by` column of an analytics table (other columns of a table
 partitioned `BY RANGE` or `BY LIST` may have one), a `DEFERRABLE` key over one,
-`ALTER COLUMN TYPE` to a
-type that is not text, giving an existing column one by `ALTER TABLE`, and
+`ALTER COLUMN TYPE` to a type that is not text of a column that a key or an
+index holds, or beside other actions of the same `ALTER TABLE`, giving an existing column one by `ALTER TABLE`, and
 `= ANY (…)` with text made of one, or of an array made of one, in a join's
 `ON` (`a.n || '' = ANY (b.arr)`; the condition in the `WHERE` of a comma join
 of the plain column is answered).
