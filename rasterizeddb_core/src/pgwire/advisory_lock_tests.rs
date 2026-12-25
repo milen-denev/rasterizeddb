@@ -390,3 +390,48 @@ async fn a_prepared_transaction_holds_its_locks_to_its_outcome() {
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
+
+/// `COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared
+/// the transaction and for a superuser; one of a server that did not keep the
+/// role is a superuser's.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_transaction_is_ended_by_its_own_role() {
+    use super::roles_tests::{act_as, refused, roles};
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "role2pc").await);
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ada", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE a (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "GRANT INSERT ON a TO ada").await;
+    act_as(&mut s, Some("ada"));
+    for (id, gid) in [(1, "mine"), (2, "admins"), (4, "old")] {
+        for sql in ["BEGIN".to_string(), format!("INSERT INTO a VALUES ({id}, {id})"), format!("PREPARE TRANSACTION '{gid}'")] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("bob"));
+    for outcome in ["COMMIT", "ROLLBACK"] {
+        let e = refused(&db, &mut s, &format!("{outcome} PREPARED 'mine'")).await;
+        assert!(e.contains("42501"), "{outcome}: {e}");
+        let e = refused(&db, &mut s, &format!("{outcome} PREPARED 'none'")).await;
+        assert!(e.contains("42704"), "{outcome}: {e}");
+    }
+    act_as(&mut s, Some("ada"));
+    ok(&db, &mut s, "COMMIT PREPARED 'mine'").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "COMMIT PREPARED 'admins'").await;
+    // As 1.2.9 leaves one: its line in `rdb_prepared` alone.
+    std::fs::remove_file(dir.path().join("rdb_prepared_by")).unwrap();
+    act_as(&mut s, Some("ada"));
+    let e = refused(&db, &mut s, "ROLLBACK PREPARED 'old'").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ROLLBACK PREPARED 'old'").await;
+    assert_eq!(cell(&db, &mut s, "SELECT count(*) || '|' || sum(v) FROM a").await, "2|3");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}

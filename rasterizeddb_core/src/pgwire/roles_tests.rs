@@ -11,7 +11,7 @@ async fn db() -> Arc<Database> {
 }
 
 /// Acts as `role` (not a superuser) from now on; `None` is the superuser.
-fn act_as(s: &mut Session, role: Option<&str>) {
+pub(super) fn act_as(s: &mut Session, role: Option<&str>) {
     s.state.session_user = None;
     s.state.principal = match role {
         Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
@@ -20,7 +20,7 @@ fn act_as(s: &mut Session, role: Option<&str>) {
 }
 
 /// The error of `sql`, which must fail.
-async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     match send(db, s, sql).await {
         Ok(rows) => panic!("{sql}: expected a refusal, got {rows} rows"),
         Err(e) => e,
@@ -49,7 +49,7 @@ async fn first_cell(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<St
     }
 }
 
-async fn roles(db: &Arc<Database>, s: &mut Session, names: &[&str]) {
+pub(super) async fn roles(db: &Arc<Database>, s: &mut Session, names: &[&str]) {
     for n in names {
         ok(db, s, &format!("CREATE ROLE {n} LOGIN PASSWORD 'pw'")).await;
     }

@@ -17449,7 +17449,7 @@ where
                 .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
         };
         t.owner.settle();
-        if let Err(e) = database.prepare_transaction(t.id, &gid, keep) {
+        if let Err(e) = database.prepare_transaction(t.id, &gid, &state.principal.name, keep) {
             state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
@@ -17470,7 +17470,9 @@ where
         return Ok(Some(true));
     }
     let mut held = None;
-    let finished = database.finish_prepared(&gid, kind == 1, || held = prepared_notes::take(database, &gid));
+    // Its own role's to end, or a superuser's (`rdb-shard resolve`).
+    let by = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
+    let finished = database.finish_prepared(&gid, by, kind == 1, || held = prepared_notes::take(database, &gid));
     match finished {
         Ok(tx) => {
             advisory::prepared::release(database, tx);
