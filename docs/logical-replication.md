@@ -63,9 +63,15 @@ INSERT INTO audit SELECT * FROM pg_logical_slot_get_changes('s', NULL, 1000);
   PL/pgSQL block whose error a handler took. In a `BEGIN` block they are
   consumed with the statement: a later `ROLLBACK` does not bring them back.
   Describing a statement and `EXPLAIN` read nothing; `EXPLAIN ANALYZE` runs it.
+- A `COMMIT` in a `DO` block or a procedure consumes what the body has read up
+  to there, so an error after it gives only what was read since. That is all of
+  what was read, the query of a `FOR` loop that still runs included: in a loop
+  that commits, read a part at each turn, not the whole in the `FOR`.
 - A statement reads a slot once for equal calls, however often it names them.
-  Each statement of a PL/pgSQL body reads for itself, so a loop that takes
-  changes until there are none ends.
+  Each statement of a PL/pgSQL body or an SQL procedure reads for itself, a
+  loop's body apart from its `FOR` query, so a loop that takes changes until
+  there are none ends. (A loop that writes what it took to a table and commits
+  adds changes of its own to the slot: bound it.)
 - `SELECT *`, or some of the columns, from the call alone in a simple query
   is sent as it is read and holds no more than a part of a transaction in
   memory. Any other statement holds the rows of the call, charged to its

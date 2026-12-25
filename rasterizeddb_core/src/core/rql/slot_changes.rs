@@ -6,10 +6,11 @@
 //! any other statement it is a computed `FROM` item (`rql::table_functions`):
 //! its rows are read once and kept with the statement, which may evaluate the
 //! item again, and what was read is confirmed once the statement has
-//! succeeded (`pgwire::execute_recorded`), or its batch has committed.
+//! succeeded (`pgwire::execute_recorded`), or its batch or a `COMMIT` in its
+//! body has committed.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::core::cancel::{self, StatementCancel};
 use crate::core::cdc::{self, Slot, Transaction};
@@ -378,7 +379,7 @@ struct Read {
     args: String,
     slot: Arc<Slot>,
     /// Kept for the item to be evaluated again; let go of once the statement
-    /// of a PL/pgSQL body that made the call is over.
+    /// of a routine's body that made the call is over.
     rows: Option<Rows>,
     charged: u64,
     /// The position after what was read.
@@ -391,7 +392,12 @@ struct Read {
 /// The calls a client's statement has made, its own and those of the
 /// statements it runs, in their order.
 #[derive(Default)]
-pub(crate) struct Reads(parking_lot::Mutex<Vec<Read>>);
+pub(crate) struct Reads {
+    made: parking_lot::Mutex<Vec<Read>>,
+    /// How many of them were made before the body that runs now began: they
+    /// are of the statements around it, whose rows are not its own.
+    around: AtomicUsize,
+}
 
 impl Reads {
     /// Those of the statement `signal` is of, if it made any.
@@ -400,18 +406,19 @@ impl Reads {
     }
 
     fn len(&self) -> usize {
-        self.0.lock().len()
+        self.made.lock().len()
     }
 
     /// The rows an equal call of this statement was given.
     fn again(&self, consume: bool, args: &str) -> Option<Rows> {
-        self.0.lock().iter().find(|r| r.consume == consume && r.rows.is_some() && r.args == args).and_then(|r| r.rows.clone())
+        let around = self.around.load(Ordering::Acquire);
+        self.made.lock().iter().skip(around).find(|r| r.consume == consume && r.rows.is_some() && r.args == args).and_then(|r| r.rows.clone())
     }
 
     /// Where the next read of `slot` begins, and the hold this statement has
     /// on it.
     fn so_far(&self, slot: &Arc<Slot>) -> (u64, Option<Arc<Using>>) {
-        let reads = self.0.lock();
+        let reads = self.made.lock();
         let mine = || reads.iter().filter(|r| r.consume && Arc::ptr_eq(&r.slot, slot));
         (mine().filter_map(|r| r.next).max().unwrap_or(0), mine().find_map(|r| r.using.clone()))
     }
@@ -419,7 +426,7 @@ impl Reads {
     /// The statements that made the calls from the `from`th on are over: an
     /// equal call after them reads on, and their rows are not needed.
     pub(crate) fn settle(&self, statement: &StatementCancel, from: usize) {
-        let mut reads = self.0.lock();
+        let mut reads = self.made.lock();
         if reads.len() <= from {
             return;
         }
@@ -445,7 +452,7 @@ impl Reads {
     /// Takes back the calls from the `from`th on: nothing of them is
     /// confirmed.
     fn back_to(&self, statement: &StatementCancel, from: usize) {
-        let mut reads = self.0.lock();
+        let mut reads = self.made.lock();
         if reads.len() > from {
             for read in reads.drain(from..) {
                 statement.give_back(read.charged);
@@ -455,13 +462,30 @@ impl Reads {
 
     /// Nothing of them is confirmed.
     pub(crate) fn let_go(&self) {
-        let reads = std::mem::take(&mut *self.0.lock());
+        let reads = std::mem::take(&mut *self.made.lock());
         drop(reads);
+    }
+
+    /// [`Reads::confirm`] for a statement that goes on. The calls keep their
+    /// places in the list, which a [`Body`] and a [`mark`] count by; to
+    /// confirm one again changes nothing.
+    fn confirm_so_far(&self, statement: &StatementCancel) {
+        let mut taken = Vec::new();
+        for read in self.made.lock().iter_mut() {
+            read.rows = None;
+            statement.give_back(std::mem::take(&mut read.charged));
+            if let Some(next) = read.next.filter(|_| read.consume) {
+                taken.push((read.slot.clone(), next));
+            }
+        }
+        for (slot, next) in taken {
+            slot.confirm(next);
+        }
     }
 
     /// What was read to consume it is taken from its slots.
     pub(crate) fn confirm(&self) {
-        let reads = std::mem::take(&mut *self.0.lock());
+        let reads = std::mem::take(&mut *self.made.lock());
         for read in reads {
             if let Some(next) = read.next.filter(|_| read.consume) {
                 read.slot.confirm(next);
@@ -485,19 +509,36 @@ pub(crate) fn back_to(mark: usize) {
     }
 }
 
-/// The statements of a PL/pgSQL body, each of which reads a slot for itself:
+/// A `COMMIT` in a body has made durable what its statements wrote: what they
+/// read to consume it is confirmed with it. Left to the end, an error after it
+/// would give the committed changes again.
+pub(crate) fn committed_in_body() {
+    if let Some(statement) = cancel::current().map(|s| s.outermost())
+        && let Some(reads) = Reads::of(&statement)
+    {
+        reads.confirm_so_far(&statement);
+    }
+}
+
+/// The statements of a routine's body, each of which reads a slot for itself:
 /// a loop that takes changes until there are none gets the next ones at
-/// each turn.
+/// each turn. Nor are they given the rows of the statement around the body,
+/// a `FOR` loop's query or the one that fired a trigger.
 pub(crate) struct Body {
     statement: Option<Arc<StatementCancel>>,
     from: usize,
+    /// [`Reads::around`] as it was, for when the body is over.
+    before: usize,
 }
 
 impl Body {
     pub(crate) fn begin() -> Body {
         let statement = cancel::current().map(|s| s.outermost());
-        let from = statement.as_ref().and_then(|s| Reads::of(s)).map_or(0, |reads| reads.len());
-        Body { statement, from }
+        let (from, before) = statement.as_ref().and_then(|s| Reads::of(s)).map_or((0, 0), |reads| {
+            let from = reads.len();
+            (from, reads.around.swap(from, Ordering::AcqRel))
+        });
+        Body { statement, from, before }
     }
 
     /// The body's statements up to here are over.
@@ -513,6 +554,9 @@ impl Body {
 impl Drop for Body {
     fn drop(&mut self) {
         self.settle();
+        if let Some(reads) = self.statement.as_ref().and_then(|s| Reads::of(s)) {
+            reads.around.store(self.before, Ordering::Release);
+        }
     }
 }
 
@@ -557,7 +601,7 @@ pub(crate) async fn rows(args: &[String], consume: bool, database: u64) -> Resul
             return Err(told(refusal));
         }
     };
-    reads.0.lock().push(Read {
+    reads.made.lock().push(Read {
         consume,
         args,
         slot,

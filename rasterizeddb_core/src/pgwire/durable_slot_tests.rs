@@ -724,6 +724,75 @@ async fn changes_are_consumed_once_their_statement_succeeded() {
     ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_once')").await;
 }
 
+/// What `INSERT INTO ev VALUES (id, 'n<id>')` is told as.
+fn told(id: u32) -> String {
+    format!("table public.ev: INSERT: id[integer]:{id} note[text]:'n{id}'")
+}
+
+const TAKEN: &str = "SELECT data FROM audit ORDER BY data";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_statement_of_a_routine_reads_on() {
+    // (The audit's own rows are in the slot too, once they are committed.)
+    let waiting = |slot: &str| format!("SELECT data FROM pg_logical_slot_peek_changes('{slot}', NULL, NULL) WHERE data LIKE 'table public.ev:%'");
+    let get = "pg_logical_slot_get_changes('sf_each', NULL, 1)";
+    let take = format!("INSERT INTO audit SELECT data FROM {get} WHERE data LIKE 'table public.ev:%'");
+    let next = format!("SELECT max(data) INTO n FROM {get}; INSERT INTO audit VALUES (r.d); INSERT INTO audit VALUES (n);");
+    for (make, run) in [
+        (format!("CREATE PROCEDURE taken() LANGUAGE sql AS $$ {take}; {take} $$"), "CALL taken()"),
+        // An equal call in a loop's body is not given the loop's own rows.
+        (
+            format!(
+                "CREATE FUNCTION taken() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; n text; BEGIN \
+                 FOR r IN SELECT max(data) AS d FROM {get} LOOP {next} END LOOP; RETURN 1; END $$"
+            ),
+            "SELECT taken()",
+        ),
+        (
+            format!(
+                "CREATE FUNCTION taken() RETURNS int LANGUAGE plpgsql AS $$ DECLARE c CURSOR FOR SELECT max(data) AS d FROM {get}; n text; BEGIN \
+                 FOR r IN c LOOP {next} END LOOP; RETURN 1; END $$"
+            ),
+            "SELECT taken()",
+        ),
+    ] {
+        let (db, mut s) = three_commits("sf_each").await;
+        ok(&db, &mut s, "CREATE TABLE audit (data TEXT)").await;
+        ok(&db, &mut s, &make).await;
+        ok(&db, &mut s, run).await;
+        assert_eq!(show(ok(&db, &mut s, TAKEN).await), [told(1), told(2)], "{make}");
+        assert_eq!(show(ok(&db, &mut s, &waiting("sf_each")).await), [told(3)], "{make}");
+        ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_each')").await;
+    }
+}
+
+/// What a body has committed is not given again by an error after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_in_a_body_consumes_what_was_read_before_it() {
+    let body = "BEGIN FOR i IN 1..3 LOOP \
+                INSERT INTO audit SELECT data FROM pg_logical_slot_get_changes('sf_commit', NULL, 1) WHERE data LIKE 'table public.ev:%'; \
+                IF i = 3 THEN RAISE EXCEPTION 'stop'; END IF; COMMIT; END LOOP; END";
+    for (make, run) in [
+        (None, format!("DO $$ {body} $$")),
+        (Some(format!("CREATE PROCEDURE taken() LANGUAGE plpgsql AS $$ {body} $$")), "CALL taken()".to_string()),
+    ] {
+        let (db, mut s) = three_commits("sf_commit").await;
+        ok(&db, &mut s, "CREATE TABLE audit (data TEXT)").await;
+        if let Some(make) = &make {
+            ok(&db, &mut s, make).await;
+        }
+        let e = q(&db, &mut s, &run).await.expect_err("the third turn fails");
+        assert!(e.contains("stop"), "{run}: {e}");
+        assert_eq!(show(ok(&db, &mut s, TAKEN).await), [told(1), told(2)], "{run}");
+        let slot = crate::core::cdc::slot(db.id, "sf_commit").unwrap();
+        assert!(!slot.streaming.load(std::sync::atomic::Ordering::Acquire), "nobody reads it now");
+        // The third, whose turn was undone, is the next one.
+        let next = "SELECT max(data) FROM pg_logical_slot_get_changes('sf_commit', NULL, 1)";
+        assert_eq!(show(ok(&db, &mut s, next).await), [told(3)], "{run}");
+        ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_commit')").await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_slot_function_cannot_do_is_refused() {
     let (db, mut s) = three_commits("sf_not").await;
