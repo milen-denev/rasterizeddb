@@ -417,7 +417,7 @@ fn type_rows_with(types: &UserTypes) -> Vec<TypeRow> {
             base,
             base_typmod,
             not_null: d.not_null,
-            default: d.default.clone(),
+            default: types.domain_default(d),
             ..TypeRow::default()
         });
         out.push(TypeRow {

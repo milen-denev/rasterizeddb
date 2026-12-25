@@ -141,8 +141,8 @@ async fn sequences_are_listed_and_resume_after_a_restart() {
     let mut server = TestServer::start_file_backed(&root_text).await.expect("server");
     let c = client(&server).await;
     c.batch_execute(
-        "CREATE SEQUENCE a AS integer START 10; CREATE SEQUENCE owned OWNED BY t.id; \
-         CREATE TABLE t (id SERIAL PRIMARY KEY)",
+        "CREATE SEQUENCE a AS integer START 10; CREATE TABLE t (id SERIAL PRIMARY KEY); \
+         CREATE SEQUENCE owned OWNED BY t.id",
     )
     .await
     .expect("setup");

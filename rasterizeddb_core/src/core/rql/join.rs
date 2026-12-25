@@ -8668,9 +8668,11 @@ fn build_aggregate_stage(
                 .iter()
                 .any(|g| g.write_order == synthetic.write_order)
             {
+                // As it is written: beside a merged key `id`, it is `a.id`
+                // that is no key.
                 return Err(format!(
                     "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                    label
+                    expr.replace('"', "")
                 ));
             }
             fold_items.push(SelectItem::Column {

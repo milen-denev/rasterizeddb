@@ -2294,11 +2294,8 @@ async fn build(
                         _ => "BY DEFAULT",
                     });
                     let generated = crate::core::rql::generated::shown_for(&field.name, &schema.generated);
-                    let default = match (identity, &generated, user_type) {
-                        (None, None, Some(c)) => c.default.clone(),
-                        (None, None, None) => {
-                            crate::core::rql::column_default::shown_for(&field.name, &schema.defaults).map(|d| d.into_owned())
-                        }
+                    let default = match (identity, &generated) {
+                        (None, None) => column.and_then(|c| c.default.clone()),
                         _ => None,
                     };
                     let default = match temporaries.iter().find(|(_, real)| real == name) {

@@ -286,10 +286,16 @@ pub(super) fn type_oid(text: &str) -> i64 {
     text.parse::<i64>().unwrap_or_else(|_| crate::core::rql::catalog_model::type_oid_by_name(bare))
 }
 
+/// Whether `text` is how PostgreSQL writes a type that is none, the oid 0.
+fn no_type(text: &str) -> bool {
+    let text = text.trim();
+    text == "-" || text.parse::<i64>() == Ok(0)
+}
+
 /// The value of `to_regtype(text)`: the type's name, or its oid.
 fn to_regtype(text: &str, as_oid: bool, user_type: &dyn Fn(&str) -> bool, runs: bool) -> String {
     use crate::core::rql::catalog_model;
-    if text.trim() == "-" {
+    if no_type(text) {
         return if as_oid { "0".to_string() } else { "'-'".to_string() };
     }
     let oid = type_oid(text);
@@ -1977,6 +1983,8 @@ fn rewrite_literals(
             } else {
                 sql_literal(&regclass_text(&name))
             }
+        } else if no_type(&text) {
+            if shown { "'-'" } else { "0" }.to_string()
         } else {
             let oid = type_oid(&text);
             // An enum or a domain: its own name, or the oid it is listed

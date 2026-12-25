@@ -1526,7 +1526,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
         Kind::Domain(oid) => {
             if let Some(d) = dm.domain(*oid) {
                 let (base, typmod) = dm.model.types.base_of(d);
-                let default = d.default.as_deref().map(|e| qualify_routines(&pg_default(e), &function_names(&dm.model)));
+                let default = dm.model.types.domain_default(d).map(|e| qualify_routines(&typed_default(dm, &e), &function_names(&dm.model)));
                 rows.push(vec![
                     ("typnotnull", flag(d.not_null)),
                     ("typdefn", s(known_type(dm, base, Some(typmod)).unwrap_or_else(|| d.base.clone()))),
