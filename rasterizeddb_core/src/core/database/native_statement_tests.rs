@@ -24,6 +24,10 @@ async fn send(context: &NativeContext, superuser: bool, sql: &str) -> Vec<u8> {
     .await
 }
 
+/// Held by a test that turns the native path for roles on or off, or counts
+/// what it answers: the switch is the process's.
+static NATIVE_ROLE_PATH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn text(response: &[u8]) -> String {
     String::from_utf8_lossy(response.get(1..).unwrap_or_default()).to_string()
 }
@@ -2146,6 +2150,7 @@ async fn describe_of_returning_carries_the_column_typmod() {
 /// row-level security goes to pgwire's path and shows the role its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_superuser_answers_the_same_on_the_native_path() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
@@ -2311,6 +2316,7 @@ async fn a_native_statement_is_held_to_its_checks_as_it_opens_a_table() {
 /// what its subqueries read, over either protocol.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_views_columns_are_listed_whatever_its_subqueries_read() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
@@ -2449,6 +2455,7 @@ async fn the_final_semicolon_is_no_part_of_the_last_condition() {
 /// row on the native path too; one that names it asks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_computed_default_is_asked_about_over_native() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let session = |role: &str| crate::pgwire::NativeSession::new(database.clone(), role, role == "rasterized", true, false);
