@@ -12112,6 +12112,9 @@ where
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
     let written = if is_meant { as_given } else { stmt };
+    if let Some(message) = temp_tables::mixed_reference(database, &state.temp_tables, stmt) {
+        return fail_statement(state, stream, "42P16", message).await;
+    }
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
     // A table's DDL under the name it is kept by (`stored_ddl`): the guards

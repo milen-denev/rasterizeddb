@@ -95,7 +95,7 @@ async fn run_sequence_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let statement = match parsed {
+    let mut statement = match parsed {
         Ok(statement) => statement,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -116,6 +116,7 @@ where
         Ok(true) => return send_command_complete(stream, verb).await,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     }
+    super::temp_sequences::to_real(database, &state.temp_tables, &mut statement);
     if let Err(e) = sequence_catalog::ensure_loaded(database).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
@@ -169,10 +170,8 @@ async fn alter_counter(
     let rest = sequence_catalog::beyond_a_counter(options);
     let owned = options.owned_by.as_ref().is_none_or(|by| by.replace('"', "").eq_ignore_ascii_case(&format!("{table}.{column}")));
     let changed = rest != sequence_catalog::SequenceOptions::default();
-    // (A temporary table's has no row, and one shard's part of a table counts
-    // in a range of its own.)
-    let bound = sequence_catalog::temporary_counter(database, name).is_some()
-        || (database.partitioned_table(table).is_some() && !database.held_whole());
+    // (One shard's part of a table counts in a range of its own.)
+    let bound = database.partitioned_table(table).is_some() && !database.held_whole();
     if changed && owned && !renamed && !bound {
         return with_a_row(database, state, name, table, column, options).await;
     }
@@ -240,9 +239,18 @@ async fn with_a_row(
     if let Err(refusal) = sequence_catalog::apply(&mut def, options, false) {
         return Ok(Err(refusal));
     }
-    def.owned_by = format!("{table}.{column}");
+    // (A temporary table's is a temporary sequence, which has no row either.)
+    let temporary = sequence_catalog::temporary_counter(database, name).is_some();
+    if temporary {
+        sequence_catalog::note_temporary_of(database.id, name, table);
+    } else {
+        def.owned_by = format!("{table}.{column}");
+    }
     if let Err(e) = sequence_catalog::replace(database, None, &def, tx).await {
         return failed(e);
+    }
+    if temporary {
+        return Ok(Ok(()));
     }
     Box::pin(super::privilege_statements::own_with_table(database, state, name, table)).await;
     Ok(Ok(()))

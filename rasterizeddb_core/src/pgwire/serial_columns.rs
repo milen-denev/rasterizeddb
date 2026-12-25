@@ -30,6 +30,9 @@ struct Numbered {
     kind: &'static str,
     /// `None` for a `SERIAL`.
     identity: Option<IdentityKind>,
+    /// What an `ALTER SEQUENCE` of its sequence says, where it starts or
+    /// steps another way than by one from one.
+    options: Option<String>,
     /// Its constraints, as written.
     rest: String,
 }
@@ -136,7 +139,9 @@ fn numbered(action: &str, table: &str) -> Result<Option<Numbered>, Failure> {
     }
     let Some(name) = words.get(at) else { return Ok(None) };
     let column = bare_name(name);
-    let definition = &action[end_of(action, name)..];
+    let written = action[end_of(action, name)..].to_string();
+    let (definition, options) = without_options(&written, &sequence::sequence_name(table, &column)).map_err(|(code, message)| refuse(code, message))?;
+    let definition = definition.as_str();
     let of = || format!("for column \"{column}\" of table \"{table}\"");
 
     let (definition, identity) = sequence::split_identity_clause(definition).map_err(|e| refuse(sqlstate_for(&e), e))?;
@@ -194,7 +199,24 @@ fn numbered(action: &str, table: &str) -> Result<Option<Numbered>, Failure> {
         DbType::I64 => "bigint",
         _ => "integer",
     };
-    Ok(Some(Numbered { column, if_not_exists, kind, identity, rest: rest.trim().to_string() }))
+    let options = options.filter(|_| identity.is_some());
+    Ok(Some(Numbered { column, if_not_exists, kind, identity, options, rest: rest.trim().to_string() }))
+}
+
+/// `definition`, a column's, without the parentheses after its `AS IDENTITY`
+/// where they say more than a counter does, and what they say to `sequence`.
+fn without_options(definition: &str, sequence: &str) -> Result<(String, Option<String>), (&'static str, String)> {
+    let whole = || (definition.to_string(), None);
+    let Some(after) = crate::core::rql::join::find_keyword(definition, "IDENTITY", 0).map(|at| at + "IDENTITY".len()) else { return Ok(whole()) };
+    let open = after + definition[after..].len() - definition[after..].trim_start().len();
+    if !definition[open..].starts_with('(') {
+        return Ok(whole());
+    }
+    let Some(close) = crate::core::sql_scan::matching_close(definition, open) else { return Ok(whole()) };
+    let Some(sql) = super::alter_forms::counted_by(sequence, &definition[open..=close])? else { return Ok(whole()) };
+    let head = format!("ALTER SEQUENCE {} ", quote_ident(sequence));
+    let options = sql.strip_prefix(&head).unwrap_or_default().to_string();
+    Ok((format!("{} {}", &definition[..after], &definition[close + 1..]), Some(options)))
 }
 
 /// Whether other nodes make the statement's change by running it again, each
@@ -398,6 +420,15 @@ async fn add(
             Err(e) => return Ok(Err(refuse(sqlstate_for(&e), e))),
         }
     }
+    if !range.is_empty() && column.options.is_some() {
+        return Ok(Err(refuse(
+            "0A000",
+            "options of an identity column's sequence are not supported on a table spread over shards: each counts in a range of its own",
+        )));
+    }
+    if let Some(options) = &column.options {
+        range = format!(" AS {} {}", column.kind, options.strip_suffix("RESTART").unwrap_or(options));
+    }
     // What an earlier column of the name counted.
     sequence::forget(database.id, std::slice::from_ref(&name));
     let quoted = quote_ident(&column.column);
@@ -413,7 +444,8 @@ async fn add(
     // An empty table of several nodes: nothing to number, and the statements
     // each node runs again say all there is.
     if repeated && let Some(own) = &own {
-        for sql in [&add_plain, own] {
+        let counted = column.options.as_ref().map(|options| format!("ALTER SEQUENCE {} {options}", quote_ident(&name)));
+        for sql in [&add_plain, own].into_iter().chain(&counted) {
             if let Err(e) = run_internal_ddl(database, state, sql).await? {
                 return Ok(Err(refuse(sqlstate_for(&e), e)));
             }
@@ -443,6 +475,8 @@ async fn add(
     if let Err(e) = run_internal_ddl(database, state, &alter(format!("ALTER COLUMN {quoted} DROP DEFAULT"))).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
+    let last = sequence::explicit(database.id, &name).filter(|s| s.called.load(std::sync::atomic::Ordering::SeqCst));
+    let last = last.map(|s| s.last.load(std::sync::atomic::Ordering::SeqCst));
     // The rows have their numbers. Without the sequence the column counts
     // above the largest value there is.
     if let Err(e) = sequence_catalog::remove(database, &name, tx).await {
@@ -456,6 +490,17 @@ async fn add(
     sequence::forget(database.id, std::slice::from_ref(&name));
     if let Err(e) = run_internal_ddl(database, state, &own).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
+    }
+    if let Some(options) = &column.options {
+        if let Err(e) = run_internal_ddl(database, state, &format!("ALTER SEQUENCE {} {options}", quote_ident(&name))).await? {
+            return Ok(Err(refuse(sqlstate_for(&e), e)));
+        }
+        if let Some(last) = last {
+            let sql = format!("SELECT pg_catalog.setval('{}', {last}, true)", quote_ident(&name).replace('\'', "''"));
+            if let Err(e) = run_internal(database, state, &sql).await? {
+                return Ok(Err(refuse(sqlstate_for(&e), e)));
+            }
+        }
     }
     Ok(Ok(()))
 }
@@ -471,7 +516,7 @@ mod tests {
     #[test]
     fn a_column_with_numbers_is_read() {
         let column = |column: &str, kind, identity, rest: &str| {
-            Action::Numbered(Numbered { column: column.into(), if_not_exists: false, kind, identity, rest: rest.into() })
+            Action::Numbered(Numbered { column: column.into(), if_not_exists: false, kind, identity, options: None, rest: rest.into() })
         };
         for (sql, expected) in [
             ("alter TABLE s add COLUMN id serial PRIMARY key", vec![column("id", "integer", None, "PRIMARY key")]),
@@ -518,7 +563,8 @@ mod tests {
         ] {
             assert_eq!(parse(sql), Some(Err(refuse(code, said))), "{sql}");
         }
-        // A start of its own is not one this engine can keep.
-        assert!(matches!(parse("ALTER TABLE t ADD z int GENERATED ALWAYS AS IDENTITY (START WITH 100)"), Some(Err((code, _))) if code == "0A000"));
+        // A start of its own is kept by its sequence.
+        let started = actions("ALTER TABLE t ADD z int GENERATED ALWAYS AS IDENTITY (START WITH 100)");
+        assert!(matches!(&started[..], [Action::Numbered(Numbered { options: Some(said), .. })] if said.starts_with("START WITH 100") && said.ends_with("RESTART")), "{started:?}");
     }
 }

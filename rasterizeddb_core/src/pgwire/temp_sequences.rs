@@ -215,8 +215,10 @@ pub(super) fn change(
         SequenceStatement::Drop { names, .. } => names.as_slice(),
     };
     let own = of(database, temps);
-    let Some(own) = own.iter().find(|own| names.contains(&own.named.name) && !sequence_catalog::is_temporary(database.id, &own.named.real))
-    else {
+    // (One with options of its own is changed as a `CREATE TEMP SEQUENCE`'s.)
+    let is_drop = matches!(statement, SequenceStatement::Drop { .. });
+    let of_a_column = |real: &str| !sequence_catalog::is_temporary(database.id, real) || is_drop && sequence_catalog::is_of_a_column(database.id, real);
+    let Some(own) = own.iter().find(|own| (names.contains(&own.named.name) || is_drop && names.contains(&own.named.real)) && of_a_column(&own.named.real)) else {
         return Ok(false);
     };
     let name = &own.named.name;
@@ -228,6 +230,8 @@ pub(super) fn change(
             sequence::set_value(database.id, &own.named.real, to.unwrap_or(1), false).map_err(|e| (super::sqlstate_for(&e), e))?;
             Ok(true)
         }
+        // (Its name is told apart from a permanent one's: `to_real`.)
+        SequenceStatement::Alter { rename_to: None, .. } => Ok(false),
         SequenceStatement::Drop { cascade: false, .. } => Err((
             "2BP01",
             format!(
@@ -244,6 +248,18 @@ pub(super) fn change(
                 own.table
             ),
         )),
+    }
+}
+
+/// `statement` with the real name of the column's counter it alters.
+pub(super) fn to_real(database: &Database, temps: &[TempTable], statement: &mut SequenceStatement) {
+    if temps.is_empty() {
+        return;
+    }
+    if let SequenceStatement::Alter { name, .. } = statement
+        && let Some(own) = of(database, temps).into_iter().find(|own| own.named.name == *name)
+    {
+        *name = own.named.real;
     }
 }
 

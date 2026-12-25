@@ -499,6 +499,42 @@ pub(crate) fn is_temporary(database: u64, name: &str) -> bool {
     TEMPORARIES.load(Ordering::SeqCst) != 0 && TEMPORARY.contains(&(database, name.to_string()))
 }
 
+/// The temporary sequences that are counters of a temporary table's columns,
+/// each with its table's real name: one that is started or stepped another way
+/// than a counter with nothing kept (`pgwire::sequence_statements`).
+static OF_COLUMNS: std::sync::LazyLock<dashmap::DashMap<(u64, String), String>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// [`note_temporary`] of the counter `name` of a column of `table`.
+pub(crate) fn note_temporary_of(database: u64, name: &str, table: &str) {
+    OF_COLUMNS.insert((database, name.to_string()), table.to_string());
+    note_temporary(database, name);
+}
+
+/// Whether the temporary sequence `name` is a column's own.
+pub(crate) fn is_of_a_column(database: u64, name: &str) -> bool {
+    is_temporary(database, name) && OF_COLUMNS.contains_key(&(database, name.to_string()))
+}
+
+/// Those of the columns of the temporary table `table`.
+pub(crate) fn temporaries_of(database: u64, table: &str) -> Vec<String> {
+    if TEMPORARIES.load(Ordering::SeqCst) == 0 {
+        return Vec::new();
+    }
+    OF_COLUMNS.iter().filter(|e| e.key().0 == database && e.value() == table).map(|e| e.key().1.clone()).collect()
+}
+
+/// Drops them, whose table is gone.
+pub(crate) fn forget_temporaries_of(database: u64, table: &str) {
+    for name in temporaries_of(database, table) {
+        let key = (database, name);
+        OF_COLUMNS.remove(&key);
+        if TEMPORARY.remove(&key).is_some() {
+            TEMPORARIES.fetch_sub(1, Ordering::SeqCst);
+        }
+        sequence::forget_explicit(database, &key.1);
+    }
+}
+
 /// The temporary sequences whose real names begin with `session`, in order.
 pub(crate) fn temporaries(database: &Database, session: &str) -> Vec<SequenceDef> {
     if TEMPORARIES.load(Ordering::SeqCst) == 0 {
@@ -524,6 +560,7 @@ pub(crate) fn forget_temporaries(database: u64, session: &str) {
         }
         kept
     });
+    OF_COLUMNS.retain(|(of, name), _| *of != database || !name.starts_with(session));
 }
 
 /// The temporary sequence `name` as its counter stands; `None` when there is

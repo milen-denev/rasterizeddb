@@ -628,7 +628,7 @@ async fn identity_changed(
 /// The statement that gives the identity column's sequence `name` the options
 /// of the group `( … )`; `None` where they are what it has anyway, or name
 /// another sequence, which the engine refuses.
-fn counted_by(name: &str, group: &str) -> Result<Option<String>, Failure> {
+pub(super) fn counted_by(name: &str, group: &str) -> Result<Option<String>, Failure> {
     use crate::core::rql::sequence_catalog::{SequenceOptions, SequenceStatement, beyond_a_counter, parse_sequence_statement};
     let mut options = words(group.trim().trim_start_matches('(').trim_end_matches(')'));
     if let Some(at) = options.windows(2).position(|w| w[0].eq_ignore_ascii_case("SEQUENCE") && w[1].eq_ignore_ascii_case("NAME")) {

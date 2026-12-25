@@ -238,7 +238,13 @@ pub(crate) fn permanent_first(database: &Database, text: &str) -> Option<String>
 /// Forgets the temporary tables whose real table is gone (a rolled-back
 /// create, a committed drop).
 fn prune(database: &Database, state: &mut SessionState) {
-    state.temp_tables.retain(|t| t.view || database.has_table(&t.real));
+    state.temp_tables.retain(|t| {
+        let there = t.view || database.has_table(&t.real);
+        if !there {
+            crate::core::rql::sequence_catalog::forget_temporaries_of(database.id, &t.real);
+        }
+        there
+    });
 }
 
 /// The session's temporary tables and sequences, for the catalogues `stmt`
@@ -372,6 +378,13 @@ where
     // here since the statement path asks no internal DDL for them.
     let over_bodies = with_bodies_over(database, state, &sql).await;
     let sql = over_bodies.unwrap_or(sql);
+    let sql = match with_references(database, &state.temp_tables, &create.name, &real, &sql) {
+        Ok(named) => named.unwrap_or(sql),
+        Err((code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+    };
     if super::policy_paths::held_role(state)
         && let Some(ctas) = crate::core::rql::ctas::parse(&sql)
     {
@@ -388,6 +401,15 @@ where
         }),
         None => None,
     };
+    // What numbered the one this block has dropped is there again with it.
+    if let Some(tx) = state.current_tx() {
+        for name in crate::core::rql::sequence_catalog::temporaries_of(database.id, &real) {
+            if let Err(e) = crate::core::rql::sequence_catalog::drop_in(database, &name, tx).await {
+                fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                return Ok(true);
+            }
+        }
+    }
     let ran = crate::core::rql::cte::allowing_temporaries(super::view_statements::run_ddl_as_caller(database, state, &sql)).await?;
     match ran {
         Ok(tag) => {
@@ -405,6 +427,63 @@ where
         }
     }
     Ok(true)
+}
+
+const TEMPORARY_TO_PERMANENT: &str = "constraints on temporary tables may reference only temporary tables";
+
+/// Each relation a `REFERENCES` of `sql` names, and where.
+fn referenced(sql: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"references") {
+        return Vec::new();
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let places = (0..toks.len()).filter(|&i| lock_set::is_kw(&toks[i], "REFERENCES")).filter_map(|i| lock_set::relation_span_at(&toks, i + 1));
+    places.map(|(name, first, next)| (name, spans[first].start..spans[next - 1].end)).collect()
+}
+
+/// `sql`, which makes the temporary table `name` as `real`, with the tables
+/// its foreign keys reference by their real names; the refusal of one to a
+/// permanent table.
+fn with_references(database: &Database, temps: &[TempTable], name: &str, real: &str, sql: &str) -> Result<Option<String>, (&'static str, String)> {
+    let mut edits = Vec::new();
+    for (to, place) in referenced(sql) {
+        let written = &sql[place.clone()];
+        let own = to == name && !written.contains('.');
+        let meant = if own { Some(real) } else { meant_by(temps, written).map(|t| t.real.as_str()) };
+        match meant {
+            Some(meant) => edits.push((place, crate::core::rql::views::quote_ident(meant))),
+            None if to != real && database.has_table(&to) => return Err(("42P16", TEMPORARY_TO_PERMANENT.to_string())),
+            None => {}
+        }
+    }
+    Ok(written_with(sql, edits))
+}
+
+/// The refusal of a foreign key between a temporary table and a permanent one
+/// in a `CREATE TABLE` or an `ALTER TABLE`.
+pub(super) fn mixed_reference(database: &Database, temps: &[TempTable], sql: &str) -> Option<&'static str> {
+    if temps.is_empty() {
+        return None;
+    }
+    let referenced = referenced(sql);
+    if referenced.is_empty() {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let temporary = if kw(0, "ALTER") && kw(1, "TABLE") {
+        let (_, first, next) = lock_set::relation_span_at(&toks, if kw(2, "IF") { 4 } else { 2 })?;
+        meant_by(temps, &sql[spans[first].start..spans[next - 1].end]).is_some()
+    } else if kw(0, "CREATE") && (kw(1, "TABLE") || kw(1, "UNLOGGED")) {
+        false
+    } else {
+        return None;
+    };
+    referenced.iter().find_map(|(name, place)| match meant_by(temps, &sql[place.clone()]) {
+        Some(_) if !temporary => Some("constraints on permanent tables may reference only permanent tables"),
+        None if temporary && database.has_table(name) => Some(TEMPORARY_TO_PERMANENT),
+        _ => None,
+    })
 }
 
 /// The place among the tokens of `sql` of each relation the statements that
@@ -1064,12 +1143,29 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
     if !gone.is_empty() {
         database.views.temporary.drop_readers(&gone);
     }
-    for t in dropped.into_iter().filter(|t| !t.view) {
-        let sql = format!("DROP TABLE IF EXISTS {}", crate::core::rql::views::quote_ident(&t.real));
-        if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await {
-            log::warn!("temporary table {} could not be dropped: {e}", t.name);
+    let mut left: Vec<TempTable> = dropped.into_iter().filter(|t| !t.view).collect();
+    // Again for one that another's foreign key held, which is dropped now.
+    let mut last = false;
+    while !left.is_empty() {
+        let mut held = Vec::new();
+        let before = left.len();
+        for t in left {
+            // (Held by one that is kept, or two by each other.)
+            let cascade = if last { " CASCADE" } else { "" };
+            let sql = format!("DROP TABLE IF EXISTS {}{cascade}", crate::core::rql::views::quote_ident(&t.real));
+            match crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await {
+                Err(_) if !last => {
+                    held.push(t);
+                    continue;
+                }
+                Err(e) => log::warn!("temporary table {} could not be dropped: {e}", t.name),
+                Ok(_) => {}
+            }
+            crate::core::rql::own_temporaries::delete_rows(database, &t.real).await;
+            crate::core::rql::sequence_catalog::forget_temporaries_of(database.id, &t.real);
         }
-        crate::core::rql::own_temporaries::delete_rows(database, &t.real).await;
+        last = held.len() == before;
+        left = held;
     }
 }
 
@@ -1142,9 +1238,21 @@ pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut Ses
     prune(database, state);
     drop_where(database, state, |t| t.on_commit == OnCommit::Drop).await;
     let emptied: Vec<String> = state.temp_tables.iter().filter(|t| t.on_commit == OnCommit::DeleteRows).map(|t| t.real.clone()).collect();
-    for real in emptied {
-        let sql = format!("DELETE FROM {}", crate::core::rql::views::quote_ident(&real));
-        let _ = crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await;
+    let mut left = emptied;
+    loop {
+        let before = left.len();
+        let mut held = Vec::new();
+        for real in left {
+            let sql = format!("DELETE FROM {}", crate::core::rql::views::quote_ident(&real));
+            // (Its rows may be held by a table that is emptied after it.)
+            if crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await.is_err() {
+                held.push(real);
+            }
+        }
+        if held.is_empty() || held.len() == before {
+            break;
+        }
+        left = held;
     }
 }
 
