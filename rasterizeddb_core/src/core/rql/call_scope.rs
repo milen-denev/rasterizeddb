@@ -863,10 +863,37 @@ impl<'a> Scope<'a> {
             || (t.any(i, &["LOCKED"]) && prev(&["SKIP"]))
     }
 
+    /// The word that begins the clause the token `i` stands in, of the query
+    /// it is written in.
+    fn clause_of(&self, i: usize) -> Option<usize> {
+        let t = &self.text;
+        let within = t.within[i];
+        (within..i).rev().find(|&at| {
+            t.within[at] == within
+                && !t.after_dot(at)
+                && t.any(
+                    at,
+                    &[
+                        "SELECT", "RETURNING", "FROM", "ON", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "WINDOW", "FETCH",
+                        "VALUES", "SET",
+                    ],
+                )
+                && !(t.any(at, &["FROM", "ON"]) && t.before(at, 1, &["DISTINCT"]))
+        })
+    }
+
+    /// Whether the word at `i` ends an item of a select list.
+    fn ends_select_item(&self, i: usize) -> bool {
+        let t = &self.text;
+        (i + 1 >= t.toks.len() || matches!(t.toks[i + 1], Tok::Punct(',' | ')')) || t.any(i + 1, &["FROM", "UNION", "INTERSECT", "EXCEPT"]))
+            && self.clause_of(i).is_some_and(|at| t.any(at, &["SELECT", "RETURNING"]))
+    }
+
     /// Whether the word at `i` is a label of the query it is written in, one
     /// among the arguments that begin at `first`: where it is given
-    /// (`SELECT a b`), or where the rows are put in order by it.
-    fn is_label(&self, i: usize, first: usize) -> bool {
+    /// (`SELECT a b`), or where the rows are put in order by it. `column`
+    /// when a relation there has a column of that name.
+    fn is_label(&self, i: usize, first: usize, column: bool) -> bool {
         let t = &self.text;
         let within = t.within[i];
         let selects = |at: usize| t.within[at] == within && t.any(at, &["SELECT"]);
@@ -874,12 +901,40 @@ impl<'a> Scope<'a> {
             return false;
         }
         if !self.value_due(i, first) {
-            return i + 1 >= t.toks.len() || matches!(t.toks[i + 1], Tok::Punct(',' | ')')) || t.any(i + 1, &["FROM", "UNION", "INTERSECT", "EXCEPT"]);
+            return self.ends_select_item(i);
         }
-        let Some(word) = t.word(i) else { return false };
-        let clause = (within..i).rev().find(|&at| t.within[at] == within && t.any(at, &["ORDER", "GROUP", "HAVING", "WHERE", "FROM", "SELECT"]));
-        clause.is_some_and(|at| t.any(at, &["ORDER", "GROUP"]))
-            && (within..i).any(|at| t.within[at] == within && t.before(at, 1, &["AS"]) && t.word(at).is_some_and(|w| w == word))
+        // `ORDER BY a`, `GROUP BY b, a`: the whole of an item.
+        let ends = i + 1 >= t.toks.len()
+            || matches!(t.toks[i + 1], Tok::Punct(',' | ')'))
+            || t.any(i + 1, &["ASC", "DESC", "NULLS", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT"]);
+        if !ends || !(t.before(i, 1, &["BY"]) || t.punct(i - 1, ',')) {
+            return false;
+        }
+        let (Some(word), Some(clause)) = (t.word(i), self.clause_of(i)) else { return false };
+        let orders = t.any(clause, &["ORDER"]);
+        // (A group is of the column, where there is one.)
+        if !orders && (column || !t.any(clause, &["GROUP"])) {
+            return false;
+        }
+        let united = |at: usize| t.within[at] == within && t.any(at, &["UNION", "INTERSECT", "EXCEPT"]) && begins_clause(&t.toks, at);
+        if orders && column && (within..i).any(united) {
+            return true;
+        }
+        (within..i).any(|at| {
+            t.within[at] == within
+                && t.word(at).is_some_and(|w| w == word)
+                && (t.before(at, 1, &["AS"]) || (self.ends_select_item(at) && (!self.value_due(at, first) || self.whole_item(at))))
+        })
+    }
+
+    /// Whether the word at `i`, which ends an item of a select list, is a
+    /// column that is the whole of it.
+    fn whole_item(&self, mut i: usize) -> bool {
+        let t = &self.text;
+        while i >= 2 && t.after_dot(i) && matches!(t.toks[i - 2], Tok::Word { .. }) {
+            i -= 2;
+        }
+        i > 0 && (t.punct(i - 1, ',') || t.any(i - 1, &["SELECT", "DISTINCT", "ALL"]))
     }
 
     /// The arguments of the call of `function` written at the bytes `call`
@@ -935,7 +990,6 @@ impl<'a> Scope<'a> {
                     let of = if star { last } else { last - 2 };
                     let label = t.word(of).unwrap_or_default();
                     match self.labelled(&label, written) {
-                        Some(n) if inner(n) => {}
                         Some(n) => take(n, &mut bound.lateral),
                         None if t.before(written, 2, &["OPERATOR"]) => {}
                         None if body.goes_by(&label) => {
@@ -958,15 +1012,17 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 let read = self.column(&word, written);
-                if !matches!(read, Read::Of(_, true)) && self.is_label(written, first) {
+                if self.is_label(written, first, matches!(read, Read::Of(_, true))) {
                     continue;
                 }
                 match read {
-                    Read::Of(n, true) if inner(n) => {}
+                    // One of a query among the arguments, by a name the body
+                    // does not know.
+                    Read::Of(n, true) if inner(n) && !body.answers(&word) => {}
+                    // (Written so, a name read wrongly here is an error where
+                    // it is run, and never a column of the body.)
                     Read::Of(n, _) if !self.items[n].label.is_empty() => {
-                        if !inner(n) {
-                            take(n, &mut bound.lateral);
-                        }
+                        take(n, &mut bound.lateral);
                         let at = t.spans[written].start;
                         out.push_str(&t.sql[copied..at]);
                         out.push_str(&quote_ident(&self.items[n].label));
@@ -1147,6 +1203,11 @@ mod tests {
             ("SELECT f((SELECT max(secret) FROM (SELECT id FROM mine) q(a)))", "42703"),
             ("WITH q(a) AS (SELECT 1 AS secret) SELECT f((SELECT max(secret) FROM q))", "42703"),
             ("SELECT f((SELECT max(secret) FROM other secret(a)))", "42703"),
+            // A label only where one is given, or is the whole of what the
+            // rows are put in order by.
+            ("SELECT f((SELECT max(v) FROM mine WHERE 'a' OPERATOR(pg_catalog.=) secret))", "42703"),
+            ("SELECT f((SELECT max(v) FROM mine HAVING 'a' OPERATOR(=) secret))", "42703"),
+            ("SELECT f((SELECT v AS secret FROM mine ORDER BY CASE WHEN secret = 'a' THEN 1 END))", "42703"),
         ] {
             assert_eq!(bound(sql, BODY).err().map(|e| e.0), Some(code), "{sql}");
         }
@@ -1172,8 +1233,23 @@ mod tests {
             ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
             ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
             ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
-            ("SELECT f((SELECT max(id) FROM mine m WHERE m.id = o.id)) FROM other o", "(SELECT max(id) FROM mine m WHERE m.id = o.id)", &["o"]),
-            ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT id AS x FROM mine ORDER BY x LIMIT 1)", &[]),
+            ("SELECT f((SELECT max(id) FROM mine m WHERE m.id = o.id)) FROM other o", "(SELECT max(\"m\".id) FROM mine m WHERE m.id = o.id)", &["m", "o"]),
+            ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT \"mine\".id AS x FROM mine ORDER BY x LIMIT 1)", &["mine"]),
+            ("SELECT f((SELECT max(sal.id) FROM mine sal))", "(SELECT max(sal.id) FROM mine sal)", &["sal"]),
+            ("SELECT f((SELECT max(v) FROM mine))", "(SELECT max(v) FROM mine)", &[]),
+            // By a label, and not by the column of that name.
+            ("SELECT f((SELECT max(v) AS id FROM mine ORDER BY id))", "(SELECT max(v) AS id FROM mine ORDER BY id)", &[]),
+            ("SELECT f((SELECT v id FROM mine ORDER BY id DESC))", "(SELECT v id FROM mine ORDER BY id DESC)", &[]),
+            (
+                "SELECT f((SELECT id FROM mine UNION SELECT id FROM other ORDER BY id))",
+                "(SELECT \"mine\".id FROM mine UNION SELECT \"other\".id FROM other ORDER BY id)",
+                &["mine", "other"],
+            ),
+            (
+                "SELECT f((SELECT v FROM mine GROUP BY v, id ORDER BY id + 1))",
+                "(SELECT v FROM mine GROUP BY v, \"mine\".id ORDER BY \"mine\".id + 1)",
+                &["mine"],
+            ),
             ("UPDATE mine SET v = f(id)", "\"mine\".id", &["mine"]),
             ("DELETE FROM mine WHERE f(id) = 'a'", "\"mine\".id", &["mine"]),
             ("INSERT INTO mine SELECT 1, f(id) FROM other RETURNING id", "\"other\".id", &["other"]),
@@ -1234,8 +1310,8 @@ mod tests {
             "CASE WHEN true THEN 1 ELSE NULL END",
             "ARRAY[1, 2]",
             "NOT -1 > 0",
-            "(SELECT count(*) FILTER (WHERE id > 1) FROM mine)",
-            "(SELECT rank() OVER (PARTITION BY v ORDER BY id DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM mine LIMIT 1)",
+            "(SELECT count(*) FILTER (WHERE v > 'a') FROM mine)",
+            "(SELECT rank() OVER (PARTITION BY v ORDER BY v DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM mine LIMIT 1)",
             "(SELECT v label FROM mine FETCH FIRST 1 ROW ONLY)",
         ] {
             let got = bound(&format!("SELECT f({arg})"), BODY).unwrap_or_else(|e| panic!("{arg}: {e:?}"));

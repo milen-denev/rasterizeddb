@@ -1534,6 +1534,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "SELECT greet((SELECT max(secret) FROM (SELECT 1 AS secret) q(a)))",
         "SELECT * FROM emp((SELECT max(id) FROM (SELECT 1 AS id) q(a)))",
         "WITH q(a) AS (SELECT 1 AS secret) SELECT greet((SELECT max(secret) FROM q))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(pg_catalog.=) secret))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(=) secret))",
     ] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42703") || e.contains("42P01"), "{sql}: {e}");
@@ -1551,6 +1553,9 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         ("SELECT m.v, e.name FROM mine m, emp(id) e", 2),
         ("SELECT m.v, e.name FROM mine m JOIN LATERAL emp(m.id) e ON true", 2),
         ("SELECT * FROM emp((SELECT max(id) FROM mine))", 1),
+        ("SELECT * FROM emp((SELECT id FROM mine ORDER BY id DESC LIMIT 1))", 1),
+        ("SELECT * FROM emp((SELECT max(id) FROM (SELECT id FROM mine UNION SELECT 1 ORDER BY id) q))", 1),
+        ("SELECT * FROM emp((SELECT count(*)::int AS id FROM mine GROUP BY v ORDER BY id LIMIT 1))", 1),
         ("SELECT greet(key) FROM cfg c, generate_series(1, 2) g", 2),
         ("SELECT greet(value) FROM cfg c JOIN generate_series(1, 2) g ON true", 2),
         ("SELECT greet(value) FROM cfg c, unnest(ARRAY[1]) u", 1),
