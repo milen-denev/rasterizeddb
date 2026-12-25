@@ -661,6 +661,9 @@ struct Session {
     bound_numbers: Vec<bool>,
     /// The whole-number type each of them is declared, if one.
     bound_wholes: Vec<Option<Whole>>,
+    /// The statement being forwarded reads a value of a wider type that is
+    /// written in as a bare number ([`Session::reads_wider`]).
+    beside_wider: bool,
     /// The declared spellings of tables and columns (`translate::NAMES_TABLE`).
     names: NameCache,
     /// The statement being forwarded's explicit aliases
@@ -827,6 +830,7 @@ pub(crate) async fn serve_connection(
         login_shown,
         bound_numbers: Vec::new(),
         bound_wholes: Vec::new(),
+        beside_wider: false,
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
@@ -1523,8 +1527,18 @@ fn whole_type(declared: &[Token]) -> Option<Whole> {
         "TINYINT" => (21, 0..=i64::from(u8::MAX)),
         "SMALLINT" => (21, i64::from(i16::MIN)..=i64::from(i16::MAX)),
         "INT" | "INTEGER" => (23, i64::from(i32::MIN)..=i64::from(i32::MAX)),
-        "BIGINT" => (20, i64::MIN..=i64::MAX),
+        "BIGINT" => BIGINT,
         _ => return None,
+    })
+}
+
+const BIGINT: Whole = (20, i64::MIN..=i64::MAX);
+
+/// Whether a value of the type `declared` is wider than an int, though the
+/// number it is written as may read as one.
+fn wider_than_int(declared: &[Token]) -> bool {
+    declared.first().and_then(|t| t.upper()).is_some_and(|ty| {
+        matches!(ty.as_str(), "BIGINT" | "DECIMAL" | "NUMERIC" | "DEC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL")
     })
 }
 
@@ -2315,6 +2329,22 @@ impl Session {
         }
     }
 
+    /// Whether `tokens` read a variable declared wider than an int, or one of
+    /// the session's own numbers that is. Each is written in as a bare
+    /// number, which the engine reads as an int when it is small: beside it
+    /// the whole-number parameters are bigints, or `@big * @p` overflowed as
+    /// an int, and its column's type went by the variable's value.
+    fn reads_wider(&self, tokens: &[Token], params: &ParamCtx) -> bool {
+        tokens.iter().any(|t| match &t.tok {
+            Tok::UserVar(name) => {
+                !params.decls.iter().any(|d| d.0 == *name) && self.vars.get(name).is_some_and(|v| wider_than_int(&v.declared))
+            }
+            Tok::SysVar(name) => name.eq_ignore_ascii_case("identity"),
+            Tok::Word(w) => ["ROWCOUNT_BIG", "SCOPE_IDENTITY", "IDENT_CURRENT"].iter().any(|f| w.eq_ignore_ascii_case(f)),
+            _ => false,
+        })
+    }
+
     /// The types `params` are parsed with: a value whose parameter was
     /// declared a number (`@p int`, `@p decimal(9,2)`) as one
     /// ([`number_oid`]). Untyped, `@P2 < @P3` bound to -7 and -9
@@ -2883,7 +2913,10 @@ impl Session {
             None => Vec::new(),
         };
         self.bound_wholes = match params {
-            Some(p) => p.used.lock().iter().map(|&k| whole_type(&p.decls[k].5)).collect(),
+            Some(p) => {
+                let wider = self.beside_wider;
+                p.used.lock().iter().map(|&k| whole_type(&p.decls[k].5).map(|w| if wider { BIGINT } else { w })).collect()
+            }
             None => Vec::new(),
         };
         let capture = matches!(forward.kind, Kind::Insert { identity: Some(_), .. });
@@ -3906,10 +3939,13 @@ impl Session {
                     other => other,
                 };
                 match translated {
-                    Ok(forward) => match self.forward(forward, params).await? {
-                        Ok(()) => Ok(Flow::Next),
-                        Err(e) => Err(e),
-                    },
+                    Ok(forward) => {
+                        self.beside_wider = params.is_some_and(|p| self.reads_wider(tokens, p));
+                        match self.forward(forward, params).await? {
+                            Ok(()) => Ok(Flow::Next),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -7954,6 +7990,9 @@ mod inline_tests {
         assert_eq!((oid("i", None, true), oid("i", None, false), oid("d", None, true)), (23, 0, 0));
         assert!(whole_type(&decls[6].5).is_none());
         assert!(decls[..6].iter().all(|d| d.3) && !decls[6].3);
+        assert_eq!(decls.iter().map(|d| wider_than_int(&d.5)).collect::<Vec<_>>(), [false, false, false, false, true, true, false]);
+        // Beside one of those, an int and its NULL are bigints.
+        assert_eq!((number_oid(Some("7"), Some(&BIGINT), true), number_oid(None, Some(&BIGINT), true)), (20, 20));
     }
 
     #[test]

@@ -6267,6 +6267,7 @@ fn rewrite_select_inner(
         // a smallint (`conn::whole_type`).
         let tinyint = name_items && !cx.past_select_list && matches!(&expr[..], [t] if matches!(&t.tok, Tok::UserVar(p)
             if cx.env.param(p).is_some() && whole_parameter(p, cx) == Some("TINYINT")));
+        let expr = blanks_as_numbers(expr, cx);
         let env = cx.env;
         // A decimal expression typed as SQL Server types it (not by its
         // values): `COALESCE(price, 0.0)` keeps the column's scale.
@@ -6369,7 +6370,8 @@ fn rewrite_select_inner(
                     direction.push(body.pop().unwrap());
                 }
                 let mut probe = Cx::new(cx.env);
-                let text = render_text(&rewrite_expr(body.clone(), &mut probe)?);
+                let as_listed = blanks_as_numbers(body.clone(), &probe);
+                let text = render_text(&rewrite_expr(as_listed, &mut probe)?);
                 match item_texts.get(&text) {
                     Some(alias) => {
                         let mut replaced = vec![Token::raw(quote_ident(alias))];
@@ -7299,6 +7301,120 @@ fn column_decimal_type(arg: &[Token], cx: &Cx) -> Option<(u32, u32)> {
 /// and averages as an int: tinyint, smallint, int.
 fn integer_column(arg: &[Token], cx: &Cx) -> bool {
     integer_column_type(arg, cx).is_some()
+}
+
+/// What the values of a `CASE` or a call in [`blanks_as_numbers`] are.
+struct Branches {
+    /// Its first token.
+    from: usize,
+    case: bool,
+    /// `ISNULL`, whose type is its first argument's.
+    isnull: bool,
+    /// `IIF` or `CHOOSE`, whose first argument is no value of it.
+    chooses: bool,
+    /// None of its values is looked at: another call, or parentheses.
+    other: bool,
+    /// It is in a condition or a cast, where a parameter's NULL has no type.
+    skip: bool,
+    /// Between a `CASE`'s WHEN and THEN.
+    when: bool,
+    commas: usize,
+    blanks: Vec<usize>,
+    number: bool,
+}
+
+/// `expr`, a select item, with each blank string that stands for a
+/// whole-number parameter (`ISNULL(@p, '')`, `CASE … THEN @p ELSE '' END`)
+/// as the 0 SQL Server reads it as: such a value is of the parameter's type,
+/// and the engine refuses '' as a number once it is the one chosen.
+fn blanks_as_numbers(mut expr: Vec<Token>, cx: &Cx) -> Vec<Token> {
+    let blank = |t: &Token| matches!(&t.tok, Tok::Str(s) if s.iter().all(|b| *b == b' '));
+    let parameter = |t: &Token| matches!(&t.tok, Tok::UserVar(p) if cx.env.param_text(p).is_some() && whole_parameter(p, cx).is_some());
+    if !expr.iter().any(blank) || !expr.iter().any(parameter) {
+        return expr;
+    }
+    // Whether the tokens `from..=to` are the whole of one of `b`'s values.
+    let is_value = |b: &Branches, from: usize, to: usize| {
+        let (Some(before), Some(after)) = (from.checked_sub(1).map(|k| &expr[k]), expr.get(to + 1)) else { return false };
+        if b.other {
+            false
+        } else if b.case {
+            (before.is_word("THEN") || before.is_word("ELSE")) && ["WHEN", "ELSE", "END"].iter().any(|w| after.is_word(w))
+        } else {
+            !(b.chooses && b.commas == 0) && (before.is_op("(") || before.is_op(",")) && (after.is_op(",") || after.is_op(")"))
+        }
+    };
+    let mut zeros: Vec<usize> = Vec::new();
+    let mut open: Vec<Branches> = Vec::new();
+    let mut i = 0;
+    while i < expr.len() {
+        let t = &expr[i];
+        let case = t.is_word("CASE");
+        if case || t.is_op("(") {
+            // A subquery's own list is rewritten by itself.
+            if !case && (kw(&expr, i + 1, "SELECT") || kw(&expr, i + 1, "WITH")) {
+                match matching_paren(&expr, i) {
+                    Some(close) => i = close + 1,
+                    None => return expr,
+                }
+                continue;
+            }
+            let called = if case { None } else { i.checked_sub(1).and_then(|k| expr[k].upper()) };
+            let called = called.as_deref().unwrap_or_default();
+            let isnull = called == "ISNULL";
+            let chooses = matches!(called, "IIF" | "CHOOSE");
+            let skip = matches!(called, "CAST" | "CONVERT" | "TRY_CAST" | "TRY_CONVERT")
+                || open.last().is_some_and(|b| b.skip || b.when || (b.chooses && b.commas == 0));
+            open.push(Branches {
+                from: if called.is_empty() { i } else { i - 1 },
+                case,
+                isnull,
+                chooses,
+                other: !(case || isnull || chooses || called == "COALESCE"),
+                skip,
+                when: false,
+                commas: 0,
+                blanks: Vec::new(),
+                number: false,
+            });
+        } else if t.is_op(")") || (t.is_word("END") && open.last().is_some_and(|b| b.case)) {
+            let Some(done) = open.pop() else { return expr };
+            if done.number && !done.skip && !beside_a_string(&expr, done.from, i, cx) {
+                zeros.extend(done.blanks);
+            }
+            if done.number && open.last().is_some_and(|b| is_value(b, done.from, i)) {
+                open.last_mut().expect("just seen").number = true;
+            }
+        } else if let Some(b) = open.last_mut() {
+            if t.is_op(",") {
+                b.commas += 1;
+            } else if b.case && (t.is_word("WHEN") || t.is_word("THEN")) {
+                b.when = t.is_word("WHEN");
+            } else if is_value(b, i, i) {
+                if parameter(t) {
+                    b.number = true;
+                } else if blank(t) && !(b.isnull && b.commas == 0) {
+                    b.blanks.push(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    for k in zeros {
+        expr[k].tok = Tok::Num("0".into());
+    }
+    expr
+}
+
+/// Whether `+` joins the operand `tokens[from..=to]` to a string: SQL Server
+/// refuses the pair, and here it is a concatenation.
+fn beside_a_string(tokens: &[Token], from: usize, to: usize, cx: &Cx) -> bool {
+    let before = from >= 2
+        && tokens[from - 1].is_op("+")
+        && operand_start(tokens, from - 2).is_some_and(|start| stringish(tokens, start, from - 2, cx));
+    before
+        || tokens.get(to + 1).is_some_and(|t| t.is_op("+"))
+            && operand_end(tokens, to + 2).is_some_and(|end| stringish(tokens, to + 2, end, cx))
 }
 
 /// The whole-number type the parameter or variable `name` is declared.
@@ -11086,7 +11202,7 @@ mod tests {
         }
         fn declared_type(&self, name: &str) -> Option<std::sync::Arc<[Token]>> {
             let ty = match name {
-                "p0" => "int",
+                "p0" | "whole" => "int",
                 "p2" => "tinyint",
                 "p1" | "digits" => "nvarchar(20)",
                 "n" => "decimal(9, 2)",
@@ -11099,14 +11215,14 @@ mod tests {
         fn param_text(&self, name: &str) -> Option<Option<String>> {
             match name {
                 "digits" => Some(Some("007".into())),
-                "none" => Some(None),
+                "none" | "whole" => Some(None),
                 "finer" => Some(Some("2024-01-01 10:00:00.1234567".into())),
                 _ => None,
             }
         }
         fn param(&self, name: &str) -> Option<ParamSlot> {
             match name {
-                "p0" => Some(ParamSlot {
+                "p0" | "whole" => Some(ParamSlot {
                     index: 0,
                     string: false,
                     ansi: false,
@@ -11170,6 +11286,36 @@ mod tests {
         assert_eq!(spaces(&tr(&e, "SELECT @p2 + 1")), "SELECT$1+1");
         assert_eq!(spaces(&tr(&e, "SELECT @p0")), "SELECT$1");
         assert!(tr(&e, "SELECT a FROM t WHERE a = @p2").ends_with("= $1"));
+    }
+
+    /// A blank string that stands for a whole-number parameter is SQL
+    /// Server's 0. Not one of a condition, a cast or a WHERE, where the
+    /// parameter's NULL has no type, nor one beside a string.
+    #[test]
+    fn a_blank_for_a_whole_number_is_zero() {
+        let e = env();
+        let spaces = |s: &str| s.replace(' ', "").to_ascii_lowercase();
+        for (sql, blanks) in [
+            ("SELECT ISNULL(@whole, '')", 0),
+            ("SELECT ISNULL(@whole, N' ') + 1", 0),
+            ("SELECT COALESCE('', @whole, '')", 0),
+            ("SELECT CASE WHEN a = '' THEN @whole ELSE '' END FROM t", 1),
+            ("SELECT IIF(a = '', @whole, '') FROM t", 1),
+            ("SELECT ISNULL(ISNULL(@whole, @whole), '')", 0),
+            ("SELECT (SELECT ISNULL(@whole, ''))", 0),
+            ("SELECT ISNULL('', @whole)", 1),
+            ("SELECT ISNULL(@s, ''), @whole", 1),
+            ("SELECT CASE WHEN ISNULL(@whole, '') = '' THEN 1 ELSE 2 END", 2),
+            ("SELECT CAST(ISNULL(@whole, '') AS varchar(9))", 1),
+            ("SELECT 'x' + ISNULL(@whole, '')", 1),
+            ("SELECT ISNULL(@whole, '') + 'x'", 1),
+            ("SELECT a FROM t WHERE ISNULL(@whole, '') = ''", 2),
+        ] {
+            let out = tr(&e, sql);
+            let left = out.matches("''").count() + out.matches("' '").count();
+            assert_eq!(left, blanks, "{sql}: {out}");
+        }
+        assert_eq!(spaces(&tr(&e, "SELECT ISNULL(@whole, '')")), "selectcoalesce($1,0)");
     }
 
     /// A parameter that is a column of the table a query makes has its

@@ -6216,6 +6216,26 @@ async fn tiberius_a_whole_number_parameter_keeps_its_type() {
     // Beside a bigint column, compared or added, a bigint.
     let r = c.query("SELECT B + @P1 FROM Wp WHERE B > @P1 ORDER BY B", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
     assert_eq!(r.iter().map(|r| r.get::<i64, _>(0)).collect::<Vec<_>>(), [Some(3_000_000_005)]);
+    // Beside a variable of a wider type, whose small value is written bare.
+    for (sql, by, want) in [
+        ("DECLARE @big bigint = 100000; SELECT @big * @P1", 50000i32, 5_000_000_000i64),
+        ("DECLARE @big bigint = 1; SELECT @big + @P1", 5, 6),
+        ("DECLARE @big bigint = 1; SELECT ISNULL(@P1, 0) + @big", 5, 6),
+    ] {
+        let r = c.query(sql, &[&by]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r[0].try_get::<i64, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}")), Some(want), "{sql}");
+    }
+    let r = c.query("DECLARE @i int = 1; SELECT @i + @P1", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r[0].get::<i32, _>(0), Some(6));
+    // A blank string beside it is 0, whether it is chosen or not.
+    for sql in ["SELECT ISNULL(@P1, '')", "SELECT COALESCE(@P1, '')", "SELECT CASE WHEN Id = 1 THEN @P1 ELSE '' END FROM Wp ORDER BY Id"] {
+        for v in [Some(5i32), None] {
+            let r = c.query(sql, &[&v]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let got: Vec<Option<i32>> = r.iter().map(|r| r.try_get::<i32, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}"))).collect();
+            let want = if r.len() == 1 { vec![v.or(Some(0))] } else { vec![v, Some(0)] };
+            assert_eq!(got, want, "{sql} {v:?}");
+        }
+    }
     // sp_executesql's own declarations.
     let r = batch(&mut c, "EXEC sp_executesql N'SELECT @a + 1', N'@a INTEGER', @a = 4").await.unwrap();
     assert_eq!(int(&r[0]), [5]);

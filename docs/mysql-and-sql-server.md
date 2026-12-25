@@ -560,7 +560,10 @@ a filtered index that is not unique is built over every row.
   its declared type in what a query answers: `@p + 1` over an `int` is an
   `int`, and past it error 8115 as in SQL Server (`@p * 100000`; declare it
   `bigint`, or cast it). A value its declared type does not hold is a
-  `bigint`.
+  `bigint`, and so is each such parameter of a statement that also reads a
+  variable declared `bigint`, `decimal`, `money`, `float` or `real` (or
+  `SCOPE_IDENTITY()`, `@@IDENTITY`, `ROWCOUNT_BIG()`). A blank string that
+  stands for one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`
