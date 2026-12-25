@@ -500,6 +500,12 @@ async fn a_field_of_a_row_of_a_set_operation() {
         &[
             ("SELECT (q.r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')) q ORDER BY 1", &["1", "2"]),
             ("SELECT (r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT NULL) q ORDER BY 1", &["1", "NULL"]),
+            ("SELECT (q.u).i FROM (SELECT u FROM (SELECT 1 AS i, 2 AS j UNION ALL SELECT 3, 4) u) q ORDER BY 1", &["1", "3"]),
+            ("SELECT (q.u).* FROM (SELECT u FROM (SELECT 1 AS i, 2 AS j UNION ALL SELECT 3, 4) u) q ORDER BY 1", &["1,2", "3,4"]),
+            (
+                "WITH RECURSIVE r AS (SELECT 1 AS i, 5 AS j UNION ALL SELECT i + 1, j FROM r WHERE i < 3) SELECT (q.r).i FROM (SELECT r FROM r) q ORDER BY 1",
+                &["1", "2", "3"],
+            ),
             ("SELECT (q.u).v FROM (SELECT la AS u FROM la UNION ALL SELECT la FROM la) q ORDER BY 1", &["10", "10", "20", "20"]),
             (
                 "WITH RECURSIVE q(r, n) AS (SELECT ROW(1, 'a'::text), 1 UNION ALL SELECT ROW(n + 1, 'b'::text), n + 1 FROM q WHERE n < 3) \
