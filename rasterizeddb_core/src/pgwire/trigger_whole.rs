@@ -1090,6 +1090,10 @@ pub(in crate::pgwire) async fn run_with_clause<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Before the block is opened: its BEGIN is a statement too, and would take
+    // the calls that wait for the rows of these parts as its own.
+    let goes = std::mem::take(&mut state.parts_go);
+    let later = std::mem::take(&mut state.parts_later);
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
@@ -1101,8 +1105,6 @@ where
     if let Some(capture) = state.write_capture.as_mut() {
         *capture = learned_write::Capture::Spoiled;
     }
-    let goes = std::mem::take(&mut state.parts_go);
-    let later = std::mem::take(&mut state.parts_later);
     let mut shapes = shapes_of(defs, rest);
     if let Err(e) = with_partitions(database, state.current_tx(), &mut shapes).await {
         return answer(database, state, stream, own_block, &[], Err(failure(e))).await;

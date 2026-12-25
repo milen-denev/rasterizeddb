@@ -2039,3 +2039,40 @@ async fn a_function_run_for_each_row_stands_beside_other_values() {
         ok(&db, &mut s, "DELETE FROM t").await;
     }
 }
+
+/// A part of a `WITH` whose function reads the table it writes, outside a
+/// block as in one: the `BEGIN` of the statement's own block took the calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_that_calls_a_reader_outside_a_block() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE other (id INT, n INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE other_1 PARTITION OF other FOR VALUES FROM (0) TO (10)",
+        "CREATE FUNCTION cp() RETURNS bigint LANGUAGE plpgsql AS 'DECLARE x bigint; BEGIN SELECT count(*) INTO x FROM t; RETURN x; END'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer, rows) in [
+        ("WITH a AS (UPDATE t SET v = cp() RETURNING id, v) SELECT count(*), sum(v) FROM a", &["2,4"][..], &["1,2", "2,2"][..]),
+        ("WITH a AS (UPDATE t SET v = cp() + 5 WHERE id = 1) SELECT 1", &["1"], &["1,7", "2,20"]),
+        ("WITH a AS (INSERT INTO t VALUES (3, cp()), (4, cp()) RETURNING id, v) SELECT * FROM a", &["3,2", "4,3"], &["1,10", "2,20", "3,2", "4,3"]),
+        ("WITH a AS (INSERT INTO t VALUES (5, cp()) RETURNING id) SELECT id FROM a", &["5"], &["1,10", "2,20", "5,2"]),
+        ("WITH a AS (SELECT 1 AS k) UPDATE t SET v = cp() WHERE id IN (SELECT k FROM a) RETURNING id, v", &["1,2"], &["1,2", "2,20"]),
+        ("WITH a AS (DELETE FROM t WHERE id = 2 RETURNING id) INSERT INTO t SELECT id + 5, cp() FROM a RETURNING id", &["7"], &["1,10", "7,1"]),
+    ] {
+        for block in [false, true] {
+            ok(&db, &mut s, "DELETE FROM t").await;
+            ok(&db, &mut s, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+            if block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            assert_eq!(cells(&db, &mut s, sql).await, answer, "{sql}, in a block: {block}");
+            if block {
+                ok(&db, &mut s, "COMMIT").await;
+            }
+            assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, rows, "{sql}, in a block: {block}");
+        }
+    }
+}
