@@ -4350,8 +4350,8 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
 /// Refuses a write that names a table of another database (`db.dbo.t`,
 /// `db..t`) or server, as what it writes or what it reads: names are cut to
 /// their last part ([`table_name_at`]), and this database's table of that
-/// name was written. `DROP TABLE` and `ALTER TABLE` too. The front end's own
-/// statements have no text (`sql`): a MERGE's rows to insert are a SELECT.
+/// name was written. `DROP TABLE` and `ALTER TABLE` too. A MERGE's steps have
+/// no text (`sql`), and its SELECTs begin at 0; a cursor's, after DECLARE.
 fn refuse_other_database(sql: &str, tokens: &[Token], env: &dyn Env) -> Result<(), TsqlError> {
     let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
     // No name of three parts.
@@ -4364,7 +4364,8 @@ fn refuse_other_database(sql: &str, tokens: &[Token], env: &dyn Env) -> Result<(
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" => true,
         "SELECT" | "WITH" => {
             let main = find_top(tokens, 0, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]);
-            sql.is_empty() || !main.is_some_and(|m| tokens[m].is_word("SELECT")) || find_top(tokens, 0, &["INTO"]).is_some()
+            let step = sql.is_empty() && tokens[0].span.0 == 0;
+            step || main.is_some_and(|m| !tokens[m].is_word("SELECT")) || find_top(tokens, 0, &["INTO"]).is_some()
         }
         "DROP" | "ALTER" => kw(tokens, 1, "TABLE") || kw(tokens, 1, "VIEW"),
         _ => false,
@@ -4414,7 +4415,7 @@ fn refuse_other_database(sql: &str, tokens: &[Token], env: &dyn Env) -> Result<(
                 k = count.then(|| matching_paren(tokens, k)).flatten().unwrap_or(k) + 1;
                 continue;
             }
-            Some("IF" | "EXISTS") if next.is_some() => continue,
+            Some("IF" | "EXISTS" | "PERCENT") if next.is_some() => continue,
             // Not `IS DISTINCT FROM`. `DELETE FROM t` writes it.
             Some("FROM") if levels[last].0 && !(k > 1 && tokens[k - 2].is_word("DISTINCT")) => {
                 next = Some(next == Some(true));
@@ -10086,6 +10087,7 @@ mod tests {
         for (sql, number) in [
             ("UPDATE other.dbo.d SET v = 9", 208),
             ("UPDATE TOP (1) other..d SET v = 9", 208),
+            ("DELETE TOP (1) PERCENT FROM other..d", 208),
             ("UPDATE x SET v = 9 FROM n, other.dbo.d AS x WHERE x.id = n.i", 208),
             ("UPDATE d SET v = 9 FROM d JOIN other.dbo.n ON d.id = n.i", 208),
             ("UPDATE d SET v = (SELECT MAX(i) FROM other.dbo.n)", 208),
@@ -10109,6 +10111,9 @@ mod tests {
         let rows = "SELECT s.i FROM n AS s WHERE NOT EXISTS (SELECT 1 FROM other.dbo.d AS t WHERE (t.id = s.i))";
         assert_eq!(refused("", rows), Some(208));
         assert_eq!(refused(rows, rows), None);
+        // A cursor's SELECT is a read.
+        let cursor = lex(&format!("DECLARE c CURSOR FOR {rows}")).unwrap();
+        assert!(refuse_other_database("", &cursor[4..], &e).is_ok());
     }
 
     #[test]
