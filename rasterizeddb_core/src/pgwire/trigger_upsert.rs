@@ -24,6 +24,9 @@ pub(super) struct DoUpdate<'a> {
     /// predicate.
     arbiters: Vec<(Vec<String>, Option<String>)>,
     condition: Option<String>,
+    /// What was taken out of both until the row's turn ([`LaterCalls`]).
+    then: Vec<(String, String)>,
+    asked_then: Vec<String>,
     /// The `SET` list and the condition as written, for the columns they
     /// name.
     text: String,
@@ -95,7 +98,7 @@ pub(super) fn read<'a>(
                 update.constraint.as_deref(),
                 update.predicate.as_deref(),
             );
-            Some(DoUpdate { list, arbiters, condition: update.where_clause, text })
+            Some(DoUpdate { list, arbiters, condition: update.where_clause, then: Vec::new(), asked_then: Vec::new(), text })
         }
     };
     Ok(Some((insert, Upsert { clause, update })))
@@ -236,6 +239,79 @@ async fn generated_value(
 }
 
 impl DoUpdate<'_> {
+    /// Has what was taken out of the clause worked out for each row it is of.
+    pub(super) fn wait_for(&mut self, later: &LaterCalls) {
+        for (_, value) in &later.conflict_set {
+            self.text.push_str(&format!(" {value}"));
+        }
+        for term in &later.conflict_condition {
+            self.text.push_str(&format!(" {term}"));
+        }
+        self.then.clone_from(&later.conflict_set);
+        self.asked_then.clone_from(&later.conflict_condition);
+    }
+
+    /// `text`, part of the clause, over the row `proposed`.
+    fn over(&self, text: &str, fields: &[SchemaField], proposed: &Values) -> Result<String, Failure> {
+        let of = |column: &str| {
+            let (c, value) = proposed.iter().find(|(c, _)| same_column(c, column))?;
+            field(fields, c).map(|f| stored(f, value))
+        };
+        let row: usize = proposed.iter().map(|(_, v)| v.as_ref().map_or(0, String::len)).sum();
+        with_excluded(text, &of, crate::core::stack_limit::most_text(self.text.len() + row), &mut 0)
+    }
+
+    /// Whether the row `old` meets the clause's `WHERE`, some of which waits
+    /// for it: asked once it meets the rest.
+    #[allow(clippy::too_many_arguments)]
+    async fn meets(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        from: &str,
+        schema: &TableSchema,
+        fields: &[SchemaField],
+        with: &str,
+        known_as: &str,
+        proposed: &Values,
+        old: &Values,
+        began: Option<crate::core::mvcc::Visibility>,
+    ) -> io::Result<Result<bool, Failure>> {
+        if let Some(condition) = &self.condition {
+            let condition = match self.over(condition, fields, proposed) {
+                Ok(condition) => condition,
+                Err(e) => return Ok(Err(e)),
+            };
+            let sql = format!("{with}SELECT 1 FROM {from} WHERE ({}) AND ({condition})", key_match(schema, fields, old));
+            let read = match began {
+                Some(began) => {
+                    let read = Box::pin(query_resolved(database, state, &sql));
+                    crate::core::rql::statement_snapshot::under(Some(began), read).await?
+                }
+                None => read_fresh(database, state, &sql).await?,
+            };
+            match read {
+                Ok(rows) if rows.rows.is_empty() => return Ok(Ok(false)),
+                Ok(_) => {}
+                Err(e) => return Ok(Err(failure(e))),
+            }
+        }
+        for term in &self.asked_then {
+            let term = match self.over(term, fields, proposed) {
+                Ok(term) => term,
+                Err(e) => return Ok(Err(e)),
+            };
+            let own = later_calls::Own::new(database, state, with, "", &term, true).await;
+            let mut given = Vec::new();
+            match own.value(database, state, with, known_as, old, fields, (&[][..], &[][..]), None, &mut given).await? {
+                Ok((_, met)) if met.as_deref() == Some("t") => {}
+                Ok(_) => return Ok(Ok(false)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(true))
+    }
+
     /// The row proposed for insertion with its generated columns, which the
     /// row not stored has no value of, computed where the clause reads one.
     pub(super) async fn proposed(
@@ -318,7 +394,7 @@ impl DoUpdate<'_> {
 
     /// What the `SET` list makes of the row `old`; `None` when the clause's
     /// `WHERE` is not true of it. `from` is the table as the statement knows
-    /// it, `with` the clause its queries read, and `began` the snapshot they
+    /// it, by the name `known_as`, `with` the clause its queries read, and `began` the snapshot they
     /// read under; `from` is then the row itself, as the table's is another
     /// there.
     #[allow(clippy::too_many_arguments)]
@@ -330,16 +406,26 @@ impl DoUpdate<'_> {
         schema: &TableSchema,
         fields: &[SchemaField],
         with: &str,
+        known_as: &str,
         proposed: &Values,
         old: &Values,
         began: Option<crate::core::mvcc::Visibility>,
     ) -> io::Result<Result<Option<Values>, Failure>> {
+        let asked = !self.asked_then.is_empty();
+        if asked {
+            let met = self.meets(database, state, from, schema, fields, with, known_as, proposed, old, began.clone());
+            match Box::pin(met).await? {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(None)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
         let sql = {
             let of = |column: &str| {
                 let (c, value) = proposed.iter().find(|(c, _)| same_column(c, column))?;
                 field(fields, c).map(|f| stored(f, value))
             };
-            let condition = self.condition.as_ref().map_or_else(|| "1 = 1".to_string(), |c| format!("({c})"));
+            let condition = self.condition.as_ref().filter(|_| !asked).map_or_else(|| "1 = 1".to_string(), |c| format!("({c})"));
             let row: usize = proposed.iter().map(|(_, v)| v.as_ref().map_or(0, String::len)).sum();
             let most = crate::core::stack_limit::most_text(self.text.len() + row);
             let mut written = 0usize;
@@ -384,6 +470,27 @@ impl DoUpdate<'_> {
                 Err(e) => return Ok(Err(e)),
             };
             if let Some(cell) = new.iter_mut().find(|(c, _)| c == column) {
+                cell.1 = value;
+            }
+        }
+        let mut given = Vec::new();
+        for (column, value) in &self.then {
+            let Some(f) = field(fields, column) else { continue };
+            let value = match self.over(value, fields, proposed) {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
+            let own = later_calls::Own::new(database, state, with, column, &value, true).await;
+            let made = Box::pin(own.value(database, state, with, known_as, old, fields, (&[][..], &[][..]), None, &mut given));
+            let (oid, value) = match made.await? {
+                Ok(made) => made,
+                Err(e) => return Ok(Err(e)),
+            };
+            let value = match as_assigned(database, state, f, oid, value).await? {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
+            if let Some(cell) = new.iter_mut().find(|(c, _)| *c == f.name) {
                 cell.1 = value;
             }
         }

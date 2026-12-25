@@ -29,6 +29,10 @@ pub(in crate::pgwire) struct LaterCalls {
     pub(in crate::pgwire) condition: Vec<String>,
     /// How often a function in `condition` is run shows.
     pub(in crate::pgwire) condition_acts: bool,
+    /// What an `ON CONFLICT … DO UPDATE` sets, and what of its condition is
+    /// asked once the row there meets the rest.
+    pub(in crate::pgwire) conflict_set: Vec<(String, String)>,
+    pub(in crate::pgwire) conflict_condition: Vec<String>,
 }
 
 /// [`LaterCalls`] of the parts of a `WITH`, by the names of their definitions
@@ -339,7 +343,40 @@ fn asks_a_window(item: &str) -> bool {
     without_queries(item).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word.eq_ignore_ascii_case("OVER"))
 }
 
+/// `text` with another in each of the places `taken`, which are in order.
+fn with_taken(text: &str, taken: &[(std::ops::Range<usize>, String)]) -> String {
+    let (mut out, mut copied) = (String::with_capacity(text.len()), 0usize);
+    for (range, stands) in taken {
+        out.push_str(&text[copied..range.start]);
+        out.push_str(stands);
+        copied = range.end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 impl LaterCalls {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+            && self.returning.is_none()
+            && self.values.is_empty()
+            && self.condition.is_empty()
+            && self.conflict_set.is_empty()
+            && self.conflict_condition.is_empty()
+    }
+
+    /// What is left of it for the statements of a partitioned table's
+    /// `INSERT`, whose values are in them again.
+    pub(in crate::pgwire) fn but_values(self) -> Option<LaterCalls> {
+        let left = LaterCalls { values: Vec::new(), ..self };
+        (!left.is_empty()).then_some(left)
+    }
+
+    /// Whether what an `INSERT` does to a row that is there waits for it.
+    pub(in crate::pgwire) fn of_conflicts(&self) -> bool {
+        !self.conflict_set.is_empty() || !self.conflict_condition.is_empty()
+    }
+
     /// The write `stmt` without the calls that wait for a row's turn, and
     /// those; `None` for one that has none. Not what is written through a
     /// view, which is another statement by the time its rows are.
@@ -455,6 +492,16 @@ impl LaterCalls {
         let mut later = LaterCalls::default();
         let mut made = head.trim_end().to_string();
         let joins = policies::write_target(head).is_some_and(|target| target.joined.is_some());
+        // The columns a value of which is written without its type, and so
+        // may be taken for another.
+        let untyped: Vec<String> = database.schema_view(&table).map_or_else(Vec::new, |view| {
+            let of = view.schema().fields.iter().filter(|f| !f.is_deleted && read_cast_of(f).is_none());
+            of.map(|f| f.name.clone()).collect()
+        });
+        let typed = |text: &str| {
+            untyped.is_empty()
+                || !crate::core::rql::generated::words_of(text).iter().any(|(word, _)| untyped.iter().any(|c| c.eq_ignore_ascii_case(word)))
+        };
         if is("INSERT") {
             // (What only acts is run for each row by `run_by_item`; and what a
             // role may read of the row's source is not asked here.)
@@ -466,6 +513,50 @@ impl LaterCalls {
             if parent && lists_of_insert(head).is_none() && (asks(&made) || !functions::called_routines(database, &made).is_empty()) {
                 made = head.trim_end().to_string();
                 later.values.clear();
+            }
+            // What its `DO UPDATE` sets, and asks, of the row there.
+            if let Some(at) = find_keyword(&made, "CONFLICT", 0)
+                && !functions::called_routines(database, &made[at..]).is_empty()
+                && let (_, _, Some(update), _) = crate::core::rql::lexer_s1::split_on_conflict(&made)
+                && let Some(mut at) = made[at..].find(&update.assignments).map(|set| at + set)
+            {
+                let labels = [known_as(head, &table).to_ascii_lowercase(), "excluded".to_string()];
+                let waits = |turn: Turn, text: &str| {
+                    turn != Turn::Start && typed(text) && !names_of(text, &labels).1 && !(turn == Turn::Acts && may_skip_a_call(text))
+                };
+                let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                let assignments = lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", update.assignments)).unwrap_or_default();
+                let by_row = assignments.iter().any(|(column, _)| column.starts_with('('));
+                for (column, value) in assignments.into_iter().filter(|_| !by_row) {
+                    let Some(found) = made[at..].find(&value).map(|n| at + n) else { break };
+                    at = found + value.len();
+                    if !keys.iter().any(|key| key.eq_ignore_ascii_case(&column))
+                        && waits(turn_of(database, state, &value, &table).await, &value)
+                        && let Some(own) = without_its_name(&value)
+                    {
+                        taken.push((found..at, "NULL".to_string()));
+                        later.conflict_set.push((column, own));
+                    }
+                }
+                if let Some(condition) = &update.where_clause
+                    && !condition.contains("--")
+                    && !condition.contains("/*")
+                    && let Some(found) = made[at..].find(condition.as_str()).map(|n| at + n)
+                {
+                    let mut stay: Vec<String> = Vec::new();
+                    for term in terms_of(condition) {
+                        let turn = turn_of(database, state, &term, &table).await;
+                        match without_its_name(&term).filter(|_| waits(turn, &term)) {
+                            Some(own) => later.conflict_condition.push(own),
+                            None => stay.push(term),
+                        }
+                    }
+                    if !later.conflict_condition.is_empty() {
+                        let stays = if stay.is_empty() { "TRUE".to_string() } else { stay.join(" AND ") };
+                        taken.push((found..found + condition.len(), stays));
+                    }
+                }
+                made = with_taken(&made, &taken);
             }
         } else {
             let Some(target) = policies::write_target(head) else { return Ok(None) };
@@ -486,16 +577,6 @@ impl LaterCalls {
                 }
                 labels.extend(others);
             }
-            // The columns a value of which is written without its type, and so
-            // may be taken for another.
-            let untyped: Vec<String> = database.schema_view(&table).map_or_else(Vec::new, |view| {
-                let of = view.schema().fields.iter().filter(|f| !f.is_deleted && read_cast_of(f).is_none());
-                of.map(|f| f.name.clone()).collect()
-            });
-            let typed = |text: &str| {
-                untyped.is_empty()
-                    || !crate::core::rql::generated::words_of(text).iter().any(|(word, _)| untyped.iter().any(|c| c.eq_ignore_ascii_case(word)))
-            };
             // What stands in `head` for what is taken out of it.
             let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
             let mut moves = false;
@@ -577,16 +658,7 @@ impl LaterCalls {
                     taken.push((where_at..head.len(), format!("WHERE {stays}")));
                 }
             }
-            if !taken.is_empty() {
-                let (mut out, mut copied) = (String::new(), 0usize);
-                for (range, text) in &taken {
-                    out.push_str(&head[copied..range.start]);
-                    out.push_str(text);
-                    copied = range.end;
-                }
-                out.push_str(&head[copied..]);
-                made = out.trim_end().to_string();
-            }
+            made = with_taken(head, &taken).trim_end().to_string();
         }
         if !list.is_empty() {
             // (A partition may have its columns in another order, and is not
@@ -599,7 +671,7 @@ impl LaterCalls {
             made.push_str(if waits { "*" } else { list.trim() });
             later.returning = own.filter(|_| waits);
         }
-        if later.set.is_empty() && later.returning.is_none() && later.values.is_empty() && later.condition.is_empty() {
+        if later.is_empty() {
             return Ok(None);
         }
         // Its partitions go by its name, which what was taken out reads.

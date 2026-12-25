@@ -4307,8 +4307,11 @@ async fn fire_write(
         Event::Insert => {
             let source = match trigger_upsert::read(head, table, schema, fields) {
                 Ok(None) => std::borrow::Cow::Borrowed(head),
-                Ok(Some((source, read))) => {
-                    if let Some(update) = &read.update {
+                Ok(Some((source, mut read))) => {
+                    if let Some(update) = &mut read.update {
+                        if let Some(later) = fired.later() {
+                            update.wait_for(later);
+                        }
                         lockable = key_columns(schema).is_some();
                         by_word = update.list.by_word.clone();
                     }
@@ -5138,7 +5141,7 @@ async fn fire_write(
             } else {
                 format!("{quoted} AS {}", quote_ident(&known_as))
             };
-            match Box::pin(update.updated(database, state, &from, schema, fields, with, &proposed, &old, began.clone())).await? {
+            match Box::pin(update.updated(database, state, &from, schema, fields, with, &known_as, &proposed, &old, began.clone())).await? {
                 Ok(Some(new)) => work.push_front(RowWrite {
                     event: Event::Update,
                     old: Some(old),
