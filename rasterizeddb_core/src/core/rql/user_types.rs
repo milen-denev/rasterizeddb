@@ -923,7 +923,7 @@ pub(super) struct Relations {
 impl Relations {
     /// The name the table `name` is kept under.
     pub(super) fn kept<'a>(&'a self, name: &'a str) -> &'a str {
-        self.temporary.iter().find(|(own, _)| own == name).map_or(name, |(_, real)| real)
+        self.temporary.iter().find(|(own, _)| own == name).map_or(name, |(_, real)| real.as_str())
     }
 
     fn types(&self) -> Vec<String> {
