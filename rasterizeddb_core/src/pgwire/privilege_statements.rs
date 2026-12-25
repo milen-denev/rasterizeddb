@@ -2705,6 +2705,42 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
     (!relation_exists(database, &name, tx).await).then_some(name)
 }
 
+/// Whether [`ungranted_by`] has anything to look for.
+pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    starts_with_keyword(after_leading_comments(stmt).trim_start(), "ALTER")
+        && database.has_table(privileges::ACL_TABLE)
+        && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
+}
+
+/// The table and the column grants on it that go when `stmt`, an `ALTER
+/// TABLE`, has run: those on a column it drops, and those on one the table
+/// has not, which a column it adds or renames may be called.
+pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(String, Vec<String>)> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    // (What does not parse is the engine's to refuse.)
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let table = actions.first()?.table_name.clone();
+    if state.temp_tables.iter().any(|t| t.name == table) {
+        return None;
+    }
+    let dropped: Vec<String> = actions
+        .into_iter()
+        .filter_map(|a| match a.action {
+            AlterAction::DropColumn { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    match privileges::grants_without_column(database, &table, &dropped, state.current_tx()).await {
+        Ok(grants) => (!grants.is_empty()).then_some((table, grants)),
+        Err(e) => {
+            log::error!("the grants on the columns of {table} could not be read: {e}");
+            None
+        }
+    }
+}
+
 /// After a `CREATE` made `name`: its creator owns it, and the creator's
 /// default privileges are granted on it.
 pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState, name: &str) {

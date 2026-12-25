@@ -5949,7 +5949,8 @@ fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<
 /// in a database with row-level security policies, whose text names columns.
 fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
-    if !database.has_table(crate::core::rql::policies::POLICY_TABLE)
+    if !(database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        || database.has_table(crate::core::rql::privileges::ACL_TABLE))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
         return None;
@@ -12375,6 +12376,10 @@ where
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let ungranted = match privilege_statements::may_ungrant(database, stmt) {
+        true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
+        false => None,
+    };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
@@ -12414,13 +12419,24 @@ where
         let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
-        // The policies that name a renamed column follow it. A temporary
-        // table has none, and hides the table of its name.
+        // (Before the grants on a renamed column take its new name.)
+        if let Some((table, grants)) = &ungranted
+            && let Err(e) = Box::pin(crate::core::rql::privileges::forget_grants(database, table, grants, state.current_tx())).await
+        {
+            log::error!("the grants on the columns of {table} that are gone were not removed: {e}");
+        }
+        // The policies that name a renamed column follow it, and the grants
+        // on it. A temporary table has none, and hides the table of its name.
         if let Some((table, from, to)) = renamed_column(database, stmt)
             && !state.temp_tables.iter().any(|t| t.name == table)
-            && let Err((_, e)) = crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), true).await
         {
-            log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
+            let tx = state.current_tx();
+            if let Err((_, e)) = Box::pin(crate::core::rql::policies::rename_column(database, &table, &from, &to, tx, true)).await {
+                log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
+            }
+            if let Err(e) = Box::pin(crate::core::rql::privileges::rename_column(database, &table, &from, &to, tx)).await {
+                log::error!("the grants on column {from} of {table}, now {to}, were not moved: {e}");
+            }
         }
     }
     ran

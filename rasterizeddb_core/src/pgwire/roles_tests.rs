@@ -1354,3 +1354,30 @@ async fn a_sequence_is_read_by_who_was_granted_it() {
         assert_eq!(first_cell(&db, &mut s, &read).await.as_deref(), Some(value));
     }
 }
+
+/// A column's grants go with it: one added under its name has none. Those on
+/// the other columns stay, a renamed column keeps its own, and all stay when
+/// nothing was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_go_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT, b INT, c INT)").await;
+    ok(&db, &mut s, "GRANT SELECT (a, b, c) ON gt TO dr").await;
+    refused(&db, &mut s, "ALTER TABLE gt DROP COLUMN nosuch").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    act_as(&mut s, Some("dr"));
+    ok(&db, &mut s, "SELECT a, b, c FROM gt").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ALTER TABLE gt ADD COLUMN b INT").await;
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN c, ADD COLUMN d INT").await;
+    ok(&db, &mut s, "ALTER TABLE gt RENAME COLUMN a TO c").await;
+    act_as(&mut s, Some("dr"));
+    ok(&db, &mut s, "SELECT c FROM gt").await;
+    refused(&db, &mut s, "SELECT b FROM gt").await;
+    refused(&db, &mut s, "SELECT d FROM gt").await;
+}

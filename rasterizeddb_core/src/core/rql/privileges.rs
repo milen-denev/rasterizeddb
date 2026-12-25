@@ -1331,6 +1331,55 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
     Ok(())
 }
 
+/// The grants on columns of `relation` that are one of `dropped` or that it
+/// has not: each by its privilege.
+pub async fn grants_without_column(
+    database: &Arc<Database>,
+    relation: &str,
+    dropped: &[String],
+    tx: Option<TxId>,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for row in load(database, tx).await?.into_iter().filter(|r| r.relation == relation) {
+        let Some((_, column)) = row.privilege.split_once(':') else { continue };
+        let Some(view) = database.schema_view(relation) else { continue };
+        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
+        if !has || dropped.iter().any(|d| d == column) {
+            out.push(row.privilege);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Deletes the `grants` on `relation`, as [`grants_without_column`] found
+/// them.
+pub async fn forget_grants(database: &Arc<Database>, relation: &str, grants: &[String], tx: Option<TxId>) -> Result<(), String> {
+    for privilege in grants {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    Ok(())
+}
+
+/// The grants on column `from` of `relation`, once that is called `to`.
+pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
+    for row in &rows {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    for mut row in rows {
+        if let Some((privilege, _)) = row.privilege.split_once(':') {
+            row.privilege = column_key(privilege, to);
+        }
+        put(database, &row, tx).await?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Owners for a database from before them
 // ---------------------------------------------------------------------------
