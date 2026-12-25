@@ -523,6 +523,10 @@ where
                                 set_companion(database, table, "public", marker, false, &me, tx).await?;
                                 continue;
                             }
+                            // Given back to the owner: the marker goes.
+                            if label == "table" && privileges::owner_of(&rows, table) == Some(grantee.as_str()) {
+                                set_companion(database, table, "public", &privileges::given_up(p), false, &me, tx).await?;
+                            }
                             let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: me.clone(), grantable };
                             privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                         }
@@ -581,6 +585,16 @@ where
                                 if !grant_option_only {
                                     let marker = if p == "CONNECT" { privileges::NOCONNECT } else { privileges::NOTEMP };
                                     set_companion(database, table, "public", marker, true, &me, tx).await?;
+                                }
+                                continue;
+                            }
+                            // The owner's needs no row: a marker takes it
+                            // away. It may still grant it, so what it granted
+                            // to others stays.
+                            if label == "table" && privileges::owner_of(&rows, table) == Some(grantee.as_str()) {
+                                if !grant_option_only {
+                                    set_companion(database, table, grantee, p, false, &me, tx).await?;
+                                    set_companion(database, table, "public", &privileges::given_up(p), true, &me, tx).await?;
                                 }
                                 continue;
                             }

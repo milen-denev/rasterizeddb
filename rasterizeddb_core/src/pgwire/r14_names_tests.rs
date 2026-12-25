@@ -4,7 +4,7 @@
 
 use rclite::Arc;
 
-use super::feature_round_tests::{db, ok, q};
+use super::feature_round_tests::{Placed, db_for, ok, q};
 use super::owner_tests::{Session, session};
 use crate::core::database::Database;
 
@@ -25,8 +25,8 @@ fn storages() -> Vec<&'static str> {
 }
 
 /// The tables the tests read, with `storage` after their columns.
-async fn with_tables(storage: &str) -> (Arc<Database>, Session) {
-    let db = db().await;
+async fn with_tables(storage: &str) -> (Placed, Session) {
+    let db = db_for(storage).await;
     let mut s = session(&db);
     for sql in SETUP {
         match sql.starts_with("CREATE TABLE") {
@@ -148,6 +148,7 @@ async fn a_clause_over_rows_of_no_table_is_refused() {
         for sql in [
             "SELECT rt.id FROM rt LEFT JOIN ru ON ru.rid = rt.id FOR UPDATE",
             "SELECT rt.id FROM rt LEFT JOIN ru ON ru.rid = rt.id WHERE ru.id IS NULL FOR UPDATE OF ru",
+            "SELECT rt.id FROM rt LEFT JOIN ru ON ru.rid = rt.id WHERE rt.v IS NOT NULL FOR UPDATE OF ru",
             "SELECT rt.id FROM rt RIGHT JOIN ru ON ru.rid = rt.id FOR UPDATE OF rt",
             "SELECT rt.id FROM rt FULL JOIN ru ON ru.rid = rt.id FOR UPDATE OF ru",
             "SELECT rt.id FROM rt LEFT JOIN (SELECT rid FROM ru) d ON d.rid = rt.id FOR UPDATE OF d",
@@ -168,6 +169,8 @@ async fn a_clause_over_a_tables_rows_is_taken() {
         &[
             ("SELECT rt.id, ru.id FROM rt LEFT JOIN ru ON ru.rid = rt.id ORDER BY 1, 2 FOR UPDATE OF rt", &["1,1", "1,2", "2,NULL", "3,3", "4,NULL", "5,NULL"]),
             ("SELECT rt.id, ru.id FROM rt LEFT JOIN ru ON ru.rid = rt.id WHERE ru.w > 5 ORDER BY 1, 2 FOR UPDATE", &["1,2", "3,3"]),
+            ("SELECT rt.id FROM rt LEFT JOIN ru ON ru.rid = rt.id WHERE NOT ru.id IS NULL ORDER BY 1 FOR UPDATE", &["1", "1", "3"]),
+            ("SELECT rt.id FROM rt LEFT JOIN ru ON ru.rid = rt.id WHERE NOT (rt.v = 7 OR ru.id IS NULL) ORDER BY 1 FOR UPDATE", &["1", "1", "3"]),
             ("SELECT ru.id FROM rt RIGHT JOIN ru ON ru.rid = rt.id ORDER BY 1 FOR UPDATE OF ru", &["1", "2", "3", "4"]),
             ("SELECT id, (SELECT max(w) FROM ru) FROM rt WHERE id < 3 ORDER BY id FOR UPDATE", &["1,99", "2,99"]),
             ("SELECT count(*) FROM (SELECT id FROM rt FOR UPDATE) q", &["5"]),

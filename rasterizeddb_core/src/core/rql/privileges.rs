@@ -139,6 +139,19 @@ pub const ROUTINE_PRIVILEGES: &[&str] = &["EXECUTE"];
 /// PUBLIC EXECUTE on every function it creates, so the default is no row,
 /// and routines made before privileges existed keep it.
 pub const NOEXECUTE: &str = "NOEXECUTE";
+/// The marker row that a relation's owner gave up `privilege` (`REVOKE SELECT
+/// ON t FROM owner`). It is kept under PUBLIC: in PostgreSQL the next owner is
+/// without it too.
+pub fn given_up(privilege: &str) -> String {
+    format!("NO{privilege}")
+}
+
+/// The table privilege that `row` says its relation's owner gave up.
+pub fn gives_up(row: &AclRow) -> Option<&str> {
+    let privilege = row.privilege.strip_prefix("NO").filter(|_| row.grantee == "public" && !row.relation.starts_with('@'))?;
+    TABLE_PRIVILEGES.contains(&privilege).then_some(privilege)
+}
+
 /// The ACL key of the schema. Schemas are one namespace here, so every
 /// schema name is this one object.
 pub const SCHEMA_KEY: &str = "@schema:public";
@@ -1794,7 +1807,8 @@ pub async fn own_database(database: &Arc<Database>, owner: &str, grantor: &str) 
     put(database, &row, None).await
 }
 
-/// Whether `role` may use `privilege` on `relation` (its owner may do all).
+/// Whether `role` may use `privilege` on `relation` (its owner may do all that
+/// was not taken from it: [`given_up`]).
 /// A relation with no owner is nobody's to use but a superuser's, who is not
 /// asked: fails closed.
 pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
@@ -1802,7 +1816,7 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
         return false;
     };
     let acting = roles_of(rows, role);
-    if acting.iter().any(|r| r == owner) {
+    if acting.iter().any(|r| r == owner) && !rows.iter().any(|r| r.relation == relation && gives_up(r) == Some(privilege)) {
         return true;
     }
     granted_to(rows, &acting, relation, privilege)
@@ -2016,6 +2030,8 @@ mod tests {
         ];
         assert!(allows(&rows, "o", "t", "DELETE"));
         assert!(allows(&rows, "alice", "t", "SELECT"));
+        let given_up = [rows.clone(), vec![row("t", "public", "NODELETE")]].concat();
+        assert!(!allows(&given_up, "o", "t", "DELETE") && allows(&given_up, "o", "t", "SELECT"));
         assert!(!allows(&rows, "alice", "t", "INSERT"));
         assert!(!allows(&rows, "bob", "t", "SELECT"));
         assert!(allows(&rows, "bob", "u", "INSERT"));

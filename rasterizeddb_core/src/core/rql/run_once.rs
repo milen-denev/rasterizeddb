@@ -297,17 +297,20 @@ fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::op
         }
     };
     let from = own_words().find(|&i| is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
-    let within = own_words().find(|&i| i > from.unwrap_or(verb) && is(i, &["WHERE"]));
+    let ends = |i: usize| {
+        is(i, &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"]) || is(i, &["ON"]) && is(i + 1, &["CONFLICT"])
+    };
+    let last = own_words().find(|&i| i > from.unwrap_or(verb) && ends(i)).unwrap_or(arm);
+    // (The `WHERE` of an `ON CONFLICT` is not the query's.)
+    let within = own_words().find(|&i| i > from.unwrap_or(verb) && i < last && is(i, &["WHERE"]));
     // A call in the condition is run for no row where the `FROM` has none.
-    let in_condition = within.is_some_and(|w| own > w);
+    // (One in the `RETURNING` stands after it, and is run for what it gives.)
+    let returned = own_words().any(|i| i < own && is(i, &["RETURNING"]));
+    let in_condition = !returned && within.is_some_and(|w| own > w);
     if everything && !in_condition {
         return None;
     }
     let after = from.or(within)?;
-    let ends = |i: usize| {
-        is(i, &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"]) || is(i, &["ON"]) && is(i + 1, &["CONFLICT"])
-    };
-    let last = own_words().find(|&i| i > after && ends(i)).unwrap_or(arm);
     // (One that a key pins is asked for by the key: [`one_row`].)
     if in_condition && (own >= last || one_by_key(database, &sql[spans[verb].start..spans[arm - 1].end])) {
         return None;

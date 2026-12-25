@@ -774,7 +774,7 @@ pub(crate) struct GrantRow {
 /// owner's own privileges first (held with their grant option, as an
 /// owner's are).
 fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<GrantRow> {
-    use crate::core::rql::privileges::{ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
+    use crate::core::rql::privileges::{self, ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
     let kind_of = |object: &str| -> Option<(&'static str, &'static [&'static str], String)> {
         if let Some(name) = object.strip_prefix("@function:") {
             return Some(("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
@@ -788,7 +788,8 @@ fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<Gra
     let mut out = Vec::new();
     for owner in acl.iter().filter(|a| a.privilege == "OWNER") {
         let Some((kind, all, object)) = kind_of(&owner.relation) else { continue };
-        for p in all {
+        let kept = |p: &str| !acl.iter().any(|a| a.relation == owner.relation && privileges::gives_up(a) == Some(p));
+        for p in all.iter().filter(|p| kept(p)) {
             out.push(GrantRow {
                 grantor: owner.grantee.clone(),
                 grantee: owner.grantee.clone(),
@@ -2424,11 +2425,18 @@ fn acl_letter(privilege: &str) -> Option<char> {
 pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str) -> Vec<String> {
     let grants: Vec<&crate::core::rql::privileges::AclRow> =
         acl.iter().filter(|a| a.relation == key && acl_letter(&a.privilege).is_some()).collect();
-    if grants.is_empty() {
+    let given_up: Vec<char> =
+        acl.iter().filter(|a| a.relation == key).filter_map(|a| acl_letter(crate::core::rql::privileges::gives_up(a)?)).collect();
+    if grants.is_empty() && given_up.is_empty() {
         return Vec::new();
     }
     let owner = crate::core::rql::privileges::owner_of(acl, key).unwrap_or("postgres");
-    let mut out = vec![format!("{}=arwdDxtm/{}", acl_name(owner), acl_name(owner))];
+    let kept: String = "arwdDxtm".chars().filter(|c| !given_up.contains(c)).collect();
+    let mut out = Vec::new();
+    // (None at all is written where it stands alone: no item is the default.)
+    if !kept.is_empty() || grants.is_empty() {
+        out.push(format!("{}={kept}/{}", acl_name(owner), acl_name(owner)));
+    }
     let mut groups: Vec<((&str, &str), String)> = Vec::new();
     for g in grants {
         let who = (g.grantee.as_str(), g.grantor.as_str());
@@ -4954,5 +4962,7 @@ mod r2r3_acl_tests {
                 "\"Mixed\"=a/own".to_string(),
             ]
         );
+        let given_up = vec![row("t", "own", "OWNER", "own", false), row("t", "public", "NOSELECT", "own", false)];
+        assert_eq!(super::aclitems(&given_up, "t"), vec!["own=awdDxtm/own".to_string()]);
     }
 }
