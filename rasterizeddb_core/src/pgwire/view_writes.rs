@@ -269,10 +269,18 @@ async fn layer(database: &Arc<Database>, text: &str, tx: Option<TxId>) -> Result
     if done_instead(database, &name, tx).await.map_err(|e| ("XX000", e))?.contains(&event_of(verb)) {
         return Ok(Some(Found::Instead(verb, name)));
     }
-    let (target, query) = match target(database, &view, None, tx).await? {
+    let (mut target, query) = match target(database, &view, None, tx).await? {
         Ok(found) => found,
         Err(why) => return Err(view_targets::not_updatable(verb, &name, why, false)),
     };
+    // (A new row still goes to its partition.)
+    if target.only
+        && verb != Verb::Insert
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, &quote_ident(&target.relation)).await
+        && database.declared_partitions.contains(&target.relation)
+    {
+        target.without_rows();
+    }
     if verb != Verb::Delete && !target.takes_values() {
         return Err(view_targets::not_updatable(verb, &name, view_targets::NO_COLUMNS, false));
     }
