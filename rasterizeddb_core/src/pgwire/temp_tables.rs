@@ -821,7 +821,10 @@ pub(super) fn with_counters(database: &Database, temps: &[TempTable], stmt: &str
         let Some(name) = answer.as_ref().and_then(|(real, _)| temp_views::shown_name(real)) else { continue };
         let name = crate::core::rql::reg_casts::regclass_text(name).replace('\'', "''");
         let named = if whole_select_item(&text, at, close + 1) { format!(" AS {TOLD}") } else { String::new() };
-        text.replace_range(at..close + 1, &format!("'pg_temp.{name}'{named}"));
+        let told = format!("'pg_temp.{name}'{named}");
+        text.replace_range(at..close + 1, &told);
+        // (It may be shorter than the function's name.)
+        from = at + told.len();
     }
     let calls: Vec<std::ops::Range<usize>> = sequence_catalog::call_arguments(&text).into_iter().map(|(_, argument)| argument).collect();
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();

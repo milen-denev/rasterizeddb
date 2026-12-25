@@ -644,6 +644,18 @@ async fn an_index_names_columns_and_not_syntax() {
     .await;
 }
 
+/// The counter's name may be shorter than the function that tells it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_counter_is_told_at_the_end_of_a_statement() {
+    in_order(&[""], &[
+        ("A create temp table t (b serial)", ""),
+        ("A select nextval(pg_get_serial_sequence('t', 'b'))", "1"),
+        ("A select 1 where 'pg_temp.t_b_seq' = pg_get_serial_sequence('t', 'b')", "1"),
+        ("A select nextval(pg_get_serial_sequence('t', 'b')), currval(pg_get_serial_sequence('t', 'b'))", "2|2"),
+    ])
+    .await;
+}
+
 /// A comment on a temporary table's constraint was looked for on the
 /// permanent table of its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
