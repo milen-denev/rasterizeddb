@@ -414,13 +414,16 @@ impl Opens {
         if !met(bits) {
             bits |= self.of_role(&acl, &key, need);
         }
+        let mut parents = None;
         if !met(bits) {
-            for parent in self.above(&key).await? {
+            let read = self.parents(&key).await?;
+            for parent in above(&read, &key) {
                 bits |= rights.bits(&parent) & (ALL | HELD) | self.of_role(&acl, &parent, need);
                 if met(bits) {
                     break;
                 }
             }
+            parents = Some(read);
         }
         if !met(bits) {
             bits |= self.lends(&acl, &key, need).await?;
@@ -440,10 +443,13 @@ impl Opens {
             rights.note_no_policy();
             return Ok(None);
         }
-        let parents = self.parents().await?;
+        let parents = match parents {
+            Some(read) => read,
+            None => self.parents(&key).await?,
+        };
         let settled = if !policies::holds(&acl, &parents, &rights.role, &key) {
             FREE
-        } else if self.above(&key).await?.iter().any(|parent| rights.bits(parent) & HELD != 0) {
+        } else if above(&parents, &key).iter().any(|parent| rights.bits(parent) & HELD != 0) {
             HELD
         } else {
             return Ok(Some(Why::Policies));
@@ -487,29 +493,19 @@ impl Opens {
         bits
     }
 
-    /// Every partition's parent.
-    async fn parents(&self) -> Result<StdArc<HashMap<String, String>>, String> {
+    /// Every partition's parent, to look for `name`'s. What an earlier open
+    /// of the statement read is read again when it has none for `name`: the
+    /// statement may have made that partition since.
+    async fn parents(&self, name: &str) -> Result<StdArc<HashMap<String, String>>, String> {
         let known = self.rights.noted.lock().parents.clone();
-        if let Some(parents) = known {
+        if let Some(parents) = known
+            && parents.contains_key(&name.to_ascii_lowercase())
+        {
             return Ok(parents);
         }
         let parents = StdArc::new(crate::core::rql::policies::all_parents(&self.database, self.tx).await?);
         self.rights.noted.lock().parents = Some(parents.clone());
         Ok(parents)
-    }
-
-    /// The parents above partition `name`, nearest first.
-    async fn above(&self, name: &str) -> Result<Vec<String>, String> {
-        let parents = self.parents().await?;
-        let mut out: Vec<String> = Vec::new();
-        let mut at = name.to_ascii_lowercase();
-        while out.len() < DEPTH
-            && let Some(parent) = parents.get(&at)
-        {
-            out.push(parent.clone());
-            at = parent.to_ascii_lowercase();
-        }
-        Ok(out)
     }
 
     /// What the views the statement reads and the functions it calls lend of
@@ -595,6 +591,19 @@ impl Opens {
             None => false,
         }
     }
+}
+
+/// The parents above partition `name` in `parents`, nearest first.
+fn above(parents: &HashMap<String, String>, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut at = name.to_ascii_lowercase();
+    while out.len() < DEPTH
+        && let Some(parent) = parents.get(&at)
+    {
+        out.push(parent.clone());
+        at = parent.to_ascii_lowercase();
+    }
+    out
 }
 
 /// What a refusal does (`RDB_RELATION_GUARD`).

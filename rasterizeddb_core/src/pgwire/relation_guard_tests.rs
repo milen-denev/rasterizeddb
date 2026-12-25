@@ -324,3 +324,36 @@ async fn narrow_grants_open_what_they_name() {
         assert!(e.contains("42501"), "{sql}: {e}");
     }
 }
+
+/// A partition a statement makes for its own rows is opened by the right to
+/// its parent, whatever of the partitions the statement had read before.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_made_by_the_statement_is_opened() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "CREATE ANALYTICS TABLE made_ev (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month')",
+        "INSERT INTO made_ev VALUES ('2026-01-05 00:00:00+00', 0)",
+        "GRANT INSERT ON made_ev TO app",
+        "CREATE TABLE made_st (ts TIMESTAMPTZ NOT NULL, v BIGINT) PARTITION BY RANGE (ts)",
+        "CREATE TABLE made_st_26 PARTITION OF made_st FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "INSERT INTO made_st VALUES ('2026-01-06 00:00:00+00', 1), ('2026-05-06 00:00:00+00', 2)",
+        "GRANT SELECT ON made_st TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "INSERT INTO made_ev SELECT ts, v FROM made_st").await;
+    // Rows of a partition that is there, then of one that is not, in later
+    // batches.
+    let rows: String = (0..1600).map(|i| format!("2026-{}-07 00:00:00+00\t{}\n", if i < 800 { "01" } else { "08" }, i + 10)).collect();
+    let copied = super::engine_bug_tests::copy_in(&db, &mut s, "made_ev", &rows).await;
+    assert_eq!(copied.as_deref(), Ok("COPY 1600"));
+    let e = refused(&db, &mut s, "SELECT * FROM made_ev").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT v FROM made_ev").await, 1603);
+    assert_eq!(ok(&db, &mut s, "SELECT v FROM made_ev WHERE ts >= '2026-05-01'").await, 801);
+}
