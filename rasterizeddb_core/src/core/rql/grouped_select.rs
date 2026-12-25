@@ -28,6 +28,8 @@
 
 use super::distinct_on::{as_identifier, depth_at, figure_name, has_word, norm, phrase_end, sort_term, strip_word, AGGREGATES};
 use super::window_join::{slot, window_terms};
+use crate::core::database::Database;
+use crate::core::row::schema::SchemaField;
 use crate::core::rql::expr::matching_paren;
 use crate::core::rql::join::{find_keyword, find_phrase};
 use crate::core::rql::lexer_ct::split_definitions;
@@ -192,14 +194,15 @@ fn over_derived(sql: &str, keys_only: bool) -> Option<String> {
 
 /// Every `SELECT` in `sql` whose `HAVING` the fold does not read, as a filter
 /// over the derived table of its groups: one with a `CASE`, and one with no
-/// `GROUP BY` beside a list that has no aggregate.
+/// `GROUP BY` beside a list that has no aggregate; and one over the `min` of a
+/// text with a nondeterministic collation, which the fold compares by its bytes.
 ///
 /// ```sql
 /// SELECT g FROM t GROUP BY g HAVING CASE WHEN g > 0 AND g < 9 THEN sum(v) END > 5
 /// SELECT __w0 AS "g" FROM (SELECT g AS __w0, sum(v) AS __w1 FROM t GROUP BY g) __g
 ///  WHERE CASE WHEN __w0 > 0 AND __w0 < 9 THEN __w1 END > 5
 /// ```
-pub(crate) fn having_as_filter(sql: &str) -> Option<String> {
+pub(crate) fn having_as_filter(sql: &str, database: &Database) -> Option<String> {
     use super::whole_rows::Text;
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"having") {
         return None;
@@ -221,7 +224,7 @@ pub(crate) fn having_as_filter(sql: &str) -> Option<String> {
             let end = [after(SETS), last, after(&["RETURNING", "ON"]), closed.map(|i| t.t[i].start)].into_iter().flatten().min();
             let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
             let start = t.t[start].start;
-            let query = having_over_groups(current.get(start..end)?.trim_end())?;
+            let query = having_over_groups(current.get(start..end)?.trim_end(), database)?;
             Some(format!("{}{query} {}", &current[..start], &current[end..]))
         });
         match next {
@@ -377,8 +380,24 @@ fn lists_the_keys(body: &str, items: &[Item]) -> bool {
     split_definitions(&body[start..end]).iter().all(|key| listed.contains(&norm(key)))
 }
 
+/// Whether the `HAVING` `condition` of `query` has an aggregate whose result
+/// has a nondeterministic collation. As a column of the groups' table it is
+/// compared under it.
+fn aggregates_a_collated_text(query: &str, condition: &str, database: &Database) -> bool {
+    let texts: Vec<&str> = super::lexer_query::find_aggregate_calls(condition)
+        .into_iter()
+        .filter_map(|(start, end)| super::cte::aggregated_text(&condition[start..end]))
+        .collect();
+    if texts.is_empty() {
+        return false;
+    }
+    let read = super::collation_given::fields_read(query, database);
+    let relations: Vec<(&str, &[SchemaField])> = read.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+    texts.iter().any(|text| super::join::strength_over(text, &relations).is_some())
+}
+
 /// [`having_as_filter`] of the one query `sql`.
-fn having_over_groups(sql: &str) -> Option<String> {
+fn having_over_groups(sql: &str, database: &Database) -> Option<String> {
     let after_select = strip_word(sql, "SELECT")?;
     let (distinct, list_text) = match strip_word(after_select, "DISTINCT") {
         Some(rest) if strip_word(rest, "ON").is_some() => return None,
@@ -404,7 +423,9 @@ fn having_over_groups(sql: &str) -> Option<String> {
         None => "FROM (SELECT 1 AS __rdb_none) AS __rdb_rows",
     };
     let grouped = find_phrase(body, &["GROUP", "BY"], 0);
-    if !(has_word(condition, "CASE") || grouped.is_none() && (from_at.is_none() || !folds(list)))
+    if !(has_word(condition, "CASE")
+        || grouped.is_none() && (from_at.is_none() || !folds(list))
+        || aggregates_a_collated_text(sql, condition, database))
         || grouped.is_some_and(|at| names_grouping_sets(&body[at..]))
         || [list, order_text, condition].iter().any(|text| over_at_top(text))
     {
@@ -1190,6 +1211,7 @@ mod tests {
             ),
             // Sorted by an item's expression.
             ("SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY a + 1 DESC LIMIT 3", "SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY 1 DESC LIMIT 3"),
+            ("SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY count(*)", "SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY 2"),
             ("SELECT DISTINCT b, lower(s) FROM t ORDER BY lower(s), b", "SELECT DISTINCT b, lower(s) FROM t ORDER BY 2, b"),
             (
                 "SELECT id FROM t WHERE a IN (SELECT DISTINCT b+2 FROM u ORDER BY b+2 LIMIT 5) ORDER BY a+1",
@@ -1199,7 +1221,6 @@ mod tests {
             assert_eq!(distinct_queries(sql).unwrap().as_deref(), Some(there), "{sql}");
         }
         for kept in [
-            "SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY count(*)",
             "SELECT DISTINCT a FROM t ORDER BY a",
             "CREATE TABLE c AS SELECT DISTINCT g FROM t GROUP BY g WITH NO DATA",
             "SELECT DISTINCT t.a AS v FROM t ORDER BY a",

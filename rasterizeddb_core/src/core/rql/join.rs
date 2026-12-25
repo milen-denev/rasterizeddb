@@ -8445,7 +8445,18 @@ fn build_aggregate_stage(
                     // with the placeholder, the slot's type was wrong and the
                     // column came back NULL.
                     computed_argument = true;
-                    Some(project_computed_argument(arg_text, items, expr_arguments))
+                    let mut field = project_computed_argument(arg_text, items, expr_arguments);
+                    // (`lower(max(a.n || ''))` is no call on a number.)
+                    if let Ok(ty) = computed_argument_type(arg_text, resolve) {
+                        field.size = ty.get_size();
+                        field.db_type = ty;
+                    }
+                    if matches!(func, AggFunc::Min | AggFunc::Max)
+                        && let Some(strength) = computed_argument_collation(arg_text, resolve, schemas)
+                    {
+                        marks.extend(crate::core::rql::collated::mark(&format!("__agg_{}", inputs.len()), strength));
+                    }
+                    Some(field)
                 };
                 // `COUNT(*) FILTER (WHERE …) * 100.0 / COUNT(*)`: the clause
                 // is this call's.

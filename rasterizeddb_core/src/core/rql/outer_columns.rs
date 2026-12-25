@@ -787,11 +787,16 @@ impl Ctx<'_, '_> {
                 let mut levels = outers.to_vec();
                 levels.push(before);
                 self.query(inner_at, inner_at + inner.len(), &levels, true);
-                self.name_outer_items(inner, inner_at, &levels);
+                self.name_outer_items(inner, inner_at, &levels, &[]);
             } else {
                 self.query(inner_at, inner_at + inner.len(), outers, false);
             }
             let names = self.output_of(inner_at, inner_at + inner.len(), outers);
+            // (`UNION ALL (SELECT id UNION SELECT 3)`, a derived table by now.)
+            if !lateral && let Some(names) = &names {
+                let twice: Vec<String> = (1..names.len()).filter(|&i| names[..i].contains(&names[i])).map(|i| names[i].clone()).collect();
+                self.name_outer_items(inner, inner_at, outers, &twice);
+            }
             (names, &text[close + 1..])
         } else {
             // A name, `schema.name`, quoted or not; a call is a function.
@@ -872,19 +877,24 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Names each item of a `LATERAL` body's select list that is an outer
+    /// Names each item of a derived table's select list that is an outer
     /// column and nothing else (`(SELECT bs.v)`, and `(SELECT v)` as it was
     /// just qualified) by an alias: the column's value is put in its place
-    /// before the body runs, and `l.v` was then no column of `l`.
-    fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope]) {
+    /// before the body runs, and `l.v` was then no column of `l`. Not by a
+    /// name in `twice`: a relation cannot have two columns of one name, and
+    /// `(SELECT cu.id, o.id, o.total …) q` may be read for `q.total` alone.
+    fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope], twice: &[String]) {
         crate::core::stack_limit::must();
+        if levels.is_empty() {
+            return;
+        }
         // The first branch of a set operation names its columns.
         if is_a_set_operation(inner) {
             if let Some(&(a, b)) = crate::core::rql::executor::set_op_branch_spans(inner).first()
                 && starts_word(&inner[a..b], "SELECT")
                 && inner[a..b].starts_with(['S', 's'])
             {
-                self.name_outer_items(&inner[a..b], inner_at + a, levels);
+                self.name_outer_items(&inner[a..b], inner_at + a, levels, twice);
             }
             return;
         }
@@ -909,6 +919,7 @@ impl Ctx<'_, '_> {
             .filter_map(|kw| find_keyword(inner, kw, list_at))
             .min()
             .unwrap_or(inner.len());
+        let read = super::lateral::items_before(inner, super::lateral::clause_end_of_from(inner));
         for item in split_top_level(&inner[list_at..list_end], b',') {
             let at = inner_at + (item.as_ptr() as usize - inner.as_ptr() as usize) + (item.len() - item.trim_start().len());
             let item = item.trim();
@@ -921,13 +932,17 @@ impl Ctx<'_, '_> {
                 Some((qualifier, column)) => {
                     plain(qualifier)
                         && plain(column)
+                        && !read.iter().any(|(alias, _)| folded(alias) == folded(qualifier))
                         && levels.iter().any(|l| l.relations.iter().any(|r| folded(&r.qualifier) == folded(qualifier)))
                 }
                 None => plain(item) && self.edits.iter().any(|(s, e, _)| (*s, *e) == (at, end)),
             };
-            if outer {
+            // (A write's list is read twice.)
+            if outer && !self.edits.iter().any(|(s, e, _)| (*s, *e) == (end, end)) {
                 let name = item.split_once('.').map_or(item, |(_, column)| column);
-                self.edits.push((end, end, format!(" AS {name}")));
+                if !twice.contains(&folded(name)) {
+                    self.edits.push((end, end, format!(" AS {name}")));
+                }
             }
         }
     }
@@ -1368,6 +1383,15 @@ mod tests {
                 "SELECT l.id FROM cu, LATERAL (SELECT cu.id, sku FROM item) l",
                 "SELECT l.id FROM cu, LATERAL (SELECT cu.id AS id, sku FROM item) l",
             ),
+            // So does one of a derived table in a subquery.
+            (
+                "SELECT 1 FROM cu, LATERAL (SELECT 1 AS x UNION ALL SELECT * FROM (SELECT id UNION SELECT 3) q) l",
+                r#"SELECT 1 FROM cu, LATERAL (SELECT 1 AS x UNION ALL SELECT "id" FROM (SELECT cu.id AS id UNION SELECT 3) q) l"#,
+            ),
+            (
+                "SELECT (SELECT max(q.id) FROM (SELECT cu.id, o.total FROM ord o) q) FROM cu",
+                "SELECT (SELECT max(q.id) FROM (SELECT cu.id AS id, o.total FROM ord o) q) FROM cu",
+            ),
             // One lateral item reads another.
             (
                 "SELECT 1 FROM ord, LATERAL (SELECT total + 1 AS more) a, LATERAL (SELECT more * 2 AS twice) b",
@@ -1385,6 +1409,9 @@ mod tests {
             "SELECT 1 FROM cu, LATERAL (SELECT total AS id FROM ord ORDER BY id LIMIT 1) l",
             "SELECT 1 FROM cu, LATERAL (SELECT total::int id FROM ord) l",
             "SELECT 1 FROM cu, LATERAL (SELECT CASE WHEN total > 1 THEN 2 END id FROM ord) l",
+            // Another item of a derived table has the name.
+            "SELECT (SELECT sum(q.total) FROM (SELECT cu.id, o.oid AS id, o.total FROM ord o) q) FROM cu",
+            "SELECT (SELECT sum(q.total) FROM (SELECT cu.name, o.* FROM ord o) q) FROM cu",
         ] {
             assert_eq!(run(kept), None, "{kept}");
         }

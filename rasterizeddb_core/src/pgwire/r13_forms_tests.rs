@@ -200,10 +200,11 @@ async fn a_subquery_reads_the_rows_around_it() {
     // A table without a key, whose rows the values are read for one by one.
     ok(&db, &mut s, "UPDATE nk SET b = (SELECT count(*) FROM generate_series(1, 5) s WHERE s > nk.a)").await;
     assert_eq!(cells(&db, &mut s, "SELECT a, b FROM nk ORDER BY a").await, ["1,4", "2,3", "3,2"]);
-    // PostgreSQL gives the largest of all; no answer is given here in place of
-    // a value for each row.
+    // The aggregate is the outer query's (one row), and `ru` has three.
+    let of_all: &[(&str, &[&str])] = &[("SELECT (SELECT max(rt.id) FROM ru WHERE ru.id = 1) FROM rt", &["5"])];
+    all_answer(&db, &mut s, of_all).await;
     let (code, message) = refused(&db, &mut s, "SELECT (SELECT max(rt.id) FROM ru) FROM rt").await;
-    assert_eq!(code, "0A000", "{message}");
+    assert_eq!(code, "21000", "{message}");
 }
 
 /// Conditions of one value, `DISTINCT` over what is computed, and collations.

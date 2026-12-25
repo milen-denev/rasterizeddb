@@ -1253,7 +1253,8 @@ fn names_of_items(t: &Text<'_>, from: usize, end: usize) -> (Vec<String>, bool) 
         } else if let Some(name) = t.name(i)
             && t.kind(i + 1) != Some(Kind::Dot)
             && !t.is(i + 1, "AS")
-            && (t.name(i + 1).is_none() || t.is_any(i + 1, AFTER_ITEM))
+            // (Past the list a clause begins, whose word is no alias.)
+            && (i + 1 >= end || t.name(i + 1).is_none() || t.is_any(i + 1, AFTER_ITEM))
         {
             names.push(name);
         }
