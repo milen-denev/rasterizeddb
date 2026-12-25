@@ -355,6 +355,10 @@ fn locate(text: &str, message: &str) -> Option<usize> {
     if let Some(qualifier) = between(message, "missing FROM-clause entry for table \"", "\"") {
         return qualifier_use(text, qualifier);
     }
+    if message.starts_with("aggregate function") || message.starts_with("window function") {
+        let (at, (_, said)) = crate::core::rql::outer_aggregates::misplaced(text, &|_| None)?;
+        return (said == message).then_some(at);
+    }
     if let Some(name) = between(message, "tablesample method ", " does not exist") {
         return word(text, name, None);
     }

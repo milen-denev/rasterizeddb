@@ -10888,6 +10888,15 @@ where
         let database = state.catalog.get(&state.database_name)?;
         undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
     });
+    // An aggregate or a window function where none may stand.
+    let diagnosed = diagnosed.or_else(|| {
+        let own_words = !raised && matches!(sqlstate, "0A000" | "42601" | "42703" | "42803" | "42883" | "42P20" | "XX000");
+        let database = own_words.then(|| state.catalog.get(&state.database_name)).flatten()?;
+        let columns = |table: &str| -> Option<Vec<String>> {
+            Some(columns_by_name(&database, table)?.into_iter().map(|(name, _)| name).collect())
+        };
+        crate::core::rql::outer_aggregates::misplaced(&state.error_text, &columns).map(|(_, refusal)| refusal)
+    });
     let (sqlstate, message) = match &diagnosed {
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),

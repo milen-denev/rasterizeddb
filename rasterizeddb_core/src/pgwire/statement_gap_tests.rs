@@ -580,3 +580,24 @@ async fn a_table_that_exists_is_named() {
     ])
     .await;
 }
+
+/// Breaks when an aggregate or a window function where none may stand is told
+/// as an unknown column or an unsupported function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_misplaced_aggregate_is_told_by_its_clause() {
+    in_order(&[
+        ("CREATE TABLE ma (a int, b int)", ""),
+        ("INSERT INTO ma VALUES (1, 2)", ""),
+        ("SELECT a FROM ma WHERE count(*) > 1", "!42803 aggregate functions are not allowed in WHERE"),
+        ("SELECT a FROM ma WHERE a = (SELECT b FROM ma g WHERE sum(g.b) > 1)", "!42803 aggregate functions are not allowed in WHERE"),
+        ("WITH q AS (SELECT b FROM ma WHERE sum(b) > 1) SELECT * FROM q", "!42803 aggregate functions are not allowed in WHERE"),
+        ("DELETE FROM ma WHERE max(a) = 1", "!42803 aggregate functions are not allowed in WHERE"),
+        ("UPDATE ma SET a = max(a)", "!42803 aggregate functions are not allowed in UPDATE"),
+        ("SELECT x.a FROM ma x JOIN ma y ON count(*) = 1", "!42803 aggregate functions are not allowed in JOIN conditions"),
+        ("SELECT a FROM ma GROUP BY count(*)", "!42803 aggregate functions are not allowed in GROUP BY"),
+        ("SELECT sum(count(*)) FROM ma", "!42803 aggregate function calls cannot be nested"),
+        ("SELECT a FROM ma WHERE row_number() OVER () = 1", "!42P20 window functions are not allowed in WHERE"),
+        ("SELECT a FROM ma WHERE sum(nosuch) > 1", "!42703 column \"nosuch\" does not exist"),
+    ])
+    .await;
+}
