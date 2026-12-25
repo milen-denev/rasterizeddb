@@ -4,9 +4,11 @@
 //! `START_REPLICATION … LOGICAL`), which stream a slot's transactions as
 //! `pgoutput` or `test_decoding` messages.
 //!
-//! The commands and the slot functions are read from a simple query only,
-//! on any connection (PostgreSQL wants `replication=database` in the
-//! startup packet; here that parameter is accepted and not required).
+//! The commands are read from a simple query only, on any connection
+//! (PostgreSQL wants `replication=database` in the startup packet; here that
+//! parameter is accepted and not required). So are the slot functions called
+//! alone ([`slot_call`]); the two that read a slot are table functions in any
+//! other statement (`rql::slot_changes`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -23,6 +25,7 @@ use crate::core::cdc;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::rql::publications::{self, Publication};
+use crate::core::rql::slot_changes;
 
 /// How often a quiet stream tells its consumer it is alive.
 const KEEPALIVE: Duration = Duration::from_secs(10);
@@ -42,7 +45,8 @@ const SLOT_FUNCTIONS: [&str; 4] = [
     "pg_logical_slot_peek_changes",
 ];
 
-/// Whether a simple query is a walsender command or a slot function call.
+/// Whether a simple query is a walsender command or a slot function called
+/// alone.
 pub(super) fn is_command(query: &str) -> bool {
     let trimmed = query.trim_start();
     let first = trimmed.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
@@ -52,11 +56,11 @@ pub(super) fn is_command(query: &str) -> bool {
     {
         return true;
     }
-    first.eq_ignore_ascii_case("SELECT")
-        && trimmed.len() < 4096
-        // One scan for what all four names share, before the four.
+    trimmed.len() < 4096
+        && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(trimmed), "SELECT")
+        // One scan for what all four names share, before the rest.
         && crate::core::sql_scan::contains_ignore_ascii_case(trimmed, b"_slot")
-        && SLOT_FUNCTIONS.iter().any(|f| crate::core::sql_scan::contains_ignore_ascii_case(trimmed, f.as_bytes()))
+        && slot_call(trimmed).is_some()
 }
 
 /// `CREATE | ALTER | DROP PUBLICATION`.
@@ -364,159 +368,246 @@ fn durable_dir(database: &Arc<Database>, temporary: bool) -> Option<std::path::P
     database.location.as_deref().map(|l| std::path::Path::new(l).join("rdb_cdc"))
 }
 
-/// The arguments of the first call of `function` in `text`, as words.
-fn call_arguments(text: &str, function: &str) -> Option<Vec<String>> {
-    let lower = text.to_ascii_lowercase();
-    let at = lower.find(function)?;
-    let rest = &text[at + function.len()..];
-    let rest = rest.trim_start().strip_prefix('(')?;
-    let mut depth = 1;
-    let mut end = None;
-    let mut quote = false;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '\'' => quote = !quote,
-            '(' if !quote => depth += 1,
-            ')' if !quote => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
+/// A slot function called alone: `SELECT * FROM f(…) [alias]`, or the names
+/// of its columns in place of `*`; `SELECT f(…)` too of the two that make and
+/// drop a slot. Its arguments are constants.
+#[derive(Debug, PartialEq)]
+struct SlotCall {
+    /// Its place in [`SLOT_FUNCTIONS`].
+    function: usize,
+    args: Vec<String>,
+    /// Which of its columns are asked for, in order.
+    picked: Vec<usize>,
+    /// The alias, which names the one column of a drop.
+    alias: Option<String>,
+}
+
+/// `query` as a [`SlotCall`]; `None` for any other statement, which the
+/// statement path runs, or refuses where the call cannot be part of one
+/// (`session_values::slot_calls`).
+fn slot_call(query: &str) -> Option<SlotCall> {
+    use crate::core::sql_scan::starts_with_keyword;
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(query);
+    let text = text.trim().trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if !starts_with_keyword(text, "SELECT") {
+        return None;
     }
-    Some(words(&rest[..end?]).into_iter().filter(|w| w != ",").collect())
+    let rest = text["SELECT".len()..].trim_start();
+    let (function, args, picked, tail) = match called(rest) {
+        Some((function, args, tail)) if !READS.contains(&function) => (function, args, None, tail),
+        Some(_) => return None,
+        None => {
+            let from = crate::core::rql::join::find_keyword(rest, "FROM", 0)?;
+            let (function, args, tail) = called(rest[from + "FROM".len()..].trim_start())?;
+            (function, args, Some(rest[..from].trim()), tail)
+        }
+    };
+    let alias = alias_alone(tail)?;
+    let columns = columns_of(function);
+    let all = (0..columns.len()).collect();
+    let picked = match picked {
+        // `SELECT f(…) AS x` of two columns is one of another shape.
+        None if alias.is_some() && columns.len() > 1 => return None,
+        None | Some("*") => all,
+        Some(list) => list
+            .split(',')
+            .map(|item| columns.iter().position(|c| c.eq_ignore_ascii_case(item.trim())))
+            .collect::<Option<Vec<_>>>()?,
+    };
+    // Anything to compute is the statement path's.
+    let constant = |arg: &String| {
+        let end = arg.bytes().take_while(|b| crate::core::sql_scan::is_identifier_byte(*b)).count();
+        let value = arg[end..].trim_start().strip_prefix("=>").unwrap_or(arg);
+        slot_changes::plain(value).is_some()
+    };
+    args.iter().all(constant).then_some(SlotCall { function, args, picked, alias })
+}
+
+/// The places in [`SLOT_FUNCTIONS`] of the two that read a slot.
+const READS: [usize; 2] = [2, 3];
+
+/// The columns of the slot function at `function`.
+fn columns_of(function: usize) -> &'static [&'static str] {
+    match function {
+        0 => &["slot_name", "lsn"],
+        1 => &["pg_drop_replication_slot"],
+        _ => &["lsn", "xid", "data"],
+    }
+}
+
+/// The slot function `text` opens with a call of, its arguments, and what
+/// follows the call.
+fn called(text: &str) -> Option<(usize, Vec<String>, &str)> {
+    use crate::core::sql_scan::{is_identifier_byte, matching_close, split_top_level};
+    const SCHEMA: &str = "pg_catalog.";
+    let text = match text.get(..SCHEMA.len()) {
+        Some(head) if head.eq_ignore_ascii_case(SCHEMA) => &text[SCHEMA.len()..],
+        _ => text,
+    };
+    let end = text.bytes().take_while(|b| is_identifier_byte(*b)).count();
+    let function = SLOT_FUNCTIONS.iter().position(|f| text[..end].eq_ignore_ascii_case(f))?;
+    let open = text.len() - text[end..].trim_start().len();
+    if text.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_close(text, open)?;
+    let inside = &text[open + 1..close];
+    let args = match inside.trim().is_empty() {
+        true => Vec::new(),
+        false => split_top_level(inside, b',').into_iter().map(|a| a.trim().to_string()).collect(),
+    };
+    Some((function, args, &text[close + 1..]))
+}
+
+/// The alias `tail` is, if it is one and nothing more; `None` for anything
+/// else.
+fn alias_alone(tail: &str) -> Option<Option<String>> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Some(None);
+    }
+    let named = crate::core::sql_scan::starts_with_keyword(tail, "AS");
+    let name = if named { tail[2..].trim_start() } else { tail };
+    if let Some(quoted) = name.strip_prefix('"') {
+        let inner = quoted.strip_suffix('"')?;
+        return (!inner.is_empty() && !inner.contains('"')).then(|| Some(inner.to_string()));
+    }
+    const CLAUSES: [&str; 20] = [
+        "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "JOIN", "CROSS",
+        "NATURAL", "INNER", "LEFT", "RIGHT", "FULL", "WITH",
+    ];
+    let one_word = !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(crate::core::sql_scan::is_identifier_byte)
+        && !CLAUSES.iter().any(|c| name.eq_ignore_ascii_case(c));
+    one_word.then(|| Some(name.to_ascii_lowercase()))
 }
 
 async fn slot_function<S>(database: &Arc<Database>, state: &SessionState, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(args) = call_arguments(text, "pg_create_logical_replication_slot") {
-        let (Some(name), Some(plugin)) = (args.first(), args.get(1)) else {
-            return Ok(Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin [, temporary])".to_string())));
-        };
-        let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
-        return Ok(match make_slot(database, state, text, name, plugin, temporary).await {
-            Ok(slot) => {
-                let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
-                text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
-                send_command_complete(stream, "SELECT 1").await?;
-                Ok(())
-            }
-            Err(refusal) => Err(refusal),
-        });
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(Err(("25P02", super::BLOCK_FAILED.to_string())));
     }
-    if let Some(args) = call_arguments(text, "pg_drop_replication_slot") {
-        let Some(name) = args.first() else {
-            return Ok(Err(("42883", "pg_drop_replication_slot(slot_name)".to_string())));
-        };
-        return Ok(match cdc::drop_slot(database.id, name) {
-            Ok(()) => {
-                text_rows(stream, &["pg_drop_replication_slot"], &[vec![Some(String::new())]]).await?;
-                send_command_complete(stream, "SELECT 1").await?;
-                Ok(())
-            }
-            Err(e) => Err((if e.contains("is active") { "55006" } else { "42704" }, e)),
-        });
+    let Some(call) = slot_call(text) else {
+        return Ok(Err(("42601", "the slot function call could not be read".to_string())));
+    };
+    if READS.contains(&call.function) {
+        return read_slot(database, stream, &call).await;
     }
-    let (args, consume) = match call_arguments(text, "pg_logical_slot_get_changes") {
-        Some(args) => (args, true),
-        None => match call_arguments(text, "pg_logical_slot_peek_changes") {
-            Some(args) => (args, false),
-            None => return Ok(Err(("42601", "the slot function call could not be read".to_string()))),
-        },
+    let (header, row) = match make_or_drop(database, state, text, &call).await {
+        Ok(answer) => answer,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    let Some(name) = args.first() else {
-        return Ok(Err(("42883", "pg_logical_slot_get_changes(slot_name, upto_lsn, upto_nchanges)".to_string())));
-    };
-    let Some(slot) = cdc::slot(database.id, name) else {
-        return Ok(Err(("42704", format!("replication slot \"{name}\" does not exist"))));
-    };
-    if slot.streaming.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(Err(("55006", format!("replication slot \"{name}\" is active"))));
-    }
-    let upto_changes: Option<usize> = args.get(2).and_then(|n| n.parse().ok());
-    // The select list: `*`, or the columns by name.
-    let lower = text.to_ascii_lowercase();
-    let list = lower.strip_prefix("select").and_then(|r| r.split(" from ").next()).unwrap_or("*").trim().to_string();
-    let all = ["lsn", "xid", "data"];
-    let picked: Vec<usize> = if list == "*" || list.is_empty() {
-        vec![0, 1, 2]
-    } else {
-        let mut picked = Vec::new();
-        for item in list.split(',') {
-            match all.iter().position(|c| *c == item.trim()) {
-                Some(i) => picked.push(i),
-                None => {
-                    return Ok(Err((
-                        "0A000",
-                        format!("the select list over a slot's changes is * or of lsn, xid and data; \"{}\" is neither", item.trim()),
-                    )));
-                }
-            }
-        }
-        picked
-    };
-    // What is committed now, sent as it is read: a slot may be far behind,
-    // and one transaction of it larger than memory.
-    let horizon = slot.horizon();
-    let mut batch = match slot.pending(0, 64) {
-        Ok(t) => t,
-        Err(e) => return Ok(Err(("55000", e))),
-    };
-    let names: Vec<&str> = picked.iter().map(|i| all[*i]).collect();
-    text_rows(stream, &names, &[]).await?;
-    let mut sent = 0usize;
-    let mut confirmed = None;
-    'read: while !batch.is_empty() {
-        for t in &batch {
-            if t.lsn > horizon {
-                break 'read;
-            }
-            let lsn = cdc::lsn_text(t.lsn);
-            let xid = t.xid.to_string();
-            let begin = [format!("BEGIN {}", t.xid)];
-            sent += slot_lines(stream, &picked, &lsn, &xid, &begin).await?;
-            let mut changes = t.read();
-            loop {
-                let block = match changes.next_block() {
-                    Ok(Some(block)) => block,
-                    Ok(None) => break,
-                    Err(e) => return Ok(Err(("58030", unreadable(name, &e)))),
-                };
-                for some in block.chunks(256) {
-                    if let Err(e) = crate::core::cancel::go_on() {
-                        return Ok(Err(("57014", e)));
-                    }
-                    let lines: Vec<String> = some.iter().map(cdc::text_change).collect();
-                    sent += slot_lines(stream, &picked, &lsn, &xid, &lines).await?;
-                }
-            }
-            let commit = [format!("COMMIT {}", t.xid)];
-            sent += slot_lines(stream, &picked, &lsn, &xid, &commit).await?;
-            confirmed = Some(t.lsn + 1);
-            if upto_changes.is_some_and(|n| sent >= n) {
-                break 'read;
-            }
-        }
-        let Some(from) = confirmed else { break };
-        batch = match slot.pending(from, 64) {
-            Ok(t) => t,
-            Err(e) => return Ok(Err(("55000", e))),
-        };
-    }
-    send_command_complete(stream, &format!("SELECT {sent}")).await?;
-    if consume && let Some(position) = confirmed {
-        slot.confirm(position);
-    }
+    let names: Vec<&str> = call.picked.iter().map(|i| header[*i].as_str()).collect();
+    let row = call.picked.iter().map(|i| Some(row[*i].clone())).collect();
+    text_rows(stream, &names, &[row]).await?;
+    send_command_complete(stream, "SELECT 1").await?;
     Ok(Ok(()))
 }
 
-fn unreadable(name: &str, e: &io::Error) -> String {
-    format!("replication slot \"{name}\": its change stream spool could not be read: {e}")
+/// Runs `pg_create_logical_replication_slot` or `pg_drop_replication_slot`:
+/// the columns of its row, and the row.
+async fn make_or_drop(database: &Arc<Database>, state: &SessionState, text: &str, call: &SlotCall) -> Result<(Vec<String>, Vec<String>), Refusal> {
+    // Every argument is a constant ([`slot_call`]).
+    let value = |arg: Option<&str>| arg.and_then(slot_changes::plain).flatten();
+    if call.function == 1 {
+        let ([name], more) = slot_changes::placed(&call.args, ["slot_name"])?;
+        let (Some(name), true) = (value(name), more.is_empty()) else {
+            return Err(("42883", "pg_drop_replication_slot(slot_name)".to_string()));
+        };
+        cdc::drop_slot(database.id, &name).map_err(|e| (if e.contains("is active") { "55006" } else { "42704" }, e))?;
+        let column = call.alias.clone().unwrap_or_else(|| SLOT_FUNCTIONS[1].to_string());
+        return Ok((vec![column], vec![String::new()]));
+    }
+    let ([name, plugin, temporary, two_phase, failover], more) =
+        slot_changes::placed(&call.args, ["slot_name", "plugin", "temporary", "twophase", "failover"])?;
+    let (Some(name), Some(plugin), true) = (value(name), value(plugin), more.is_empty()) else {
+        return Err(("42883", "pg_create_logical_replication_slot(slot_name, plugin [, temporary])".to_string()));
+    };
+    let on = |arg: Option<&str>| match value(arg) {
+        None => Ok(false),
+        Some(text) => slot_changes::boolean(&text).ok_or_else(|| ("22P02", format!("invalid input syntax for type boolean: \"{text}\""))),
+    };
+    for (arg, what) in [(two_phase, "twophase"), (failover, "failover")] {
+        if on(arg)? {
+            return Err(("0A000", format!("pg_create_logical_replication_slot: {what} is not supported")));
+        }
+    }
+    let slot = make_slot(database, state, text, &name, &plugin, on(temporary)?).await?;
+    let header = columns_of(0).iter().map(|c| c.to_string()).collect();
+    Ok((header, vec![slot.name.clone(), cdc::lsn_text(slot.created_at)]))
+}
+
+/// Runs a call that reads a slot: what is committed now, sent as it is read.
+/// A slot may be far behind, and one transaction of it larger than memory.
+async fn read_slot<S>(database: &Arc<Database>, stream: &mut S, asked: &SlotCall) -> io::Result<Result<(), Refusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let consume = asked.function == READS[0];
+    let call = match slot_changes::Call::parse(&asked.args, consume) {
+        Ok(call) => call,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let Some(slot) = cdc::slot(database.id, &call.slot) else {
+        return Ok(Err(slot_changes::missing(&call.slot)));
+    };
+    let Some(_using) = slot_changes::Using::take(&slot) else {
+        return Ok(Err(slot_changes::in_use(&call.slot)));
+    };
+    let mut walk = slot_changes::Walk::new(slot.clone(), &call, 0);
+    let mut next = match walk.transaction() {
+        Ok(next) => next,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let picked = &asked.picked;
+    let all = columns_of(asked.function);
+    let names: Vec<&str> = picked.iter().map(|i| all[*i]).collect();
+    text_rows(stream, &names, &[]).await?;
+    while let Some(t) = next {
+        let lsn = cdc::lsn_text(t.lsn);
+        let xid = t.xid.to_string();
+        let begin = [call.begin_line(&t)];
+        let mut begun = false;
+        if !call.skip_empty {
+            walk.given += slot_lines(stream, picked, &lsn, &xid, &begin).await?;
+            begun = true;
+        }
+        let mut changes = t.read();
+        loop {
+            let block = match changes.next_block() {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(e) => return Ok(Err(slot_changes::unreadable(&call.slot, &e))),
+            };
+            for some in block.chunks(256) {
+                if let Err(e) = crate::core::cancel::go_on() {
+                    return Ok(Err(("57014", e)));
+                }
+                if !begun {
+                    walk.given += slot_lines(stream, picked, &lsn, &xid, &begin).await?;
+                    begun = true;
+                }
+                let lines: Vec<String> = some.iter().map(cdc::text_change).collect();
+                walk.given += slot_lines(stream, picked, &lsn, &xid, &lines).await?;
+            }
+        }
+        if begun {
+            let commit = [call.commit_line(&t)];
+            walk.given += slot_lines(stream, picked, &lsn, &xid, &commit).await?;
+        }
+        next = match walk.transaction() {
+            Ok(next) => next,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    }
+    send_command_complete(stream, &format!("SELECT {}", walk.given)).await?;
+    if consume && let Some(position) = walk.next {
+        slot.confirm(position);
+    }
+    Ok(Ok(()))
 }
 
 /// Sends `lines` of one transaction as rows of the `picked` columns, and
@@ -748,7 +839,7 @@ where
                         Ok(Some(block)) => block,
                         Ok(None) => break,
                         // Its end is not sent, so the consumer keeps none of it.
-                        Err(e) => return Ok(Err(("58030", unreadable(name, &e)))),
+                        Err(e) => return Ok(Err(slot_changes::unreadable(name, &e))),
                     };
                     for change in block.iter() {
                         if !binary {
@@ -847,6 +938,35 @@ mod tests {
         assert!(!is_command("SELECT * FROM pg_replication_slots"));
         assert!(!is_command("INSERT INTO t VALUES ('pg_drop_replication_slot')"));
         assert!(!is_command("CREATE PUBLICATION p"));
+        for alone in [
+            "/* read */ select DATA, lsn from pg_catalog.pg_logical_slot_peek_changes ('s', '0/1'::pg_lsn, 5) as c ;",
+            "SELECT * FROM pg_logical_slot_get_changes('a;b', NULL, NULL, 'include-xids', '0') -- all of it",
+            "SELECT * FROM pg_logical_slot_get_changes(slot_name => 's', upto_lsn => NULL, upto_nchanges => 10)",
+            "SELECT * FROM pg_create_logical_replication_slot('s', 'test_decoding')",
+            "SELECT pg_create_logical_replication_slot('s', 'test_decoding', true)",
+            "SELECT pg_drop_replication_slot('s') AS gone",
+        ] {
+            assert!(is_command(alone), "{alone}");
+        }
+        // Any other statement is run as the statement it is.
+        for other in [
+            "SELECT 'pg_drop_replication_slot(1)'",
+            "SELECT 1 -- pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL) WHERE data LIKE 'BEGIN%'",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL) LIMIT 1",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL) c, t",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL) c(a, b, c)",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL); SELECT 1",
+            "SELECT * FROM pg_logical_slot_get_changes('s', pg_current_wal_lsn(), NULL)",
+            "SELECT count(*) FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT DISTINCT xid FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT data::jsonb FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT pg_drop_replication_slot('s') WHERE false",
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots",
+            "SELECT 'made' FROM pg_create_logical_replication_slot('s', 'test_decoding')",
+        ] {
+            assert!(!is_command(other), "{other}");
+        }
     }
 
     #[test]
@@ -855,11 +975,10 @@ mod tests {
             words("START_REPLICATION SLOT \"s1\" LOGICAL 1A/2B (proto_version '1', publication_names '\"a\",\"b\"')"),
             ["START_REPLICATION", "SLOT", "s1", "LOGICAL", "1A/2B", "(", "proto_version", "1", ",", "publication_names", "\"a\",\"b\"", ")"]
         );
-        assert_eq!(
-            call_arguments("SELECT * FROM pg_logical_slot_get_changes('s', NULL, 10)", "pg_logical_slot_get_changes"),
-            Some(vec!["s".to_string(), "NULL".to_string(), "10".to_string()])
-        );
-        assert_eq!(call_arguments("SELECT 1", "pg_drop_replication_slot"), None);
+        let call = slot_call("SELECT data, lsn FROM pg_logical_slot_get_changes('s', NULL, 10) AS \"C\"").unwrap();
+        assert_eq!(call.args, ["'s'", "NULL", "10"]);
+        assert_eq!((call.function, call.picked, call.alias.as_deref()), (2, vec![2, 0], Some("C")));
+        assert_eq!(slot_call("SELECT 1"), None);
     }
 
     #[tokio::test]

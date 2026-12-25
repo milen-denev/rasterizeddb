@@ -47,6 +47,10 @@ pub(crate) struct Session<'a> {
     pub setting: &'a dyn Fn(&str) -> Option<String>,
     /// The session's cursors, asked for only by a statement on `pg_cursors`.
     pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
+    /// Whether the session's running statement is rewritten: only then may it
+    /// be let read what its role may ([`slot_calls`]).
+    #[cfg_attr(not(feature = "logical_replication"), allow(dead_code))]
+    pub runs: bool,
 }
 
 /// What a privilege function is answered from.
@@ -103,6 +107,7 @@ pub(crate) fn names_any(sql: &str) -> bool {
         xact: 0,
         setting: &nothing,
         cursors: &no_cursors,
+        runs: false,
     };
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
 }
@@ -125,6 +130,7 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         xact: 0,
         setting: &empty,
         cursors: &no_cursors,
+        runs: false,
     };
     rewrite(sql, &session).ok().flatten()
 }
@@ -775,6 +781,7 @@ pub(crate) fn put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static st
         xact,
         setting: &setting,
         cursors: &no_cursors,
+        runs: false,
     };
     Some(rewrite(sql, &session).map(|text| text.unwrap_or_else(|| sql.to_string())))
 }
@@ -798,6 +805,7 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
         sql
     };
     broker_reads(sql, session)?;
+    slot_calls(sql, session)?;
     match from_session_relations(sql, session) {
         Some(relations) => Ok(Some(rewrite_values(&relations, session)?.unwrap_or(relations))),
         None => rewrite_values(sql, session),
@@ -865,6 +873,70 @@ fn broker_reads(sql: &str, session: &Session) -> Result<(), (&'static str, Strin
     Ok(())
 }
 
+/// Checks each call of a replication slot's functions in `sql`. The two that
+/// read a slot are let read once the session's role may
+/// (`slot_changes::let_statement_read`), for the reason [`broker_reads`]
+/// gives; the two that make and drop one are commands of their own
+/// (`logical_replication::is_command`), and in any other statement what is
+/// written around them would not be done.
+fn slot_calls(sql: &str, session: &Session) -> Result<(), (&'static str, String)> {
+    if !contains_ignore_ascii_case(sql, b"_slot") {
+        return Ok(());
+    }
+    let first = crate::core::sql_scan::after_leading_comments(sql);
+    // They name a function and call none.
+    if ["GRANT", "REVOKE", "COMMENT"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(first, w)) {
+        return Ok(());
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        let is = |names: [&str; 2]| names.iter().any(|n| word.eq_ignore_ascii_case(n));
+        let reads = is(["pg_logical_slot_get_changes", "pg_logical_slot_peek_changes"]);
+        if !reads && !is(["pg_create_logical_replication_slot", "pg_drop_replication_slot"]) {
+            continue;
+        }
+        // A column or a table of that name.
+        if !sql[i..].trim_start().starts_with('(') {
+            continue;
+        }
+        let word = word.to_ascii_lowercase();
+        if !cfg!(feature = "logical_replication") {
+            return Err(("0A000", format!("{word}: this build has no logical replication")));
+        }
+        if !session.superuser {
+            return Err(("42501", "permission denied: replication slots are used by a superuser".to_string()));
+        }
+        if !reads {
+            return Err((
+                "0A000",
+                format!("{word} is called alone, with constants, in a simple query: SELECT {word}(…)"),
+            ));
+        }
+        if defines_an_object(sql) {
+            return Err(("0A000", format!("{word} is not supported in a stored definition: it reads as the role that runs the statement")));
+        }
+        #[cfg(feature = "logical_replication")]
+        if session.runs {
+            crate::core::rql::slot_changes::let_statement_read();
+        }
+    }
+    Ok(())
+}
+
 /// Whether `sql` stores the query it holds, rather than runs it: any
 /// `CREATE` but a `CREATE … TABLE … AS`, and `ALTER`.
 fn defines_an_object(sql: &str) -> bool {
@@ -924,6 +996,10 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_has_role",
             // broker_reads
             "broker_read",
+            // slot_calls
+            "pg_logical_slot_",
+            "pg_create_logical_replication_slot",
+            "pg_drop_replication_slot",
         ])
         .expect("fixed patterns build")
 });
@@ -1970,6 +2046,7 @@ mod tests {
                 xact: 7,
                 setting: &|_| None,
                 cursors: &|| Vec::new(),
+                runs: false,
             };
             session.sees()(of)
         };
@@ -2004,6 +2081,7 @@ mod tests {
             xact: 7,
             setting: &|_| None,
             cursors: &|| Vec::new(),
+            runs: false,
         };
         let asked = |args: &str| privilege_answer("has_table_privilege", args, &session);
         for named in ["'cu'", "('cu')", "'cu'::text", "CAST(('cu') AS text)", "cast('cu'::name as varchar)", "'cu'::regclass"] {
@@ -2040,6 +2118,7 @@ mod tests {
                 xact: 7,
                 setting: &setting,
                 cursors: &|| Vec::new(),
+                runs: false,
             },
         )
     }

@@ -345,6 +345,23 @@ impl StatementCancel {
         self.held.lock().iter().any(|v| v.downcast_ref::<T>().is_some_and(&test))
     }
 
+    /// The `T` the statement holds, if it holds one.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn held<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let held = self.held.lock().iter().find(|v| (***v).is::<T>()).cloned();
+        held.and_then(|v| v.downcast::<T>().ok())
+    }
+
+    /// The client's own statement: this one, or the one it runs in at last.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn outermost(self: &Arc<Self>) -> Arc<Self> {
+        let mut statement = self;
+        while let Some(outer) = &statement.within {
+            statement = outer;
+        }
+        statement.clone()
+    }
+
     /// A large row of `bytes` bytes went into the result.
     pub fn note_large_result(&self, bytes: u64) {
         self.large_results.fetch_add(bytes, Ordering::Relaxed);

@@ -24,15 +24,68 @@ Cargo feature `logical_replication` (in the default set).
 | `START_REPLICATION SLOT s LOGICAL X/X (proto_version '1', publication_names 'p')` | streams until `CopyDone` |
 | `SELECT pg_create_logical_replication_slot('s', 'test_decoding' [, temporary])` | durable unless `temporary` is true |
 | `SELECT pg_drop_replication_slot('s')` | |
-| `SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)` | reads and consumes, as text |
-| `SELECT * FROM pg_logical_slot_peek_changes('s', NULL, NULL)` | reads without consuming |
+| `pg_logical_slot_get_changes('s', upto_lsn, upto_nchanges [, option, value …])` | in a `FROM`: reads and consumes, as text |
+| `pg_logical_slot_peek_changes('s', upto_lsn, upto_nchanges [, option, value …])` | in a `FROM`: reads without consuming |
 | `pg_replication_slots` | lists the database's slots (`temporary` says which kind) |
 
 All of it is for a superuser.
 
-The walsender commands and the slot functions are read from a **simple
-query** only (`psql`, a driver's replication API). `replication=database`
-in the startup packet is accepted and not required.
+The walsender commands, `pg_create_logical_replication_slot` and
+`pg_drop_replication_slot` are read from a **simple query** only (`psql`, a
+driver's replication API). The two functions are called alone, with constant
+arguments: a statement that does more with them (`WHERE`, `LIMIT`, an
+expression) is refused (`0A000`) and makes or drops nothing.
+`replication=database` in the startup packet is accepted and not required.
+
+## Reading a slot with SQL
+
+`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` are table
+functions: they stand in the `FROM` of any query, over the simple and the
+extended protocol, with `WHERE`, joins, `ORDER BY`, in a `CREATE TABLE … AS`
+or an `INSERT … SELECT`, and in a function's body.
+
+```sql
+SELECT data FROM pg_logical_slot_peek_changes('s', NULL, NULL) WHERE data LIKE 'table public.orders:%';
+INSERT INTO audit SELECT * FROM pg_logical_slot_get_changes('s', NULL, 1000);
+```
+
+- The columns are `lsn`, `xid` and `data`, all `text` (there is no `pg_lsn`
+  type; compare positions with `pg_wal_lsn_diff`).
+- `upto_lsn` is the last position to read, itself included, so the highest
+  `lsn` a peek showed takes just what it showed. `upto_nchanges` ends the read
+  after the transaction that reaches that many rows. `NULL` and zero are no
+  limit.
+- **What is read is consumed, not what is shown**, as in PostgreSQL: a
+  `WHERE` or `LIMIT` around `get_changes` leaves nothing in the slot of what
+  the call read. Limit the call, not the query.
+- The changes are consumed once the statement has succeeded. One that fails
+  consumes nothing, nor does a statement in a batch that is rolled back, or a
+  PL/pgSQL block whose error a handler took. In a `BEGIN` block they are
+  consumed with the statement: a later `ROLLBACK` does not bring them back.
+  Describing a statement and `EXPLAIN` read nothing; `EXPLAIN ANALYZE` runs it.
+- A `COMMIT` in a `DO` block or a procedure consumes what the body has read up
+  to there, so an error after it gives only what was read since. That is all of
+  what was read, the query of a `FOR` loop that still runs included: in a loop
+  that commits, read a part at each turn, not the whole in the `FOR`.
+- A statement reads a slot once for equal calls, however often it names them.
+  Each statement of a PL/pgSQL body or an SQL procedure reads for itself, a
+  loop's body apart from its `FOR` query, so a loop that takes changes until
+  there are none ends. (A loop that writes what it took to a table and commits
+  adds changes of its own to the slot: bound it.)
+- `SELECT *`, or some of the columns, from the call alone in a simple query
+  is sent as it is read and holds no more than a part of a transaction in
+  memory. Any other statement holds the rows of the call, charged to its
+  `statement_memory`: past 1,000,000 rows or 512 MB it is refused (`54000`);
+  read in parts with `upto_nchanges`. One transaction is never divided, so a
+  larger one is read with the call alone, or streamed.
+- Options are those of `test_decoding`: `include-xids` (on unless turned
+  off), `include-timestamp` (in UTC) and `skip-empty-xacts` are honoured.
+  `include-rewrites`, `only-local`, `force-binary` and `stream-changes` are
+  refused when turned on (`0A000`), an unknown option always (`22023`).
+- Not supported: the call in a select list
+  (`SELECT pg_logical_slot_get_changes(…)`), in `ROWS FROM (…)`, in a view or
+  another stored definition, and in a write on a node that replicates by
+  statements (`docs/replication.md`), whose peers have no such slot.
 
 ## How it works
 

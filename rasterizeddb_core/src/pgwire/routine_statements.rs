@@ -420,7 +420,12 @@ async fn run_sql_procedure(
     let last = statements.len();
     let mut ran = Ok(Ok(Vec::new()));
     let mut refused: Option<super::trigger_exec::Failure> = None;
+    // Each of its statements reads a replication slot for itself.
+    #[cfg(feature = "logical_replication")]
+    let slots = crate::core::rql::slot_changes::Body::begin();
     for (n, sql) in statements.iter().enumerate() {
+        #[cfg(feature = "logical_replication")]
+        slots.settle();
         #[cfg(feature = "sharding")]
         if let Some((code, message)) = super::one_shard::refusal(database, state, sql).await {
             refused = Some((code.to_string(), message));

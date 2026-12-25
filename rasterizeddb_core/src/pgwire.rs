@@ -4953,6 +4953,10 @@ struct SessionTransaction {
     /// (`broker_outbox`).
     #[cfg(feature = "broker")]
     outbox: broker_outbox::Outbox,
+    /// What the statements of an implicit block read of replication slots,
+    /// confirmed when it commits (`rql::slot_changes`).
+    #[cfg(feature = "logical_replication")]
+    slot_reads: Option<std::sync::Arc<crate::core::rql::slot_changes::Reads>>,
     /// Tables whose row files give their room back once the block has
     /// committed: an export moved or drained the rows that waited in them.
     #[cfg(feature = "columnar")]
@@ -8709,6 +8713,11 @@ pub(crate) fn describe_query<'a>(
     database: &'a Arc<Database>,
     query: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<(Vec<(String, DbType)>, bool)>>> + Send + 'a>> {
+    // Described, a replication slot is not read.
+    #[cfg(feature = "logical_replication")]
+    if crate::core::rql::slot_changes::named_in(query) {
+        return Box::pin(crate::core::rql::slot_changes::describing(describe_query_text(database, query)));
+    }
     Box::pin(describe_query_text(database, query))
 }
 
@@ -12138,6 +12147,12 @@ where
     };
     // `state.principal` is who the statement acts as (`SET ROLE`, a definer).
     crate::core::js::begin_statement(&cancel, database.id, &state.principal.name);
+    // What the batch before it read of a replication slot is not confirmed
+    // yet: this one reads on from there.
+    #[cfg(feature = "logical_replication")]
+    if !nested && let Some(reads) = state.transaction.as_ref().and_then(|t| t.slot_reads.clone()) {
+        cancel.hold(reads);
+    }
 
     // Published for the length of the statement, so a CancelRequest finds
     // *this* statement's signal and nothing else. The guard clears the slot on
@@ -12383,13 +12398,35 @@ where
     // for itself go, before its client hears.
     state.advisory.end_statement(state.transaction.is_some());
     // O's scope has ended, so its locks are released: now the reply's end.
+    #[cfg(feature = "logical_replication")]
+    let mut refused = false;
     if let Some(hold) = signal.held_reply() {
         let held = std::mem::take(&mut *hold.lock());
+        #[cfg(feature = "logical_replication")]
+        {
+            refused = held.error;
+        }
         if !held.bytes.is_empty() {
             stream.write_all(&held.bytes).await?;
             if held.error {
                 stream.flush().await?;
             }
+        }
+    }
+    // What it read of a replication slot is consumed now that it has
+    // succeeded, whatever becomes of its client's block, as in PostgreSQL. A
+    // batch's own block may still take the statement back: at its commit.
+    #[cfg(feature = "logical_replication")]
+    if let Some(reads) = crate::core::rql::slot_changes::Reads::of(&signal) {
+        let failed = result.is_err() || state.statement_failed || refused;
+        match &mut state.transaction {
+            _ if failed => reads.let_go(),
+            Some(t) if t.failed => reads.let_go(),
+            Some(t) if t.implicit => {
+                reads.settle(&signal, 0);
+                t.slot_reads = Some(reads);
+            }
+            _ => reads.confirm(),
         }
     }
     if let Some(given) = &given
@@ -13930,6 +13967,8 @@ where
         None if crate::core::rql::statement_snapshot::is_read_only(stmt) => {
             state.row_columns = RowColumns::Unread;
             let mut left = COLUMN_REREADS;
+            #[cfg(feature = "logical_replication")]
+            let slots = crate::core::rql::slot_changes::mark();
             loop {
                 let ran = crate::core::rql::statement_snapshot::scope(execute_single_statement(
                     database,
@@ -13949,6 +13988,8 @@ where
                 }
                 state.statement_failed = false;
                 state.undo_statement_settings();
+                #[cfg(feature = "logical_replication")]
+                crate::core::rql::slot_changes::back_to(slots);
                 tokio::task::yield_now().await;
             }
         }
@@ -13971,6 +14012,8 @@ where
             || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt)).await =>
         {
             let replays = if state.current_tx().is_none() { WIRE_REPLAYS } else { 1 };
+            #[cfg(feature = "logical_replication")]
+            let slots = crate::core::rql::slot_changes::mark();
             for attempt in 1..=replays {
                 state.defer_conflict = attempt < replays;
                 state.deferred_conflict = false;
@@ -13993,6 +14036,8 @@ where
                 }
                 state.deferred_conflict = false;
                 state.undo_statement_settings();
+                #[cfg(feature = "logical_replication")]
+                crate::core::rql::slot_changes::back_to(slots);
                 tokio::task::yield_now().await;
             }
             Ok(())
@@ -21408,6 +21453,8 @@ fn open_block(
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
         outbox: broker_outbox::Outbox::default(),
+        #[cfg(feature = "logical_replication")]
+        slot_reads: None,
         #[cfg(feature = "columnar")]
         compact_after: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
@@ -21568,6 +21615,8 @@ async fn commit_block(
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
     let outbox = std::mem::take(&mut t.outbox);
+    #[cfg(feature = "logical_replication")]
+    let slot_reads = t.slot_reads.take();
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
     // A message is durable in its topic within moments, whatever this
@@ -21603,6 +21652,10 @@ async fn commit_block(
         state.cursors.committed(block);
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
+        }
+        #[cfg(feature = "logical_replication")]
+        if let Some(reads) = slot_reads {
+            reads.confirm();
         }
         #[cfg(feature = "broker")]
         broker_outbox::sent_after_commit(database, outbox).await;
@@ -23673,6 +23726,7 @@ fn session_rewrite(
             xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
             cursors: &cursors,
+            runs: true,
         },
     )
 }

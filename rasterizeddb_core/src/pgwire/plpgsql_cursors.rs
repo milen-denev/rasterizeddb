@@ -243,6 +243,8 @@ pub(super) async fn each_row(
         return Ok(Err(("42601".into(), "cursor FOR loop must have only one target variable".into())));
     };
     let was_named = vars[at].2.is_some();
+    #[cfg(feature = "logical_replication")]
+    let slots = crate::core::rql::slot_changes::Body::begin();
     let args = Opened::Bound(args.map(str::to_string));
     let name = match Box::pin(open(database, state, ctx, &cursor, "", &args, (new.as_ref(), old.as_ref()), vars)).await? {
         Ok(name) => name,
@@ -252,6 +254,9 @@ pub(super) async fn each_row(
         Ok(found) => found,
         Err(e) => return Ok(Err(failure_of(state, e, true))),
     };
+    // Its rows are here: what a slot gave is not kept for the loop.
+    #[cfg(feature = "logical_replication")]
+    slots.settle();
     // The loop's own record, whatever is declared with its name.
     let own = [(target.clone(), RECORD.to_string(), None)];
     plpgsql_statements::hide_fields(vars, target);

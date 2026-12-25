@@ -124,6 +124,16 @@ pub async fn fold_repeated(sql: &str, database: &rclite::Arc<crate::core::databa
     }
     let is = |word: &str| first_word(sql).is_some_and(|w| w.eq_ignore_ascii_case(word));
     let alters = is("ALTER");
+    // The peers have no such slot, and a slot gives its changes once.
+    if replicated
+        && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_logical_slot_")
+        && writes_slot_changes(sql)
+    {
+        return Fold::Refused(
+            "a write that reads a replication slot is not supported on a node that replicates: its peers run the statement again, and have no such slot"
+                .to_string(),
+        );
+    }
     let resolved = if alters || is("CREATE") { schema_text::resolved(sql, database) } else { None };
     let text = resolved.as_deref().unwrap_or(sql);
     let folded = if replicated {
@@ -143,6 +153,19 @@ pub async fn fold_repeated(sql: &str, database: &rclite::Arc<crate::core::databa
         (Fold::Unchanged, Some(text)) => Fold::Rewritten(text),
         (folded, _) => folded,
     }
+}
+
+/// Whether `sql` writes what it reads of a replication slot
+/// (`rql::slot_changes`).
+fn writes_slot_changes(sql: &str) -> bool {
+    let query = match crate::core::rql::ctas::parse(sql) {
+        Some(made) => &sql[made.query_span],
+        None if write_kind(sql).is_some() => sql,
+        None => return false,
+    };
+    crate::core::rql::lock_set::function_references(query)
+        .iter()
+        .any(|f| ["pg_logical_slot_get_changes", "pg_logical_slot_peek_changes"].iter().any(|n| f.name.eq_ignore_ascii_case(n)))
 }
 
 /// See the module documentation. `sql` is one statement.
@@ -936,6 +959,17 @@ mod tests {
             Some("ALTER TABLE t ADD COLUMN w int NOT NULL DEFAULT 23, ADD k int, ALTER COLUMN w SET DEFAULT g_s(2)")
         );
         assert_eq!(with_filled_columns("ALTER TABLE t ADD COLUMN k int DEFAULT 1", &filled), None);
+    }
+
+    #[test]
+    fn a_write_of_a_slots_changes_is_told() {
+        let call = "pg_logical_slot_get_changes('s', NULL, NULL)";
+        for sql in [format!("INSERT INTO t SELECT data FROM {call}"), format!("CREATE TABLE t AS SELECT * FROM {call} c")] {
+            assert!(writes_slot_changes(&sql), "{sql}");
+        }
+        for sql in [format!("SELECT * FROM {call}"), "INSERT INTO t VALUES ('pg_logical_slot_get_changes(1)')".to_string()] {
+            assert!(!writes_slot_changes(&sql), "{sql}");
+        }
     }
 
     fn rewritten(sql: &str) -> String {

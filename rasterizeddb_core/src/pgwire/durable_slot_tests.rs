@@ -570,3 +570,325 @@ async fn telling_a_slot_logs_an_outcome_only_where_it_is_missing() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+
+// ------------------------------------------- the slot functions in a FROM
+
+/// A database with a slot `name` and three transactions of one row in it:
+/// nine lines.
+async fn three_commits(name: &str) -> (Arc<Database>, super::owner_tests::Session) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT PRIMARY KEY, note TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE names (id INT PRIMARY KEY, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO names VALUES (1, 'one'), (2, 'table public.ev: INSERT: id[integer]:2 note[text]:''n2''')").await;
+    ok(&db, &mut s, &format!("SELECT pg_create_logical_replication_slot('{name}', 'test_decoding')")).await;
+    for id in 1..=3 {
+        ok(&db, &mut s, &format!("INSERT INTO ev VALUES ({id}, 'n{id}')")).await;
+    }
+    (db, s)
+}
+
+fn show(rows: Rows) -> Vec<String> {
+    rows.into_iter().map(|r| r.into_iter().map(|c| c.unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("|")).collect()
+}
+
+/// How many lines the slot holds.
+async fn left(db: &Arc<Database>, s: &mut super::owner_tests::Session, slot: &str) -> usize {
+    ok(db, s, &format!("SELECT * FROM pg_logical_slot_peek_changes('{slot}', NULL, NULL)")).await.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_is_read_in_any_from() {
+    let (db, mut s) = three_commits("sf_any").await;
+    let peek = "pg_logical_slot_peek_changes('sf_any', NULL, NULL)";
+    for (sql, want) in [
+        (format!("SELECT count(*) FROM {peek}"), vec!["9"]),
+        (format!("SELECT count(*) FROM {peek} WHERE data LIKE 'table%'"), vec!["3"]),
+        (format!("SELECT data FROM {peek} c WHERE c.data LIKE '%INSERT%' ORDER BY data DESC LIMIT 1"), vec![
+            "table public.ev: INSERT: id[integer]:3 note[text]:'n3'",
+        ]),
+        (format!("SELECT n.id FROM {peek} c JOIN names n ON n.name = c.data"), vec!["2"]),
+        (format!("SELECT count(DISTINCT xid::bigint) FROM {peek}"), vec!["3"]),
+        (format!("SELECT a FROM {peek} AS c(l, x, a) WHERE a LIKE 'table%' LIMIT 1"), vec![
+            "table public.ev: INSERT: id[integer]:1 note[text]:'n1'",
+        ]),
+        (format!("WITH c AS (SELECT data FROM {peek}) SELECT count(*) FROM c a, c b"), vec!["81"]),
+        (format!("SELECT (SELECT count(*) FROM {peek}) + 1"), vec!["10"]),
+        ("SELECT count(*) FROM pg_catalog.pg_logical_slot_peek_changes('sf_any', NULL, 1 + 1)".to_string(), vec!["3"]),
+        // The name alone, in a string or a comment, is none of the function.
+        ("SELECT 'pg_logical_slot_get_changes(1)' /* pg_drop_replication_slot('sf_any') */".to_string(), vec!["pg_logical_slot_get_changes(1)"]),
+    ] {
+        assert_eq!(show(ok(&db, &mut s, &sql).await), want, "{sql}");
+    }
+    assert_eq!(left(&db, &mut s, "sf_any").await, 9);
+    // Copied away, and consumed by that.
+    ok(&db, &mut s, "CREATE TABLE copied AS SELECT * FROM pg_logical_slot_get_changes('sf_any', NULL, 1) WHERE data LIKE 'table%'").await;
+    assert_eq!(show(ok(&db, &mut s, "SELECT data FROM copied").await), ["table public.ev: INSERT: id[integer]:1 note[text]:'n1'"]);
+    // (What the copy itself wrote is in the slot too.)
+    ok(&db, &mut s, "INSERT INTO names SELECT 10, max(data) FROM pg_logical_slot_get_changes('sf_any', NULL, NULL) WHERE data LIKE '%n2%'").await;
+    assert_eq!(
+        show(ok(&db, &mut s, "SELECT name FROM names WHERE id = 10").await),
+        ["table public.ev: INSERT: id[integer]:2 note[text]:'n2'"]
+    );
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_any')").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upto_lsn_and_the_options_hold_on_both_paths() {
+    let (db, mut s) = three_commits("sf_upto").await;
+    let all = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('sf_upto', NULL, NULL)").await;
+    let second = all[3][0].clone().unwrap();
+    for upto in [format!("'{second}'"), format!("'{second}'::pg_lsn")] {
+        let call = format!("pg_logical_slot_peek_changes('sf_upto', {upto}, NULL)");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {call}")).await, all[..6], "{upto}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {call} WHERE true")).await, all[..6], "{upto}");
+    }
+    for tail in ["", " WHERE true"] {
+        let read = |options: &str| format!("SELECT data FROM pg_logical_slot_peek_changes('sf_upto', NULL, 1, {options}){tail}");
+        assert_eq!(
+            show(ok(&db, &mut s, &read("'include-xids', '0', 'skip-empty-xacts', '1'")).await),
+            ["BEGIN", "table public.ev: INSERT: id[integer]:1 note[text]:'n1'", "COMMIT"],
+            "{tail}"
+        );
+        for (options, code) in [("'no-such', '1'", "22023"), ("'only-local', '1'", "0A000"), ("'include-xids'", "22023")] {
+            let e = q(&db, &mut s, &read(options)).await.expect_err(options);
+            assert!(e.contains(code), "{options}{tail}: {e}");
+        }
+        let e = q(&db, &mut s, &format!("SELECT * FROM pg_logical_slot_get_changes('sf_upto', 'x', NULL){tail}")).await.expect_err("no lsn");
+        assert!(e.contains("22P02"), "{e}");
+        let e = q(&db, &mut s, &format!("SELECT * FROM pg_logical_slot_get_changes('sf_none', NULL, NULL){tail}")).await.expect_err("no slot");
+        assert!(e.contains("42704"), "{e}");
+    }
+    // Up to what was seen: that is taken, and no more.
+    ok(&db, &mut s, &format!("SELECT * FROM pg_logical_slot_get_changes('sf_upto', '{second}', NULL)")).await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('sf_upto', NULL, NULL)").await, all[6..]);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_upto')").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_are_consumed_once_their_statement_succeeded() {
+    let (db, mut s) = three_commits("sf_once").await;
+    let get = "pg_logical_slot_get_changes('sf_once', NULL, NULL)";
+    for failing in [
+        format!("SELECT 1 / (count(*) - 9) FROM {get}"),
+        format!("SELECT no_such_column FROM {get}"),
+        // Several statements of one query are one transaction.
+        format!("SELECT count(*) FROM {get}; SELECT 1 / 0"),
+    ] {
+        q(&db, &mut s, &failing).await.expect_err(&failing);
+        assert_eq!(left(&db, &mut s, "sf_once").await, 9, "{failing}");
+    }
+    ok(&db, &mut s, &format!("EXPLAIN SELECT count(*) FROM {get}")).await;
+    assert_eq!(left(&db, &mut s, "sf_once").await, 9, "explained, not read");
+    // Handled in a PL/pgSQL block, the error took the read back.
+    ok(
+        &db,
+        &mut s,
+        &format!("DO $$ BEGIN BEGIN PERFORM count(*) FROM {get}; RAISE EXCEPTION 'no'; EXCEPTION WHEN others THEN NULL; END; END $$"),
+    )
+    .await;
+    assert_eq!(left(&db, &mut s, "sf_once").await, 9, "taken back by the handler");
+    // Named twice, it is read once.
+    let twice = format!("SELECT (SELECT count(*) FROM {get}), (SELECT count(*) FROM {get})");
+    assert_eq!(show(ok(&db, &mut s, &twice).await), ["9|9"]);
+    assert_eq!(left(&db, &mut s, "sf_once").await, 0);
+    // Consumed in a block that is rolled back, as in PostgreSQL.
+    ok(&db, &mut s, "INSERT INTO ev VALUES (4, 'n4')").await;
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(show(ok(&db, &mut s, &format!("SELECT count(*) FROM {get}")).await), ["3"]);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(left(&db, &mut s, "sf_once").await, 0);
+    // A batch reads on where the statement before it stopped.
+    ok(&db, &mut s, "INSERT INTO ev VALUES (5, 'n5')").await;
+    ok(&db, &mut s, "INSERT INTO ev VALUES (6, 'n6')").await;
+    let one = "SELECT max(data) FROM pg_logical_slot_get_changes('sf_once', NULL, 1)";
+    let batch = show(ok(&db, &mut s, &format!("{one}; {one}")).await);
+    assert!(batch.len() == 2 && batch[0].contains("n5") && batch[1].contains("n6"), "{batch:?}");
+    assert_eq!(left(&db, &mut s, "sf_once").await, 0);
+    // And so does a loop, which ends when there are none left.
+    for id in 7..10 {
+        ok(&db, &mut s, &format!("INSERT INTO ev VALUES ({id}, 'n')")).await;
+    }
+    ok(
+        &db,
+        &mut s,
+        "CREATE FUNCTION drained() RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; total int := 0; turns int := 0; BEGIN \
+         LOOP SELECT count(*) INTO n FROM pg_logical_slot_get_changes('sf_once', NULL, 1); EXIT WHEN n = 0 OR turns > 9; \
+         total := total + n; turns := turns + 1; END LOOP; RETURN total; END $$",
+    )
+    .await;
+    assert_eq!(show(ok(&db, &mut s, "SELECT drained()").await), ["9"]);
+    assert_eq!(left(&db, &mut s, "sf_once").await, 0);
+    let slot = crate::core::cdc::slot(db.id, "sf_once").unwrap();
+    assert!(!slot.streaming.load(std::sync::atomic::Ordering::Acquire), "nobody reads it now");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_once')").await;
+}
+
+/// What `INSERT INTO ev VALUES (id, 'n<id>')` is told as.
+fn told(id: u32) -> String {
+    format!("table public.ev: INSERT: id[integer]:{id} note[text]:'n{id}'")
+}
+
+const TAKEN: &str = "SELECT data FROM audit ORDER BY data";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_statement_of_a_routine_reads_on() {
+    // (The audit's own rows are in the slot too, once they are committed.)
+    let waiting = |slot: &str| format!("SELECT data FROM pg_logical_slot_peek_changes('{slot}', NULL, NULL) WHERE data LIKE 'table public.ev:%'");
+    let get = "pg_logical_slot_get_changes('sf_each', NULL, 1)";
+    let take = format!("INSERT INTO audit SELECT data FROM {get} WHERE data LIKE 'table public.ev:%'");
+    let next = format!("SELECT max(data) INTO n FROM {get}; INSERT INTO audit VALUES (r.d); INSERT INTO audit VALUES (n);");
+    for (make, run) in [
+        (format!("CREATE PROCEDURE taken() LANGUAGE sql AS $$ {take}; {take} $$"), "CALL taken()"),
+        // An equal call in a loop's body is not given the loop's own rows.
+        (
+            format!(
+                "CREATE FUNCTION taken() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; n text; BEGIN \
+                 FOR r IN SELECT max(data) AS d FROM {get} LOOP {next} END LOOP; RETURN 1; END $$"
+            ),
+            "SELECT taken()",
+        ),
+        (
+            format!(
+                "CREATE FUNCTION taken() RETURNS int LANGUAGE plpgsql AS $$ DECLARE c CURSOR FOR SELECT max(data) AS d FROM {get}; n text; BEGIN \
+                 FOR r IN c LOOP {next} END LOOP; RETURN 1; END $$"
+            ),
+            "SELECT taken()",
+        ),
+    ] {
+        let (db, mut s) = three_commits("sf_each").await;
+        ok(&db, &mut s, "CREATE TABLE audit (data TEXT)").await;
+        ok(&db, &mut s, &make).await;
+        ok(&db, &mut s, run).await;
+        assert_eq!(show(ok(&db, &mut s, TAKEN).await), [told(1), told(2)], "{make}");
+        assert_eq!(show(ok(&db, &mut s, &waiting("sf_each")).await), [told(3)], "{make}");
+        ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_each')").await;
+    }
+}
+
+/// What a body has committed is not given again by an error after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_in_a_body_consumes_what_was_read_before_it() {
+    let body = "BEGIN FOR i IN 1..3 LOOP \
+                INSERT INTO audit SELECT data FROM pg_logical_slot_get_changes('sf_commit', NULL, 1) WHERE data LIKE 'table public.ev:%'; \
+                IF i = 3 THEN RAISE EXCEPTION 'stop'; END IF; COMMIT; END LOOP; END";
+    for (make, run) in [
+        (None, format!("DO $$ {body} $$")),
+        (Some(format!("CREATE PROCEDURE taken() LANGUAGE plpgsql AS $$ {body} $$")), "CALL taken()".to_string()),
+    ] {
+        let (db, mut s) = three_commits("sf_commit").await;
+        ok(&db, &mut s, "CREATE TABLE audit (data TEXT)").await;
+        if let Some(make) = &make {
+            ok(&db, &mut s, make).await;
+        }
+        let e = q(&db, &mut s, &run).await.expect_err("the third turn fails");
+        assert!(e.contains("stop"), "{run}: {e}");
+        assert_eq!(show(ok(&db, &mut s, TAKEN).await), [told(1), told(2)], "{run}");
+        let slot = crate::core::cdc::slot(db.id, "sf_commit").unwrap();
+        assert!(!slot.streaming.load(std::sync::atomic::Ordering::Acquire), "nobody reads it now");
+        // The third, whose turn was undone, is the next one.
+        let next = "SELECT max(data) FROM pg_logical_slot_get_changes('sf_commit', NULL, 1)";
+        assert_eq!(show(ok(&db, &mut s, next).await), [told(3)], "{run}");
+        ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_commit')").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_slot_function_cannot_do_is_refused() {
+    let (db, mut s) = three_commits("sf_not").await;
+    for (sql, code) in [
+        ("CREATE VIEW v AS SELECT * FROM pg_logical_slot_peek_changes('sf_not', NULL, NULL)", "0A000"),
+        ("SELECT pg_drop_replication_slot('sf_not') WHERE false", "0A000"),
+        ("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots", "0A000"),
+        ("SELECT * FROM pg_create_logical_replication_slot('sf_more', 'test_decoding') LIMIT 0", "0A000"),
+        ("SELECT * FROM pg_create_logical_replication_slot('sf_more', 'test_decoding', false, true)", "0A000"),
+        ("SELECT * FROM ROWS FROM (pg_logical_slot_get_changes('sf_not', NULL, NULL), generate_series(1, 2))", "0A000"),
+    ] {
+        let e = q(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    assert!(crate::core::cdc::slot(db.id, "sf_more").is_none());
+    ok(&db, &mut s, "CREATE ROLE sf_reader LOGIN").await;
+    ok(&db, &mut s, "SET ROLE sf_reader").await;
+    for tail in ["", " WHERE true"] {
+        let sql = format!("SELECT * FROM pg_logical_slot_get_changes('sf_not', NULL, NULL){tail}");
+        let e = q(&db, &mut s, &sql).await.expect_err("not a superuser");
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "RESET ROLE").await;
+    // A slot someone reads is theirs.
+    let slot = crate::core::cdc::slot(db.id, "sf_not").unwrap();
+    let reader = crate::core::rql::slot_changes::Using::take(&slot).unwrap();
+    for tail in ["", " WHERE true"] {
+        let sql = format!("SELECT * FROM pg_logical_slot_get_changes('sf_not', NULL, NULL){tail}");
+        let e = q(&db, &mut s, &sql).await.expect_err("in use");
+        assert!(e.contains("55006"), "{sql}: {e}");
+    }
+    drop(reader);
+    let kept = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('sf_not', NULL, NULL)").await;
+    assert_eq!(changes(&kept).iter().filter(|l| l.contains("public.ev:")).count(), 3);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_not')").await;
+}
+
+/// Over the extended protocol: described by its columns with nothing read,
+/// and consumed when it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_is_read_by_a_prepared_statement() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (db, mut s) = three_commits("sf_ext").await;
+    let mut other = session(&db);
+    let (mut server, mut client) = tokio::io::duplex(1 << 20);
+    let serve = Box::pin(super::run_message_loop_inner(&db, &mut other.state, &mut server));
+    let message = |tag: u8, body: &[u8]| {
+        let mut m = vec![tag];
+        m.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    };
+    async fn answer(client: &mut tokio::io::DuplexStream) -> Vec<(u8, Vec<u8>)> {
+        let mut got = Vec::new();
+        loop {
+            let tag = client.read_u8().await.unwrap();
+            let len = client.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            client.read_exact(&mut body).await.unwrap();
+            assert_ne!(tag, b'E', "{}", String::from_utf8_lossy(&body));
+            got.push((tag, body));
+            if tag == b'Z' {
+                return got;
+            }
+        }
+    }
+    let sql = "SELECT * FROM pg_logical_slot_get_changes($1, NULL, $2) WHERE data LIKE 'table%'";
+    let drive = async {
+        let mut prepare = message(b'P', format!("p\0{sql}\0\0\0").as_bytes());
+        prepare.extend(message(b'D', b"Sp\0"));
+        prepare.extend(message(b'S', b""));
+        client.write_all(&prepare).await.unwrap();
+        let described = answer(&mut client).await;
+        let columns = &described.iter().find(|(tag, _)| *tag == b'T').expect("its columns").1;
+        assert_eq!(columns[..2], [0, 3]);
+        for name in ["lsn\0", "xid\0", "data\0"] {
+            assert!(String::from_utf8_lossy(columns).contains(name), "{name}");
+        }
+        assert_eq!(left(&db, &mut s, "sf_ext").await, 9, "described, not read");
+        let mut bind = b"\0p\0\0\0\0\x02".to_vec();
+        for value in ["sf_ext", "4"] {
+            bind.extend_from_slice(&(value.len() as i32).to_be_bytes());
+            bind.extend_from_slice(value.as_bytes());
+        }
+        bind.extend_from_slice(&[0, 0]);
+        let mut run = message(b'B', &bind);
+        run.extend(message(b'E', b"\0\0\0\0\0"));
+        run.extend(message(b'S', b""));
+        client.write_all(&run).await.unwrap();
+        let ran = answer(&mut client).await;
+        assert_eq!(ran.iter().filter(|(tag, _)| *tag == b'D').count(), 2);
+        // The second transaction reached four lines; the third is left.
+        assert_eq!(left(&db, &mut s, "sf_ext").await, 3);
+        client.write_all(&message(b'X', b"")).await.unwrap();
+    };
+    let (served, ()) = tokio::join!(serve, drive);
+    served.expect("the session ended cleanly");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_ext')").await;
+}

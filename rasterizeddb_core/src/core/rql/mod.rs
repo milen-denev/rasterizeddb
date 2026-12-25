@@ -114,6 +114,8 @@ pub mod named_arguments;
 pub(crate) mod named_types;
 pub mod pg_functions;
 pub mod table_functions;
+#[cfg(feature = "logical_replication")]
+pub(crate) mod slot_changes;
 pub(crate) mod long_series;
 pub(crate) mod window_join;
 pub mod expr;
