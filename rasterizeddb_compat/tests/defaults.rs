@@ -173,7 +173,7 @@ async fn an_unsupported_default_expression_is_refused_at_declaration() {
     let err = run(&pool, "CREATE TABLE f (id INTEGER NOT NULL, x INTEGER DEFAULT some_func(1))")
         .await
         .expect_err("should be refused");
-    assert!(err.contains("not supported"), "{}", err);
+    assert!(err.contains("function some_func(integer) does not exist"), "{}", err);
 }
 
 /// A column whose *name* contains the keyword must not be read as a clause.

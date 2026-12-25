@@ -333,6 +333,8 @@ mod j3_routine_tests;
 #[cfg(test)]
 mod k1_function_tests;
 #[cfg(test)]
+mod m1_feature_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
@@ -6578,6 +6580,8 @@ where
         };
         // A write of a view, whose table has the columns' types.
         let through_view = Box::pin(view_writes::described(database, &domain_free)).await;
+        // The functions read, whose parameters are types of the statement's.
+        Box::pin(crate::core::rql::functions::may_call_a_routine(database, read)).await;
         let reported = param_infer::infer(database, through_view.as_deref().unwrap_or(&domain_free), &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {
@@ -10799,6 +10803,7 @@ where
     // The fault of a row a subquery read, whatever read the subquery and
     // what it said around it ("the subquery for 'q' failed: …"):
     // PostgreSQL's words.
+    let whole = message;
     let of_a_subquery = failed_within(message);
     let (sqlstate, message) = match of_a_subquery {
         // (A `RAISE` in a body may say either, under its own code.)
@@ -10809,9 +10814,18 @@ where
         _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
         // (Of two types in one column of its own set operation.)
         _ if error_position::of_a_document(of_a_subquery).1.is_some() => ("22P02", of_a_subquery),
-        _ if of_a_subquery.len() < message.len() && of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
-        _ if of_a_subquery.len() < message.len() && of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
-        _ => (sqlstate, message),
+        _ if of_a_subquery.len() == message.len() || crate::core::notice::raised(message).is_some() => (sqlstate, message),
+        _ if of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
+        _ if of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
+        // (A reader that knew no code for it said it was a shape there is not.)
+        _ if matches!(sqlstate, "0A000" | "XX000") => match sqlstate_in(of_a_subquery, &state.error_text) {
+            "XX000" | "42601" => match refine_syntax_sqlstate("42601", of_a_subquery) {
+                "42601" => (sqlstate, of_a_subquery),
+                own => (own, of_a_subquery),
+            },
+            own => (own, of_a_subquery),
+        },
+        _ => (sqlstate, of_a_subquery),
     };
     // A value no label of its enum type, which the column's constraint
     // caught: PostgreSQL's 22P02, as a cast of it reports (`user_types`).
@@ -10918,7 +10932,8 @@ where
     let message = shown.as_deref().unwrap_or(message);
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
-    let diagnosed = undefined_names::subject(message).filter(|_| !raised).and_then(|function| {
+    let subject = undefined_names::subject(message).or_else(|| undefined_names::subject(whole));
+    let diagnosed = subject.filter(|_| !raised).and_then(|function| {
         let database = state.catalog.get(&state.database_name)?;
         undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
     });
@@ -20347,7 +20362,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // as XX000. The vaults' own codes are here too (an unknown key 42704, an
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
-        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "22004", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
         "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
@@ -20433,7 +20448,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "40001";
     }
     // A row no partition takes, as MERGE and a function pass it on.
-    if has("no partition of relation \"") {
+    if has("no partition of relation ") && has(" found for row") {
         return "23514";
     }
     // Partitions another transaction dropped or made meanwhile
@@ -21472,13 +21487,19 @@ where
 ///
 /// A `;` inside a string literal, a quoted identifier, or a comment is text,
 /// not a separator. Fragments that hold nothing but comments or whitespace are
-/// dropped rather than sent on to be rejected.
+/// dropped rather than sent on to be rejected. So is one of the body `BEGIN
+/// ATOMIC …; END` of a `CREATE FUNCTION`: apart, its `END` ended the
+/// session's transaction.
 pub(crate) fn split_statements(query: &str) -> Vec<String> {
     let bytes = query.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let atomic = crate::core::sql_scan::contains_ignore_ascii_case(query, b"atomic");
+    // The word before, where a body is looked for, and how many `END`s one is
+    // from its own.
+    let (mut before, mut open) = ("", 0usize);
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -21506,16 +21527,30 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                 }
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+                i = crate::core::sql_scan::block_comment_end(bytes, i);
             }
-            b';' => {
+            b';' if open == 0 => {
                 out.push(query[start..i].to_string());
                 i += 1;
                 start = i;
+                before = "";
+            }
+            _ if atomic && crate::core::sql_scan::is_identifier_byte(c) => {
+                let word = i;
+                while i < bytes.len() && crate::core::sql_scan::is_identifier_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = &query[word..i];
+                let is = |other: &str| word.eq_ignore_ascii_case(other);
+                if open > 0 {
+                    open = if is("CASE") { open + 1 } else if is("END") { open - 1 } else { open };
+                } else if is("ATOMIC")
+                    && before.eq_ignore_ascii_case("BEGIN")
+                    && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(&query[start..]).trim_start(), "CREATE")
+                {
+                    open = 1;
+                }
+                before = word;
             }
             _ => i += 1,
         }
@@ -28093,7 +28128,8 @@ fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
 
 /// What failed in a subquery, a WITH clause, a LATERAL item or a foreign key's
 /// action, without what was said around it; the message itself where nothing
-/// was. (Not from any `failed: ` on: a `RAISE` may say that of its own.)
+/// was. (Not from any `failed: ` on: a `RAISE` may say that of its own.) A code
+/// `notice::within` put before all of it goes too.
 fn failed_within(message: &str) -> &str {
     const AROUND: [(&str, &str); 5] = [
         ("subquery failed: ", ""),
@@ -28102,7 +28138,16 @@ fn failed_within(message: &str) -> &str {
         ("the LATERAL item '", "' failed: "),
         ("foreign key \"", "\" failed: "),
     ];
-    let mut within = message;
+    let mut within = match message.split_once(": ") {
+        Some((code, rest))
+            if code.len() == 5
+                && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                && AROUND.iter().any(|(lead, end)| rest.strip_prefix(lead).is_some_and(|r| r.contains(end))) =>
+        {
+            rest
+        }
+        _ => message,
+    };
     while let Some(rest) = AROUND.iter().find_map(|(lead, end)| within.strip_prefix(lead)?.split_once(end).map(|(_, rest)| rest)) {
         within = rest;
     }
@@ -31123,6 +31168,9 @@ mod foreign_key_field_tests {
         assert_eq!(duplicate_key_fields(&whole), Some((plain, "Key (a, b)=(1, x: key (y) already exists.".to_string())));
         assert_eq!(failed_within(&format!("the WITH clause 'a' failed: the subquery for 'b' failed: {plain}")), plain);
         assert_eq!(failed_within("subquery failed: division by zero"), "division by zero");
+        assert_eq!(failed_within("22004: the subquery for 'q' failed: no null"), "no null");
+        assert_eq!(failed_within("22004: no null"), "22004: no null");
+        assert_eq!(super::sqlstate_for("no partition of relation \"p\" found for row (partition key \"a\" is '1')"), "23514");
         // What the key holds does not say what failed.
         for value in ["deadlock detected", "could not serialize access", "it's canceling statement"] {
             assert_eq!(super::sqlstate_for(&format!("{plain}: key (a)=({value}) already exists")), "23505");

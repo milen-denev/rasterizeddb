@@ -1358,10 +1358,18 @@ fn quote_numeric_operands(sql: &str) -> Option<String> {
 /// oids (`c.oid = …`, `indrelid = …`, `attrelid IN (…, …)`): what PostgreSQL
 /// reads as an oid there, however it prints.
 fn compared_with_an_oid(sql: &str, start: usize, end: usize) -> bool {
-    compared_with(sql, start, end, &|word, _| {
-        let word = word.trim_end_matches('"').to_ascii_lowercase();
-        ["oid", "relid", "classid", "objid"].iter().any(|w| word.ends_with(w))
-    })
+    // `CAST(to_regclass('t') AS oid)`.
+    let cast = || {
+        let after = sql[end..].trim_start();
+        crate::core::sql_scan::starts_with_keyword(after, "AS")
+            && ["oid", "int8", "bigint"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(after[2..].trim_start(), w))
+            && sql[..start].trim_end().strip_suffix('(').is_some_and(|before| strip_word(before, "CAST").is_some())
+    };
+    cast()
+        || compared_with(sql, start, end, &|word, _| {
+            let word = word.trim_end_matches('"').to_ascii_lowercase();
+            ["oid", "relid", "classid", "objid"].iter().any(|w| word.ends_with(w))
+        })
 }
 
 /// The columns of the catalogue that hold a function's name here, where
@@ -1752,11 +1760,10 @@ fn rewrite_literals(
                 // `to_regclass('public.' || name)` arrives with its
                 // variable written as a literal.
                 if let Some(text) = joined_literals(&sql[open + 1..close]) {
-                    // `to_regclass('t')::oid`, or compared with an oid.
-                    let after = sql[close + 1..].trim_start();
-                    let cast = after.strip_prefix("::").map(str::trim_start).filter(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
-                    let end = cast.map_or(close + 1, |t| sql.len() - t.len() + 3);
-                    let as_oid = cast.is_some() || compared_with_an_oid(sql, i, close + 1);
+                    // `to_regclass('t')::oid`, which is a `::bigint` by
+                    // now, or compared with an oid.
+                    let (as_oid, end) = cast_to_oid(sql, close + 1);
+                    let as_oid = as_oid || compared_with_an_oid(sql, i, close + 1);
                     let value = match relation_name(&text) {
                         _ if let Some(value) = to_reg_of_an_oid(&text, as_oid, TEXT_OF, runs) => value,
                         Some(name) if relation_exists(&name) && as_oid => {
@@ -1778,11 +1785,9 @@ fn rewrite_literals(
                 // what brings the statement its catalogue.
                 let inner = sql[open + 1..close].trim();
                 if !inner.is_empty() && !inner.contains('$') {
-                    let after = sql[close + 1..].trim_start();
-                    let cast = after.strip_prefix("::").map(str::trim_start).filter(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
-                    let end = cast.map_or(close + 1, |t| sql.len() - t.len() + 3);
+                    let (as_oid, end) = cast_to_oid(sql, close + 1);
                     let name = format!("__regclass_name(rdb_regclass({inner}, false))");
-                    let value = if cast.is_some() || compared_with_an_oid(sql, i, close + 1) { format!("rdb_regclass({name})") } else { name };
+                    let value = if as_oid || compared_with_an_oid(sql, i, close + 1) { format!("rdb_regclass({name})") } else { name };
                     edits.push((i, end, value));
                     edits.extend(under_its_name(sql, i, end, "to_regclass"));
                     i = end;
@@ -2742,6 +2747,7 @@ mod tests {
             r("SELECT 1 FROM t JOIN pg_class c ON c.oid = to_regclass(t.n)").as_deref(),
             Some("SELECT 1 FROM t JOIN pg_class c ON c.oid = rdb_regclass(__regclass_name(rdb_regclass(t.n, false)))")
         );
+        assert_eq!(r("SELECT to_regclass('nosuch')::bigint, CAST(to_regclass('1259') AS bigint)").as_deref(), Some("SELECT NULL::bigint AS to_regclass, CAST(1259 AS bigint)"));
         assert_eq!(r("SELECT to_regclass($1)"), None);
     }
 

@@ -1622,6 +1622,8 @@ pub(crate) fn encode_column_value(
                 target.scale = scale;
                 crate::core::rql::expr::eval_into(&expr, &empty, &[], &target)
             }
+            DbType::F64 | DbType::F32 => crate::core::rql::expr::computed_as_float(&expr, &empty, &[])
+                .and_then(|v| v.map_or_else(|| crate::core::rql::expr::eval(&expr, &empty, &[]), Ok)),
             // A timestamp of the other kind, as its assignment cast makes it.
             _ => crate::core::rql::expr::eval(&expr, &empty, &[])
                 .and_then(|v| crate::core::rql::zoned::assigned(v, &expr, &schema_field.literal_type()))

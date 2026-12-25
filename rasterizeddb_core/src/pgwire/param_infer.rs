@@ -12,7 +12,8 @@
 //!   `col IN ($1, $2)`, `col BETWEEN $1 AND $2` — and so `UPDATE … SET col = $n`;
 //! * an `INSERT`'s `VALUES` tuples, by position against its column list;
 //! * `LIMIT` / `OFFSET`: `int8`;
-//! * a cast on the placeholder, `$n::type`: that type.
+//! * a cast on the placeholder, `$n::type`: that type;
+//! * an argument of a function or procedure of the database's own.
 //!
 //! A declared OID always wins. Anything else is `text`, which is what
 //! PostgreSQL resolves an unknown-typed parameter to.
@@ -968,10 +969,48 @@ fn element_before(database: &Database, rel: &Relations, scratch: &Scratch, toks:
 /// One OID per parameter `$1 … $N`, `N` being the larger of the highest
 /// placeholder and the number declared. See the module documentation.
 pub(super) fn infer(database: &Database, sql: &str, declared: &[i32], scratch: &Scratch) -> Vec<i32> {
-    infer_placed(database, sql, declared, scratch)
+    let mut placed = infer_placed(database, sql, declared, scratch);
+    if placed.iter().any(Option::is_none) && crate::core::rql::functions::has_functions(database) {
+        routine_arguments(database, sql, &mut placed);
+    }
+    placed
         .into_iter()
         .map(|o| o.unwrap_or(TEXT))
         .collect()
+}
+
+/// The types of the parameters of `placed` not known yet that are arguments of
+/// a routine of the database's own. Told `text`, a client that encodes each
+/// value as the type it is told (asyncpg) refused a number for an `int`.
+fn routine_arguments(database: &Database, sql: &str, placed: &mut [Option<i32>]) {
+    let toks = tokenize(sql);
+    let encl = enclosing(&toks);
+    for (at, t) in toks.iter().enumerate() {
+        let Tok::Param(n) = t else { continue };
+        let Some(slot) = n.checked_sub(1).and_then(|n| placed.get_mut(n)).filter(|slot| slot.is_none()) else { continue };
+        *slot = routine_argument(database, &toks, &encl, at).and_then(|oid| i32::try_from(oid).ok()).filter(|oid| decodable(*oid));
+    }
+}
+
+/// The type of the parameter at `at` when it is a whole argument of one.
+fn routine_argument(database: &Database, toks: &[Tok], encl: &[(usize, usize)], at: usize) -> Option<i64> {
+    let (open, close) = *encl.get(at)?;
+    if close >= toks.len() || toks.get(open) != Some(&Tok::Open) || !matches!(toks.get(at + 1)?, Tok::Comma | Tok::Close) {
+        return None;
+    }
+    let Tok::Ident(_, name) = toks.get(open.checked_sub(1)?)? else { return None };
+    let (label, array) = match toks.get(at.checked_sub(1)?)? {
+        Tok::Open | Tok::Comma => (None, false),
+        Tok::Op(op) if op == "=>" => match toks.get(at.checked_sub(2)?)? {
+            Tok::Ident(None, label) => (Some(label.to_ascii_lowercase()), false),
+            _ => return None,
+        },
+        t if t.keyword("VARIADIC") => (None, true),
+        _ => return None,
+    };
+    crate::core::cancel::text_read(close - open);
+    let commas = |to: usize| (open + 1..to).filter(|&j| toks[j] == Tok::Comma && encl.get(j) == Some(&(open, close))).count();
+    database.functions.argument_oid(&name.to_ascii_lowercase(), commas(close) + 1, commas(at), label.as_deref(), array)
 }
 
 /// [`infer`] without its fallback: `None` for a parameter whose position

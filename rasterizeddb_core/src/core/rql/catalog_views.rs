@@ -881,9 +881,10 @@ pub(crate) fn rewrite_reg_casts(sql: &str) -> String {
         return sql.to_string();
     }
     let sql = match regex::Regex::new(
-        r"(?i)\(\s*SELECT\s+pg_partition_ancestors\s*\(([^()]*)\)\s+UNION\s+ALL\s+VALUES\s*\(([^()]*)\)\s*\)",
+        // (The `VALUES` is a `SELECT` by now: `set_branches::values_as_selects`.)
+        r"(?i)\(\s*SELECT\s+(?:pg_catalog\s*\.\s*)?pg_partition_ancestors\s*\([^()]*\)\s+UNION\s+ALL\s+(?:VALUES\s*\(([^()]*)\)|SELECT\s+([^()]*?)\s+AS\s+column1)\s*\)",
     ) {
-        Ok(re) => re.replace_all(sql, "($2)").into_owned(),
+        Ok(re) => re.replace_all(sql, "($1$2)").into_owned(),
         Err(_) => sql.to_string(),
     };
     let sql = match regex::Regex::new(
@@ -3498,10 +3499,27 @@ mod tests {
         assert_eq!(create, "CREATE TABLE x (xmin BIGINT)");
     }
 
+    /// The `VALUES` is a `SELECT` by the time the casts are read
+    /// (`set_branches::values_as_selects`): `psql`'s `\d t` needs both.
+    #[test]
+    fn the_ancestors_of_a_table_are_the_table_in_either_spelling() {
+        let psql = "SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('16384')\n                      UNION ALL VALUES ('16384'::regclass)) AND contype = 'f'";
+        let read = crate::core::rql::set_branches::values_as_selects(psql).unwrap();
+        for sql in [psql, &read] {
+            let out = rewrite_reg_casts(sql);
+            assert!(out.contains("confrelid IN (") && out.contains("16384"), "{out}");
+            assert!(!out.contains("pg_partition_ancestors") && !out.contains("SELECT 16384"), "{out}");
+        }
+    }
+
     /// Catches the label `__regclass_name` a client reading by name misses.
     #[test]
     fn a_regclass_item_keeps_its_columns_name() {
         let r = |sql: &str| rewrite_reg_casts(sql);
+        for of in ["VALUES (7)", "SELECT 7 AS column1"] {
+            let asked = format!("SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('7')\n  UNION ALL {of}) AND contype = 'f'");
+            assert_eq!(r(&asked), "SELECT 1 FROM c WHERE confrelid IN (7) AND contype = 'f'");
+        }
         assert_eq!(r("SELECT oid::regclass FROM pg_class"), "SELECT __regclass_name(oid) AS oid FROM pg_class");
         assert_eq!(r("SELECT c.oid::regclass::text, 1 FROM pg_class c"), "SELECT __regclass_name(c.oid) AS oid, 1 FROM pg_class c");
         assert_eq!(r("SELECT oid::regclass AS t FROM pg_class"), "SELECT __regclass_name(oid) AS t FROM pg_class");

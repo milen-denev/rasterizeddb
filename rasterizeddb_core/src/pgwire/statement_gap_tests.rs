@@ -2,7 +2,7 @@
 //! until 1.2.10. Every answer is PostgreSQL 18's, written as in
 //! `type_round_tests`.
 
-use super::feature_round_tests::{db, q};
+use super::feature_round_tests::{db, db_for, q};
 use super::owner_tests::{Session, session};
 use super::type_round_tests::said;
 use super::*;
@@ -10,7 +10,7 @@ use super::*;
 /// Runs `steps` one after another in one session of a database of their own;
 /// all that differ are reported.
 async fn in_order(steps: &[(&str, &str)]) {
-    let db = db().await;
+    let db = db_for(&steps.iter().map(|(sql, _)| *sql).collect::<Vec<_>>().join(";\n")).await;
     let mut s = session(&db);
     let mut wrong = Vec::new();
     for (sql, expected) in steps {
@@ -71,8 +71,8 @@ async fn a_temporary_table_has_triggers_policies_and_grants() {
         ("DROP TRIGGER g ON tt", "!42704 trigger \"g\" for table \"tt\" does not exist"),
         ("DROP TABLE tt", ""),
         ("SELECT policyname FROM pg_policies", ""),
-        ("SELECT count(*) FROM __rdb_acl WHERE relation LIKE '%tt'", "0"),
         ("CREATE TEMP TABLE tt (a int)", ""),
+        ("SELECT relacl IS NULL FROM pg_class WHERE relname = 'tt'", "t"),
         ("INSERT INTO tt VALUES (1)", ""),
         ("SET ROLE gap_r", ""),
         ("SELECT a FROM tt", "1"),

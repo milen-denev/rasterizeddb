@@ -281,6 +281,8 @@ pub(in crate::pgwire) async fn run_by_item(
         Ok(runs) => runs,
         Err(e) => return Ok(Err(refusal(e))),
     };
+    // (Said with the statement's answer: `notice::hold`.)
+    let _notices = crate::core::notice::hold();
     let query = match by_item(stmt, &runs) {
         Ok(Some(query)) => query,
         Ok(None) => return Ok(Ok(None)),
@@ -534,6 +536,8 @@ pub(in crate::pgwire) async fn run_by_value(
         Ok(runs) => runs,
         Err(e) => return Ok(Err(refusal(e))),
     };
+    // (Said with the statement's answer: `notice::hold`.)
+    let _notices = crate::core::notice::hold();
     for run in &runs {
         // (What its text does not tell to write is held from it when it runs.)
         if functions::unsteady(database, &run.body, state.current_tx()).await
@@ -602,6 +606,8 @@ async fn find_values(
     let mut bytes = 0usize;
     let mut done = 0usize;
     for _ in 0..MOST_READS {
+        // What the query itself has to say, the statement says.
+        let said = crate::core::notice::kept();
         let read = match of_views {
             Some(views) => match Box::pin(read_of_views(database, state, &query, views)).await? {
                 Ok(read) => read.map(|_| ()),
@@ -616,6 +622,7 @@ async fn find_values(
                 ran?
             }
         };
+        crate::core::notice::forget_since(said);
         // One in another's arguments first, and then as they are written: what
         // the others are asked for may turn on it, as in a CASE.
         let asked = standing.iter().map(|one| one.kept.asked()).enumerate().filter(|(_, sets)| !sets.is_empty());

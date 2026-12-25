@@ -7,7 +7,7 @@ use super::owner_tests::session;
 
 /// Runs each statement in turn, in one session, and says every one whose
 /// rows (cells with commas between, or `!` and the code) are not PostgreSQL's.
-async fn agree(cases: &[(&str, &[&str])]) {
+pub(super) async fn agree(cases: &[(&str, &[&str])]) {
     let db = db().await;
     let mut s = session(&db);
     let mut wrong = Vec::new();
@@ -244,6 +244,26 @@ async fn a_function_that_writes_is_run_for_each_row() {
         ])
         .collect();
     agree(&cases).await;
+}
+
+/// A body answers as many columns as its function declares, however it is
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_answers_the_declared_columns() {
+    agree(&[
+        ("create table w (a int, b int)", &[]),
+        ("create function two() returns int language sql as 'select 1, 2'", &["!42P13"]),
+        ("create function wide() returns table (a int, b int) language sql as 'values (1, 2, 3)'", &["!42P13"]),
+        ("create function wret() returns table (a int, b int) language sql as 'insert into w values (1, 2) returning a, b, a'", &["!42P13"]),
+        ("create function lst() returns setof int language sql as '((values (1), (2)))'", &[]),
+        ("select * from lst()", &["1", "2"]),
+        // (The row itself, given as its fields.)
+        ("create function wrow() returns table (r w) language sql as 'select 1, 2'", &[]),
+        ("create function rec(int default 4, int default 5) returns record language sql as 'select $1, $2'", &[]),
+        ("select * from rec(1) as t(x int, y int)", &["1,5"]),
+        ("select x + y from rec() as t(x int, y int)", &["9"]),
+    ])
+    .await;
 }
 
 /// A recursion ends by an error, and the server goes on.

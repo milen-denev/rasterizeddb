@@ -43,7 +43,7 @@
 //! The definitions of a `WITH` before the `MERGE` are read as [`with_of`]
 //! says.
 
-use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failure, field, kept_name, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Rows, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failed, failure, field, kept_name, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Rows, Values};
 use super::trigger_exec::{close_mark, open_mark, with_alone, with_before, with_clause, with_constant, with_definition};
 // Each statement below carries expressions of the client's.
 use super::trigger_exec::{query_as_caller as query_in, query_text_as_caller as query};
@@ -1201,6 +1201,53 @@ struct Run<'a> {
     began: Option<crate::core::mvcc::Visibility>,
 }
 
+/// How many source rows' matches are read by one query, where
+/// [`matched_by_key`] says they can be: a query for each took 0.2 ms.
+const KEYS_AT_ONCE: usize = 256;
+
+/// Where the `ON` condition is only `t.key = s.column`, whole numbers on both
+/// sides and the key the target's whole one: the key among `fields` and the
+/// column of the source.
+fn matched_by_key(merge: &Merge, schema: &crate::core::row::schema::TableSchema, fields: &[SchemaField], source: &Rows) -> Option<(usize, usize)> {
+    use crate::core::db_type::DbType;
+    let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let side = |text: &str| {
+        let (alias, column) = text.trim().split_once('.')?;
+        (plain(alias) && plain(column)).then(|| (alias.to_string(), column.to_string()))
+    };
+    let (left, right) = merge.on.split_once('=')?;
+    let (left, right) = (side(left)?, side(right)?);
+    let (target, given) = if left.0 == merge.target_alias { (left, right) } else { (right, left) };
+    if target.0 != merge.target_alias || given.0 != merge.source_alias || given.0 == target.0 {
+        return None;
+    }
+    let whole = crate::core::rql::triggers::key_columns(schema)?;
+    if whole != [target.1.as_str()] {
+        return None;
+    }
+    let key = fields.iter().position(|f| f.name == target.1 && matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64))?;
+    let mut named = (0..source.names.len()).filter(|&at| source.names[at] == given.1);
+    let column = named.next()?;
+    // `int2`, `int4` and `int8`.
+    (named.next().is_none() && matches!(source.types.get(column), Some(20 | 21 | 23))).then_some((key, column))
+}
+
+/// `value` as a value of the key `field`; `None` for a NULL and for a number
+/// the column cannot hold.
+fn whole_key(field: &SchemaField, value: &Option<String>) -> Option<i64> {
+    use crate::core::db_type::DbType;
+    let value: i64 = value.as_deref()?.parse().ok()?;
+    let held = match field.db_type {
+        DbType::I16 => i16::try_from(value).is_ok(),
+        DbType::I32 => i32::try_from(value).is_ok(),
+        _ => true,
+    };
+    held.then_some(value)
+}
+
+/// How many rows `Run::insert_run` writes in one statement.
+const INSERTS_AT_ONCE: usize = 256;
+
 /// Whether the expression `text` has a query in it.
 fn has_a_query(text: &str) -> bool {
     crate::core::sql_scan::contains_ignore_ascii_case(text, b"select")
@@ -1335,7 +1382,7 @@ impl Run<'_> {
                     row.resize(list.len(), None);
                     together.extend(row);
                 }
-                Err(e) => return Ok(Err(failure(e))),
+                Err(e) => return Ok(Err(failed(state, e))),
             }
         }
         for (column, expression) in set {
@@ -1357,7 +1404,7 @@ impl Run<'_> {
                 Some(value) => value,
                 None => match query(self.database, state, &self.with.before(text)).await? {
                     Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-                    Err(e) => return Ok(Err(failure(e))),
+                    Err(e) => return Ok(Err(failed(state, e))),
                 },
             };
             chosen.set.push((column.clone(), literal(&value, cast_of(f))));
@@ -1402,10 +1449,54 @@ impl Run<'_> {
 
     /// Writes the rows of a table with a key, in the order they were chosen.
     async fn write_keyed(&mut self, state: &mut SessionState, out: &mut Vec<u8>, chosen: &[Chosen<'_>]) -> io::Result<Result<(), Failure>> {
-        for next in chosen {
+        let together = self.inserts_together().await;
+        let mut at = 0;
+        while let Some(next) = chosen.get(at) {
+            let run = if together { chosen[at..].iter().take(INSERTS_AT_ONCE).take_while(|c| std::ptr::eq(c.clause, next.clause)).count() } else { 1 };
+            if run > 1 && matches!(next.clause.action, Action::Insert { values: Some(_), .. }) {
+                if let Err(e) = Box::pin(self.insert_run(state, &chosen[at..at + run])).await? {
+                    return Ok(Err(e));
+                }
+                at += run;
+                continue;
+            }
             if let Err(e) = Box::pin(self.write(state, out, next, None)).await? {
                 return Ok(Err(e));
             }
+            at += 1;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether the rows one clause inserts may go in one statement: into a
+    /// table whose rows no trigger is run for, with no `RETURNING` to answer
+    /// row by row.
+    async fn inserts_together(&self) -> bool {
+        self.into == MergeInto::Table
+            && self.outputs.is_empty()
+            && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
+    }
+
+    /// Writes `rows`, all inserted by one clause, in order and as one
+    /// `INSERT`: a statement for each took 0.2 ms a row.
+    async fn insert_run(&mut self, state: &mut SessionState, rows: &[Chosen<'_>]) -> io::Result<Result<(), Failure>> {
+        let mut columns = String::new();
+        let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+        for chosen in rows {
+            let items = if chosen.set.is_empty() { self.insert_items(chosen) } else { Ok(chosen.set.clone()) };
+            let items = match items {
+                Ok(items) => items,
+                Err(e) => return Ok(Err(e)),
+            };
+            if tuples.is_empty() {
+                columns = items.iter().map(|(column, _)| quote_ident(column)).collect::<Vec<_>>().join(", ");
+            }
+            tuples.push(format!("({})", items.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        let text = self.with.before(format!("INSERT INTO {} ({columns}) VALUES {} RETURNING 1", self.target, tuples.join(", ")));
+        match query_step(self.database, state, &text, self.asked).await? {
+            Ok(stored) => self.count += stored.rows.len() as u64,
+            Err(e) => return Ok(Err(failure(e))),
         }
         Ok(Ok(()))
     }
@@ -1439,7 +1530,7 @@ impl Run<'_> {
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         // Not locked when they were read: written by another session since,
         // or joined by a row of the same values. A trigger's function that
@@ -1510,7 +1601,7 @@ impl Run<'_> {
         let read = Box::pin(query_in(self.database, state, &list, self.result_formats));
         let rows = match crate::core::rql::statement_snapshot::under(self.began.clone(), read).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         if !self.described && !self.omit_description {
             if let Some(description) = &rows.description {
@@ -1602,7 +1693,7 @@ impl Run<'_> {
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         let asked = rest.iter().map(|c| c.copies).sum::<usize>();
         if stored.len() != asked {
@@ -1824,7 +1915,7 @@ async fn merge_rows(
     };
     let mut source = match query(database, state, &with_before(&with.source, &format!("SELECT {read} FROM {}", merge.source))).await? {
         Ok(rows) => rows,
-        Err(e) => return Ok(Err(failure(e))),
+        Err(e) => return Ok(Err(failed(state, e))),
     };
     let written = reads(merge).join(" ");
     for name in &mut source.names {
@@ -1898,7 +1989,7 @@ async fn merge_rows(
     if merge.clauses.iter().any(|c| c.kind == WhenKind::NotMatchedBySource) {
         let all = match query_step(database, state, &format!("SELECT {columns_list} FROM {target}"), asked).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         every = entries(&run, all.rows);
         bytes += every.iter().map(|(values, _, _)| size(values)).sum::<u64>();
@@ -1906,22 +1997,51 @@ async fn merge_rows(
             return Ok(Err(failure(e)));
         }
     }
+    // The rows found for the source rows from the last multiple of
+    // `KEYS_AT_ONCE` on, by their key.
+    let by_key = if into == MergeInto::Table { matched_by_key(merge, schema, &fields, &source) } else { None };
+    let mut by_value: std::collections::HashMap<i64, Vec<Vec<Option<String>>>> = std::collections::HashMap::new();
     for at in 0..source.rows.len() {
         let scope = Scope { target_null: false, ..run.scope(Some(at), None, "") };
         let on = match substitute(&merge.on, &scope) {
             Ok(on) => on,
             Err(e) => return Ok(Err(e)),
         };
-        let text = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}");
-        let found = match query_target(database, state, &with.before(text), target_held, asked).await? {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+        let found = if let Some((key, column)) = by_key {
+            if at % KEYS_AT_ONCE == 0 {
+                by_value.clear();
+                let ahead = &source.rows[at..source.rows.len().min(at + KEYS_AT_ONCE)];
+                let mut keys: Vec<i64> = ahead.iter().filter_map(|row| whole_key(&fields[key], &row[column])).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                if !keys.is_empty() {
+                    let list = keys.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+                    let name = quote_ident(&fields[key].name);
+                    let text = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {target_alias}.{name} IN ({list}){matched_lock}");
+                    let rows = match query_target(database, state, &with.before(text), target_held, asked).await? {
+                        Ok(rows) => rows.rows,
+                        Err(e) => return Ok(Err(failed(state, e))),
+                    };
+                    for row in rows {
+                        if let Some(value) = whole_key(&fields[key], &row[key]) {
+                            by_value.entry(value).or_default().push(row);
+                        }
+                    }
+                }
+            }
+            whole_key(&fields[key], &source.rows[at][column]).and_then(|value| by_value.get(&value)).cloned().unwrap_or_default()
+        } else {
+            let text = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}");
+            match query_target(database, state, &with.before(text), target_held, asked).await? {
+                Ok(rows) => rows.rows,
+                Err(e) => return Ok(Err(failed(state, e))),
+            }
         };
-        if found.rows.is_empty() {
+        if found.is_empty() {
             unmatched.push(at);
             continue;
         }
-        for (values, name, copies) in entries(&run, found.rows) {
+        for (values, name, copies) in entries(&run, found) {
             bytes += size(&values);
             if let Err(e) = room.reach(bytes) {
                 return Ok(Err(failure(e)));
@@ -1952,7 +2072,7 @@ async fn merge_rows(
             let again = format!("SELECT {columns_list} FROM {target} WHERE {} FOR UPDATE", run.named(read));
             let found = match query_target(database, state, &again, target_held, asked).await? {
                 Ok(rows) => rows,
-                Err(e) => return Ok(Err(failure(e))),
+                Err(e) => return Ok(Err(failed(state, e))),
             };
             let Some(current) = found.rows.into_iter().next() else { continue };
             row = Some(fields.iter().map(|f| f.name.clone()).zip(current).collect());
@@ -1999,7 +2119,7 @@ async fn merge_rows(
                 *changed = super::trigger_exec::finds_the_same(database, state, &read).await;
                 return Ok(Err(changed_since()));
             }
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         }
     }
     // Computed once the rows are locked: what it calls is called once.

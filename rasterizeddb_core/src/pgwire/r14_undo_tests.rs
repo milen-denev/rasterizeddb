@@ -260,7 +260,7 @@ async fn a_large_file_keeps_its_line_feeds() {
 }
 
 /// The severity, code and message of each notice sent before the end of `sql`.
-async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+pub(super) async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     use tokio::io::AsyncReadExt;
     let ran = Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None));
     crate::core::notice::collect(ran).await.unwrap();

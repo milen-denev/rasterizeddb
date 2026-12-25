@@ -213,12 +213,11 @@ async fn sorting_grouping_and_joins_follow_the_collation() {
     let distinct = sqlx::raw_sql("SELECT DISTINCT place, upper(note) FROM people").fetch_all(&pool).await.unwrap().len();
     let grouped = sqlx::raw_sql("SELECT place, upper(note) FROM people GROUP BY place, upper(note)").fetch_all(&pool).await.unwrap().len();
     assert!(distinct > 0 && distinct == grouped, "{distinct} distinct rows, {grouped} groups");
-    for sql in [
-        "SELECT id, min(name) OVER () FROM people",
-        "SELECT place FROM people GROUP BY place HAVING max(name) = 'BOB'",
-    ] {
-        assert_eq!(code(&pool, sql).await, "0A000", "{sql}");
-    }
+    let least: Vec<String> = sqlx::query_scalar("SELECT min(name) OVER () FROM people").fetch_all(&pool).await.unwrap();
+    assert_eq!(least, ["alice"; 7]);
+    // The group of no place, whose least name is 'alice'.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM people GROUP BY place HAVING min(name) = 'ALICE'").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 4);
     // What does not compare it is fine.
     let n: i64 = sqlx::query_scalar("SELECT count(name) FROM people").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 7);

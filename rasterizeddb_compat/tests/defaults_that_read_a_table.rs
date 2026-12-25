@@ -256,10 +256,10 @@ async fn the_writing_role_needs_what_the_function_reads() {
     .await;
 }
 
-/// Our own refusal: PostgreSQL gives the value the role's policies leave. A
-/// view, or a function run as an owner a policy holds, is no way around it.
+/// The value the policies leave to whom the function reads as: the role that
+/// writes, a view's owner, or a `SECURITY DEFINER` function's.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_table_with_row_security_is_not_read_for_a_default() {
+async fn a_default_reads_what_row_security_leaves() {
     holds(&[
         ("CREATE ROLE wrt", &[]),
         ("CREATE ROLE own", &[]),
@@ -278,9 +278,10 @@ async fn a_table_with_row_security_is_not_read_for_a_default() {
         ("CREATE TABLE r3(id int, v int DEFAULT g_o())", &[]),
         ("GRANT INSERT, SELECT ON r1, r2, r3 TO wrt", &[]),
         ("SET ROLE wrt", &[]),
-        ("INSERT INTO r1(id) VALUES (1)", &["ERROR 0A000"]),
-        ("INSERT INTO r2(id) VALUES (1)", &["ERROR 0A000"]),
-        ("INSERT INTO r3(id) VALUES (1)", &["ERROR 0A000"]),
+        // (NULL, and the view's 10.)
+        ("INSERT INTO r1(id) VALUES (1) RETURNING v", &[""]),
+        ("INSERT INTO r2(id) VALUES (1) RETURNING v", &["10"]),
+        ("INSERT INTO r3(id) VALUES (1) RETURNING v", &[""]),
         ("RESET ROLE", &[]),
         ("INSERT INTO r1(id) VALUES (1) RETURNING v", &["10"]),
     ])

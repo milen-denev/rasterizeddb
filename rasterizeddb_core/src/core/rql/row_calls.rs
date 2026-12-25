@@ -107,19 +107,6 @@ async fn in_ordinality(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
     Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits)))
 }
 
-/// Whether the name at `start` is one given to a relation or a column, or a
-/// table's, and calls nothing.
-pub(super) fn is_a_name(sql: &str, call: &Call) -> bool {
-    let before = sql[..call.span.start].trim_end();
-    let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
-    let word = &before[word..];
-    let after = sql[call.span.end..].trim_start();
-    ["AS", "INTO", "TABLE", "UPDATE"].iter().any(|w| word.eq_ignore_ascii_case(w))
-        // `WITH f(a) AS (…)`.
-        || starts_with_keyword(after, "AS")
-            && after[2..].trim_start().trim_start_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace()).starts_with('(')
-}
-
 /// The parentheses around `span` and the field after them, `(f(1)).a`: where
 /// the whole ends, and the field, `*` for every one.
 fn field(sql: &str, span: &std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, String)> {
@@ -168,7 +155,7 @@ async fn in_expressions(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -
         let items = super::lock_set::function_references(&without_ordinality(current)).into_iter().map(|i| i.span.start).collect::<Vec<_>>();
         let mut edit = None;
         for call in functions::outermost_or_nested_calls(current, &known) {
-            if call.span.start < seen || items.contains(&call.span.start) || is_a_name(current, &call) {
+            if call.span.start < seen || items.contains(&call.span.start) {
                 continue;
             }
             let Some(routine) = routine_of(database, &call, tx).await? else { continue };

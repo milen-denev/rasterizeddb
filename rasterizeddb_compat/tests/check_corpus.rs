@@ -325,13 +325,13 @@ async fn corpus(partitioning: &str) {
     }
     assert!(wrong.is_empty(), "{partitioning}: {} wrong:\n{}", wrong.len(), wrong.join("\n"));
 
-    // What nothing here evaluates is refused where it is declared, with 0A000.
+    // A function that does not exist is refused where the check is declared.
     for check in ["(no_such_function(n) > 0)"] {
         let e = pool
             .execute(AssertSqlSafe(format!("CREATE TABLE r ({COLUMNS}, CHECK {check}){partitioning}")))
             .await
             .expect_err(check);
-        assert_eq!(code(&e), "0A000", "{check}: {e}");
+        assert_eq!(code(&e), "42883", "{check}: {e}");
     }
 
     // A CASE whose branches are themselves conditions — a parenthesised
