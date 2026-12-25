@@ -16,6 +16,9 @@
 //!
 //! One that reads nothing around it is left as it is written: it is answered
 //! once, not for each row.
+//!
+//! A query with no `FROM` whose list has a window function, wherever it
+//! stands, is given the relation of one row as well.
 
 use super::distinct_on::figure_name;
 use super::outer_columns::KEYWORDS;
@@ -51,7 +54,49 @@ const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA"
 /// `sql` with its subqueries of this kind as the values they are; `None`
 /// where it has none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
-    rewrite(sql, &|name| database.functions.may_hold(name))
+    let own = |name: &str| database.functions.may_hold(name);
+    match windows_over_one_row(sql) {
+        Some(text) => Some(rewrite(&text, &own).unwrap_or(text)),
+        None => rewrite(sql, &own),
+    }
+}
+
+/// `SELECT count(*) OVER ()`: the one row such a query has as a relation, for
+/// the window to read. `None` where `sql` has no window without a `FROM`.
+fn windows_over_one_row(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"over") {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for over in (1..t.t.len()).filter(|&i| t.is(i, "OVER") && t.kind(i - 1) == Some(Kind::Close)) {
+        // The query it is of: the last SELECT before it, at a level around it.
+        let query = t.levels(over).into_iter().find_map(|(lo, hi, at)| {
+            let mut select = None;
+            let mut i = lo;
+            while i < at {
+                if t.is(i, "SELECT") && !(i > lo && t.kind(i - 1) == Some(Kind::Dot)) {
+                    select = Some(i);
+                }
+                i = t.next(i);
+            }
+            select.map(|select| (select, at, hi))
+        });
+        let Some((select, at, hi)) = query else { continue };
+        let end = t.find(at, hi, SETS).unwrap_or(hi);
+        if t.find(select + 1, end, &["FROM", "INTO"]).is_some() {
+            continue;
+        }
+        let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+        let list_end = t.find(select + 1, end, &clauses).unwrap_or(end);
+        // After its last token: a `;` may follow.
+        let last = (select + 1..list_end).rev().find(|&i| t.text(i) != ";")?;
+        let place = t.t[last].end;
+        if !edits.iter().any(|(from, ..)| *from == place) {
+            edits.push((place, place, format!(" {ONE_ROW}")));
+        }
+    }
+    (!edits.is_empty()).then(|| with_edits(sql, edits))
 }
 
 /// [`rewrite_in`]; `own` tells of the names that may be functions of the
@@ -498,6 +543,24 @@ mod tests {
             ("SELECT (SELECT (SELECT max(k) FROM od WHERE cid = cu.id)) FROM cu", "SELECT ((SELECT max(k) FROM od WHERE cid = cu.id)) AS \"max\" FROM cu"),
         ] {
             assert_eq!(seen(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_from_reads_one_row() {
+        const ROW: &str = " FROM (SELECT 1 AS __rdb_none) AS __rdb_rows";
+        for (sql, expected) in [
+            ("SELECT count(*) OVER ();", format!("SELECT count(*) OVER (){ROW};")),
+            ("SELECT 1 + sum(2) OVER (ORDER BY 1) AS s WHERE true", format!("SELECT 1 + sum(2) OVER (ORDER BY 1) AS s{ROW} WHERE true")),
+            ("SELECT coalesce(lag(1) OVER w, 3) WINDOW w AS (ORDER BY 1)", format!("SELECT coalesce(lag(1) OVER w, 3){ROW} WINDOW w AS (ORDER BY 1)")),
+            ("SELECT * FROM (SELECT rank() OVER ()) s", format!("SELECT * FROM (SELECT rank() OVER (){ROW}) s")),
+            ("SELECT n FROM t UNION SELECT count(*) OVER ()", format!("SELECT n FROM t UNION SELECT count(*) OVER (){ROW}")),
+            ("SELECT count(*) OVER (), rank() OVER () UNION SELECT 1, n FROM t", format!("SELECT count(*) OVER (), rank() OVER (){ROW} UNION SELECT 1, n FROM t")),
+        ] {
+            assert_eq!(windows_over_one_row(sql).as_deref(), Some(expected.as_str()), "{sql}");
+        }
+        for sql in ["SELECT count(*) OVER () FROM t", "SELECT over FROM t", "SELECT a OVER, 1", "SELECT (SELECT max(a) FROM t), count(*) OVER () FROM t"] {
+            assert_eq!(windows_over_one_row(sql), None, "{sql}");
         }
     }
 
