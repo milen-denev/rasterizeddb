@@ -696,7 +696,8 @@ pub(in crate::pgwire) fn run_procedure<'a>(
             Ok(block) => block,
             Err((code, message)) => return Ok(Err((code.to_string(), message))),
         };
-        let own_block = state.transaction.is_none() && fits_a_block(&block.body);
+        // (One with settings of its own ends no transaction either.)
+        let own_block = state.transaction.is_none() && (fits_a_block(&block.body) || !routine.settings.is_empty());
         if own_block && let Err(e) = Box::pin(super::super::view_statements::open_own_block(database, state)).await? {
             return Ok(Err(failure(e)));
         }
@@ -783,8 +784,16 @@ async fn procedure_body(
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    // A SECURITY DEFINER procedure ends no transaction, as in PostgreSQL.
-    let ends = before.is_none() && (own_block || OWNS_BLOCK.try_with(|own| *own).unwrap_or(false));
+    let settings = match super::super::function_settings::enter(database, state, &routine.settings).await {
+        Ok(Ok(settings)) => settings,
+        refused => {
+            policy_paths::leave_definer(state, before);
+            return refused.map(|refused| refused.map(|_| Vec::new()));
+        }
+    };
+    // A SECURITY DEFINER procedure, or one that sets a setting, ends no
+    // transaction, as in PostgreSQL.
+    let ends = before.is_none() && settings.is_none() && (own_block || OWNS_BLOCK.try_with(|own| *own).unwrap_or(false));
     let around = policy_paths::enter_body(state);
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
@@ -799,6 +808,7 @@ async fn procedure_body(
     let ran = keeping(FUNCTION_DEPTH.scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(ends, run))).await;
     drop(named);
     policy_paths::leave_body(state, around);
+    super::super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
     Ok(match ran? {
         Ok(Some(Returned::Value(_))) => Err(("42804".into(), "RETURN cannot have a parameter in a procedure".into())),

@@ -342,8 +342,9 @@ fn wire_held<'a>(
     let kept_result = state.native_result.take();
     let was_held = reply_begins(state);
     let before = super::told_keys::body_begins(state, sql, client_text);
-    let ran =
-        super::internal_run_of_body(of_body, Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+    let zone = state.zone;
+    let run = Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false));
+    let ran = super::function_settings::in_zone(zone, super::internal_run_of_body(of_body, run)).await;
     super::told_keys::body_ends(state, before);
     reply_came(state, was_held);
     state.native_capture = was_capturing;
@@ -2380,6 +2381,13 @@ pub(super) async fn run_function(
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    let settings = match super::function_settings::enter(database, state, &routine.settings).await {
+        Ok(Ok(settings)) => settings,
+        refused => {
+            policy_paths::leave_definer(state, before);
+            return refused.map(|refused| refused.map(|_| None));
+        }
+    };
     vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     let around = policy_paths::enter_body(state);
     // (The rows a trigger's body names are not this one's to read.)
@@ -2388,6 +2396,7 @@ pub(super) async fn run_function(
     let ran = plpgsql_statements::keeping(Box::pin(run)).await;
     drop(named);
     policy_paths::leave_body(state, around);
+    super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
     let Some(returned) = returned else { return ran };
     if let Err(e) = ran? {
@@ -2715,12 +2724,20 @@ async fn fire_one(
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    let settings = match super::function_settings::enter(database, state, &block.settings).await {
+        Ok(Ok(settings)) => settings,
+        refused => {
+            policy_paths::leave_definer(state, before);
+            return refused.map(|refused| refused.map(|_| None));
+        }
+    };
     let around = policy_paths::enter_body(state);
     let named = transition_tables::Naming::of(state, tables);
     let fired = trigger_whole::apart(fire_body(database, &mut *named.state, trigger, block, event, fields, new, old));
     let ran = plpgsql_statements::keeping(FUNCTION_DEPTH.scope((depth.0, depth.1 + 1), Box::pin(fired))).await;
     drop(named);
     policy_paths::leave_body(state, around);
+    super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
     ran
 }
@@ -2988,13 +3005,14 @@ async fn triggers_for(
             .ok_or_else(|| ("42883".to_string(), format!("function {}() does not exist", trigger.function)))?;
         if routine.language == crate::core::js::LANGUAGE {
             let body = vec![PlStmt::JavaScript { function: routine.name, body: routine.body }];
-            out.push((trigger, PlBlock { declarations: Vec::new(), body }));
+            out.push((trigger, PlBlock { declarations: Vec::new(), body, settings: Vec::new() }));
             continue;
         }
         if routine.language != "plpgsql" {
             return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql or javascript", routine.name)));
         }
-        let block = triggers::parse_plpgsql(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
+        let mut block = triggers::parse_plpgsql(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
+        block.settings = routine.settings;
         out.push((trigger, block));
     }
     Ok(out)

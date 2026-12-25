@@ -69,7 +69,7 @@ where
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
     let tx = state.current_tx();
     match statement {
-        RoutineStatement::Create { routine, or_replace, security_definer } => {
+        RoutineStatement::Create { mut routine, or_replace, security_definer } => {
             let verb = if routine.kind == RoutineKind::Function { "CREATE FUNCTION" } else { "CREATE PROCEDURE" };
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await.map(|()| None);
@@ -108,6 +108,19 @@ where
                 if !existing.return_type.eq_ignore_ascii_case(&routine.return_type) {
                     return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await.map(|()| None);
                 }
+            }
+            // Each setting with its value, and one the session would not take
+            // refused here.
+            if !routine.settings.is_empty() {
+                match super::function_settings::checked(database, state, &routine.settings).await? {
+                    Ok(settings) => routine.settings = settings,
+                    Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
+                }
+            }
+            if state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
+                && let Some((code, message)) = crate::core::rql::run_form::mismatch(&routine)
+            {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
             // The internal call of a JavaScript function, written by hand in a
             // body that is run as SQL, would run a source with no EXECUTE
@@ -177,25 +190,7 @@ where
             if is_new && let Err(e) = super::privilege_statements::own_new(database, state, kind, &routine.name).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
-            // Held by no role (`-`): a role's DROP or DROP OWNED would
-            // otherwise take it away and change what the function does.
-            let marker = crate::core::rql::privileges::AclRow {
-                relation: key.clone(),
-                grantee: "-".to_string(),
-                privilege: crate::core::rql::privileges::DEFINER.to_string(),
-                grantor: state.principal.name.clone(),
-                grantable: false,
-            };
-            let filter = format!(
-                "relation = {} AND privilege = {}",
-                crate::auth::quote(&key),
-                crate::auth::quote(crate::core::rql::privileges::DEFINER)
-            );
-            let mut written = crate::core::rql::privileges::delete_where(database, &filter, tx).await;
-            if security_definer && written.is_ok() {
-                written = crate::core::rql::privileges::put(database, &marker, tx).await;
-            }
-            if let Err(e) = written {
+            if let Err(e) = mark_definer(database, state, &key, security_definer, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
             Ok(Some(verb))
@@ -329,6 +324,33 @@ where
     }
 }
 
+/// Writes that the routine kept under `key` in the ACL is `SECURITY DEFINER`,
+/// or takes the mark away.
+pub(super) async fn mark_definer(
+    database: &Arc<Database>,
+    state: &SessionState,
+    key: &str,
+    on: bool,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Result<(), String> {
+    use crate::core::rql::privileges::{self, DEFINER};
+    let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(key), crate::auth::quote(DEFINER));
+    privileges::delete_where(database, &filter, tx).await?;
+    if on {
+        // Held by no role (`-`): a role's DROP or DROP OWNED would otherwise
+        // take it away and change what the function does.
+        let marker = privileges::AclRow {
+            relation: key.to_string(),
+            grantee: "-".to_string(),
+            privilege: DEFINER.to_string(),
+            grantor: state.principal.name.clone(),
+            grantable: false,
+        };
+        privileges::put(database, &marker, tx).await?;
+    }
+    Ok(())
+}
+
 /// Whether the session's role may call `routine`.
 pub(super) async fn may_call(
     database: &Arc<Database>,
@@ -398,7 +420,7 @@ async fn run_sql_procedure(
     if let Some(word) = statements.iter().find_map(ends) {
         return Ok(Err(("0A000".into(), format!("{word} is not allowed in an SQL function"))));
     }
-    let own_block = state.transaction.is_none() && statements.len() > 1 && statements.iter().all(|sql| opens_an_implicit_block(sql));
+    let own_block = state.transaction.is_none() && (statements.len() > 1 || !routine.settings.is_empty()) && statements.iter().all(|sql| opens_an_implicit_block(sql));
     if own_block && let Err(e) = Box::pin(view_statements::open_own_block(database, state)).await? {
         return Ok(Err(super::trigger_exec::failure(e)));
     }
@@ -409,6 +431,16 @@ async fn run_sql_procedure(
                 let _ = Box::pin(end_own_block(database, state, false)).await;
             }
             return Ok(Err(owned(e)));
+        }
+    };
+    let settings = match super::function_settings::enter(database, state, &routine.settings).await {
+        Ok(Ok(settings)) => settings,
+        refused => {
+            policy_paths::leave_definer(state, before);
+            if own_block {
+                let _ = Box::pin(end_own_block(database, state, false)).await;
+            }
+            return refused.map(|refused| refused.map(|_| Vec::new()));
         }
     };
     // The body is a client's text.
@@ -436,6 +468,7 @@ async fn run_sql_procedure(
         }
     }
     policy_paths::leave_body(state, around);
+    super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
     if own_block {
         let done = matches!(ran, Ok(Ok(_)));

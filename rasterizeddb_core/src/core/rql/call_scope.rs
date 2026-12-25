@@ -1065,6 +1065,23 @@ impl<'a> Text<'a> {
             || (1..self.toks.len()).any(|i| self.kw(i, "SELECT"))
     }
 
+    /// Whether the word at `at` is a column a write names: in the list after
+    /// `INSERT INTO t`, or before the `=` of a `SET`.
+    fn names_a_target(&self, at: usize) -> bool {
+        if at == 0 {
+            return false;
+        }
+        if self.kw(at - 1, "SET") && self.punct(at + 1, '=') {
+            return true;
+        }
+        let listed = (self.punct(at - 1, '(') || self.punct(at - 1, ',')) && (self.punct(at + 1, ')') || self.punct(at + 1, ','));
+        listed
+            && self.items().any(|i| {
+                let into = |start: usize| start > 0 && self.kw(start - 1, "INTO");
+                i.target && into(i.start) && self.punct(i.end, '(') && (i.end..self.past(i.end)).contains(&at)
+            })
+    }
+
     /// Whether nothing is written between the token `at` and the next.
     fn beside(&self, at: usize) -> bool {
         self.spans.get(at + 1).is_some_and(|next| next.start == self.spans[at].end)
@@ -1363,6 +1380,53 @@ pub(crate) fn placed(
     Ok(Placed { args, body, lateral, outside: !free.is_empty() })
 }
 
+/// `body`, a statement of the SQL function `function`, with its parameters'
+/// names told from its own as PostgreSQL tells them: a name that is a column
+/// where it stands is that column's (written quoted, which no argument is put
+/// in the place of), and `function.name` is the parameter (`$n`). `None` where
+/// nothing is to be told apart.
+pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String], columns: Columns<'_>) -> Option<String> {
+    let text = Text::new(body);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for at in 0..text.toks.len() {
+        let Some(word) = text.key(at) else { continue };
+        if text.after_dot(at) {
+            continue;
+        }
+        if text.punct(at + 1, '.') {
+            let place = text.key(at + 2).filter(|_| word == function && !text.punct(at + 3, '(') && !text.punct(at + 3, '.'));
+            let place = place.and_then(|name| parameters.iter().position(|p| *p == name));
+            if let Some(place) = place
+                && !text.scopes(at).into_iter().flat_map(|(_, items)| items).any(|i| i.label == word)
+            {
+                edits.push((text.spans[at].start..text.spans[at + 2].end, format!("${}", place + 1)));
+            }
+            continue;
+        }
+        if matches!(text.toks[at], Tok::Word { quoted: true, .. }) || !parameters.contains(&word) {
+            continue;
+        }
+        let is_a_column = text.names_a_target(at)
+            || text.reads_a_value(at)
+                && (text.means_an_output(at, &word, columns)
+                    || match text.owner(&word, at, columns) {
+                        Owner::Column(item) => text.has(item, &word, columns) == Some(true),
+                        Owner::Merged(..) => true,
+                        // (`excluded` has what the target has, and is named.)
+                        Owner::Unsure => text
+                            .scopes(at)
+                            .into_iter()
+                            .flat_map(|(_, items)| items)
+                            .any(|i| i.target && i.label == "excluded" && text.has(i, &word, columns) == Some(true)),
+                        _ => false,
+                    });
+        if is_a_column {
+            edits.push((text.spans[at].clone(), format!("\"{word}\"")));
+        }
+    }
+    (!edits.is_empty()).then(|| edited(body, edits))
+}
+
 /// `body` with each relation that goes by one of the names `free` under
 /// another alias; `None` when there is none. `list` is the text those names
 /// are used in.
@@ -1641,6 +1705,25 @@ mod tests {
         let end = crate::core::sql_scan::matching_close(sql, start + 1).expect("closed") + 1;
         placed(&text, &(start..end), body, &["k".to_string()], &tables)
             .map(|p| (p.args.join("; "), p.body.unwrap_or_default(), p.lateral))
+    }
+
+    #[test]
+    fn a_column_is_told_from_a_parameter_of_its_name() {
+        let apart = |body: &str| {
+            parameters_apart(body, "f", &["id".to_string(), "k".to_string()], &tables).unwrap_or_else(|| body.to_string())
+        };
+        for (body, want) in [
+            ("SELECT v FROM s WHERE id = k", "SELECT v FROM s WHERE \"id\" = k"),
+            ("SELECT v FROM s WHERE s.id = f.id", "SELECT v FROM s WHERE s.id = $1"),
+            ("SELECT id + 1", "SELECT id + 1"),
+            ("SELECT id + (SELECT max(id) FROM s)", "SELECT id + (SELECT max(\"id\") FROM s)"),
+            ("INSERT INTO s (id, v) VALUES (id, k)", "INSERT INTO s (\"id\", v) VALUES (id, k)"),
+            ("INSERT INTO s VALUES (k, 1) ON CONFLICT (id) DO NOTHING", "INSERT INTO s VALUES (k, 1) ON CONFLICT (\"id\") DO NOTHING"),
+            ("UPDATE s SET id = k WHERE v = f.id", "UPDATE s SET \"id\" = k WHERE v = $1"),
+            ("SELECT f.id FROM s f", "SELECT f.id FROM s f"),
+        ] {
+            assert_eq!(apart(body), want);
+        }
     }
 
     const READS_S: &str = "SELECT v FROM s WHERE id = k";

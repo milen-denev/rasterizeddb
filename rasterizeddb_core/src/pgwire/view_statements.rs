@@ -83,7 +83,9 @@ fn run_held<'a>(
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let before = super::told_keys::body_begins(state, sql, client_text);
-    let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true))).await;
+    let zone = state.zone;
+    let run = Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true));
+    let ran = function_settings::in_zone(zone, internal_run(run)).await;
     super::told_keys::body_ends(state, before);
     state.native_capture = was_capturing;
     state.native_result = kept_result;

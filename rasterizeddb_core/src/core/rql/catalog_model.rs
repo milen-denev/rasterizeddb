@@ -3768,7 +3768,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                     V::N,
                     V::N,
-                    V::N,
+                    array_or_null(p.settings.clone()),
                     array_or_null(p.acl.clone()),
                 ]);
             }
@@ -4800,6 +4800,7 @@ mod tests {
                 strict: true,
                 definer: false,
                 volatility: 'i',
+                settings: vec!["search_path=public, pg_temp".to_string()],
             }],
             triggers: vec![triggers::TriggerDef {
                 name: "orders_touch".to_string(),
@@ -4861,7 +4862,7 @@ mod tests {
         assert_eq!(
             routine.definition(),
             "CREATE OR REPLACE FUNCTION public.add_vat(x numeric)\n RETURNS TABLE(total numeric)\n LANGUAGE sql\n \
-             IMMUTABLE STRICT\nAS $function$SELECT x * 1.2$function$\n"
+             IMMUTABLE STRICT\n SET search_path TO 'public', 'pg_temp'\nAS $function$SELECT x * 1.2$function$\n"
         );
         routine.body = "SELECT '$function$'".to_string();
         assert!(routine.definition().ends_with("AS $functionx$SELECT '$function$'$functionx$\n"));

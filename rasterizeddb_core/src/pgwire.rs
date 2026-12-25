@@ -64,6 +64,7 @@ pub(crate) mod explain;
 mod table_oids;
 mod temp_tables;
 mod temp_views;
+pub(crate) use temp_tables::permanent_first;
 pub(crate) use temp_views::{in_a_body, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
@@ -72,6 +73,7 @@ pub(crate) mod one_shard;
 pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
+mod function_settings;
 mod setting_values;
 mod advisory;
 mod signal;
@@ -311,6 +313,8 @@ mod r13_forms_tests;
 mod r14_names_tests;
 #[cfg(test)]
 mod r15_tempview_tests;
+#[cfg(test)]
+mod j3_routine_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 mod fixed_rows;

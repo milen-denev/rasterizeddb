@@ -492,6 +492,8 @@ pub(crate) struct ProcRow {
     pub strict: bool,
     pub definer: bool,
     pub volatility: char,
+    /// `proconfig`: `Routine::settings`.
+    pub settings: Vec<String>,
 }
 
 /// The mode a procedure's parameter is written with, `mode` one of
@@ -532,6 +534,9 @@ impl ProcRow {
         let attributes = self.attributes();
         if !attributes.is_empty() {
             out.push_str(&format!(" {attributes}\n"));
+        }
+        for setting in &self.settings {
+            out.push_str(&format!(" {}\n", crate::core::rql::routine_settings::as_clause(setting)));
         }
         // A quote the body does not hold, as PostgreSQL makes one.
         let mut quote = tag.to_string();
@@ -665,6 +670,7 @@ pub(super) async fn procs(
                 body: r.body.clone(),
                 strict: r.strict,
                 volatility: r.volatility,
+                settings: r.settings,
             }
         })
         .collect()

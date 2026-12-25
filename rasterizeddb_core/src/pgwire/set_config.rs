@@ -47,7 +47,7 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    fn of(state: &SessionState) -> Self {
+    pub(super) fn of(state: &SessionState) -> Self {
         // In a `SECURITY DEFINER` body the session is its owner, which is no
         // setting: put back after it, the caller stayed the owner.
         let (principal, session_user) = match &state.definer_caller {
@@ -71,8 +71,39 @@ impl Settings {
         }
     }
 
+    /// Whether `key` (as [`change_of`] names it) is the same in both.
+    pub(super) fn agrees(&self, other: &Settings, key: &str) -> bool {
+        let who = |p: &Option<Principal>| p.as_ref().map(|p| p.name.clone());
+        match key {
+            "role" | "session_authorization" => {
+                self.principal.name == other.principal.name && who(&self.session_user) == who(&other.session_user)
+            }
+            "default_transaction_isolation" => self.default_isolation == other.default_isolation,
+            "default_transaction_read_only" => self.default_read_only == other.default_read_only,
+            "statement_timeout" => self.statement_timeout_ms == other.statement_timeout_ms,
+            "lock_timeout" => self.lock_timeout_ms == other.lock_timeout_ms,
+            "statement_memory" => self.statement_memory == other.statement_memory,
+            "partition_trace" => self.partition_trace == other.partition_trace,
+            "synchronous_commit" => self.synchronous_commit == other.synchronous_commit,
+            "idle_in_transaction_session_timeout" => self.idle_in_transaction_timeout == other.idle_in_transaction_timeout,
+            "idle_session_timeout" => self.idle_session_timeout == other.idle_session_timeout,
+            ShapeChangeMode::SETTING => self.shape_change == other.shape_change,
+            key => self.values.get(key) == other.values.get(key),
+        }
+    }
+
+    /// Whether every setting is the same in both.
+    pub(super) fn same_as(&self, other: &Settings) -> bool {
+        const APART: [&str; 11] = [
+            "role", "default_transaction_isolation", "default_transaction_read_only", "statement_timeout", "lock_timeout",
+            "statement_memory", "partition_trace", "synchronous_commit", "idle_in_transaction_session_timeout",
+            "idle_session_timeout", ShapeChangeMode::SETTING,
+        ];
+        self.values == other.values && APART.iter().all(|key| self.agrees(other, key))
+    }
+
     /// Takes the setting `key` (as [`change_of`] names it) from `from`.
-    fn take(&mut self, from: Settings, key: &str) {
+    pub(super) fn take(&mut self, from: Settings, key: &str) {
         match key {
             "discard all" => *self = from,
             // `RESET ALL` leaves the role, as PostgreSQL's does.
@@ -136,6 +167,15 @@ impl SessionState {
                 t.settings = Some(Box::new(SettingsUndo { before, kept }));
             }
         }
+    }
+
+    /// What a commit keeps of the settings, once one was changed.
+    pub(super) fn settings_kept(&self) -> Option<&Settings> {
+        let undo = match self.transaction.as_ref() {
+            Some(t) => t.settings.as_ref(),
+            None => self.settings_undo.as_ref(),
+        };
+        undo.map(|undo| &undo.kept)
     }
 
     /// The setting `key` was changed for the session: its value now outlives

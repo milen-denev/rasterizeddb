@@ -831,6 +831,7 @@ mod tests {
             strict: false,
             volatility: 'v',
             types: StdArc::default(),
+            settings: Vec::new(),
         }
     }
 

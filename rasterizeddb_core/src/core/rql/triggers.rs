@@ -810,6 +810,8 @@ pub struct PlBlock {
     /// `DECLARE`d variables: name, type, initial value (an expression).
     pub declarations: Vec<(String, String, Option<String>)>,
     pub body: Vec<PlStmt>,
+    /// Those of the function a trigger runs (`Routine::settings`).
+    pub settings: Vec<String>,
 }
 
 /// One PL/pgSQL statement.
@@ -945,7 +947,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         Some(label) if names_it(b"EXIT") || names_it(b"CONTINUE") => vec![PlStmt::Named { label, body }],
         _ => body,
     };
-    Ok(PlBlock { declarations, body })
+    Ok(PlBlock { declarations, body, settings: Vec::new() })
 }
 
 /// `t.c%TYPE` or `t%ROWTYPE`, its words in lowercase but for a quoted name.

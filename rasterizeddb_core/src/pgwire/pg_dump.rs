@@ -597,6 +597,12 @@ impl DumpModel {
     }
 }
 
+/// `proconfig` as an array prints; NULL for a routine with no settings.
+fn settings_text(settings: &[String]) -> Option<String> {
+    let quoted = |s: &String| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    (!settings.is_empty()).then(|| format!("{{{}}}", settings.iter().map(quoted).collect::<Vec<_>>().join(",")))
+}
+
 fn oid_of_type(name: &str) -> i64 {
     crate::core::rql::user_types::oid_of(name)
 }
@@ -1570,7 +1576,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("proisstrict", flag(p.strict)),
                     ("prosecdef", flag(p.definer)),
                     ("lanname", s(p.language.to_ascii_lowercase())),
-                    ("proconfig", None),
+                    ("proconfig", settings_text(&p.settings)),
                     ("procost", s(100)),
                     ("prorows", s(if p.returns_set { 1000 } else { 0 })),
                     ("funcargs", arguments.clone()),

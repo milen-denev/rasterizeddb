@@ -189,6 +189,8 @@ pub mod declared_partitions;
 pub mod publications;
 pub mod sequence_catalog;
 pub mod functions;
+pub(crate) mod routine_settings;
+pub(crate) mod run_form;
 pub(crate) mod call_scope;
 pub(crate) mod stored_calls;
 pub(crate) mod plpgsql_inline;
