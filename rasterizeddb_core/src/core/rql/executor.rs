@@ -10373,7 +10373,7 @@ async fn retype_by_cast(
     }
     // The checks reading the column judge the rows as they will be.
     for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
-        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
+        let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -10639,7 +10639,7 @@ async fn retype_using(
                 field.name, declared, check.name
             ));
         }
-        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
+        let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -10847,7 +10847,7 @@ async fn retype_legacy_char(
         if !check.either(reads) {
             continue;
         }
-        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
+        let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
         if !run_subquery(&probe, database, tx).await?.is_empty() {
             return Err(format!(
@@ -17403,11 +17403,13 @@ fn special_create(
 /// Has the block of `tx`, when it keeps its snapshot, read `table` as it is
 /// now (`TransactionManager::renew`): `tx`, which holds it in ACCESS EXCLUSIVE,
 /// has emptied it or written every row again.
-fn read_anew(database: &Arc<Database>, table: &str, tx: TxId) {
-    let Some(relation) = database.relation(table) else { return };
-    database.transactions.renew(tx, &relation.schema().name);
+async fn read_anew(database: &Arc<Database>, table: &str, tx: TxId) {
+    let Some(view) = database.schema_view(table) else { return };
+    database.transactions.renew(tx, &view.schema().name);
     // (What the block has read by its snapshot is not to answer it again.)
-    if let crate::core::database::Relation::Plain(table) = &relation {
+    if let Ok(Some(crate::core::database::Relation::Plain(table))) =
+        database.relation_for(table, owner(), TableMode::AccessExclusive).await
+    {
         table.invalidate_query_caches();
     }
 }
@@ -17569,7 +17571,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         }
     }
     for table in &order {
-        read_anew(database, table, tx);
+        read_anew(database, table, tx).await;
     }
     if statement.restart_identity {
         settle_restarts(database);
@@ -21209,7 +21211,34 @@ fn validate_generated(
         return Ok(());
     }
     let columns: Vec<&str> = create_table.columns.iter().map(|c| c.name.as_str()).collect();
-    crate::core::rql::generated::validate(&create_table.generated, &columns)
+    crate::core::rql::generated::validate(&create_table.generated, &columns)?;
+    // One read as a text is of a name, which a rename changes.
+    let fields = declared_fields(create_table);
+    create_table.generated.iter().filter(|g| !g.is_deleted).try_for_each(|g| {
+        crate::core::rql::reg_columns::read_as_a_text(&g.expression, &fields)
+            .map_err(|reason| format!("the generation expression of \"{}\" cannot be compiled: {reason}", g.column))
+    })
+}
+
+/// The columns of a `CREATE TABLE` as its expressions read them, the
+/// nullability companions included.
+fn declared_fields(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Vec<crate::core::row::schema::SchemaField> {
+    create_table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut field =
+                crate::core::row::schema::SchemaField::new(c.name.clone(), c.data_type.clone(), 0, 0, i as u64, false);
+            field.scale = create_table
+                .type_modifiers
+                .iter()
+                .find(|m| m.column.eq_ignore_ascii_case(&c.name))
+                .map(|m| m.scale as u32);
+            field.set_text_typmod(crate::core::rql::type_modifier::text_typmod_of(&c.name, &create_table.type_modifiers));
+            field
+        })
+        .collect()
 }
 
 /// A `CREATE TABLE`'s defaults and `CHECK`s with the constants PostgreSQL
@@ -21321,24 +21350,8 @@ fn validate_checks(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Re
     if create_table.checks.is_empty() {
         return Ok(());
     }
-    // Every column, the nullability companions included: a check is
-    // compiled against the table as a write will see it.
-    let fields: Vec<crate::core::row::schema::SchemaField> = create_table
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let mut field =
-                crate::core::row::schema::SchemaField::new(c.name.clone(), c.data_type.clone(), 0, 0, i as u64, false);
-            field.scale = create_table
-                .type_modifiers
-                .iter()
-                .find(|m| m.column.eq_ignore_ascii_case(&c.name))
-                .map(|m| m.scale as u32);
-            field.set_text_typmod(crate::core::rql::type_modifier::text_typmod_of(&c.name, &create_table.type_modifiers));
-            field
-        })
-        .collect();
+    // A check is compiled against the table as a write will see it.
+    let fields = declared_fields(create_table);
     for check in &create_table.checks {
         match compile_check(&check.expression, &fields) {
             Err(reason) => {
@@ -25103,7 +25116,7 @@ pub(crate) fn compile_check(
     crate::core::rql::reg_columns::read_as_a_text(expression, fields)?;
     // `pg_dump`'s canonical spellings, in the shape the rewriter reads.
     let original = expression;
-    let expression = crate::core::rql::check::normalize_expression(expression);
+    let expression = crate::core::rql::check::normalize_over(expression, fields);
     let expression = expression.as_str();
     // A written regular expression this engine cannot match as PostgreSQL
     // does: the check is kept and not enforced.
@@ -27262,7 +27275,7 @@ async fn text_type_change(
                 if still_declined && compares_bpchar(&judged) {
                     continue;
                 }
-                let normalized = crate::core::rql::check::normalize_expression(&judged);
+                let normalized = crate::core::rql::check::normalize_over(&judged, &schema.fields);
                 let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
                 if !run_subquery(&probe, database, tx).await?.is_empty() {
                     return Err(format!(
@@ -27609,7 +27622,7 @@ async fn retype_numeric(
     if let NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale } = to {
         let cast = format!("::numeric({precision},{scale})");
         for check in schema.checks.iter().filter(|c| !c.is_deleted && !c.not_valid && c.either(reads_column)) {
-            let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
+            let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
             match run_subquery(&probe, database, reader).await {
@@ -28332,6 +28345,14 @@ async fn rows_keep_check(
     kept.map_err(|e| given.iter().find_map(|kept| kept.raised(&e)).unwrap_or(e))
 }
 
+/// Whether an operand of the normalized check may raise for a row: a function
+/// that was asked for every row, a division. (A regular expression's call is
+/// the scan's to read.)
+fn may_raise(normalized: &str) -> bool {
+    !normalized.contains(crate::core::rql::check::CHECK_REGEXP_LIKE)
+        && (crate::core::rql::kept_rows::asks(normalized) || normalized.split('\'').step_by(2).any(|code| code.contains(['/', '%'])))
+}
+
 /// Tests the rows stored in `table_name` against a check, for `ADD CHECK`
 /// and `VALIDATE CONSTRAINT`: the refusal where one breaks it.
 async fn existing_rows_keep_check(
@@ -28358,7 +28379,7 @@ async fn existing_rows_keep_check(
         return match Box::pin(breaks_check(database, table_name, schema, name, &said, tx)).await {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => Err(refusal),
-            Err(e) => Err(format!("could not check the existing rows against \"{name}\": {e}")),
+            Err(e) => Err(rows_not_checked(name, &e)),
         };
     }
     #[cfg(not(feature = "columnar"))]
@@ -28370,7 +28391,7 @@ async fn existing_rows_keep_check(
     // that answer cannot change the result (`regex_calls_are_monotone`) is
     // judged with it UNKNOWN, any other is not judged for the row; either
     // way the rows not judged are said, once, as a WARNING (they were not).
-    let normalized = crate::core::rql::check::normalize_expression(expression);
+    let normalized = crate::core::rql::check::normalize_over(expression, &schema.fields);
     // A check that is a CASE as a whole, as the row checks read it
     // (`case_as_logic`): in a WHERE as written it was "'m IS NULL' is
     // neither a column nor a value".
@@ -28387,6 +28408,11 @@ async fn existing_rows_keep_check(
     let uncertain = crate::core::rql::check::regex_uncertainty_predicate(&normalized);
     let probe = match (&uncertain, regex_calls_are_monotone(&normalized)) {
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),
+        // Where an operand may raise, the operands are read in their order, as
+        // a write reads them: a scan asks its cheap comparisons first.
+        _ if may_raise(&normalized) => {
+            format!("SELECT 1 FROM {table_name} WHERE (CASE WHEN NOT ({normalized}) THEN 1 ELSE 0 END) = 1 LIMIT 1")
+        }
         _ => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1"),
     };
     let result = repeated::as_of_now(database, tx, Box::pin(run_subquery(&probe, database, tx))).await;
@@ -28415,7 +28441,17 @@ async fn existing_rows_keep_check(
     match result {
         Ok(rows) if rows.is_empty() => Ok(()),
         Ok(_) => Err(violated),
-        Err(e) => Err(format!("could not check the existing rows against \"{name}\": {e}")),
+        Err(e) => Err(rows_not_checked(name, &e)),
+    }
+}
+
+/// What is said where the rows there are could not be asked for check `name`:
+/// what a row's own value raised, as PostgreSQL says it.
+fn rows_not_checked(name: &str, e: &str) -> String {
+    let said = e.strip_prefix("subquery failed: ").unwrap_or(e);
+    match crate::pgwire::sqlstate_for(said).starts_with("22") {
+        true => said.to_string(),
+        false => format!("could not check the existing rows against \"{name}\": {e}"),
     }
 }
 
@@ -29017,7 +29053,7 @@ async fn execute_alter_table_action(
     tx: TxId,
 ) -> Vec<u8> {
     let anew = match database.transactions.kept_snapshot(tx) {
-        Some(_) => database.relation(&plan.table_name).is_some_and(|r| writes_every_row(database, r.schema(), &plan.action)),
+        Some(_) => database.schema_view(&plan.table_name).is_some_and(|v| writes_every_row(database, v.schema(), &plan.action)),
         None => false,
     };
     if !anew {
@@ -29026,7 +29062,7 @@ async fn execute_alter_table_action(
     let table = plan.table_name.clone();
     let response = Box::pin(alter_table_action(plan, database, tx)).await;
     if response.first() != Some(&3) {
-        read_anew(database, &table, tx);
+        read_anew(database, &table, tx).await;
     }
     response
 }

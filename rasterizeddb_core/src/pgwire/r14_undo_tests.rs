@@ -370,6 +370,11 @@ async fn a_function_that_is_passed_over_is_not_called() {
         ("alter table c5 add constraint c5c check (a = 2 or g(a) > 1)", ""),
         ("insert into c5 values (2)", ""),
         ("select count(*) from c5", "3"),
+        // Nor is an operand that raises, by a check that calls nothing.
+        ("create table c6(a int){u}", ""),
+        ("insert into c6 values (0), (5)", ""),
+        ("alter table c6 add constraint c6c check (10 / a > 1 or a = 0)", BY_ZERO),
+        ("alter table c6 add constraint c6c check (a = 0 or 10 / a > 1)", ""),
     ])
     .await;
 }
