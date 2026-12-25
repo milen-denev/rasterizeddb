@@ -1667,7 +1667,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 for label in &e.labels {
                     rows.push(vec![
                         ("oid", s(catalog_model::oid_of(&format!("{}.{label}", e.name)))),
-                        ("enumlabel", s(label)),
+                        ("enumlabel", Some(label.clone())),
                         ("tableoid", s(PG_ENUM)),
                     ]);
                 }

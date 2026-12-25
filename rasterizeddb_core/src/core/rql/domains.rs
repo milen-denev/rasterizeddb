@@ -761,7 +761,7 @@ pub fn violation(message: &str) -> Option<String> {
     let (_, check) = rest.split_once("__")?;
     Some(format!(
         "value for domain {} violates check constraint \"{check}\"",
-        crate::core::rql::user_types::display_name(domain)
+        crate::core::rql::user_types::told_name(domain)
     ))
 }
 
@@ -777,7 +777,7 @@ pub(crate) fn violation_in(database: &Database, message: &str) -> Option<String>
     let check = view.schema().checks.iter().find(|c| !c.is_deleted && is_named(&c.name))?;
     let (domain, column) = constraint_parts(&check.name, &check.expression, &view.schema().fields)?;
     let own = name.get(domain.len() + 2 + column.len()..)?.strip_prefix("__")?;
-    Some(format!("value for domain {} violates check constraint \"{own}\"", crate::core::rql::user_types::display_name(&domain)))
+    Some(format!("value for domain {} violates check constraint \"{own}\"", crate::core::rql::user_types::told_name(&domain)))
 }
 
 /// The column a not-null violation names, and its table: `null value in
@@ -818,7 +818,7 @@ pub(crate) async fn null_violation(database: &Arc<Database>, message: &str, sql:
     defined
         .iter()
         .any(|d| d.name == domain && d.not_null)
-        .then(|| format!("domain {} does not allow null values", crate::core::rql::user_types::display_name(&domain)))
+        .then(|| format!("domain {} does not allow null values", crate::core::rql::user_types::told_name(&domain)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1035,7 @@ fn check_call(value: &str, d: &Domain) -> String {
     let once = d.reads_again() && crate::core::rql::replicated_values::calls_volatile(value);
     let mut call = format!(
         "__rdb_domain_value({value}, {}, {}",
-        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::display_name(&d.name)),
+        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::told_name(&d.name)),
         if d.not_null { "TRUE" } else { "FALSE" }
     );
     for (name, expr) in &d.checks {

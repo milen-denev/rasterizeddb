@@ -375,13 +375,20 @@ pub fn display_name(name: &str) -> String {
     if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
 }
 
+/// A type's name as an error and `pg_typeof` tell it: as the client wrote it,
+/// quoted where it has to be, a keyword too. ([`display_name`] is for a text
+/// that is read again.)
+pub(crate) fn told_name(name: &str) -> String {
+    crate::core::rql::catalog_views::pg_ident(name)
+}
+
 /// A violated enum constraint's error as PostgreSQL reports a value that is
 /// no label: 22P02, naming the type. The value is not in the engine's
 /// message, so it is not in this one ([`EnumCheck`] names it).
 pub fn violation(message: &str) -> Option<String> {
     let name = broken_check(message, CONSTRAINT_PREFIX)?;
     let (ty, _) = name.rsplit_once("__")?;
-    Some(format!("invalid input value for enum {}", display_name(ty)))
+    Some(format!("invalid input value for enum {}", told_name(ty)))
 }
 
 /// The name, after `prefix`, of the check constraint that `message` says a
@@ -453,7 +460,7 @@ pub(crate) fn refused_default(schema: &crate::core::row::schema::TableSchema, co
     schema.checks.iter().filter(|c| !c.is_deleted && !c.expression.contains("cardinality(")).find_map(|c| {
         let (ty, own) = constraint_parts(&c.name, &c.expression)?;
         (own.eq_ignore_ascii_case(column) && !constraint_labels(&c.expression).contains(&value))
-            .then(|| format!("invalid input value for enum {}: \"{value}\"", display_name(&ty)))
+            .then(|| format!("invalid input value for enum {}: \"{value}\"", told_name(&ty)))
     })
 }
 
@@ -543,7 +550,7 @@ impl EnumCheck {
         } else {
             unknown(bytes)?
         };
-        Some(format!("invalid input value for enum {}: \"{value}\"", display_name(&self.ty)))
+        Some(format!("invalid input value for enum {}: \"{value}\"", told_name(&self.ty)))
     }
 }
 
@@ -1177,7 +1184,7 @@ fn enum_functions(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, S
         }
         let Some(label) = literal(value) else { return Ok(None) };
         if !def.labels.contains(&label) {
-            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{label}\"", display_name(&def.name))));
+            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{label}\"", told_name(&def.name))));
         }
         Ok(Some((def, Some(label))))
     };
@@ -1255,7 +1262,7 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
         if let Some((_, _, value)) = &site.label
             && !site.def.labels.contains(value)
         {
-            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&site.def.name))));
+            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", told_name(&site.def.name))));
         }
         edits.push((site.start, site.end, if site.array { "text[]" } else { "text" }.to_string()));
     }
@@ -1492,7 +1499,7 @@ fn column_types(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, Str
                 && let Some(value) = literal_first(&rest[at + 7..])
                 && !def.labels.contains(&value)
             {
-                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name))));
+                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", told_name(&def.name))));
             }
             edits.push((
                 type_start,
@@ -1739,6 +1746,10 @@ mod tests {
             violation("new row for relation \"t\" violates check constraint \"__enum_Status__st\"").as_deref(),
             Some("invalid input value for enum \"Status\"")
         );
+        for (stored, told) in [("my_0x20_mood", "\"my mood\""), ("user", "\"user\""), ("a_0x22_b", "\"a\"\"b\"")] {
+            let broken = format!("new row for relation \"t\" violates check constraint \"__enum_{stored}__st\"");
+            assert_eq!(violation(&broken), Some(format!("invalid input value for enum {told}")));
+        }
         assert_eq!(violation("violates check constraint \"t_check\""), None);
         assert_eq!(
             violation("check constraint \"__enum_mood__m\" of relation \"t\" is violated by some row").as_deref(),

@@ -597,7 +597,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             )
             .collect(),
         "pg_shdescription" => {
-            model.shared_descriptions.iter().map(|(oid, class, text)| vec![V::I(*oid), V::I(*class), t(text)]).collect()
+            model.shared_descriptions.iter().map(|(oid, class, text)| vec![V::I(*oid), V::I(*class), V::W(text.clone())]).collect()
         }
         "pg_policies" => model
             .policies

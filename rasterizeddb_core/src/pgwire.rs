@@ -299,6 +299,8 @@ mod r14_undo_tests;
 #[cfg(test)]
 mod statement_gap_tests;
 #[cfg(test)]
+mod a_gap_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -27957,11 +27959,21 @@ pub(crate) fn field_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// An error's `message` with the names in it as the client wrote them (a name
 /// is stored with stand-ins, `sql_scan::shown_spaces`). A value it quotes is
 /// the client's own text, and stays as it is: `'a_0x20_b'::int` was told as
-/// `invalid input syntax for type integer: "a b"`.
+/// `invalid input syntax for type integer: "a b"`. So does all that a `RAISE`
+/// said, whose code and fields were lost with its words
+/// ([`crate::core::notice::raised`]).
 pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::borrow::Cow<'m, str> {
     use crate::core::sql_scan::shown_spaces;
-    if !message.contains("_0x") {
+    if !message.contains("_0x") || crate::core::notice::raised(message).is_some() {
         return message.into();
+    }
+    // A text that is no document, which its DETAIL and its CONTEXT quote.
+    if sqlstate == "22P02" && (message.contains(crate::core::json_text::REFUSED) || message.starts_with("Token \"")) {
+        return message.into();
+    }
+    // `… (DETAIL: Failing row contains (1, value).)`.
+    if let Some(at) = message.find(&error_position::ROW_FOLLOWS[" (DETAIL: ".len()..]) {
+        return format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into();
     }
     // `invalid input value for enum e: "value"`.
     if sqlstate.starts_with("22")
@@ -27976,6 +27988,20 @@ pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::bor
         && at < end
     {
         return format!("{}{}{}", shown_spaces(&message[..at]), &message[at..end], shown_spaces(&message[end..])).into();
+    }
+    // `... "k": key (a)=(value) already exists`, and an exclusion's
+    // `key (a)=(value) conflicts with existing key (a)=(value)`.
+    if matches!(sqlstate, "23505" | "23P01")
+        && let Some(at) = message.find(")=(")
+    {
+        let again = message.rfind(")=(").filter(|again| *again > at);
+        let names = again.and_then(|again| Some(at + message[at..again].rfind(" key (")?..again));
+        return match names {
+            Some(names) if sqlstate == "23P01" => {
+                format!("{}{}{}{}", shown_spaces(&message[..at]), &message[at..names.start], shown_spaces(&message[names.clone()]), &message[names.end..]).into()
+            }
+            _ => format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into(),
+        };
     }
     // `... "t_pkey" (row 1 already holds it): a = 'value', b = 2`.
     if sqlstate == "23505"
@@ -31135,6 +31161,27 @@ mod foreign_key_field_tests {
                 r#"duplicate key value violates unique constraint "p p_pkey" (row 1 already holds it): k k = 'a_0x20_b''_0x20_', l l = 2"#,
             ),
             ("42P01", r#"relation "p_0x20_p" does not exist"#, r#"relation "p p" does not exist"#),
+            (
+                "23505",
+                r#"duplicate key value violates unique constraint "p_0x20_p": key (f_0x20_f)=(a_0x20_b) already exists"#,
+                r#"duplicate key value violates unique constraint "p p": key (f f)=(a_0x20_b) already exists"#,
+            ),
+            ("23505", "Key (f_0x20_f)=(a_0x20_b) already exists.", "Key (f f)=(a_0x20_b) already exists."),
+            (
+                "23P01",
+                r#"conflicting key value violates exclusion constraint "e_0x20_e": key (f_0x20_f)=(a_0x20_b) conflicts with existing key (f_0x20_f)=(a_0x20_b)"#,
+                r#"conflicting key value violates exclusion constraint "e e": key (f f)=(a_0x20_b) conflicts with existing key (f f)=(a_0x20_b)"#,
+            ),
+            (
+                "23514",
+                r#"new row for relation "t_0x20_t" violates check constraint "c" (DETAIL: Failing row contains (a_0x20_b).)"#,
+                r#"new row for relation "t t" violates check constraint "c" (DETAIL: Failing row contains (a_0x20_b).)"#,
+            ),
+            (
+                "22P02",
+                r#"invalid input syntax for type json (DETAIL: Token "a_0x20_b" is invalid.) (CONTEXT: JSON data, line 1: a_0x20_b)"#,
+                r#"invalid input syntax for type json (DETAIL: Token "a_0x20_b" is invalid.) (CONTEXT: JSON data, line 1: a_0x20_b)"#,
+            ),
         ] {
             assert_eq!(super::names_as_written(message, code), told, "{code}");
         }

@@ -9703,16 +9703,19 @@ async fn run_native_learned(
 /// An error answer (status 3, then its message) with each quoted name that
 /// holds a space as the client wrote it: the statement text stores a
 /// stand-in for the space (`sql_scan::spaced_identifiers`), and pgwire's
-/// error writer turns it back the same way. Over native a duplicate key was
+/// error writer turns it back the same way, a user's own text left as it is
+/// ([`crate::pgwire::names_as_written`]). Over native a duplicate key was
 /// reported for `Total_0x20_Amount_0x20_x`.
 fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
     if response.first() != Some(&3) {
         return response;
     }
-    match std::str::from_utf8(&response[1..]).map(crate::core::sql_scan::shown_spaces) {
-        Ok(std::borrow::Cow::Owned(message)) => error_response(&message),
-        _ => response,
+    let Ok(message) = std::str::from_utf8(&response[1..]) else { return response };
+    if !message.contains("_0x") {
+        return response;
     }
+    let shown = crate::pgwire::names_as_written(message, crate::pgwire::sqlstate_for(message)).into_owned();
+    if shown == message { response } else { error_response(&shown) }
 }
 
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
