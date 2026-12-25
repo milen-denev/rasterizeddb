@@ -18,6 +18,7 @@
 use super::*;
 use crate::core::rql::functions::{self, RoutineKind};
 use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement};
+use crate::core::rql::routine_rights;
 use crate::core::rql::routine_settings;
 use crate::core::rql::stored_calls::User;
 use crate::core::rql::triggers::{self, name_of, words};
@@ -155,8 +156,8 @@ pub(super) enum Statement {
         /// `None` for `ROUTINE`: either.
         kind: Option<RoutineKind>,
         name: String,
-        /// How many arguments it was named with.
-        arity: Option<usize>,
+        /// The types it was named with.
+        types: Option<Vec<String>>,
         change: Change,
     },
     RenameTrigger {
@@ -237,18 +238,13 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Statement, Failure>> {
         _ => None,
     };
     let mut at = 3;
-    let mut arity = None;
+    let mut types = None;
     if let Some(list) = w.get(3).filter(|g| g.starts_with('(') && g.ends_with(')')) {
         let args = &list[1..list.len() - 1];
-        arity = Some(match args.trim().is_empty() {
-            true => 0,
-            // (A function is known by the types it is given; a procedure's
-            // `OUT` ones may be written or not.)
-            false => crate::core::sql_scan::split_top_level(args, b',')
-                .iter()
-                .filter(|arg| kind == Some(RoutineKind::Procedure) || !crate::core::sql_scan::starts_with_keyword(arg.trim_start(), "OUT"))
-                .count(),
-        });
+        types = match functions::signature_types(kind, args) {
+            Ok(types) => Some(types),
+            Err(e) => return Some(Err(e)),
+        };
         at = 4;
     }
     let last = w.len() == at + 3;
@@ -270,7 +266,7 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Statement, Failure>> {
             Err(e) => return Some(Err(e)),
         }
     };
-    Some(Ok(Statement::Routine { kind, name, arity, change }))
+    Some(Ok(Statement::Routine { kind, name, types, change }))
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] t ENABLE [ALWAYS] | DISABLE TRIGGER a`;
@@ -378,8 +374,8 @@ where
         open_implicit_block(database, state);
     }
     let done = match statement {
-        Statement::Routine { kind, name, arity, change } => {
-            match Box::pin(alter_routine(database, state, kind, &name, arity, change)).await {
+        Statement::Routine { kind, name, types, change } => {
+            match Box::pin(alter_routine(database, state, kind, &name, types, change)).await {
                 // An owner is given as any object's is.
                 Ok(Some((relation, owner))) => {
                     let give = PrivilegeStatement::OwnerTo { relation, owner, tag: verb };
@@ -473,43 +469,49 @@ async fn alter_routine(
     state: &mut SessionState,
     kind: Option<RoutineKind>,
     name: &str,
-    arity: Option<usize>,
+    types: Option<Vec<String>>,
     change: Change,
 ) -> Result<Option<(String, String)>, Failure> {
     let tx = state.current_tx();
     let noun = kind.map_or("routine", RoutineKind::noun);
     let named = functions::load(database, Some(name), tx).await.map_err(internal)?;
-    let given = |r: &functions::Routine| (0..r.arg_types.len()).filter(|n| !r.is_out(*n)).count();
-    let mut found: Vec<_> =
-        named.iter().filter(|r| kind.is_none_or(|k| r.kind == k) && arity.is_none_or(|n| r.arg_types.len() == n || given(r) == n)).cloned().collect();
+    let of = |r: &&functions::Routine| kind.is_none_or(|k| r.kind == k) && types.as_ref().is_none_or(|types| r.is_of(types));
+    let mut found: Vec<functions::Routine> = named.iter().filter(of).cloned().collect();
     if found.len() > 1 {
         return Err(("42725", format!("{noun} name \"{name}\" is not unique (name its argument types)")));
     }
     let Some(routine) = found.pop() else {
-        return Err(("42883", format!("{noun} {name}() does not exist")));
+        return Err(("42883", format!("{noun} {name}({}) does not exist", types.unwrap_or_default().join(", "))));
     };
     let rows = privileges::load_shared(database, tx).await.map_err(internal)?;
     let key = |name: &str| format!("@{}:{name}", routine.kind.noun());
-    let old = key(name);
-    if !owns(state, &rows, &old) {
+    let (old, own) = (key(name), routine_rights::key(&routine));
+    if !owns(state, &rows, &own) {
         return Err(("42501", format!("must be owner of {} {name}", routine.kind.noun())));
     }
     let to = match change {
         Change::Nothing => return Ok(None),
-        Change::Owner(owner) => return Ok(Some((old, owner))),
+        Change::Owner(owner) => {
+            let apart = routine_rights::apart(database, routine.kind.noun(), name, None, tx).await.map_err(internal)?;
+            return Ok(Some((if apart { own } else { old }, owner)));
+        }
         Change::Rename(to) => to,
         Change::Attributes(attributes) => {
+            let routine_kind = routine.kind;
             let (changed, definer) = with_attributes(database, state, routine, attributes).await?;
             functions::store(database, &changed, true, tx).await.map_err(internal)?;
             if let Some(definer) = definer {
-                super::routine_statements::mark_definer(database, state, &old, definer, tx).await.map_err(internal)?;
+                let apart = routine_rights::apart(database, routine_kind.noun(), name, None, tx).await.map_err(internal)?;
+                let of = if apart { &own } else { &old };
+                super::routine_statements::mark_definer(database, state, of, definer, tx).await.map_err(internal)?;
+                routine_rights::settle(database, routine_kind.noun(), name, tx).await.map_err(internal)?;
             }
             return Ok(None);
         }
     };
     let there = functions::load(database, Some(&to), tx).await.map_err(internal)?;
-    if there.iter().any(|r| r.arg_types.len() == routine.arg_types.len()) {
-        return Err(("42723", format!("function {to}({}) already exists in schema \"public\"", routine.arg_types.join(", "))));
+    if there.iter().any(|r| r.same_types(&routine)) {
+        return Err(("42723", format!("function {to}({}) already exists in schema \"public\"", routine.input_types().join(", "))));
     }
     let new = key(&to);
     // The owner, the grants and SECURITY DEFINER are kept by name, for all
@@ -549,8 +551,11 @@ async fn alter_routine(
         gone.map_err(|e| internal(e.to_string()))?.map_err(|(code, message)| (code_of(&code, &message), message))?;
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
-    let renamed = functions::Routine { name: to.clone(), ..routine.clone() };
+    let mut renamed = functions::Routine { name: to.clone(), ..routine.clone() };
+    renamed.key_beside(&there);
     functions::store(database, &renamed, false, tx).await.map_err(internal)?;
+    functions::note_several(database, name, tx).await.map_err(internal)?;
+    functions::note_several(database, &to, tx).await.map_err(internal)?;
     // A trigger names its function, which takes no arguments.
     if routine.arg_types.is_empty() && routine.kind == RoutineKind::Function {
         for mut trigger in triggers::users_of(database, name, tx).await {
@@ -558,7 +563,7 @@ async fn alter_routine(
             triggers::store(database, &trigger, true, tx).await.map_err(internal)?;
         }
     }
-    let alone = !named.iter().any(|r| r.kind == routine.kind && r.arg_types.len() != routine.arg_types.len());
+    let alone = !others;
     match (alone, taken) {
         (true, false) => privileges::rename(database, &old, &new, tx).await.map_err(internal)?,
         (true, true) => {
@@ -574,6 +579,7 @@ async fn alter_routine(
         }
         (false, true) => {}
     }
+    routine_rights::follow(database, &rows, &routine, &renamed, tx).await.map_err(internal)?;
     // A column of `regproc` or `regprocedure` holds its oid.
     {
         use crate::core::rql::catalog_model::routine_oid;
@@ -792,15 +798,18 @@ mod tests {
     /// Catches a form a tool sends that is not read, or read as a table's.
     #[test]
     fn the_dialogs_statements_are_read() {
-        let routine = |kind, arity, change| Some(Ok(Statement::Routine { kind, name: "add_vat".into(), arity, change }));
+        let routine = |kind, types: Option<Vec<&str>>, change| {
+            let types = types.map(|types| types.into_iter().map(str::to_string).collect());
+            Some(Ok(Statement::Routine { kind, name: "add_vat".into(), types, change }))
+        };
         for (sql, want) in [
             (
                 "ALTER FUNCTION public.add_vat(numeric, a numeric(4,2)) RENAME TO f;",
-                routine(Some(RoutineKind::Function), Some(2), Change::Rename("f".into())),
+                routine(Some(RoutineKind::Function), Some(vec!["numeric", "numeric"]), Change::Rename("f".into())),
             ),
             (
                 "alter function add_vat() owner to CURRENT_USER",
-                routine(Some(RoutineKind::Function), Some(0), Change::Owner("current_user".into())),
+                routine(Some(RoutineKind::Function), Some(vec![]), Change::Owner("current_user".into())),
             ),
             ("ALTER ROUTINE add_vat SET SCHEMA public", routine(None, None, Change::Nothing)),
             (

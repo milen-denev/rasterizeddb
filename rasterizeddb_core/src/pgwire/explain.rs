@@ -807,9 +807,13 @@ async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statemen
             Ok(rows) => rows,
             Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
         };
-        for name in functions::called_routines(database, text) {
-            if !privileges::may_execute(&rows, reader, &format!("@function:{name}")) {
-                return Some(("42501", format!("permission denied for function {name}")));
+        let called = match functions::functions_called(database, text, state.current_tx()).await {
+            Ok(called) => called,
+            Err(e) => return Some(privileges::unreadable("routine", &e)),
+        };
+        for routine in called {
+            if !privileges::may_execute(&rows, reader, &crate::core::rql::routine_rights::key(&routine)) {
+                return Some(("42501", format!("permission denied for function {}", routine.name)));
             }
         }
     }

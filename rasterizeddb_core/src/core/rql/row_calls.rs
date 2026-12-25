@@ -86,7 +86,7 @@ async fn in_ordinality(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         if routine.language == "plpgsql" && !constant {
             continue;
         }
-        let alias = if item.aliased { functions::alias_after(&plain, call.span.end) } else { call.name.clone() };
+        let alias = if item.aliased { functions::alias_after(&plain, call.span.end) } else { super::overloads::shown(&call.name).to_string() };
         let Some(rows) = functions::rows_of(database, &routine, Some(alias))? else { continue };
         let names: Vec<String> = rows.columns.iter().map(|(name, _)| quote_ident(name)).collect();
         let list: Vec<String> = names.iter().map(|n| format!("{NUMBERED}.{n} AS {n}")).collect();
@@ -96,7 +96,7 @@ async fn in_ordinality(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
             _ => String::new(),
         };
         let lateral = if constant || functions::after_lateral(sql, call.span.start) { "" } else { "LATERAL " };
-        let own = if item.aliased { String::new() } else { format!(" AS {}", quote_ident(&call.name)) };
+        let own = if item.aliased { String::new() } else { format!(" AS {}", quote_ident(super::overloads::shown(&call.name))) };
         let relation = format!(
             "{lateral}(SELECT {}, row_number() OVER () AS ordinality FROM {} AS {NUMBERED}{named}){own}",
             list.join(", "),
@@ -170,7 +170,7 @@ async fn in_expressions(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -
                     let fields: Vec<String> =
                         rows.columns.iter().map(|(c, _)| format!("{}, {ROW}.{}", crate::auth::quote(c), quote_ident(c))).collect();
                     let record = format!("(SELECT __rdb_record({}) FROM {written} AS {ROW})", fields.join(", "));
-                    (call.span.clone(), record, Some(call.name.clone()))
+                    (call.span.clone(), record, Some(super::overloads::shown(&call.name).to_string()))
                 }
                 Some((span, field)) if field == "*" => {
                     if !functions::bare_select_item(current, &span) {

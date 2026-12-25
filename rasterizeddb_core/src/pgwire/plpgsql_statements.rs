@@ -826,7 +826,7 @@ async fn procedure_body(
     }
     let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
     vars.push((ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
-    let key = format!("@procedure:{}", routine.name);
+    let key = crate::core::rql::routine_rights::key(routine);
     let before = match policy_paths::enter_definer(database, state, &key).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),

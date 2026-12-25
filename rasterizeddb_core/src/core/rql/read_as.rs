@@ -99,7 +99,7 @@ pub(crate) fn body<'a>(
     bodies: &'a Bodies<'a>,
 ) -> Pin<Box<dyn Future<Output = Result<Option<Routine>, Refusal>> + Send + 'a>> {
     Box::pin(async move {
-        let key = format!("@function:{}", routine.name);
+        let key = super::routine_rights::key(routine);
         let definer = privileges::is_definer(rows, &key);
         if !definer && !bodies.callers {
             if bodies.temporaries == Temporaries::Unseen {
@@ -129,14 +129,14 @@ pub(crate) fn body<'a>(
             (true, None) => return Ok(None),
         };
         let too_deep = bodies.within.len() >= DEPTH
-            || bodies.within.contains(&routine.name)
+            || bodies.within.iter().any(|name| name == routine.called_as())
             || bodies.read.fetch_add(1, Ordering::Relaxed) >= BODIES;
         if too_deep {
             return Err(("54001", "stack depth limit exceeded: a function calls itself".to_string()));
         }
         crate::core::stack_limit::check().map_err(|e| ("54001", e))?;
         let mut within = bodies.within.to_vec();
-        within.push(routine.name.clone());
+        within.push(routine.called_as().to_string());
         // `TABLE t` as the SELECT it is.
         let text = crate::core::sql_scan::statement_shorthands(&routine.body).into_owned();
         let temporaries = match bodies.temporaries {

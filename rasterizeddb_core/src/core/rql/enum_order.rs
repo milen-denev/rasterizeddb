@@ -243,6 +243,39 @@ struct Pass<'a> {
     calls: Vec<(usize, usize)>,
     /// The table that the statement makes of a query.
     table_as: Option<TableAs>,
+    /// What is noted for [`typing`], with `wire`.
+    noted: Option<Noted>,
+}
+
+/// The arguments of the calls a statement makes and the columns it names,
+/// each where it is written.
+#[derive(Default)]
+struct Noted {
+    arguments: Vec<(Range<usize>, Option<usize>)>,
+    columns: Vec<(Range<usize>, usize)>,
+}
+
+/// [`Noted`], the types as PostgreSQL prints them.
+#[derive(Default)]
+pub(crate) struct Typing {
+    pub(crate) arguments: Vec<(Range<usize>, Option<String>)>,
+    pub(crate) columns: Vec<(Range<usize>, String)>,
+}
+
+/// The types of what the calls in `sql` are given, for `overloads`: what is
+/// read of a statement that is not read to its end too.
+pub(crate) fn typing(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Typing {
+    let Some(mut pass) = Pass::new(sql, &[], table) else { return Typing::default() };
+    pass.domains = true;
+    pass.wire = true;
+    pass.noted = Some(Noted::default());
+    let Some((lo, hi)) = pass.body() else { return Typing::default() };
+    let _ = pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] });
+    let noted = pass.noted.take().unwrap_or_default();
+    Typing {
+        arguments: noted.arguments.into_iter().map(|(at, ty)| (at, ty.and_then(wire_types::shown))).collect(),
+        columns: noted.columns.into_iter().filter_map(|(at, ty)| Some((at, wire_types::shown(ty)?))).collect(),
+    }
 }
 
 /// What a statement says of the types it computes.
@@ -444,7 +477,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, cast_to_arrays: HashSet::new(), regs: false, out: regs::Out::Inner, inserts: false, into: Columns::new(), calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, cast_to_arrays: HashSet::new(), regs: false, out: regs::Out::Inner, inserts: false, into: Columns::new(), calls: Vec::new(), table_as: None, noted: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -1482,6 +1515,14 @@ impl<'a> Pass<'a> {
                     let beside = rels.clone();
                     let scope = Scope { rels: &beside, outer: Some(outer), ctes: outer.ctes };
                     let items = if i + 1 < self.close[i] { self.items(i + 1, self.close[i], &scope)? } else { Vec::new() };
+                    if self.noted.is_some() {
+                        let arguments = self.commas(i + 1, self.close[i]);
+                        let several = arguments.len() > 1;
+                        for (a, b) in arguments {
+                            let read = if several { self.items(a, b, &scope)? } else { items.clone() };
+                            self.note_argument(a, b, &read, &scope)?;
+                        }
+                    }
                     if rel.name.as_deref() == Some("unnest") {
                         element = single(&items).and_then(|p| p.ty);
                         element = if self.wire { wire_types::element(element) } else { element.map(element_of) };
@@ -2060,6 +2101,9 @@ impl<'a> Pass<'a> {
                 }
                 let column = parts.pop().unwrap_or_default();
                 prim.ty = resolve(scope, parts.last().map(String::as_str), &column);
+                if let (Some(noted), Some(ty)) = (self.noted.as_mut(), prim.ty) {
+                    noted.columns.push((prim.span.clone(), ty));
+                }
                 if self.wire && prim.ty.is_none() {
                     prim.ty = wire_types::of_word(&column, !quoted && parts.is_empty());
                     // (`WHEN NOT MATCHED BY SOURCE` names none.)
@@ -2264,7 +2308,7 @@ impl<'a> Pass<'a> {
         let ty = match self.wire {
             // (An enum's name is no built-in type's.)
             true => wire_types::named(&name, quoted, varying, modifier).or_else(|| {
-                let asked = self.checks.then(|| (self.table)(&format!("{}{name}", wire_types::A_TYPE))).flatten()?;
+                let asked = (self.checks || self.noted.is_some()).then(|| (self.table)(&format!("{}{name}", wire_types::A_TYPE))).flatten()?;
                 asked.first().and_then(|(_, ty)| *ty)
             }),
             false => self.defs.iter().position(|d| d.name == name),
@@ -2311,6 +2355,29 @@ impl<'a> Pass<'a> {
         Ok((prim, i.min(hi)))
     }
 
+    /// Notes the argument at `lo` of a call, read as `items`: without the name
+    /// or the `VARIADIC` written before it.
+    fn note_argument(&mut self, lo: usize, hi: usize, items: &[Item], scope: &Scope<'_>) -> Read<()> {
+        let mut at = lo;
+        let sign = |i: usize| self.punct(i, '=') && self.punct(i + 1, '>') || self.punct(i, ':') && self.punct(i + 1, '=');
+        if self.ident(at).is_some() && sign(at + 1) {
+            at += 3;
+        }
+        if self.is(at, "variadic") {
+            at += 1;
+        }
+        let ty = match at {
+            _ if at >= hi => None,
+            _ if at == lo => single(items).and_then(|p| p.ty),
+            _ => single(&self.items(at, hi, scope)?).and_then(|p| p.ty),
+        };
+        if at < hi {
+            let span = self.bytes(at, hi);
+            self.noted.get_or_insert_default().arguments.push((span, ty));
+        }
+        Ok(())
+    }
+
     /// The call of `name` at `start` whose arguments open at `open`, with
     /// its `WITHIN GROUP`, `FILTER` and `OVER`.
     fn call(&mut self, start: usize, open: usize, hi: usize, name: String, scope: &Scope<'_>) -> Read<(Prim, usize)> {
@@ -2353,6 +2420,11 @@ impl<'a> Pass<'a> {
         }
         if self.regs {
             self.reg_call(&name, start, c, &mut arguments)?;
+        }
+        if self.noted.is_some() {
+            for ((a, b), items) in self.commas(from, order).into_iter().zip(&arguments) {
+                self.note_argument(a, b, items, scope)?;
+            }
         }
         let ty = arguments.iter().find_map(|a| single(a).and_then(|p| p.ty));
         // `DISTINCT` sorts what it gathers, so the positions are gathered.

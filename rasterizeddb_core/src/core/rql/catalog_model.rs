@@ -797,11 +797,11 @@ pub(crate) struct GrantRow {
 fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<GrantRow> {
     use crate::core::rql::privileges::{self, ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
     let kind_of = |object: &str| -> Option<(&'static str, &'static [&'static str], String)> {
-        if let Some(name) = object.strip_prefix("@function:") {
-            return Some(("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
+        if object.starts_with("@function:") {
+            return crate::core::rql::routine_rights::listed(acl, object).map(|name| ("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
         }
-        if let Some(name) = object.strip_prefix("@procedure:") {
-            return Some(("PROCEDURE", ROUTINE_PRIVILEGES, name.to_string()));
+        if object.starts_with("@procedure:") {
+            return crate::core::rql::routine_rights::listed(acl, object).map(|name| ("PROCEDURE", ROUTINE_PRIVILEGES, name.to_string()));
         }
         let rel = rels.iter().find(|r| r.name == object)?;
         Some(if rel.kind == "S" { ("SEQUENCE", SEQUENCE_PRIVILEGES, rel.name.clone()) } else { ("TABLE", TABLE_PRIVILEGES, rel.name.clone()) })

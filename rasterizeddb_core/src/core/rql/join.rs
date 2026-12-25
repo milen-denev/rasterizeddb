@@ -9184,7 +9184,7 @@ fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
                 let name = if side("LEADING") { "ltrim" } else if side("TRAILING") { "rtrim" } else { "btrim" };
                 return Some((name.to_string(), 2));
             }
-            return Some((function.to_ascii_lowercase(), 2));
+            return Some((crate::core::rql::overloads::shown(function).to_ascii_lowercase(), 2));
         }
     }
     None

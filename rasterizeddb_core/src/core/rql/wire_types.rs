@@ -1172,6 +1172,12 @@ async fn columns(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Found
     found
 }
 
+/// The types of what the calls in `sql` are given (`overloads`).
+pub(super) async fn typing(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> enum_order::Typing {
+    let of_views = of_views(database, &views_read(database, sql, tx).await);
+    enum_order::typing(sql, &|name| of_views.get(name).cloned().or_else(|| relation(database, name)).or_else(|| table(database, name)))
+}
+
 /// The views `sql` reads, and those they read. Boxed: most statements read
 /// none, and all that send a description hold its future.
 fn views_read<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Pin<Box<dyn Future<Output = Vec<ViewDef>> + Send + 'a>> {

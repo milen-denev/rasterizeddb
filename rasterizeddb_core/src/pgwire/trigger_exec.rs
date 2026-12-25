@@ -2631,7 +2631,7 @@ pub(super) async fn run_function(
     vars.push((plpgsql_statements::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
     // The body from here on, its arguments the caller's: with the caller's
     // rights and policies, or a SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", routine.name)).await {
+    let before = match policy_paths::enter_definer(database, state, &crate::core::rql::routine_rights::key(routine)).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -3016,7 +3016,7 @@ async fn fire_one(
     // The body is a client's text, also when the write that fired it is the
     // engine's: with the rights and policies of who wrote the row, or a
     // SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", trigger.function)).await {
+    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}()", trigger.function)).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -6592,7 +6592,7 @@ where
                         return fail_statement(state, stream, code, &message).await;
                     }
                 };
-                if !crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@function:{}", routine.name)) {
+                if !crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &crate::core::rql::routine_rights::key(&routine)) {
                     return fail_statement(state, stream, "42501", &format!("permission denied for function {}", routine.name)).await;
                 }
             }

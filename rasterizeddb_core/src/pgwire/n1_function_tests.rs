@@ -132,3 +132,139 @@ async fn a_function_of_a_check_is_called_by_who_writes_the_row() {
     ])
     .await;
 }
+
+/// A function of `anyelement` and the like was refused where it was called: no type
+/// was found for what its parameters stand for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_polymorphic_function_is_of_the_types_it_is_given() {
+    agree(&[
+        ("create table t(id int primary key, n numeric(6,2), s text, a int[])", &[]),
+        ("insert into t values (1,1.5,'a','{1,2}'),(2,2.5,'b','{3}')", &[]),
+        ("create function same(x anyelement) returns anyelement language sql as 'select x'", &[]),
+        ("select same(1), same('a'::text), same(1.5)", &["1,a,1.5"]),
+        ("select same(id), same(n), same(s) from t order by id", &["1,1.50,a", "2,2.50,b"]),
+        ("select same('a')", &["!42804"]),
+        ("select same(null)", &["!42804"]),
+        ("create function mk(x anyelement) returns anyarray language sql as 'select array[x]'", &[]),
+        ("select mk(1), mk('a'::text)", &["{1},{a}"]),
+        ("select mk(id) from t order by id", &["{1}", "{2}"]),
+        ("create function fst(x anyarray) returns anyelement language sql as 'select x[1]'", &[]),
+        ("select fst(array[1,2]), fst(array['a','b'])", &["1,a"]),
+        ("select fst(a) from t order by id", &["1", "3"]),
+        ("create function app(x anyarray, y anyelement) returns anyarray language sql as 'select x || y'", &[]),
+        ("select app(array[1,2],3)", &["{1,2,3}"]),
+        ("select app(array[1,2],'x'::text)", &["!42883"]),
+        ("create function sm(x anycompatible, y anycompatible) returns anycompatible language sql as 'select x + y'", &[]),
+        ("select sm(1, 2.5), sm(1,2)", &["3.5,3"]),
+        ("create function iif(c boolean, a anyelement, b anyelement) returns anyelement language sql as 'select case when c then a else b end'", &[]),
+        ("select iif(true, 1, 2), iif(false,'a'::text,'b')", &["1,b"]),
+        ("select iif(id=1, s, 'z') from t order by id", &["a", "z"]),
+        ("select iif(true,1,'b'::text)", &["!42883"]),
+        ("create function pl(x anyelement) returns anyelement language plpgsql as $$ declare y x%type; begin y := x; return y; end $$", &[]),
+        ("select pl(3), pl('q'::text), pl(2.5)", &["3,q,2.5"]),
+        ("select pl(id), pl(n), pl(s) from t order by id", &["1,1.50,a", "2,2.50,b"]),
+        ("create function un(x anyarray) returns setof anyelement language sql as 'select unnest(x)'", &[]),
+        ("select * from un(array[1,2,3])", &["1", "2", "3"]),
+        ("select t.id, u from t, un(t.a) u order by 1,2", &["1,1", "1,2", "2,3"]),
+        ("create function ps(x anyelement, out a anyelement, out b anyarray) language sql as 'select x, array[x]'", &[]),
+        ("select * from ps(1)", &["1,{1}"]),
+        ("create function va(variadic x anyarray) returns anyelement language sql as 'select x[1]'", &[]),
+        ("select va(1,2,3), va('a'::text,'b')", &["1,a"]),
+        ("create function dflt(x anyelement default 3) returns anyelement language sql as 'select x'", &[]),
+        ("select dflt(), dflt('a'::text)", &["3,a"]),
+        ("select same(id) from (select id + 1 as id from t) q order by 1", &["2", "3"]),
+        ("create view v as select same(s) as s, same(id) from t", &[]),
+        ("select * from v order by 1", &["a,1", "b,2"]),
+    ])
+    .await;
+}
+
+/// A second function of the name with as many parameters was refused, whatever
+/// their types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functions_that_differ_by_type_are_told_apart() {
+    agree(&[
+        ("create table t(id int, n numeric, s text, b bigint)", &[]),
+        ("insert into t values (1, 1.5, 'x', 7)", &[]),
+        ("create function f(a int) returns text language sql as 'select ''int''::text'", &[]),
+        ("create function f(a text) returns text language sql as 'select ''text''::text'", &[]),
+        ("create function f(a numeric) returns text language plpgsql as 'begin return ''numeric''; end'", &[]),
+        ("create function f(a int) returns text language sql as 'select ''again''::text'", &["!42723"]),
+        ("select f(1), f('a'), f(1.5), f(null), f(1::bigint), f('a'::varchar)", &["int,text,numeric,text,numeric,text"]),
+        ("select f(id), f(n), f(s), f(b) from t", &["int,numeric,text,numeric"]),
+        ("select f from f('a')", &["text"]),
+        ("select f(true)", &["!42883"]),
+        ("create view v as select f(id) as a, f(s) as b from t", &[]),
+        ("select * from v", &["int,text"]),
+        ("create or replace function f(a text) returns text language sql as 'select ''other''::text'", &[]),
+        ("select f(1), f('a'), b from v", &["int,other,other"]),
+        ("drop function f", &["!42725"]),
+        ("drop function f(date)", &["!42883"]),
+        ("drop function if exists f(date)", &[]),
+        ("drop function f(int)", &["!2BP01"]),
+        ("drop view v", &[]),
+        ("drop function f(int)", &[]),
+        ("select f(1), f('a')", &["numeric,other"]),
+        ("alter function f(text) rename to g", &[]),
+        ("select g('a'), f(1)", &["other,numeric"]),
+        ("create function g(a int) returns int language sql as 'select a + 1'", &[]),
+        ("select g(1), g('a')", &["2,other"]),
+        ("alter function g(int) rename to h", &[]),
+        ("select h(1), g('a')", &["2,other"]),
+        ("select oid::regprocedure::text from pg_proc where proname in ('f', 'g', 'h') order by 1", &["f(numeric)", "g(text)", "h(integer)"]),
+        ("create function two(a int, b text) returns int language sql as 'select 1'", &[]),
+        ("create function two(a text, b int) returns int language sql as 'select 2'", &[]),
+        ("select two(1, 'a'), two('a', 1)", &["1,2"]),
+        ("select two('1', '2')", &["!42725"]),
+        ("create procedure pr(a int) language sql as 'insert into t(id) values (a)'", &[]),
+        ("create procedure pr(a text) language sql as 'insert into t(s) values (a)'", &[]),
+        ("call pr(5)", &[]),
+        ("call pr('five')", &[]),
+        ("select id, s from t order by id", &["1,x", "5,NULL", "NULL,five"]),
+    ])
+    .await;
+}
+
+/// A right given to one of several functions of a name was given to all of them,
+/// and a second one took SECURITY DEFINER from the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functions_of_one_name_have_rights_of_their_own() {
+    agree(&[
+        ("create role n1_a", &[]),
+        ("create role n1_b", &[]),
+        ("create function f(a int) returns text language sql as 'select ''int''::text'", &[]),
+        ("create function f(a text) returns text language sql security definer as 'select ''text''::text'", &[]),
+        ("create function g(a int) returns int language sql as 'select 1'", &[]),
+        ("revoke execute on function f(int) from public", &[]),
+        ("grant execute on function f(integer) to n1_a", &[]),
+        ("revoke execute on function f(date) from public", &["!42883"]),
+        ("select has_function_privilege('n1_a', 'f(int)', 'execute'), has_function_privilege('n1_b', 'f(int)', 'execute'), has_function_privilege('n1_b', 'f(text)', 'execute')", &["t,f,t"]),
+        ("select oid::regprocedure::text, prosecdef, proacl is null from pg_proc where proname = 'f' order by 1", &["f(integer),f,f", "f(text),t,t"]),
+        ("set role n1_b", &[]),
+        ("select f(1)", &["!42501"]),
+        ("select f('a')", &["text"]),
+        ("reset role", &[]),
+        ("set role n1_a", &[]),
+        ("select f(1), f('a')", &["int,text"]),
+        ("reset role", &[]),
+        ("alter function f(int) security definer", &[]),
+        ("alter function f(text) security invoker", &[]),
+        ("alter function f(int) owner to n1_b", &[]),
+        ("select oid::regprocedure::text, prosecdef, proowner::regrole::text from pg_proc where proname = 'f' and proowner = 'n1_b'::regrole", &["f(integer),t,n1_b"]),
+        ("create or replace function f(a int) returns text language sql as 'select ''new''::text'", &[]),
+        ("select oid::regprocedure::text, prosecdef from pg_proc where proname = 'f' order by 1", &["f(integer),f", "f(text),f"]),
+        ("set role n1_b", &[]),
+        ("drop function f(text)", &["!42501"]),
+        ("drop function f(int)", &[]),
+        ("reset role", &[]),
+        ("drop function f(text)", &[]),
+        ("create function f(a int) returns int language sql as 'select 1'", &[]),
+        ("set role n1_b", &[]),
+        ("select f(1)", &["1"]),
+        ("reset role", &[]),
+        ("drop function f(int)", &[]),
+        ("drop role n1_a", &[]),
+        ("drop role n1_b", &[]),
+    ])
+    .await;
+}
