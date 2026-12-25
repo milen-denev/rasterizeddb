@@ -17394,8 +17394,7 @@ fn arbiter_constraint_columns(database: &Database, table_name: &str, name: &str)
 /// among them, named `<table>_pkey`), a single-column `PRIMARY KEY`
 /// (`<table>_pkey`), or an inline `UNIQUE` column (`<table>_<column>_key`).
 /// `None` when no live constraint has that name.
-
-fn constraint_columns(
+pub(crate) fn constraint_columns(
     schema: &crate::core::row::schema::TableSchema,
     table_name: &str,
     name: &str,

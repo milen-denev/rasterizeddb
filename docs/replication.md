@@ -492,12 +492,17 @@ Room for this: a change that rewrites a table's rows on a peer takes a copy of
 the table for as long as the record runs. A transaction of nothing but one
 `ADD COLUMN`, `DROP COLUMN` or named `CREATE UNIQUE INDEX` takes none.
 
-Those, `SET TABLESPACE` and the conversions between a plain and a partitioned
-table are made at once. A mark that one was started is written ahead of it.
-Until the record is applied, a schema change of it that fails because its work
-is already there (the column exists, the table is already gone) is taken as
-done: only for that one record, and at any other time such a failure is a
-conflict.
+Those, `SET TABLESPACE`, an `ALTER TABLE` with the word `PARTITION` in it, the
+conversions between a plain and a partitioned table, and the drop of a table
+that this node could not open are made at once. A mark that one was started is
+written ahead of it. Until the record is applied, such a change that fails
+because its work is already there (the column exists, the table is already
+gone) is taken as done, where this node made it in a try before, or may have
+made it before it was restarted. Any other failure of the kind is a conflict,
+at every delivery.
+
+A `DROP TABLE` in a block is sent where it stands in the block, with the rest
+of it, so a block may drop a table and make another of its name.
 
 **A log sync that fails** under an applied batch is treated as a failed commit
 sync is everywhere else: the write-ahead log refuses further commits until the
@@ -760,17 +765,20 @@ different numbers. Where the column is a key, neither node takes the other's
 row: the stream stops with `23505` on both under the `abort` policy, and under
 the others each keeps its own row. An `INSERT … ON CONFLICT` of that column that
 made a row is sent as a plain `INSERT`, so it does not write over the other
-node's; one that names another key, or none, is sent as it was written. Where
-the column is no key, both nodes have both rows, with one number. Insert into
-such a table on one node, give each node a sequence of its own (`START 1
-INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in the statement, or
-use `UUID` keys.
+node's. So is one that names the key by its constraint, and one that names none
+where every unique key of the table has such a column. Any other is sent as it
+was written, and a row that meets another there is kept or updated on each node
+by itself. Where the column is no key, both nodes have both rows, with one
+number. Insert into such a table on one node, give each node a sequence of its
+own (`START 1 INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in the
+statement, or use `UUID` keys.
 
 **A `setval`, and `ALTER SEQUENCE … RESTART`, reach the peers.** The sequence of
 a serial or identity column goes on there after the value that was set. One made
 with `CREATE SEQUENCE` goes on after the 32 values this node has reserved from
 there. Forward and back, and a `setval` at once, whatever becomes of its
-transaction; in one that has changed the schema, with its commit. Numbers that
+transaction; in one that has changed the schema, with its commit, and on a peer
+once all of that transaction is applied. Numbers that
 another node takes at the same moment are not covered, as above. With strict
 replication, a `setval` is an error (`25006`) while too few peers stream; the
 node it ran on has moved the sequence then.
@@ -875,6 +883,11 @@ These are not checked. While a 1.2.9 node is among them:
 - Run a `setval` on every node. A 1.2.9 node tells nobody of one. It passes over
   what a 1.2.10 node says of a serial column's sequence, and reads that of a
   `CREATE SEQUENCE` at its next start.
+- Do not drop a table and make another of its name in one transaction on the
+  1.2.9 node: it sends the drop after the rest, and the stream stops at the
+  `CREATE TABLE`. A 1.2.9 peer takes such a transaction from a 1.2.10 node. It
+  drops the table at once, and does not have it back if a later statement of the
+  transaction fails there.
 - Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
   takes them and does not enforce them, and a 1.2.10 peer does.
 - Row security policies are kept by a 1.2.9 node and not enforced there.

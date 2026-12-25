@@ -306,10 +306,9 @@ impl Database {
     }
 
     /// Before block `tx` is prepared: its statements for the peers end with
-    /// what its PREPARE does to the session's temporary tables, those it has
-    /// dropped and those (`emptied`) whose rows go with the transaction. Done
-    /// here at once, that is kept with them for the outcome; told by
-    /// themselves, the peers would drop a table before they make it.
+    /// what its PREPARE does to the session's temporary tables, those
+    /// (`emptied`) whose rows go with the transaction. Done here at once, that
+    /// is kept with them for the outcome, as the drops it holds are.
     pub(crate) fn note_temporaries(&self, tx: TxId, emptied: &[String]) {
         use crate::core::rql::views::quote_ident;
         if !self.replication.is_active() {
@@ -321,10 +320,6 @@ impl Database {
             for table in emptied.iter().filter(|t| written.contains(t)) {
                 self.replication.note_statement(tx, &format!("DELETE FROM {}", quote_ident(table)), Some(table));
             }
-        }
-        for table in self.block_drops_pending(tx) {
-            let sql = format!("DROP TABLE IF EXISTS {} CASCADE", quote_ident(&table));
-            self.replication.note_statement(tx, &sql, Some(&table));
         }
     }
 

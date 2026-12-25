@@ -1535,9 +1535,20 @@ impl StateFile {
 pub struct AppliedState {
     positions: Mutex<BTreeMap<NodeId, u64>>,
     file: Mutex<Option<StateFile>>,
-    /// Per origin, the schema-change record that was in flight when this
-    /// node last stopped, until it is applied.
-    in_flight: Mutex<BTreeMap<NodeId, u64>>,
+    /// Per origin, the schema-change record that was begun and not applied,
+    /// until it is.
+    in_flight: Mutex<BTreeMap<NodeId, InFlight>>,
+}
+
+/// A record whose schema changes were begun, and which is not applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InFlight {
+    seq: u64,
+    /// It was in flight when this node last stopped: how far is not known.
+    pub found: bool,
+    /// The places in it of the statements this process has made since, which
+    /// nothing undoes.
+    pub made: Vec<usize>,
 }
 
 impl std::fmt::Debug for AppliedState {
@@ -1787,7 +1798,9 @@ impl AppliedState {
         Ok(AppliedState {
             positions: Mutex::new(positions),
             file: Mutex::new(Some(file)),
-            in_flight: Mutex::new(in_flight.into_iter().map(|(origin, (seq, _))| (origin, seq)).collect()),
+            in_flight: Mutex::new(
+                in_flight.into_iter().map(|(origin, (seq, _))| (origin, InFlight { seq, found: true, made: Vec::new() })).collect(),
+            ),
         })
     }
 
@@ -1871,10 +1884,10 @@ impl AppliedState {
         Ok(())
     }
 
-    /// Whether `origin`'s record `seq` is a schema change that was being
-    /// applied when this node last stopped, and has not been applied since.
-    pub fn schema_in_flight(&self, origin: NodeId, seq: u64) -> bool {
-        self.in_flight.lock().get(&origin) == Some(&seq)
+    /// What is known of `origin`'s record `seq`, if schema changes of it were
+    /// begun, before this node last stopped or since, and it is not applied.
+    pub fn schema_in_flight(&self, origin: NodeId, seq: u64) -> Option<InFlight> {
+        self.in_flight.lock().get(&origin).filter(|begun| begun.seq == seq).cloned()
     }
 
     /// The transaction [`AppliedState::begin`] named has committed.
@@ -1928,10 +1941,11 @@ impl AppliedState {
         Ok(())
     }
 
-    /// [`AppliedState::rollback`], of a record `seq` that made a schema change
-    /// which nothing undoes: when it comes again, in this process or after a
-    /// restart, it is still in flight ([`AppliedState::schema_in_flight`]).
-    pub fn rollback_in_flight(&self, origin: NodeId, prev: u64, seq: u64) -> io::Result<()> {
+    /// [`AppliedState::rollback`], of a record `seq` that made schema changes
+    /// which nothing undoes, its statements `made`: when it comes again, in
+    /// this process or after a restart, it is still in flight
+    /// ([`AppliedState::schema_in_flight`]).
+    pub fn rollback_in_flight(&self, origin: NodeId, prev: u64, seq: u64, made: &[usize]) -> io::Result<()> {
         let mut file = self.file.lock();
         {
             let mut positions = self.positions.lock();
@@ -1941,7 +1955,11 @@ impl AppliedState {
                 positions.insert(origin, prev);
             }
         }
-        self.in_flight.lock().insert(origin, seq);
+        {
+            let mut in_flight = self.in_flight.lock();
+            let found = in_flight.get(&origin).is_some_and(|begun| begun.seq == seq && begun.found);
+            in_flight.insert(origin, InFlight { seq, found, made: made.to_vec() });
+        }
         if let Some(file) = file.as_mut() {
             file.unsettled.remove(&origin);
             // The mark first, for the epoch the slot is about to have: until
@@ -2031,8 +2049,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppliedState::open(dir.path()).unwrap();
         state.mark_schema(2, 1).unwrap();
-        state.rollback_in_flight(2, 0, 1).unwrap();
-        assert!(state.schema_in_flight(2, 1));
+        state.rollback_in_flight(2, 0, 1, &[1]).unwrap();
+        assert_eq!(state.schema_in_flight(2, 1), Some(InFlight { seq: 1, found: false, made: vec![1] }));
         assert_eq!(state.high_water(2), 0);
         // Another stream goes on, and the file is emptied after it.
         for seq in 1..=3 {
@@ -2045,14 +2063,14 @@ mod tests {
         drop(state);
 
         let state = AppliedState::open(dir.path()).unwrap();
-        assert!(state.schema_in_flight(2, 1), "the mark went with the file");
+        assert!(state.schema_in_flight(2, 1).is_some_and(|begun| begun.found), "the mark went with the file");
         state.begin(2, 1, 0).unwrap();
         state.advance(2, 1);
         state.settle(2).unwrap();
-        assert!(!state.schema_in_flight(2, 1));
+        assert_eq!(state.schema_in_flight(2, 1), None);
         drop(state);
         let state = AppliedState::open(dir.path()).unwrap();
-        assert!(!state.schema_in_flight(2, 1));
+        assert_eq!(state.schema_in_flight(2, 1), None);
         assert_eq!(state.high_water(2), 1);
     }
 

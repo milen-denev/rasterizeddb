@@ -1007,6 +1007,16 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
     if has_taken_uncovered(database, block) {
         cover_taken(database, block).await?;
     }
+    if has_peers(database) && database.block_ddl_len(block) > 0 {
+        // Those that `tell_set` left to the commit, as they stand by now: the
+        // peers put them there after the block's rows, whose ids may be past
+        // what was set.
+        let told = database.replication.captured(block, is_a_counters);
+        let mut names: Vec<String> = told.iter().filter_map(|sql| read_where(sql)).map(|(name, _, _)| name).collect();
+        names.sort_unstable();
+        names.dedup();
+        note_where(database, block, &names);
+    }
     if !sequence::any_changed() {
         return Ok(());
     }
@@ -1019,10 +1029,7 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
     if peers {
         // What a `RESTART` or a `setval` of the block did to those is known in
         // memory alone.
-        let moved: Vec<String> = sequence::moved_in(database.id, block).iter().filter_map(|name| where_it_is(database.id, name)).collect();
-        crate::core::statement_clock::for_no_client(|| {
-            moved.iter().for_each(|sql| database.replication.note_statement(block, sql, None));
-        });
+        note_where(database, block, &sequence::moved_in(database.id, block));
     }
     for (name, s) in sequence::changed_in(database.id, block) {
         let called = s.called.load(Ordering::SeqCst);
@@ -1377,8 +1384,14 @@ pub(crate) fn entry_applied(database: &Database, ops: &[crate::core::shard::capt
     arrived(database, names);
 }
 
-/// [`arrived`], for a replicated transaction that ran `statements`.
+/// [`arrived`], for a replicated transaction that ran `statements`. The
+/// counters that it says were set are put there now, once it is applied: one
+/// that failed and came again put them back each time, and this node's own
+/// rows had the same ids again and again.
 pub(crate) fn statements_applied(database: &Database, statements: &[String]) {
+    for statement in statements {
+        counter_told(database, crate::core::rql::triggers::unmarked(crate::core::session_zone::unmarked(statement).0).0);
+    }
     let mut names = Some(Vec::new());
     let mut wrote = false;
     for statement in statements.iter().map(|s| crate::core::session_zone::unmarked(s).0).filter(|s| writes_the_rows(s)) {
@@ -1643,22 +1656,46 @@ fn read_where(statement: &str) -> Option<(String, i64, bool)> {
     Some((String::from_utf8(bytes).ok()?, value, called))
 }
 
-/// Whether `statement`, of a peer's transaction, says where a counter was put
-/// there ([`where_it_is`]); it is put there here. At once and for good, as a
-/// `setval` is. One whose table is gone here is passed over.
-pub(crate) fn counter_told(database: &Database, statement: &str) -> bool {
-    let Some((name, value, called)) = read_where(statement) else { return false };
-    let read_here = || implicit_sequences(database).iter().any(|(s, _, _)| s.eq_ignore_ascii_case(&name));
-    if sequence::explicit(database.id, &name).is_none() && read_here() {
-        let _ = sequence::set_value(database.id, &name, value, called);
+/// Puts a counter where `statement`, of a peer's transaction, says that it was
+/// put there ([`where_it_is`]), if it says so. One whose table is gone here is
+/// passed over.
+fn counter_told(database: &Database, statement: &str) {
+    let Some((name, value, called)) = read_where(statement) else { return };
+    let mut readers = implicit_sequences(database);
+    readers.retain(|(s, _, _)| s.eq_ignore_ascii_case(&name));
+    if sequence::explicit(database.id, &name).is_some() || readers.is_empty() {
+        return;
     }
-    true
+    if sequence::set_value(database.id, &name, value, called).is_err() {
+        return;
+    }
+    // It goes on from there whatever rows its tables hold, as where it was
+    // set, which had read them first (`executor::ready_sequence`): not marked,
+    // the first insert here raised it above them again. After the counter: who
+    // sees a mark takes a value at once.
+    readers.extend(parents_sequences(database).into_iter().filter(|(s, _, _)| s.eq_ignore_ascii_case(&name)));
+    for (_, table, _) in &readers {
+        sequence::mark_floored(database.id, &name, table);
+    }
+    // (And for a `nextval`, which asks under no table's name.)
+    sequence::mark_floored(database.id, &name, "");
+}
+
+/// Notes in `block` where those of `names` that have no row stand, for the
+/// peers.
+fn note_where(database: &Database, block: TxId, names: &[String]) {
+    crate::core::statement_clock::for_no_client(|| {
+        for sql in names.iter().filter_map(|name| where_it_is(database.id, name)) {
+            database.replication.note_statement(block, &sql, None);
+        }
+    });
 }
 
 /// Tells the peers where `names`, counters without a row that a `setval` of
 /// this statement moved, stand. `block`: the session's open one. A `setval` is
 /// not taken back with it, so it is told now; but with its commit where the
-/// block has changed the schema, for the peers may not have the table yet.
+/// block has changed the schema, for the peers may not have the table yet
+/// ([`reserve_with`] says it again).
 async fn tell_set(database: &Arc<Database>, names: Vec<String>, block: Option<TxId>) -> Result<(), String> {
     let statements: Vec<String> = names.iter().filter_map(|name| where_it_is(database.id, name)).collect();
     if statements.is_empty() {

@@ -178,8 +178,9 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     }
     let result = if let Some(drops) = deferred_drops(database, root, sql) {
         transactional = true;
+        let tx = state.current_tx().unwrap_or(root);
         Ok(match drops {
-            Ok(drops) => database.block_drop_defer(root, drops).await.map(|_| "DROP TABLE".to_string()),
+            Ok(drops) => defer_drops(database, root, tx, drops).await.map(|_| "DROP TABLE".to_string()),
             Err((_, message)) => Err(message),
         })
     } else {

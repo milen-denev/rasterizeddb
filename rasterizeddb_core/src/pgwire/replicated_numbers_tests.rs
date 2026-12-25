@@ -156,6 +156,63 @@ async fn a_peer_goes_on_where_a_sequence_was_set() {
     )
     .await;
     assert_eq!(one(ok(&nodes[1], &mut t, "INSERT INTO late (a) VALUES (0) RETURNING id").await), "40");
+    until(&nodes[0], "SELECT count(*) FROM late", "1").await;
+
+    // Before rows of the same block, which are past it.
+    after(
+        &nodes,
+        "m5",
+        &["BEGIN", "ALTER TABLE late ADD COLUMN b INT", "SELECT setval('late_id_seq', 60)", "INSERT INTO late (a) VALUES (1), (2)", "COMMIT"],
+        "SELECT 1",
+    )
+    .await;
+    assert_eq!(one(ok(&nodes[1], &mut t, "INSERT INTO late (a) VALUES (0) RETURNING id").await), "63");
+}
+
+/// Breaks when a peer hears of a table a block dropped after the block's other
+/// statements: it still had the table when the new one of its name came, and
+/// stopped following.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_has_the_table_a_block_made_in_the_place_of_another() {
+    let nodes = pair().await;
+    let read = "SELECT string_agg(id || b, ',' ORDER BY id) FROM t";
+    let [here, there] = after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 1)",
+            "BEGIN",
+            "DROP TABLE t",
+            "CREATE TABLE t (id INT, b TEXT)",
+            "INSERT INTO t VALUES (7, 'x')",
+            "COMMIT",
+            "BEGIN",
+            "SAVEPOINT s",
+            "DROP TABLE t",
+            "ROLLBACK TO s",
+            "INSERT INTO t VALUES (8, 'y')",
+            "COMMIT",
+        ],
+        read,
+    )
+    .await;
+    assert_eq!(here, "7x,8y");
+    assert_eq!(there, here);
+
+    // As a migration builds a table again; and all of it is one record, which
+    // a crash cannot come between.
+    let mut s = session(&nodes[0]);
+    ok(&nodes[0], &mut s, "CREATE TABLE u (id INT, b TEXT)").await;
+    ok(&nodes[0], &mut s, "INSERT INTO u VALUES (9, 'z')").await;
+    let before = nodes[0].replication.local_seq();
+    for sql in ["BEGIN", "DROP TABLE t", "ALTER TABLE u RENAME TO t", "COMMIT"] {
+        ok(&nodes[0], &mut s, sql).await;
+    }
+    assert_eq!(nodes[0].replication.local_seq(), before + 1);
+    let [here, there] = after(&nodes, "m2", &[], read).await;
+    assert_eq!(here, "9z");
+    assert_eq!(there, here);
 }
 
 /// Breaks when a number both nodes took at once ends in two different rows
@@ -163,15 +220,21 @@ async fn a_peer_goes_on_where_a_sequence_was_set() {
 /// updated, or kept, the other node's row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_number_taken_on_both_nodes_is_a_unique_violation() {
+    for (one, two) in [
+        ("ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a", "ON CONFLICT (id) DO NOTHING"),
+        ("ON CONFLICT ON CONSTRAINT n_pkey DO UPDATE SET a = EXCLUDED.a", "ON CONFLICT DO NOTHING"),
+    ] {
+        taken_on_both(&format!("INSERT INTO n (a) VALUES ('one') {one}"), &format!("INSERT INTO n (a) VALUES ('two') {two}")).await;
+    }
+}
+
+async fn taken_on_both(one: &str, two: &str) {
     let nodes = pair().await;
     after(&nodes, "m1", &["CREATE TABLE n (id SERIAL PRIMARY KEY, a TEXT)"], "SELECT 1").await;
     // Neither hears of the other's row before it has taken the number.
     let hold = |held: bool| nodes.iter().for_each(|node| node.replication.peers()[0].set_paused(held));
     hold(true);
-    for (node, sql) in [
-        (&nodes[0], "INSERT INTO n (a) VALUES ('one') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a"),
-        (&nodes[1], "INSERT INTO n (a) VALUES ('two') ON CONFLICT (id) DO NOTHING"),
-    ] {
+    for (node, sql) in [(&nodes[0], one), (&nodes[1], two)] {
         ok(node, &mut session(node), sql).await;
     }
     hold(false);

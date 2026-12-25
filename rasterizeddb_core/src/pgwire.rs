@@ -12393,7 +12393,8 @@ where
                                         if let Some((code, message)) = in_use {
                                             return fail_statement(state, stream, code, &message).await;
                                         }
-                                        if let Err(e) = database.block_drop_defer(root, drops).await {
+                                        let tx = state.current_tx().unwrap_or(root);
+                                        if let Err(e) = defer_drops(database, root, tx, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }
                                         database.release_absent(&held_before);
@@ -22345,21 +22346,50 @@ where
     }
 }
 
-/// A committed block's writes go to the other instances, and after them
-/// the drops that ran at its commit. Those run once the block's record is
-/// made, so they travel as a record of their own: left in the block's
-/// buffer, no peer ever dropped a table a block had dropped.
+/// A committed block's writes go to the other instances. `dropped`: its drops
+/// ran after its record was made, which has them ([`defer_drops`]).
 async fn publish_block(
     database: &Arc<Database>,
     family: crate::core::database::TransactionFamily,
     root: crate::core::mvcc::TxId,
     dropped: bool,
 ) -> Result<(), String> {
-    let sent = database.publish_transaction(family).await;
     if dropped {
-        let _ = database.replication.commit_record(root);
+        database.replication.forget_capture(root);
     }
-    sent
+    database.publish_transaction(family).await
+}
+
+/// Puts off the drops of a block's `DROP TABLE` to its commit
+/// (`Database::block_drop_defer`), and notes them for the peers where the
+/// statement stands. Told of after the commit, a peer still had the table when
+/// a `CREATE TABLE` of its name came, and stopped there; and a crash between
+/// the two left it with a table that this node drops at its next start. `tx`:
+/// the savepoint it runs in, whose rollback takes the note back too.
+async fn defer_drops(
+    database: &Arc<Database>,
+    root: crate::core::mvcc::TxId,
+    tx: crate::core::mvcc::TxId,
+    drops: Vec<(String, String)>,
+) -> Result<(), String> {
+    let told: Vec<String> = match database.replication.is_active() {
+        false => Vec::new(),
+        true => drops
+            .iter()
+            .map(|(table, sql)| {
+                let name = crate::core::rql::views::quote_ident(table);
+                // (A peer that was started again has a session's no more.)
+                match table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                    true => format!("DROP TABLE IF EXISTS {name} CASCADE"),
+                    false if sql.ends_with(" CASCADE") => format!("DROP TABLE {name} CASCADE"),
+                    false => format!("DROP TABLE {name}"),
+                }
+            })
+            .collect(),
+    };
+    database.block_drop_defer(root, drops).await?;
+    told.iter().for_each(|sql| database.replication.note_statement(tx, sql, None));
+    Ok(())
 }
 
 /// A committed block's deferred drops, each run under its locks. The
