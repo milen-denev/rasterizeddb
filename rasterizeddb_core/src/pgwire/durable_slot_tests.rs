@@ -892,3 +892,77 @@ async fn a_slot_is_read_by_a_prepared_statement() {
     served.expect("the session ended cleanly");
     ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_ext')").await;
 }
+
+/// A `regclass` and its kin are told by the name a `SELECT` shows, also in an
+/// old key, `-` for 0 and the number for an object that is gone; an `oid` is a
+/// number without quotes. As PostgreSQL's output functions and
+/// `test_decoding` have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_identifiers_are_told_by_name() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE rr (id INT)",
+        "CREATE TABLE \"Odd one\" (id INT)",
+        "CREATE TABLE gone (id INT)",
+        "CREATE ROLE told_who",
+        "CREATE TABLE regs (id INT, c REGCLASS, t REGTYPE, p REGPROC, q REGPROCEDURE, r REGROLE, n REGNAMESPACE, o OID, w NAME, PRIMARY KEY (id, c))",
+        "SELECT pg_create_logical_replication_slot('sf_regs', 'test_decoding')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let gone = show(ok(&db, &mut s, "SELECT 'gone'::regclass::oid").await).remove(0);
+    for sql in [
+        "INSERT INTO regs VALUES (1, 'rr', 'int4', 'now', 'lower(text)', 'told_who', 'public', 25, 'rr')",
+        "INSERT INTO regs (id, c, t, p, q) VALUES (2, '0', 0, '-', '0')",
+        "INSERT INTO regs (id, c) VALUES (3, 'gone')",
+        "UPDATE regs SET c = '\"Odd one\"' WHERE id = 3",
+        "DELETE FROM regs WHERE id = 1",
+        "DROP TABLE gone",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let nulls = "t[regtype]:null p[regproc]:null q[regprocedure]:null r[regrole]:null n[regnamespace]:null o[oid]:null w[name]:null";
+    let want = [
+        "table public.regs: INSERT: id[integer]:1 c[regclass]:'rr' t[regtype]:'integer' p[regproc]:'now' q[regprocedure]:'lower(text)' \
+         r[regrole]:'told_who' n[regnamespace]:'public' o[oid]:25 w[name]:'rr'"
+            .to_string(),
+        "table public.regs: INSERT: id[integer]:2 c[regclass]:'-' t[regtype]:'-' p[regproc]:'-' q[regprocedure]:'-' \
+         r[regrole]:null n[regnamespace]:null o[oid]:null w[name]:null"
+            .to_string(),
+        format!("table public.regs: INSERT: id[integer]:3 c[regclass]:'{gone}' {nulls}"),
+        format!("table public.regs: UPDATE: old-key: id[integer]:3 c[regclass]:'{gone}' new-tuple: id[integer]:3 c[regclass]:'\"Odd one\"' {nulls}"),
+        "table public.regs: DELETE: id[integer]:1 c[regclass]:'rr'".to_string(),
+    ];
+    for call in ["pg_logical_slot_peek_changes('sf_regs', NULL, NULL)", "pg_logical_slot_get_changes('sf_regs', NULL, NULL)"] {
+        assert_eq!(changes(&ok(&db, &mut s, "SELECT data FROM pg_logical_slot_peek_changes('sf_regs', NULL, NULL) WHERE true").await), want);
+        assert_eq!(changes(&ok(&db, &mut s, &format!("SELECT * FROM {call}")).await), want, "{call}");
+    }
+    // One made after the names were read last.
+    ok(&db, &mut s, "CREATE TABLE later (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO regs (id, c) VALUES (4, 'later')").await;
+    assert_eq!(
+        changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('sf_regs', NULL, NULL)").await),
+        [format!("table public.regs: INSERT: id[integer]:4 c[regclass]:'later' {nulls}")]
+    );
+    assert_eq!(show(ok(&db, &mut s, "SELECT t FROM regs WHERE id = 2").await), ["-"], "as a SELECT shows it");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_regs')").await;
+}
+
+/// A `character(n)` is told with its blanks, as a `SELECT` gives it, and a
+/// `timestamptz` in UTC, whatever the zone of the session that wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_does_not_depend_on_the_writers_session() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE zoned (k CHAR(4) PRIMARY KEY, at TIMESTAMPTZ)").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('sf_zoned', 'test_decoding')").await;
+    ok(&db, &mut s, "SET TIME ZONE 'Asia/Tokyo'").await;
+    ok(&db, &mut s, "INSERT INTO zoned VALUES ('ab', '2026-01-01 09:00:00')").await;
+    ok(&db, &mut s, "DELETE FROM zoned WHERE k = 'ab'").await;
+    assert_eq!(changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('sf_zoned', NULL, NULL)").await), [
+        "table public.zoned: INSERT: k[character(4)]:'ab  ' at[timestamp with time zone]:'2026-01-01 00:00:00+00'",
+        "table public.zoned: DELETE: k[character(4)]:'ab  '",
+    ]);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_zoned')").await;
+}

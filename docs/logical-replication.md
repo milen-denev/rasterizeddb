@@ -209,7 +209,17 @@ before stamping it (an update already does). In a database that has a slot:
   message is sent again when its columns or its name change, before the
   first row that is so, also within one transaction.
 - Protocol version 1: no streaming of transactions in progress, no
-  two-phase messages, no origin or type messages. Values are text.
+  two-phase messages, no origin or type messages. Values are text, also for a
+  consumer that asks for `binary`: each value says which it is. A
+  `timestamptz` is in UTC.
+- **Names of objects.** A column of `regclass`, `regtype`, `regproc`,
+  `regprocedure`, `regrole` or `regnamespace` is sent as the name in the slot's
+  database, `-` for 0. PostgreSQL gives the name of the time of the change;
+  here it is the one at the time it is **sent**. For an object dropped or
+  renamed before the consumer read the change, that is the number. A rename
+  also writes the rows that hold the object (`docs/postgres-compatibility.md`),
+  and the slot is told of those updates, which PostgreSQL does not make; where
+  the old row or key is sent with one, it has the number.
 - No row filters, no column lists, no `FOR TABLES IN SCHEMA` (refused, not
   ignored). Every publication carries inserts, updates and deletes.
 - Engine tables (`__…`) and temporary relations are never streamed.

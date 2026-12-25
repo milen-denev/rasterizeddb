@@ -227,8 +227,9 @@ are `bigint` and `text`, so:
   - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
     refused (0A000), as is a set operation over one whose columns are not each
     named once;
-  - logical replication and a trigger written in JavaScript have the number,
-    not the name;
+  - logical replication sends the name the object has when the change is sent
+    (`docs/logical-replication.md`, Limits). A trigger written in JavaScript,
+    and the row or key in an error's DETAIL, have the number, not the name;
   - there are no columns of `regoper`, `regoperator`, `regcollation`,
     `regconfig` or `regdictionary`, nor of an array of any of these types;
   - a server before 1.2.10 reads such a column as a `bigint`;

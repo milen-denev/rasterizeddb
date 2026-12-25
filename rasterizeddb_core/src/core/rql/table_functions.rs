@@ -553,7 +553,7 @@ impl Filling {
 }
 
 /// [`compute_in`], with a series' rows not made yet.
-pub(crate) async fn filling(item: &Item, database: &crate::core::database::Database) -> Result<Filling, String> {
+pub(crate) async fn filling(item: &Item, database: &rclite::Arc<crate::core::database::Database>) -> Result<Filling, String> {
     let filling = |columns, rows| Filling { columns, rows, given: 0, ordinality: item.ordinality, most: u64::MAX };
     if let Kind::GenerateSeries(args) = &item.kind {
         let (column, series) = generate_series(args, &item.alias)?;
@@ -565,7 +565,7 @@ pub(crate) async fn filling(item: &Item, database: &crate::core::database::Datab
         {
             // The item is made out before the slot is read.
             let named = finished(item, slot_columns())?;
-            let rows = Box::pin(crate::core::rql::slot_changes::rows(args, *consume, database.id)).await?;
+            let rows = Box::pin(crate::core::rql::slot_changes::rows(args, *consume, database)).await?;
             return Ok(filling(named.columns, Rows::Kept(rows, 0)));
         }
         #[cfg(not(feature = "logical_replication"))]

@@ -3238,6 +3238,30 @@ pub fn namespace_shown(oid: i64) -> String {
     }
 }
 
+/// `oid::regtype` as text, `-` for 0 and the number for an oid no type has.
+pub fn regtype_name(oid: i64) -> String {
+    match oid {
+        0 => "-".to_string(),
+        _ => format_type(oid, None).unwrap_or_else(|| oid.to_string()),
+    }
+}
+
+/// `oid` as a column of the type `ty`, one of
+/// `type_modifier::REG_COLUMN_TYPES`, shows it: what a `SELECT` of the column
+/// calls, for who gives out rows without one. `Err` where no model is there to
+/// read a function's name by.
+#[cfg(feature = "logical_replication")]
+pub(crate) fn reg_shown(ty: &str, oid: i64) -> Result<String, String> {
+    Ok(match ty {
+        "regclass" => regclass_name(oid),
+        "regtype" => regtype_name(oid),
+        "regproc" | "regprocedure" => return routine_name(oid, ty == "regprocedure"),
+        "regrole" => role_shown(oid),
+        "regnamespace" => namespace_shown(oid),
+        _ => oid.to_string(),
+    })
+}
+
 /// The collations every database lists.
 pub(crate) const COLLATIONS: &[(i64, &str)] = &[(100, "default"), (950, "C"), (951, "POSIX")];
 

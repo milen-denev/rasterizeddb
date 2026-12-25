@@ -566,6 +566,7 @@ where
     let all = columns_of(asked.function);
     let names: Vec<&str> = picked.iter().map(|i| all[*i]).collect();
     text_rows(stream, &names, &[]).await?;
+    let mut shown = cdc::Names::default();
     while let Some(t) = next {
         let lsn = cdc::lsn_text(t.lsn);
         let xid = t.xid.to_string();
@@ -590,7 +591,13 @@ where
                     walk.given += slot_lines(stream, picked, &lsn, &xid, &begin).await?;
                     begun = true;
                 }
-                let lines: Vec<String> = some.iter().map(cdc::text_change).collect();
+                if some.iter().any(|change| shown.lacks(t.lsn, change)) {
+                    shown = match cdc::Names::read(database, t.lsn).await {
+                        Ok(names) => names,
+                        Err(e) => return Ok(Err(("XX000", e))),
+                    };
+                }
+                let lines: Vec<String> = some.iter().map(|change| cdc::text_change(change, &shown)).collect();
                 walk.given += slot_lines(stream, picked, &lsn, &xid, &lines).await?;
             }
         }
@@ -804,6 +811,7 @@ where
 
     let mut position = from.max(slot.confirmed());
     let mut told: HashMap<u32, std::sync::Arc<cdc::RelationDesc>> = HashMap::new();
+    let mut names = cdc::Names::default();
     let mut inbox: Vec<u8> = Vec::new();
     let mut last_sent = Instant::now();
     loop {
@@ -842,12 +850,18 @@ where
                         Err(e) => return Ok(Err(slot_changes::unreadable(name, &e))),
                     };
                     for change in block.iter() {
-                        if !binary {
-                            send_wal(stream, t.lsn, end, cdc::text_change(change).as_bytes()).await?;
+                        let rel = change.rel();
+                        if binary && !published.iter().any(|p| p.carries(&rel.name)) {
                             continue;
                         }
-                        let rel = change.rel();
-                        if !published.iter().any(|p| p.carries(&rel.name)) {
+                        if names.lacks(t.lsn, change) {
+                            names = match cdc::Names::read(database, t.lsn).await {
+                                Ok(names) => names,
+                                Err(e) => return Ok(Err(("XX000", e))),
+                            };
+                        }
+                        if !binary {
+                            send_wal(stream, t.lsn, end, cdc::text_change(change, &names).as_bytes()).await?;
                             continue;
                         }
                         if !begun {
@@ -858,7 +872,7 @@ where
                             send_wal(stream, t.lsn, end, &cdc::pgoutput_relation(rel)).await?;
                             told.insert(rel.id, rel.clone());
                         }
-                        send_wal(stream, t.lsn, end, &cdc::pgoutput_change(change)).await?;
+                        send_wal(stream, t.lsn, end, &cdc::pgoutput_change(change, &names)).await?;
                     }
                 }
                 if !binary {
