@@ -184,6 +184,9 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
     (COLUMNAR_V1, [1, 2, 9]),
     (ANALYTICS_TIME_UNIT_V1, [1, 2, 10]),
     (ROLLUP_DISTINCT_V1, [1, 2, 10]),
+    (COLUMN_ONLY_KEYS_V1, [1, 2, 10]),
+    (UNIQUE_NULLS_V1, [1, 2, 10]),
+    (PARTITION_KEY_TYPES_V1, [1, 2, 10]),
 ];
 
 /// What a directory with no flag answers: the first version that reads the

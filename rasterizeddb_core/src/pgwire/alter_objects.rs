@@ -339,7 +339,8 @@ async fn alter_routine(
 
 async fn rename_trigger(database: &Arc<Database>, state: &SessionState, name: &str, table: &str, to: &str) -> Result<(), Failure> {
     let tx = state.current_tx();
-    if !database.has_table(table) {
+    // (An `INSTEAD OF` trigger is on a view.)
+    if !database.has_table(table) && !matches!(crate::core::rql::views::lookup(database, table, tx).await, Ok(Some(_))) {
         return Err(("42P01", format!("relation \"{table}\" does not exist")));
     }
     let rows = privileges::load_shared(database, tx).await.map_err(internal)?;

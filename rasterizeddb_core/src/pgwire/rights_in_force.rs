@@ -55,7 +55,9 @@ async fn hold(database: &Arc<Database>, state: &SessionState, stmt: &str, resolv
         let names: Vec<String> = under.iter().map(|(name, _)| name.clone()).collect();
         for view in views::load(database, Some(&names), state.current_tx()).await? {
             let written = under.iter().any(|(name, mode)| *name == view.name && *mode != TableMode::AccessShare);
-            for (at, read) in lock_set::relation_references(&view.definition).into_iter().enumerate() {
+            // (As it was written: a view named with a capital was none.)
+            let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
+            for (at, read) in lock_set::relation_references(&query).into_iter().enumerate() {
                 // A view that is written has one relation in its FROM, the
                 // first it names.
                 let mode = if written && at == 0 { TableMode::RowExclusive } else { read.mode };

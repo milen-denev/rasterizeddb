@@ -270,6 +270,16 @@ async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>)
         || views::lookup(database, name, tx).await.ok().flatten().is_some()
 }
 
+/// `name` as the table of that name is registered, if there is one. One with a
+/// capital was in quotes, and is no other: `DROP … "Mv"` is not of `mv`.
+fn as_kept(database: &Database, name: &mut String) {
+    if !name.bytes().any(|b| b.is_ascii_uppercase())
+        && let Some(key) = database.resolve_key(name)
+    {
+        *name = key;
+    }
+}
+
 /// The view statements: `CREATE [OR REPLACE] [MATERIALIZED] VIEW`, `DROP
 /// [MATERIALIZED] VIEW`, `REFRESH MATERIALIZED VIEW`, `ALTER … VIEW …
 /// RENAME TO`.
@@ -295,10 +305,22 @@ async fn run_view_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let statement = match parsed {
+    let mut statement = match parsed {
         Ok(statement) => statement,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // A materialized view is found as its table is, whatever its capitals:
+    // `CREATE MATERIALIZED VIEW Mv` kept them through 1.2.9, and a script's
+    // `REFRESH MATERIALIZED VIEW Mv` is to go on working.
+    match &mut statement {
+        ViewStatement::Drop { names, kind: ViewKind::Materialized, .. } => {
+            for name in names {
+                as_kept(database, name);
+            }
+        }
+        ViewStatement::Refresh { name, .. } | ViewStatement::Rename { from: name, kind: ViewKind::Materialized, .. } => as_kept(database, name),
+        _ => {}
+    }
     let verb = match &statement {
         ViewStatement::Create { kind: ViewKind::View, .. } => "CREATE VIEW",
         ViewStatement::Create { .. } => "CREATE MATERIALIZED VIEW",
@@ -633,7 +655,9 @@ where
         )
         .await;
     }
-    if let Err(e) = Box::pin(rights_in_force::hold_query(database, state, &query)).await {
+    // (Asked with its names folded, as a query of its own is.)
+    let asked = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
+    if let Err(e) = Box::pin(rights_in_force::hold_query(database, state, &asked)).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     for dep in &deps {
@@ -644,7 +668,7 @@ where
     // The creator must hold SELECT on what the view reads, as PostgreSQL
     // asks: the view's readers read it with its owner's rights, so a view
     // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
+    if let Some((code, message)) = privilege_statements::check(database, state, &asked).await {
         return fail_statement(state, stream, code, &message).await;
     }
 
@@ -660,8 +684,9 @@ where
     };
 
     // The columns, as the query describes them.
-    let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &query, tx)).await {
-        Ok(text) => text.unwrap_or_else(|| query.clone()),
+    let read = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
+    let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &read, tx)).await {
+        Ok(text) => text.unwrap_or(read),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     // `"A"` is not the column `a` (`rql::exact_names`).
@@ -1022,7 +1047,8 @@ where
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
         let columns = view.columns.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
-        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({}) AS __refresh", view.definition));
+        let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
+        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({query}) AS __refresh"));
     }
     // Outside a block the two run as one transaction of their own, so no
     // reader sees the view emptied between them.

@@ -118,7 +118,7 @@ async fn fits_of(database: &Arc<Database>, def: &ViewDef, fields: &[SchemaField]
     let mut any = false;
     let mut at = 0;
     while at < defs.len() {
-        let read = crate::core::rql::lock_set::relation_references(&defs[at].definition);
+        let read = crate::core::rql::lock_set::relation_references(&crate::core::sql_scan::fold_unquoted_identifiers(&defs[at].definition));
         at += 1;
         for name in read.into_iter().map(|r| r.name) {
             if defs.iter().any(|d| d.name == name) {

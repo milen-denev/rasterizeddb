@@ -1325,6 +1325,16 @@ async fn check_reading(
     if let Some(refusal) = create_refusal(database, &rows, me, stmt) {
         return Some(refusal);
     }
+    // DDL in a routine's body, and a view's anywhere, comes as it was written:
+    // a name without quotes is asked about as it is kept. (The engine's own
+    // text has names as they are stored.)
+    let folded = match engines {
+        false if ["CREATE", "ALTER", "DROP"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb)) => {
+            crate::core::sql_scan::fold_unquoted_identifiers(stmt)
+        }
+        _ => std::borrow::Cow::Borrowed(stmt),
+    };
+    let stmt: &str = &folded;
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
     if let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
@@ -2330,7 +2340,9 @@ fn view_owner_refusal<'a>(
             return None;
         }
         let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);
-        let definition = spaced.as_deref().unwrap_or(&view.definition);
+        // (Kept as it was written: a table named with a capital was nobody's.)
+        let folded = crate::core::sql_scan::fold_unquoted_identifiers(spaced.as_deref().unwrap_or(&view.definition));
+        let definition: &str = &folded;
         // Whose rows the view's own clause locks: UPDATE besides, on one
         // column at least, as for a statement that locks them.
         let locked = match privilege == "SELECT" && locking_read(definition) {

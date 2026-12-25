@@ -558,11 +558,6 @@ impl<'a> Pass<'a> {
             return Some((0, hi));
         }
         let lo = match self.word(0)?.as_str() {
-            // `WITH … CREATE TABLE … AS`, as the front ends write one.
-            "with" if self.is(hi - 1, "data") && self.find(1, hi, "create", None).is_some() => {
-                hi = if self.is(hi - 2, "no") { hi - 3 } else { hi - 2 };
-                0
-            }
             "select" | "with" | "values" | "table" | "insert" | "update" | "delete" | "merge" => 0,
             "explain" => {
                 let mut i = 1;
@@ -723,9 +718,6 @@ impl<'a> Pass<'a> {
             let outputs = self.statement(from, to, &Scope { ctes: &seen, ..*scope })?;
             ctes.push((name, rename(outputs.columns(), &renamed)));
             i = to + 1;
-            if self.is(i, "create") {
-                return self.find(i, hi, "as", None).map(|at| at + 1).filter(|at| *at < hi).ok_or(Stop::Unread);
-            }
             // `SEARCH … SET x`, `CYCLE … USING y`.
             while i < hi && !self.punct(i, ',') && !self.is_query(i, hi) && !self.punct(i, '(') && !self.is(i, "table") && !self.is(i, "create") {
                 i += 1;

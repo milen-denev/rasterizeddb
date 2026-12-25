@@ -163,7 +163,7 @@ async fn meets_written(
         if crate::core::rql::functions::may_call_a_routine(database, &view.definition).await {
             return Ok(true);
         }
-        for r in lock_set::relation_references(&view.definition) {
+        for r in lock_set::relation_references(&crate::core::sql_scan::fold_unquoted_identifiers(&view.definition)) {
             let name = plain(&r.name);
             if !database.views.contains(&name) {
                 reads.push(name);

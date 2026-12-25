@@ -1115,10 +1115,18 @@ async fn a_merged_column_is_returned_once() {
     ] {
         assert_eq!(cells(&db, &mut s, sql).await, [answer], "{sql}");
     }
-    // Refused here: a merged column of two types.
-    for from in ["a JOIN d USING (x)", "a FULL JOIN d USING (x)", "a JOIN b USING (x) JOIN d USING (x)"] {
+    // A merged column of two types.
+    for (from, answers) in [
+        ("a JOIN d USING (x)", &["1,0,1,a1,7,5"][..]),
+        ("a FULL JOIN d USING (x)", &["1,0,1,a1,7,5", "3,0,3,a3,NULL,NULL"][..]),
+        ("a JOIN b USING (x) JOIN d USING (x)", &["1,0,1,a1,7,7,b1,5"][..]),
+    ] {
         let sql = format!("UPDATE t SET v = 0 FROM {from} WHERE t.id = a.x RETURNING *");
-        assert_eq!(refused(&db, &mut s, &sql).await.0, "0A000", "{sql}");
+        ok(&db, &mut s, "BEGIN").await;
+        let mut got = cells(&db, &mut s, &sql).await;
+        got.sort();
+        assert_eq!(got, answers, "{sql}");
+        ok(&db, &mut s, "ROLLBACK").await;
     }
     assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, ["1,31", "3,13"]);
     for (from, returning, answer) in [
