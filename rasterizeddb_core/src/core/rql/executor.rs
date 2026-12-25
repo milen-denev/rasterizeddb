@@ -157,7 +157,7 @@ fn driving_relation(plan: &crate::core::rql::join::JoinPlan, database: &Database
     // table-level key (`PRIMARY KEY (id)`) that has no predicate.
     let unique = key.is_unique
         || view.schema().unique_keys.iter().any(|k| {
-            !k.is_deleted && k.is_whole() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(&key.name)
+            !k.is_deleted && k.is_whole() && !k.deferral.deferrable() && k.columns.len() == 1 && k.columns[0].eq_ignore_ascii_case(&key.name)
         });
     if !unique || crate::core::rql::nullable::flag_field(&key.name, fields).is_some() {
         return None;
@@ -1535,6 +1535,7 @@ async fn values_by_groups(sql: &str, database: &Arc<Database>) -> Option<String>
     let unique = field.is_unique
         || schema.primary_key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(column))
         || schema.unique_keys.iter().any(|k| matches!(k.columns.as_slice(), [only] if only.eq_ignore_ascii_case(column)));
+    let unique = unique && !crate::core::rql::unique_key::may_repeat(schema, column);
     if !exact || unique || !schema.json_columns.is_empty() || plain.row_slots().await.ok()? < LEAST_SLOTS {
         return None;
     }
@@ -15279,12 +15280,43 @@ fn execute_attempt(
     database: Arc<Database>,
     tx: TxId,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = Vec<u8>>>> {
+    use futures::future::Either;
     let scoped = write_reads_first(&query) && !crate::core::rql::statement_snapshot::in_write_scope();
+    if crate::core::rql::deferred_constraints::any_key() && defers_kv_commits(&query) {
+        return Box::pin(Either::Left(execute_to_its_end(query, database, tx, scoped)));
+    }
     let attempt = execute_with_context(query, database, 0, tx);
-    Box::pin(if scoped {
-        futures::future::Either::Left(crate::core::rql::statement_snapshot::write_scope(attempt))
+    Box::pin(Either::Right(if scoped {
+        Either::Left(crate::core::rql::statement_snapshot::write_scope(attempt))
     } else {
-        futures::future::Either::Right(attempt)
+        Either::Right(attempt)
+    }))
+}
+
+/// [`execute_with_context_boxed`], in a write scope where `scoped`, and then
+/// what the statement put off to its end: the values of DEFERRABLE keys that
+/// it met in other rows (`deferred_constraints::put_off`).
+fn execute_to_its_end(
+    query: QueryPurpose,
+    database: Arc<Database>,
+    tx: TxId,
+    scoped: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+    use crate::core::rql::deferred_constraints::{check_keys, left_to_the_whole, until_its_end};
+    Box::pin(async move {
+        let attempt = execute_with_context_boxed(query, database.clone(), 0, tx);
+        let (response, mut keys) = if scoped {
+            until_its_end(crate::core::rql::statement_snapshot::write_scope(attempt)).await
+        } else {
+            until_its_end(attempt).await
+        };
+        if keys.is_empty() || response.first() == Some(&3) || left_to_the_whole(&mut keys) {
+            return response;
+        }
+        match check_keys(&database, tx, keys.iter()).await {
+            Ok(()) => response,
+            Err(message) => ddl_error(&message),
+        }
     })
 }
 
@@ -23136,6 +23168,15 @@ fn check_conflict_target_infers_a_key(
         }
         None => return Ok(()),
     };
+    let named = match &row_data.on_conflict_update {
+        Some(spec) => spec.constraint.as_deref(),
+        None => row_data.on_conflict_target.constraint.as_deref(),
+    };
+    if let Some(view) = database.schema_view(&row_data.table_name)
+        && conflict_arbiter::is_deferrable(view.schema(), target, named)
+    {
+        return Err("55000: ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters".to_string());
+    }
     if target.is_empty() {
         return Ok(());
     }
@@ -29793,6 +29834,14 @@ async fn alter_table_action(
     use crate::core::rql::lexer_alter::AlterAction;
     use crate::core::rql::nullable;
 
+    // The values a block looks up at its COMMIT are kept as they are stored.
+    if crate::core::rql::deferred_constraints::has_pending_key(database, tx, &plan.table_name) {
+        return ddl_error(&format!(
+            "55006: cannot ALTER TABLE \"{}\" because it has pending trigger events",
+            plan.table_name
+        ));
+    }
+
     // It is of every row there is, those too that were committed after the
     // snapshot of a REPEATABLE READ block: the probes and the writes below
     // see them, as every member of a Raft group does that runs it again.
@@ -31475,6 +31524,12 @@ async fn alter_table_action(
                         return ddl_error(&e.to_string());
                     }
 
+                    if key.deferral.deferrable()
+                        && let Err(e) = database.may_defer_keys(&plan.table_name, schema.special, database.is_partitioned(&plan.table_name))
+                    {
+                        return ddl_error(&e.to_string());
+                    }
+
                     #[cfg(feature = "columnar")]
                     let broken = if schema.special.is_column_only() {
                         Box::pin(column_only_rows_break_key(database, &plan.table_name, &schema, &key, tx)).await
@@ -31523,8 +31578,11 @@ async fn alter_table_action(
                 Ok((_, rest)) => rest.to_string(),
                 Err(e) => return ddl_error(&e),
             };
-            let (_, check_expression) = crate::core::rql::check::split_clause(&after_name);
+            let (beside, check_expression) = crate::core::rql::check::split_clause(&after_name);
             if let Some(expression) = check_expression {
+                if let Err(e) = crate::core::rql::check::not_deferrable(&beside) {
+                    return ddl_error(&e);
+                }
                 return add_check_constraint(&plan.table_name, &schema, &description, expression, database, tx)
                     .await;
             }
@@ -35151,12 +35209,13 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     crate::core::rql::conflict_wait::Met::default(),
                 ),
                 purpose if !retryable => (
-                    std::panic::AssertUnwindSafe(execute_with_context_boxed(
-                        purpose,
-                        database.clone(),
-                        0,
-                        tx,
-                    ))
+                    std::panic::AssertUnwindSafe(
+                        if crate::core::rql::deferred_constraints::any_key() && defers_kv_commits(&purpose) {
+                            execute_to_its_end(purpose, database.clone(), tx, false)
+                        } else {
+                            execute_with_context_boxed(purpose, database.clone(), 0, tx)
+                        },
+                    )
                     .catch_unwind()
                     .await,
                     crate::core::rql::conflict_wait::Met::default(),
@@ -35935,6 +35994,9 @@ pub(crate) fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
     let Some(key) = crate::core::rql::unique_key::primary_key_of(view.schema()) else {
         return false;
     };
+    if crate::core::rql::unique_key::deferral_of(view.schema(), &key.name).deferrable() {
+        return false;
+    }
     let pinned = |column: &String| one.conjuncts.iter().any(|c| c.op == "=" && c.column.eq_ignore_ascii_case(column));
     if !key.columns.iter().all(pinned) {
         return false;

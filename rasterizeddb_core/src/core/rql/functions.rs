@@ -89,8 +89,7 @@ pub struct Routine {
     pub returns_set: bool,
     pub language: String,
     pub body: String,
-    /// `STRICT` / `RETURNS NULL ON NULL INPUT`. Acted on by a JavaScript
-    /// function (`core::js`); an inlined SQL body is not held to it yet.
+    /// `STRICT` / `RETURNS NULL ON NULL INPUT`.
     pub strict: bool,
     /// `i` immutable, `s` stable, `v` volatile (the default).
     pub volatility: char,
@@ -98,9 +97,32 @@ pub struct Routine {
     /// among them is over, as they are when it is read ([`load`]). A call
     /// casts to what they are kept as ([`cast_as`]).
     pub types: std::sync::Arc<Vec<Domain>>,
+    /// The settings it runs under, each `name=value`
+    /// (`rql::routine_settings`); of a statement just read, a name alone for
+    /// `FROM CURRENT`.
+    pub settings: Vec<String>,
 }
 
 impl Routine {
+    /// The language as the `language` column keeps it, the settings after it.
+    /// A release from before them knows no such language, and does not run the
+    /// body without them.
+    fn language_code(&self) -> String {
+        std::iter::once(&self.language).chain(&self.settings).cloned().collect::<Vec<_>>().join("\u{1}")
+    }
+
+    /// Whether it reads the caller's temporary relations after the permanent
+    /// ones of their names.
+    pub(crate) fn temporaries_last(&self) -> bool {
+        super::routine_settings::temporaries_last(&self.settings)
+    }
+
+    /// Whether its body answers by its own settings, and is run for that and
+    /// not put into the statement that calls it.
+    pub(crate) fn runs_under_settings(&self) -> bool {
+        self.language != crate::core::js::LANGUAGE && super::routine_settings::tell_in(&self.settings, &self.body)
+    }
+
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
     /// default, then after a `#` the parameters' modes, `n` for in, when one
@@ -174,6 +196,24 @@ impl Routine {
     fn may_give_a_row(&self) -> bool {
         !matches!(self.return_type.as_str(), "" | "void" | "trigger" | "record")
             && crate::core::rql::expr::cast_target(&self.return_type).is_none()
+    }
+
+    /// Whether it returns a row of a table.
+    pub(super) fn returns_a_table_row(&self, database: &Database) -> bool {
+        self.may_give_a_row() && database.schema_view(&self.return_type).is_some()
+    }
+
+    /// The refusal of a call that is put into its statement, of a routine
+    /// whose body answers by its own settings.
+    fn settings_refusal(&self) -> Option<Refusal> {
+        self.runs_under_settings().then(|| {
+            let message = format!(
+                "function {}: one with settings of its own (SET) is run where the call stands by itself: not where an \
+                 argument reads a column, nor in what a table keeps",
+                self.name
+            );
+            ("0A000", message)
+        })
     }
 
     /// The key a routine is stored under: its name and argument count.
@@ -585,6 +625,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let mut volatility = 'v';
     let mut language: Option<String> = None;
     let mut body: Option<String> = None;
+    let mut settings: Vec<String> = Vec::new();
     while !tail.is_empty() {
         let upper = tail.to_ascii_uppercase();
         let word_end = upper.find(char::is_whitespace).unwrap_or(upper.len());
@@ -678,7 +719,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 tail = after[end..].trim_start();
             }
             "WINDOW" => return Err(("0A000", "window functions defined by CREATE FUNCTION are not supported".to_string())),
-            "SET" => return Err(("0A000", "a function's SET clause is not supported yet".to_string())),
+            "SET" => {
+                let (change, used) = super::routine_settings::clause(tail)?;
+                super::routine_settings::change(&mut settings, change);
+                tail = tail[used..].trim_start();
+            }
             _ => return Err(syntax(&format!("unexpected \"{}\"", &tail[..word_end]))),
         }
     }
@@ -713,6 +758,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         strict,
         volatility,
         types: std::sync::Arc::default(),
+        settings,
     };
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
@@ -820,7 +866,8 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             let code = text(1);
             let (attributes, modes) = code.get(1..).unwrap_or_default().split_once('#').unwrap_or((code.get(1..).unwrap_or_default(), ""));
             // Stored with their lengths up to 1.2.9.
-            let language = text(6);
+            let mut settings = split_joined(&text(6)).into_iter();
+            let language = settings.next().unwrap_or_default();
             let declared = |ty: String| if language == crate::core::js::LANGUAGE { ty } else { without_lengths(&ty) };
             Routine {
                 strict: attributes.contains('s'),
@@ -841,6 +888,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 body: text(7),
                 language,
                 types: std::sync::Arc::default(),
+                settings: settings.collect(),
             }
         })
         .collect();
@@ -856,6 +904,20 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
     found.iter_mut().for_each(|routine| with_stored_names(database, routine));
     for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {
         routine.body = crate::core::rql::triggers::without_comments(&routine.body);
+    }
+    let mut views = ViewColumns::new();
+    for routine in found.iter_mut().filter(|r| r.language == "sql" && !r.arg_names.iter().all(String::is_empty)) {
+        read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
+        with_parameters_apart(database, routine, &views);
+    }
+    for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
+        read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
+        with_variables_apart(database, routine, &views);
+    }
+    for routine in found.iter_mut().filter(|r| r.language == "sql" && r.temporaries_last()) {
+        if let Some(body) = crate::pgwire::permanent_first(database, &routine.body) {
+            routine.body = body;
+        }
     }
     Ok(found)
 }
@@ -1019,7 +1081,7 @@ pub async fn store(database: &Arc<Database>, routine: &Routine, replace: bool, t
         quote(&joined(&routine.arg_types)),
         quote(&routine.return_type),
         routine.returns_set,
-        quote(&routine.language),
+        quote(&routine.language_code()),
         quote(&routine.body)
     );
     run(database, &sql, tx).await?;
@@ -1189,13 +1251,69 @@ pub(crate) fn ready<'a>(
 }
 
 /// The quoted names of an SQL or PL/pgSQL body as they are stored: its author
-/// wrote them as they are shown (`Database::stored_names_in_body`).
+/// wrote them as they are shown (`Database::stored_names_in_body`). Its
+/// strings too, each in the plain form a statement's have by now.
 fn with_stored_names(database: &Database, routine: &mut Routine) {
-    if matches!(routine.language.as_str(), "sql" | "plpgsql")
-        && let Some(body) = database.stored_names_in_body(&routine.body)
-    {
+    if !matches!(routine.language.as_str(), "sql" | "plpgsql") {
+        return;
+    }
+    if let Ok(std::borrow::Cow::Owned(body)) = crate::core::sql_scan::normalize_string_literals(&routine.body) {
         routine.body = body;
     }
+    if let Some(body) = database.stored_names_in_body(&routine.body) {
+        routine.body = body;
+    }
+}
+
+/// The names of an SQL function's parameters in its body told from the
+/// columns of what it reads ([`call_scope::parameters_apart`]). `views` has
+/// the columns of the views it names.
+fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &ViewColumns) {
+    if routine.language != "sql" || routine.arg_names.iter().all(String::is_empty) {
+        return;
+    }
+    let columns = |name: &str| columns_of(database, views, name);
+    let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns);
+    let body = match routine.body.trim().trim_end_matches(';').contains(';') {
+        false => apart(&routine.body),
+        true => {
+            let statements = crate::pgwire::split_statements(&routine.body);
+            Some(statements.into_iter().map(|s| apart(&s).unwrap_or(s)).collect::<Vec<_>>().join(";\n"))
+        }
+    };
+    if let Some(body) = body {
+        routine.body = body;
+    }
+}
+
+/// The same of a PL/pgSQL body that is put in where it is called: one that
+/// reads `f.a`, or a name that is a variable's and a column's, is run instead,
+/// which tells them, but for the body of one `RETURN` that reads `f.a` alone.
+fn with_variables_apart(database: &Database, routine: &mut Routine, views: &ViewColumns) {
+    if routine.language != "plpgsql" || routine.body.trim_start().starts_with('#') {
+        return;
+    }
+    let expression = plpgsql_return_expression(&routine.body);
+    if expression.is_none() && super::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_none() {
+        return;
+    }
+    let qualified = super::triggers::qualified_by(&routine.body, &routine.name);
+    let declared: Vec<String> = match expression {
+        Some(_) => Vec::new(),
+        None => super::triggers::parse_plpgsql(&routine.body).map(|b| b.declarations.into_iter().map(|(name, ..)| name).collect()).unwrap_or_default(),
+    };
+    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name.eq_ignore_ascii_case(word));
+    let columns = |name: &str| columns_of(database, views, name);
+    let both = |text: &str| !call_scope::beside_columns(text, &is_variable, &columns).either.is_empty();
+    let shared = crate::pgwire::split_statements(&routine.body).iter().any(|text| both(text));
+    routine.body = match expression {
+        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns) {
+            Some(e) => format!("BEGIN RETURN {e}; END"),
+            None => return,
+        },
+        _ if qualified || shared => format!("#variable_conflict error\n{}", routine.body),
+        _ => return,
+    };
 }
 
 /// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
@@ -1204,6 +1322,8 @@ fn with_stored_names(database: &Database, routine: &mut Routine) {
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
     let mut spelled = routine.clone();
     with_stored_names(database, &mut spelled);
+    with_parameters_apart(database, &mut spelled, &ViewColumns::new());
+    with_variables_apart(database, &mut spelled, &ViewColumns::new());
     let routine = &spelled;
     let body = match routine.language.as_str() {
         "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
@@ -1346,7 +1466,7 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
 /// `body` with each parameter replaced by its argument: `$n`, and a named
 /// parameter wherever it stands as a bare word outside literals and quoted
 /// identifiers (not after a `.`, which makes it a column of a relation).
-fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, Refusal> {
+pub(super) fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, Refusal> {
     let typed = args
         .iter()
         .zip(&routine.arg_types)
@@ -1670,6 +1790,12 @@ pub async fn plpgsql_calls_to_run(
                 routine.language = "plpgsql".to_string();
             }
         }
+        if routine.return_type != "trigger"
+            && call.args.iter().all(|a| is_constant(a))
+            && let Some(run) = Box::pin(super::run_form::of(database, &routine, tx)).await?
+        {
+            routine = run;
+        }
         if routine.language != "plpgsql"
             || routine.return_type == "trigger"
             || plpgsql_return_expression(&routine.body).is_some()
@@ -1856,7 +1982,7 @@ pub async fn call_by_row(
             continue;
         }
         let Some(item) = from_items.iter().find(|r| r.span.start == call.span.start) else { continue };
-        let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(routine) = routines
             .into_iter()
             .find(|r| r.kind == RoutineKind::Function && r.language == "plpgsql" && r.arg_types.len() == call.args.len())
@@ -2260,7 +2386,7 @@ pub(super) fn is_constant(expr: &str) -> bool {
 
 /// A plpgsql body of the one form inlined: `[DECLARE …] BEGIN RETURN
 /// <expression>; END` with nothing else. The expression, or `None`.
-fn plpgsql_return_expression(body: &str) -> Option<String> {
+pub(super) fn plpgsql_return_expression(body: &str) -> Option<String> {
     let trimmed = body.trim().trim_end_matches(';').trim_end();
     let upper = trimmed.to_ascii_uppercase();
     if !upper.starts_with("BEGIN") || !upper.ends_with("END") {
@@ -2301,6 +2427,9 @@ fn placed_call(
 /// A call in what a table keeps (`stored_calls`), as its body: no table's
 /// columns are known here. `text` is what the call is written in.
 pub(super) fn stored_call_text(text: &call_scope::Text<'_>, call: &Call, routine: &Routine) -> Result<String, Refusal> {
+    if let Some(refusal) = routine.settings_refusal() {
+        return Err(refusal);
+    }
     let placed = match placed_call(text, call, routine, &|_: &str| None) {
         Ok(placed) => placed,
         // A column of the row a table keeps the expression for, given to a
@@ -2315,7 +2444,7 @@ pub(super) fn stored_call_text(text: &call_scope::Text<'_>, call: &Call, routine
 }
 
 /// The columns of the table `name`, or of the view, of those in `views`.
-fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Vec<String>> {
+pub(crate) fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Vec<String>> {
     match database.schema_view(name) {
         Some(view) => Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()),
         None => views.get(name).cloned().flatten(),
@@ -2323,10 +2452,10 @@ fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Ve
 }
 
 /// The columns of views by name, `None` for one whose are not known.
-type ViewColumns = std::collections::HashMap<String, Option<Vec<String>>>;
+pub(crate) type ViewColumns = std::collections::HashMap<String, Option<Vec<String>>>;
 
 /// Reads into `views` the columns of those of `names` that are views.
-async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Option<TxId>, views: &mut ViewColumns) {
+pub(crate) async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Option<TxId>, views: &mut ViewColumns) {
     let mut names: Vec<String> = names
         .into_iter()
         .filter(|n| !views.contains_key(n) && database.views.contains(n) && database.schema_view(n).is_none())
@@ -2347,8 +2476,18 @@ async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Opt
 }
 
 /// The query a function's call is put in as, its parameters by name.
-fn body_of(routine: &Routine) -> Result<String, Refusal> {
+pub(super) fn body_of(routine: &Routine) -> Result<String, Refusal> {
     Ok(match routine.language.as_str() {
+        "sql" if !super::run_form::is_one_query(&routine.body) => {
+            return Err((
+                "0A000",
+                format!(
+                    "function {}: a body that is more than one query is run where the call stands by itself: not where an \
+                     argument reads a column, nor in what a table keeps",
+                    routine.name
+                ),
+            ));
+        }
         "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
         _ => match plpgsql_return_expression(&routine.body)
             .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
@@ -2405,14 +2544,16 @@ fn call_text_of(
         Some(body) => body,
         None => body_of(routine)?,
     };
-    if body.contains(';') {
-        return Err(("0A000", format!("function {}: a body of several statements is not supported yet", routine.name)));
-    }
     let body = substitute(&body, routine, args)?;
+    let maybe_null = null_test(routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
         let body = from.value.as_ref().and_then(|name| value_named(&body, name, from.own.as_deref())).unwrap_or(body);
         let body = from.row.as_ref().and_then(|names| super::body_names::in_place(&body, names)).unwrap_or(body);
+        let body = match &maybe_null {
+            Some(is_null) => format!("SELECT * FROM ({body}) AS __strict WHERE NOT ({is_null})"),
+            None => body,
+        };
         let body = match &from.one {
             Some((columns, padded)) => super::row_calls::first_row(&body, columns, from.value.is_some(), *padded).unwrap_or(body),
             None => body,
@@ -2453,7 +2594,29 @@ fn call_text_of(
     if routine.return_type == "void" {
         return Ok(format!("(({value}) IS NULL AND NULL)"));
     }
-    cast_as(routine, &value, &routine.return_type)
+    let value = cast_as(routine, &value, &routine.return_type)?;
+    Ok(match maybe_null {
+        Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
+        None => value,
+    })
+}
+
+/// Whether an argument of a strict function's call is NULL, as a condition:
+/// the body is not asked then. `None` where none can be. (An argument that
+/// answers otherwise the second time, `nextval('s')`, is taken for a value.)
+fn null_test(routine: &Routine, args: &[String]) -> Result<Option<String>, Refusal> {
+    if !routine.strict {
+        return Ok(None);
+    }
+    let mut tests = Vec::new();
+    for (arg, ty) in args.iter().zip(&routine.arg_types) {
+        let is_a_value = arg.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || arg.starts_with('\'') && crate::core::sql_scan::string_literal_end(arg.as_bytes(), 0, false) == arg.len();
+        if !is_a_value && !crate::core::rql::generated::is_volatile(arg) {
+            tests.push(format!("({}) IS NULL", cast_as(routine, arg, ty)?));
+        }
+    }
+    Ok((!tests.is_empty()).then(|| tests.join(" OR ")))
 }
 
 /// `body`, the query of a call in a `FROM` list, with its columns under the
@@ -2740,7 +2903,7 @@ pub(crate) fn by_position(routine: &Routine) -> Option<Routine> {
     if routine.kind != RoutineKind::Function || routine.language == crate::core::js::LANGUAGE {
         return None;
     }
-    let body = body_of(routine).ok().filter(|body| !body.contains(';'))?;
+    let body = body_of(routine).ok()?;
     let positions: Vec<String> = (1..=routine.arg_types.len()).map(|n| format!("${n}")).collect();
     Some(Routine {
         body: substitute(&body, routine, &positions).ok()?,
@@ -2820,6 +2983,13 @@ async fn inline_calls_of(
                     if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
                         routine.body = body;
                     }
+                    // (An SQL body has this from `load_to_call`.)
+                    if routine.temporaries_last()
+                        && let Some(mut query) = by_position(routine)
+                    {
+                        query.body = crate::pgwire::permanent_first(database, &query.body).unwrap_or(query.body);
+                        *routine = query;
+                    }
                 }
                 if let Some(bodies) = bodies {
                     let rows = match &acl {
@@ -2878,6 +3048,13 @@ async fn inline_calls_of(
                 }
                 _ => routine,
             };
+            if !only_read && let Some(refusal) = routine.settings_refusal() {
+                return Err(refusal);
+            }
+            // (What is run and not put in is asked for its rights when it is.)
+            if only_read && routine.language == "sql" && body_of(routine).is_err() {
+                continue;
+            }
             if routine.language != crate::core::js::LANGUAGE
                 && let Ok(body) = body_of(routine)
             {

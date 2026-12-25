@@ -2290,6 +2290,10 @@ async fn build(
                         }
                         _ => None,
                     };
+                    let default = match temporaries.iter().find(|(_, real)| real == name) {
+                        Some((shown, real)) => default.map(|d: String| crate::core::rql::own_temporaries::as_written(&d, shown, real)),
+                        None => default,
+                    };
                     let sequence = identity
                         .and_then(|_| implicit.iter().find(|(_, t, c)| t == name && c.eq_ignore_ascii_case(&field.name)))
                         .and_then(|(s, _, _)| sequences.iter().find(|r| r.name == *s));

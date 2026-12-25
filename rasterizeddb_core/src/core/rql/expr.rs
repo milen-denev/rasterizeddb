@@ -950,6 +950,8 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "UINT" | "UINT32" | "UINT4" => DbType::U32,
             "UBIGINT" | "UINT64" | "UINT8" => DbType::U64,
             "TEXT" | "VARCHAR" | "CHARACTER VARYING" => DbType::STRING,
+            // The name of an open cursor.
+            "REFCURSOR" => DbType::STRING,
             // `character(n)`: text, held to its length by the cast's
             // modifier (`Expr::TypmodCast`).
             "CHAR" | "CHARACTER" | "BPCHAR" | "NCHAR" => DbType::STRING,

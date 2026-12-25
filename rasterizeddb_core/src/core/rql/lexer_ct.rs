@@ -307,8 +307,12 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             // than discarded.
             if is_table_constraint(col_def) {
                 // A table-level `CHECK (…)`, which may name several columns.
-                let (_, table_check) = crate::core::rql::check::split_clause(col_def);
+                let (beside, table_check) = crate::core::rql::check::split_clause(col_def);
                 if let Some(expression) = table_check {
+                    if let Err(reason) = crate::core::rql::check::not_deferrable(&beside) {
+                        rejection.replace(reason);
+                        return None;
+                    }
                     named_checks.push(constraint_name(col_def).is_some());
                     check_columns.push(None);
                     checks.push(crate::core::rql::check::CheckConstraint {
@@ -507,15 +511,31 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 && !constraints.primary_key
                 && crate::core::rql::unique_key::nulls_clause(&tokens[1 + tokens_used..].join(" "))
                     == Some(crate::core::rql::unique_key::NullsAre::Equal);
-            if nulls_equal {
+            // Nor has the flag a place for `DEFERRABLE`.
+            let deferral = match crate::core::rql::unique_key::inline_deferral(&tokens[1 + tokens_used..]) {
+                Ok(deferral) => deferral,
+                Err(reason) => {
+                    rejection.replace(reason);
+                    return None;
+                }
+            };
+            let of_the_table = nulls_equal || deferral.deferrable();
+            if of_the_table {
+                let primary = constraints.primary_key;
+                let word = if primary { "PRIMARY" } else { "UNIQUE" };
                 let written = tokens[1 + tokens_used..]
                     .windows(3)
-                    .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case("UNIQUE"))
+                    .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case(word))
                     .map(|w| crate::core::rql::unique_key::stored_name(&crate::core::sql_scan::bare_name(w[1])));
                 unique_keys.push(crate::core::rql::unique_key::UniqueKey {
-                    nulls_equal: true,
+                    nulls_equal,
+                    deferral,
+                    primary,
                     ..crate::core::rql::unique_key::UniqueKey::new(
-                        written.unwrap_or_else(|| crate::core::rql::unique_key::implicit_key_name(&table_name, &name)),
+                        written.unwrap_or_else(|| match primary {
+                            true => crate::core::rql::unique_key::pkey_name(&table_name),
+                            false => crate::core::rql::unique_key::implicit_key_name(&table_name, &name),
+                        }),
                         vec![name.clone()],
                     )
                 });
@@ -750,7 +770,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             if constraints.nullable {
                 nullable_columns.push(name.clone());
             }
-            if constraints.unique && !nulls_equal {
+            if constraints.unique && !of_the_table {
                 unique_columns.push(name.clone());
             }
             if constraints.primary_key && primary_key.is_none() {

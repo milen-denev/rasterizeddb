@@ -1069,6 +1069,9 @@ async fn apply_one(
         };
         let tx = database.transactions.begin();
         replication.enter_apply(tx, record.origin);
+        if keys_wait {
+            crate::core::rql::deferred_constraints::begin_applied(database, tx);
+        }
         // The apply's lock owner: a named internal owner, its transaction's
         // root, never `FROZEN_TX` (docs/persistent-indexes.md §7 Owner;
         // finding L2). Released after the last durability step, or on any
@@ -1226,6 +1229,13 @@ async fn apply_one(
             }
         }
 
+        if failure.is_none()
+            && let Err(e) = crate::core::rql::deferred_constraints::applied(database, tx).await
+        {
+            transient = lost_a_lock(&e);
+            by_keys = !transient;
+            failure = Some(e);
+        }
         if failure.is_none()
             && let Err(e) = keys_left(database, &mut keys, of_statement, tx).await
         {
@@ -2010,6 +2020,24 @@ mod tests {
             1,
             "a resend must not double-insert"
         );
+    }
+
+    /// The rows of a transaction may share a DEFERRABLE key's value until its
+    /// end, where one they still share is a conflict.
+    #[tokio::test]
+    async fn a_deferrable_key_is_checked_at_the_end_of_the_record() {
+        let database = database().await;
+        let create = "CREATE TABLE repl_t (id INTEGER, name VARCHAR, CONSTRAINT k UNIQUE (id) DEFERRABLE INITIALLY DEFERRED)";
+        let response = crate::core::rql::executor::execute(recognize_query_purpose(create).unwrap(), database.clone()).await;
+        assert_ne!(response.first(), Some(&3), "{}", String::from_utf8_lossy(&response));
+        let replication = database.replication.clone();
+        let (ada, bob) = ("INSERT INTO repl_t (id, name) VALUES (1, 'ada')", "INSERT INTO repl_t (id, name) VALUES (1, 'bob')");
+        let swapped = vec![ada, bob, "DELETE FROM repl_t WHERE name = 'ada'"];
+        let outcome = apply_record(&database, &replication, record(2, 1, swapped), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied);
+        assert_eq!(row_count(&database).await, 1);
+        let _ = apply_record(&database, &replication, record(2, 2, vec![ada]), NO_SENDER).await;
+        assert_eq!(row_count(&database).await, 1, "two rows have one value of the key");
     }
 
     /// A key/value record carrying `commands`, as `kv_flush` would make one.

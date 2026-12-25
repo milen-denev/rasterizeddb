@@ -1050,6 +1050,8 @@ impl Model {
             }
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
+            // (A serial column's reads the sequence named after the table.)
+            columns.iter_mut().filter_map(|c| c.default.as_mut()).for_each(written);
             for index in &mut indexes {
                 written(&mut index.name);
                 written(&mut index.definition);
@@ -1868,6 +1870,7 @@ fn table_indexes(
             .iter()
             .any(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index_name));
         if unique && predicate.is_none() && !made_as_index {
+            let deferral = crate::core::rql::unique_key::deferral_of(schema, &index_name);
             constraints.push(Constraint {
                 oid: constraint_oid(name, &index_name),
                 name: index_name.clone(),
@@ -1881,17 +1884,18 @@ fn table_indexes(
                 match_type: " ",
                 foreign_columns: Vec::new(),
                 definition: format!(
-                    "{} ({})",
+                    "{} ({}){}",
                     match (primary, nulls_equal) {
                         (true, _) => "PRIMARY KEY",
                         (_, true) => "UNIQUE NULLS NOT DISTINCT",
                         _ => "UNIQUE",
                     },
-                    column_list
+                    column_list,
+                    deferral.sql()
                 ),
                 expression: None,
                 delete_columns: Vec::new(),
-                deferral: Default::default(),
+                deferral,
                 operators: Vec::new(),
             });
         }
@@ -3892,7 +3896,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                     V::N,
                     V::N,
-                    V::N,
+                    array_or_null(p.settings.clone()),
                     array_or_null(p.acl.clone()),
                 ]);
             }
@@ -4529,7 +4533,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::I(i.keys.len() as i64),
                         V::B(i.nulls_equal),
                         V::B(rel.constraints.iter().any(|c| c.contype == "x" && c.index == i.oid)),
-                        V::B(true),
+                        V::B(!rel.constraints.iter().any(|c| c.index == i.oid && c.contype != "f" && c.deferral.deferrable())),
                         V::B(false),
                         V::B(false),
                         V::B(false),
@@ -4925,6 +4929,7 @@ mod tests {
                 strict: true,
                 definer: false,
                 volatility: 'i',
+                settings: vec!["search_path=public, pg_temp".to_string()],
             }],
             triggers: vec![triggers::TriggerDef {
                 name: "orders_touch".to_string(),
@@ -4986,7 +4991,7 @@ mod tests {
         assert_eq!(
             routine.definition(),
             "CREATE OR REPLACE FUNCTION public.add_vat(x numeric)\n RETURNS TABLE(total numeric)\n LANGUAGE sql\n \
-             IMMUTABLE STRICT\nAS $function$SELECT x * 1.2$function$\n"
+             IMMUTABLE STRICT\n SET search_path TO 'public', 'pg_temp'\nAS $function$SELECT x * 1.2$function$\n"
         );
         routine.body = "SELECT '$function$'".to_string();
         assert!(routine.definition().ends_with("AS $functionx$SELECT '$function$'$functionx$\n"));

@@ -1622,13 +1622,7 @@ pub(crate) fn temporary_counters(database: &Database, table: &str) -> Vec<(Strin
 
 /// The table and the column whose [`temporary_counters`] `name` is among.
 pub(crate) fn temporary_counter(database: &Database, name: &str) -> Option<(String, String)> {
-    if !name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
-        return None;
-    }
-    database.relation_names().into_iter().find_map(|table| {
-        let (_, column) = temporary_counters(database, &table).into_iter().find(|(counter, _)| counter == name)?;
-        Some((table, column))
-    })
+    of_a_temporary(database, name)
 }
 
 /// The table whose column the implicit sequence `name` of `all`
@@ -1677,6 +1671,10 @@ pub fn allowed(
     all: &[(String, String, String)],
 ) -> bool {
     use crate::core::rql::privileges;
+    // Its session's own, which no other has a name for.
+    if of_a_temporary(database, name).is_some() {
+        return true;
+    }
     let (needs, of_table): (&[&str], &[&str]) = match what {
         "nextval" => (&["USAGE", "UPDATE"], &["INSERT", "UPDATE"]),
         "currval" => (&["USAGE", "SELECT"], &["SELECT"]),
@@ -1756,7 +1754,8 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
         if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare {
             let is_sequence = explicit.is_some()
                 || implicit
-                    && implicit_names.get_or_insert_with(|| implicit_sequences(database)).iter().any(|(s, _, _)| *s == r.name);
+                    && (implicit_names.get_or_insert_with(|| implicit_sequences(database)).iter().any(|(s, _, _)| *s == r.name)
+                        || of_a_temporary(database, &r.name).is_some());
             if is_sequence {
                 return Err(("42809", format!("cannot change sequence \"{}\"", r.name)));
             }
@@ -1772,12 +1771,11 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
             )
         } else {
             let names = implicit_names.get_or_insert_with(|| implicit_sequences(database));
-            if let Some((table, column)) = temporary_counter(database, &r.name) {
-                names.push((r.name.clone(), table, column));
-            }
-            let Some((_, table, column)) = names.iter().find(|(s, _, _)| *s == r.name) else {
+            let listed = names.iter().find(|(s, _, _)| *s == r.name).map(|(_, table, column)| (table.clone(), column.clone()));
+            let Some((table, column)) = listed.or_else(|| of_a_temporary(database, &r.name)) else {
                 continue;
             };
+            let (table, column) = (&table, &column);
             // `log_cnt` as PostgreSQL's would stand after `last` values from
             // 1 with no checkpoint between (see `ExplicitSequence::log_cnt`).
             match sequence::current(database.id, &r.name) {
@@ -1871,6 +1869,29 @@ fn literal_name(argument: &str) -> Option<String> {
 /// the statement tells.
 pub fn computes_a_name(sql: &str) -> bool {
     call_arguments(sql).into_iter().any(|(_, argument)| literal_name(&sql[argument]).is_none())
+}
+
+/// What the session writes for `real`, the sequence of a column of one of
+/// its temporary tables (`pgwire::temp_sequences`); `None` for any other.
+pub(crate) fn name_of_temporary(real: &str) -> Option<&str> {
+    // The prefix, the session in sixteen digits, `_`.
+    let rest = real.strip_prefix(crate::core::rql::cte::SESSION_TABLE_PREFIX)?;
+    (rest.as_bytes().get(16) == Some(&b'_')).then(|| rest.get(17..)).flatten()
+}
+
+/// The table and the column of the temporary table's sequence `name`. None
+/// of the catalogues' lists ([`implicit_sequences`]) has it.
+pub(crate) fn of_a_temporary(database: &Database, name: &str) -> Option<(String, String)> {
+    name_of_temporary(name)?;
+    let session = &name[..crate::core::rql::cte::SESSION_TABLE_PREFIX.len() + 17];
+    database.relation_names().into_iter().filter(|table| table.starts_with(session)).find_map(|table| {
+        let view = database.schema_view(&table)?;
+        let reads = |d: &&crate::core::rql::column_default::ColumnDefault| {
+            !d.is_deleted && sequence::parse_nextval(&d.expression).is_some_and(|read| read.eq_ignore_ascii_case(name))
+        };
+        let column = view.schema().defaults.iter().find(reads).map(|d| d.column.clone());
+        column.map(|column| (table, column))
+    })
 }
 
 /// Each `nextval`/`currval`/`setval` call a statement makes: the function,

@@ -1362,6 +1362,18 @@ fn compared_with_a_function(sql: &str, start: usize, end: usize) -> bool {
     compared_with(sql, start, end, &|word, _| holds_a_function(word))
 }
 
+/// Whether what stands at `start` is the argument of a function that takes a
+/// routine's oid: `pg_get_functiondef('f'::regproc)`.
+fn given_to_a_catalogue_function(sql: &str, start: usize) -> bool {
+    let Some(before) = sql[..start].trim_end().strip_suffix('(').map(str::trim_end) else { return false };
+    let word = before.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let name = before[before.len() - word..].to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "pg_get_functiondef" | "pg_get_function_result" | "pg_get_function_arguments" | "pg_get_function_identity_arguments"
+    )
+}
+
 /// Whether the `regproc` at `start..end` is compared with a number or a
 /// column, which is an oid: any but those of [`HOLD_A_FUNCTION`]. (A `regproc`
 /// made by a cast or a call is its name on both sides, and so is a column that
@@ -1848,7 +1860,10 @@ fn rewrite_literals(
             let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| {
                 ["oid", "int8", "bigint", "int4", "integer", "int"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
             });
-            let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end) || compared_with_a_column(sql, span_start, end);
+            let wants_oid = cast_on
+                || compared_with_an_oid(sql, span_start, end)
+                || compared_with_a_column(sql, span_start, end)
+                || given_to_a_catalogue_function(sql, span_start);
             // No function, which is oid 0 and prints as `-`.
             let none = matches!(text.trim(), "-" | "0");
             let number = text.trim().parse::<i64>().ok().filter(|n| !none && *n >= 0);
@@ -2604,6 +2619,8 @@ mod tests {
 
     #[test]
     fn to_regproc_is_the_name_or_null() {
+        let oid = f("SELECT pg_get_functiondef('now'::regproc)").unwrap();
+        assert!(oid.trim_end_matches(')').ends_with(|c: char| c.is_ascii_digit()), "{oid}");
         let f = |sql: &str| rewrite_with_functions(sql, &|_| false, &|_| false, &|n| n == "my_fn").unwrap();
         assert_eq!(
             f("SELECT to_regproc('pg_catalog.aurora_version') IS NOT NULL").as_deref(),

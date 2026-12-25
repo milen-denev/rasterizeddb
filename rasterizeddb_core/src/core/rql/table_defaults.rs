@@ -491,6 +491,9 @@ async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Re
 pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
     use super::{functions, views};
     let tx = in_block(tx);
+    // A function reads the caller's temporary relations before the permanent
+    // ones, wherever it is called.
+    let query = crate::pgwire::in_a_default(database, &query).map_or(query, |(named, _)| named);
     let Some(expanded) = views::expand(database, &query, tx, views::ExpandOptions::default()).await.map_err(said)? else {
         return Ok(query);
     };
@@ -574,6 +577,15 @@ fn unheld(default: &ColumnDefault) -> String {
     )
 }
 
+/// The same where one of the session's temporary relations is in the way.
+fn over_a_temporary(default: &ColumnDefault) -> String {
+    format!(
+        "0A000: the DEFAULT of column \"{}\" calls a function that reads a temporary relation of this session, which is not \
+         supported here: write the column's value",
+        default.column
+    )
+}
+
 async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) -> Result<Option<String>, String> {
     use super::functions;
     use crate::pgwire::privilege_statements;
@@ -602,8 +614,14 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text, crate::core::rql::read_as::Temporaries::Unseen).await {
         return Err(said(refusal));
     }
+    // (What policies hold in the query of a temporary view is not told here.)
+    let temporary = crate::pgwire::in_a_default(database, &text).map(|(_, views)| views);
+    if temporary == Some(true) && !superuser {
+        return Err(over_a_temporary(default));
+    }
     match held_text(database, Who { role: role.clone(), superuser }, &text, tx).await? {
         Held::No => Ok(None),
+        Held::As(_) if temporary.is_some() => Err(over_a_temporary(default)),
         Held::As(text) => Ok(Some(text)),
         Held::Unknown => Err(unheld(default)),
     }

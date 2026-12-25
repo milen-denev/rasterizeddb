@@ -62,8 +62,9 @@ pub(crate) enum Ask {
 /// Which of the session's temporary views a body reads by their names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Temporaries {
-    /// None: what a policy or a column's default reads is the same for every
-    /// session.
+    /// None. What a policy reads is the same for every session: a role would
+    /// choose the rows it may see by a temporary relation of its own. (Those
+    /// in a column's default are named apart: `pgwire::in_a_default`.)
     Unseen,
     /// Each, as the statement that calls it does.
     Seen,
@@ -165,8 +166,14 @@ pub(crate) fn body<'a>(
         {
             return Err(refusal);
         }
+        // What it calls and the views it reads look where it does.
+        let permanent_first = routine.temporaries_last();
+        let temporaries = if permanent_first { Temporaries::Unseen } else { temporaries };
         let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, temporaries, within: &within, read: bodies.read };
-        let written = written_out(database, &text, tx, &inside).await?;
+        let mut written = written_out(database, &text, tx, &inside).await?;
+        if permanent_first {
+            written = crate::pgwire::permanent_first(database, &written).unwrap_or(written);
+        }
         let user = if definer { crate::pgwire::with_user(&written, &owner.who.role) } else { None };
         // With the calls in it put in as this role's: left in the body, they
         // would be put in as the role's around it.

@@ -2,7 +2,8 @@
 //! or a trigger, and `REINDEX`:
 //!
 //! * `ALTER FUNCTION | PROCEDURE | ROUTINE f(…) RENAME TO g | OWNER TO r |
-//!   SET SCHEMA public`
+//!   SET SCHEMA public`, and its attributes and settings: `STRICT`,
+//!   `IMMUTABLE`, `SECURITY DEFINER`, `SET name = value`, `RESET ALL`
 //! * `ALTER TRIGGER a ON t RENAME TO b`
 //! * `ALTER TABLE t ENABLE | DISABLE TRIGGER a | ALL | USER`, which was taken
 //!   and did nothing
@@ -17,6 +18,7 @@
 use super::*;
 use crate::core::rql::functions::{self, RoutineKind};
 use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement};
+use crate::core::rql::routine_settings;
 use crate::core::rql::triggers::{self, name_of, words};
 
 type Failure = (&'static str, String);
@@ -27,6 +29,123 @@ pub(super) enum Change {
     Owner(String),
     /// `SET SCHEMA public`: where it is already.
     Nothing,
+    Attributes(Vec<Attribute>),
+}
+
+/// One of the attributes an `ALTER FUNCTION` gives, several at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Attribute {
+    Strict(bool),
+    Volatility(char),
+    Definer(bool),
+    Setting(routine_settings::Change),
+    /// `COST`, `ROWS`, `PARALLEL`, `LEAKPROOF`: what PostgreSQL plans with,
+    /// taken as `CREATE FUNCTION` takes it.
+    Planning(&'static str),
+}
+
+/// The attributes in `text`, all there is after the routine's name.
+fn attributes(kind: Option<RoutineKind>, text: &str) -> Result<Vec<Attribute>, Failure> {
+    let mut out: Vec<Attribute> = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        if ["SET", "RESET"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w)) {
+            let (change, used) = routine_settings::clause(rest)?;
+            out.push(Attribute::Setting(change));
+            rest = rest[used..].trim_start();
+            continue;
+        }
+        let w: Vec<&str> = rest.split_whitespace().take(5).collect();
+        let is = |words: &[&str]| words.len() <= w.len() && words.iter().zip(&w).all(|(a, b)| a.eq_ignore_ascii_case(b));
+        let known: [(&[&str], Attribute); 15] = [
+            (&["CALLED", "ON", "NULL", "INPUT"], Attribute::Strict(false)),
+            (&["RETURNS", "NULL", "ON", "NULL", "INPUT"], Attribute::Strict(true)),
+            (&["STRICT"], Attribute::Strict(true)),
+            (&["IMMUTABLE"], Attribute::Volatility('i')),
+            (&["STABLE"], Attribute::Volatility('s')),
+            (&["VOLATILE"], Attribute::Volatility('v')),
+            (&["EXTERNAL", "SECURITY", "DEFINER"], Attribute::Definer(true)),
+            (&["EXTERNAL", "SECURITY", "INVOKER"], Attribute::Definer(false)),
+            (&["SECURITY", "DEFINER"], Attribute::Definer(true)),
+            (&["SECURITY", "INVOKER"], Attribute::Definer(false)),
+            (&["NOT", "LEAKPROOF"], Attribute::Planning("LEAKPROOF")),
+            (&["LEAKPROOF"], Attribute::Planning("LEAKPROOF")),
+            (&["PARALLEL"], Attribute::Planning("PARALLEL")),
+            (&["COST"], Attribute::Planning("COST")),
+            (&["ROWS"], Attribute::Planning("ROWS")),
+        ];
+        let Some((words, attribute)) = known.into_iter().find(|(words, _)| is(words)) else {
+            // (`RESTRICT` may end the statement, and says nothing.)
+            if !out.is_empty() && is(&["RESTRICT"]) && w.len() == 1 {
+                break;
+            }
+            if is(&["SUPPORT"]) {
+                return Err(("0A000", "a planner support function is not supported".to_string()));
+            }
+            return Err(("42601", format!("syntax error at or near \"{}\"", w[0])));
+        };
+        let mut taken = words.len();
+        match (&attribute, w.get(taken)) {
+            (Attribute::Planning("PARALLEL"), Some(value)) => {
+                if !["SAFE", "RESTRICTED", "UNSAFE"].iter().any(|v| v.eq_ignore_ascii_case(value)) {
+                    return Err(("22023", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string()));
+                }
+                taken += 1;
+            }
+            (Attribute::Planning(what @ ("COST" | "ROWS")), Some(value)) => {
+                if value.parse::<f64>().is_err() {
+                    return Err(("42601", format!("syntax error at or near \"{value}\"")));
+                }
+                if value.parse::<f64>().is_ok_and(|n| n <= 0.0) {
+                    return Err(("22023", format!("{what} must be positive")));
+                }
+                taken += 1;
+            }
+            (Attribute::Planning("PARALLEL" | "COST" | "ROWS"), None) => return Err(("42601", "syntax error at end of input".to_string())),
+            _ => {}
+        }
+        if kind == Some(RoutineKind::Procedure) && !matches!(attribute, Attribute::Definer(_)) {
+            return Err(("42P13", "invalid attribute in procedure definition".to_string()));
+        }
+        let same = |a: &Attribute| match (a, &attribute) {
+            (Attribute::Planning(a), Attribute::Planning(b)) => a == b,
+            _ => std::mem::discriminant(a) == std::mem::discriminant(&attribute),
+        };
+        if out.iter().any(same) {
+            return Err(("42601", "conflicting or redundant options".to_string()));
+        }
+        out.push(attribute);
+        for _ in 0..taken {
+            rest = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim_start();
+        }
+    }
+    match out.is_empty() {
+        true => Err(("42601", "syntax error at end of input".to_string())),
+        false => Ok(out),
+    }
+}
+
+/// What follows the name of the routine, and its list of types, in `stmt`.
+fn after_the_name(stmt: &str) -> &str {
+    let bytes = stmt.as_bytes();
+    let blank = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut at = 0;
+    for _ in 0..3 {
+        at = blank(at);
+        while let Some(b) = bytes.get(at).filter(|b| !b.is_ascii_whitespace() && **b != b'(') {
+            at = if *b == b'"' { crate::core::sql_scan::quoted_end(bytes, at, b'"') } else { at + 1 };
+        }
+    }
+    at = blank(at);
+    if bytes.get(at) == Some(&b'(') {
+        at = crate::core::sql_scan::matching_close(stmt, at).map_or(stmt.len(), |close| close + 1);
+    }
+    stmt[at.min(stmt.len())..].trim_start()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -137,11 +256,13 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Statement, Failure>> {
             return Some(Err(("3F000", format!("schema \"{schema}\" does not exist"))));
         }
         Change::Nothing
+    } else if is(at, "DEPENDS") || is(at, "NO") && is(at + 1, "DEPENDS") {
+        return Some(Err(("0A000", "a routine cannot depend on an extension here".to_string())));
     } else {
-        return Some(Err((
-            "0A000",
-            format!("ALTER {} supports RENAME TO, OWNER TO and SET SCHEMA here: CREATE OR REPLACE it for the rest", w[1].to_ascii_uppercase()),
-        )));
+        match attributes(kind, after_the_name(stmt)) {
+            Ok(attributes) => Change::Attributes(attributes),
+            Err(e) => return Some(Err(e)),
+        }
     };
     Some(Ok(Statement::Routine { kind, name, arity, change }))
 }
@@ -243,13 +364,16 @@ where
     // none, outside a block too. The row removed under the old name and not
     // yet written under the new one would be a function lost.
     let own_block = state.transaction.is_none()
-        && matches!(&statement, Statement::RenameTrigger { .. } | Statement::SwitchTriggers { .. } | Statement::Routine { change: Change::Rename(_), .. });
+        && matches!(
+            &statement,
+            Statement::RenameTrigger { .. } | Statement::SwitchTriggers { .. } | Statement::Routine { change: Change::Rename(_) | Change::Attributes(_), .. }
+        );
     if own_block {
         open_implicit_block(database, state);
     }
     let done = match statement {
         Statement::Routine { kind, name, arity, change } => {
-            match alter_routine(database, state, kind, &name, arity, change).await {
+            match Box::pin(alter_routine(database, state, kind, &name, arity, change)).await {
                 // An owner is given as any object's is.
                 Ok(Some((relation, owner))) => {
                     let give = PrivilegeStatement::OwnerTo { relation, owner, tag: verb };
@@ -284,15 +408,58 @@ fn internal(e: String) -> Failure {
     (sqlstate_for(&e), e)
 }
 
+/// The code a setting was refused with, as this file carries one.
+fn code_of(code: &str, message: &str) -> &'static str {
+    ["42704", "0A000", "55P02", "22023", "42501", "42601", "25001"].into_iter().find(|c| *c == code).unwrap_or_else(|| sqlstate_for(message))
+}
+
 /// Whether the session's role may change what `key` names in the ACL.
 pub(super) fn owns(state: &SessionState, rows: &[AclRow], key: &str) -> bool {
     state.principal.may_administer() || !state.role_rights() || privileges::owns(rows, &state.principal.name, key)
 }
 
-/// Renames a routine, or answers its ACL key and the owner to give it.
+/// `routine` with `attributes`; whether it is to be `SECURITY DEFINER` when
+/// they say so.
+async fn with_attributes(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    mut routine: functions::Routine,
+    attributes: Vec<Attribute>,
+) -> Result<(functions::Routine, Option<bool>), Failure> {
+    let mut definer = None;
+    for attribute in attributes {
+        if routine.kind == RoutineKind::Procedure && !matches!(attribute, Attribute::Definer(_) | Attribute::Setting(_)) {
+            return Err(("42P13", "invalid attribute in procedure definition".to_string()));
+        }
+        match attribute {
+            Attribute::Strict(strict) => routine.strict = strict,
+            Attribute::Volatility(volatility) => routine.volatility = volatility,
+            Attribute::Definer(on) => definer = Some(on),
+            Attribute::Setting(change) => routine_settings::change(&mut routine.settings, change),
+            Attribute::Planning("ROWS") if !routine.returns_set => {
+                return Err(("22023", "ROWS is not applicable when function does not return a set".to_string()));
+            }
+            Attribute::Planning(_) => {}
+        }
+    }
+    let checked = function_settings::checked(database, state, &routine.settings).await.map_err(|e| internal(e.to_string()))?;
+    routine.settings = checked.map_err(|(code, message)| (code_of(&code, &message), message))?;
+    // A table's declaration has the call put in, and is not run under them.
+    if routine.kind == RoutineKind::Function && routine.runs_under_settings() {
+        let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+        let arity = routine.arg_types.len();
+        if let Some(user) = crate::core::rql::stored_calls::user_of(database, &routine.name, &|n| n == arity, &going) {
+            return Err(("0A000", format!("cannot give function {} settings of its own (SET): {user} calls it", routine.name)));
+        }
+    }
+    Ok((routine, definer))
+}
+
+/// Renames a routine or changes its attributes, or answers its ACL key and
+/// the owner to give it.
 async fn alter_routine(
     database: &Arc<Database>,
-    state: &SessionState,
+    state: &mut SessionState,
     kind: Option<RoutineKind>,
     name: &str,
     arity: Option<usize>,
@@ -319,6 +486,14 @@ async fn alter_routine(
         Change::Nothing => return Ok(None),
         Change::Owner(owner) => return Ok(Some((old, owner))),
         Change::Rename(to) => to,
+        Change::Attributes(attributes) => {
+            let (changed, definer) = with_attributes(database, state, routine, attributes).await?;
+            functions::store(database, &changed, true, tx).await.map_err(internal)?;
+            if let Some(definer) = definer {
+                super::routine_statements::mark_definer(database, state, &old, definer, tx).await.map_err(internal)?;
+            }
+            return Ok(None);
+        }
     };
     let there = functions::load(database, Some(&to), tx).await.map_err(internal)?;
     if there.iter().any(|r| r.arg_types.len() == routine.arg_types.len()) {
@@ -625,8 +800,38 @@ mod tests {
         ] {
             assert_eq!(parse(sql), want, "{sql}");
         }
-        for sql in ["ALTER SCHEMA public RENAME TO x", "ALTER FUNCTION f() COST 5", "REINDEX TABLE", "ALTER TRIGGER a RENAME TO b"] {
+        for sql in ["ALTER SCHEMA public RENAME TO x", "ALTER FUNCTION f() COST", "REINDEX TABLE", "ALTER TRIGGER a RENAME TO b"] {
             assert!(matches!(parse(sql), Some(Err(_))), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_routines_attributes_are_read() {
+        let set = |entry: &str| Attribute::Setting(routine_settings::Change::Set(entry.to_string()));
+        for (sql, want) in [
+            (
+                "ALTER FUNCTION f(int, text) SECURITY DEFINER SET search_path = public, pg_temp",
+                vec![Attribute::Definer(true), set("search_path=public, pg_temp")],
+            ),
+            (
+                "alter function \"a (b\" called on null input immutable cost 5",
+                vec![Attribute::Strict(false), Attribute::Volatility('i'), Attribute::Planning("COST")],
+            ),
+            ("ALTER PROCEDURE public.p() RESET ALL", vec![Attribute::Setting(routine_settings::Change::ResetAll)]),
+            ("ALTER ROUTINE f SET SCHEMA_x TO 'a' STRICT", vec![set("schema_x=a"), Attribute::Strict(true)]),
+        ] {
+            match parse(sql) {
+                Some(Ok(Statement::Routine { change: Change::Attributes(found), .. })) => assert_eq!(found, want, "{sql}"),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        for (sql, code) in [
+            ("ALTER FUNCTION f() STABLE VOLATILE", "42601"),
+            ("ALTER FUNCTION f() OWNER TO x COST 1", "42601"),
+            ("ALTER PROCEDURE f() STRICT", "42P13"),
+            ("ALTER FUNCTION f()", "42601"),
+        ] {
+            assert!(matches!(parse(sql), Some(Err((c, _))) if c == code), "{sql}");
         }
     }
 }

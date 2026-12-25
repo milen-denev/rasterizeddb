@@ -592,7 +592,7 @@ impl Kept {
                     self.description[at + 9],
                 ]);
                 // text, name, varchar, bpchar, unknown, json: the same bytes.
-                format_of(formats, i) == 1 && !matches!(oid, 25 | 19 | 1043 | 1042 | 705 | 114)
+                format_of(formats, i) == 1 && !matches!(oid, 25 | 19 | 1043 | 1042 | 705 | 114 | 1790)
             })
     }
 }
@@ -1038,6 +1038,8 @@ pub(super) fn portals_listed(state: &SessionState) -> Vec<Listed> {
 pub(super) struct Cursors {
     open: BTreeMap<String, Cursor>,
     made: u64,
+    /// How many a PL/pgSQL body opened without a name.
+    unnamed: u64,
 }
 
 /// A row of `pg_cursors`.
@@ -1063,6 +1065,29 @@ impl Cursors {
 
     pub(super) fn clear(&mut self) {
         self.open.clear();
+    }
+
+    /// Whether `name` is open.
+    pub(super) fn holds(&self, name: &str) -> bool {
+        self.open.contains_key(name)
+    }
+
+    /// PostgreSQL's name for the next cursor a body opens without one.
+    pub(super) fn unnamed(&mut self) -> String {
+        loop {
+            self.unnamed += 1;
+            let name = format!("<unnamed portal {}>", self.unnamed);
+            if !self.holds(&name) {
+                return name;
+            }
+        }
+    }
+
+    /// Puts `name` on its row `at`, counted from 1.
+    pub(super) fn stand_at(&mut self, name: &str, at: u64) {
+        if let Some(cursor) = self.open.get_mut(name) {
+            cursor.at = at;
+        }
     }
 
     /// Lets go of `name`, if there is one.

@@ -74,6 +74,7 @@ pub fn fingerprint(schema: &TableSchema) -> u128 {
                 put_str(&mut b, operator.text());
             }
         }
+        b.extend_from_slice(k.deferral.sql().as_bytes());
         match &k.predicate {
             Some(p) => {
                 b.push(1);

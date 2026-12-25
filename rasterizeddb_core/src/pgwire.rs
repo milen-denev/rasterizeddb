@@ -66,9 +66,11 @@ pub(crate) mod notify;
 pub mod broker_outbox;
 pub(crate) mod explain;
 mod table_oids;
+mod temp_sequences;
 mod temp_tables;
 mod temp_views;
-pub(crate) use temp_views::{in_a_body, of_a_caller};
+pub(crate) use temp_tables::permanent_first;
+pub(crate) use temp_views::{in_a_body, in_a_default, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
 pub(crate) mod one_shard;
@@ -76,6 +78,7 @@ pub(crate) mod one_shard;
 pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
+mod function_settings;
 mod setting_values;
 mod advisory;
 mod signal;
@@ -319,6 +322,8 @@ mod j3_query_tests;
 mod r15_tempview_tests;
 #[cfg(test)]
 mod schema_statement_tests;
+#[cfg(test)]
+mod j3_routine_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
@@ -6821,7 +6826,9 @@ async fn describe_in_session(
     let query = bound.as_deref().unwrap_or(query);
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
-    describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
+    let query = temp_rewritten.as_deref().unwrap_or(query);
+    let sequences_named = temp_sequences::rewrite(database, &state.temp_tables, query);
+    describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -16447,6 +16454,16 @@ where
                 None => text,
             };
             temp_rewritten.as_str()
+        }
+        None => stmt,
+    };
+    // And the sequences of their columns.
+    let temp_sequences_named;
+    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, &state.temp_tables, stmt) } {
+        Some(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            temp_sequences_named = text;
+            temp_sequences_named.as_str()
         }
         None => stmt,
     };

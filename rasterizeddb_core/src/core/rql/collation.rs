@@ -726,6 +726,11 @@ pub fn apply_to_create(
         if ct.checks.iter().any(|c| mentions(&c.expression, &name)) {
             return unsupported(&format!("a CHECK reading column \"{name}\""));
         }
+        // The key that would be put off is the companion's, the rows are found
+        // by the column.
+        if ct.unique_keys.iter().any(|k| k.deferral.deferrable() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&name))) {
+            return unsupported(&format!("a DEFERRABLE key over column \"{name}\""));
+        }
         let companion = add_companion(ct, &name, strength)?;
         // Uniqueness under the collation: on the key, under the constraint's
         // own name.

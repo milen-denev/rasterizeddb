@@ -2597,6 +2597,9 @@ pub(crate) async fn definer_refusal_of(
             };
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
+            // One whose `search_path` names `pg_temp` last reads the permanent.
+            let last = if routine.temporaries_last() { permanent_first(database, &body) } else { None };
+            let body = last.map_or(body, std::borrow::Cow::Owned);
             let spaced = crate::core::sql_scan::spaced_identifiers(&body);
             let body: &str = spaced.as_deref().unwrap_or(&body);
             let own = match temporaries {

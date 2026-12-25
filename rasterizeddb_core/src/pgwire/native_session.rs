@@ -1006,7 +1006,7 @@ impl NativeSession {
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() {
+            if super::temp_tables::rewrite(&temps, stmt).is_some() || super::temp_sequences::may_name(&temps, stmt) {
                 return true;
             }
         }
@@ -1389,7 +1389,11 @@ impl NativeSession {
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() {
+            if super::temp_tables::rewrite(&temps, stmt).is_some() || super::temp_sequences::may_name(&temps, stmt) {
+                return true;
+            }
+            // A default's function may read one that a write does not name.
+            if !temps.is_empty() && crate::core::rql::functions::has_functions(database) && !crate::core::sql_scan::starts_with_keyword(stmt, "SELECT") {
                 return true;
             }
         }
@@ -2266,10 +2270,22 @@ impl NativeSession {
                 }
             }
         }
+        let mut kept = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
         super::temp_views::sync(&self.database, state);
+        // One that another request made while this one ran is the
+        // connection's too; one that is on neither list any more is gone.
+        for table in kept.iter().filter(|t| !t.view && self.database.has_table(&t.real)) {
+            if !state.temp_tables.iter().chain(&state.temp_dropped).any(|t| t.real == table.real) {
+                state.temp_tables.push(table.clone());
+            }
+        }
         // (With those its block has dropped, which the next statement sets
         // aside again.)
-        *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.iter().chain(&state.temp_dropped).cloned().collect();
+        *kept = state.temp_tables.iter().chain(&state.temp_dropped).cloned().collect();
+        if state.transaction.is_none() {
+            // (Dropped by another request meanwhile.)
+            kept.retain(|t| t.view || self.database.has_table(&t.real));
+        }
     }
 }
 
@@ -2709,7 +2725,7 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
             let text = String::from_utf8_lossy(value);
             let parsed = match oid {
                 // text, varchar, name, char, bpchar, unknown, json
-                25 | 1043 | 19 | 18 | 1042 | 705 | 114 => Some(cell(DbType::STRING, value)),
+                25 | 1043 | 19 | 18 | 1042 | 705 | 114 | 1790 => Some(cell(DbType::STRING, value)),
                 16 => match text.as_ref() {
                     "t" | "true" => Some(cell(DbType::BOOL, &[1])),
                     "f" | "false" => Some(cell(DbType::BOOL, &[0])),
@@ -2894,6 +2910,35 @@ mod tests {
         assert!(failed(&Box::pin(native.run_alone(compact)).await));
         assert!(!failed(&Box::pin(native.run_alone("DISCARD ALL")).await));
         assert!(!failed(&Box::pin(native.run_alone(compact)).await));
+    }
+
+    /// Two requests of a shared connection run at once: each one's temporary
+    /// tables and views are the connection's after both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_at_once_keep_each_others_temporary_tables() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, true);
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let (mut first, mut second) = (native.new_state(), native.new_state());
+        for (state, sql) in [
+            (&mut first, "CREATE TEMP TABLE one (id INT)"),
+            (&mut second, "CREATE TEMP TABLE two (id INT)"),
+            (&mut second, "CREATE TEMP VIEW three AS SELECT 3 AS id"),
+        ] {
+            assert!(!failed(&Box::pin(native.run_whole(state, sql, true)).await), "{sql}");
+        }
+        native.keep_temp_tables(&mut second);
+        native.keep_temp_tables(&mut first);
+        for name in ["one", "two", "three"] {
+            let answer = Box::pin(native.run_alone(&format!("SELECT * FROM {name}"))).await;
+            assert!(!failed(&answer), "{name}: {}", String::from_utf8_lossy(&answer));
+        }
+        // Dropped by one while the other runs, it is not brought back.
+        let mut running = native.new_state();
+        assert!(!failed(&Box::pin(native.run_alone("DROP TABLE two")).await));
+        native.keep_temp_tables(&mut running);
+        let left: Vec<String> = native.temp_tables.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+        assert!(left.iter().any(|n| n == "one") && !left.iter().any(|n| n == "two"), "{left:?}");
     }
 
     /// A native session's statement is stopped at its tenant's limit, with

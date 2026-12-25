@@ -201,6 +201,31 @@ pub(super) fn names_dropped(temps: &[TempTable], stmt: &str, dropped: &[String])
     gone.iter().find(|t| t.real.eq_ignore_ascii_case(&named)).map(|t| t.name.clone())
 }
 
+/// Whether `temp` stands before a permanent relation of its name.
+pub(super) fn hides_a_permanent(database: &Database, temp: &TempTable) -> bool {
+    temp.on_commit != OnCommit::Transition && is_permanent(database, &temp.name)
+}
+
+fn is_permanent(database: &Database, name: &str) -> bool {
+    database.schema_view(name).is_some() || database.views.contains(name)
+}
+
+/// `text`, a query of a function whose `search_path` names `pg_temp` after
+/// `public`, with each permanent relation it names by its schema: no temporary
+/// one of the caller's is read for it then. `None` where it names none so.
+pub(crate) fn permanent_first(database: &Database, text: &str) -> Option<String> {
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    let items = with_items(text, &toks, &spans);
+    let edits: Vec<(std::ops::Range<usize>, String)> = lock_set::relation_references(text)
+        .into_iter()
+        .filter(|r| lock_set::tokens_spanned(&text[r.span.clone()]).0.len() == 1)
+        .filter(|r| !items.iter().any(|(name, within)| *name == r.name && within.contains(&r.span.start)))
+        .filter(|r| is_permanent(database, &r.name))
+        .map(|r| (r.span.start..r.span.start, "public.".to_string()))
+        .collect();
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(text, edits))
+}
+
 /// Forgets the temporary tables whose real table is gone (a rolled-back
 /// create, a committed drop).
 fn prune(database: &Database, state: &mut SessionState) {
@@ -212,7 +237,8 @@ fn prune(database: &Database, state: &mut SessionState) {
 /// that casts to `regclass` is told there are none, so another session's is
 /// not taken for a table of its own.
 pub(super) fn listed_to(state: &SessionState, stmt: &str) -> Option<crate::core::rql::own_temporaries::Own> {
-    if state.temp_tables.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
+    // (Hidden from the body that runs, they are told to be none.)
+    if state.temp_tables.is_empty() && state.temp_hidden.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
         return None;
     }
     let own = state.temp_tables.iter().filter(|t| t.on_commit != OnCommit::Transition);

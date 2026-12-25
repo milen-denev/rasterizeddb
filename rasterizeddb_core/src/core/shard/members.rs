@@ -144,6 +144,16 @@ pub fn may_exclude(table: &str) -> Result<(), String> {
     all_know().map_err(|why| format!("0A000: an EXCLUDE constraint on \"{table}\" is not supported yet: {why}"))
 }
 
+/// Whether `table` may have a DEFERRABLE key: the other members find a row by
+/// its key as they apply an entry, and two rows may have one for a while.
+/// Asked where the statement is given.
+pub fn may_defer_keys(table: &str) -> Result<(), String> {
+    if !is_leading() {
+        return Ok(());
+    }
+    Err(format!("0A000: a DEFERRABLE key is not supported in a Raft group (\"{table}\")"))
+}
+
 /// Whether a generated column of `table` may be given another expression:
 /// 1.2.9 does nothing about it and says it did. Asked where the statement is
 /// given.

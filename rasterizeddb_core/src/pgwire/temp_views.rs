@@ -99,8 +99,8 @@ pub(super) fn before_permanent(database: &Database, temps: &[TempTable], sql: &s
     }
     let hiding: Vec<TempTable> = temps
         .iter()
-        .filter(|t| !t.view && t.on_commit != OnCommit::Transition && contains_ignore_ascii_case(sql, t.name.as_bytes()))
-        .filter(|t| database.schema_view(&t.name).is_some() || database.views.contains(&t.name))
+        .filter(|t| !t.view && contains_ignore_ascii_case(sql, t.name.as_bytes()))
+        .filter(|t| temp_tables::hides_a_permanent(database, t))
         .cloned()
         .collect();
     temp_tables::rewrite(&hiding, sql)
@@ -123,12 +123,28 @@ pub(crate) fn in_a_body(database: &Database, body: &str) -> Option<String> {
     named(&views, body)
 }
 
+/// `text`, the query of a column's default or a `CHECK` with the bodies of the
+/// functions it calls in it, with the session's temporary relations by their
+/// real names, and whether a view is among them; `None` when it names none.
+pub(crate) fn in_a_default(database: &Database, text: &str) -> Option<(String, bool)> {
+    let own = crate::core::rql::own_temporaries::all().filter(|own| !own.is_empty())?;
+    let held = &database.views.temporary;
+    let temps: Vec<TempTable> = own
+        .iter()
+        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: held.holds(real) })
+        .collect();
+    let named = temp_tables::rewrite(&temps, text)?;
+    let views = temps.iter().any(|t| t.view && named.contains(&t.real));
+    Some((named, views))
+}
+
 /// The refusal of `text`, of a `SECURITY DEFINER` body that runs as `role`,
 /// for a temporary view it reads that neither that role nor a superuser made.
 ///
 /// PostgreSQL reads it, and runs the functions its query calls as the owner of
 /// the body: whoever may call the function chooses them. Its functions are
-/// told apart from that by `SET search_path`, which none has here.
+/// told apart from that by `SET search_path = public, pg_temp`, which reads
+/// the permanent relation first (`rql::routine_settings::temporaries_last`).
 pub(crate) async fn of_a_caller(
     database: &Arc<Database>,
     text: &str,
@@ -156,7 +172,8 @@ pub(crate) async fn of_a_caller(
                 "0A000",
                 format!(
                     "a SECURITY DEFINER function does not read the temporary view \"{name}\" of its caller: \
-                     drop the view, or name the relation with its schema in the function"
+                     drop the view, name the relation with its schema in the function, or give the function \
+                     SET search_path = public, pg_temp"
                 ),
             ));
         }

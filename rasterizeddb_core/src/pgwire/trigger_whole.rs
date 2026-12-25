@@ -180,7 +180,7 @@ tokio::task_local! {
 /// Runs `body`, a function's: what it runs are statements of their
 /// own, whatever statement fired or called it.
 pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
-    RUN_FOR.scope(None, body)
+    RUN_FOR.scope(None, crate::core::rql::deferred_constraints::apart(body))
 }
 
 /// Whether the `MERGE` that is running sets one of `columns` of `table`.

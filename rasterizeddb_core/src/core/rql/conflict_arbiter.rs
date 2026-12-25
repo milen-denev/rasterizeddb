@@ -45,6 +45,23 @@ pub(crate) fn full_key(schema: &TableSchema, named: &[String]) -> bool {
         || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted && single(&f.name))
 }
 
+/// Whether a key that an `ON CONFLICT` would ask is DEFERRABLE, which none
+/// may be: the one over the columns `target`, or called `constraint`, or
+/// with neither, any of the table.
+pub(crate) fn is_deferrable(schema: &TableSchema, target: &[String], constraint: Option<&str>) -> bool {
+    let asked = |k: &UniqueKey| match constraint {
+        Some(name) => k.name.eq_ignore_ascii_case(name.trim_matches('"')),
+        None => target.is_empty() || same_columns(&k.columns, target),
+    };
+    let deferrable = schema.unique_keys.iter().any(|k| !k.is_deleted && k.deferral.deferrable() && asked(k));
+    // (Another key over the columns is asked in its place.)
+    deferrable
+        && (target.is_empty()
+            || !schema.unique_keys.iter().any(|k| {
+                !k.is_deleted && k.is_whole() && !k.deferral.deferrable() && same_columns(&k.columns, target)
+            }))
+}
+
 /// The partial indexes over exactly the columns `named` that a clause with
 /// the predicate `predicate` names.
 pub(crate) fn partial_keys<'s>(

@@ -177,6 +177,14 @@ This release keeps the databases of different customers on one server further ap
 - A field of a row that a set operation or a recursive `WITH` gives, `(q.r).f1` over `SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')`, is read; it was refused with "function '' is not supported yet".
 - The `HAVING` of a join may read a case-insensitive column anywhere (`HAVING a.n = 'B'`, `HAVING count(a.n) > 1`, `HAVING bool_or(a.n = 'B')`); it was refused outside `min`, `max` and their like. `(array_agg(n))[1] = 'b'` over such a column compares under its collation, where it compared the bytes, and `SELECT DISTINCT ON (t COLLATE c) t COLLATE c` is answered.
 
+### Functions, sessions and `DEFERRABLE` keys
+
+- **`CREATE FUNCTION … SET name TO value`, `FROM CURRENT` and `ALTER FUNCTION … SET | RESET`**: a setting holds for the call. `SET search_path = public, pg_temp` keeps a `SECURITY DEFINER` function away from its caller's temporary relations. `pg_proc.proconfig` and `pg_dump` show the settings.
+- **PL/pgSQL has cursors** (`DECLARE c CURSOR (a int) FOR …`, `OPEN`, `FETCH`, `MOVE`, `CLOSE`, `FOR r IN c`, `refcursor` results), labels, `ALIAS FOR`, `#variable_conflict`, parameters written `f.a` and `WHEN query_canceled`. A `LANGUAGE sql` body may be several statements, and DDL.
+- **`DEFERRABLE` works for `UNIQUE` and `PRIMARY KEY`**, with `INITIALLY DEFERRED` and `SET CONSTRAINTS`: `UPDATE t SET id = id + 1` no longer meets its own rows. The word was ignored before. A key declared so by an earlier version stays checked row by row until it is declared again. `ON CONFLICT` and a foreign key cannot name such a key (`55000`), a `CHECK` cannot be `DEFERRABLE` (`0A000`), and a Raft group, hash-partitioned and column-only tables take none (`0A000`).
+- **The sequence of a temporary table's `SERIAL` column has its name**: `nextval('t_id_seq')` and `pg_get_serial_sequence` found none, or the permanent table's of the same name.
+- A function that a `DEFAULT` or a `CHECK` calls reads the session's temporary tables first, as in PostgreSQL. Requests sent at once over one `rastcp/2` connection keep each other's temporary tables.
+
 ### Functions a table calls
 
 - **A `DEFAULT`, a `CHECK`, a generated column and an expression index call their function as it is now.** They kept the body it had when the table was declared, so `CREATE OR REPLACE FUNCTION` changed nothing for them, and a table with a replaced JavaScript function took no writes after a restart. `pg_dump` and the catalogue show the call as you wrote it.

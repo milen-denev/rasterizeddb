@@ -26,7 +26,7 @@
 //! `RETURN`) cannot be raised by an expression, so such a path is not
 //! inlined either, unless the function returns `void`.
 
-use crate::core::rql::triggers::{PlStmt, parse_plpgsql};
+use crate::core::rql::triggers::{Conflict, PlStmt, parse_plpgsql};
 
 /// The longest expression a body is inlined as.
 const MAX_LEN: usize = 64 * 1024;
@@ -38,12 +38,17 @@ const MAX_STATEMENTS: usize = 500;
 /// is not of the shape this writes as one expression.
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
-    if asks_what_ran(body) {
+    // (`functions::with_variables_apart` writes the option where a name has to
+    // be told from a column's, which only running it does.)
+    if asks_what_ran(body) || (body.trim_start().starts_with('#') && block.conflict != Conflict::Variable) {
         return None;
     }
     let mut scope = Scope { values: Vec::new(), types: Vec::new(), fixed: Vec::new() };
     let mut written = 0usize;
     for (name, ty, init) in &block.declarations {
+        if name == crate::core::rql::plpgsql_statements::LABEL || crate::core::rql::plpgsql_cursors::is_bound(ty) {
+            return None;
+        }
         let (ty, constant, not_null) = crate::core::rql::plpgsql_statements::plain_type(ty);
         // An expression refuses no NULL.
         if not_null || is_row(name, ty, body) {

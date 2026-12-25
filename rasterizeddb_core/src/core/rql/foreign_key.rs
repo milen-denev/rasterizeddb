@@ -999,6 +999,9 @@ pub(crate) fn parse_deferral(rest: &str) -> Result<Deferral, String> {
     let mut initially_deferred: Option<bool> = None;
     let mut i = 0;
     while i < words.len() {
+        if deferrable.is_some() && words[i] == "DEFERRABLE" {
+            return Err("42601: multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed".to_string());
+        }
         match words[i].as_str() {
             "NOT" if words.get(i + 1).is_some_and(|w| w == "DEFERRABLE") => {
                 deferrable = Some(false);
@@ -1144,6 +1147,16 @@ pub fn referenced_key_refusal(fk: &ForeignKey, parent: &ReferencedSide<'_>) -> O
     };
     if !unique {
         return Some(not_unique());
+    }
+    let same = |k: &crate::core::rql::unique_key::UniqueKey| {
+        !k.is_deleted
+            && k.is_whole()
+            && k.columns.len() == fk.parent_columns.len()
+            && k.columns.iter().all(|c| fk.has_parent_column(c))
+    };
+    let mut over = parent.unique_keys.iter().filter(|k| same(k)).peekable();
+    if over.peek().is_some() && over.all(|k| k.deferral.deferrable()) && !flags.iter().any(|flagged| *flagged) {
+        return Some(format!("55000: cannot use a deferrable unique constraint for referenced table \"{}\"", parent.table));
     }
     if fk.columns.len() != fk.parent_columns.len() {
         return Some("number of referencing and referenced columns for foreign key disagree".to_string());
