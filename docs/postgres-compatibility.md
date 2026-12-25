@@ -1337,7 +1337,9 @@ Four properties are deliberate:
   derived from the stored secret rather than a random one — a random salt would
   differ between attempts and reveal that the account is missing.
 - **A role with no password has none, not an empty one.** Whatever is sent for it
-  is refused as a wrong password; it logs in by `trust`, `peer` or `cert` alone.
+  is refused as a wrong password; it logs in by `trust`, `peer` or `cert` alone. A
+  password set to the empty string (`PASSWORD ''`) is one all the same, and the
+  role logs in with it; PostgreSQL clears the password instead.
 - **Channel binding is refused rather than ignored.** Accepting `p=` and not
   binding would defeat the protection the client asked for.
 - **The verifier format follows the configured method**, as `password_encryption`
