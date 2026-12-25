@@ -2593,12 +2593,12 @@ mod tests {
     #[test]
     fn forced_nulls_are_read() {
         let old = p("COPY t FROM STDIN CSV NULL 'N' FORCE NOT NULL a, b FORCE NULL c HEADER");
-        assert_eq!((old.force_not_null.join(","), old.force_null.join(","), old.header), ("a,b".into(), "c".into(), true));
+        assert_eq!((old.force_not_null.join(","), old.force_null.join(","), old.header), ("a,b".to_string(), "c".to_string(), true));
         let quoted = p("COPY t TO STDOUT CSV FORCE QUOTE a, b HEADER");
-        assert_eq!((quoted.force_quote.join(","), quoted.header), ("a,b".into(), true));
+        assert_eq!((quoted.force_quote.join(","), quoted.header), ("a,b".to_string(), true));
         assert!(p("COPY t TO STDOUT CSV FORCE QUOTE *").force_quote_all);
         let mut c = p("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (b), FORCE_NOT_NULL (a), NULL 'N')");
-        assert_eq!((c.force_not_null.join(","), c.force_null.join(",")), ("a".into(), "b".into()));
+        assert_eq!((c.force_not_null.join(","), c.force_null.join(",")), ("a".to_string(), "b".to_string()));
         // `a`, `b`, and one of neither.
         c.forced = vec![(false, true), (true, false), (false, false)];
         let (rows, _, _) = csv_rows(b"N,N,N\n\"N\",\"N\",\"N\"\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
