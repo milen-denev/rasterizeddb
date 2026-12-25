@@ -6479,6 +6479,10 @@ async fn describe_versioned(
     runs: crate::core::rights::Runs,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     use crate::core::rql::row_version;
+    // (Refused as it is run.)
+    if runs.names_anothers_temporary(query) {
+        return Ok(None);
+    }
     // (One that fails is the statement's to report.)
     let missing = row_version::unversioned(database, query);
     if missing.iter().any(|table| !unread.contains(table)) {

@@ -148,8 +148,8 @@ struct Noted {
 /// statement runs, and shared with each part of it handed to the executor.
 pub(crate) struct Rights {
     role: String,
-    /// What the real names of the session's temporary tables begin with.
-    temporaries: String,
+    /// What the session names its temporary tables by.
+    temp_session: u64,
     noted: parking_lot::Mutex<Noted>,
 }
 
@@ -159,7 +159,7 @@ impl Rights {
     pub(crate) fn of(role: &str, temp_session: u64) -> StdArc<Rights> {
         StdArc::new(Rights {
             role: role.to_string(),
-            temporaries: format!("{}tmp_{temp_session:016x}_", crate::core::rql::cte::TEMP_TABLE_PREFIX),
+            temp_session,
             noted: Default::default(),
         })
     }
@@ -168,8 +168,17 @@ impl Rights {
         self.role == role
     }
 
-    /// Relation `name` was allowed, for what `bits` say.
+    /// Whether `name` is the real name of another session's temporary table.
+    fn is_anothers_temporary(&self, name: &str) -> bool {
+        crate::core::rql::cte::temporary_session(name).is_some_and(|session| session != self.temp_session)
+    }
+
+    /// Relation `name` was allowed, for what `bits` say. Another session's
+    /// temporary table never is, whoever's text names it.
     pub(crate) fn note(&self, name: &str, bits: u8) {
+        if self.is_anothers_temporary(name) {
+            return;
+        }
         let mut noted = self.noted.lock();
         // Two relations never differ by case alone.
         match noted.relations.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
@@ -370,6 +379,14 @@ impl Runs {
             Runs::Asked(opens) => Runs::Asked(Opens { describing: Some(StdArc::default()), ..opens }),
             unasked => unasked,
         }
+    }
+
+    /// Whether `sql`, held to a role, names another session's temporary
+    /// table: not even its columns are the role's to be told.
+    pub(crate) fn names_anothers_temporary(&self, sql: &str) -> bool {
+        let Runs::Asked(opens) = self else { return false };
+        crate::core::sql_scan::contains_ignore_ascii_case(sql, b"__cte_tmp_")
+            && crate::core::rql::lock_set::named_words(sql).iter().any(|w| opens.rights.is_anothers_temporary(&w.name))
     }
 }
 
@@ -613,7 +630,9 @@ impl Opens {
                     break;
                 }
             }
-            if !met(bits) {
+            // (What a view or a function names is lent, but for another
+            // session's temporary table: no owner of theirs was asked.)
+            if !met(bits) && !rights.is_anothers_temporary(&key) {
                 wanted.push(key.clone());
                 bits |= self.lends(&acl, &wanted, need).await?;
             }
@@ -661,8 +680,8 @@ impl Opens {
         let role = self.rights.role.as_str();
         let mut bits = 0;
         // A session's temporary table is no other's.
-        if name.starts_with(cte::TEMP_TABLE_PREFIX) && !cte::is_statement_relation(name) {
-            if name.starts_with(&self.rights.temporaries) {
+        if let Some(session) = cte::temporary_session(name) {
+            if session == self.rights.temp_session {
                 return ALL | FREE;
             }
         } else if privileges::open_to_all(acl, name) {

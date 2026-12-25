@@ -1418,7 +1418,7 @@ impl NativeSession {
             let (unread, runs) = match self.resolve_admin().await {
                 true => (Vec::new(), crate::core::rights::Runs::Unasked(crate::core::rights::Step::Administrator)),
                 false => (
-                    unread_versions_of(&self.database, &self.user, tx, &own, query).await,
+                    unread_versions_of(&self.database, &self.user, tx, &own, self.temp_session, query).await,
                     Box::pin(described_as(&self.database, &self.user, tx, &own, self.temp_session, query)).await,
                 ),
             };

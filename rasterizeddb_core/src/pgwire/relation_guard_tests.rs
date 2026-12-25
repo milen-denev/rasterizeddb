@@ -863,3 +863,71 @@ async fn a_copy_asks_for_insert_before_it_answers() {
     let e = refused_soon(&db, &mut s, "COPY no_such FROM STDIN").await;
     assert!(e.contains("42P01"), "{e}");
 }
+
+/// A session's temporary table is no other session's by its stored name:
+/// not to read, by any text that names it, nor to be told its columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_table_is_its_sessions_alone() {
+    use super::engine_bug_tests::copy_in;
+    let db = db().await;
+    let mut maker = session(&db);
+    roles(&db, &mut maker, &["maker", "other"]).await;
+    ok(&db, &mut maker, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    act_as(&mut maker, Some("maker"));
+    ok(&db, &mut maker, "CREATE TEMP TABLE tmp_a (id INT, v TEXT)").await;
+    ok(&db, &mut maker, "INSERT INTO tmp_a VALUES (1, 'a')").await;
+    let stored = maker.state.temp_tables[0].real.clone();
+
+    let mut s = session(&db);
+    act_as(&mut s, Some("other"));
+    let versions = format!("SELECT xmin FROM \"{stored}\"");
+    let unversioned = crate::core::rql::row_version::unversioned(&db, &versions);
+    for sql in [
+        format!("SELECT * FROM \"{stored}\""),
+        format!("INSERT INTO \"{stored}\" VALUES (2, 'b')"),
+        versions.clone(),
+        format!("CREATE TABLE tmp_like (LIKE \"{stored}\")"),
+        format!("COPY \"{stored}\" FROM STDIN"),
+        format!("COPY \"{stored}\" (nope) FROM STDIN"),
+    ] {
+        let e = refused_soon(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    assert_eq!(crate::core::rql::row_version::unversioned(&db, &versions), unversioned, "nothing was done to the table");
+    for sql in [format!("SELECT * FROM \"{stored}\""), versions] {
+        let unread = privilege_statements::unread_versions(&db, &s.state, &sql).await;
+        let runs = privilege_statements::described_for(&db, &s.state, &sql).await;
+        assert!(describe_versioned(&db, &sql, &unread, None, runs).await.unwrap().is_none(), "{sql}");
+    }
+    // Refused as it is made, or as it is used.
+    ok(&db, &mut s, "CREATE TABLE tmp_p (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO tmp_p VALUES (1)").await;
+    ok(&db, &mut s, "ALTER TABLE tmp_p ENABLE ROW LEVEL SECURITY").await;
+    ok(&db, &mut s, "ALTER TABLE tmp_p FORCE ROW LEVEL SECURITY").await;
+    for (make, usage) in [
+        (format!("CREATE VIEW tmp_v AS SELECT * FROM \"{stored}\""), "SELECT * FROM tmp_v"),
+        (
+            format!("CREATE FUNCTION tmp_f() RETURNS TEXT LANGUAGE sql SECURITY DEFINER AS $$SELECT v FROM \"{stored}\" LIMIT 1$$"),
+            "SELECT tmp_f()",
+        ),
+        (format!("CREATE POLICY tmp_r ON tmp_p USING (EXISTS (SELECT 1 FROM \"{stored}\"))"), "SELECT id FROM tmp_p"),
+    ] {
+        let e = match send(&db, &mut s, &make).await {
+            Ok(_) => refused(&db, &mut s, usage).await,
+            Err(e) => e,
+        };
+        assert!(e.contains("42501"), "{make}: {e}");
+    }
+
+    // It is still its session's, by either name, and a superuser's.
+    let read = format!("SELECT * FROM \"{stored}\"");
+    assert_eq!(ok(&db, &mut maker, &read).await, 1);
+    assert_eq!(copy_in(&db, &mut maker, "tmp_a", "2\tb\n").await.as_deref(), Ok("COPY 1"));
+    ok(&db, &mut maker, "CREATE TEMP TABLE tmp_b AS SELECT * FROM tmp_a").await;
+    assert_eq!(ok(&db, &mut maker, "SELECT b.id FROM tmp_b b JOIN tmp_a a ON a.id = b.id").await, 2);
+    ok(&db, &mut maker, "CREATE TABLE tmp_kept (LIKE tmp_a)").await;
+    let runs = privilege_statements::described_for(&db, &maker.state, &read).await;
+    assert!(describe_versioned(&db, &read, &[], None, runs).await.unwrap().is_some());
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &read).await, 2);
+}

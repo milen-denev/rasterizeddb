@@ -1278,11 +1278,17 @@ pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 /// statement alone: not a session's temporary table, which has the same
 /// prefix (`__cte_tmp_<session, 16 digits>_<name>`) and outlives a statement.
 pub(crate) fn is_statement_relation(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(TEMP_TABLE_PREFIX) else { return false };
-    let of_a_session = rest.strip_prefix("tmp_").map(str::as_bytes).is_some_and(|rest| {
-        rest.len() > 16 && rest[..16].iter().all(u8::is_ascii_hexdigit) && rest[16] == b'_'
-    });
-    !of_a_session
+    name.starts_with(TEMP_TABLE_PREFIX) && temporary_session(name).is_none()
+}
+
+/// The session whose temporary table `name` is the real name of, in any case
+/// it is written in: a table is found by its name in another case too.
+pub(crate) fn temporary_session(name: &str) -> Option<u64> {
+    let head = name.get(..TEMP_TABLE_PREFIX.len()).filter(|head| head.eq_ignore_ascii_case(TEMP_TABLE_PREFIX))?;
+    let rest = name[head.len()..].as_bytes();
+    let rest = rest.get(4..).filter(|_| rest[..4].eq_ignore_ascii_case(b"tmp_"))?;
+    let digits = rest.get(..16).filter(|digits| rest.get(16) == Some(&b'_') && digits.iter().all(u8::is_ascii_hexdigit))?;
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
 tokio::task_local! {
@@ -3645,6 +3651,17 @@ mod tests {
             ("t", false),
         ] {
             assert_eq!(is_statement_relation(name), statements, "{name}");
+        }
+        for (name, session) in [
+            ("__cte_tmp_00000000000000a1_t", Some(0xa1)),
+            ("__CTE_Tmp_00000000000000A1_t", Some(0xa1)),
+            ("__cte_tmp_0_ab12", None),
+            ("__cte_tmp_00000000000000a1", None),
+            ("__cte_x_0_ab12", None),
+            ("__cte_t", None),
+            ("t", None),
+        ] {
+            assert_eq!(temporary_session(name), session, "{name}");
         }
     }
 

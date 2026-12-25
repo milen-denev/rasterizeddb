@@ -168,3 +168,19 @@ async fn a_catalogue_is_opened_by_the_engine_alone() {
         assert!(held(Runs::Asked(of().of_the_catalogues()), ask()).await.is_ok() || mode == write, "{name} by a front end");
     }
 }
+
+/// What a text names is never noted for another session's temporary table.
+#[test]
+fn another_sessions_temporary_table_is_never_noted() {
+    let rights = rights();
+    let read = Need::Open(TableMode::AccessShare);
+    for (name, allowed) in [
+        ("__cte_tmp_0000000000000007_t", true),
+        ("__cte_tmp_0000000000000008_t", false),
+        ("__CTE_TMP_0000000000000008_t", false),
+        ("__cte_tmp_0_ab12", true),
+    ] {
+        rights.note(name, ALL | FREE);
+        assert_eq!(rights.allows(name, read, false, true), allowed, "{name}");
+    }
+}
