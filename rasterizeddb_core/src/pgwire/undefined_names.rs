@@ -1170,7 +1170,7 @@ fn lookup<'a>(scopes: &[&'a Scope], qualifier: Option<&str>, name: &str) -> Opti
 }
 
 /// A written type as PostgreSQL names it in a message.
-fn canonical_type(written: &str) -> String {
+pub(super) fn canonical_type(written: &str) -> String {
     match written {
         "int" | "integer" | "int4" => "integer",
         "bigint" | "int8" => "bigint",

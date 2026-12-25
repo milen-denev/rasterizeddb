@@ -299,3 +299,79 @@ async fn a_counter_a_foreign_key_and_an_index_are_changed_in_place() {
     ])
     .await;
 }
+
+/// What calls a function keeps it, all of it named, and goes with it by
+/// `CASCADE`; a view, a policy and an index were left behind, over a function
+/// that was no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_is_dropped_with_what_calls_it() {
+    let there = "A select (select count(*) from pg_indexes where tablename = 't') || ' ' || (select count(*) from pg_policies) || ' ' || \
+                 (select count(*) from pg_views where schemaname = 'public') || ' ' || \
+                 (select count(*) from information_schema.columns where table_name = 't')";
+    let used = "!2BP01 cannot drop function f(integer) because other objects depend on it";
+    in_order(&[""], &[
+        ("A create function f(int) returns int language sql immutable as 'select $1 + 1'", ""),
+        ("A create function tf() returns trigger language plpgsql as $$ begin return new; end $$", ""),
+        ("A create table t (a int, b int default f(1), g int generated always as (f(a)) stored)", ""),
+        ("A create view v as select f(a) as x from t", ""),
+        ("A drop function f(int)", used),
+        ("A create view v2 as select x from v", ""),
+        ("A create index i on t (f(a))", ""),
+        ("A create unique index u on t (f(b))", ""),
+        ("A create policy p on t using (f(a) > 0)", ""),
+        ("A create trigger tg before insert on t for each row execute function tf()", ""),
+        ("A drop function tf()", "!2BP01 cannot drop function tf() because other objects depend on it"),
+        ("A drop function tf() cascade", ""),
+        ("A select count(*) from pg_trigger", "0"),
+        ("A drop function f(int) restrict", used),
+        (there, "2 1 2 3"),
+        ("A begin", ""),
+        ("A drop function f(int) cascade", ""),
+        (there, "0 0 0 2"),
+        ("A rollback", ""),
+        (there, "2 1 2 3"),
+        ("A drop function f(int) cascade", ""),
+        (there, "0 0 0 2"),
+        ("A insert into t (a) values (1) returning a, b", "1|NULL"),
+        // Each by itself keeps it.
+        ("A create function f(int) returns int language sql immutable as 'select $1 + 1'", ""),
+        ("A create view v as select f(a) as x from t", ""),
+        ("A drop function f(int)", used),
+        ("A drop view v", ""),
+        ("A create index i on t (f(a))", ""),
+        ("A drop function f(int)", used),
+        ("A drop index i", ""),
+        ("A create policy p on t using (f(a) > 0)", ""),
+        ("A drop function f(int)", used),
+        ("A drop policy p on t", ""),
+        ("A drop function f(int)", ""),
+        // And a type the functions that are declared with it.
+        ("A create type en as enum ('x', 'y')", ""),
+        ("A create function fe(en) returns int language sql as 'select 1'", ""),
+        ("A create view ve as select fe('x') as x", ""),
+        ("A drop type en", "!2BP01 cannot drop type en because other objects depend on it"),
+        ("A drop type en cascade", ""),
+        ("A select count(*) from pg_proc where proname = 'fe'", "0"),
+        ("A select * from ve", "!42P01 relation \"ve\" does not exist"),
+    ])
+    .await;
+}
+
+/// `psql`'s `\d` of a table with a trigger was refused over the part of its
+/// query about partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn psql_reads_a_tables_triggers() {
+    in_order(&[""], &[
+        ("A create table t (a int)", ""),
+        ("A create function tf() returns trigger language plpgsql as $$ begin return new; end $$", ""),
+        ("A create trigger tg before insert on t for each row execute function tf()", ""),
+        (
+            "A SELECT t.tgname, t.tgenabled, t.tgisinternal,\n  CASE WHEN t.tgparentid != 0 THEN\n    (SELECT u.tgrelid::pg_catalog.regclass\n     \
+             FROM pg_catalog.pg_trigger AS u,\n          pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)\n     \
+             WHERE u.tgname = t.tgname AND u.tgrelid = a.relid\n           AND u.tgparentid = 0\n     ORDER BY a.depth LIMIT 1)\n  END AS parent\n\
+             FROM pg_catalog.pg_trigger t\nWHERE (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\nORDER BY 1",
+            "tg|O|f|NULL",
+        ),
+    ])
+    .await;
+}

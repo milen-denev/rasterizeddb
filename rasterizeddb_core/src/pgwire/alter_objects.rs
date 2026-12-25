@@ -351,8 +351,8 @@ async fn alter_routine(
     let others = named.iter().filter(|r| r.kind == routine.kind).count() > 1;
     let called = |args: usize| !others || args == routine.arg_types.len();
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    if let Some(user) = crate::core::rql::stored_calls::user_of(database, name, &called, &going) {
-        return Err(("0A000", format!("cannot rename function {name}: {user} calls it by name")));
+    if let Some(user) = crate::core::rql::stored_calls::users_of(database, name, &called, &going).first() {
+        return Err(("0A000", format!("cannot rename function {name}: {} calls it by name", user.told())));
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
     let renamed = functions::Routine { name: to.clone(), ..routine.clone() };

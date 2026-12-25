@@ -34,7 +34,10 @@ async fn run(pool: &sqlx::PgPool, sql: &str) {
 async fn refused(pool: &sqlx::PgPool, sql: &str) -> (String, String) {
     let e = sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_all(pool).await.expect_err(sql);
     let db = e.as_database_error().unwrap_or_else(|| panic!("{sql}: not a server error: {e}"));
-    (db.code().map(|c| c.to_string()).unwrap_or_default(), db.message().to_string())
+    // What depends on something is told in the DETAIL.
+    let detail = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|e| e.detail());
+    let message = detail.map_or_else(|| db.message().to_string(), |detail| format!("{}: {detail}", db.message()));
+    (db.code().map(|c| c.to_string()).unwrap_or_default(), message)
 }
 
 /// This test binary as a worker: what the server inside it starts, as there

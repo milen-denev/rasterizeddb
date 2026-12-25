@@ -195,13 +195,16 @@ where
 }
 
 /// A type a statement drops, and what depends on it.
-struct Dropping {
+#[derive(Default)]
+pub(super) struct Dropping {
     /// The enum types and the domains, by name.
-    enums: Vec<String>,
-    domains: Vec<String>,
+    pub(super) enums: Vec<String>,
+    pub(super) domains: Vec<String>,
     /// The columns of them, a parent's with its partitions'.
-    columns: Vec<(String, String)>,
-    views: Vec<String>,
+    pub(super) columns: Vec<(String, String)>,
+    pub(super) views: Vec<String>,
+    /// The functions that take or give one, and what calls those.
+    pub(super) routines: Vec<crate::core::rql::functions::Routine>,
 }
 
 /// `DROP TYPE` and `DROP DOMAIN` (`verb`). With `CASCADE` the columns of the
@@ -259,7 +262,8 @@ async fn dependents(
     if_exists: bool,
     cascade: bool,
 ) -> Result<Dropping, (&'static str, String)> {
-    use crate::core::rql::domains;
+    use crate::core::rql::catalog_views::pg_ident;
+    use crate::core::rql::{domains, functions};
     domains::ensure_loaded(database).await;
     user_types::ensure_loaded(database).await;
     let tx = state.current_tx();
@@ -279,7 +283,7 @@ async fn dependents(
             crate::core::rql::privileges::owner_of(rows, &format!("@{kind}:{name}")).is_none_or(|owner| owner != state.principal.name)
         })
     };
-    let mut out = Dropping { enums: Vec::new(), domains: Vec::new(), columns: Vec::new(), views: Vec::new() };
+    let mut out = Dropping::default();
     for name in names {
         let kind = if every_domain.iter().any(|d| d.name == *name) { "domain" } else { "type" };
         if (kind == "domain" || enums.iter().any(|t| t.name == *name)) && foreign(kind, name) {
@@ -298,18 +302,18 @@ async fn dependents(
             return Err(("42704", format!("type \"{name}\" does not exist")));
         }
     }
-    let refused = |name: &str, what: String| {
-        ("2BP01", format!("cannot drop type {name} because other objects depend on it: {what} depends on type {name}"))
-    };
+    // Without `CASCADE`, all that depends on one of them.
+    let mut users: Vec<String> = Vec::new();
+    let depends = |what: String, name: &str| format!("{what} depends on type {}", pg_ident(name));
     let said = |what: String| crate::core::notice::push("NOTICE", "00000", format!("drop cascades to {what}"));
     // The domains over an enum or a domain that goes.
     let going: Vec<String> = out.enums.iter().chain(&out.domains).cloned().collect();
     let found = domains::standing_over(&every_domain, &going);
     for (domain, base) in &found {
-        if !cascade {
-            return Err(refused(base, format!("type {domain}")));
+        match cascade {
+            true => said(format!("type {}", pg_ident(domain))),
+            false => users.push(depends(format!("type {}", pg_ident(domain)), base)),
         }
-        said(format!("type {domain}"));
     }
     out.domains.extend(found.into_iter().map(|(domain, _)| domain));
     let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
@@ -320,7 +324,7 @@ async fn dependents(
     let mut columns: Vec<(String, String)> = Vec::new();
     for (table, column, ty) in of_enums.chain(of_domains) {
         if !cascade {
-            return Err(refused(&ty, format!("column {column} of table {table}")));
+            users.push(depends(format!("column {} of table {}", pg_ident(&column), pg_ident(&table)), &ty));
         }
         if !columns.iter().any(|(t, c)| *t == table && *c == column) {
             columns.push((table, column));
@@ -330,7 +334,8 @@ async fn dependents(
     for name in out.enums.iter().chain(&out.domains) {
         for view in user_types::views_using(database, name, tx).await.map_err(failed)? {
             if !cascade {
-                return Err(refused(name, format!("{} {}", view.kind.noun(), view.name)));
+                users.push(depends(format!("{} {}", view.kind.noun(), pg_ident(&view.name)), name));
+                continue;
             }
             if !out.views.contains(&view.name) {
                 said(format!("{} {}", view.kind.noun(), view.name));
@@ -338,19 +343,50 @@ async fn dependents(
             }
         }
     }
+    for routine in functions::load(database, None, tx).await.map_err(failed)? {
+        let Some(ty) = out.enums.iter().chain(&out.domains).find(|name| routine.declared_with(name)) else { continue };
+        let what = format!("{} {}", routine.kind.noun(), super::routine_users::signature(&routine));
+        match cascade {
+            true => {
+                said(what);
+                out.routines.push(routine);
+            }
+            false => users.push(depends(what, ty)),
+        }
+    }
+    if !users.is_empty() {
+        let what = match names {
+            [one] => format!("type {} because other objects depend on it", pg_ident(one)),
+            _ => "desired object(s) because other objects depend on them".to_string(),
+        };
+        return Err(("2BP01", format!("cannot drop {what}: {}", users.join("\n"))));
+    }
     Ok(out)
 }
 
 /// Drops `dropping`, in the block open for it.
-async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: &Dropping) -> io::Result<Result<(), (String, String)>> {
+pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: &Dropping) -> io::Result<Result<(), (String, String)>> {
     use crate::core::rql::domains;
     use crate::core::rql::privileges;
     use crate::core::rql::views::quote_ident;
     use view_statements::ColumnChange;
     let tx = state.current_tx();
     let coded = |code: &str, message: String| Ok(Err((code.to_string(), message)));
-    if !dropping.views.is_empty() {
-        let order = match view_statements::drop_order(database, &dropping.views, None, true, true, tx).await {
+    for routine in &dropping.routines {
+        if let Err(refusal) = super::routine_users::drop_with_users(database, state, routine).await? {
+            return Ok(Err(refusal));
+        }
+    }
+    // One of the views may have gone with a function.
+    let mut views = dropping.views.clone();
+    if !dropping.routines.is_empty() && !views.is_empty() {
+        match crate::core::rql::views::load_every(database, tx).await {
+            Ok(left) => views.retain(|name| left.iter().any(|v| v.name == *name)),
+            Err(e) => return coded(sqlstate_for(&e), e),
+        }
+    }
+    if !views.is_empty() {
+        let order = match view_statements::drop_order(database, &views, None, true, true, tx).await {
             Ok(order) => order,
             Err((code, message)) => return coded(code, message),
         };
@@ -1151,7 +1187,7 @@ async fn drop_collations(
     }
     if !used.is_empty() {
         let columns = used.into_iter().map(|(table, column, _)| (table, column)).collect();
-        let dropping = Dropping { enums: Vec::new(), domains: Vec::new(), columns, views: Vec::new() };
+        let dropping = Dropping { columns, ..Dropping::default() };
         if let Err(refusal) = Box::pin(drop_all(database, state, &dropping)).await? {
             return Ok(Err(refusal));
         }

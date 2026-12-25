@@ -48,6 +48,7 @@ mod alter_forms;
 mod undefined_names;
 mod type_statements;
 mod routine_statements;
+mod routine_users;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
