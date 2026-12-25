@@ -20,10 +20,10 @@
 //! One that reads nothing around it is left as it is written: it is answered
 //! once, not for each row.
 //!
-//! A query with no `FROM` whose list has a window function, wherever it
-//! stands, is given the relation of one row as well.
+//! A query with no `FROM` whose list has a window function or an aggregate,
+//! wherever it stands, is given the relation of one row as well.
 
-use super::distinct_on::figure_name;
+use super::distinct_on::{AGGREGATES, figure_name};
 use super::outer_columns::KEYWORDS;
 use super::views::quote_ident;
 use super::whole_rows::{Kind, Text, with_edits};
@@ -63,21 +63,24 @@ const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA"
 /// where it has none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     let own = |name: &str| database.functions.may_hold(name);
-    match windows_over_one_row(sql) {
+    match folds_over_one_row(sql) {
         Some(text) => Some(rewrite(&text, &own).unwrap_or(text)),
         None => rewrite(sql, &own),
     }
 }
 
-/// `SELECT count(*) OVER ()`: the one row such a query has as a relation, for
-/// the window to read. `None` where `sql` has no window without a `FROM`.
-fn windows_over_one_row(sql: &str) -> Option<String> {
-    if !contains_ignore_ascii_case(sql, b"over") {
+/// `SELECT count(*) OVER ()`, `SELECT string_agg('a', ',')`: the one row such
+/// a query has as a relation, for the window or the aggregate to read. `None`
+/// where `sql` has neither without a `FROM`.
+fn folds_over_one_row(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"over") && !(contains_aggregate_call(sql) && contains_ignore_ascii_case(sql, b"select")) {
         return None;
     }
     let t = Text::new(sql)?;
+    // (An aggregate, and not another's method or a function's definition.)
+    let folds = |i: usize| t.is_any(i, AGGREGATES) && t.paren(i + 1) && !matches!(t.kind(i - 1), Some(Kind::Dot | Kind::Quoted));
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for over in (1..t.t.len()).filter(|&i| t.is(i, "OVER") && t.kind(i - 1) == Some(Kind::Close)) {
+    for over in (1..t.t.len()).filter(|&i| t.is(i, "OVER") && t.kind(i - 1) == Some(Kind::Close) || folds(i)) {
         // The query it is of: the last SELECT before it, at a level around it.
         let query = t.levels(over).into_iter().find_map(|(lo, hi, at)| {
             let mut select = None;
@@ -111,6 +114,11 @@ fn windows_over_one_row(sql: &str) -> Option<String> {
         }
         let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "ON", "RETURNING", "WITH"];
         let list_end = clause(&clauses).unwrap_or(end);
+        // (Of the whole row these are values, `no_from::one_row_aggregates`.)
+        let value = !t.is(over, "OVER") && t.is_any(over, &["count", "max", "min"]);
+        if value && list_end == end && !t.is(t.t[over + 1].mate + 1, "FILTER") {
+            continue;
+        }
         // After its last token: a `;` may follow.
         let last = (select + 1..list_end).rev().find(|&i| t.text(i) != ";")?;
         let place = t.t[last].end;
@@ -713,10 +721,10 @@ mod tests {
             ("SELECT 1 IS DISTINCT FROM count(*) OVER ()", format!("SELECT 1 IS DISTINCT FROM count(*) OVER (){ROW}")),
             ("SELECT count(*) OVER (), rank() OVER () UNION SELECT 1, n FROM t", format!("SELECT count(*) OVER (), rank() OVER (){ROW} UNION SELECT 1, n FROM t")),
         ] {
-            assert_eq!(windows_over_one_row(sql).as_deref(), Some(expected.as_str()), "{sql}");
+            assert_eq!(folds_over_one_row(sql).as_deref(), Some(expected.as_str()), "{sql}");
         }
         for sql in ["SELECT count(*) OVER () FROM t", "SELECT over FROM t", "SELECT a OVER, 1", "SELECT (SELECT max(a) FROM t), count(*) OVER () FROM t"] {
-            assert_eq!(windows_over_one_row(sql), None, "{sql}");
+            assert_eq!(folds_over_one_row(sql), None, "{sql}");
         }
     }
 

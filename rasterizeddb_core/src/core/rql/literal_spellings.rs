@@ -190,14 +190,16 @@ fn unicode_string(sql: &str, at: usize) -> Result<(usize, String), String> {
 }
 
 /// `sql` with each condition that tests a constant for NULL (`(1) IS NOT
-/// NULL`, `now() IS NULL`) as what it is, and `5. IN (…)` as `5 IN (…)`: a
-/// `WHERE` reads neither with its column missing. `None` where there is none.
+/// NULL`, `now() IS NULL`) as what it is, `5. IN (…)` as `5 IN (…)` and
+/// `1::int IN (…)` as `(1::int) IN (…)`: a `WHERE` reads none with its column
+/// missing. `None` where there is none.
 pub(crate) fn constant_tests(sql: &str) -> Option<String> {
     use super::distinct_on::word_positions;
     use super::whole_rows::{Kind, NONE, Text, with_edits};
     let before = |at: usize| sql[..at].trim_end().bytes().last().unwrap_or(b' ');
     let tests = || word_positions(sql, "IS").any(|at| matches!(before(at), b')' | b'\'' | b'.' | b'0'..=b'9'));
-    let lists = || ["IN", "NOT"].iter().any(|word| word_positions(sql, word).any(|at| before(at) == b'.'));
+    let casts = sql.contains("::");
+    let lists = || ["IN", "NOT"].iter().any(|word| word_positions(sql, word).any(|at| before(at) == b'.' || casts && before(at).is_ascii_alphanumeric()));
     if !tests() && !lists() {
         return None;
     }
@@ -263,6 +265,16 @@ pub(crate) fn constant_tests(sql: &str) -> Option<String> {
             edits.push((t.t[i].start, t.t[i].end, " ".to_string()));
             continue;
         }
+        // A constant's cast, `value : : type`.
+        let tests_a_list = t.is(i, "IN") && !t.is(i - 1, "NOT") || t.is(i, "NOT") && t.is(i + 1, "IN");
+        if tests_a_list && i >= 5 && t.kind(i - 1) == Some(Kind::Word) && t.text(i - 2) == ":" && t.text(i - 3) == ":" {
+            let value = i - 4;
+            if (number(value) || t.text(value).starts_with('\'')) && (t.is_any(value - 1, BEFORE) || t.paren(value - 1)) {
+                edits.push((t.t[value].start, t.t[value].start, "(".to_string()));
+                edits.push((t.t[i - 1].end, t.t[i - 1].end, ")".to_string()));
+            }
+            continue;
+        }
         let not = usize::from(t.is(i + 1, "NOT"));
         if !t.is(i, "IS") || !t.is(i + 1 + not, "NULL") {
             continue;
@@ -300,6 +312,7 @@ mod tests {
         let read = |sql: &str| super::constant_tests(sql).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
         for (sql, want) in [
             ("SELECT id FROM t WHERE (1) IS NOT NULL ORDER BY 1", "SELECT id FROM t WHERE TRUE ORDER BY 1"),
+            ("SELECT id FROM t WHERE 1::int IN (id, 2) AND 'a'::text NOT IN (b)", "SELECT id FROM t WHERE (1::int) IN (id, 2) AND ('a'::text) NOT IN (b)"),
             ("SELECT id FROM t WHERE a = 1 AND NOT ((-1.5)) IS NULL", "SELECT id FROM t WHERE a = 1 AND NOT FALSE"),
             ("SELECT id FROM t WHERE 5. IS NULL OR ('a') IS NULL OR -1 IS NULL OR .5 IS NULL", "SELECT id FROM t WHERE FALSE OR FALSE OR FALSE OR FALSE"),
             ("DELETE FROM t WHERE (now() IS NOT NULL)", "DELETE FROM t WHERE ( TRUE )"),

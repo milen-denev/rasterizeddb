@@ -343,3 +343,55 @@ async fn an_unnamed_column_is_read_in_a_condition() {
     .await;
 }
 
+/// `FETCH FIRST ... WITH TIES` over any query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_ties_takes_the_rows_equal_to_the_last() {
+    agree(&[
+        ("create table t (id int primary key, a int, b text)", &[]),
+        ("insert into t values (1,1,'x'),(2,1,'y'),(3,2,'x'),(4,2,'z'),(5,3,null)", &[]),
+        ("select count(*) from (select * from t order by a fetch first 3 rows with ties) s", &["4"]),
+        ("select * from t where id < 5 order by a desc fetch first row with ties", &["3,2,x", "4,2,z"]),
+        ("select a + 1 from t order by a fetch first 1 row with ties", &["2", "2"]),
+        ("select a::text from t order by a offset 1 rows fetch next 2 rows with ties", &["1", "2", "2"]),
+        ("select a, count(*) from t group by a order by 2 desc fetch first 1 row with ties", &["2,2", "1,2"]),
+        ("select b, sum(a) from t group by b order by count(*) desc fetch first 2 rows with ties", &["x,3", "NULL,3", "z,2", "y,1"]),
+        ("select distinct a from t order by a fetch first 2 rows with ties", &["1", "2"]),
+        ("select a from t union all select 1 order by 1 fetch first 1 row with ties", &["1", "1", "1"]),
+        ("select * from t order by a fetch first 0 rows with ties", &[]),
+        ("select * from t fetch first 1 row with ties", &["!42601"]),
+    ])
+    .await;
+}
+
+/// An aggregate of a query without a FROM folds its one row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_needs_no_from() {
+    agree(&[
+        ("select sum(1), avg(2), count(*), max(3)", &["1,2.0000000000000000,1,3"]),
+        ("select sum(1) + 1", &["2"]),
+        ("select string_agg('a', ',')", &["a"]),
+        ("select string_agg('a', ',' order by 1) where false", &["NULL"]),
+        ("select array_agg(1), array_agg('x'::text), array_agg(row(1, 'a b')), array_agg('{1,2}'::int[])", &["{1},{x},{\"(1,\\\"a b\\\")\"},{{1,2}}"]),
+        ("select json_agg(1), bool_and(true), stddev(1)", &["[1],t,NULL"]),
+        ("select count(*) where false", &["0"]),
+        ("select max(1) where false", &["NULL"]),
+        ("select count(*) filter (where true)", &["1"]),
+        ("select (select sum(5)) + 1", &["6"]),
+        ("select sum(1) union all select 2 order by 1", &["1", "2"]),
+        ("select (select sum(v.a)) from (values (1),(2)) v(a)", &["3"]),
+        ("select a from (values (1),(2)) v(a) where a = (select sum(1))", &["1"]),
+    ])
+    .await;
+}
+
+/// A constant's cast on the left of IN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constants_cast_may_stand_before_a_list() {
+    agree(&[
+        ("select a from (values (1),(3)) v(a) where 1::int in (a, 2)", &["1"]),
+        ("select a from (values (1),(3)) v(a) where '1'::int not in (a, 2) and a > 0", &["3"]),
+        ("select a from (values (1),(3)) v(a) where a = 3 or (1::int in (a, 2)) order by a", &["1", "3"]),
+    ])
+    .await;
+}
+
