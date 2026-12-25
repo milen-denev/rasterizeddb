@@ -59,6 +59,18 @@ async fn a_search_box_finds_rows_through_a_typo() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, body, 'zeppelin')").await, "0");
 }
 
+/// An argument left out is an error of the statement, not of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_with_an_argument_left_out_is_an_error() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, body search_text)").await;
+    for sql in ["SELECT id FROM t WHERE search(, 'x')", "SELECT id FROM t WHERE search(body,, 'x')", "SELECT id FROM t WHERE search(,)"] {
+        q(&db, &mut s, sql).await.expect_err(sql);
+    }
+    ok(&db, &mut s, "SELECT id FROM t WHERE search(body, 'x')").await;
+}
+
 /// A prepared search is described as it runs: a driver that asks for the
 /// portal's description gets the score's, the highlight's and the snippet's
 /// columns, with or without a placeholder for the text.
