@@ -590,6 +590,12 @@ fn cast_oid(name: &str, array: bool) -> Option<i32> {
         "xid" => 28,
         "cid" => 29,
         "xid8" => 5069,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "regproc" => 24,
+        "regprocedure" => 2202,
+        "regnamespace" => 4089,
+        "regrole" => 4096,
         "bool" | "boolean" => 16,
         "uuid" => 2950,
         "numeric" | "decimal" => 1700,
@@ -1718,6 +1724,7 @@ mod tests {
         assert_eq!(cast_oid("BIGINT", false), Some(20));
         assert_eq!(cast_oid("uuid", true), Some(2951));
         assert_eq!(cast_oid("inet", false), Some(869));
+        assert_eq!(cast_oid("regclass", false), Some(2205));
         assert_eq!(cast_oid("geometry", false), None);
     }
 
