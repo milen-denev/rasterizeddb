@@ -20,6 +20,8 @@ fn an_open_is_met_by_the_rights_it_needs() {
         (write, WRITES | LOCK | CHANGE, READ | HELD | FREE),
         (share, WRITES | LOCK | CHANGE, READ | HELD | FREE),
         (change, CHANGE, READ | WRITES | LOCK | HELD | FREE),
+        (Need::Lock(TableMode::AccessShare), READ | WRITES | LOCK | CHANGE, HELD | FREE),
+        (Need::Lock(TableMode::AccessExclusive), WRITES | LOCK | CHANGE, READ | HELD | FREE),
         (Need::Write(INSERT), INSERT | CHANGE, READ | UPDATE | DELETE | LOCK),
         (Need::Write(UPDATE), UPDATE | CHANGE, READ | INSERT | DELETE | LOCK),
         (Need::Write(DELETE), DELETE | CHANGE, READ | INSERT | UPDATE | LOCK),
@@ -32,7 +34,8 @@ fn an_open_is_met_by_the_rights_it_needs() {
                 assert!(!need.met_by(bit, false), "{need:?} by {bit:#b}");
             }
         }
-        assert!(!need.met_by(0, false) && !need.met_by(0, true), "{need:?} by nothing");
+        assert!(!need.met_by(0, false), "{need:?} by nothing");
+        assert_eq!(need.met_by(0, true), matches!(need, Need::Lock(_)), "{need:?} by nothing");
     }
     // What the engine wrote reads what it writes.
     assert!(read.met_by(INSERT, true));

@@ -1488,7 +1488,7 @@ async fn check_reading(
     if !engines && let Some(refusal) = references_refusal(database, rows, me, stmt, tx).await {
         return Some(refusal);
     }
-    if !engines && let Some(refusal) = maintenance_refusal(database, rows, me, stmt, tx).await {
+    if !engines && let Some(refusal) = maintenance_refusal(database, rows, me, stmt, tx, notes).await {
         return Some(refusal);
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
@@ -1811,6 +1811,7 @@ async fn maintenance_refusal(
     me: &str,
     stmt: &str,
     tx: Option<TxId>,
+    notes: Option<&crate::core::rights::Rights>,
 ) -> Option<(&'static str, String)> {
     use crate::core::mvcc::table_locks::PgLockMode;
     use crate::core::sql_scan::starts_with_keyword;
@@ -1832,11 +1833,18 @@ async fn maintenance_refusal(
         };
         for name in lock.tables {
             let name = database.resolve_key(&name).unwrap_or(name);
+            #[cfg(any(test, feature = "test_tokens"))]
+            if crate::core::rights::test_hooks::passed_over(&name) {
+                continue;
+            }
             if !privileges::open_to_all(rows, &name)
                 && relation_exists(database, &name, tx).await
                 && !enough.iter().any(|p| privileges::allows(rows, me, &name, p))
             {
                 return Some(("42501", format!("permission denied for table {name}")));
+            }
+            if let Some(notes) = notes {
+                notes.note(&name, crate::core::rights::LOCK);
             }
         }
         return None;

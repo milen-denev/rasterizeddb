@@ -76,6 +76,8 @@ enum Need {
     Find,
     /// Rows written by one verb: a lock does not say which.
     Write(u8),
+    /// Locked by `LOCK TABLE`, and not opened.
+    Lock(TableMode),
 }
 
 impl Need {
@@ -90,6 +92,10 @@ impl Need {
             Need::Find => READ | WRITES | LOCK | CHANGE,
             Need::Open(TableMode::RowExclusive | TableMode::Share) => WRITES | LOCK | CHANGE,
             Need::Open(TableMode::AccessExclusive) => CHANGE,
+            // A `LOCK TABLE` of the engine's is for a table it was asked for.
+            Need::Lock(_) if engine_text => return true,
+            Need::Lock(TableMode::AccessShare) => READ | WRITES | LOCK | CHANGE,
+            Need::Lock(_) => WRITES | LOCK | CHANGE,
             Need::Write(_) if engine_text => WRITES | CHANGE,
             Need::Write(verb) => verb | CHANGE,
         };
@@ -98,7 +104,7 @@ impl Need {
 
     /// Whether rows are read or written under it, which policies hold.
     fn of_rows(self) -> bool {
-        !matches!(self, Need::Open(TableMode::Share | TableMode::AccessExclusive))
+        !matches!(self, Need::Open(TableMode::Share | TableMode::AccessExclusive) | Need::Lock(_))
     }
 }
 
@@ -388,7 +394,8 @@ pub(crate) fn finding_rows_of<F: Future>(table: &str, fut: F) -> impl Future<Out
 pub(crate) type Asking = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Asked before table `name` is opened under `mode`, and before its lock is
-/// waited for. `None` when it may be.
+/// waited for there. `None` when it may be. (A statement's whole lock set is
+/// taken ahead: [`leave_out_unasked`].)
 pub(crate) fn opens(database: &Database, name: &str, mode: TableMode) -> Option<Asking> {
     asked(database, name, Need::Open(mode))
 }
@@ -399,8 +406,24 @@ pub(crate) fn writes(database: &Database, name: &str, verb: u8) -> Option<Asking
     asked(database, name, Need::Write(verb))
 }
 
+/// Asked before `LOCK TABLE` waits for the lock `mode` on table `name`.
+/// `None` when it may.
+pub(crate) fn locks(database: &Database, name: &str, mode: TableMode) -> Option<Asking> {
+    asked(database, name, Need::Lock(mode))
+}
+
 fn asked(database: &Database, name: &str, need: Need) -> Option<Asking> {
-    let (opens, need) = OPENS
+    let (opens, need) = unsettled(database, name, need)?;
+    let here = opens.database.id == database.id;
+    let name = name.to_string();
+    Some(Box::pin(OPENS.scope(None, async move { opens.ask(here, &name, need).await })))
+}
+
+/// What the running statement is held to, and what it needs of table `name`,
+/// when its notes do not allow that; `None` when they do, or nothing is
+/// asked here.
+fn unsettled(database: &Database, name: &str, need: Need) -> Option<(Opens, Need)> {
+    OPENS
         .try_with(|opens| {
             let opens = opens.as_ref().filter(|_| mode() != Mode::Off)?;
             let need = match (need, &opens.finding) {
@@ -412,10 +435,44 @@ fn asked(database: &Database, name: &str, need: Need) -> Option<Asking> {
             (!settled).then(|| (opens.clone(), need))
         })
         .ok()
-        .flatten()?;
-    let here = opens.database.id == database.id;
-    let name = name.to_string();
-    Some(Box::pin(OPENS.scope(None, async move { opens.ask(here, &name, need).await })))
+        .flatten()
+}
+
+/// Leaves out of `set`, the locks a statement's text says it takes, the
+/// tables its role may not open: their locks are not waited for, and the
+/// open itself says so, if it is made (a name in the set may be an alias).
+/// `None` when nothing has to be asked.
+pub(crate) fn leave_out_unasked<'a>(
+    database: &'a Database,
+    set: &'a mut Vec<(String, TableMode)>,
+) -> Option<Pin<Box<dyn Future<Output = ()> + Send + 'a>>> {
+    if !armed() || mode() != Mode::Refuse {
+        return None;
+    }
+    let there = move |name: &str| database.has_table(name) || database.is_partitioned(name);
+    if !set.iter().any(|(name, mode)| there(name) && unsettled(database, name, Need::Open(*mode)).is_some()) {
+        return None;
+    }
+    Some(Box::pin(async move {
+        let mut kept = Vec::with_capacity(set.len());
+        for (name, mode) in std::mem::take(set) {
+            let asking = match there(&name) {
+                true => unsettled(database, &name, Need::Open(mode)),
+                false => None,
+            };
+            let allowed = match asking {
+                Some((opens, need)) => {
+                    let here = opens.database.id == database.id;
+                    matches!(OPENS.scope(None, opens.missing(here, &name, need)).await, Ok(None))
+                }
+                None => true,
+            };
+            if allowed {
+                kept.push((name, mode));
+            }
+        }
+        *set = kept;
+    }))
 }
 
 /// The running statement made table `name`, or gave a table that name.

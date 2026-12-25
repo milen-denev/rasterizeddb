@@ -178,10 +178,11 @@ async fn execute_join_with(
     // Every relation the join reads, at once and in name order (§7
     // Acquisition), before its schemas plan anything: the plan below reads
     // them through `schema_view`, under these locks.
-    if let Err(e) = database
-        .tables_for(&crate::core::rql::lock_set::statement_lock_set(sql), owner())
-        .await
-    {
+    let mut named = crate::core::rql::lock_set::statement_lock_set(sql);
+    if let Some(asking) = crate::core::rights::leave_out_unasked(&database, &mut named) {
+        asking.await;
+    }
+    if let Err(e) = database.tables_for(&named, owner()).await {
         return error(&e);
     }
     let schema_of = |name: &str| database.schema_view(name).map(|v| v.schema().fields.clone());
@@ -200,11 +201,14 @@ async fn execute_join_with(
     // The relations the plan resolved, which the text scan may have spelled
     // differently: confirmed (a held lock is granted again from the fast
     // path) or taken, at once, before any is scanned.
-    let planned: Vec<(String, TableMode)> = plan
+    let mut planned: Vec<(String, TableMode)> = plan
         .relations
         .iter()
         .map(|r| (r.table.clone(), TableMode::AccessShare))
         .collect();
+    if let Some(asking) = crate::core::rights::leave_out_unasked(&database, &mut planned) {
+        asking.await;
+    }
     if let Err(e) = database.tables_for(&planned, owner()).await {
         return error(&e);
     }
@@ -13010,6 +13014,11 @@ async fn execute_lock_table(
     for name in &statement.tables {
         if !database.has_table(name) && !database.is_partitioned(name) {
             return ddl_error(&format!("relation '{}' does not exist", name));
+        }
+        if let Some(asking) = crate::core::rights::locks(database, name, mode)
+            && let Err(e) = asking.await
+        {
+            return ddl_error(&e);
         }
         let key = database.lock_key(name);
         let locks = database.row_locks.table_locks();
@@ -26061,6 +26070,9 @@ pub(crate) async fn lock_statement_set(database: &Arc<Database>, sql: &str) -> R
     }
     if refused_on_a_partitioned_table(sql, database) {
         return Ok(());
+    }
+    if let Some(asking) = crate::core::rights::leave_out_unasked(database, &mut set) {
+        asking.await;
     }
     let parents: Vec<(String, TableMode)> = set
         .iter()

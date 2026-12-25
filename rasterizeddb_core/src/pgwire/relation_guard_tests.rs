@@ -630,3 +630,38 @@ async fn a_blocks_drop_is_asked_about_as_it_is_issued() {
         ok(&db, &mut s, &sql).await;
     }
 }
+
+/// `LOCK TABLE` asks for the right before it waits, and so do the locks a
+/// statement takes ahead of what it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_is_asked_about_before_it_is_waited_for() {
+    const K: &str = "guard_kept_j";
+    let (db, mut s) = with_kept(K).await;
+    ok(&db, &mut s, "CREATE TABLE swept (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "GRANT TRUNCATE ON swept TO worker").await;
+    let mut holder = session(&db);
+    ok(&db, &mut holder, "BEGIN").await;
+    ok(&db, &mut holder, &format!("LOCK TABLE {K} IN ACCESS EXCLUSIVE MODE")).await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "SET lock_timeout = 2000").await;
+    // (A wait for the holder would end as 55P03.)
+    for sql in [
+        format!("LOCK TABLE {K} IN SHARE MODE"),
+        format!("LOCK TABLE {K} IN ACCESS SHARE MODE NOWAIT"),
+        format!("SELECT m.id FROM mine m JOIN {K} k ON k.id = m.id"),
+        format!("SELECT id FROM mine WHERE id IN (SELECT id FROM {K})"),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    ok(&db, &mut holder, "ROLLBACK").await;
+    for sql in ["BEGIN", "LOCK TABLE mine", "LOCK TABLE swept IN SHARE MODE", "LOCK TABLE mine, swept IN ACCESS SHARE MODE", "COMMIT"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    for sql in ["BEGIN".to_string(), format!("LOCK TABLE {K}"), "COMMIT".to_string()] {
+        ok(&db, &mut s, &sql).await;
+    }
+}
