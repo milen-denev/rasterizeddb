@@ -215,6 +215,8 @@ async fn what_a_table_declares_holds_for_every_row() {
             "SELECT id + 20, s FROM src ORDER BY id",
             "SELECT a + 1000, b FROM t",
         ]),
+        // (Rows alike in a key that may be so: their numbers have no gap.)
+        ("id SERIAL, a INTEGER UNIQUE DEFERRABLE", &["(a) SELECT id FROM src ORDER BY id", "(a) SELECT nullif(id, id) FROM src"]),
         ("a INTEGER, b INTEGER, UNIQUE NULLS NOT DISTINCT (a, b)", &["SELECT id, nullif(id, 7) FROM src", "SELECT nullif(id % 30, 5), NULL FROM src ORDER BY id"]),
         ("a INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED", &["SELECT id FROM src", "SELECT id % 30 FROM src ORDER BY id"]),
         ("a small, b mood", &["SELECT id % 30, 'fine'::mood FROM src", "SELECT id, 'low'::mood FROM src ORDER BY id"]),
@@ -255,6 +257,15 @@ async fn what_a_table_declares_holds_for_every_row() {
         "INSERT INTO p_low SELECT id, s FROM src ORDER BY id",
         "INSERT INTO p SELECT id, s FROM src WHERE id < 30",
         "SELECT * FROM p ORDER BY a, b",
+        // Rows a partial key does not hold may be alike: their numbers have
+        // no gap.
+        "DROP TABLE IF EXISTS t",
+        "CREATE TABLE t (id SERIAL, a INTEGER, gone BOOLEAN)",
+        "CREATE UNIQUE INDEX ON t (a) WHERE NOT gone",
+        "INSERT INTO t (a, gone) SELECT 1, true FROM src",
+        "INSERT INTO t (a, gone) SELECT id, false FROM src ORDER BY id",
+        "INSERT INTO t (a, gone) SELECT id % 30, false FROM src ORDER BY id",
+        "SELECT * FROM t ORDER BY id",
     ]);
     alike(&db, &mut s, &statements).await;
 }
@@ -331,6 +342,8 @@ async fn a_table_that_asks_for_more_is_left_to_the_statement() {
         "CREATE TABLE parent (id INTEGER PRIMARY KEY)",
         "CREATE TABLE plain (a INTEGER, b TEXT DEFAULT 'x', id SERIAL)",
         "CREATE TABLE keyed (a INTEGER PRIMARY KEY CHECK (a > 0), b TEXT UNIQUE)",
+        "CREATE TABLE later (a INTEGER UNIQUE DEFERRABLE)",
+        "CREATE TABLE counted (id SERIAL, a INTEGER UNIQUE DEFERRABLE)",
         "CREATE TABLE child (a INTEGER REFERENCES parent (id))",
         "CREATE TABLE made (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED)",
         "CREATE TABLE apart (a INTEGER, r int4range, EXCLUDE USING gist (r WITH &&))",
@@ -354,6 +367,8 @@ async fn a_table_that_asks_for_more_is_left_to_the_statement() {
         ("INSERT INTO keyed (a, a)", 2, false),
         ("INSERT INTO keyed (a, nowhere)", 2, false),
         ("INSERT INTO nowhere (a)", 1, false),
+        ("INSERT INTO later (a)", 1, true),
+        ("INSERT INTO counted (a)", 1, false),
         ("INSERT INTO child (a)", 1, false),
         ("INSERT INTO made (a)", 1, false),
         ("INSERT INTO apart (a, r)", 2, false),
