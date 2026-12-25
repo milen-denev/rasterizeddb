@@ -2743,6 +2743,14 @@ fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, My
     Ok(out)
 }
 
+/// What a column was given earlier in a SET list ([`assigned_in_order`]).
+struct Assigned {
+    held: Vec<Token>,
+    /// Whether the column is a boolean here: the value given is a number as
+    /// a rule, which is no condition by itself.
+    truth: bool,
+}
+
 /// The SET list `assignments` of `table`, called `label`, with each column
 /// assigned before as what it was assigned ([`assigned_in_order`]); `length`
 /// is the statement's, in tokens.
@@ -2751,7 +2759,7 @@ fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usi
     let most = crate::core::stack_limit::most_text(length * 8);
     let mut written = 0usize;
     let mut out = Vec::with_capacity(assignments.len());
-    let mut earlier: HashMap<String, Vec<Token>> = HashMap::new();
+    let mut earlier: HashMap<String, Assigned> = HashMap::new();
     for (n, part) in split_commas(assignments).into_iter().enumerate() {
         if n > 0 {
             out.push(Token::op(","));
@@ -2772,6 +2780,7 @@ fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usi
         out.extend(part[..=eq].iter().cloned());
         out.extend(value.iter().cloned());
         let default = matches!(value.as_slice(), [d] if d.is_word("DEFAULT"));
+        let truth = is_boolean(env.database(), table, &name);
         let held = match column_cast(env.database(), table, &name) {
             _ if default => value,
             Some(ty) => {
@@ -2781,7 +2790,7 @@ fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usi
             }
             None => wrap(value),
         };
-        earlier.insert(name, held);
+        earlier.insert(name, Assigned { held, truth });
     }
     Ok(out)
 }
@@ -2823,13 +2832,83 @@ fn column_cast(database: &Database, table: &str, column: &str) -> Option<String>
     (field.db_type != crate::core::db_type::DbType::BOOL).then(|| crate::core::introspect::declared_type(field, schema))
 }
 
+/// Whether `column` is a TINYINT(1), a boolean here.
+fn is_boolean(database: &Database, table: &str, column: &str) -> bool {
+    database.schema_view(&table.to_lowercase()).is_some_and(|view| {
+        let mut fields = view.schema().fields.iter();
+        fields.any(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::BOOL && f.name.eq_ignore_ascii_case(column))
+    })
+}
+
+/// Whether the operand `value[at..end]` stands where a condition does: `IF`'s
+/// first argument, a searched `CASE`'s `WHEN`, beside `NOT`, `AND` or `OR`,
+/// before `IS TRUE`. Not where it is compared or computed with.
+fn is_condition(value: &[Token], at: usize, end: usize, pipes_as_concat: bool) -> bool {
+    let (mut at, mut end) = (at, end);
+    let op = |k: usize, o: &str| value.get(k).is_some_and(|t| t.is_op(o));
+    let word = |k: usize, w: &str| value.get(k).is_some_and(|t| t.is_word(w));
+    // The words an expression stands after; before any other a `(` is a
+    // call's.
+    let grouping = |k: usize| {
+        value[k].ident().is_none()
+            || ["NOT", "AND", "OR", "XOR", "WHEN", "THEN", "ELSE", "CASE"].iter().any(|w| value[k].is_word(w))
+    };
+    // `NOT (a)`: the parentheses are the operand's.
+    while at > 0 && op(at - 1, "(") && op(end, ")") && (at == 1 || grouping(at - 2)) {
+        at -= 1;
+        end += 1;
+    }
+    if at > 0 && op(at - 1, "!") {
+        return true;
+    }
+    if word(end, "IS") {
+        let asked = end + 1 + usize::from(word(end + 1, "NOT"));
+        return ["TRUE", "FALSE", "UNKNOWN"].iter().any(|w| word(asked, w));
+    }
+    // The AND of a BETWEEN joins its bounds.
+    let ranged = value.iter().any(|t| t.is_word("BETWEEN"));
+    let joins = |k: usize| {
+        !ranged && (word(k, "AND") || op(k, "&&")) || word(k, "OR") || !pipes_as_concat && op(k, "||")
+    };
+    let closes = end >= value.len()
+        || op(end, ")")
+        || op(end, ",")
+        || ["THEN", "WHEN", "ELSE", "END"].iter().any(|w| word(end, w));
+    if !closes && !joins(end) {
+        return false;
+    }
+    let Some(before) = at.checked_sub(1) else { return joins(end) };
+    if joins(before) || word(before, "NOT") && !(before > 0 && word(before - 1, "IS")) {
+        return true;
+    }
+    if word(before, "WHEN") {
+        // `CASE x WHEN v`: `v` is compared with `x`.
+        let mut depth = 0usize;
+        for k in (0..before).rev() {
+            if word(k, "END") {
+                depth += 1;
+            } else if word(k, "CASE") {
+                if depth == 0 {
+                    return word(k + 1, "WHEN");
+                }
+                depth -= 1;
+            }
+        }
+        return false;
+    }
+    if op(before, "(") && before > 0 && word(before - 1, "IF") {
+        return true;
+    }
+    joins(end) && (op(before, "(") || op(before, ",") || ["THEN", "ELSE"].iter().any(|w| word(before, w)))
+}
+
 /// `value` with each column of `earlier` (the table is called `label`) as the
 /// value it was given ([`assigned_in_order`]). `writes` is told how many
 /// tokens stand for a column before they are written.
 fn with_assigned(
     value: &[Token],
     label: &str,
-    earlier: &HashMap<String, Vec<Token>>,
+    earlier: &HashMap<String, Assigned>,
     env: &dyn Env,
     writes: &mut dyn FnMut(usize) -> Result<(), MyError>,
 ) -> Result<Vec<Token>, MyError> {
@@ -2912,7 +2991,7 @@ fn with_assigned(
                         })))
             // `VALUES(a)` is the row proposed, not the one being written.
             || within.is_some_and(|o| matches!(o.function.as_str(), "DEFAULT" | "VALUES"));
-        let Some(held) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
+        let Some(Assigned { held, truth }) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
             out.push(t.clone());
             j += 1;
             continue;
@@ -2942,8 +3021,19 @@ fn with_assigned(
             return Err(MyError::unsupported("an UPDATE that reads a column it has just given a DEFAULT or a random value"));
         }
         writes(held.len())?;
-        out.extend(held.iter().cloned());
-        j += if dotted { 3 } else { 1 };
+        let past = j + if dotted { 3 } else { 1 };
+        if *truth && is_condition(value, j, past, env.mode().pipes_as_concat) {
+            // A number, a parameter or a truth, as the boolean the column
+            // holds: `CASE WHEN (1)` is no condition.
+            let mut cast = held.clone();
+            cast.push(Token::raw("::BOOLEAN"));
+            let mut cast = wrap(cast);
+            cast[0].space = true;
+            out.extend(cast);
+        } else {
+            out.extend(held.iter().cloned());
+        }
+        j = past;
     }
     Ok(out)
 }
@@ -5978,6 +6068,41 @@ mod tests {
         }
         let params = |sql: &str| translate(sql.as_bytes(), lex(sql.as_bytes(), Mode::default()).unwrap(), &e, true).unwrap().params;
         assert_eq!(params("UPDATE uni SET x = ?, k = x WHERE k = ?"), 2);
+        // A boolean column is one where it is a condition, and the number it
+        // was given elsewhere.
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(
+            "CREATE TABLE flags (id INT PRIMARY KEY, a BOOLEAN, b BOOLEAN, n INT, label VARCHAR(9))",
+        )
+        .unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        let read = |list: &str| {
+            let sql = format!("UPDATE flags SET {list}");
+            let tokens = assigned_in_order(lex(sql.as_bytes(), Mode::default()).unwrap(), &e).unwrap();
+            render(&tokens).unwrap().split_once(", ").unwrap().1.replace(' ', "")
+        };
+        const TRUTH: &str = "((1)::BOOLEAN)";
+        for (rest, expected) in [
+            ("label = IF(a, 'on', 'off')", format!("label=IF({TRUTH},'on','off')")),
+            ("label = IF((flags.a), 'on', 'off')", format!("label=IF(({TRUTH}),'on','off')")),
+            ("b = NOT a", format!("b=NOT{TRUTH}")),
+            ("b = NOT (a)", format!("b=NOT({TRUTH})")),
+            ("b = !a", format!("b=!{TRUTH}")),
+            ("b = a AND n > 1", format!("b={TRUTH}ANDn>1")),
+            ("b = n > 1 OR a", format!("b=n>1OR{TRUTH}")),
+            ("b = a IS NOT TRUE", format!("b={TRUTH}ISNOTTRUE")),
+            ("n = CASE WHEN a THEN 1 ELSE 2 END", format!("n=CASEWHEN{TRUTH}THEN1ELSE2END")),
+            ("n = CASE b WHEN a THEN 1 END", "n=CASEbWHEN(1)THEN1END".to_string()),
+            ("b = a", "b=(1)".to_string()),
+            ("n = a + 1", "n=(1)+1".to_string()),
+            ("label = IF(a = 1, 'on', 'off')", "label=IF((1)=1,'on','off')".to_string()),
+            ("b = NOT a = 1", "b=NOT(1)=1".to_string()),
+            ("b = 1 = a AND n > 1", "b=1=(1)ANDn>1".to_string()),
+            ("b = n BETWEEN 0 AND a", "b=nBETWEEN0AND(1)".to_string()),
+        ] {
+            assert_eq!(read(&format!("a = 1, {rest}")), expected, "{rest}");
+        }
+        assert!(tr(&e, "UPDATE flags SET a = ?, label = IF(a, 'on', 'off')").replace(' ', "").contains("(CASEWHEN(($1)::BOOLEAN)THEN"));
         // ON DUPLICATE KEY UPDATE is assigned so too; the row proposed is
         // read as it was written.
         for (list, expected) in [
