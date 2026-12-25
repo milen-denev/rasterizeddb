@@ -123,6 +123,21 @@ pub(crate) fn in_a_body(database: &Database, body: &str) -> Option<String> {
     named(&views, body)
 }
 
+/// `text`, the query of a column's default or a `CHECK` with the bodies of the
+/// functions it calls in it, with the session's temporary relations by their
+/// real names, and whether a view is among them; `None` when it names none.
+pub(crate) fn in_a_default(database: &Database, text: &str) -> Option<(String, bool)> {
+    let own = crate::core::rql::own_temporaries::all().filter(|own| !own.is_empty())?;
+    let held = &database.views.temporary;
+    let temps: Vec<TempTable> = own
+        .iter()
+        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: held.holds(real) })
+        .collect();
+    let named = temp_tables::rewrite(&temps, text)?;
+    let views = temps.iter().any(|t| t.view && named.contains(&t.real));
+    Some((named, views))
+}
+
 /// The refusal of `text`, of a `SECURITY DEFINER` body that runs as `role`,
 /// for a temporary view it reads that neither that role nor a superuser made.
 ///

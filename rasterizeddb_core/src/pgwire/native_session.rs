@@ -1392,6 +1392,10 @@ impl NativeSession {
             if super::temp_tables::rewrite(&temps, stmt).is_some() || super::temp_sequences::may_name(&temps, stmt) {
                 return true;
             }
+            // A default's function may read one that a write does not name.
+            if !temps.is_empty() && crate::core::rql::functions::has_functions(database) && !crate::core::sql_scan::starts_with_keyword(stmt, "SELECT") {
+                return true;
+            }
         }
         if crate::core::rql::views::may_name_a_view(database, stmt).await
             || crate::core::rql::functions::may_call_a_routine(database, stmt).await

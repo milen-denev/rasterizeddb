@@ -62,8 +62,9 @@ pub(crate) enum Ask {
 /// Which of the session's temporary views a body reads by their names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Temporaries {
-    /// None: what a policy or a column's default reads is the same for every
-    /// session.
+    /// None. What a policy reads is the same for every session: a role would
+    /// choose the rows it may see by a temporary relation of its own. (Those
+    /// in a column's default are named apart: `pgwire::in_a_default`.)
     Unseen,
     /// Each, as the statement that calls it does.
     Seen,

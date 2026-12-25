@@ -477,3 +477,27 @@ async fn a_temporary_tables_sequence_is_found() {
     ])
     .await;
 }
+
+/// A function that a DEFAULT calls finds the session's temporary relations first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defaults_function_reads_the_temporary_relation() {
+    agree(&[
+        ("create table lim (n int)", &[]),
+        ("insert into lim values (1)", &[]),
+        ("create function fl() returns int language sql as 'select max(n) from lim'", &[]),
+        ("create function fp() returns int language sql set search_path = public, pg_temp as 'select max(n) from lim'", &[]),
+        ("create table dt (id int, a int default fl(), b int default fp())", &[]),
+        ("insert into dt (id) values (1)", &[]),
+        ("create temp view lim as select 7 as n", &[]),
+        ("insert into dt (id) values (2)", &[]),
+        ("drop view lim", &[]),
+        ("create temp table lim (n int)", &[]),
+        ("insert into lim values (9)", &[]),
+        ("insert into dt (id) values (3)", &[]),
+        ("update dt set a = default where id = 1", &[]),
+        ("drop table lim", &[]),
+        ("insert into dt (id) values (4)", &[]),
+        ("select * from dt order by id", &["1,9,1", "2,7,1", "3,9,1", "4,1,1"]),
+    ])
+    .await;
+}

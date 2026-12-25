@@ -66,7 +66,7 @@ mod temp_sequences;
 mod temp_tables;
 mod temp_views;
 pub(crate) use temp_tables::permanent_first;
-pub(crate) use temp_views::{in_a_body, of_a_caller};
+pub(crate) use temp_views::{in_a_body, in_a_default, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
 pub(crate) mod one_shard;
