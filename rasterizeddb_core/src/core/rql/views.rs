@@ -1782,6 +1782,9 @@ pub(crate) async fn with_marks(
 
 /// A view's stored `query` as this session reads it.
 pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<String, Refusal> {
+    // It is kept as it was written, and read as a statement is: a view that it
+    // names with a capital was no view.
+    let query: &str = &crate::core::sql_scan::fold_unquoted_identifiers(query);
     // `t COLLATE rdb_ci`, as a statement's own (`rql::collation_given`).
     let given = crate::core::rql::collation_given::given_in_a_query(query).map_err(|e| refusal("0A000", e))?;
     let query = given.as_deref().unwrap_or(query);

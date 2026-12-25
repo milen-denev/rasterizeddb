@@ -1399,6 +1399,9 @@ async fn a_table_named_with_capitals_is_its_makers() {
         "DROP TABLE Made",
         "COMMIT",
         "SELECT * FROM in_block",
+        // Its query names another view with a capital.
+        "CREATE VIEW Twice AS SELECT S.Id FROM Seen S",
+        "SELECT * FROM Twice",
     ] {
         ok(&db, &mut s, sql).await;
     }

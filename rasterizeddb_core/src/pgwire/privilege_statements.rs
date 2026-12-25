@@ -2340,7 +2340,9 @@ fn view_owner_refusal<'a>(
             return None;
         }
         let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);
-        let definition = spaced.as_deref().unwrap_or(&view.definition);
+        // (Kept as it was written: a table named with a capital was nobody's.)
+        let folded = crate::core::sql_scan::fold_unquoted_identifiers(spaced.as_deref().unwrap_or(&view.definition));
+        let definition: &str = &folded;
         // Whose rows the view's own clause locks: UPDATE besides, on one
         // column at least, as for a statement that locks them.
         let locked = match privilege == "SELECT" && locking_read(definition) {
