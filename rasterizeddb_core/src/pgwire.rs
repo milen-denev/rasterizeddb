@@ -25220,10 +25220,8 @@ where
             if !omit_description {
                 send_row_description(stream, &SHOW_ALL_COLUMNS.map(|name| (name, DbType::STRING)), &[]).await?;
             }
-            let mut names = session_values::SETTINGS.to_vec();
-            names.sort_unstable();
-            for name in names {
-                let Some(value) = show_parameter(state, name) else { continue };
+            for name in session_values::listed_settings() {
+                let Some(value) = show_parameter(state, &name.to_ascii_lowercase()) else { continue };
                 send_data_row(stream, &[Some(name.as_bytes()), Some(value.as_bytes()), Some(b"")]).await?;
             }
             send_command_complete(stream, "SHOW").await?;

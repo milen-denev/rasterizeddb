@@ -407,12 +407,66 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         schema_qualified_columns,
         scalar_functions_as_relations,
         whole_row_json,
+        catalogue_shapes,
     ] {
         if let Some(rewritten) = pass(&text) {
             text = Cow::Owned(rewritten);
         }
     }
     text
+}
+
+/// Two spellings of psql's: `pg_available_extensions() ae` (`\dx`), a
+/// relation here as it is without the parentheses, and `p.proargtypes[0]`
+/// (`\df f int`), an `oidvector`, whose text is kept here.
+fn catalogue_shapes(sql: &str) -> Option<String> {
+    let extensions = contains_ignore_ascii_case(sql, b"pg_available_extensions");
+    if !extensions && !contains_ignore_ascii_case(sql, b"proargtypes") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let mut start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        if word.eq_ignore_ascii_case("pg_available_extensions") {
+            let Some(rest) = sql[i..].trim_start().strip_prefix('(').and_then(|r| r.trim_start().strip_prefix(')')) else { continue };
+            let after = rest.trim_start();
+            let next: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            const NO_ALIAS: [&str; 14] = [
+                "WHERE", "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "JOIN", "LEFT", "ON", "INNER", "CROSS",
+            ];
+            let aliased = after.starts_with('"') || !next.is_empty() && !NO_ALIAS.iter().any(|w| next.eq_ignore_ascii_case(w));
+            let alias = if aliased { "" } else { " pg_available_extensions" };
+            let end = sql.len() - rest.len();
+            edits.push((start..end, format!("(SELECT name, default_version, comment FROM pg_available_extensions){alias}")));
+            i = end;
+        } else if word.eq_ignore_ascii_case("proargtypes") {
+            let Some(rest) = sql[i..].strip_prefix('[') else { continue };
+            let Some((at, rest)) = rest.split_once(']') else { continue };
+            let Ok(at) = at.trim().parse::<u16>() else { continue };
+            if start > 0 && bytes[start - 1] == b'.' {
+                start = sql[..start - 1].bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+            }
+            let end = sql.len() - rest.len();
+            let name = &sql[start..i];
+            edits.push((start..end, format!("CAST(nullif(split_part({name}, ' ', {}), '') AS bigint)", u32::from(at) + 1)));
+            i = end;
+        }
+    }
+    (!edits.is_empty()).then(|| put_in(sql, edits))
 }
 
 /// `text` with each of `edits`, parts of it that are apart, in any order, as
@@ -10642,6 +10696,15 @@ mod tests {
             "WHERE c.relname  ~  '^(t)$'  AND TRUE"
         );
         assert_eq!(catalog_syntax("SELECT x COLLATE \"C\", y COLLATE \"de_DE\""), "SELECT x , y COLLATE \"de_DE\"");
+        // psql 18's `\dx`, and `\df f int`.
+        assert_eq!(
+            catalog_syntax("SELECT ae.name FROM pg_catalog.pg_available_extensions() ae(name, default_version, comment)"),
+            "SELECT ae.name FROM (SELECT name, default_version, comment FROM pg_available_extensions) ae(name, default_version, comment)"
+        );
+        assert_eq!(
+            catalog_syntax("SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = p.proargtypes[0]"),
+            "SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = CAST(nullif(split_part(p.proargtypes, ' ', 1), '') AS bigint)"
+        );
         assert_eq!(catalog_syntax("SELECT 'r'::\"char\", c.oid::oid, t.oidx"), "SELECT 'r'::text, c.oid::bigint, t.oidx");
         assert_eq!(catalog_syntax("SELECT 'a'::name, b::pg_catalog.name, c::names"), "SELECT 'a'::varchar(63), b::varchar(63), c::names");
         assert_eq!(

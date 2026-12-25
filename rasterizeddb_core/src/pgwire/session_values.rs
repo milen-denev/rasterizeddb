@@ -1026,6 +1026,17 @@ pub(super) const SETTINGS: &[&str] = &[
     "checkpoint_timeout", "autovacuum", "shared_buffers", "listen_addresses", "port", "data_directory",
 ];
 
+/// The names `pg_settings` and `SHOW ALL` list: those above, and those this
+/// server keeps as PostgreSQL starts with them, each spelled and sorted as
+/// there.
+pub(super) fn listed_settings() -> Vec<&'static str> {
+    let kept = super::known_settings::names();
+    let mut all: Vec<&str> = kept.clone();
+    all.extend(SETTINGS.iter().filter(|name| !kept.iter().any(|k| k.eq_ignore_ascii_case(name))));
+    all.sort_unstable_by_key(|name| name.to_ascii_lowercase());
+    all
+}
+
 /// Functions that answer one value, which PostgreSQL also takes as a
 /// one-row relation named after the function (`SELECT * FROM
 /// current_schema()`, TypeORM's first statement).
@@ -1143,9 +1154,9 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
                 let open = name_end + (rest.len() - rest.trim_start().len());
                 name_end = matching_close(sql, open)? + 1;
             }
-            let rows: Vec<String> = SETTINGS
-                .iter()
-                .filter_map(|n| (session.setting)(n).map(|v| (n, v)))
+            let rows: Vec<String> = listed_settings()
+                .into_iter()
+                .filter_map(|n| (session.setting)(&n.to_ascii_lowercase()).map(|v| (n, v)))
                 .map(|(n, v)| {
                     format!(
                         "({n}, {v}, NULL::text, 'Ungrouped', '', NULL::text, 'user', 'string', 'default', NULL::text, NULL::text, NULL::text[], {v}, {v}, NULL::text, NULL::integer, false)",
@@ -1938,17 +1949,15 @@ fn wal_position(session: &Session) -> String {
 }
 
 /// `current_setting('name' [, missing_ok])`: the value as text, `NULL` for a
-/// missing one asked for with `missing_ok`, 42704 otherwise. `None` (left as
-/// written) when the name is not a string literal.
+/// missing one asked for with `missing_ok`, 42704 otherwise. A column's
+/// (`pg_settings`' own, as psql's `\dconfig` asks) is told among the settings
+/// that are listed. `None` (left as written) for any other expression.
 fn current_setting(args: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {
     let parts = crate::core::sql_scan::split_top_level(args, b',');
     let name = parts.first().map(|p| p.trim()).unwrap_or_default();
-    let Some(name) = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) else {
-        return Ok(None);
-    };
-    if name.contains('\'') {
-        return Ok(None);
-    }
+    let column = !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| is_identifier_byte(b) || b == b'.' || b == b'"');
     let missing_ok = match parts.get(1).map(|p| p.trim().to_ascii_lowercase()) {
         None => false,
         Some(flag) => match flag.as_str() {
@@ -1958,6 +1967,26 @@ fn current_setting(args: &str, session: &Session) -> Result<Option<String>, (&'s
         },
     };
     if parts.len() > 2 {
+        return Ok(None);
+    }
+    if column {
+        let arms: String = listed_settings()
+            .into_iter()
+            .map(|n| n.to_ascii_lowercase())
+            .filter_map(|n| (session.setting)(&n).map(|v| format!(" WHEN {} THEN {}", literal(&n), literal(&v))))
+            .collect();
+        // (No CASE without an arm.)
+        let arms = if arms.is_empty() { " WHEN '' THEN ''".to_string() } else { arms };
+        let other = match missing_ok {
+            true => "NULL::text".to_string(),
+            false => format!("CASE WHEN {name} IS NOT NULL THEN CAST(CAST('no setting that pg_settings lists: ' || {name} AS integer) AS text) END"),
+        };
+        return Ok(Some(format!("(CASE lower({name}){arms} ELSE {other} END)")));
+    }
+    let Some(name) = name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) else {
+        return Ok(None);
+    };
+    if name.contains('\'') {
         return Ok(None);
     }
     let key = name.to_ascii_lowercase();
@@ -2237,7 +2266,7 @@ mod tests {
             "SELECT t.current_user FROM t",
             "SELECT 1 AS current_user",
             "SELECT current_schema()",
-            "SELECT current_setting(name) FROM t",
+            "SELECT current_setting('a.' || name) FROM t",
             "SELECT user FROM t",
             "SELECT current_timestamp",
             "CREATE TABLE t (owner text DEFAULT current_user)",
@@ -2245,6 +2274,20 @@ mod tests {
         ] {
             assert_eq!(run(sql).unwrap(), None, "{sql}");
         }
+    }
+
+    /// psql's `\dconfig`. Breaks when a column's setting is left to an
+    /// evaluator that knows no session.
+    #[test]
+    fn a_columns_setting_is_told_among_those_listed() {
+        let sql = run("SELECT s.name, current_setting(s.name) AS v FROM t s").unwrap().expect("rewritten");
+        assert!(sql.starts_with("SELECT s.name, (CASE lower(s.name) WHEN 'application_name' THEN 'it''s' WHEN "), "{sql}");
+        assert!(sql.ends_with(" END) AS v FROM t s") && sql.contains("CAST("), "{sql}");
+        let sql = run("SELECT current_setting(name, true) FROM t").unwrap().expect("rewritten");
+        assert!(sql.ends_with(" ELSE NULL::text END) AS \"current_setting\" FROM t"), "{sql}");
+        let names = listed_settings();
+        assert!(names.contains(&"DateStyle") && !names.contains(&"datestyle") && names.contains(&"work_mem"));
+        assert!(names.windows(2).all(|w| w[0].to_ascii_lowercase() < w[1].to_ascii_lowercase()));
     }
 
     #[test]
