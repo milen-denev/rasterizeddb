@@ -1570,11 +1570,13 @@ struct TargetUse {
 /// A word that names a column of the target is a read of it, but for one that
 /// is written as something else: a SET target, an alias, a type, a function,
 /// another relation's column. Where the two cannot be told apart it is a
-/// read, so this may ask for more than PostgreSQL does, never for less.
+/// read, so this may ask for more than PostgreSQL does, never for less. In a
+/// `proxied` statement, another front end's, what [`kept_time`] finds is none.
 fn target_use(
     stmt: &str,
     target: &crate::core::rql::lock_set::RelationRef,
     insert: bool,
+    proxied: bool,
     columns: &[String],
     columns_of: &dyn Fn(&str) -> Vec<String>,
 ) -> Option<TargetUse> {
@@ -1610,7 +1612,8 @@ fn target_use(
         let (mut depth, mut naming) = (0usize, true);
         for i in set + 1..scope.end {
             match &toks[i] {
-                t if depth == 0 && ["WHERE", "FROM", "RETURNING"].iter().any(|kw| is_kw(t, kw)) => break,
+                // (`a IS DISTINCT FROM b` is in a value.)
+                t if depth == 0 && ["WHERE", "FROM", "RETURNING"].iter().any(|kw| is_kw(t, kw)) && !is_kw(&toks[i - 1], "DISTINCT") => break,
                 // A comma in an array is no next target.
                 Tok::Punct('[') => {
                     naming = false;
@@ -1627,6 +1630,16 @@ fn target_use(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    // What MySQL's ON UPDATE CURRENT_TIMESTAMP reads is not the statement's.
+    let mut kept: Vec<usize> = Vec::new();
+    if proxied {
+        for &i in &assigned {
+            if let Some((name, value)) = kept_time(&toks[..scope.end], i, &found.set) {
+                found.set.retain(|c| *c != name);
+                kept.extend(value);
             }
         }
     }
@@ -1689,7 +1702,7 @@ fn target_use(
                 found.whole |= item && depth == 0 && returning.is_some_and(|r| r < i);
             }
             Tok::Word { text, quoted } => {
-                if assigned.contains(&i) || named.iter().any(|n| n.contains(&i)) {
+                if assigned.contains(&i) || kept.contains(&i) || named.iter().any(|n| n.contains(&i)) {
                     continue;
                 }
                 let name = word_text(text, *quoted);
@@ -1722,6 +1735,65 @@ fn target_use(
     Some(found)
 }
 
+/// The column assigned at `at`, and the words in its value that name stored
+/// columns, when the value is the one the MySQL front end gives an `ON UPDATE
+/// CURRENT_TIMESTAMP` column no statement assigns
+/// (`mysql::translate::on_update_assignments`): `u = CASE WHEN a IS DISTINCT
+/// FROM (new a) [OR …] THEN CURRENT_TIMESTAMP ELSE u END`, each `a` a column
+/// of `set`. MySQL sets the column so for an account that has UPDATE alone.
+/// What stands in the parentheses is the statement's own, and is not among
+/// them.
+fn kept_time(toks: &[crate::core::rql::lock_set::Tok<'_>], at: usize, set: &[String]) -> Option<(String, Vec<usize>)> {
+    use crate::core::rql::lock_set::{Tok, column_key, find_at_depth, is_kw, word_text};
+    // A column, qualified or not: where its own name is, and what follows.
+    let column = |i: usize| -> Option<(usize, usize)> {
+        let name = if toks.get(i + 1) == Some(&Tok::Punct('.')) { i + 2 } else { i };
+        matches!(toks.get(name), Some(Tok::Word { .. })).then_some((name, name + 1))
+    };
+    let named = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => {
+            let name = word_text(text, *quoted);
+            crate::core::rql::collation::companion_of(&name).map_or(name.clone(), |(base, _)| base.to_string())
+        }
+        _ => String::new(),
+    };
+    let words = |i: usize, words: &[&str]| words.iter().enumerate().all(|(n, w)| toks.get(i + n).is_some_and(|t| is_kw(t, w)));
+    let Some(Tok::Word { text, quoted }) = toks.get(at) else { return None };
+    let own = column_key(text, *quoted);
+    if toks.get(at + 1) != Some(&Tok::Punct('=')) || !words(at + 2, &["CASE", "WHEN"]) {
+        return None;
+    }
+    let mut reads = Vec::new();
+    let mut i = at + 4;
+    loop {
+        let (name, next) = column(i)?;
+        let compared = named(name);
+        if compared.eq_ignore_ascii_case(&own) || !set.iter().any(|c| c.eq_ignore_ascii_case(&compared)) {
+            return None;
+        }
+        if !words(next, &["IS", "DISTINCT", "FROM"]) || toks.get(next + 3) != Some(&Tok::Punct('(')) {
+            return None;
+        }
+        reads.push(name);
+        // The word after its parenthesis.
+        i = find_at_depth(toks, next + 3..toks.len(), |_| true)?;
+        if words(i, &["OR"]) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !words(i, &["THEN", "CURRENT_TIMESTAMP", "ELSE"]) {
+        return None;
+    }
+    let (name, next) = column(i + 3)?;
+    if !named(name).eq_ignore_ascii_case(&own) || !words(next, &["END"]) {
+        return None;
+    }
+    reads.push(name);
+    Some((own, reads))
+}
+
 /// Whether `me`, who may do to `target` what its verb asks (`privilege`), may
 /// do the rest of what `stmt` does with it ([`TargetUse`]): SELECT on what it
 /// reads, on the table or by column, and UPDATE where an INSERT updates. An
@@ -1751,7 +1823,8 @@ fn target_use_allowed(
         })
     };
     let columns = columns_of(&target.name);
-    let Some(used) = target_use(stmt, target, insert, &columns, &columns_of) else {
+    let proxied = super::PROXIED_SESSION.try_with(|_| ()).is_ok();
+    let Some(used) = target_use(stmt, target, insert, proxied, &columns, &columns_of) else {
         return false;
     };
     if used.updates && !privileges::allows(rows, me, &target.name, "UPDATE") {
@@ -2812,11 +2885,15 @@ mod tests {
     use crate::core::rql::lock_set::{relation_references, tokens_spanned};
 
     fn used(sql: &str) -> TargetUse {
-        let columns = ["id".to_string(), "v".to_string()];
+        used_by(sql, false)
+    }
+
+    fn used_by(sql: &str, proxied: bool) -> TargetUse {
+        let columns = ["id".to_string(), "v".to_string(), "u".to_string()];
         let of = |table: &str| if table == "oth" { vec!["id".to_string(), "w".to_string()] } else { Vec::new() };
         let target = relation_references(sql).into_iter().find(|r| r.is_written()).expect(sql);
         let insert = written_as(sql, target.span.start) == Some("INSERT");
-        target_use(sql, &target, insert, &columns, &of).expect(sql)
+        target_use(sql, &target, insert, proxied, &columns, &of).expect(sql)
     }
 
     #[test]
@@ -2856,6 +2933,40 @@ mod tests {
         assert!(upsert.updates);
         assert_eq!(upsert.set, ["v", "id"]);
         assert!(!used("INSERT INTO sec VALUES (1, 2)").updates);
+    }
+
+    /// What the MySQL front end writes for an ON UPDATE CURRENT_TIMESTAMP
+    /// column reads nothing of the client's; the client's own values do.
+    #[test]
+    fn the_time_a_front_end_keeps_is_no_read() {
+        let kept = "CASE WHEN v IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE u END";
+        let cases: &[(String, &[&str], &[&str])] = &[
+            (format!("UPDATE sec SET v = 1, u = {kept}"), &[], &["v"]),
+            (format!("UPDATE sec SET v = 1, u = {kept} WHERE id = 3"), &["id"], &["v"]),
+            ("UPDATE sec SET v = id + 1, u = CASE WHEN v IS DISTINCT FROM (id + 1) THEN CURRENT_TIMESTAMP ELSE u END".into(), &["id"], &["v"]),
+            (
+                "UPDATE sec SET v = 1, id = 2, u = CASE WHEN \"v\" IS DISTINCT FROM ((1)) OR \"id\" IS DISTINCT FROM (2) \
+                 THEN CURRENT_TIMESTAMP ELSE \"u\" END"
+                    .into(),
+                &[],
+                &["v", "id"],
+            ),
+            (
+                "INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 1, \
+                 u = CASE WHEN \"sec\".\"v\" IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE \"sec\".\"u\" END"
+                    .into(),
+                &[],
+                &["v"],
+            ),
+            // Not that value: a column that is not assigned, more in it.
+            ("UPDATE sec SET v = 1, u = CASE WHEN id IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE u END".into(), &["id", "u"], &["v", "u"]),
+            ("UPDATE sec SET v = 1, u = CASE WHEN v IS DISTINCT FROM (1) THEN id ELSE u END".into(), &["v", "id", "u"], &["v", "u"]),
+        ];
+        for (sql, reads, set) in cases {
+            let found = used_by(sql, true);
+            assert_eq!((found.reads, found.whole, found.set), (reads.iter().map(|c| c.to_string()).collect(), false, set.iter().map(|c| c.to_string()).collect()), "{sql}");
+        }
+        assert_eq!(used(&cases[0].0).reads, ["v", "u"], "a client's own text reads them");
     }
 
     #[test]

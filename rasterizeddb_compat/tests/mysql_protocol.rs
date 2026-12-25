@@ -1453,6 +1453,42 @@ async fn mysql_upsert_by_an_account_that_may_not_read() {
     assert_eq!(told.last_insert_id(), 3);
 }
 
+/// An `ON UPDATE CURRENT_TIMESTAMP` column is set for an account that may
+/// write the table and not read it, as in MySQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_on_update_time_by_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute(
+        "CREATE TABLE stamped (id INT PRIMARY KEY, a INT, u DATETIME(6) DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP(6))",
+    )
+    .await
+    .unwrap();
+    root.execute("INSERT INTO stamped (id, a) VALUES (1, 1)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON stamped TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    let reset = "UPDATE stamped SET u = '2000-01-01 00:00:00'";
+    let stamped = "SELECT count(*) FROM stamped WHERE u > '2001-01-01 00:00:00'";
+    for (sql, changes) in [
+        ("UPDATE stamped SET a = 2", 1i64),
+        ("UPDATE stamped SET a = 2", 0),
+        ("INSERT INTO stamped (id, a) VALUES (1, 3) ON DUPLICATE KEY UPDATE a = 3", 1),
+        ("INSERT INTO stamped (id, a) VALUES (1, 4) ON DUPLICATE KEY UPDATE a = VALUES(a)", 1),
+    ] {
+        root.execute(reset).await.unwrap();
+        clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let (n,): (i64,) = sqlx::query_as(stamped).fetch_one(&mut root).await.unwrap();
+        assert_eq!(n, changes, "{sql}");
+    }
+    sqlx::query("UPDATE stamped SET a = ?").bind(9).execute(&mut clerk).await.unwrap();
+    for sql in ["UPDATE stamped SET a = a + 1", "UPDATE stamped SET a = 1 WHERE u IS NOT NULL", "SELECT a FROM stamped"] {
+        assert!(clerk.execute(sql).await.is_err(), "{sql}");
+    }
+}
+
 /// The counter moves past the ids a statement gave, though its account may not
 /// read them: the next id drawn is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
