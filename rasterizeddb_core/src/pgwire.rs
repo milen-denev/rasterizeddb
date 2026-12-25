@@ -22959,7 +22959,7 @@ where
         };
         t.owner.settle();
         database.note_temporaries(t.id, &temp_tables::emptied_at_the_end(state));
-        let clock = match database.prepare_transaction(t.id, &gid, keep) {
+        let clock = match database.prepare_transaction_as(t.id, &gid, Some(&state.principal.name), keep) {
             Ok(clock) => clock,
             Err(e) => {
                 let (code, msg) = fail(e);
@@ -23000,7 +23000,9 @@ where
         return Ok(Some(true));
     }
     let mut held = None;
-    let finished = database.end_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
+    // Its own role's to end, or a superuser's (`rdb-shard resolve`).
+    let by = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
+    let finished = database.end_prepared_as(&gid, by, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
         Ok(ended) => {
             advisory::prepared::release(database, ended.tx);

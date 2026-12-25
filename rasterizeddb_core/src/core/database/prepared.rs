@@ -19,6 +19,10 @@
 //! with such a line ("a malformed id") in each PREPARE, COMMIT PREPARED and
 //! ROLLBACK PREPARED: it would commit the first id's rows alone.
 //!
+//! **Whose it is.** The role that prepared it ends it, or a superuser, as in
+//! PostgreSQL ([`Database::end_prepared_as`]). The name is kept with its
+//! locks. One that an older server prepared has none, and is a superuser's.
+//!
 //! **Locks** (`prepared_held`). Its table, row and referenced-key locks stay
 //! its own to the outcome, and are written down for the next run, which takes
 //! them again before its database serves anyone.
@@ -383,6 +387,17 @@ impl Database {
         gid: &str,
         keep: impl FnOnce() -> Result<(), String>,
     ) -> Result<u64, String> {
+        self.prepare_transaction_as(tx, gid, None, keep)
+    }
+
+    /// [`Self::prepare_transaction`] by the role `by`, which may end it.
+    pub fn prepare_transaction_as(
+        &self,
+        tx: TxId,
+        gid: &str,
+        by: Option<&str>,
+        keep: impl FnOnce() -> Result<(), String>,
+    ) -> Result<u64, String> {
         if gid.is_empty() || gid.len() > 200 || gid.chars().any(|c| c.is_control() || c == '\n') {
             return Err("42601: a transaction identifier is 1 to 200 printable characters".to_string());
         }
@@ -441,6 +456,7 @@ impl Database {
             at,
             wrote: self.transactions.wrote_family(tx),
             touched: self.transactions.ssi.touched(tx),
+            by: by.map(str::to_string),
         };
         let named = held::write(&dir, tx, &kept)
             .map_err(|e| format!("58030: the transaction's locks could not be kept for its outcome: {e}"))
@@ -735,6 +751,19 @@ impl Database {
         at: Option<u64>,
         ended: impl FnOnce(),
     ) -> Result<Ended, String> {
+        self.end_prepared_as(gid, None, commit, at, ended)
+    }
+
+    /// [`Self::end_prepared`] for the role `by`, no superuser: refused
+    /// (42501) unless it prepared the transaction. `None` ends any.
+    pub fn end_prepared_as(
+        &self,
+        gid: &str,
+        by: Option<&str>,
+        commit: bool,
+        at: Option<u64>,
+        ended: impl FnOnce(),
+    ) -> Result<Ended, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
         let _claim = Finishing::claim(finishing_key(&self.prepared_path()?, gid))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
@@ -743,6 +772,16 @@ impl Database {
             self.prepared_whole()?.remove(gid).ok_or_else(missing)?
         };
         let tx = t.tx;
+        // (Under the claim: no other transaction takes the identifier.)
+        if let Some(by) = by {
+            let owner = held::prepared_by(&self.prepared_dir()?, tx)
+                .map_err(|e| format!("58030: who prepared transaction \"{gid}\" could not be read: {e}"))?;
+            if owner.as_deref() != Some(by) {
+                return Err("42501: permission denied to finish prepared transaction (HINT: Must be superuser or the user that \
+                            prepared the transaction.)"
+                    .to_string());
+            }
+        }
         // Whether its outcome is in the log already.
         let mut logged = false;
         // Its record for the peers, let go once the commit is durable.
