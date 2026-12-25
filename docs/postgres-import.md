@@ -476,7 +476,9 @@ the empty `search_path` a restore may run under (`nextval('public.s'::regclass)`
 **What does not**, said in a `WARNING` the session sends as `pg_dump` lists
 the relations (shown by `pg_dump --verbose` only): `GRANT`s; and, not named
 there, the engine's own column collations (`rdb_ci`, …; one made by
-`CREATE COLLATION` comes across). A policy `TO` a role needs that role on
+`CREATE COLLATION` comes across), `COLLATE "C"` of a column, the `INCLUDE`
+list of an index, and `COST`, `ROWS` and `PARALLEL` of a function. A policy
+`TO` a role needs that role on
 the target before the restore, as from PostgreSQL.
 `LANGUAGE javascript` functions restore into RasterizedDB only. Owners come across as the owning role's name; use
 `--no-owner` on a target without those roles (a server run with `--pg-auth
