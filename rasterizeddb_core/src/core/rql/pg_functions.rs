@@ -2384,6 +2384,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let oid = named_oid(&name).unwrap_or_else(|| regclass_oid(&name));
             // Where it is shown, the statement has the catalogue at hand.
             if args.len() == 2 && regclass_name(oid) == oid.to_string() {
+                // (`to_regclass(n)`.)
+                if matches!(&args[1], Value::Data { bytes, .. } if bytes.first() == Some(&0)) {
+                    return Ok(Value::Null);
+                }
                 return Err(format!("relation \"{}\" does not exist", text.trim().trim_matches('"')));
             }
             int_value(oid)

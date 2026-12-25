@@ -479,6 +479,16 @@ fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<
                     end = past;
                     continue;
                 }
+                // `'t'::text::regclass`.
+                None if kind.is_none() && bytes[from] == b'\'' && ["text", "varchar"].iter().any(|word| starts_with_keyword(ty, word)) => {
+                    let next = sql[past..].trim_start().strip_prefix("::").map(str::trim_start);
+                    let next = next.map(|ty| &ty[..ty.bytes().take_while(|b| is_identifier_byte(*b)).count()]);
+                    if next.is_some_and(|word| same(word).is_some()) {
+                        changed = true;
+                        end = past;
+                        continue;
+                    }
+                }
                 // Cut to its length, it is the name that is cut.
                 None if kind.is_some() && is_text(ty) && has_length(ty) => {
                     on = "::text".to_string();
@@ -536,6 +546,16 @@ fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<
     let left = if start > 0 && word(bytes.get(start - 1)) { " " } else { "" };
     let right = if word(bytes.get(end)) { " " } else { "" };
     Some((start..end, format!("{left}{literal}::{kind}{on}{right}")))
+}
+
+/// The label of the select item that is the call at `start..end`: the
+/// function's name, whatever the value is cast on to.
+fn under_its_name(sql: &str, start: usize, end: usize, name: &str) -> Option<(usize, usize, String)> {
+    let mut at = end;
+    while let Some(ty) = sql[at..].trim_start().strip_prefix("::").map(str::trim_start) {
+        at = sql.len() - ty.len() + ty.bytes().take_while(|b| is_identifier_byte(*b)).count();
+    }
+    crate::core::sql_scan::whole_select_item(sql, start, at).then(|| (at, at, format!(" AS {name}")))
 }
 
 /// Whether the value at `start..end` is what the statement puts out: a whole
@@ -1625,12 +1645,8 @@ fn rewrite_literals(
                     } else {
                         to_regproc(&text, as_oid, user_function, runs)
                     };
-                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
-                        true if end > close + 1 => " AS oid".to_string(),
-                        true => format!(" AS {}", sql[i..i + word_len].to_ascii_lowercase()),
-                        false => String::new(),
-                    };
-                    edits.push((i, end, value + &alias));
+                    edits.push((i, end, value));
+                    edits.extend(under_its_name(sql, i, end, &sql[i..i + word_len].to_ascii_lowercase()));
                     i = end;
                     continue;
                 }
@@ -1666,12 +1682,8 @@ fn rewrite_literals(
                         _ => return Err(("42602", "invalid name syntax".to_string())),
                     },
                 };
-                let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
-                    true if end > close + 1 => " AS oid".to_string(),
-                    true => format!(" AS {word}"),
-                    false => String::new(),
-                };
-                edits.push((i, end, value + &alias));
+                edits.push((i, end, value));
+                edits.extend(under_its_name(sql, i, end, word));
                 i = end;
                 continue;
             }
@@ -1696,12 +1708,8 @@ fn rewrite_literals(
                 let end = cast.map_or(close + 1, |t| sql.len() - t.len() + word);
                 let as_oid = cast.is_some() || compared_with_an_oid(sql, i, close + 1) || beside_a_regtype(sql, i, close + 1);
                 let value = text.map_or_else(|| "NULL".to_string(), |text| to_regtype(&text, as_oid, user_type, runs));
-                let alias = if crate::core::sql_scan::whole_select_item(sql, i, end) {
-                    format!(" AS {}", cast.map_or("to_regtype", |t| if t[..word].eq_ignore_ascii_case("oid") { "oid" } else { "to_regtype" }))
-                } else {
-                    String::new()
-                };
-                edits.push((i, end, format!("{value}{alias}")));
+                edits.push((i, end, value));
+                edits.extend(under_its_name(sql, i, end, "to_regtype"));
                 i = end;
                 continue;
             }
@@ -1735,12 +1743,22 @@ fn rewrite_literals(
                         }
                         _ => "NULL".to_string(),
                     };
-                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
-                        true if cast.is_some() => " AS oid",
-                        true => " AS to_regclass",
-                        false => "",
-                    };
-                    edits.push((i, end, value + alias));
+                    edits.push((i, end, value));
+                    edits.extend(under_its_name(sql, i, end, "to_regclass"));
+                    i = end;
+                    continue;
+                }
+                // Of a column or an expression, a row at a time. The name is
+                // what brings the statement its catalogue.
+                let inner = sql[open + 1..close].trim();
+                if !inner.is_empty() && !inner.contains('$') {
+                    let after = sql[close + 1..].trim_start();
+                    let cast = after.strip_prefix("::").map(str::trim_start).filter(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
+                    let end = cast.map_or(close + 1, |t| sql.len() - t.len() + 3);
+                    let name = format!("__regclass_name(rdb_regclass({inner}, false))");
+                    let value = if cast.is_some() || compared_with_an_oid(sql, i, close + 1) { format!("rdb_regclass({name})") } else { name };
+                    edits.push((i, end, value));
+                    edits.extend(under_its_name(sql, i, end, "to_regclass"));
                     i = end;
                     continue;
                 }
@@ -2630,7 +2648,7 @@ mod tests {
         assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now()' AS to_regprocedure, 'my_fn' AS to_regproc"));
         assert_eq!(
             f("SELECT to_regproc('now')::oid, to_regproc('abs'), to_regprocedure('abs(int)'), to_regprocedure('abs')").as_deref(),
-            Some("SELECT 1299 AS oid, NULL AS to_regproc, 'abs(integer)' AS to_regprocedure, NULL AS to_regprocedure")
+            Some("SELECT 1299 AS to_regproc, NULL AS to_regproc, 'abs(integer)' AS to_regprocedure, NULL AS to_regprocedure")
         );
         assert_eq!(
             f("SELECT to_regnamespace('public'), to_regnamespace('x'), 1 WHERE oid = to_regrole('r')").as_deref(),
@@ -2687,7 +2705,15 @@ mod tests {
         assert_eq!(r("SELECT to_regclass(('public.' || 'no' || 'such')::text)").as_deref(), Some("SELECT NULL AS to_regclass"));
         assert_eq!(r("SELECT to_regclass('pub' || 'lic.it''ems')").as_deref(), Some("SELECT NULL AS to_regclass"));
         // Computed from a column: left for the executor.
-        assert_eq!(r("SELECT to_regclass('public.' || n) FROM t"), None);
+        assert_eq!(
+            r("SELECT to_regclass('public.' || n) FROM t").as_deref(),
+            Some("SELECT __regclass_name(rdb_regclass('public.' || n, false)) AS to_regclass FROM t")
+        );
+        assert_eq!(
+            r("SELECT 1 FROM t JOIN pg_class c ON c.oid = to_regclass(t.n)").as_deref(),
+            Some("SELECT 1 FROM t JOIN pg_class c ON c.oid = rdb_regclass(__regclass_name(rdb_regclass(t.n, false)))")
+        );
+        assert_eq!(r("SELECT to_regclass($1)"), None);
     }
 
     #[test]
@@ -2699,7 +2725,7 @@ mod tests {
             run("SELECT to_regtype('int4'), to_regtype('pg_catalog.int4[]')::text, to_regtype('hstore'), to_regtype(NULL)"),
             "SELECT 'integer' AS to_regtype, 'integer[]'::text, NULL AS to_regtype, NULL AS to_regtype"
         );
-        assert_eq!(run("SELECT to_regtype('int4')::oid"), "SELECT 23 AS oid");
+        assert_eq!(run("SELECT to_regtype('int4')::oid"), "SELECT 23 AS to_regtype");
         assert_eq!(run("SELECT 1 FROM pg_type t WHERE t.oid = to_regtype('jsonb') ORDER BY t.oid"), "SELECT 1 FROM pg_type t WHERE t.oid = 3802 ORDER BY t.oid");
         assert_eq!(run("SELECT to_regtype('int4') = 23, 23 = to_regtype('int4')"), "SELECT 23 = 23, 23 = 23");
         assert_eq!(run("SELECT to_regtype('int4') = 'int8'::regtype"), "SELECT 23 = 20");
@@ -2722,7 +2748,7 @@ mod tests {
         assert_eq!(ok("SELECT 'nosuch'::regclass::text"), "SELECT __pg_reg_text('nosuch') AS text");
         assert_eq!(ok("SELECT 1 WHERE x = 'other.items'::regclass"), "SELECT 1 WHERE x = __pg_reg_oid('other.items')");
         assert_eq!(ok("SELECT to_regclass('items_i')"), "SELECT __pg_reg_text_or_null('items_i') AS to_regclass");
-        assert_eq!(ok("SELECT to_regclass('items_i')::oid"), "SELECT __pg_reg_oid_or_null('items_i') AS oid");
+        assert_eq!(ok("SELECT to_regclass('items_i')::oid"), "SELECT __pg_reg_oid_or_null('items_i') AS to_regclass");
         // A table's and a system catalogue's stay numbers, at no cost.
         assert_eq!(ok("SELECT 1 WHERE classid = 'pg_class'::regclass"), "SELECT 1 WHERE classid = 1259");
         assert!(!ok("SELECT 1 WHERE c.oid = 'items'::regclass").contains("__pg_reg"));
