@@ -1543,6 +1543,10 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
     if parents.is_empty() {
         return Ok(Ok(Rewrite::Unchanged));
     }
+    // A partition written below that is refused is told of by these names.
+    if let Some(rights) = &state.rights {
+        parents.iter().for_each(|l| rights.note_written_out(&l.parent.name));
+    }
     // Planned here every time: never from a parse learned for the parent.
     crate::core::rql::prepared::note_rewritten();
     let of = |name: &str| parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(name));

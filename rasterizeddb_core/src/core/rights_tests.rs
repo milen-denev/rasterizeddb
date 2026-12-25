@@ -117,14 +117,15 @@ async fn a_step_is_unasked_only_while_it_runs() {
 fn a_question_that_failed_keeps_its_own_code() {
     use crate::pgwire::sqlstate_for;
     for why in [Why::NotAsked, Why::Policies] {
-        assert_eq!(sqlstate_for(&refusal("t", Ok(why))), "42501");
+        assert_eq!(sqlstate_for(&refusal(Some("t"), Ok(why))), "42501");
+        assert_eq!(sqlstate_for(&refusal(None, Ok(why))), "42501");
     }
     for (said, code) in [
         ("canceling statement due to user request", "57014"),
         ("canceling statement due to lock timeout", "55P03"),
         ("could not serialize access due to concurrent update", "40001"),
     ] {
-        assert_eq!(sqlstate_for(&refusal("t", Err(said.to_string()))), code, "{said}");
+        assert_eq!(sqlstate_for(&refusal(Some("t"), Err(said.to_string()))), code, "{said}");
     }
 }
 
@@ -183,4 +184,17 @@ fn another_sessions_temporary_table_is_never_noted() {
         rights.note(name, ALL | FREE);
         assert_eq!(rights.allows(name, read, false, true), allowed, "{name}");
     }
+}
+
+/// A refused open of a name the engine made does not tell it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_tells_no_name_the_engine_made() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let of = |name: &str| Opens::new(rights(), &db, None, false, false, &format!("SELECT * FROM {name}"));
+    for name in ["__cte_tmp_0000000000000008_t", privileges::ACL_TABLE] {
+        let e = of(name).ask(true, name, Need::Open(TableMode::AccessShare)).await.unwrap_err();
+        assert_eq!(e, "permission denied for a relation this statement uses", "{name}");
+    }
+    let own = "__cte_tmp_0000000000000007_t";
+    assert_eq!(of(own).ask(true, own, Need::Open(TableMode::AccessShare)).await, Ok(()));
 }

@@ -14274,7 +14274,8 @@ where
     // (§7 Acquisition); the engine's entry then finds every lock held. A
     // plain statement's set is taken at the engine's entry.
     if crate::core::rql::cte::has_with_clause(stmt) || crate::core::rql::lock_set::names_a_subquery(stmt) {
-        if let Err(e) = crate::core::rql::executor::lock_statement_set(database, stmt).await {
+        let locks = Box::pin(crate::core::rql::executor::lock_statement_set(database, stmt));
+        if let Err(e) = crate::core::rights::held(state.opens(database, stmt), locks).await {
             if let Some(c) = &catalog {
                 crate::core::rql::cte::drop_temps(database, &c.temps, effective_tx).await;
             }

@@ -1189,7 +1189,7 @@ fn seed_fell_back(_pool: &StoragePool, _seed: &DbStorageProvider, _table_name: &
 /// removed, and a catalogue row written and tombstoned, for every relation of
 /// every statement naming `pg_type` or `pg_class` (a driver's connect read
 /// eight, 23 s on a debug build, past Npgsql's connect timeout).
-fn is_statement_scoped(table_name: &str) -> bool {
+pub(crate) fn is_statement_scoped(table_name: &str) -> bool {
     table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
         || table_name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
 }

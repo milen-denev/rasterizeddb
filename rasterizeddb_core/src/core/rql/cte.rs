@@ -1826,7 +1826,12 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
         .filter(|c| c.is_alphanumeric() || *c == '_')
         .take(24)
         .collect();
-    format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
+    let name = format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash);
+    // An item a client calls `tmp_<16 digits>_x` is no session's table.
+    if temporary_session(&name).is_some() {
+        return format!("{TEMP_TABLE_PREFIX}x{safe}_{index}_{hash:x}");
+    }
+    name
 }
 
 /// Replaces references to a CTE *as a relation*, leaving same-named columns
@@ -3667,6 +3672,8 @@ mod tests {
 
     #[test]
     fn temp_names_are_prefixed_and_never_shared() {
+        let named_as_a_table = temp_name("tmp_00000000000000a1_t", "WITH tmp_00000000000000a1_t AS (SELECT 1) SELECT 1", 0);
+        assert!(is_statement_relation(&named_as_a_table), "{named_as_a_table}");
         let a = temp_name("roles", "WITH roles AS (SELECT 1) SELECT 1", 0);
         let b = temp_name("roles", "WITH roles AS (SELECT 2) SELECT 2", 0);
         assert!(a.starts_with("__cte_roles_0_"));

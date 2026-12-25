@@ -1893,10 +1893,14 @@ pub(crate) fn not_asked(rows: &[AclRow], name: &str) -> bool {
 /// Whether `name` is the real name of a session's temporary table, and not
 /// of `session`'s, nor of one `rows` say is the role's own (`rows_with_own`):
 /// the catalogue has no owner for one, so that a text that names it is
-/// refused here. With no `session` known, any session's is.
+/// refused here. With no `session` known, any session's is. So is a relation
+/// another statement running now made for itself (a `WITH` item's).
 fn anothers_temporary(rows: &[AclRow], session: Option<u64>, name: &str) -> bool {
-    crate::core::rql::cte::temporary_session(name).is_some_and(|of| Some(of) != session)
-        && privileges::owner_of(rows, name).is_none()
+    let anothers = match crate::core::rql::cte::temporary_session(name) {
+        Some(of) => Some(of) != session,
+        None => crate::core::database::is_statement_scoped(name) && crate::core::cancel::is_temporary_of_another(name),
+    };
+    anothers && privileges::owner_of(rows, name).is_none()
 }
 
 /// The refusal of what only the owner of table `name` may do; `None` for its

@@ -620,6 +620,15 @@ pub(crate) fn temporary_dropped(name: &str) {
     let _ = STATEMENT_CANCEL.try_with(|c| c.temporaries.lock().retain(|t| t.name != name));
 }
 
+/// Whether relation `name` was made for another statement that runs now, a
+/// client's ([`running_statements`]), and not for this one.
+pub(crate) fn is_temporary_of_another(name: &str) -> bool {
+    fn made_it(statement: &StatementCancel, name: &str) -> bool {
+        statement.temporaries.lock().iter().any(|t| t.name.eq_ignore_ascii_case(name))
+    }
+    !STATEMENT_CANCEL.try_with(|c| made_it(c, name)).unwrap_or(false) && running_statements().iter().any(|s| made_it(s, name))
+}
+
 #[cold]
 fn drop_left(left: Vec<Temporary>) {
     let Some(runtime) = left.first().map(|t| t.runtime.clone()) else { return };

@@ -29,9 +29,16 @@
 //!   refused when the statement's text was not held to it
 //!   ([`Rights::note_held`]).
 //! - **Where it applies.** Only inside [`held`], which the front ends put
-//!   around what they hand to the executor. What runs outside a client's
-//!   statement (recovery, replication, a Raft apply, background work) has no
-//!   scope and is not asked.
+//!   around what they hand to the executor. What a missing scope means is
+//!   said once, at `OPENS`.
+//! - **Names the engine made.** A session's temporary table is that
+//!   session's in whatever it runs (a function's body, a trigger's, a `DO`
+//!   block), and what a statement made for itself (a `WITH` item, a derived
+//!   table, a set-returning function's rows, a catalogue view) that
+//!   statement's: `Rights::is_anothers_temporary`. The rows of a PL/pgSQL
+//!   loop, `NEW` and `OLD` are values in the text, and no relation.
+//! - **What a refusal says**: the relation the client wrote
+//!   (`Opens::told`). The log has the one that was opened.
 //! - **Ways out.** Each is a [`Step`], named where it is taken.
 //!
 //! `RDB_RELATION_GUARD` is `refuse` (the default), `log` (the open is allowed
@@ -140,6 +147,8 @@ struct Noted {
     relations: SmallVec<[(Box<str>, u8); 4]>,
     policies: Policies,
     lent: Vec<Lent>,
+    /// The partitioned tables that were written out as their partitions.
+    written_out: Vec<Box<str>>,
     /// Every partition's parent, once it was asked for.
     parents: Option<StdArc<HashMap<String, String>>>,
 }
@@ -168,9 +177,22 @@ impl Rights {
         self.role == role
     }
 
-    /// Whether `name` is the real name of another session's temporary table.
+    /// Whether `name` is the real name of another session's temporary table,
+    /// or of a relation another statement running now made for itself.
     fn is_anothers_temporary(&self, name: &str) -> bool {
-        crate::core::rql::cte::temporary_session(name).is_some_and(|session| session != self.temp_session)
+        match crate::core::rql::cte::temporary_session(name) {
+            Some(session) => session != self.temp_session,
+            None => crate::core::database::is_statement_scoped(name) && crate::core::cancel::is_temporary_of_another(name),
+        }
+    }
+
+    /// Partitioned table `parent`, which the statement names, is written out
+    /// as its partitions: a refusal of one of them names `parent`.
+    pub(crate) fn note_written_out(&self, parent: &str) {
+        let mut noted = self.noted.lock();
+        if !noted.written_out.iter().any(|p| p.eq_ignore_ascii_case(parent)) {
+            noted.written_out.push(parent.into());
+        }
     }
 
     /// Relation `name` was allowed, for what `bits` say. Another session's
@@ -382,18 +404,34 @@ impl Runs {
     }
 
     /// Whether `sql`, held to a role, names another session's temporary
-    /// table: not even its columns are the role's to be told.
+    /// table, or another statement's own relation: not even its columns are
+    /// the role's to be told.
     pub(crate) fn names_anothers_temporary(&self, sql: &str) -> bool {
         let Runs::Asked(opens) = self else { return false };
-        crate::core::sql_scan::contains_ignore_ascii_case(sql, b"__cte_tmp_")
+        let has = |prefix: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, prefix.as_bytes());
+        (has(crate::core::rql::cte::TEMP_TABLE_PREFIX) || has(crate::core::rql::catalog_views::TEMP_PREFIX))
             && crate::core::rql::lock_set::named_words(sql).iter().any(|w| opens.rights.is_anothers_temporary(&w.name))
     }
 }
 
 tokio::task_local! {
-    /// What the statement running here is held to; none where nothing is.
-    /// A spawned task has none: only the engine's own work is spawned, and
-    /// a scan's workers are given tables already opened.
+    /// What the statement running here is held to.
+    ///
+    /// **What a missing scope means.** `None` is a statement, or a step of
+    /// one, that [`Runs::Unasked`] named a reason for. No scope at all is
+    /// work that is no role's: recovery, replication, a Raft apply,
+    /// background work, the embedded API, a spawned task (only the engine's
+    /// own work is spawned, and a scan's workers are given tables already
+    /// opened), and the steps a front end takes between its hand-overs. An
+    /// open there is not asked about, for there is no role to ask of.
+    ///
+    /// It is never leave for a client's statement. A front end that hands
+    /// one, or a part of one, to the executor without [`held`] has a hole
+    /// here, which nothing sees as it runs: so every hand-over is listed in
+    /// `slots_source_tests` (`HAND_OVERS`, `NATIVE_HAND_OVERS`,
+    /// `COLUMNAR_HAND_OVERS`), and a new one fails that test until it is put
+    /// inside [`held`] and listed. A statement that noted nothing is held to
+    /// notes that allow nothing, not left without a scope.
     static OPENS: Option<Opens>;
     /// Set while a query is described by its text alone ([`by_text`]).
     static BY_TEXT: ByText;
@@ -584,12 +622,16 @@ enum Why {
     Policies,
 }
 
-/// What the client is told of a refused open of table `name`. When it could
+/// What the client is told of a refused open of table `told` ([`Opens::told`]);
+/// with no name for one the engine made and the client did not write. When it could
 /// not be asked about (a cancel, a lock's timeout, a write conflict) it is
 /// refused as that, by its own code, which a client may try again.
-fn refusal(name: &str, why: Result<Why, String>) -> String {
+fn refusal(told: Option<&str>, why: Result<Why, String>) -> String {
     match why {
-        Ok(_) => format!("permission denied for table {name}"),
+        Ok(_) => match told {
+            Some(name) => format!("permission denied for table {name}"),
+            None => "permission denied for a relation this statement uses".to_string(),
+        },
         Err(e) => e,
     }
 }
@@ -611,7 +653,7 @@ impl Opens {
             && mode() != Mode::Log
         {
             unread.store(true, Ordering::Relaxed);
-            return Err(refusal(name, refused));
+            return Err(refusal(self.told(here, name).await.as_deref(), refused));
         }
         log::warn!(
             "relation guard: role \"{}\" opened \"{name}\" ({need:?}), which its statement was not allowed ({refused:?})",
@@ -624,7 +666,35 @@ impl Opens {
             self.rights.note(name, ALL | FREE);
             return Ok(());
         }
-        Err(refusal(name, refused))
+        Err(refusal(self.told(here, name).await.as_deref(), refused))
+    }
+
+    /// The name a client is told a refused open of `name` by: of a partition
+    /// reached through a table it wrote, that table's; `None` for a name the
+    /// engine made.
+    async fn told(&self, here: bool, name: &str) -> Option<String> {
+        if !here {
+            return None;
+        }
+        let key = self.database.resolve_key(name).unwrap_or_else(|| name.to_string());
+        let written_out = self.rights.noted.lock().written_out.clone();
+        if !written_out.is_empty() {
+            let parents = self.parents(&key).await.ok()?;
+            // (The outermost: one between may be the engine's to have written.)
+            let written = above(&parents, &key).into_iter().rev().find(|parent| written_out.iter().any(|w| w.eq_ignore_ascii_case(parent)));
+            if written.is_some() {
+                return written;
+            }
+        }
+        if privileges::is_protected_catalog(&key) {
+            return None;
+        }
+        if privileges::engine_relation(&key) {
+            // A client's own table may begin as those do: it has an owner.
+            let acl = privileges::load_settled(&self.database, self.tx).await.ok()?;
+            privileges::owner_of(&acl, &key)?;
+        }
+        Some(key)
     }
 
     /// What of `need` nothing allows; `None`, and noted, when it is allowed.
@@ -708,6 +778,8 @@ impl Opens {
             if session == self.rights.temp_session {
                 return ALL | FREE;
             }
+        } else if self.rights.is_anothers_temporary(name) {
+            return 0;
         } else if privileges::open_to_all(acl, name) {
             bits = READ | WRITES | LOCK;
         } else if crate::pgwire::privilege_statements::not_asked(acl, name) {
