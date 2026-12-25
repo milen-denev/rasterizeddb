@@ -556,6 +556,11 @@ a filtered index that is not unique is built over every row.
 - **A parameter or variable that is a column** of `SELECT … INTO`, or of a
   `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
   `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
+- **A whole-number parameter** (`tinyint`, `smallint`, `int`, `bigint`) has
+  its declared type in what a query answers: `@p + 1` over an `int` is an
+  `int`, and past it error 8115 as in SQL Server (`@p * 100000`; declare it
+  `bigint`, or cast it). A value its declared type does not hold is a
+  `bigint`.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`
@@ -636,6 +641,8 @@ return NULL.
   `varbinary(max)`.
 - `10e0 % 3` returns a value here, where SQL Server fails with error 402
   (no modulo of a `float`).
+- Arithmetic between two `tinyint` values is a `smallint`: `200 + 100` is
+  300, where SQL Server fails with 8115. `ISNULL(@smallint, 0)` is an `int`.
 - A float-to-integer overflow fails with 8115 here, SQL Server's 232.
 - `1.0/3` comes back at a different scale (the engine's NUMERIC rules, not
   SQL Server's precision-and-scale arithmetic).

@@ -659,6 +659,8 @@ struct Session {
     /// Whether each `$n` of the statement being forwarded is declared a
     /// number (`inline_params` writes those bare, everything else quoted).
     bound_numbers: Vec<bool>,
+    /// The whole-number type each of them is declared, if one.
+    bound_wholes: Vec<Option<Whole>>,
     /// The declared spellings of tables and columns (`translate::NAMES_TABLE`).
     names: NameCache,
     /// The statement being forwarded's explicit aliases
@@ -824,6 +826,7 @@ pub(crate) async fn serve_connection(
         conn_id,
         login_shown,
         bound_numbers: Vec::new(),
+        bound_wholes: Vec::new(),
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
@@ -1508,6 +1511,41 @@ fn value_of(oid: u32, text: Option<String>) -> Value {
     }
 }
 
+/// A whole-number type a parameter is declared: the engine type its value is
+/// sent as, and the values it holds.
+type Whole = (u32, std::ops::RangeInclusive<i64>);
+
+/// `None` for a type that is no whole number. The engine has no parameter
+/// type of a tinyint's width: a smallint, as its arithmetic over a tinyint
+/// column gives.
+fn whole_type(declared: &[Token]) -> Option<Whole> {
+    Some(match declared.first()?.upper()?.as_str() {
+        "TINYINT" => (21, 0..=i64::from(u8::MAX)),
+        "SMALLINT" => (21, i64::from(i16::MIN)..=i64::from(i16::MAX)),
+        "INT" | "INTEGER" => (23, i64::from(i32::MIN)..=i64::from(i32::MAX)),
+        "BIGINT" => (20, i64::MIN..=i64::MAX),
+        _ => return None,
+    })
+}
+
+/// The engine type a parameter declared a number is parsed with: a whole
+/// number's declared one, so that `@p + 1` over an int is an int, and
+/// overflows as one. A value past its declared type stays a bigint, and a
+/// fraction a numeric: neither is cut. 0 for what does not read as a number.
+/// A NULL (`value` of `None`) has its type where `nulls`.
+fn number_oid(value: Option<&str>, whole: Option<&Whole>, nulls: bool) -> u32 {
+    let Some(t) = value.map(str::trim) else {
+        return whole.filter(|_| nulls).map_or(0, |w| w.0);
+    };
+    if let Ok(n) = t.parse::<i64>() {
+        whole.filter(|w| w.1.contains(&n)).map_or(20, |w| w.0)
+    } else if !t.is_empty() && t.parse::<f64>().is_ok_and(f64::is_finite) {
+        1700
+    } else {
+        0
+    }
+}
+
 /// `@a int, @b nvarchar(10) OUTPUT` as (name, string, oid).
 fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
     let tokens = lex::lex(text).map_err(|e| TsqlError::syntax(e.0))?;
@@ -1533,7 +1571,7 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
         };
         let number = matches!(
             ty.as_str(),
-            "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
+            "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "DECIMAL" | "DEC" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
         );
         let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
         out.push((name.clone(), string, oid, number, ansi, declared));
@@ -2278,29 +2316,29 @@ impl Session {
     }
 
     /// The types `params` are parsed with: a value whose parameter was
-    /// declared a number (`@p int`, `@p decimal(9,2)`) as one, bigint or
-    /// numeric, as the MySQL front end types a bound number
-    /// (`retype_for_numbers`). Untyped, `@P2 < @P3` bound to -7 and -9
+    /// declared a number (`@p int`, `@p decimal(9,2)`) as one
+    /// ([`number_oid`]). Untyped, `@P2 < @P3` bound to -7 and -9
     /// compared the two as text and answered true. A value that does not
     /// read as a number, and every other parameter, stays as declared.
-    fn declared_oids(&self, params: &[(i16, Option<Vec<u8>>, u32)]) -> Vec<u32> {
+    ///
+    /// A NULL has its type in a plain read, whose column is then the same
+    /// whatever a prepared statement is run with; what a write stores takes
+    /// a NULL of any type, and one of a type could be refused there.
+    fn declared_oids(&self, sql: &str, params: &[(i16, Option<Vec<u8>>, u32)]) -> Vec<u32> {
+        let whole = |k: usize| self.bound_wholes.get(k).and_then(Option::as_ref);
+        let nulls = params.iter().enumerate().any(|(k, p)| p.1.is_none() && whole(k).is_some()) && is_plain_select(sql);
         params
             .iter()
             .enumerate()
             .map(|(k, (format, value, oid))| {
                 let number = self.bound_numbers.get(k).copied().unwrap_or(false);
-                match value.as_deref().and_then(|v| std::str::from_utf8(v).ok()) {
-                    Some(t) if number && *oid == 0 && *format == 0 => {
-                        let t = t.trim();
-                        if t.parse::<i64>().is_ok() {
-                            20
-                        } else if !t.is_empty() && t.parse::<f64>().is_ok_and(f64::is_finite) {
-                            1700
-                        } else {
-                            *oid
-                        }
-                    }
-                    _ => *oid,
+                if !number || *oid != 0 || *format != 0 {
+                    return *oid;
+                }
+                match value.as_deref().map(std::str::from_utf8) {
+                    Some(Err(_)) => 0,
+                    Some(Ok(t)) => number_oid(Some(t), whole(k), nulls),
+                    None => number_oid(None, whole(k), nulls),
                 }
             })
             .collect()
@@ -2314,7 +2352,7 @@ impl Session {
         capture: bool,
         extra: Option<&(String, Vec<String>)>,
     ) -> io::Result<Outcome> {
-        let oids = self.declared_oids(params);
+        let oids = self.declared_oids(sql, params);
         if let Err(refused) = self.limit_recursion().await {
             return Ok(Outcome::Failed(refused, false));
         }
@@ -2842,6 +2880,10 @@ impl Session {
         };
         self.bound_numbers = match params {
             Some(p) => p.used.lock().iter().map(|&k| p.decls[k].3).collect(),
+            None => Vec::new(),
+        };
+        self.bound_wholes = match params {
+            Some(p) => p.used.lock().iter().map(|&k| whole_type(&p.decls[k].5)).collect(),
             None => Vec::new(),
         };
         let capture = matches!(forward.kind, Kind::Insert { identity: Some(_), .. });
@@ -7880,6 +7922,38 @@ mod inline_tests {
         // A NUL is not written in; a missing parameter is no statement.
         assert!(inline_params("SELECT $1", &[text("a\0b")], &[false]).is_none());
         assert!(inline_params("SELECT $2", &[text("a")], &[false]).is_none());
+    }
+
+    /// A whole number is sent as the type its parameter is declared, and one
+    /// that type does not hold as a bigint, never cut.
+    #[test]
+    fn a_whole_number_has_its_declared_type() {
+        let decls = parse_declarations("@t tinyint, @s smallint, @i int, @g INTEGER = 1, @b bigint, @d decimal(9, 2), @n nvarchar(9)").unwrap();
+        let oid = |name: &str, value: Option<&str>, nulls: bool| {
+            let d = decls.iter().find(|d| d.0 == name).unwrap();
+            number_oid(value, whole_type(&d.5).as_ref(), nulls)
+        };
+        for (name, value, want) in [
+            ("t", "255", 21),
+            ("t", "256", 20),
+            ("t", "-1", 20),
+            ("s", "-32768", 21),
+            ("s", "32768", 20),
+            ("i", "2147483647", 23),
+            ("i", "2147483648", 20),
+            ("i", "1.5", 1700),
+            ("i", "x", 0),
+            ("g", "7", 23),
+            ("b", "7", 20),
+            ("b", "9223372036854775808", 1700),
+            ("d", "7", 20),
+            ("d", "7.00", 1700),
+        ] {
+            assert_eq!(oid(name, Some(value), false), want, "{name} {value}");
+        }
+        assert_eq!((oid("i", None, true), oid("i", None, false), oid("d", None, true)), (23, 0, 0));
+        assert!(whole_type(&decls[6].5).is_none());
+        assert!(decls[..6].iter().all(|d| d.3) && !decls[6].3);
     }
 
     #[test]

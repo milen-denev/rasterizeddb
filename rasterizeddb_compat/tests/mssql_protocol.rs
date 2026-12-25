@@ -6164,6 +6164,63 @@ async fn tiberius_a_parameter_keeps_its_type_in_a_made_table() {
     assert_eq!(number(&e), Some(40000), "{e}");
 }
 
+/// A whole-number parameter has its declared type in what a query answers:
+/// `@P1 + 1` over an int is an int (it was a bigint, which GetInt32
+/// refuses), and overflows as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_whole_number_parameter_keeps_its_type() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Wp (Id int PRIMARY KEY, B bigint); INSERT INTO Wp VALUES (1, 5), (2, 3000000000)").await.unwrap();
+    for (sql, want) in [
+        ("SELECT @P1", 5),
+        ("SELECT @P1 + 1", 6),
+        ("SELECT 10-@P1", 5),
+        ("SELECT -@P1", -5),
+        ("SELECT @P1 / 2", 2),
+        ("SELECT @P1 + @P1", 10),
+        ("SELECT ISNULL(@P1, 0)", 5),
+        ("SELECT COALESCE(@P1, 0) * 2", 10),
+        ("SELECT CASE WHEN @P1 > 3 THEN @P1 ELSE 0 END", 5),
+        ("SELECT SUM(@P1) FROM Wp", 10),
+        ("SELECT AVG(@P1) FROM Wp", 5),
+        ("SELECT MAX(@P1) FROM Wp", 5),
+        ("SELECT Id + @P1 FROM Wp WHERE Id = 1", 6),
+    ] {
+        let r = c.query(sql, &[&5i32]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r[0].try_get::<i32, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}")), Some(want), "{sql}");
+    }
+    // The same statement with other values: negative, and a NULL.
+    for v in [Some(-7i32), None, Some(i32::MIN), Some(3)] {
+        let r = c.query("SELECT @P1, @P1 + 1, ISNULL(@P1, 0)", &[&v]).await.unwrap().into_first_result().await.unwrap();
+        let got: Vec<Option<i32>> = (0..3).map(|k| r[0].try_get::<i32, _>(k).unwrap()).collect();
+        assert_eq!(got, [v, v.map(|v| v + 1), v.or(Some(0))], "{v:?}");
+    }
+    // The other widths.
+    let r = c.query("SELECT @P1, @P1 + @P1, @P1 + 1", &[&7i16]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<i16, _>(0), r[0].get::<i16, _>(1), r[0].get::<i32, _>(2)), (Some(7), Some(14), Some(8)));
+    let r = c.query("SELECT @P1, @P1 + 1", &[&200u8]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<u8, _>(0), r[0].get::<i32, _>(1)), (Some(200), Some(201)));
+    let r = c.query("SELECT @P1, @P1 * 100000", &[&50000i64]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<i64, _>(0), r[0].get::<i64, _>(1)), (Some(50000), Some(5_000_000_000)));
+    let r = c.query("SELECT SUM(@P1) FROM Wp", &[&50000i64]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r[0].get::<i64, _>(0), Some(100_000));
+    // Past the type: SQL Server's 8115, not another number.
+    for sql in ["SELECT @P1 * 100000", "SELECT @P1 + 2147483647", "SELECT ISNULL(@P1, 0) * 100000"] {
+        let e = match c.query(sql, &[&50000i32]).await {
+            Ok(rows) => rows.into_first_result().await.expect_err(sql),
+            Err(e) => e,
+        };
+        assert_eq!(number(&e), Some(8115), "{sql}: {e}");
+    }
+    // Beside a bigint column, compared or added, a bigint.
+    let r = c.query("SELECT B + @P1 FROM Wp WHERE B > @P1 ORDER BY B", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r.iter().map(|r| r.get::<i64, _>(0)).collect::<Vec<_>>(), [Some(3_000_000_005)]);
+    // sp_executesql's own declarations.
+    let r = batch(&mut c, "EXEC sp_executesql N'SELECT @a + 1', N'@a INTEGER', @a = 4").await.unwrap();
+    assert_eq!(int(&r[0]), [5]);
+}
+
 /// What drivers and tools SET at connect is taken; a name that is no option
 /// is 195 and a value the engine does not work by is refused, where both
 /// were passed over.

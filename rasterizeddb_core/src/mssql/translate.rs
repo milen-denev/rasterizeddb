@@ -6263,6 +6263,10 @@ fn rewrite_select_inner(
         // `1 AS [c]` and reads it with GetInt32); the engine's is a bigint.
         let int_literal = matches!(&expr[..], [t] if matches!(&t.tok, Tok::Num(n)
             if n.parse::<i32>().is_ok()));
+        // A tinyint parameter alone: a tinyint. The type it is bound with is
+        // a smallint (`conn::whole_type`).
+        let tinyint = name_items && !cx.past_select_list && matches!(&expr[..], [t] if matches!(&t.tok, Tok::UserVar(p)
+            if cx.env.param(p).is_some() && whole_parameter(p, cx) == Some("TINYINT")));
         let env = cx.env;
         // A decimal expression typed as SQL Server types it (not by its
         // values): `COALESCE(price, 0.0)` keeps the column's scale.
@@ -6322,6 +6326,10 @@ fn rewrite_select_inner(
         if int_literal {
             let n = render_text(&rewritten);
             rewritten = vec![Token::raw(format!("CAST({n} AS integer)"))];
+        }
+        if tinyint {
+            let p = render_text(&rewritten);
+            rewritten = vec![Token::raw(format!("CAST({p} AS utinyint)"))];
         }
         // An expression only: a column is sorted by as itself. Sent as the
         // output's alias, `ORDER BY [d].[Id]` over a join lost the column's
@@ -7293,11 +7301,20 @@ fn integer_column(arg: &[Token], cx: &Cx) -> bool {
     integer_column_type(arg, cx).is_some()
 }
 
+/// The whole-number type the parameter or variable `name` is declared.
+fn whole_parameter(name: &str, cx: &Cx) -> Option<&'static str> {
+    let ty = cx.env.declared_type(name)?.first()?.upper()?;
+    ["TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT"].into_iter().find(|t| *t == ty)
+}
+
 /// The SQL Server result type of SUM / AVG over `arg` when it is one
-/// integer column: `integer` for tinyint, smallint and int, `bigint` for a
-/// bigint.
+/// integer column or parameter: `integer` for tinyint, smallint and int,
+/// `bigint` for a bigint.
 fn integer_column_type(arg: &[Token], cx: &Cx) -> Option<&'static str> {
     use crate::core::db_type::DbType as D;
+    if let [Token { tok: Tok::UserVar(name), .. }] = arg {
+        return whole_parameter(name, cx).map(|t| if t == "BIGINT" { "bigint" } else { "integer" });
+    }
     let (qualifier, name) = match arg {
         [c] => (None, c.ident()),
         [q, d, c] if d.is_op(".") => (q.ident().map(str::to_lowercase), c.ident()),
@@ -11070,6 +11087,7 @@ mod tests {
         fn declared_type(&self, name: &str) -> Option<std::sync::Arc<[Token]>> {
             let ty = match name {
                 "p0" => "int",
+                "p2" => "tinyint",
                 "p1" | "digits" => "nvarchar(20)",
                 "n" => "decimal(9, 2)",
                 "none" | "finer" => "datetime2",
@@ -11096,6 +11114,11 @@ mod tests {
                 "p1" => Some(ParamSlot {
                     index: 1,
                     string: true,
+                    ansi: false,
+                }),
+                "p2" => Some(ParamSlot {
+                    index: 0,
+                    string: false,
                     ansi: false,
                 }),
                 _ => None,
@@ -11132,6 +11155,21 @@ mod tests {
 
     fn tr(e: &TestEnv, sql: &str) -> String {
         tr_named(e, sql).replace(r#" AS "?column?""#, "")
+    }
+
+    /// SUM and AVG of a parameter are of SQL Server's type, and a tinyint one
+    /// alone is a tinyint.
+    #[test]
+    fn a_whole_number_parameter_keeps_its_width() {
+        let e = env();
+        let spaces = |s: &str| s.replace(' ', "");
+        assert_eq!(spaces(&tr(&e, "SELECT SUM(@p0)")), "SELECT((sum($1)))::integer");
+        assert_eq!(spaces(&tr(&e, "SELECT AVG(@p0)")), "SELECT(trunc(avg($1)))::integer");
+        assert_eq!(spaces(&tr(&e, "SELECT @p2")), "SELECTCAST($1ASutinyint)");
+        // Beside anything else, and in a condition, as it is.
+        assert_eq!(spaces(&tr(&e, "SELECT @p2 + 1")), "SELECT$1+1");
+        assert_eq!(spaces(&tr(&e, "SELECT @p0")), "SELECT$1");
+        assert!(tr(&e, "SELECT a FROM t WHERE a = @p2").ends_with("= $1"));
     }
 
     /// A parameter that is a column of the table a query makes has its
