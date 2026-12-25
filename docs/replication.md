@@ -104,8 +104,14 @@ whole family:
   sub-transactions interleave and concatenating them by id would put an `UPDATE`
   before the `INSERT` it depends on.
 
-Two details that matter for correctness:
+Three details that matter for correctness:
 
+- **The numbers of sequences travel.** A row is sent with the number that its
+  `SERIAL`, identity or `nextval(…)` column was given here, and the peer's
+  counter follows it. (Before 1.2.10 each node counted for itself, and a rolled
+  back insert was enough for one key to name two different rows.) An `UPDATE`
+  that calls `nextval` or `setval` is sent whole, so it is refused (`0A000`)
+  unless it names one row by its primary key.
 - **The statement recorded is the one that ran.** Where the engine rewrites a
   statement — a JSON document decomposed into its shadow table — capture happens
   at the leaf, after the rewrite, so a generated UUID travels as a literal
@@ -204,6 +210,9 @@ sends is applied whatever this node can reach, because its origin has committed
 it: a node that comes back takes its peers' records first and is counted by them
 as soon as it does. (Before 1.2.10 such a node refused them, and restarting a
 strict cluster node by node could end with every node refusing writes.)
+
+Start a new, empty node once without `--replication-strict`: at its first start
+it writes its role catalogue, which a strict node with no peer refuses.
 
 The price is write availability: under `sync` with one peer, losing either node
 stops writes on the other. Use `majority` to keep writing through the loss of a
@@ -743,6 +752,18 @@ literal.
 
 Values the *engine* generates internally are not affected — see §3.1.
 
+**Sequences are counted by each node.** What a node has not received it does not
+count past, so two nodes that take a number from one sequence at the same moment
+can take the same one, and the second row to arrive meets the first (`23505` on
+the peer). Insert into such a table on one node, give each node a sequence of
+its own (`START 1 INCREMENT BY 2` and `START 2 INCREMENT BY 2`) and name it in
+the statement, or use `UUID` keys.
+
+**A session's temporary tables** are made on the peers too, in memory, since a
+later write may read them. A peer that is restarted has lost them: statements
+that write only such a table are passed over from then on, and an `UPDATE` or
+`DELETE` of a permanent table that reads one stops the stream.
+
 ### 9.2 What authentication does not cover
 
 `pinned` and `ca` establish that the peer holds a certificate this cluster
@@ -807,15 +828,28 @@ runs 1.2.10:
 - `SET EXPRESSION`, `DROP EXPRESSION`, `DROP IDENTITY`, `SET GENERATED` and the
   options of an identity column's sequence;
 - `EXCLUDE` constraints, `UNIQUE NULLS NOT DISTINCT` and `DEFERRABLE` keys;
-- `DROP COLUMN … CASCADE` of a column that a generated column reads.
+- `DROP COLUMN … CASCADE` of a column that a generated column reads;
+- a `PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` constraint of a column-only table;
+- `REPLICA IDENTITY`.
 
 A peer that this node has not reached since it started counts as one that has
 not said so. Start that peer, or remove it from this node's peers. Partitions
 are made, attached and detached while a peer is away; only one that has said
 that it is older stops those that need any of this.
 
-Two things are not checked. A 1.2.9 node refuses an `UPDATE` of a column-only
-table, and with the `abort` policy the stream stops there until the node is
-upgraded. And it reads a time written without an offset as UTC, whatever
-`TimeZone` the session has that wrote it, so its rows differ: keep the sessions
-that write in UTC until every node runs 1.2.10.
+In a column-only table, `UPDATE`, `INSERT … ON CONFLICT` and most forms of
+`ALTER TABLE` are refused (`0A000`) while a peer has said that it is older.
+
+These are not checked. While a 1.2.9 node is among them:
+
+- Keep the sessions that write in UTC, and `DateStyle` at `ISO`. A 1.2.9 node
+  reads a time written without an offset as UTC, whatever `TimeZone` the
+  session has that wrote it, and refuses a date written day first.
+- Do not insert into a table with a stored generated column on a 1.2.10 node.
+  A 1.2.9 node refuses the row, from another 1.2.9 node as well, and with the
+  `abort` policy the stream stops there until it is upgraded.
+- Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
+  takes them and does not enforce them, and a 1.2.10 peer does.
+- Row security policies are kept by a 1.2.9 node and not enforced there.
+- Close the sessions that have temporary tables before you restart a 1.2.9 node:
+  it stops at the next statement about one.
