@@ -20610,11 +20610,12 @@ async fn insert_from_select(
                 .collect();
         }
     }
+    let types = SourceTypes { declared, zoned, moved };
     let statement_of = |rows: &[crate::core::row::row::Row]| -> Result<QueryPurpose, String> {
         let rewritten = format!(
             "{} VALUES {}{}",
             prefix.trim_end(),
-            source_tuples(rows, &declared, &zoned, moved)?,
+            types.tuples(rows)?,
             returning_tail
                 .map(|tail| format!(" RETURNING {}", tail))
                 .unwrap_or_default()
@@ -20643,8 +20644,10 @@ async fn insert_from_select(
         _ => None,
     };
     let is_one = around.is_some();
+    let only_stores = returning_tail.is_none() && !conflict.do_nothing && conflict.update.is_none();
+    let direct = crate::core::rql::insert_lane::Later::new(only_stores.then(|| prefix.to_string()));
     let ran = INSERT_PIECES.scope(std::cell::RefCell::new(Some(around.unwrap_or_default())), async {
-        let response = insert_in_pieces(first, source, select_sql, &statement_of, database, depth, tx).await;
+        let response = insert_in_pieces(first, source, select_sql, &statement_of, &types, direct, database, depth, tx).await;
         (response, INSERT_PIECES.with(|pieces| pieces.borrow_mut().take()))
     });
     let (response, pieces) = ran.await;
@@ -20736,12 +20739,15 @@ fn running_bytes(statement: &QueryPurpose) -> u64 {
 /// Writes `first` and then what is left of `source`, one `VALUES` after the
 /// other, as the one statement they are: every row was read before, and a
 /// piece that fails fails the statement, whose transaction, or the savepoint
-/// it runs in, takes back the pieces before it.
+/// it runs in, takes back the pieces before it. A piece that `direct` takes
+/// is stored without a statement.
 async fn insert_in_pieces(
     first: QueryPurpose,
     mut source: SourceRows,
     select_sql: &str,
     statement_of: &(dyn Fn(&[crate::core::row::row::Row]) -> Result<QueryPurpose, String> + Send + Sync),
+    types: &SourceTypes,
+    mut direct: crate::core::rql::insert_lane::Later,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -20769,21 +20775,35 @@ async fn insert_in_pieces(
             _ => return response,
         }
         let beside = beside(&returned);
-        let rows = match source.held.reach(beside) {
-            Ok(()) => source.next_piece(select_sql, database).await,
-            Err(e) => Err(e),
-        };
-        match rows {
-            Ok(rows) if rows.is_empty() => break,
-            Ok(rows) => match source.held.reach(beside + tuples_bytes(&rows)).and_then(|()| statement_of(&rows)) {
-                Ok(piece) => next = Some(piece),
-                Err(e) => return ddl_error(&e),
-            },
-            Err(e) => {
-                error!("INSERT … SELECT: {}", e);
+        next = loop {
+            let rows = match source.held.reach(beside) {
+                Ok(()) => source.next_piece(select_sql, database).await,
+                Err(e) => Err(e),
+            };
+            let rows = match rows {
+                Ok(rows) if rows.is_empty() => break None,
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("INSERT … SELECT: {}", e);
+                    return ddl_error(&e);
+                }
+            };
+            if let Err(e) = source.held.reach(beside + tuples_bytes(&rows)) {
                 return ddl_error(&e);
             }
-        }
+            match Box::pin(types.write(&rows, &mut direct, database, tx)).await {
+                Ok(true) => {
+                    inserted += rows.len() as u64;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => return ddl_error(&e),
+            }
+            match statement_of(&rows) {
+                Ok(piece) => break Some(piece),
+                Err(e) => return ddl_error(&e),
+            }
+        };
     }
     returned.unwrap_or_else(|| {
         let mut result = vec![0u8];
@@ -20792,79 +20812,123 @@ async fn insert_in_pieces(
     })
 }
 
-/// `rows`, which the source of an `INSERT … SELECT` gave, as the tuples of a
-/// `VALUES`.
-fn source_tuples(
-    rows: &[crate::core::row::row::Row],
-    declared: &[Option<crate::core::db_type::DbType>],
-    zoned: &[Option<bool>],
+/// What the columns of an `INSERT … SELECT`'s source are, which its rows do
+/// not all say.
+struct SourceTypes {
+    declared: Vec<Option<crate::core::db_type::DbType>>,
+    zoned: Vec<Option<bool>>,
+    /// The session's zone is not UTC.
     moved: bool,
-) -> Result<String, String> {
-    let erased = |t: &crate::core::db_type::DbType| {
-        t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
-    };
-    let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
-        for (at, column) in row.columns.iter().enumerate() {
-            let column_type = match declared.get(at).cloned().flatten() {
-                // (Its elements' type is not in its text.)
-                Some(crate::core::db_type::DbType::ARRAYOF(_)) if column.column_type != crate::core::db_type::DbType::NULL => {
-                    crate::core::db_type::DbType::ARRAY
-                }
-                Some(t) if erased(&t) && column.column_type != crate::core::db_type::DbType::NULL => t,
-                _ => column.column_type.clone(),
-            };
-            // `value_to_literal` quotes and escapes, so a value holding a quote
-            // or a parenthesis rebuilds as data rather than as syntax.
-            let literal = if column_type == crate::core::db_type::DbType::DATETIME
-                && zoned.get(at).copied().flatten() == Some(true)
-            {
-                crate::core::rql::subquery::zoned_timestamp_literal(column.data.into_slice())
-            } else if moved
-                && column_type == crate::core::db_type::DbType::DATETIME
-                && zoned.get(at).copied().flatten() == Some(false)
-            {
-                crate::core::rql::subquery::bare_timestamp_literal(column.data.into_slice())
-            } else if matches!(column_type, crate::core::db_type::DbType::F64 | crate::core::db_type::DbType::F32) {
-                // A float stays a float: as the bare constant `1e+20` it was
-                // a `numeric`, and a text column stored that numeric's text
-                // (`100000000000000000000`) where PostgreSQL stores the
-                // float's (`1e+20`); `-0` became '0'.
-                let bytes = column.data.into_slice();
-                let typed = if column_type == crate::core::db_type::DbType::F64 {
-                    <[u8; 8]>::try_from(bytes).ok().map(|b| (crate::core::value_codec::pg_float8_text(f64::from_le_bytes(b)), "float8"))
-                } else {
-                    <[u8; 4]>::try_from(bytes).ok().map(|b| (crate::core::value_codec::pg_float4_text(f32::from_le_bytes(b)), "real"))
-                };
-                typed.map(|(text, cast)| format!("{}::{cast}", crate::core::value_codec::quote_sql(&text)))
-            } else if column_type == crate::core::db_type::DbType::BOOL {
-                // A boolean as PostgreSQL's text for it: a boolean column
-                // reads 'true', and a text column stores it. As the bare `1`
-                // `value_to_literal` writes, a text column stored "1".
-                let set = column.data.into_slice().first().is_some_and(|b| *b != 0);
-                Some(if set { "'true'" } else { "'false'" }.to_string())
-            } else if column_type == crate::core::db_type::DbType::INET {
-                // With its netmask, which a text column stores and an address
-                // column reads as the same address.
-                crate::core::value_codec::format_cidr(column.data.into_slice())
-                    .map(|text| crate::core::value_codec::quote_sql(&text))
-            } else {
-                crate::core::rql::subquery::value_to_literal(&column_type, column.data.into_slice())
-            };
-            // (No value of a range, a shape or a vector is without bytes.)
-            let literal = literal.or_else(|| column.data.into_slice().is_empty().then(|| "NULL".to_string()));
-            let Some(literal) = literal else {
-                return Err(format!(
-                    "INSERT … SELECT returned a {} value that cannot be written",
-                    column.column_type
-                ));
-            };
-            parts.push(literal);
+}
+
+impl SourceTypes {
+    /// The type of `column`, the value at `at` of a row.
+    fn of(&self, at: usize, column: &crate::core::row::row::Column) -> crate::core::db_type::DbType {
+        let erased = |t: &crate::core::db_type::DbType| {
+            t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
+        };
+        match self.declared.get(at).and_then(Option::as_ref) {
+            // (Its elements' type is not in its text.)
+            Some(crate::core::db_type::DbType::ARRAYOF(_)) if column.column_type != crate::core::db_type::DbType::NULL => {
+                crate::core::db_type::DbType::ARRAY
+            }
+            Some(t) if erased(t) && column.column_type != crate::core::db_type::DbType::NULL => t.clone(),
+            _ => column.column_type.clone(),
         }
-        tuples.push(format!("({})", parts.join(", ")));
     }
-    Ok(tuples.join(", "))
+
+    /// `column`, the value at `at` of a row, as a literal.
+    fn literal(&self, at: usize, column: &crate::core::row::row::Column) -> Result<String, String> {
+        let column_type = self.of(at, column);
+        // `value_to_literal` quotes and escapes, so a value holding a quote
+        // or a parenthesis rebuilds as data rather than as syntax.
+        let literal = if column_type == crate::core::db_type::DbType::DATETIME
+            && self.zoned.get(at).copied().flatten() == Some(true)
+        {
+            crate::core::rql::subquery::zoned_timestamp_literal(column.data.into_slice())
+        } else if self.moved
+            && column_type == crate::core::db_type::DbType::DATETIME
+            && self.zoned.get(at).copied().flatten() == Some(false)
+        {
+            crate::core::rql::subquery::bare_timestamp_literal(column.data.into_slice())
+        } else if matches!(column_type, crate::core::db_type::DbType::F64 | crate::core::db_type::DbType::F32) {
+            // A float stays a float: as the bare constant `1e+20` it was
+            // a `numeric`, and a text column stored that numeric's text
+            // (`100000000000000000000`) where PostgreSQL stores the
+            // float's (`1e+20`); `-0` became '0'.
+            let bytes = column.data.into_slice();
+            let typed = if column_type == crate::core::db_type::DbType::F64 {
+                <[u8; 8]>::try_from(bytes).ok().map(|b| (crate::core::value_codec::pg_float8_text(f64::from_le_bytes(b)), "float8"))
+            } else {
+                <[u8; 4]>::try_from(bytes).ok().map(|b| (crate::core::value_codec::pg_float4_text(f32::from_le_bytes(b)), "real"))
+            };
+            typed.map(|(text, cast)| format!("{}::{cast}", crate::core::value_codec::quote_sql(&text)))
+        } else if column_type == crate::core::db_type::DbType::BOOL {
+            // A boolean as PostgreSQL's text for it: a boolean column
+            // reads 'true', and a text column stores it. As the bare `1`
+            // `value_to_literal` writes, a text column stored "1".
+            let set = column.data.into_slice().first().is_some_and(|b| *b != 0);
+            Some(if set { "'true'" } else { "'false'" }.to_string())
+        } else if column_type == crate::core::db_type::DbType::INET {
+            // With its netmask, which a text column stores and an address
+            // column reads as the same address.
+            crate::core::value_codec::format_cidr(column.data.into_slice())
+                .map(|text| crate::core::value_codec::quote_sql(&text))
+        } else {
+            crate::core::rql::subquery::value_to_literal(&column_type, column.data.into_slice())
+        };
+        // (No value of a range, a shape or a vector is without bytes.)
+        literal
+            .or_else(|| column.data.into_slice().is_empty().then(|| "NULL".to_string()))
+            .ok_or_else(|| format!("INSERT … SELECT returned a {} value that cannot be written", column.column_type))
+    }
+
+    /// `rows` as the tuples of a `VALUES`.
+    fn tuples(&self, rows: &[crate::core::row::row::Row]) -> Result<String, String> {
+        let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let parts: Vec<String> =
+                row.columns.iter().enumerate().map(|(at, column)| self.literal(at, column)).collect::<Result<_, _>>()?;
+            tuples.push(format!("({})", parts.join(", ")));
+        }
+        Ok(tuples.join(", "))
+    }
+
+    /// Stores `rows` by `direct`; `false`, and none is, when they are to be
+    /// written by a statement.
+    async fn write(
+        &self,
+        rows: &[crate::core::row::row::Row],
+        direct: &mut crate::core::rql::insert_lane::Later,
+        database: &Arc<Database>,
+        tx: TxId,
+    ) -> Result<bool, String> {
+        use crate::core::rql::insert_lane::{Cell, Given};
+        let width = rows.first().map_or(0, |row| row.columns.len());
+        if rows.iter().any(|row| row.columns.len() != width) {
+            return Ok(false);
+        }
+        let Some(lane) = direct.get(width, database, tx).await else { return Ok(false) };
+        lane.write(
+            rows.len(),
+            &|lane, row, at| {
+                let column = &rows[row].columns[at];
+                let cell = Cell {
+                    ty: self.of(at, column),
+                    bytes: column.data.into_slice(),
+                    scale: crate::core::value_codec::DECIMAL_SCALE,
+                    zoned: self.zoned.get(at).copied().flatten(),
+                };
+                match lane.stored(at, &cell) {
+                    Some(stored) => Ok(stored),
+                    None => Ok(Given::Literal(self.literal(at, column)?.into())),
+                }
+            },
+            database,
+            tx,
+        )
+        .await
+    }
 }
 
 /// PostgreSQL's 42601 for an `INSERT … VALUES` into a table with `schema`
@@ -36355,7 +36419,7 @@ async fn execute_prepared_rows(
 /// What the rows an `INSERT` writes into `target` are held to when that is
 /// a partition named by itself (`declared_partitions::row_bound`). Any other
 /// table is told apart without waiting, and without a future for it here.
-fn partition_bound<'a>(
+pub(crate) fn partition_bound<'a>(
     database: &'a Arc<Database>,
     target: Option<&'a crate::core::database::Relation>,
     tx: TxId,
