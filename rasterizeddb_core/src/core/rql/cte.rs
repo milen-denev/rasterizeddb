@@ -3608,6 +3608,46 @@ fn source_relation_fields(query: &str, database: &Arc<Database>) -> Option<Vec<S
     Some(database.schema_view(name)?.schema().fields.to_vec())
 }
 
+/// The text whose collation the result of the aggregate `call` has: the
+/// argument of a `min`, a `max`, a `string_agg`.
+pub(crate) fn aggregated_text(call: &str) -> Option<&str> {
+    use crate::core::rql::lexer_query::leading_word;
+    let open = call.find('(')?;
+    if !["MIN", "MAX", "STRING_AGG", "ANY_VALUE"].iter().any(|name| call[..open].trim().eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let inner = call[open + 1..].trim_end().strip_suffix(')')?.trim();
+    let inner = leading_word(inner, "DISTINCT").or_else(|| leading_word(inner, "ALL")).unwrap_or(inner);
+    crate::core::rql::aggregate::split_call_arguments(inner).ok().map(|(argument, _, _)| argument)
+}
+
+/// `expr` with each aggregate as the text its result is collated as, so what
+/// is made of it (`upper(max(n))`) is read as what is made of a column is.
+fn aggregates_as_texts(expr: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::rql::lexer_query::{find_aggregate_calls, trailing_filter};
+    let calls = find_aggregate_calls(expr);
+    // (A window's value is no group's.)
+    if calls.is_empty() || crate::core::rql::distinct_on::has_word(expr, "OVER") {
+        return expr.into();
+    }
+    let mut out = String::with_capacity(expr.len());
+    let mut cursor = 0usize;
+    for (start, end) in calls {
+        // (A call in the last one's `FILTER`.)
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&expr[cursor..start]);
+        match aggregated_text(&expr[start..end]) {
+            Some(text) => out.extend(["(", text, ")"]),
+            None => out.push('0'),
+        }
+        cursor = trailing_filter(expr, end).map_or(end, |(_, past)| past);
+    }
+    out.push_str(&expr[cursor..]);
+    out.into()
+}
+
 /// `collations`, those of `query`'s outputs that are plain columns, with the
 /// ones of a text made of such a column (`n || ''`), or given one by the
 /// statement (`collated::given_text`), and those of a set operation's.
@@ -3651,6 +3691,8 @@ fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, datab
     let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
     for (item, own) in items.iter().zip(collations.iter_mut()).filter(|(_, own)| own.is_none()) {
         let (expr, _) = crate::core::rql::join::split_expr_alias(item);
+        let expr = aggregates_as_texts(expr);
+        let expr = expr.as_ref();
         let of = match source.is_empty() {
             true => collated::strength_given(expr).or_else(|| crate::core::rql::join::strength_over(expr, &labelled)),
             false => collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(expr, &aliases), &source)

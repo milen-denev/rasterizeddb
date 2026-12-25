@@ -135,6 +135,8 @@ async fn a_collation_is_kept_through_joins_calls_and_writes() {
         ("select v from (select id, n||'' as v from w1) q where v = 'A' order by id", &["a", "A"]),
         ("select lower(v) from (select n||'' as v from w1 union select 'c' order by 1) q", &["a", "b", "c", "NULL"]),
         ("select k from w1 group by k having max(n||'') = 'b'", &["1"]),
+        ("select k from w1 group by k having max(n) = 'B'", &["1"]),
+        ("select v from (select upper(max(n)) as v from w1) q where v = 'c'", &["C"]),
         ("!create table w2 as select id, n||'' as v from w1", &[]),
         ("select count(*) from w2 where v = 'a'", &["2"]),
         ("!drop table w2", &[]),

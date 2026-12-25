@@ -78,8 +78,7 @@ not the Unicode Collation Algorithm's: `'Zoe'` sorts before `'Ännchen'`.
 ## Refused for now (`0A000`), rather than compared by the bytes
 
 A `UNION`/`INTERSECT`/`EXCEPT` branch of `*` beside a derived table
-over such a column (name the columns), a `HAVING` that
-compares `min`/`max` of such a column (it compares their bytes), a `CHECK` reading one, a partitioned
+over such a column (name the columns), a `CHECK` reading one, a partitioned
 table with one, a foreign key whose action would write the child's key
 (`SET NULL`, `SET DEFAULT`, `ON UPDATE CASCADE`), `ALTER COLUMN TYPE` to a
 type that is not text, and giving an existing column one by `ALTER TABLE`.

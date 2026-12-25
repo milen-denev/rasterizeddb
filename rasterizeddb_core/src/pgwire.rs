@@ -8395,10 +8395,14 @@ async fn describe_query_text(
             catalog = unquoted;
         }
     }
+    if let Some(text) = crate::core::sql_scan::having_without_group(&catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&catalog, database) {
+        catalog = text;
+    }
     for pass in [
-        crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
-        crate::core::rql::grouped_select::having_as_filter,
-        |sql: &str| crate::core::rql::grouped_select::distinct_queries(sql).ok().flatten(),
+        (|sql: &str| crate::core::rql::grouped_select::distinct_queries(sql).ok().flatten()) as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
         crate::core::rql::named_arguments::rewrite,
@@ -13973,7 +13977,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // Any other HAVING the fold does not read, over the groups
     // (`grouped_select::having_as_filter`).
-    if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&stmt) {
+    if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&stmt, database) {
         stmt = Cow::Owned(text);
     }
     // `SELECT DISTINCT count(*) … GROUP BY g`, `SELECT DISTINCT a + 1 … ORDER
