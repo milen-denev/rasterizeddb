@@ -1248,9 +1248,20 @@ async fn a_volatile_function_sees_the_rows_written_before() {
 /// show is 40001; one that is shown, or is the statement's own, is passed over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn do_nothing_beside_a_row_the_snapshot_does_not_show() {
+    do_nothing_beside("").await;
+}
+
+/// As above, on a table that has its columns alone.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_nothing_on_a_column_only_table_beside_a_row_not_shown() {
+    do_nothing_beside(" USING column_only").await;
+}
+
+async fn do_nothing_beside(using: &str) {
     let db = db().await;
     let (mut s, mut other) = (session(&db), session(&db));
-    ok(&db, &mut s, "CREATE TABLE g (id INT PRIMARY KEY, k INT UNIQUE, v INT)").await;
+    ok(&db, &mut s, &format!("CREATE TABLE g (id INT PRIMARY KEY, k INT UNIQUE, v INT){using}")).await;
     ok(&db, &mut s, "INSERT INTO g VALUES (1, 1, 1)").await;
     for (level, refuses) in [("REPEATABLE READ", true), ("SERIALIZABLE", true), ("READ COMMITTED", false)] {
         for (sql, unseen) in [
@@ -1346,4 +1357,124 @@ async fn a_merge_writes_its_rows_together() {
             ["500,t"]
         );
     }
+}
+
+/// A `WITH` whose own commit is refused tells its client, which goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_commit_is_an_error_of_the_statement() {
+    use crate::replication::config::{PeerConfig, ReplicationConfig, SyncMode};
+    let wait = std::time::Duration::from_millis(200);
+    let (socket, port) = crate::replication::test_support::listener();
+    let db = crate::replication::test_support::in_memory_database().await;
+    let config = ReplicationConfig {
+        node_id: 1,
+        listen_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        sync_mode: SyncMode::Quorum(1),
+        ack_timeout: wait,
+        connect_timeout: wait,
+        peers: vec![PeerConfig::new("ghost", "127.0.0.1:1".to_string())],
+        ..Default::default()
+    };
+    db.replication.set_config(config.clone()).unwrap();
+    db.replication.serve_on(socket);
+    Database::start_replication(db.clone()).unwrap();
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE st (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO st VALUES (1, 1)").await;
+    db.replication.set_config(ReplicationConfig { strict: true, ..config }).unwrap();
+    for sql in [
+        "WITH w AS (SELECT 2 AS id) INSERT INTO st SELECT id, 0 FROM w",
+        "WITH w AS (INSERT INTO st VALUES (3, 3) RETURNING id) SELECT * FROM w",
+        "UPDATE st SET n = 5 RETURNING id",
+        "INSERT INTO st VALUES (4, 4)",
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, "25006", "{sql}");
+        assert_eq!(cells(&db, &mut s, "SELECT id, n FROM st").await, ["1,1"], "{sql}");
+    }
+}
+
+/// A numeric column that is added gives the rows there are its default as it
+/// is declared, however wide; one it cannot hold is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_added_wide_numeric_holds_its_default_as_declared() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ac (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO ac VALUES (1), (2)").await;
+    for column in ["d NUMERIC(40,5) DEFAULT 1.5", "e NUMERIC(10,2) DEFAULT 1.23456", "f NUMERIC(40,3) DEFAULT 1.23456"] {
+        ok(&db, &mut s, &format!("ALTER TABLE ac ADD COLUMN {column}")).await;
+    }
+    ok(&db, &mut s, "INSERT INTO ac (id) VALUES (3)").await;
+    assert_eq!(
+        cells(&db, &mut s, "SELECT * FROM ac ORDER BY id").await,
+        ["1,1.50000,1.23,1.235", "2,1.50000,1.23,1.235", "3,1.50000,1.23,1.235"]
+    );
+    for column in ["h NUMERIC(3,1) DEFAULT 1234", "h NUMERIC(40,39) DEFAULT 12"] {
+        let (code, message) = refused(&db, &mut s, &format!("ALTER TABLE ac ADD COLUMN {column}")).await;
+        assert_eq!((code.as_str(), message.as_str()), ("22003", "numeric field overflow"), "{column}");
+    }
+}
+
+/// `"K"` in a query of RETURNING is the row's, beside a relation with a `k`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_column_is_the_rows_in_a_query_of_returning() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        r#"CREATE TABLE q ("K" INT PRIMARY KEY, v INT)"#,
+        "CREATE TABLE uq (k INT, c INT)",
+        "INSERT INTO uq VALUES (1, 11), (2, 22)",
+        "INSERT INTO q VALUES (1, 1), (2, 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        (r#"UPDATE q SET v = v + 1 RETURNING (SELECT c FROM uq WHERE k = "K")"#, &["11", "22"][..]),
+        (r#"INSERT INTO q VALUES (3, 3) RETURNING (SELECT c FROM uq WHERE k = "K"), "K""#, &["NULL,3"]),
+        (r#"DELETE FROM q RETURNING (SELECT c FROM uq WHERE k = "K"), "K""#, &["11,1", "22,2", "NULL,3"]),
+    ] {
+        let mut got = cells(&db, &mut s, sql).await;
+        got.sort();
+        assert_eq!(got, rows, "{sql}");
+    }
+}
+
+/// A value of a type its column has no assignment from is 42804, listed or selected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_of_another_type_is_refused_by_its_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ty (i INT, d DATE, t TEXT, n NUMERIC, b BOOLEAN, u UUID)").await;
+    for (sql, to, from) in [
+        ("INSERT INTO ty (i) VALUES ('a' || 'b')", "integer", "text"),
+        ("INSERT INTO ty (i) VALUES ('5'::text)", "integer", "text"),
+        ("INSERT INTO ty (t, i) VALUES ('x', 1), ('y', '5'::text)", "integer", "text"),
+        ("INSERT INTO ty (i) SELECT '5'::text", "integer", "text"),
+        ("INSERT INTO ty (d) VALUES (5)", "date", "integer"),
+        ("INSERT INTO ty (d) SELECT 5", "date", "integer"),
+        ("INSERT INTO ty (i) VALUES (true)", "integer", "boolean"),
+        ("INSERT INTO ty (b) VALUES (1)", "boolean", "integer"),
+        ("INSERT INTO ty (i) VALUES (current_date)", "integer", "date"),
+        ("INSERT INTO ty (i) SELECT current_date", "integer", "date"),
+        ("INSERT INTO ty (u) VALUES ('t'::text)", "uuid", "text"),
+        ("UPDATE ty SET d = 5", "date", "integer"),
+        ("UPDATE ty SET i = 'x'::text", "integer", "text"),
+    ] {
+        let (code, message) = refused(&db, &mut s, sql).await;
+        assert_eq!(code, "42804", "{sql}: {message}");
+        assert!(message.ends_with(&format!("is of type {to} but expression is of type {from}")), "{sql}: {message}");
+    }
+    for sql in [
+        "INSERT INTO ty (i, d, t) VALUES ('5', '2020-01-01', 5)",
+        "INSERT INTO ty (i, d) VALUES (5.6, now())",
+        "INSERT INTO ty (t, n) VALUES (current_date, 5::int)",
+        "INSERT INTO ty (t, i) VALUES ('a' || 'b', length('abc'))",
+        "INSERT INTO ty (i) SELECT '6'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT i, t FROM ty WHERE t IS DISTINCT FROM current_date::text ORDER BY i").await, [
+        "3,ab", "5,5", "6,NULL", "6,NULL"
+    ]);
 }
