@@ -121,6 +121,7 @@ pub mod publications;
 pub mod sequence_catalog;
 pub mod functions;
 pub(crate) mod call_scope;
+pub(crate) mod call_sites;
 pub(crate) mod plpgsql_inline;
 pub mod triggers;
 pub mod merge;
