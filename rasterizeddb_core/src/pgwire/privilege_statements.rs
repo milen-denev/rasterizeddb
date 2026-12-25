@@ -1524,7 +1524,8 @@ async fn maintenance_refusal(
             let name = database.resolve_key(&name).unwrap_or(name);
             if !privileges::open_to_all(rows, &name)
                 && relation_exists(database, &name, tx).await
-                && !enough.iter().any(|p| privileges::allows(rows, me, &name, p)) {
+                && !enough.iter().any(|p| privileges::allows(rows, me, &name, p))
+            {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
         }
@@ -2966,7 +2967,10 @@ mod tests {
         ];
         for (sql, reads, set) in cases {
             let found = used_by(sql, true);
-            assert_eq!((found.reads, found.whole, found.set), (reads.iter().map(|c| c.to_string()).collect(), false, set.iter().map(|c| c.to_string()).collect()), "{sql}");
+            let of = |names: &[&str]| names.iter().map(|c| c.to_string()).collect::<Vec<String>>();
+            assert_eq!(found.reads, of(reads), "{sql}");
+            assert_eq!(found.set, of(set), "{sql}");
+            assert!(!found.whole, "{sql}");
         }
         assert_eq!(used(&cases[0].0).reads, ["v", "u"], "a client's own text reads them");
     }
