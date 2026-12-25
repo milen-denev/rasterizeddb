@@ -413,8 +413,23 @@ pub(crate) fn written_names(text: &str) -> Written {
             let depth = tokens[n].1;
             let mut target = true;
             let mut at = n + 1;
+            // (`CASE WHEN …` and `IS DISTINCT FROM` are of an expression.)
+            let mut cases = 0usize;
             while let Some((range, deep)) = tokens.get(at) {
-                if *deep < depth || (*deep == depth && ["FROM", "WHERE", "RETURNING", "WHEN"].iter().any(|w| is(at, w))) {
+                if *deep < depth {
+                    break;
+                }
+                if *deep == depth && !target {
+                    if is(at, "CASE") {
+                        cases += 1;
+                    } else if is(at, "END") {
+                        cases = cases.saturating_sub(1);
+                    }
+                }
+                if *deep == depth
+                    && cases == 0
+                    && (["WHERE", "RETURNING", "WHEN"].iter().any(|w| is(at, w)) || (is(at, "FROM") && !is(at - 1, "DISTINCT")))
+                {
                     break;
                 }
                 if *deep == depth && target {

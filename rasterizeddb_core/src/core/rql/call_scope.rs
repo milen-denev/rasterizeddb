@@ -134,7 +134,7 @@ pub(crate) struct Text<'a> {
     ctes: Vec<CteItem>,
     queries: Vec<Query>,
     /// Tokens that write names and read none: `USING (a)`, a `WITH` item's
-    /// column list, `FOR UPDATE OF t`.
+    /// column list, `FOR UPDATE OF t`, `INTO a, b`.
     lists: Vec<Range<usize>>,
     /// Those of `lists` that are `OF` lists, which name relations.
     locked: Vec<Range<usize>>,
@@ -201,6 +201,19 @@ impl<'a> Text<'a> {
                 text.locked.push(i + 1..end);
                 text.lists.push(i + 1..end);
             }
+        }
+        // `SELECT t.a, t.b INTO a, b FROM t` of a PL/pgSQL body.
+        for i in 1..text.toks.len() {
+            if !is_kw(&text.toks[i], "INTO") || any_kw(&text.toks[i - 1], &["INSERT", "MERGE"]) {
+                continue;
+            }
+            let of_list = |t: &Tok<'_>| match t {
+                Tok::Word { .. } => !any_kw(t, ENDS_FROM) && !is_kw(t, "FROM"),
+                Tok::Punct(c) => matches!(*c, ',' | '.'),
+                Tok::Other => false,
+            };
+            let end = (i + 1..text.toks.len()).find(|&n| !of_list(&text.toks[n])).unwrap_or(text.toks.len());
+            text.lists.push(i + 1..end);
         }
         for n in 0..text.ctes.len() {
             let at = text.ctes[n].name_at;
@@ -558,7 +571,11 @@ impl<'a> Text<'a> {
         let mut out = Vec::new();
         for query in around {
             if let Some(part) = query.parts.iter().find(|p| p.range.contains(&inner)) {
-                out.push((part, part.seen_from(inner)));
+                let mut seen = part.seen_from(inner);
+                if self.has_no_target_row(part.range.start, inner) {
+                    seen.retain(|i| !i.target);
+                }
+                out.push((part, seen));
             }
             inner = query.range.start.saturating_sub(1);
         }
@@ -1092,7 +1109,7 @@ impl<'a> Text<'a> {
         if at == 0 {
             return false;
         }
-        if self.kw(at - 1, "SET") && self.punct(at + 1, '=') {
+        if self.is_assigned(at) {
             return true;
         }
         let listed = (self.punct(at - 1, '(') || self.punct(at - 1, ',')) && (self.punct(at + 1, ')') || self.punct(at + 1, ','));
@@ -1101,6 +1118,82 @@ impl<'a> Text<'a> {
                 let into = |start: usize| start > 0 && self.kw(start - 1, "INTO");
                 i.target && into(i.start) && self.punct(i.end, '(') && (i.end..self.past(i.end)).contains(&at)
             })
+            // A MERGE's `INSERT (a, b)`.
+            || listed && (1..at).rev().find(|&i| self.punct(i, '(')).is_some_and(|open| self.kw(open - 1, "INSERT") && self.past(open) > at)
+    }
+
+    /// Whether `word` at `at` is a column of the row an `ON CONFLICT` found:
+    /// `excluded` has what the target has, and is named.
+    fn is_of_both(&self, at: usize, word: &str, columns: Columns<'_>) -> bool {
+        self.scopes(at)
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .any(|i| i.target && i.label == "excluded" && self.has(i, word, columns) == Some(true))
+    }
+
+    /// Whether the word at `at` is one a `SET` assigns: `SET a = 1, b = 2`,
+    /// `SET (a, b) = (1, 2)`.
+    fn is_assigned(&self, at: usize) -> bool {
+        crate::core::cancel::text_read(at);
+        let Some(set) = (0..at).rev().find(|&i| self.kw(i, "SET")) else { return false };
+        let (mut i, mut target) = (set + 1, true);
+        // What a `WHEN` or a comma of an expression stands in.
+        let (mut cases, mut square) = (0usize, 0usize);
+        while i < at {
+            match &self.toks[i] {
+                Tok::Punct('(') if self.past(i) > at => {
+                    return target && (i + 1..at).all(|n| self.punct(n, ',') || matches!(self.toks[n], Tok::Word { .. }));
+                }
+                Tok::Punct('(') => {
+                    i = self.past(i);
+                    target = false;
+                    continue;
+                }
+                Tok::Punct(')') => return false,
+                Tok::Punct('[') => square += 1,
+                Tok::Punct(']') => square = square.saturating_sub(1),
+                Tok::Punct(',') if square == 0 => {
+                    target = true;
+                    i += 1;
+                    continue;
+                }
+                t if is_kw(t, "CASE") => cases += 1,
+                t if is_kw(t, "END") => cases = cases.saturating_sub(1),
+                t if cases == 0 && any_kw(t, &["WHERE", "RETURNING", "WHEN"]) => return false,
+                t if is_kw(t, "FROM") && !self.kw(i - 1, "DISTINCT") => return false,
+                _ => {}
+            }
+            target = false;
+            i += 1;
+        }
+        target && (self.punct(at + 1, '=') || self.punct(at + 1, '['))
+    }
+
+    /// Whether `at`, in a `MERGE` that starts at `start`, is of a `WHEN NOT
+    /// MATCHED [BY TARGET]`, which has no row of the target to read.
+    fn has_no_target_row(&self, start: usize, at: usize) -> bool {
+        if !self.kw(start, "MERGE") {
+            return false;
+        }
+        let (mut i, mut cases, mut without) = (start, 0usize, false);
+        while i < at {
+            let t = &self.toks[i];
+            if *t == Tok::Punct('(') {
+                i = self.past(i);
+                continue;
+            }
+            if is_kw(t, "CASE") {
+                cases += 1;
+            } else if is_kw(t, "END") {
+                cases = cases.saturating_sub(1);
+            } else if cases == 0 && is_kw(t, "WHEN") {
+                without = self.kw(i + 1, "NOT") && self.kw(i + 2, "MATCHED") && !(self.kw(i + 3, "BY") && self.kw(i + 4, "SOURCE"));
+            } else if is_kw(t, "RETURNING") {
+                without = false;
+            }
+            i += 1;
+        }
+        without
     }
 
     /// Whether nothing is written between the token `at` and the next.
@@ -1433,12 +1526,7 @@ pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String]
                     || match text.owner(&word, at, columns) {
                         Owner::Column(item) => text.has(item, &word, columns) == Some(true),
                         Owner::Merged(..) => true,
-                        // (`excluded` has what the target has, and is named.)
-                        Owner::Unsure => text
-                            .scopes(at)
-                            .into_iter()
-                            .flat_map(|(_, items)| items)
-                            .any(|i| i.target && i.label == "excluded" && text.has(i, &word, columns) == Some(true)),
+                        Owner::Unsure => text.is_of_both(at, &word, columns),
                         _ => false,
                     });
         if is_a_column {
@@ -1495,6 +1583,7 @@ pub(crate) fn beside_columns(sql: &str, is_variable: &dyn Fn(&str) -> bool, colu
             match owner {
                 Owner::Column(item) if text.has(item, &word, columns) == Some(true) => found.either.push(place),
                 Owner::Merged(..) => found.either.push(place),
+                Owner::Unsure if text.is_of_both(at, &word, columns) => found.either.push(place),
                 Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
                 Owner::Row(_) | Owner::Nobody => {}
             }
@@ -1793,6 +1882,17 @@ mod tests {
             ("SELECT * FROM s ORDER BY v", "v@25 /  / "),
             ("SELECT n FROM s ORDER BY n", " /  / "),
             ("UPDATE s SET v = n WHERE s.id = 1", "v@13 /  / "),
+            ("SELECT s.id, s.v INTO n, v FROM s", " /  / "),
+            ("UPDATE s SET id = 1, v = n WHERE s.id = 1", "id@13 v@21 /  / "),
+            ("UPDATE s SET (id, v) = (1, n)", "id@14 v@18 /  / "),
+            ("UPDATE s SET id = CASE WHEN n = 1 THEN 1 END, v = v", "id@13 v@46 / v@50 / "),
+            ("INSERT INTO s VALUES (1, v) ON CONFLICT (s.id) DO UPDATE SET v = n", "v@61 /  / "),
+            ("INSERT INTO s VALUES (1, n) ON CONFLICT (s.id) DO UPDATE SET v = id", "v@61 / id@65 / "),
+            ("UPDATE s SET id = 1 WHERE n IN (1, v)", "id@13 / v@35 / "),
+            (
+                "MERGE INTO s USING x ON s.id = x.z WHEN MATCHED THEN UPDATE SET id = 1, v = 2 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (x.z, v)",
+                "id@64 v@72 id@108 v@112 /  / ",
+            ),
             ("INSERT INTO s (id, v) SELECT n, z FROM x", "id@15 v@19 /  / "),
             ("SELECT v FROM nosuch", " /  / v@7"),
             ("SELECT v + 1", " /  / "),
@@ -1816,6 +1916,7 @@ mod tests {
             ("INSERT INTO s (id, v) VALUES (id, k)", "INSERT INTO s (\"id\", v) VALUES (id, k)"),
             ("INSERT INTO s VALUES (k, 1) ON CONFLICT (id) DO NOTHING", "INSERT INTO s VALUES (k, 1) ON CONFLICT (\"id\") DO NOTHING"),
             ("UPDATE s SET id = k WHERE v = f.id", "UPDATE s SET \"id\" = k WHERE v = $1"),
+            ("UPDATE s SET v = 1, id = k WHERE v = f.id", "UPDATE s SET v = 1, \"id\" = k WHERE v = $1"),
             ("SELECT f.id FROM s f", "SELECT f.id FROM s f"),
         ] {
             assert_eq!(apart(body), want);
