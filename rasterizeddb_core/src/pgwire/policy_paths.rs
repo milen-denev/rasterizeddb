@@ -44,7 +44,7 @@ pub(super) async fn held_refusal_of(
         let mut text = read.clone();
         let mut grown = false;
         // A body that cannot be put in is run instead, and held as it runs.
-        if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
+        if let Ok(Some(inlined)) = functions::inline_as_owners(database, &text, tx, Some(role), None).await {
             text = inlined;
             grown = true;
         }
@@ -53,7 +53,7 @@ pub(super) async fn held_refusal_of(
             Ok(None) => {}
             Ok(Some(expanded)) => {
                 grown = true;
-                text = match functions::inline_calls(database, &expanded, tx, None, false).await {
+                text = match functions::inline_as_owners(database, &expanded, tx, Some(role), None).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };

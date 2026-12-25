@@ -966,7 +966,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    brought.extend(crate::core::rql::call_scope::relations_of(std::iter::once(query.as_str())).into_iter().map(|name| name.to_lowercase()));
+                    brought.extend(crate::core::rql::call_scope::relations_of(query).into_iter().map(|name| name.to_lowercase()));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

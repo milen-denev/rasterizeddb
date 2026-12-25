@@ -1108,13 +1108,14 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, actor.role, tx, &text).await {
         return Err(refusal);
     }
-    if let Some(inlined) = functions::inline_calls(database, &text, tx, None, false).await? {
+    let caller = (!actor.superuser).then_some(actor.role);
+    if let Some(inlined) = functions::inline_as_owners(database, &text, tx, caller, None).await? {
         text = inlined;
         changed = true;
     }
     if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await? {
         // A function a view's query calls, as the view's.
-        text = functions::inline_calls(database, &expanded, tx, None, false).await?.unwrap_or(expanded);
+        text = functions::inline_as_owners(database, &expanded, tx, caller, None).await?.unwrap_or(expanded);
         changed = true;
     }
     if changed {

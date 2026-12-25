@@ -2,14 +2,14 @@
 //!
 //! A function's body is put into the statement that calls it
 //! (`rql::functions`), its arguments in the place of its parameters. There a
-//! name in an argument was read as the body's: `k` given as `secret` was the
-//! column `secret` of the table the body reads, whatever the caller may read.
-//! An argument is a value, computed where the call stands. So each column it
-//! names is looked up there first, in the queries around the call
+//! name in an argument may be read as the body's: `k` given as `secret` was
+//! the column `secret` of the table the body reads. Where the body reads with
+//! rights the caller has not (a `SECURITY DEFINER` function's), a word that
+//! it could answer for is looked up in the queries around the call
 //! ([`Scope`]), and is written with the name of the relation it is of; one
-//! that is of none, and that the body would answer for, is refused. A
-//! relation of the body that goes by a name so written is given another
-//! ([`relabelled`]).
+//! that is of none is refused. A relation of the body that goes by a name so
+//! written is given another ([`relabelled`]). All other arguments are put in
+//! as they are given.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -118,8 +118,8 @@ pub(crate) struct Scope<'a> {
 enum Read {
     /// A column of this item; `false` when the item only may have it.
     Of(usize, bool),
-    /// More than one relation has it, this item the first.
-    Several(usize),
+    /// More than one relation has it.
+    Several,
     /// None is known to have it, and more than one may.
     Unknown,
     None,
@@ -799,7 +799,7 @@ impl<'a> Scope<'a> {
             match has.as_slice() {
                 [n] => return Read::Of(*n, true),
                 [] => {}
-                has => return self.joined_by(word, has).map_or(Read::Several(has[0]), |n| Read::Of(n, true)),
+                has => return self.joined_by(word, has).map_or(Read::Several, |n| Read::Of(n, true)),
             }
             if SYSTEM.contains(&word)
                 && let [n] = group.as_slice()
@@ -1077,30 +1077,45 @@ impl<'a> Scope<'a> {
 
     /// The arguments of the call of `function` written at the bytes `call`
     /// of this text, `args` with where each begins, for `body` to take: each
-    /// column written with the name of the relation it is of.
-    pub(crate) fn bind(&self, function: &str, call: &Range<usize>, args: &[(usize, &str)], body: &Scope<'_>) -> Result<Bound, Refusal> {
+    /// column that `body` could answer for written with the name of the
+    /// relation it is of. `None` when `body` could answer for none.
+    pub(crate) fn bind(
+        &self,
+        function: &str,
+        call: &Range<usize>,
+        args: &[(usize, &str)],
+        body: &Scope<'_>,
+    ) -> Result<Option<Bound>, Refusal> {
         let t = &self.text;
         let mut taken: Vec<String> = Vec::new();
         let mut bound = Bound::default();
+        let mut needed = false;
         let list = self
             .items
             .iter()
             .find(|item| t.spans.get(item.span.start).is_some_and(|s| s.start == call.start))
             .map(|item| item.visible.clone());
-        let mut take = |n: usize, lateral: &mut bool| {
+        let mut take = |n: usize| {
             let item = &self.items[n];
-            *lateral |= list.as_ref() == Some(&item.visible);
+            bound.lateral |= list.as_ref() == Some(&item.visible);
             if !taken.contains(&item.label) {
                 taken.push(item.label.clone());
             }
+        };
+        let unclear = |word: &str| -> Result<Option<Bound>, Refusal> {
+            Err((
+                "0A000",
+                format!(
+                    "function {function}: it cannot be told whose \"{word}\" an argument names, and the function's body reads \
+                     relations of its own; compute the argument in a subquery, or name the relation of its columns (t.col)"
+                ),
+            ))
         };
         for &(from, arg) in args {
             let first = t.spans.partition_point(|s| s.start < from);
             let end = t.spans.partition_point(|s| s.start < from + arg.len());
             let mut out = String::with_capacity(arg.len() + 16);
             let mut copied = from;
-            // Whether the item is of a query among the arguments themselves.
-            let inner = |n: usize| self.items[n].span.start >= first && self.items[n].span.start < end;
             let mut i = first;
             while i < end {
                 let Tok::Word { quoted, .. } = &t.toks[i] else {
@@ -1108,6 +1123,14 @@ impl<'a> Scope<'a> {
                     continue;
                 };
                 if self.names[i] || t.after_dot(i) && i > first {
+                    // (A relation called as an item of the body's own WITH
+                    // would be that item there.)
+                    if self.names[i]
+                        && let Some(word) = t.word(i)
+                        && body.text.ctes.iter().any(|item| item.name.eq_ignore_ascii_case(&word))
+                    {
+                        return unclear(&word);
+                    }
                     i += 1;
                     continue;
                 }
@@ -1128,7 +1151,10 @@ impl<'a> Scope<'a> {
                     let of = if star { last } else { last - 2 };
                     let label = t.word(of).unwrap_or_default();
                     match self.labelled(&label, written) {
-                        Some(n) => take(n, &mut bound.lateral),
+                        Some(n) => {
+                            needed |= body.goes_by(&label);
+                            take(n);
+                        }
                         None if t.before(written, 2, &["OPERATOR"]) => {}
                         None if body.goes_by(&label) => {
                             return Err(("42P01", format!("missing FROM-clause entry for table \"{label}\"")));
@@ -1138,67 +1164,53 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 let word = t.word(written).unwrap_or_default();
-                if self.no_column(written, first) {
+                if !body.answers(&word) || self.no_column(written, first) {
                     continue;
                 }
-                let missing = || {
-                    // The column a CHECK or an index is of: it is there, and
-                    // no query around the call names its table.
-                    if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 {
-                        return Err((
-                            "0A000",
-                            format!(
-                                "function {function} reads a table: a call of it with a column is not supported in a constraint or an index; \
-                                 use a trigger, or a foreign key"
-                            ),
-                        ));
-                    }
-                    Err(("42703", format!("column \"{word}\" does not exist")))
-                };
-                if !*quoted && t.any(written, VALUES) {
-                    // The session's own, unless the body would read a column.
-                    if body.knows(&word) {
-                        return missing();
-                    }
+                // The session's own, unless the body would read a column.
+                let session = !*quoted && t.any(written, VALUES);
+                if session && !body.knows(&word) {
                     continue;
                 }
-                let read = self.column(&word, written);
-                if self.is_label(written, first, matches!(read, Read::Of(_, true))) {
+                let read = if session { Read::None } else { self.column(&word, written) };
+                if !session && self.is_label(written, first, matches!(read, Read::Of(_, true))) {
                     continue;
                 }
                 match read {
-                    // One of a query among the arguments, by a name the body
-                    // does not know.
-                    Read::Of(n, true) if inner(n) && !body.answers(&word) => {}
                     // (Written so, a name read wrongly here is an error where
                     // it is run, and never a column of the body.)
                     Read::Of(n, _) if !self.items[n].label.is_empty() => {
-                        take(n, &mut bound.lateral);
+                        needed = true;
+                        take(n);
                         let at = t.spans[written].start;
                         out.push_str(&t.sql[copied..at]);
                         out.push_str(&quote_ident(&self.items[n].label));
                         out.push('.');
                         copied = at;
                     }
-                    Read::Several(n) if inner(n) && !body.answers(&word) => {}
-                    Read::Several(_) => {
+                    Read::Of(..) | Read::Several | Read::Unknown => return unclear(&word),
+                    // The column a CHECK or an index is of: it is there, and
+                    // no query around the call names its table.
+                    Read::None if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 => {
                         return Err((
                             "0A000",
                             format!(
-                                "function {function}: an argument names a column without its table, and the function's body reads a \
-                                 table of its own; qualify the column (t.col)"
+                                "function {function} reads a table with its owner's rights: a call of it with a column is not \
+                                 supported in a constraint or an index; use a trigger, or a foreign key"
                             ),
                         ));
                     }
-                    _ if body.answers(&word) => return missing(),
-                    _ => {}
+                    Read::None => return Err(("42703", format!("column \"{word}\" does not exist"))),
                 }
             }
             out.push_str(&t.sql[copied..from + arg.len()]);
             bound.args.push(out);
         }
+        if !needed {
+            return Ok(None);
+        }
         bound.taken = taken.into_iter().map(|label| Taken { column: body.has_column(&label), label }).collect();
-        Ok(bound)
+        Ok(Some(bound))
     }
 
     /// Whether a relation in it may have a column called `name`.
@@ -1285,9 +1297,9 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
     out
 }
 
-/// The names of the relations `texts` read, once each.
-pub(crate) fn relations_of<'t>(texts: impl Iterator<Item = &'t str>) -> HashSet<String> {
-    texts.flat_map(super::lock_set::relation_references).map(|r| r.name).collect()
+/// The names of the relations `text` reads, once each.
+pub(crate) fn relations_of(text: &str) -> HashSet<String> {
+    super::lock_set::relation_references(text).into_iter().map(|r| r.name).collect()
 }
 
 #[cfg(test)]
@@ -1338,10 +1350,15 @@ mod tests {
             .into_iter()
             .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a))
             .collect();
-        Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known))
+        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known))?;
+        // One that need not be bound is put in as it is given.
+        Ok(bound.unwrap_or_else(|| Bound { args: args.iter().map(|(_, a)| a.to_string()).collect(), ..Bound::default() }))
     }
 
     const BODY: &str = "SELECT name FROM sal WHERE id = NULL";
+
+    /// One that may have a column of any name.
+    const UNTOLD: &str = "SELECT 1 FROM untold";
 
     #[test]
     fn an_argument_never_names_a_column_of_the_body() {
@@ -1375,7 +1392,6 @@ mod tests {
             ("INSERT INTO mine VALUES (1, f(secret))", "42703"),
             ("INSERT INTO mine AS m (SELECT 1, f(secret))", "42703"),
             ("SELECT f(id) FROM mine JOIN other ON true", "0A000"),
-            ("SELECT f(value) FROM cfg, jsonb_each('{}') e", "0A000"),
             ("SELECT f(id) FROM seen, mine JOIN other USING (id)", "0A000"),
             ("SELECT f(id) FROM mine JOIN other ON true JOIN seen USING (id)", "0A000"),
             ("SELECT f(id) FROM mine FULL JOIN other USING (id)", "0A000"),
@@ -1402,31 +1418,24 @@ mod tests {
         }
     }
 
+    fn written(sql: &str, body: &str, arg: &str, taken: &[&str]) {
+        let got = bound(sql, body).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(got.args, [arg], "{sql}");
+        assert_eq!(got.taken.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), taken, "{sql}");
+        assert_eq!(got.lateral, !taken.is_empty() && sql.contains("mine, f("), "{sql}");
+    }
+
     #[test]
     fn an_argument_is_written_with_the_relation_it_is_of() {
         for (sql, arg, taken) in [
             ("SELECT f(id) FROM mine", "\"mine\".id", &["mine"][..]),
             ("SELECT f(\"id\") FROM mine m", "\"m\".\"id\"", &["m"]),
-            ("SELECT f(m.id) FROM mine m, other", "m.id", &["m"]),
             ("SELECT f(id) FROM sal", "\"sal\".id", &["sal"]),
-            ("SELECT f(v || w) FROM mine JOIN other USING (id)", "\"mine\".v || \"other\".w", &["mine", "other"]),
             ("SELECT f(id) FROM mine JOIN other USING (id)", "\"mine\".id", &["mine"]),
             ("SELECT f(id) FROM mine m LEFT JOIN other o USING (id)", "\"m\".id", &["m"]),
             ("SELECT f(id) FROM mine NATURAL LEFT JOIN other", "\"mine\".id", &["mine"]),
             ("SELECT f(id) FROM mine RIGHT JOIN other USING (id)", "\"other\".id", &["other"]),
             ("SELECT f((SELECT max(id) FROM mine JOIN other USING (id)))", "(SELECT max(\"mine\".id) FROM mine JOIN other USING (id))", &["mine"]),
-            ("SELECT f(a) FROM (SELECT id AS a FROM mine) q, (SELECT 1 AS b) r", "\"q\".a", &["q"]),
-            ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
-            ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
-            ("SELECT f(g) FROM generate_series(1, 2) g", "\"g\".g", &["g"]),
-            ("SELECT f(key) FROM cfg c, generate_series(1, 2) g", "\"c\".key", &["c"]),
-            ("SELECT f(value) FROM cfg c JOIN generate_series(1, 2) g ON true", "\"c\".value", &["c"]),
-            ("SELECT f(value) FROM cfg c, unnest(ARRAY[1]) u", "\"c\".value", &["c"]),
-            ("SELECT f(value) FROM cfg c, unknown_one(1) u", "\"c\".value", &["c"]),
-            ("SELECT f(key) FROM cfg c, jsonb_array_elements('[1]') e", "\"c\".key", &["c"]),
-            ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
-            ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
-            ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
             ("SELECT f((SELECT max(id) FROM mine m WHERE m.id = o.id)) FROM other o", "(SELECT max(\"m\".id) FROM mine m WHERE m.id = o.id)", &["m", "o"]),
             ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT \"mine\".id AS x FROM mine ORDER BY x LIMIT 1)", &["mine"]),
             ("SELECT f((SELECT max(sal.id) FROM mine sal))", "(SELECT max(sal.id) FROM mine sal)", &["sal"]),
@@ -1448,7 +1457,6 @@ mod tests {
             ("UPDATE mine SET v = f(id)", "\"mine\".id", &["mine"]),
             ("DELETE FROM mine WHERE f(id) = 'a'", "\"mine\".id", &["mine"]),
             ("INSERT INTO mine SELECT 1, f(id) FROM other RETURNING id", "\"other\".id", &["other"]),
-            ("INSERT INTO mine VALUES (1) ON CONFLICT (id) DO UPDATE SET v = f(excluded.id)", "excluded.id", &["excluded"]),
             ("INSERT INTO mine VALUES (1) RETURNING f(id)", "\"mine\".id", &["mine"]),
             ("SELECT * FROM mine, f(id)", "\"mine\".id", &["mine"]),
             (
@@ -1458,10 +1466,38 @@ mod tests {
             ),
             ("WITH c AS (SELECT 1) SELECT f(id) FROM mine, c", "\"mine\".id", &["mine"]),
         ] {
-            let got = bound(sql, BODY).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            assert_eq!(got.args, [arg], "{sql}");
-            assert_eq!(got.taken.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), taken, "{sql}");
-            assert_eq!(got.lateral, sql.contains("mine, f("), "{sql}");
+            written(sql, BODY, arg, taken);
+        }
+        for (sql, arg, taken) in [
+            ("SELECT f(v || w) FROM mine JOIN other USING (id)", "\"mine\".v || \"other\".w", &["mine", "other"][..]),
+            ("SELECT f(a) FROM (SELECT id AS a FROM mine) q, (SELECT 1 AS b) r", "\"q\".a", &["q"]),
+            ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
+            ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
+            ("SELECT f(g) FROM generate_series(1, 2) g", "\"g\".g", &["g"]),
+            ("SELECT f(key) FROM cfg c, generate_series(1, 2) g", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM cfg c JOIN generate_series(1, 2) g ON true", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unnest(ARRAY[1]) u", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unknown_one(1) u", "\"c\".value", &["c"]),
+            ("SELECT f(key) FROM cfg c, jsonb_array_elements('[1]') e", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
+            ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
+            ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
+        ] {
+            written(sql, UNTOLD, arg, taken);
+        }
+        // What the body could not answer for is put in as it is given.
+        for sql in [
+            "SELECT f(v || w) FROM mine JOIN other USING (id)",
+            "SELECT f(m.id) FROM mine m, other",
+            "SELECT f(value) FROM cfg, jsonb_each('{}') e",
+            "SELECT * FROM mine, f(v)",
+            "SELECT f(nowhere)",
+            "CREATE INDEX i ON mine (f(v))",
+            "INSERT INTO mine VALUES (1) ON CONFLICT (id) DO UPDATE SET v = f(excluded.id)",
+        ] {
+            let start = sql.find("f(").unwrap() + 2;
+            let end = crate::core::sql_scan::matching_close(sql, start - 1).unwrap();
+            written(sql, BODY, &sql[start..end], &[]);
         }
     }
 
@@ -1528,12 +1564,23 @@ mod tests {
             "(SELECT max(v) FROM mine LIMIT ALL)",
             "JSON_VALUE('{}', '$.a' RETURNING int NULL ON EMPTY ERROR ON ERROR)",
         ] {
-            let got = bound(&format!("SELECT f({arg})"), BODY).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
-            assert_eq!(got.args, [arg]);
+            let got = bound(&format!("SELECT f({arg})"), UNTOLD).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+            assert_eq!(got.args[0].replace("\"mine\".", ""), arg);
         }
-        // What the body has no column for is the statement's own to report.
-        assert_eq!(bound("SELECT f(nowhere)", BODY).unwrap().args, ["nowhere"]);
-        assert!(bound("SELECT f(nowhere)", "SELECT 1 FROM untold").is_err());
+        assert_eq!(bound("SELECT f(nowhere)", UNTOLD).err().map(|e| e.0), Some("42703"));
+    }
+
+    /// Whose a column is may be told by a `*`; where it is not, the remedy is
+    /// said and not that there is none.
+    #[test]
+    fn a_column_of_a_star_is_told_or_the_call_is_refused() {
+        let joined = "SELECT f((SELECT v FROM (SELECT * FROM mine) x JOIN (SELECT * FROM other) y ON y.id = x.id))";
+        written(joined, UNTOLD, "(SELECT \"x\".v FROM (SELECT * FROM mine) x JOIN (SELECT * FROM other) y ON y.id = x.id)", &["x", "y"]);
+        let unknown = "SELECT f((SELECT v FROM (SELECT * FROM a) x JOIN (SELECT * FROM b) y ON y.id = x.id))";
+        assert_eq!(bound(unknown, UNTOLD).err().map(|e| e.0), Some("0A000"));
+        // A relation called as an item of the body's own WITH.
+        let own = "WITH mine AS (SELECT secret AS v FROM sal) SELECT max(v) FROM mine";
+        assert_eq!(bound("SELECT f((SELECT max(v) FROM mine))", own).err().map(|e| e.0), Some("0A000"));
     }
 
     #[test]

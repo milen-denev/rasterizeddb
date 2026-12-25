@@ -527,6 +527,11 @@ pub(crate) fn reads_nothing() -> bool {
     BY_TEXT.try_with(|_| ()).is_ok()
 }
 
+/// The role that the statement running here is held to, if it is to one.
+pub(crate) fn role() -> Option<String> {
+    OPENS.try_with(|opens| opens.as_ref().map(|opens| opens.rights.role.clone())).ok().flatten()
+}
+
 /// Runs `fut` as `runs` says. Not an `async fn`, so `fut` is stored once
 /// (`owner::statement`); decided when called, which is where it is awaited.
 pub(crate) fn held<F: Future>(runs: Runs, fut: F) -> impl Future<Output = F::Output> {
