@@ -9047,7 +9047,7 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::sql_scan::tablesample(&shorthands) {
         shorthands = text;
     }
-    if let Ok(Some(text)) = crate::core::sql_scan::row_assignments(&shorthands) {
+    if let Ok(Some(text)) = crate::core::sql_scan::row_assignments_in(&shorthands) {
         shorthands = text;
     }
     if let Ok(Some(text)) = crate::core::rql::subscript_assignments::rewrite_in(database, &shorthands) {
@@ -15098,7 +15098,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `UPDATE … SET (a, b) = (…)` as one assignment per column
     // (`sql_scan::row_assignments`).
-    if let Some(text) = crate::core::sql_scan::row_assignments(&stmt).map_err(|e| ("42601", e))? {
+    if let Some(text) = crate::core::sql_scan::row_assignments_in(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
     // `UPDATE … SET js['k'] = …, a[2] = …` as assignments to the columns

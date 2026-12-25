@@ -711,6 +711,14 @@ async fn a_row_assignment_runs_its_query_once() {
         assert_eq!(cells(&db, &mut s, answered).await, ["3,4,10 10 20 20"], "{trigger} {sql}");
     }
     assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM k WHERE y = x * 10").await, ["3"]);
+    // Behind a WITH and in one.
+    for (sql, answer) in [
+        ("WITH a AS (SELECT id, p FROM src) UPDATE k SET (x, y) = (SELECT p, p * 10 FROM a WHERE a.id = k.id)", "10,100;20,200;30,300"),
+        ("WITH a AS (UPDATE k SET (x, y) = (SELECT q, p FROM src WHERE src.id = k.id) RETURNING 1) SELECT count(*) FROM a", "100,10;200,20;300,30"),
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(cells(&db, &mut s, "SELECT x, y FROM k ORDER BY id").await.join(";"), answer, "{sql}");
+    }
     for sql in [
         "INSERT INTO k VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING x = y",
         "MERGE INTO k USING src ON k.id = src.id AND k.id = 1 WHEN MATCHED THEN UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING k.x = k.y",
