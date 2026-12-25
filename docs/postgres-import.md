@@ -340,6 +340,8 @@ The report at the end names every difference. Nothing is silent. The classes:
 - **Partial and expression unique indexes.** They constrain something other than
   "these columns are unique together", which is the only shape this engine has,
   so they are reported rather than approximated into a different constraint.
+- **Exclusion constraints.** Each is reported with the `ALTER TABLE … ADD
+  CONSTRAINT` that adds it, to be run after the import.
 - **Composite foreign keys.** This engine's foreign keys are single-column, and
   several single-column keys forbid different rows from what one composite key
   forbids.

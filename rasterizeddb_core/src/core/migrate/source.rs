@@ -371,6 +371,7 @@ async fn read_constraints(
         "SELECT con.conrelid::text AS relid, \
                 con.conname AS name, \
                 con.contype::text AS kind, \
+                CASE WHEN con.contype = 'x' THEN pg_get_constraintdef(con.oid) END AS definition, \
                 con.conkey::text AS cols, \
                 con.confkey::text AS refcols, \
                 fr.relname AS reftable, \
@@ -387,7 +388,7 @@ async fn read_constraints(
          LEFT JOIN pg_index ix ON ix.indexrelid = con.conindid \
          LEFT JOIN pg_class fr ON fr.oid = con.confrelid \
          LEFT JOIN pg_namespace fn ON fn.oid = fr.relnamespace \
-         WHERE n.nspname = {} AND con.contype IN ('p', 'u', 'f') \
+         WHERE n.nspname = {} AND con.contype IN ('p', 'u', 'f', 'x') \
          ORDER BY con.conname",
         quote_literal(schema)
     );
@@ -398,6 +399,19 @@ async fn read_constraints(
         let relid: u32 = result.get(row, "relid").unwrap_or("0").parse().unwrap_or(0);
         let kind = first_char(result.get(row, "kind"), ' ');
         let name = result.get(row, "name").unwrap_or_default().to_string();
+
+        // Said rather than dropped in silence, with what adds it: its
+        // operators are the source's extensions' as often as PostgreSQL's.
+        if kind == 'x' {
+            if let Some(table) = tables.iter_mut().find(|t| t.oid == relid) {
+                let definition = result.get(row, "definition").unwrap_or_default();
+                table.notes.push(format!(
+                    "exclusion constraint {name} was not carried over: ALTER TABLE {} ADD CONSTRAINT {name} {definition}",
+                    table.name
+                ));
+            }
+            continue;
+        }
 
         // Resolved before the table is borrowed mutably, and against the
         // columns already read: `conkey` holds attribute *numbers*, and a
