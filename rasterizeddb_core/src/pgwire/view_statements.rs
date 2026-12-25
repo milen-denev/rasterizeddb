@@ -202,6 +202,17 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     result
 }
 
+/// Sets the table `name` aside where the block has dropped it, for a view to
+/// have its name, as a `CREATE TABLE` does (`block_ddl::set_aside`).
+async fn free_dropped_name(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
+    let Some(root) = state.transaction.as_ref().map(|t| t.id) else { return Ok(()) };
+    if !database.block_drops_pending(root).iter().any(|dropped| dropped.eq_ignore_ascii_case(name)) {
+        return Ok(());
+    }
+    state.kept_ddl_locks = true;
+    Box::pin(crate::core::database::block_ddl::set_aside(database, root, name)).await
+}
+
 /// [`run_as_caller`] for a query: the column names its `RowDescription` gave.
 async fn run_for_view_described(
     database: &Arc<Database>,
@@ -602,6 +613,11 @@ where
         Ok(existing) => existing,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
+    if existing.is_none()
+        && let Err(e) = free_dropped_name(database, state, &name).await
+    {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     if existing.is_none() && or_replace && database.has_table(&name) {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
@@ -1171,6 +1187,9 @@ where
     // One that is temporary stays so, under a name beside its own.
     let own = views::is_temporary(from).then(|| crate::core::rql::temp_views::beside(from, to)).flatten();
     let to = own.as_deref().unwrap_or(to);
+    if let Err(e) = free_dropped_name(database, state, to).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     if own.is_some() && state.temp_tables.iter().any(|t| t.real == to)
         || database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))

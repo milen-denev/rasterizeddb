@@ -191,6 +191,12 @@ async fn grants_follow_the_new_owner() {
         ("A select relacl from pg_class where relname = 'sq'", "{sa=rwU/sa,sb=U/sa}"),
         ("A reassign owned by sa to sc", ""),
         ("A select relacl from pg_class where relname = 'sq'", "{sc=rwU/sc,sb=U/sc}"),
+        ("A create function fo() returns int language sql as 'select 1'", ""),
+        ("A alter function fo() owner to sa", ""),
+        ("A grant execute on function fo() to sc", ""),
+        ("A alter function fo() owner to sc", ""),
+        ("A select proacl from pg_proc where proname = 'fo'", "{=X/sc,sc=X/sc}"),
+        ("A drop function fo()", ""),
         ("A grant foo on own to sa", "!42601 unrecognized privilege type \"foo\""),
         ("A grant usage on own to sa", "!0LP01 invalid privilege type USAGE for table"),
         ("A revoke select on own from nosuch", "!42704 role \"nosuch\" does not exist"),
@@ -295,7 +301,10 @@ async fn a_counter_a_foreign_key_and_an_index_are_changed_in_place() {
         ("A alter table t add constraint u unique using index nosuch", "!42704 index \"nosuch\" does not exist"),
         ("A alter table t add constraint u unique using index tu", ""),
         ("A alter table t alter constraint u deferrable", "!42809 constraint \"u\" of relation \"t\" is not a foreign key constraint"),
+        // (`tp` is broken too: the older one is told of, whatever its name.)
         ("A insert into t (a, b) values (4, 'x')", "!23505 duplicate key value violates unique constraint \"u\""),
+        ("A alter index u rename to u2", ""),
+        ("A insert into t (a, b) values (4, 'x')", "!23505 duplicate key value violates unique constraint \"u2\""),
     ])
     .await;
 }
@@ -345,6 +354,16 @@ async fn a_function_is_dropped_with_what_calls_it() {
         ("A drop function f(int)", used),
         ("A drop policy p on t", ""),
         ("A drop function f(int)", ""),
+        ("A insert into t (a) values (2) returning a, b", "2|NULL"),
+        // An index made after its function changed is of what that gives now.
+        ("A create function f(int) returns int language sql immutable as 'select $1 % 1'", ""),
+        ("A create unique index u on t (f(a))", "!23505 could not create unique index \"u\""),
+        ("A create or replace function f(int) returns int language sql immutable as 'select $1 + 1'", ""),
+        ("A create unique index u on t (f(a))", ""),
+        ("A insert into t (a) values (1)", "!23505 duplicate key value violates unique constraint \"u\""),
+        ("A drop index u", ""),
+        ("A alter function f(int) rename to f2", ""),
+        ("A drop function f2(int)", ""),
         // And a type the functions that are declared with it.
         ("A create type en as enum ('x', 'y')", ""),
         ("A create function fe(en) returns int language sql as 'select 1'", ""),
@@ -531,6 +550,23 @@ async fn a_temporary_table_hides_a_permanent_one_while_it_is_there() {
         ("A rollback", ""),
         ("A drop table p", ""),
         ("A select a from p", "7"),
+        // A name its block dropped is free for a view too.
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A create view p as select 4 as c", ""),
+        ("A select c from p", "4"),
+        ("A rollback", ""),
+        ("A select a from p", "7"),
+        // What follows the drop is of the permanent one.
+        ("A create temp table p (b int)", ""),
+        ("A insert into p values (5)", ""),
+        ("A begin", ""),
+        ("A drop table p", ""),
+        ("A truncate p", ""),
+        ("A select count(*) from p", "0"),
+        ("A rollback", ""),
+        ("A select b from p", "5"),
+        ("A select a from public.p", "7"),
     ])
     .await;
 }

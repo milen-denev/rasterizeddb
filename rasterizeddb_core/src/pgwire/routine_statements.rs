@@ -180,6 +180,12 @@ where
                 }
                 crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
             }
+            if existing.is_some()
+                && routine.kind == RoutineKind::Function
+                && let Err((code, message)) = super::routine_users::drop_left(database, state, &routine, false).await?
+            {
+                return fail_statement(state, stream, &code, &message).await.map(|()| None);
+            }
             if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }

@@ -539,10 +539,22 @@ fn is_own_schema(word: &Tok<'_>) -> bool {
 /// SELECT * FROM t` the first is the table.
 fn with_items(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<(String, std::ops::Range<usize>)> {
     let mut out = Vec::new();
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    // `CREATE RECURSIVE VIEW v (a) AS q`: `v` in `q` is `q`. (The view may have
+    // the name it is kept under by now.)
+    if kw(0, "CREATE")
+        && let Some(view) = (1..toks.len().min(6)).find(|&i| kw(i, "RECURSIVE") && kw(i + 1, "VIEW")).map(|i| i + 2)
+        && let Some((_, _, next)) = lock_set::relation_span_at(toks, view)
+        && let Some(Tok::Word { text, quoted }) = toks.get(next - 1)
+        && let Some(after) = spans.get(next)
+    {
+        let name = lock_set::column_key(text, *quoted);
+        let name = crate::core::rql::temp_views::shown_name(&name).map(str::to_string).unwrap_or(name);
+        out.push((name, after.start..sql.len()));
+    }
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") {
         return out;
     }
-    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     let punct = |i: usize, c: char| toks.get(i) == Some(&Tok::Punct(c));
     // The name of the item at `at` and where its query's parentheses open.
     let item = |mut at: usize| {
@@ -1042,7 +1054,10 @@ pub(super) fn settle(database: &Database, state: &mut SessionState) {
             all.push(table);
         }
     }
-    (state.temp_dropped, state.temp_tables) = all.into_iter().partition(|t| !t.view && pending.contains(&t.real));
+    // (One dropped whose name was taken since is not there under it.)
+    let in_a_block = state.transaction.is_some();
+    let gone = |t: &TempTable| pending.contains(&t.real) || in_a_block && t.on_commit != OnCommit::Transition && !database.has_table(&t.real);
+    (state.temp_dropped, state.temp_tables) = all.into_iter().partition(|t| !t.view && gone(t));
 }
 
 /// After a statement, with no transaction left open: `ON COMMIT DROP`
@@ -1183,6 +1198,7 @@ mod tests {
             ("WITH RECURSIVE t AS (SELECT 1 AS a UNION SELECT a + 1 FROM t WHERE a < 3) SELECT * FROM t", None),
             ("SELECT * FROM (WITH t AS (SELECT 1 AS a) SELECT * FROM t) x, t", Some(format!("SELECT * FROM (WITH t AS (SELECT 1 AS a) SELECT * FROM t) x, {real} AS t"))),
             ("WITH t AS (SELECT 1 AS a), u AS (SELECT * FROM t) SELECT * FROM u", None),
+            ("CREATE OR REPLACE RECURSIVE VIEW \"__cte_tmp_0000000000000001_t\" (a) AS SELECT 1 UNION SELECT a + 1 FROM t WHERE a < 3", None),
             ("WITH t AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM t", Some(format!("WITH t AS (SELECT 1 AS a) INSERT INTO {real} SELECT a FROM t"))),
             ("SELECT * FROM pg_temp_3.t", Some(format!("SELECT * FROM {real} AS t"))),
         ] {

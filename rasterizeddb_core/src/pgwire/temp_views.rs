@@ -34,6 +34,8 @@ pub(super) enum Meant {
 /// statement of its own, a `ROLLBACK`, or another session (a table under one
 /// dropped with `CASCADE`). All that a session without any pays is one look.
 pub(super) fn sync(database: &Database, state: &mut SessionState) {
+    // (A table dropped by the statement before is told from the permanent one.)
+    temp_tables::settle(database, state);
     let Some(hold) = state.temp_views.as_ref() else { return };
     // (They are of the database they were made in.)
     let here = hold.is_of(&database.views.temporary);

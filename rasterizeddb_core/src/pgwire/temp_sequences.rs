@@ -7,7 +7,7 @@
 use super::temp_tables::{self, OnCommit, TempTable};
 use crate::core::database::Database;
 use crate::core::rql::sequence_catalog::{self, SequenceOptions, SequenceStatement};
-use crate::core::rql::{own_temporaries, sequence};
+use crate::core::rql::sequence;
 use crate::core::sql_scan;
 
 /// One of them: how the session writes it, its name here, and its column.
@@ -109,7 +109,7 @@ fn serial_sequences(temps: &[TempTable], own: &[Own], sql: &str) -> Option<Strin
         let answer = own
             .iter()
             .find(|own| own.table == table.name && own.column == column)
-            .map(|own| literal(&format!("{}.{}", own_temporaries::SCHEMA, crate::core::rql::reg_casts::regclass_text(&own.named.name))));
+            .map(|own| literal(&format!("pg_temp.{}", crate::core::rql::reg_casts::regclass_text(&own.named.name))));
         let mut answer = answer.unwrap_or_else(|| "NULL".to_string());
         // The column is named for the function, as PostgreSQL's is.
         if sql_scan::whole_select_item(sql, at, close + 1) {

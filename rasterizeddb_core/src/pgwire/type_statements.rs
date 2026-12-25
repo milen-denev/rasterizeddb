@@ -62,7 +62,7 @@ fn live_enum_columns(database: &Arc<Database>, state: &SessionState) -> Vec<(Str
 
 /// `columns` (table, column) without those of a partition whose parent is
 /// among them: a parent's `ALTER TABLE` is carried to its partitions.
-async fn without_partitions(
+pub(super) async fn without_partitions(
     database: &Arc<Database>,
     state: &SessionState,
     columns: &[(String, String)],

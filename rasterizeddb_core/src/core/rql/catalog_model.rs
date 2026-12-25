@@ -2535,7 +2535,8 @@ fn acl_letter(privilege: &str) -> Option<char> {
 /// The aclitems of the object kept under `key`, as PostgreSQL prints them
 /// (`grantee=privs/grantor`, `*` after a privilege held with its grant
 /// option, an empty grantee for PUBLIC), the owner's own item first. Empty
-/// while no one but the owner holds anything, which is NULL there too.
+/// while no one but the owner holds anything and it was granted nothing
+/// itself, which is NULL there too.
 /// `all`: the letters of what the object's kind takes.
 pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str, all: &str) -> Vec<String> {
     let owner = crate::core::rql::privileges::owner_of(acl, key).unwrap_or("postgres");
@@ -2554,7 +2555,8 @@ pub(crate) fn aclitems(acl: &[crate::core::rql::privileges::AclRow], key: &str, 
     grants.sort_by_key(|a| (whom.iter().position(|w| *w == (a.grantee.as_str(), a.grantor.as_str())), place(a)));
     let given_up: Vec<char> =
         acl.iter().filter(|a| a.relation == key).filter_map(|a| acl_letter(crate::core::rql::privileges::gives_up(a)?)).collect();
-    if grants.is_empty() && given_up.is_empty() {
+    let written_out = acl.iter().any(|a| a.relation == key && a.grantee == owner && acl_letter(&a.privilege).is_some());
+    if grants.is_empty() && given_up.is_empty() && !written_out {
         return Vec::new();
     }
     let kept: String = all.chars().filter(|c| !given_up.contains(c)).collect();
@@ -5093,6 +5095,8 @@ mod r2r3_acl_tests {
                 "\"Mixed\"=a/own".to_string(),
             ]
         );
+        let taken_over = vec![row("t", "own", "OWNER", "own", false), row("t", "own", "SELECT", "own", false)];
+        assert_eq!(super::aclitems(&taken_over, "t", "arwdDxtm"), vec!["own=arwdDxtm/own".to_string()]);
         let given_up = vec![row("t", "own", "OWNER", "own", false), row("t", "public", "NOSELECT", "own", false)];
         assert_eq!(super::aclitems(&given_up, "t", "arwdDxtm"), vec!["own=awdDxtm/own".to_string()]);
         let sequence = vec![row("s", "own", "OWNER", "own", false), row("s", "own", "SELECT", "own", false), row("s", "al", "USAGE", "own", false)];
