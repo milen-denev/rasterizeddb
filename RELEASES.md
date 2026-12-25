@@ -161,6 +161,8 @@ This release keeps the databases of different customers on one server further ap
 - **A `WITH` may stand before `VALUES` and before a query in parentheses**, in a statement, a view, `CREATE TABLE … AS` and `INSERT INTO t WITH …`: `WITH q AS (…) (VALUES (2))`, `INSERT INTO t (WITH … SELECT …)`, `INSERT INTO t (VALUES …)`. These were syntax errors. `ORDER BY` or `LIMIT` inside and after the same parentheses is refused in a derived table too (`42601`).
 - **`MERGE … USING` takes a join, and a subquery without a name**: `MERGE INTO t USING a JOIN b USING (id) ON t.id = a.id …`. Each table's columns are read by its name.
 - **`time[]` beside `interval[]` in a `UNION`, `coalesce` or `CASE` is an `interval[]`**, and an `inet[]` cast to `text[]` keeps each address's length (`10.0.0.1/32`), as in PostgreSQL. A `time` beside a `date` or a timestamp reports `42846`, and `unnest(a)::text` is headed `unnest`.
+- **An enum column takes no `text`, and a `time` no `date`, without a cast** (`42804`), as in PostgreSQL: `UPDATE t SET mood = name`, `INSERT INTO t (moods) VALUES (ARRAY['ok'::text])`, `a time DEFAULT current_date`. Constants in quotes are read as the column's type as before.
+- `ON CONFLICT … DO UPDATE SET j = excluded.b` stores a `jsonb` in a `json` or a text column as `jsonb` writes it.
 
 ### Functions a table calls
 

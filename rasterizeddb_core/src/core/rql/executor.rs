@@ -20252,8 +20252,8 @@ fn find_excluded_marker(text: &str) -> Option<usize> {
 
 /// `text` with each `EXCLUDED.<column>` as its value in `inserted`. One of
 /// `documents`, the columns of a document's type, is cast to it where more
-/// than a whole assignment reads it: as its bare text, `b || excluded.b` and
-/// `excluded.b ->> 'q'` were of a text.
+/// than a whole assignment to such a column reads it: as its bare text, `b ||
+/// excluded.b` and `excluded.b ->> 'q'` were of a text.
 fn substitute_excluded(text: &str, inserted: &[(String, String)], documents: &[(String, &'static str)]) -> Result<String, String> {
     const MARKER: &str = "EXCLUDED.";
     let mut out = String::with_capacity(text.len());
@@ -20311,6 +20311,12 @@ fn substitute_excluded(text: &str, inserted: &[(String, String)], documents: &[(
             continue;
         }
         let whole = out.trim_end().ends_with('=') && (rest.trim_start().is_empty() || rest.trim_start().starts_with(','));
+        // The whole of an assignment to a column of its own type is stored as
+        // it is; a `jsonb` a `json` or a text column takes is its own text.
+        let type_of = |column: &str| documents.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, ty)| *ty);
+        let assigned = out.trim_end().trim_end_matches('=').trim_end();
+        let assigned = assigned[assigned.rfind([' ', ',', '.']).map_or(0, |at| at + 1)..].trim_matches('"');
+        let whole = whole && !(type_of(column) == Some("jsonb") && type_of(assigned) != Some("jsonb"));
         match documents.iter().find(|(name, _)| !whole && name.eq_ignore_ascii_case(column)) {
             Some((_, ty)) => out.push_str(&format!("({})::{ty}", literal.trim())),
             None => out.push_str(literal),

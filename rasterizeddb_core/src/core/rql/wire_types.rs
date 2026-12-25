@@ -776,6 +776,19 @@ fn as_declared(database: &Database, name: &str) -> Option<Columns> {
     Some(columns)
 }
 
+/// PostgreSQL's words for a value of type `from` assigned to `column`, of type
+/// `to`, where `to` is an enum or an array of one: no other type becomes it.
+/// (The rest is `rql::assignment`'s, which has no name for a client's types.)
+pub(crate) fn no_assignment(column: &str, to: Option<usize>, from: Option<usize>) -> Option<user_types::Refusal> {
+    let (to, from) = (bare(to?), bare(from?));
+    if to == UNKNOWN || from == UNKNOWN || to == from || enum_name(oid(to & !ARRAY)).is_none() {
+        return None;
+    }
+    // (Where the engine may have another type under it, it is not said.)
+    category(oid(from & !ARRAY))?;
+    Some(("42804", format!("column \"{column}\" is of type {} but expression is of type {}", shown(to)?, shown(from)?)))
+}
+
 /// The cheap test before [`refusal`]: a word that makes such a value, or the
 /// name of a column that holds one.
 fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -793,8 +806,11 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     {
         return false;
     }
-    // The rows of an `INSERT` compare nothing.
-    if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
+    // The rows of an `INSERT` compare nothing, and assign an enum what it does
+    // not take only where a type is written.
+    let insert = crate::core::sql_scan::starts_with_keyword(head, "INSERT");
+    let typed = !database.types.is_empty() && (sql.contains(['[', ':']) || has("cast"));
+    if insert && !typed && !has("select") && !has("conflict") {
         return false;
     }
     if (sql.contains('[') && (has("array") || sql.contains("[]"))) || has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
@@ -813,7 +829,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
             let schema = relation.schema();
-            let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| has(&column));
+            let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| insert || has(&column));
             schema.fields.iter().any(|f| {
                 if combined && !f.is_deleted && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_)) {
                     return true;
@@ -1515,6 +1531,12 @@ mod tests {
             ("SELECT CASE WHEN true THEN ma ELSE ta END FROM t", "42846 CASE/WHEN could not convert type mood[] to text[]"),
             ("SELECT coalesce(ia, i) FROM t", "42804 COALESCE types integer[] and integer cannot be matched"),
             ("VALUES (ARRAY[1]), (ARRAY['a'])", "42846 VALUES could not convert type text[] to integer[]"),
+            ("SELECT ARRAY['10:00'::time, '1 hour'::interval] FROM t", "42804 ARRAY types time without time zone and interval cannot be matched"),
+            ("UPDATE t SET i = 1, m = n WHERE i = 2", "42804 column \"m\" is of type mood but expression is of type text"),
+            ("UPDATE t SET ma = '{ok}'::text[]", "42804 column \"ma\" is of type mood[] but expression is of type text[]"),
+            ("INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING", "42804 column \"m\" is of type mood but expression is of type text"),
+            ("INSERT INTO t (m, n) SELECT w, n FROM t", "42804 column \"m\" is of type mood but expression is of type weight"),
+            ("INSERT INTO t (n) VALUES ('a') ON CONFLICT (n) DO UPDATE SET ma = excluded.ta", "42804 column \"ma\" is of type mood[] but expression is of type text[]"),
         ] {
             assert_eq!(refused(sql).as_deref(), Some(expected), "{sql}");
         }
@@ -1528,7 +1550,9 @@ mod tests {
             "SELECT CASE m WHEN 'ok' THEN ma ELSE '{}' END FROM t",
             // What the engine keeps as an array of text.
             "SELECT ra = ta, ra = ARRAY['[1,2)'::int4range] FROM t",
-            "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING",
+            "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b'::text, 'sad') ON CONFLICT DO NOTHING",
+            "INSERT INTO t (m, n, ma) SELECT 'ok', m, ma FROM t",
+            "UPDATE t SET m = 'ok'::mood, ma[1] = 'ok', n = m, ma = NULL WHERE n = 'a'::text",
             "UPDATE t SET ia = '{1}', m = 'ok' WHERE ia = '{2}'",
         ] {
             assert_eq!(refused(sql), None, "{sql}");

@@ -234,6 +234,8 @@ struct Pass<'a> {
     out: regs::Out,
     /// What is read next are the rows of an `INSERT`.
     inserts: bool,
+    /// The columns those rows are for, with `checks`.
+    into: Columns,
     /// Where the argument of each `pg_typeof` ends, with its type.
     calls: Vec<(usize, usize)>,
     /// The table that the statement makes of a query.
@@ -439,7 +441,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, regs: false, out: regs::Out::Inner, inserts: false, calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, regs: false, out: regs::Out::Inner, inserts: false, into: Columns::new(), calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -981,6 +983,7 @@ impl<'a> Pass<'a> {
 
     fn values(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
         let inserts = std::mem::take(&mut self.inserts);
+        let into = std::mem::take(&mut self.into);
         let out = std::mem::take(&mut self.out);
         let mut outputs = Outputs::default();
         let mut i = lo + 1;
@@ -997,6 +1000,9 @@ impl<'a> Pass<'a> {
                     let items = self.items(a, b, scope)?;
                     let ty = single(&items).and_then(|p| p.ty);
                     self.finish(items);
+                    if let Some((column, to)) = into.get(n) {
+                        no_assignment(column, *to, ty)?;
+                    }
                     if first {
                         let name = Some(format!("column{}", n + 1));
                         outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false, cast: None, aliased: false });
@@ -1686,13 +1692,30 @@ impl<'a> Pass<'a> {
         let returning = self.find(i, hi, "returning", None).unwrap_or(hi);
         let conflict = self.find(i, returning, "on", Some("conflict")).unwrap_or(returning);
         let given = if self.regs { self.reg_given(i, conflict, target.columns.as_ref()) } else { regs::Out::Inner };
+        let into = match &target.columns {
+            Some(columns) if self.punct(i, '(') && !self.is_query(i, conflict) => {
+                let of = |name: &String| columns.iter().find(|(column, _)| column == name).and_then(|(_, ty)| *ty);
+                self.name_list(i).into_iter().map(|name| (name.clone(), of(&name))).collect()
+            }
+            columns => columns.clone().unwrap_or_default(),
+        };
         while i < conflict && !self.is_query(i, conflict) && !self.is(i, "table") {
             i = self.after(i);
         }
         if i < conflict {
             self.inserts = self.is(i, "values");
             self.out = given;
-            self.statement(i, conflict, scope)?;
+            let into = if self.checks { into } else { Columns::new() };
+            if self.inserts {
+                self.into = into.clone();
+            }
+            let put_out = self.statement(i, conflict, scope)?;
+            self.into = Columns::new();
+            if !self.is(i, "values") && !put_out.partial && !put_out.starred {
+                for (output, (column, to)) in put_out.list.iter().zip(&into) {
+                    no_assignment(column, *to, output.ty)?;
+                }
+            }
         }
         let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone(), table: None };
         let rels = [target, excluded];
@@ -2570,6 +2593,13 @@ impl<'a> Pass<'a> {
                 Item::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => {
                     let target = k == 1 || word(k - 2, "set") || matches!(items[k - 2], Item::Comma);
                     if assigns && op == "=" && target {
+                        let alone = matches!(items.get(k + 2), None | Some(Item::Comma))
+                            || matches!(items.get(k + 2), Some(Item::Word(w)) if matches!(w.as_str(), "where" | "from" | "when" | "returning"));
+                        if let (Some(column), Some(value), true) = (prim(k - 1), prim(k + 1), alone)
+                            && let Some(name) = column.name.as_deref().filter(|_| !self.sql[column.span.clone()].ends_with(']'))
+                        {
+                            no_assignment(name, column.ty, value.ty)?;
+                        }
                         continue;
                     }
                     let Some(right) = prim(k + 1) else { continue };
@@ -2929,6 +2959,10 @@ fn refused(message: Option<String>) -> Read<()> {
 }
 
 /// [`wire_types::no_common`] of a statement that is read.
+fn no_assignment(column: &str, to: Option<usize>, from: Option<usize>) -> Read<()> {
+    wire_types::no_assignment(column, to, from).map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
+}
+
 fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usize) -> &'static str) -> Read<()> {
     wire_types::no_common(what, types, place).map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
 }

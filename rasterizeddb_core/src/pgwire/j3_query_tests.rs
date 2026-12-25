@@ -216,3 +216,50 @@ async fn a_type_beside_another() {
     )
     .await;
 }
+
+/// What a column does not take without a cast: an enum a text, a time a date,
+/// in its `DEFAULT` too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_assignment_makes_no_other_cast() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TYPE en AS ENUM ('x', 'y')",
+        "CREATE TABLE te (id INT PRIMARY KEY, a en[], e en, t TEXT, ta TEXT[])",
+        "INSERT INTO te VALUES (1, '{x}', 'x', 'y', '{y}')",
+        "INSERT INTO te (id, a, e) VALUES (2, ARRAY['x']::en[], 'y'::en)",
+        "UPDATE te SET a = ta::en[], e = t::en, t = e WHERE id = 1",
+        "CREATE TABLE tm (id INT, a TIME DEFAULT now(), b INTERVAL DEFAULT '10:00'::time, d DATE DEFAULT now())",
+        "CREATE TABLE tj (id INT PRIMARY KEY, j JSON, b JSONB, t TEXT)",
+        "INSERT INTO tj VALUES (1, '{\"a\":  1}', '{\"q\":   2}')",
+        "INSERT INTO tj VALUES (1, '{\"a\":  1}', '{\"q\":   3}') ON CONFLICT (id) DO UPDATE SET j = excluded.b, t = excluded.b, b = excluded.b",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT a, e, t FROM te ORDER BY id", &["{y},y,x", "{x},y,NULL"]),
+            ("SELECT j, t, b FROM tj", &["{\"q\": 3},{\"q\": 3},{\"q\": 3}"]),
+        ],
+    )
+    .await;
+    let array = "column \"a\" is of type en[] but expression is of type text[]";
+    let time = "column \"a\" is of type time without time zone but default expression is of type date";
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("UPDATE te SET a = '{x}'::text[]", "42804", array),
+            ("UPDATE te SET a = ta", "42804", array),
+            ("INSERT INTO te VALUES (3, ARRAY['x'::text])", "42804", array),
+            ("INSERT INTO te (id, a) SELECT 3, ta FROM te", "42804", array),
+            ("UPDATE te SET e = t", "42804", "column \"e\" is of type en but expression is of type text"),
+            ("CREATE TABLE td (a TIME DEFAULT current_date)", "42804", time),
+            ("CREATE TABLE td (a TIME DEFAULT '2020-01-01'::date)", "42804", time),
+            ("ALTER TABLE tm ALTER COLUMN a SET DEFAULT current_date", "42804", time),
+            ("ALTER TABLE tm ADD COLUMN z DATE DEFAULT '10:00'::time", "42804", "column \"z\" is of type date but default expression is of type time without time zone"),
+        ],
+    )
+    .await;
+}

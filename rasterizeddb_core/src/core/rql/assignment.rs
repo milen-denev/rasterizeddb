@@ -41,8 +41,8 @@ enum Family {
     Text,
     Number,
     Boolean,
-    /// Dates, times and intervals: assignable to one another often enough
-    /// that only the value's own path decides.
+    /// Dates, times and intervals, some of which become another
+    /// ([`moment_becomes`]).
     Moment,
     Uuid,
     Document,
@@ -69,9 +69,31 @@ fn family(oid: i64) -> Option<Family> {
 fn assignable(from: i64, to: i64) -> bool {
     match (family(from), family(to)) {
         (_, Some(Family::Text)) => true,
+        (Some(Family::Moment), Some(Family::Moment)) => moment_becomes(from, to),
         (Some(from), Some(to)) => from == to,
         _ => true,
     }
+}
+
+/// The casts among dates, times and intervals that PostgreSQL makes in an
+/// assignment.
+fn moment_becomes(from: i64, to: i64) -> bool {
+    const DATE: i64 = 1082;
+    const TIME: i64 = 1083;
+    const TIMESTAMP: i64 = 1114;
+    const TIMESTAMPTZ: i64 = 1184;
+    const INTERVAL: i64 = 1186;
+    const TIMETZ: i64 = 1266;
+    from == to
+        || match to {
+            DATE => matches!(from, TIMESTAMP | TIMESTAMPTZ),
+            TIME => matches!(from, TIMESTAMP | TIMESTAMPTZ | INTERVAL | TIMETZ),
+            TIMESTAMP => matches!(from, DATE | TIMESTAMPTZ),
+            TIMESTAMPTZ => matches!(from, DATE | TIMESTAMP),
+            INTERVAL => from == TIME,
+            TIMETZ => matches!(from, TIME | TIMESTAMPTZ),
+            _ => true,
+        }
 }
 
 /// PostgreSQL's 42804 for `stmt`, an `INSERT … SELECT` one of whose items is
@@ -833,6 +855,8 @@ mod tests {
         assert!(assignable(20, 23) && assignable(1700, 23) && assignable(701, 1700));
         assert!(!assignable(16, 23) && !assignable(23, 16) && !assignable(23, 1082) && !assignable(3802, 23));
         assert!(assignable(1082, 1184) && assignable(1184, 1082) && assignable(114, 3802));
+        assert!(!assignable(1082, 1083) && !assignable(1083, 1082) && !assignable(1186, 1082) && !assignable(1114, 1266));
+        assert!(assignable(1083, 1186) && assignable(1186, 1083) && assignable(1184, 1266) && assignable(1266, 1083));
         // A type not known here is not judged.
         assert!(assignable(25, 99_999) && assignable(99_999, 23));
     }
