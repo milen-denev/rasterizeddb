@@ -156,7 +156,7 @@ fn refuse_other_statements(text: &str) -> Result<(), String> {
 /// The bodies of the `WITH` at `toks[at]`, each by its first token, and the
 /// token after them all; `None` for a `WITH` that defines nothing
 /// (`WITH (fillfactor = 70)`).
-fn bodies_of(toks: &[Tok<'_>], at: usize) -> Option<(Vec<usize>, usize)> {
+pub(crate) fn bodies_of(toks: &[Tok<'_>], at: usize) -> Option<(Vec<usize>, usize)> {
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
     let open = |i: usize| toks.get(i) == Some(&Tok::Punct('('));
     let mut i = at + 1;
@@ -183,6 +183,15 @@ fn bodies_of(toks: &[Tok<'_>], at: usize) -> Option<(Vec<usize>, usize)> {
         }
         bodies.push(i + 1);
         i = past_parens(toks, i);
+        // `SEARCH … SET a`, `CYCLE … USING b`: more definitions may follow.
+        for (clause, last) in [("SEARCH", "SET"), ("CYCLE", "USING")] {
+            if kw(i, clause) {
+                while i < toks.len() && !kw(i, last) {
+                    i += 1;
+                }
+                i = (i + 2).min(toks.len());
+            }
+        }
         if toks.get(i) != Some(&Tok::Punct(',')) {
             return Some((bodies, i));
         }
@@ -244,7 +253,7 @@ fn finds_a_write(sql: &str, asked: impl Fn(&[Tok<'_>], usize, bool) -> bool) -> 
 /// which PostgreSQL refuses: run where it stands, a derived table's changed
 /// them as the query was read.
 pub(crate) fn writes_below_the_top(sql: &str) -> bool {
-    let opens = |at: usize| starts_with_with(sql[at + 1..].trim_start());
+    let opens = |at: usize| crate::core::sql_scan::starts_with_keyword(sql[at + 1..].trim_start(), "WITH");
     memchr::memchr_iter(b'(', sql.as_bytes()).any(opens)
         && finds_a_write(sql, |toks, at, in_query| in_query && at > 0 && toks[at - 1] == Tok::Punct('('))
 }
@@ -5563,6 +5572,10 @@ mod tests {
             format!("WITH a AS ({d}) SELECT * FROM a"),
             "SELECT * FROM (WITH RECURSIVE a (x) AS (SELECT 1), \"B\" AS MATERIALIZED ((UPDATE t SET v = 1 RETURNING v)) SELECT 1) x".to_string(),
             "SELECT * FROM (WITH a AS (WITH b AS (SELECT 1) INSERT INTO t SELECT * FROM b RETURNING *) SELECT 1) x".to_string(),
+            "SELECT * FROM (WITH\"d\" AS (DELETE FROM t RETURNING id) SELECT * FROM d) x".to_string(),
+            "SELECT * FROM (WITH RECURSIVE a (x) AS (SELECT 1) SEARCH DEPTH FIRST BY x SET o CYCLE x, y SET c TO 1 DEFAULT 0 USING p, \
+             d AS (DELETE FROM t RETURNING id) SELECT * FROM a) x"
+                .to_string(),
         ] {
             assert!(writes_below_the_top(&sql), "{sql}");
             assert!(writes_in_a_with(&sql), "{sql}");

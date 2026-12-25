@@ -37,7 +37,8 @@ pub(crate) fn is_query(text: &str) -> bool {
         let (toks, _) = crate::core::rql::lock_set::tokens_spanned(text);
         let opens = |i: usize| i > 0 && toks[i - 1] == crate::core::rql::lock_set::Tok::Punct('(');
         let writes = |i: usize| ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| crate::core::rql::lock_set::is_kw(&toks[i], w));
-        return !(0..toks.len()).any(|i| writes(i) && (opens(i) || crate::core::rql::lock_set::depth_at(&toks, i) == 0));
+        return !crate::core::rql::cte::writes_in_a_with(text)
+            && !(0..toks.len()).any(|i| writes(i) && (opens(i) || crate::core::rql::lock_set::depth_at(&toks, i) == 0));
     }
     text.starts_with('(') || ["SELECT", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(text, w))
 }
