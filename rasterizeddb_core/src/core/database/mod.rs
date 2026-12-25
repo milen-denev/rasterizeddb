@@ -2972,11 +2972,14 @@ impl Database {
     /// Called at every server start whether or not replication is switched
     /// on, when the files are there: a record or a position written ahead of
     /// a commit that never happened is decided by asking how its transaction
-    /// ended, and that has to be asked before anything can forget the answer.
+    /// ended. By the record on disk: the server opens every database first,
+    /// and the vacuum of one opened early may have let the outcome be
+    /// forgotten by then. One that cannot be read is an error, and nothing is
+    /// settled: guessed, a record is sent that never committed, or lost.
     pub fn open_replication_storage(&self) -> io::Result<()> {
         let transactions = self.transactions.clone();
         let committed = move |tx: crate::core::mvcc::TxId| {
-            transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed
+            Ok(transactions.recorded_outcome(tx)? == crate::core::mvcc::TxOutcome::Committed)
         };
         self.replication.open_storage_logged(
             self.location.as_deref().map(std::path::Path::new),

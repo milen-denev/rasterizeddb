@@ -714,6 +714,56 @@ async fn storage_opened_before_the_configuration_takes_its_retention_from_it() {
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
 
+/// The server opens every database before it settles replication's files, and
+/// the vacuum of one opened early may have let the outcomes be forgotten by
+/// then, which read as committed. What a crash cut off is voided all the
+/// same, a position behind it does not move, and the ledger's VERIFY is told
+/// the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_crash_left_is_settled_by_the_recorded_outcome() {
+    use super::log::{AppliedState, ReplicationLog};
+    super::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(
+        Database::try_new_named(&dir.path().to_string_lossy(), false, "repl_forgotten")
+            .await
+            .expect("the database should open"),
+    );
+    let (kept, lost) = (database.transactions.begin(), database.transactions.begin());
+    database.transactions.commit(kept);
+    database.transactions.abort(lost);
+    {
+        let log = ReplicationLog::open(dir.path(), 1 << 20).unwrap();
+        for (seq, tx) in [(1, kept), (2, lost)] {
+            let record = TxnRecord {
+                origin: 1,
+                seq,
+                commit_hlc: seq * 1000,
+                flags: 0,
+                statements: vec!["INSERT INTO t (id) VALUES (1)".to_string()],
+                tables: vec!["t".to_string()],
+            };
+            log.append_for(&record, tx).unwrap();
+        }
+        log.flush().unwrap();
+        let applied = AppliedState::open(dir.path()).unwrap();
+        applied.begin(2, 1, kept).unwrap();
+        applied.advance(2, 1);
+        applied.begin(2, 2, lost).unwrap();
+        applied.flush().unwrap();
+    }
+    database.transactions.forget_all_so_far();
+    assert_eq!(database.transactions.outcome(lost), crate::core::mvcc::TxOutcome::Committed, "not forgotten, so nothing is shown");
+
+    database.open_replication_storage().unwrap();
+    let (records, _) = database.replication.log().unwrap().read_after(1, 0, 10, 1 << 20).unwrap();
+    assert_eq!(records.iter().map(|r| (r.seq, r.is_void())).collect::<Vec<_>>(), [(1, false), (2, true)]);
+    assert_eq!(database.replication.applied().high_water(2), 1);
+    assert_eq!((database.chained_tx_aborted(kept), database.chained_tx_aborted(lost)), (Ok(false), Ok(true)));
+    drop(database);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
 /// `REPLICATION CHECK` says two nodes hold the same rows when they do, and
 /// names the table when they do not: a row missing, a row extra, and a row
 /// that is there on both with different contents, none of which the
