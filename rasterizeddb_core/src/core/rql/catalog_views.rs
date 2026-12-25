@@ -2294,6 +2294,7 @@ async fn build(
                         Some((shown, real)) => default.map(|d: String| crate::core::rql::own_temporaries::as_written(&d, shown, real)),
                         None => default,
                     };
+                    let default = default.map(|d| crate::core::rql::sequence_catalog::as_catalogued(&d));
                     let sequence = identity
                         .and_then(|_| implicit.iter().find(|(_, t, c)| t == name && c.eq_ignore_ascii_case(&field.name)))
                         .and_then(|(s, _, _)| sequences.iter().find(|r| r.name == *s));
@@ -2326,7 +2327,7 @@ async fn build(
                     let described = types.described(column.type_oid, column.typmod);
                     let facts = ColumnFacts {
                         nullable: true,
-                        default: column.default.clone(),
+                        default: column.default.as_deref().map(crate::core::rql::sequence_catalog::as_catalogued),
                         updatable: view_catalogue::updatable(writable.column_events(&view, false, position)),
                         ..ColumnFacts::default()
                     };
