@@ -284,6 +284,9 @@ impl DatabaseCatalog {
 
             // Closed before the copy, so the copy is of everything committed
             // and nothing is written after it.
+            if let Some(database) = self.get(name) {
+                branch::record_counters(&database).await;
+            }
             let old = self.detach(name, current, "switch the mode of").map_err(&abandon)?;
             drop(old);
             branch::released(&final_dir).await;

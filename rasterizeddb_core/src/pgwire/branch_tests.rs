@@ -1414,3 +1414,27 @@ async fn a_branch_reads_the_rows_that_are_left_in_row_groups() {
     assert_eq!(fx.client("dev").rows(sums).await, [["810", "810", "445500"]]);
     assert_eq!(fx.client("prod").rows(sums).await, [["810", "810", "364499"]]);
 }
+
+/// A branch of now goes on at the next value of every sequence, and so do both
+/// databases after a promote.
+///
+/// Mutation: `record_counters` that writes the serial columns' alone (a gap of
+/// what was reserved ahead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_goes_on_at_the_next_value_of_a_sequence() {
+    let fx = seeded("sequences").await;
+    let mut admin = fx.client("postgres");
+    {
+        let mut prod = fx.client("prod");
+        prod.exec("CREATE SEQUENCE tickets INCREMENT 5").await;
+        for value in ["1", "6", "11"] {
+            assert_eq!(prod.scalar("SELECT nextval('tickets')").await, value);
+        }
+        admin.exec("CREATE BRANCH dev FROM prod").await;
+        assert_eq!(fx.client("dev").scalar("SELECT nextval('tickets')").await, "16");
+        assert_eq!(prod.scalar("SELECT nextval('tickets')").await, "16");
+        assert_eq!(prod.scalar("SELECT nextval('tickets')").await, "21");
+    }
+    admin.exec("PROMOTE BRANCH dev").await;
+    assert_eq!(fx.client("prod").scalar("SELECT nextval('tickets')").await, "21");
+}

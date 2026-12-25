@@ -914,6 +914,16 @@ write to the table or the clean stop, so a crash straight after one forgets it
 (not in a Raft group, which records it). `setval` of a `CREATE SEQUENCE`
 sequence is on disk before it is answered.
 
+A `CREATE SEQUENCE` sequence, and a column's that has a row of its own, reserves
+32 values ahead. A clean stop, a handover to a new process, a branch of the
+present state and `PROMOTE` write where it is, so that the next value follows
+the last one; a crash skips the rest of what was reserved. All values a
+transaction took are reserved before it commits. The first insert of a table
+after a start of the server raises the sequence its column reads by
+`DEFAULT nextval('s')` above the ids the table holds, also those written
+explicitly, where PostgreSQL's would run into them. Not after a `setval` or a
+`RESTART` in the same run of the server: the sequence goes on from there.
+
 Statements accepted without acting, each for a stated reason rather than
 silently: extensions, schemas,
 `ANALYZE`/`VACUUM`, and storage tuning —
@@ -928,7 +938,12 @@ constraint of the kind, and its refusals are given for those.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
-move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
+move it, and since 1.2.10 a `ROLLBACK`, or one to a savepoint, puts it back;
+until the transaction ends other sessions that want a value of it wait, within
+their `lock_timeout`. As in PostgreSQL, a `setval` is not taken back, but for
+one that follows a `RESTART` in the same transaction. A transaction with such a
+`RESTART` cannot be prepared (`PREPARE TRANSACTION`, 0A000). A `RESTART` below the ids in the table holds until the server is
+started again: the counter then goes on after them. Options that
 leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
 taken. Any other (`INCREMENT BY 5`, `START WITH 100`, `MAXVALUE`, `CYCLE`), in
 `ALTER SEQUENCE`, `ALTER COLUMN … SET INCREMENT 5`, `ADD GENERATED … AS IDENTITY

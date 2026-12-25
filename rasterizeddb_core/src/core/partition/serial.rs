@@ -94,8 +94,8 @@ struct Entry {
     /// hand-written `nextval` default, seeded from its own rows) can sit below
     /// this table's values.
     seeded_here: bool,
-    /// A `TRUNCATE … RESTART IDENTITY` began the counter again, in this
-    /// transaction, and what is `reserved` is of before.
+    /// A `TRUNCATE … RESTART IDENTITY` or a `RESTART WITH` began the counter
+    /// again, in this transaction, and what is `reserved` is of before.
     restarted_by: Option<TxId>,
     /// One has ended: the counter in memory is what to go on from, and the
     /// reservation above it is no floor. Until the process ends; after a
@@ -284,11 +284,43 @@ impl SerialSource {
         self.seen.store(true, Ordering::Release);
     }
 
-    /// Notes that `tx` empties the table and begins `name`'s counter again.
-    pub(crate) fn restart(&self, name: &str, tx: TxId) {
+    /// Notes that `tx` is about to begin `name`'s counter again. What was
+    /// drawn is reserved first: a statement that has yet to write its rows
+    /// finds the new count covered ([`Self::cover`]), and after a rollback and
+    /// a crash its ids were given again.
+    pub(crate) async fn restart(&self, name: &str, tx: TxId) -> io::Result<()> {
+        use crate::core::rql::sequence;
+        let _one = self.raising.lock().await;
+        // (But for a count that `tx`'s own block put there.)
+        let drawn = match sequence::placed_since(self.db_id, name) {
+            Some(_) => None,
+            None => sequence::current(self.db_id, name),
+        };
+        let next = {
+            let mut entries = self.entries.lock().clone();
+            let Some(entry) = entries.get_mut(name) else {
+                return Ok(());
+            };
+            match drawn {
+                Some(drawn) if drawn > entry.reserved => {
+                    entry.reserved = drawn;
+                    Some((drawn, entries))
+                }
+                _ => None,
+            }
+        };
+        if let Some(io) = &self.io
+            && let Some((_, next)) = &next
+        {
+            Self::write(io, next, "raised").await?;
+        }
         if let Some(entry) = self.entries.lock().get_mut(name) {
+            if let Some((drawn, _)) = next {
+                entry.reserved = entry.reserved.max(drawn);
+            }
             entry.restarted_by = Some(tx);
         }
+        Ok(())
     }
 
     /// Tracks `name`, whose counter the caller seeded from the maximum `last`
@@ -423,7 +455,7 @@ impl SerialSource {
     }
 
     /// The clean-shutdown write (§10): every entry whose counter this
-    /// table seeded in this process (`Entry::seeded_here`) lowered to the
+    /// table seeded in this process (`Entry::seeded_here`) put at the
     /// exact last value handed out, then
     /// synced, so a clean restart resumes with no gap, as PostgreSQL's
     /// sequences do. Sound at any moment, not only after the sessions end
@@ -451,11 +483,15 @@ impl SerialSource {
             for (name, entry) in entries.iter_mut() {
                 // Seeded elsewhere, the counter may be below values this table
                 // holds: lowered to it, a restart would hand them out again.
-                if !entry.seeded_here {
+                // Nor is one that an open transaction has started again: it is
+                // where it was after a rollback.
+                if !entry.seeded_here || crate::core::rql::sequence::changed_by(self.db_id, name).is_some() {
                     continue;
                 }
+                // (Past it, a `RESTART WITH` or a `setval` put it there and no
+                // row has come since.)
                 if let Some(last) = crate::core::rql::sequence::current(self.db_id, name)
-                    && last < entry.reserved
+                    && last != entry.reserved
                 {
                     entry.reserved = last;
                     changed = true;

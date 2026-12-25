@@ -18098,10 +18098,10 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                         let relation = Box::pin(database.relation_for(reader, owner(), TableMode::AccessExclusive)).await;
                         let recorded = match relation {
                             Ok(Some(crate::core::database::Relation::Plain(plain))) => {
-                                Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                                Box::pin(plain.restart_serial(&name, 0, tx)).await.map_err(|e| e.to_string())
                             }
                             Ok(Some(crate::core::database::Relation::Partitioned(pt))) => {
-                                pt.restart_serial(&name, tx).map_err(|e| e.to_string())
+                                Box::pin(pt.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
                             }
                             Ok(_) => Ok(()),
                             Err(e) => Err(e),
@@ -27113,6 +27113,41 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     Ok(())
 }
 
+/// `ALTER … RESTART WITH n` of the implicit counter `name`, that of a column of
+/// `table`, for `tx`: the next value is the one after `last`, and a rollback
+/// puts back what was, on disk too. As a `TRUNCATE … RESTART IDENTITY` does,
+/// but for the lock: the rows stay, and it is the sequence that other sessions
+/// wait for.
+pub(crate) async fn restart_counter(database: &Arc<Database>, name: &str, table: &str, last: i64, tx: TxId) -> Result<(), String> {
+    use crate::core::database::Relation;
+    use crate::core::rql::{sequence, sequence_catalog};
+    // Before anything is undone to: where it was is above the rows.
+    Box::pin(ready_sequence(database, name, Some(tx))).await?;
+    let readers = std::iter::once(table.to_string()).chain(
+        sequence_catalog::implicit_sequences(database)
+            .into_iter()
+            .filter(|(read, reader, _)| read == name && !reader.eq_ignore_ascii_case(table))
+            .map(|(_, reader, _)| reader),
+    );
+    let mut relations = Vec::new();
+    for reader in readers {
+        relations.extend(Box::pin(database.relation_for(&reader, owner(), TableMode::AccessShare)).await?);
+    }
+    let floors = sequence::floors(database.id, name);
+    sequence_catalog::hold(database, name, tx).await?;
+    let since = crate::core::rql::serial_records::log_end();
+    for relation in relations {
+        let recorded = match relation {
+            Relation::Plain(plain) => Box::pin(plain.restart_serial(name, last, tx)).await,
+            Relation::Partitioned(pt) => Box::pin(pt.restart_serial(name, tx)).await,
+        };
+        recorded.map_err(|e| e.to_string())?;
+    }
+    sequence::restart_at(database.id, name, last, since, tx, database.transactions.top_level(tx));
+    sequence::keep_floors(floors);
+    Ok(())
+}
+
 /// [`seed_sequences`] for the rows of one table and the counters `names`,
 /// whose every reader is read with it: the counters it raised, each
 /// with the table's name, for the caller to mark
@@ -27143,6 +27178,14 @@ async fn seed_from(
         let Some(name) = crate::core::rql::sequence::parse_nextval(expression) else {
             continue;
         };
+        // One that was put where it is goes on from there, as in PostgreSQL:
+        // raised above the rows, a `RESTART WITH` below them was lost.
+        if crate::core::rql::sequence::is_placed(database.id, &name) {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                done.push((name, table_name.to_string()));
+            }
+            continue;
+        }
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
             && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
@@ -27153,6 +27196,7 @@ async fn seed_from(
     // And those of a parent it is a partition of, which it may not read.
     for (name, column) in crate::core::rql::sequence_catalog::parents_counters(database, table_name, &table.schema) {
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            && !crate::core::rql::sequence::is_placed(database.id, &name)
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
             && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
             && let Some(field) = table.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))
@@ -36206,6 +36250,17 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         return response;
     }
 
+    // The ids of sequences in its rows, before a crash could keep the rows and
+    // forget that they were given.
+    if crate::core::rql::sequence_catalog::has_taken_uncovered(database.id)
+        && let Err(e) = Box::pin(crate::core::rql::sequence_catalog::cover_taken(&database)).await
+    {
+        crate::core::mvcc::owner::outlive(tx);
+        database.abort_transaction(tx);
+        let _ = database.transactions.flush();
+        return ddl_error(&e);
+    }
+
     // Rows on every other storage location are made durable before the
     // commit, not after: once committed, any session's root flush can carry
     // this outcome to disk, and it must not get there ahead of them. In both
@@ -38643,8 +38698,12 @@ async fn execute_with_need_inner(
             Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), &mut kept_defaults, None, None, depth, tx)).await
         }
         QueryPurpose::UpdateRow(_) => {
+            // (Nor may a sequence's value be on disk before its sequence's row
+            // says of it, `sequence_catalog::cover_taken`.)
             if let QueryPurpose::UpdateRow(sql) = &query
-                && returning_can_fail(sql)
+                && (returning_can_fail(sql)
+                    || (crate::core::rql::sequence::any_explicit()
+                        && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"nextval")))
             {
                 database.transactions.forbid_in_place(tx);
             }

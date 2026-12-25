@@ -45,7 +45,8 @@
 //! Takes effect with its transaction. The record keeps the old reservation
 //! and, beside it, the new one with the transaction's id; whoever reads it
 //! asks how that ended ([`Table::settle_serials`]). So there is nothing to do
-//! after the commit, which a crash could cut off.
+//! after the commit, which a crash could cut off. `ALTER … RESTART WITH n` is
+//! recorded in the same way, with the value before `n`.
 //!
 //! A partitioned table keeps its own, one for all partitions
 //! (`partition::serial`); an explicit sequence (`CREATE SEQUENCE`) is a row
@@ -455,10 +456,12 @@ impl<S: StorageIO> Table<S> {
         })
     }
 
-    /// Records that `tx` restarts `sequence`, durably and to take effect
-    /// with `tx` (module docs). Before the counter itself is restarted
-    /// (`sequence::restart`), under the table's ACCESS EXCLUSIVE.
-    pub(crate) async fn restart_serial(&self, sequence: &str, tx: TxId) -> io::Result<()> {
+    /// Records that `tx` restarts `sequence` after `start` (0: at 1), durably
+    /// and to take effect with `tx` (module docs). Before the counter itself
+    /// is restarted (`sequence::restart`, `sequence::restart_at`), under the
+    /// table's ACCESS EXCLUSIVE or with the sequence held against everybody
+    /// else (`sequence_catalog::hold`).
+    pub(crate) async fn restart_serial(&self, sequence: &str, start: i64, tx: TxId) -> io::Result<()> {
         let Some((d, columns)) = self.serials() else {
             return Ok(());
         };
@@ -473,12 +476,19 @@ impl<S: StorageIO> Table<S> {
         let mut next = record.entries.lock().clone();
         // Drawn from, though no write recorded it (a bare `nextval`).
         if let Some(last) = sequence::current_at(&column.key).filter(|last| *last > 0) {
-            next.entry(column.write_order).or_insert_with(|| Entry::new(last, run));
+            let entry = next.entry(column.write_order).or_insert_with(|| Entry::new(last, run));
+            // By a statement that has yet to write its row, too: it will find
+            // its value covered by the restart's count.
+            if entry.restart.is_none() {
+                entry.reserved = entry.reserved.max(last);
+            }
+        } else if start > 0 {
+            next.entry(column.write_order).or_insert_with(|| Entry::new(0, run));
         }
         let Some(entry) = next.get_mut(&column.write_order) else {
             return Ok(());
         };
-        entry.restart = Some(Restart { tx, reserved: 0, run });
+        entry.restart = Some(Restart { tx, reserved: start, run });
         entry.step = FIRST_STEP;
         entry.placed = sequence::times_placed(&column.key);
         // Its outcome is asked for after a restart, whether or not it
@@ -525,6 +535,11 @@ impl<S: StorageIO> Table<S> {
         let mut next = entries.clone();
         let mut changed = record.settled.load(AtomicOrdering::Acquire);
         for c in columns {
+            // Started again by a block that is open, or whose rollback has
+            // not put the counter back yet: no place to go on from.
+            if sequence::changed_by(database, &c.name).is_some() {
+                continue;
+            }
             let placed = sequence::times_placed(&c.key);
             let Some(last) = sequence::current_at(&c.key) else {
                 continue;

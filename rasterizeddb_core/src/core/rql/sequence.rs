@@ -269,9 +269,25 @@ pub(crate) fn times_placed(key: &str) -> u64 {
     PLACED.get(key).map_or(0, |n| *n)
 }
 
+/// The implicit counters that were put before a value still to be given
+/// (`setval(…, false)`, `RESTART WITH n`), by [`key`], each with where that
+/// was: the counter itself says only that the value before it is gone, and a
+/// step other than 1 is not counted from there. Of no meaning once the
+/// counter has moved.
+static UNCALLED: std::sync::LazyLock<DashMap<String, i64>> = std::sync::LazyLock::new(DashMap::new);
+
+/// Whether the next value of `database`'s implicit counter `name` is the one
+/// it was put before ([`UNCALLED`]).
+pub(crate) fn is_uncalled(database: u64, name: &str) -> bool {
+    let at = key(database, name);
+    let put = UNCALLED.get(&at).map(|last| *last);
+    put.is_some() && put == current_at(&at)
+}
+
 /// Puts an implicit counter at `last`, further on or back, and counts that in
 /// [`PLACED`].
 pub(crate) fn place(database: u64, name: &str, last: i64) {
+    UNCALLED.remove(&key(database, name));
     SEQUENCES.insert(key(database, name), AtomicI64::new(last));
     // After the counter: a write that sees the mark records what it finds
     // there.
@@ -289,23 +305,29 @@ pub(crate) fn name_in_key(database: u64, at: &str) -> Option<&str> {
 /// `last` is the largest value a table already stores (its floor), so the next
 /// value handed out is at least `last + 1`. A fresh table seeds with `0`.
 ///
+/// One with a row of its own is raised too, when it counts upward: its row may
+/// be behind the ids that a crash, or 1.2.9, left. Not once it was put where
+/// it is in this process ([`ExplicitSequence::placed`]).
+///
 /// Returns whether this call seeded it: `false` when the sequence already had
 /// a counter (another table sharing it seeded it first). That counter is
 /// raised to `last` if it is below it, and otherwise left as it was: seeded
 /// from the other table's rows, it could sit below this table's, and the
 /// next values would repeat keys this table holds.
 pub fn seed(database: u64, name: &str, last: i64) -> bool {
-    // An explicit sequence a `DEFAULT nextval('…')` reads: raised above the
-    // rows the table holds, as an implicit one is, when it counts upward.
     if let Some(sequence) = explicit(database, name) {
-        if sequence.increment > 0 && sequence.called.load(Ordering::SeqCst) {
+        if sequence.increment <= 0 || sequence.placed.load(Ordering::SeqCst) {
+            return false;
+        }
+        if sequence.called.load(Ordering::SeqCst) {
             sequence.last.fetch_max(last.min(sequence.max), Ordering::SeqCst);
-        } else if sequence.increment > 0 && last >= sequence.last.load(Ordering::SeqCst) {
+        } else if last >= sequence.last.load(Ordering::SeqCst) {
             sequence.last.store(last.min(sequence.max), Ordering::SeqCst);
             sequence.called.store(true, Ordering::SeqCst);
         }
         return false;
     }
+    raise_before(database, name, last);
     let mut seeded = false;
     SEQUENCES
         .entry(key(database, name))
@@ -441,6 +463,12 @@ struct Restarted {
     owner: Option<u64>,
     /// What was there before it, which a rollback puts back.
     before: Before,
+    /// Of an implicit counter: it was put before a value still to be given
+    /// ([`UNCALLED`]).
+    uncalled: bool,
+    /// `RESTART WITH n` put an implicit counter somewhere ([`restart_at`]), the
+    /// group's log being this long then (`serial_records`).
+    to: Option<u64>,
     /// The sequence was dropped, or took another name.
     gone: bool,
     /// A `nextval` or `setval` of the block has moved the counter since, which
@@ -449,6 +477,11 @@ struct Restarted {
     /// How far the commit's record says the counter got ([`moved_to`]).
     recorded: Option<i64>,
 }
+
+/// How many times a rollback has put an implicit counter back after a `RESTART
+/// WITH`, which may be down: a value drawn before that may be given again by
+/// the count that was put back ([`take`]).
+static PUT_DOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`Restarted::before`].
 enum Before {
@@ -544,18 +577,86 @@ fn asking() -> Option<u64> {
 /// were deleted before. A mark made by `tx`'s own insert would have outlived
 /// the rollback and handed out a value a restored row holds.
 pub fn restart(database: u64, name: &str, tx: u64, block: u64) {
+    begin_again(database, name, tx, block, 0, None);
+    forget_floors(database, name);
+}
+
+/// `RESTART WITH`: the next value of `database`'s implicit counter `name` is
+/// the one after `last`, whatever the rows hold, for transaction `tx` of
+/// `block`; a rollback of `tx` puts the counter back. `since`: the length of
+/// the group's log before (`serial_records::log_end`).
+///
+/// The caller has the sequence to itself (`sequence_catalog::hold`), and has
+/// written how the tables' records are to change. The floor marks are its to
+/// keep ([`floors`]): without them the next insert would raise the counter
+/// above the rows again.
+pub(crate) fn restart_at(database: u64, name: &str, last: i64, since: u64, tx: u64, block: u64) {
+    begin_again(database, name, tx, block, last, Some(since));
+    UNCALLED.insert(key(database, name), last);
+}
+
+fn begin_again(database: u64, name: &str, tx: u64, block: u64, last: i64, to: Option<u64>) {
     let at = key(database, name);
     // Noted before the counter is another ([`take`]), and with what was in it
-    // once nobody takes a value of that any more.
-    add_changes(at.clone(), [Restarted { tx, block, owner: asking(), before: Before::Counter(0), gone: false, moved: false, recorded: None }]);
+    // once nobody takes a value of that any more. (Where it was put is the
+    // commit's to record, a value taken or not.)
+    let change = Restarted {
+        tx,
+        block,
+        owner: asking(),
+        before: Before::Counter(i64::MIN),
+        uncalled: false,
+        to,
+        gone: false,
+        moved: to.is_some(),
+        recorded: None,
+    };
+    add_changes(at.clone(), [change]);
     count_change(database);
-    let before = SEQUENCES.insert(at.clone(), AtomicI64::new(0)).map_or(0, AtomicI64::into_inner);
+    let before = SEQUENCES.insert(at.clone(), AtomicI64::new(last)).map_or(0, AtomicI64::into_inner);
+    let uncalled = UNCALLED.remove(&at).is_some_and(|(_, put)| put == before);
     if let Some(mut changes) = RESTARTED.get_mut(&at)
         && let Some(change) = changes.last_mut()
     {
-        change.before = Before::Counter(before);
+        // (Or further, by an id that came since: [`raise_before`].)
+        let came = if let Before::Counter(came) = change.before { came } else { i64::MIN };
+        change.before = Before::Counter(before.max(came));
+        change.uncalled = uncalled && came <= before;
     }
-    forget_floors(database, name);
+}
+
+/// The id `last` of `database`'s implicit counter `name` came from another
+/// node while a transaction here has a `RESTART WITH` of it open, which can
+/// only roll back then: what that puts back is past the id.
+pub(crate) fn raise_before(database: u64, name: &str, last: i64) {
+    if !any_changed() {
+        return;
+    }
+    if let Some(mut changes) = RESTARTED.get_mut(&key(database, name)) {
+        for change in changes.iter_mut().filter(|c| c.to.is_some()) {
+            if let Before::Counter(before) = &mut change.before
+                && *before < last
+            {
+                *before = last;
+                change.uncalled = false;
+            }
+        }
+    }
+}
+
+/// The floor marks of `database`'s sequence `name`, for [`keep_floors`].
+pub(crate) fn floors(database: u64, name: &str) -> Vec<(String, bool)> {
+    let prefix = format!("{}\u{0}", key(database, name));
+    FLOORED.iter().filter(|e| e.key().starts_with(&prefix)).map(|e| (e.key().clone(), *e.value())).collect()
+}
+
+/// Puts back the marks that [`note_change`] took: the counter was above the
+/// rows of their tables, and is again after a rollback; and a `RESTART WITH`
+/// that commits is what the next value goes by.
+pub(crate) fn keep_floors(floors: Vec<(String, bool)>) {
+    for (at, floored) in floors {
+        FLOORED.insert(at, floored);
+    }
 }
 
 /// [`restart`] of a sequence with a row of its own (`OWNED BY` a column of
@@ -577,6 +678,7 @@ pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
         called: std::sync::atomic::AtomicBool::new(false),
         reserved: AtomicI64::new(was.start.saturating_sub(was.increment)),
         log_cnt: AtomicI64::new(0),
+        placed: true.into(),
     };
     change_explicit(database, name, tx, block, Some(again));
 }
@@ -607,7 +709,8 @@ fn note(database: u64, name: &str, tx: u64, block: u64, gone: bool) {
     // meanwhile may put another in the place of the one found here.
     count_change(database);
     let before = Before::Row(explicit(database, name));
-    add_changes(key(database, name), [Restarted { tx, block, owner: asking(), before, gone, moved: false, recorded: None }]);
+    let change = Restarted { tx, block, owner: asking(), before, uncalled: false, to: None, gone, moved: false, recorded: None };
+    add_changes(key(database, name), [change]);
     forget_floors(database, name);
     count_change(database);
 }
@@ -626,11 +729,12 @@ pub fn changed_by(database: u64, name: &str) -> Option<u64> {
     RESTARTED.get(&key(database, name)).and_then(|changes| changes.last().map(|c| c.block))
 }
 
-/// [`changed_by`], of a sequence that has, had or gets a row of its own. A
-/// `SERIAL` column's own is held by its table's lock.
+/// [`changed_by`], of a sequence that has, had or gets a row of its own, or
+/// that `RESTART WITH` moved under [`note_change`]. One that a `TRUNCATE`
+/// started again is held by its table's lock.
 pub(crate) fn row_changed_by(database: u64, name: &str) -> Option<u64> {
     let changes = RESTARTED.get(&key(database, name))?;
-    changes.last().filter(|c| matches!(c.before, Before::Row(_))).map(|c| c.block)
+    changes.last().filter(|_| changes.iter().any(|c| matches!(c.before, Before::Row(_)))).map(|c| c.block)
 }
 
 /// What `database`'s sequence `name` was before the open transactions that
@@ -687,6 +791,27 @@ pub(crate) fn moved_in(database: u64, block: u64) -> Vec<String> {
         .collect()
 }
 
+/// A counter that `RESTART WITH` moved in the open transaction `block`, if
+/// there is one.
+#[cfg(feature = "sharding_2pc")]
+pub(crate) fn placed_in(database: u64, block: u64) -> Option<String> {
+    if !any_changed() {
+        return None;
+    }
+    let prefix = key(database, "");
+    RESTARTED
+        .iter()
+        .filter(|e| e.value().iter().any(|c| c.block == block && c.to.is_some()))
+        .find_map(|e| e.key().strip_prefix(&prefix).map(str::to_string))
+}
+
+/// How long the group's log was when the open transaction that changed
+/// `database`'s sequence `name` last put it somewhere ([`restart_at`]);
+/// `None` when it did not, or has started it again since.
+pub(crate) fn placed_since(database: u64, name: &str) -> Option<u64> {
+    RESTARTED.get(&key(database, name))?.last()?.to
+}
+
 /// The block that changed `database`'s sequence `name` has written how far its
 /// counter got, `last`, which is so once it has committed.
 pub(crate) fn moved_to(database: u64, name: &str, last: i64) {
@@ -728,14 +853,26 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
             for change in changes.drain(first..).rev() {
                 match change.before {
                     Before::Counter(before) => {
-                        // (Never at the value it is at: [`take`] sees by
-                        // that that it was put back. Nor while one is taken:
-                        // [`draw`] holds it until it has read the signs.)
-                        if let Some(counter) = SEQUENCES.get_mut(at)
-                            && counter.fetch_max(before, Ordering::SeqCst) == before
-                            && before > 0
-                        {
-                            counter.fetch_add(1, Ordering::SeqCst);
+                        // (Not while one is taken: [`draw`] holds it until it
+                        // has read the signs.)
+                        if let Some(counter) = SEQUENCES.get_mut(at) {
+                            if change.to.is_some() {
+                                // All that was given since goes with the
+                                // block, and so does a `setval` of its, as in
+                                // PostgreSQL; but for what a statement has
+                                // just drawn, which sees it by this.
+                                PUT_DOWN.fetch_add(1, Ordering::SeqCst);
+                                counter.store(before, Ordering::SeqCst);
+                            } else if counter.fetch_max(before, Ordering::SeqCst) == before && before > 0 {
+                                // (Never at the value it is at: [`take`] sees
+                                // by that that it was put back.)
+                                counter.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        if change.uncalled {
+                            UNCALLED.insert(at.clone(), before);
+                        } else {
+                            UNCALLED.remove(at);
                         }
                     }
                     Before::Row(Some(before)) => {
@@ -793,6 +930,7 @@ pub(crate) fn forget_in(database: u64, names: &[String], block: Option<u64>) {
     for name in names {
         SEQUENCES.remove(&key(database, name));
         PLACED.remove(&key(database, name));
+        UNCALLED.remove(&key(database, name));
         crate::core::rql::serial_records::outdated(database, &key(database, name), block);
         // Found rolled back later, a restart of the old table would put its
         // count into a new one of the name. A sequence with a row of its own
@@ -813,6 +951,7 @@ pub fn forget_database(database: u64) {
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
     PLACED.retain(|name, _| !name.starts_with(&prefix));
+    UNCALLED.retain(|name, _| !name.starts_with(&prefix));
     crate::core::rql::serial_records::forget_database(database);
     retain_changes(|name, _| !name.starts_with(&prefix));
 }
@@ -976,6 +1115,10 @@ pub(crate) fn rename_in(database: u64, from: &str, to: &str, block: Option<u64>)
     let last = counter.into_inner();
     if let Some((_, times)) = PLACED.remove(&key(database, from)) {
         PLACED.insert(key(database, to), times);
+    }
+    UNCALLED.remove(&key(database, to));
+    if let Some((_, put)) = UNCALLED.remove(&key(database, from)) {
+        UNCALLED.insert(key(database, to), put);
     }
     // A restart not found ended yet follows its counter, which its rollback
     // puts back.
@@ -1150,6 +1293,11 @@ pub struct ExplicitSequence {
     /// sequence read as a relation; it governs nothing here (`reserved`
     /// does).
     pub log_cnt: AtomicI64,
+    /// It was put where it is in this process, by `setval`, `RESTART` or the
+    /// counter it was made of: the rows raise it no more ([`seed`]). Not kept
+    /// on disk, so the first insert after a start raises it once, as that of
+    /// a serial column's counter.
+    pub placed: std::sync::atomic::AtomicBool,
 }
 
 impl ExplicitSequence {
@@ -1164,6 +1312,12 @@ impl ExplicitSequence {
             self.reserved.fetch_min(reserved, Ordering::SeqCst);
             self.last.fetch_min(last, Ordering::SeqCst);
         }
+    }
+
+    /// Whether its row says of `value`.
+    pub(crate) fn covers(&self, value: i64) -> bool {
+        let reserved = self.reserved.load(Ordering::SeqCst);
+        if self.increment > 0 { value <= reserved } else { value >= reserved }
     }
 }
 
@@ -1185,6 +1339,61 @@ pub const RESERVE_AHEAD: i64 = 32;
 /// one load before [`explicit_mentioned_in`], which a statement in a process
 /// without sequences then never pays for.
 static ANY_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any explicit sequence has been there in this process.
+pub(crate) fn any_explicit() -> bool {
+    ANY_EXPLICIT.load(Ordering::Acquire)
+}
+
+/// How many times a value was given past what its sequence's row covers, by a
+/// statement that is to write that ahead before it commits
+/// (`sequence_catalog::cover_taken`).
+static PAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How far [`PAST`] was when no such value was left ([`taken_past`]).
+static PAST_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a value may have been given that no row says of: two loads, for
+/// every commit.
+#[inline]
+pub(crate) fn any_past() -> bool {
+    PAST_WRITTEN.load(Ordering::SeqCst) != PAST.load(Ordering::SeqCst)
+}
+
+/// The sequences of `database` that have given a value past what their row
+/// covers, each with the last one given; and whether one that an open
+/// transaction has changed had, which that transaction is writing.
+#[allow(clippy::type_complexity)]
+pub(crate) fn taken_past(database: u64) -> (Vec<(String, std::sync::Arc<ExplicitSequence>, i64)>, bool) {
+    // First: the counter of a value that was counted by now has moved.
+    let (counted, before) = (PAST.load(Ordering::SeqCst), changes());
+    let prefix = key(database, "");
+    let past = |s: &ExplicitSequence| {
+        let last = s.last.load(Ordering::SeqCst);
+        (s.called.load(Ordering::SeqCst) && !s.covers(last)).then_some(last)
+    };
+    let (mut any, mut being_written, mut out) = (false, false, Vec::new());
+    for e in EXPLICIT.iter() {
+        let Some(last) = past(e.value()) else { continue };
+        any = true;
+        if let Some(name) = e.key().strip_prefix(&prefix) {
+            out.push((name.to_string(), e.value().clone(), last));
+        }
+    }
+    // After those: it is noted here before another takes its place there.
+    if any_changed() {
+        for e in RESTARTED.iter() {
+            if e.value().iter().any(|c| matches!(&c.before, Before::Row(Some(s)) if past(s).is_some())) {
+                any = true;
+                being_written |= e.key().starts_with(&prefix);
+            }
+        }
+    }
+    if !any && changes() == before {
+        PAST_WRITTEN.fetch_max(counted, Ordering::SeqCst);
+    }
+    (out, being_written)
+}
 
 /// Registers (or replaces) `database`'s explicit sequence `name`.
 pub fn register_explicit(database: u64, name: &str, sequence: ExplicitSequence) {
@@ -1227,6 +1436,12 @@ pub fn forget_explicit(database: u64, name: &str) {
 /// `database`'s explicit sequence `name`, if there is one.
 pub fn explicit(database: u64, name: &str) -> Option<std::sync::Arc<ExplicitSequence>> {
     EXPLICIT.get(&key(database, name)).map(|e| e.value().clone())
+}
+
+/// Whether `database`'s explicit sequence `name` is not to be raised above the
+/// rows ([`ExplicitSequence::placed`]).
+pub(crate) fn is_placed(database: u64, name: &str) -> bool {
+    EXPLICIT.get(&key(database, name)).is_some_and(|s| s.placed.load(Ordering::SeqCst))
 }
 
 /// Every explicit sequence of `database`, by name.
@@ -1388,7 +1603,7 @@ pub fn next_called(database: u64, name: &str) -> Result<i64, String> {
 /// read how far that got. The change is noted before it reads, and this looks
 /// after it has taken: one of the two sees the other, and the statement fails.
 fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
-    let (mut value, mut signs, mut of) = draw(database, name)?;
+    let (mut value, mut signs, mut of, mut down) = draw(database, name)?;
     // An open transaction has changed some sequence. One look says whether it
     // is this one: when it is by now by none, the change may have been undone
     // since the value was taken, which is of a count that is no more then.
@@ -1403,7 +1618,9 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
                 }
                 return Err(changed_meanwhile(name));
             }
-            (None, None) if current(database, name) == Some(value) => {
+            // (Not when a count was put down since: it may have come here
+            // again, and given this value to somebody else.)
+            (None, None) if current(database, name) == Some(value) && PUT_DOWN.load(Ordering::SeqCst) == down => {
                 if changes() == before {
                     break;
                 }
@@ -1414,7 +1631,7 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
             // Or another session has taken the next one: a gap then.
             (None, None) => {}
         }
-        (value, signs, of) = draw(database, name)?;
+        (value, signs, of, down) = draw(database, name)?;
         if changes() == before {
             break;
         }
@@ -1427,17 +1644,24 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
 /// they were while its counter was held: a change is noted before the counter
 /// is another, and its note goes after the counter is put back, so one that
 /// this value may be of, or that did not see it, is in them. With the counter
-/// too, when it has a row of its own and the signs are not 0.
-fn draw(database: u64, name: &str) -> Result<(i64, u64, Option<std::sync::Arc<ExplicitSequence>>), String> {
+/// too, when it has a row of its own and the signs are not 0; and with
+/// [`PUT_DOWN`] where one without has signs of a change.
+#[allow(clippy::type_complexity)]
+fn draw(database: u64, name: &str) -> Result<(i64, u64, Option<std::sync::Arc<ExplicitSequence>>, u64), String> {
     let at = key(database, name);
     loop {
         if let Some(sequence) = EXPLICIT.get(&at) {
             let value = next_explicit(name, &sequence)?;
+            if !sequence.covers(value) {
+                PAST.fetch_add(1, Ordering::SeqCst);
+            }
             let signs = signs();
-            return Ok((value, signs, (signs != 0).then(|| sequence.value().clone())));
+            return Ok((value, signs, (signs != 0).then(|| sequence.value().clone()), 0));
         }
         if let Some(counter) = SEQUENCES.get(&at) {
-            return Ok((step(&counter), signs(), None));
+            let (value, signs) = (step(&counter), signs());
+            let down = if signs >= CHANGED { PUT_DOWN.load(Ordering::SeqCst) } else { 0 };
+            return Ok((value, signs, None, down));
         }
         // The first value of a name. Not of a sequence that another
         // transaction has dropped, or has put back since it was looked for.
@@ -1478,9 +1702,17 @@ pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Resu
             // Past the reservation, it is written ahead at the statement's
             // end. (`reserved` is what the row covers, and stays that.)
             sequence.log_cnt.store(0, Ordering::Relaxed);
+            sequence.placed.store(true, Ordering::SeqCst);
+            if is_called && !sequence.covers(value) {
+                PAST.fetch_add(1, Ordering::SeqCst);
+            }
         }
         None => {
-            place(database, name, if is_called { value } else { value.saturating_sub(1) });
+            let last = if is_called { value } else { value.saturating_sub(1) };
+            place(database, name, last);
+            if !is_called {
+                UNCALLED.insert(key(database, name), last);
+            }
         }
     }
     // (Changed since it was asked.)
@@ -2181,6 +2413,7 @@ mod tests {
             called: true.into(),
             reserved: AtomicI64::new(1050),
             log_cnt: AtomicI64::new(0),
+            placed: false.into(),
         };
         register_explicit(DB, name, made());
         mark_floored(DB, name, "re");
@@ -2219,6 +2452,7 @@ mod tests {
             called: true.into(),
             reserved: AtomicI64::new(last + 32),
             log_cnt: AtomicI64::new(0),
+            placed: false.into(),
         };
         let (name, to) = ("changed_seq", "changed_to_seq");
         let is = |want: Option<i64>, name: &str| assert_eq!(explicit(DB, name).map(|s| s.last.load(Ordering::SeqCst)), want, "{name}");
@@ -2280,6 +2514,7 @@ mod tests {
             called: true.into(),
             reserved: AtomicI64::new(65),
             log_cnt: AtomicI64::new(0),
+            placed: false.into(),
         };
         register_explicit(DB, name, made());
         restart_explicit(DB, name, 31, 31);
@@ -2317,6 +2552,157 @@ mod tests {
         settle_restarts(DB, |tx| (tx == 34).then_some(false));
         assert_eq!(next(DB, name), 41);
         forget_explicit(DB, "restart_nested_seq");
+    }
+
+    /// `RESTART WITH` puts an implicit counter below or above, and a rollback
+    /// puts back just what was, with the value still to be given if there was
+    /// one; the floor marks stay. A commit leaves it.
+    ///
+    /// Mutations: `settle_restarts` without `to` (501 for 41), without
+    /// `uncalled`, or that keeps what a `setval` of the block set (501);
+    /// `restart_at` that forgets the floors.
+    #[test]
+    fn a_rolled_back_restart_with_puts_the_counter_back() {
+        let name = "restart_with_seq";
+        seed(DB, name, 40);
+        mark_floored(DB, name, "rw");
+        for to in [6, 499] {
+            let marks = floors(DB, name);
+            restart_at(DB, name, to, 0, 41, 41);
+            keep_floors(marks);
+            assert!(is_uncalled(DB, name) && is_floored(DB, name, "rw"));
+            assert_eq!(placed_since(DB, name), Some(0));
+            assert_eq!(next(DB, name), to + 1);
+            assert!(!is_uncalled(DB, name));
+            settle_restarts(DB, |tx| (tx == 41).then_some(false));
+            assert_eq!(current(DB, name), Some(40), "after {}", to + 1);
+            assert_eq!(changed_by(DB, name), None);
+        }
+        // A `setval` of the block goes with it, wherever that was.
+        for (to, set) in [(499, 10), (6, 500)] {
+            restart_at(DB, name, to, 0, 42, 42);
+            place(DB, name, set);
+            settle_restarts(DB, |tx| (tx == 42).then_some(false));
+            assert_eq!(current(DB, name), Some(40), "{to}, then {set}");
+        }
+
+        // Two of a block, the second in a savepoint.
+        restart_at(DB, name, 99, 0, 43, 43);
+        restart_at(DB, name, 1, 0, 44, 43);
+        assert_eq!(next(DB, name), 2);
+        settle_restarts(DB, |tx| (tx == 44).then_some(false));
+        assert!(is_uncalled(DB, name));
+        settle_restarts(DB, |tx| (tx == 43).then_some(false));
+        assert_eq!(current(DB, name), Some(40));
+
+        restart_at(DB, name, 6, 0, 45, 45);
+        settle_restarts(DB, |tx| (tx == 45).then_some(true));
+        assert!(is_uncalled(DB, name));
+        assert_eq!(next(DB, name), 7);
+        forget(DB, &[name.to_string()]);
+    }
+
+    /// An id that another leader gave while a restart was open here: the
+    /// rollback goes on after it.
+    ///
+    /// Mutation: `seed` without `raise_before` (41, which is given).
+    #[test]
+    fn an_id_that_came_during_a_restart_is_not_given_after_its_rollback() {
+        let name = "restart_overtaken_seq";
+        seed(DB, name, 40);
+        for (to, came, after) in [(499, 45, 45), (6, 50, 50), (6, 20, 50)] {
+            restart_at(DB, name, to, 0, 46, 46);
+            seed(DB, name, came);
+            settle_restarts(DB, |tx| (tx == 46).then_some(false));
+            assert_eq!(current(DB, name), Some(after));
+        }
+        forget(DB, &[name.to_string()]);
+    }
+
+    /// The rows raise a sequence with a row of its own once in a process, for
+    /// one that a crash left behind them, and no more once it was set.
+    ///
+    /// Mutations: `seed` that leaves every such sequence (4 for 41); that
+    /// raises one that was placed (91 for 7).
+    #[test]
+    fn rows_raise_a_sequence_with_a_row_until_it_is_placed() {
+        let name = "raised_by_rows_seq";
+        let made = |called: bool, increment: i64| ExplicitSequence {
+            data_type: "bigint".into(),
+            increment,
+            min: -1000,
+            max: 1000,
+            start: 1,
+            cache: 1,
+            cycle: false,
+            last: AtomicI64::new(3),
+            called: called.into(),
+            reserved: AtomicI64::new(3),
+            log_cnt: AtomicI64::new(0),
+            placed: false.into(),
+        };
+        for (called, seeded, next) in [(true, 40, 41), (false, 40, 41), (true, 2, 4), (false, 2, 3), (false, 3, 4)] {
+            register_explicit(DB, name, made(called, 1));
+            assert!(!seed(DB, name, seeded));
+            assert_eq!(next_checked(DB, name), Ok(next), "{called} {seeded}");
+        }
+        register_explicit(DB, name, made(true, -1));
+        seed(DB, name, 40);
+        assert_eq!(next_checked(DB, name), Ok(2));
+        register_explicit(DB, name, made(true, 1));
+        set_value(DB, name, 7, false).unwrap();
+        seed(DB, name, 90);
+        assert_eq!(next_checked(DB, name), Ok(7));
+        forget_explicit(DB, name);
+    }
+
+    /// A value past what the row covers is found by the commit that is to
+    /// write it ahead, up or down, and not one that is covered.
+    ///
+    /// Mutations: `draw` or `set_value` without `PAST`; `taken_past` that
+    /// counts it as written whatever it finds, or that does not look at what
+    /// an open change took the place of.
+    #[test]
+    fn a_value_past_the_row_is_found() {
+        const DB: u64 = u64::MAX - 95;
+        let name = "past_seq";
+        let past = || taken_past(DB).0.into_iter().map(|(name, _, last)| (name, last)).collect::<Vec<_>>();
+        for step in [1, -1] {
+            register_explicit(DB, name, ExplicitSequence {
+                data_type: "bigint".into(),
+                increment: step,
+                min: -1000,
+                max: 1000,
+                start: 0,
+                cache: 1,
+                cycle: false,
+                last: AtomicI64::new(0),
+                called: true.into(),
+                reserved: AtomicI64::new(2 * step),
+                log_cnt: AtomicI64::new(0),
+                placed: false.into(),
+            });
+            next_checked(DB, name).unwrap();
+            next_checked(DB, name).unwrap();
+            assert!(past().is_empty());
+            next_checked(DB, name).unwrap();
+            assert!(any_past());
+            assert_eq!(past(), [(name.to_string(), 3 * step)]);
+            assert!(any_past(), "cleared while there is one");
+            explicit(DB, name).unwrap().reserved.store(3 * step, Ordering::SeqCst);
+            assert!(past().is_empty());
+            set_value(DB, name, 50 * step, true).unwrap();
+            assert!(any_past());
+            assert_eq!(past(), [(name.to_string(), 50 * step)]);
+            // Another takes its place before that is written.
+            change_explicit(DB, name, 51, 51, None);
+            let (now, being_written) = taken_past(DB);
+            assert!(now.is_empty() && being_written && any_past());
+            settle_restarts(DB, |tx| (tx == 51).then_some(false));
+            assert_eq!(past(), [(name.to_string(), 50 * step)]);
+        }
+        forget_explicit(DB, name);
+        assert!(past().is_empty());
     }
 
     /// A restart follows its counter through a rename, and goes with it at a
@@ -2358,6 +2744,7 @@ mod tests {
             called: std::sync::atomic::AtomicBool::new(true),
             reserved: AtomicI64::new(last + 32),
             log_cnt: AtomicI64::new(0),
+            placed: false.into(),
         };
         register_explicit(DB, name, of(100));
         change_explicit(DB, name, 21, 21, Some(of(1)));

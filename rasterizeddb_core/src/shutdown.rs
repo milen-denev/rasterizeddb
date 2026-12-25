@@ -346,6 +346,20 @@ pub async fn seal_all(catalog: &crate::core::database::catalog::DatabaseCatalog)
     }
 }
 
+/// Before a Raft member that stops hands the lead over: where its sequences
+/// are, for the next leader to go on without a gap
+/// (`sequence_catalog::record_exact_as_leader`). The databases side by side,
+/// for five seconds at most: without a quorum none of it can be written.
+#[cfg(feature = "sharding_raft")]
+pub async fn record_before_step_down(catalog: &crate::core::database::catalog::DatabaseCatalog) {
+    let until = tokio::time::Instant::now() + share_of_stop(std::time::Duration::from_secs(5), 60);
+    let databases = catalog.all();
+    futures::future::join_all(
+        databases.iter().map(|database| crate::core::rql::sequence_catalog::record_exact_as_leader(database, until)),
+    )
+    .await;
+}
+
 /// Whether the stop waits for the last upload of the log: not when a new
 /// process follows, which ships what is staged.
 fn last_upload_follows() -> bool {

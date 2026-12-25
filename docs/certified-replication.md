@@ -205,7 +205,8 @@ What no row says, a leader records in a table of the engine's own,
 values ahead), where `setval` put the counter, and, at `PREPARE TRANSACTION`,
 how far the ids of the prepared transaction reach. What a block takes or sets
 after a `TRUNCATE … RESTART IDENTITY` of its own is recorded with its `COMMIT`,
-which fails when it cannot be. A table that is renamed has its record under the
+which fails when it cannot be; so is where an `ALTER … RESTART` of it put the
+counter. A table that is renamed has its record under the
 new name before; the old one goes once the rename has committed. The other
 members receive it as rows, so that a 1.2.9 member keeps it, but such a member
 does not go by it when it leads. An insert's own ids cost nothing more: their
@@ -239,6 +240,16 @@ follow all the same: set it again.
 In leader mode only the leader takes values: `nextval` and `setval` on a
 follower are refused (`25006`). `last_value` read there is what the row says,
 up to 32 values further than the leader's, as on a PostgreSQL standby.
+
+A leader that is stopped (`SIGTERM`) records where each of its sequences is
+before it hands the lead over, and the next leader goes on with the next value.
+A serial column's counter that this leader has not used since it was started is
+recorded as a value taken is, 32 further on, for the others may know of ids that
+it does not.
+It has five seconds for that; what is not recorded by then, or for want of a
+quorum, leaves a gap of what was reserved, as a crash does. So does a stop of a
+node in certified mode or with statement replication, where the others take
+values meanwhile.
 
 There are gaps, as PostgreSQL allows, and no two nodes collide.
 
@@ -496,7 +507,8 @@ Tests:
   reservation covers, is known only to its node in certified mode and with
   statement replication.
 - The ids of a hash-partitioned table's rows that were deleted before a member
-  first applied one with 1.2.10 are not known to it once it was started again.
+  first applied one with 1.2.10 are not known to it once it was started again,
+  unless a leader of 1.2.10 has been stopped cleanly since, which records them.
   Nor, after a start, are ids of an attached partition without a default of its
   own that were taken by inserts and deleted.
 - In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose
