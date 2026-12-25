@@ -766,7 +766,10 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
         let of_column = typing.columns.iter().find(|(span, _)| span.start == start && span.end == end).map(|(_, ty)| ty.clone());
         let told = match of_argument.and_then(|(_, ty)| ty.clone()).or(of_column) {
             Some(ty) => Some(ty),
-            None => returned_by(database, &text[value.clone()], tx).await,
+            None => match returned_by(database, &text[value.clone()], tx).await {
+                Some(ty) => Some(ty),
+                None => with_calls_told(database, &probe, start..end, &text[value.clone()], tx).await,
+            },
         };
         types[n] = match told {
             Some(ty) => Some(ty),
@@ -919,6 +922,21 @@ async fn returned_by(database: &Arc<Database>, value: &str, tx: Option<TxId>) ->
     (category(&given) == 'E').then_some(given)
 }
 
+/// The type of `value`, which stands at `at` in the statement `probe`, by the
+/// types that the functions called in it return.
+async fn with_calls_told(database: &Arc<Database>, probe: &str, at: std::ops::Range<usize>, value: &str, tx: Option<TxId>) -> Option<String> {
+    if probe.get(at.clone()) != Some(value) {
+        return None;
+    }
+    let (told, _) = with_calls_as_values(database, value, &(0..0), tx).await;
+    if told == value {
+        return None;
+    }
+    let read = format!("{}{told}{}", &probe[..at.start], &probe[at.end..]);
+    let whole = at.start..at.start + told.len();
+    wire_types::typing(database, &read, tx).await.arguments.into_iter().find(|(span, _)| *span == whole).and_then(|(_, ty)| ty)
+}
+
 /// The type of an expression that reads no column, where it says it.
 pub(super) fn by_itself(value: &str) -> Option<String> {
     const CALL: &str = "SELECT pg_typeof(";
@@ -977,7 +995,10 @@ async fn with_calls_as_values(database: &Arc<Database>, text: &str, target: &std
                 let Ok(Some(rows)) = functions::rows_of(database, routine, Some(alias)) else { continue };
                 edits.push((call.span.clone(), rows_as_query(&rows.columns, item.aliased, &call.name)));
             }
-            None => edits.push((call.span.clone(), format!("CAST(NULL AS {})", functions::told_type(&routine.types, &routine.return_type)))),
+            None => {
+                let value = format!("CAST(NULL AS {})", functions::told_type(&routine.types, &routine.return_type));
+                edits.push((call.span.clone(), value + &own_alias(text, &call)));
+            }
         }
     }
     for item in items.iter().filter(|item| !known(&item.name) && item.name != "unnest" && apart(&item.span)) {
