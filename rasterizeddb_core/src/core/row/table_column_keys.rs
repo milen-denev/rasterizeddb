@@ -33,6 +33,7 @@ impl<S: StorageIO> Table<S> {
         tuple: &[(&SchemaField, &[u8])],
         exclude_id: Option<u64>,
         stale: Option<&std::collections::HashSet<u64>>,
+        visibility: &Visibility,
         written_by: TxId,
     ) -> Result<Option<Holder>> {
         self.data()?;
@@ -42,7 +43,10 @@ impl<S: StorageIO> Table<S> {
         let passed = |id: u64| Some(id) == exclude_id || stale.is_some_and(|s| s.contains(&id));
         Ok(match keys::find(self, &shape, &cells, written_by, &passed).await? {
             Found::Free => None,
-            Found::Held(_) => Some(Holder { row: NO_ID, in_flight: false, unseen: false }),
+            Found::Held(_, by) => {
+                let unseen = visibility.hides(by, crate::core::mvcc::transaction::NO_TX);
+                Some(Holder { row: NO_ID, in_flight: false, unseen })
+            }
             Found::Open(by) => {
                 crate::core::rql::conflict_wait::note_blocker(by);
                 Some(Holder { row: NO_ID, in_flight: true, unseen: false })

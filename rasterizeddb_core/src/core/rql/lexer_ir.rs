@@ -141,7 +141,7 @@ pub fn take_refusal() -> Option<String> {
 /// PostgreSQL's 42804 for `value`, a constant no string, where its own type
 /// has no assignment to the column's: `true` for an integer, `5` for a date.
 /// (`None` for a MySQL or SQL Server client, whose servers convert.)
-fn constant_mismatch(field: &SchemaField, value: &str) -> Option<String> {
+pub(super) fn constant_mismatch(field: &SchemaField, value: &str) -> Option<String> {
     let value = value.trim();
     let number = value.strip_prefix(['-', '+']).unwrap_or(value);
     let from = if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {

@@ -4461,6 +4461,15 @@ struct SessionState {
     pieces_upserted: Option<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     /// Of the write about to be made a row at a time, which takes it.
     as_it_goes: trigger_exec::AsItGoes,
+    /// The same of the parts of a `WITH`, by their names.
+    parts_go: Vec<(String, trigger_exec::AsItGoes)>,
+    /// And of the next statement, whose functions were put in before it was
+    /// made of the client's. Taken by that statement.
+    goes_next: Option<trigger_exec::AsItGoes>,
+    /// What was taken out of the text of that write.
+    later_calls: Option<trigger_exec::LaterCalls>,
+    /// What was taken out of the text of the next statement, which takes it.
+    later_next: Option<trigger_exec::LaterCalls>,
     /// The next statement this session runs was written by the engine for
     /// tables by their own names (`view_statements::run_resolved`): none in
     /// it is a temporary table's by the name the session writes. Taken by
@@ -5225,6 +5234,10 @@ impl SessionState {
             partition_internal: false,
             pieces_upserted: None,
             as_it_goes: Default::default(),
+            parts_go: Vec::new(),
+            goes_next: None,
+            later_calls: None,
+            later_next: None,
             names_resolved: false,
             through: None,
             merge_target: None,
@@ -15795,12 +15808,7 @@ where
         && ran.is_ok()
         && !state.statement_failed
     {
-        // In the place of its completion, where that is held back: outside a
-        // block, and not for a statement run for another.
-        if INTERNAL_RUN.try_with(|_| ()).is_err() {
-            let _ = crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
-        }
-        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        fail_in_place_of_completion(state, stream, &e).await?;
     }
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
@@ -17200,9 +17208,33 @@ where
     };
     let without_bodies = stmt;
     // What of a write is to see the rows it has written so far.
-    let as_it_goes = match crate::core::rql::functions::has_functions(database) {
-        true => Box::pin(trigger_exec::as_it_goes(database, state, stmt)).await,
-        false => Default::default(),
+    let told = state.goes_next.take();
+    let mut parts_go = Vec::new();
+    let mut later_calls = None;
+    let without_later;
+    let mut stmt = stmt;
+    let as_it_goes = match told {
+        Some(goes) => goes,
+        None if !crate::core::rql::functions::has_functions(database) => Default::default(),
+        None if crate::core::rql::cte::has_with_clause(stmt) => {
+            parts_go = Box::pin(trigger_exec::parts_as_they_go(database, state, stmt)).await;
+            Default::default()
+        }
+        None => {
+            // A function that has to be run is taken out until each row's turn.
+            if let Some(later) = state.later_next.take() {
+                later_calls = Some(later);
+            } else if let Some((text, later)) = Box::pin(trigger_exec::LaterCalls::of(database, state, stmt)).await? {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                without_later = text;
+                stmt = without_later.as_str();
+                later_calls = Some(later);
+            }
+            Box::pin(trigger_exec::as_it_goes(database, state, stmt)).await
+        }
     };
     // A function's arguments given by name, or left out, in their places.
     let named_calls;
@@ -17256,6 +17288,7 @@ where
                     // (Its tables have their own names by now.)
                     state.names_resolved = true;
                     state.through = through;
+                    state.later_next = later_calls;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, &run_by_item, result_formats, omit_description)).await;
                 }
                 run_by_item.as_str()
@@ -17578,6 +17611,7 @@ where
                 // Its privileges are asked, and its names are tables' own.
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
+                state.goes_next = Some(as_it_goes);
                 state.through = through;
                 // A role is told of a row that breaks a check what it wrote,
                 // by the columns of the table (`told_keys::with_its_row`).
@@ -17587,6 +17621,7 @@ where
                     state.body_text = around;
                 }
                 state.names_resolved = false;
+                state.goes_next = None;
                 state.through = None;
                 state.partition_internal = was_partition;
                 return ran;
@@ -17838,6 +17873,7 @@ where
             matches!(crate::core::rql::policies::context(database, stmt, &actor, state.current_tx()).await, Ok(None))
         })
     {
+        state.parts_go = parts_go;
         return Box::pin(trigger_exec::run_with_clause(
             database, state, stream, &defs, &rest, result_formats, omit_description, &[], source,
         ))
@@ -17847,7 +17883,10 @@ where
     let mut to_partition = false;
     let stmt = if names_a_parent && !reads_later {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
+        state.as_it_goes = as_it_goes;
+        let made = Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await;
+        state.as_it_goes = Default::default();
+        match made? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 // The partition is named by this execution's key: the next
@@ -17868,6 +17907,7 @@ where
                     return fail_statement(state, stream, code, &message).await;
                 }
                 statements.through = through;
+                statements.goes = as_it_goes;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -17978,8 +18018,15 @@ where
             crate::core::rql::returning_rows::asked(stmt, &|table: &str| columns_of(database, &ViewColumns::new(), table))
         };
         // (Or calls a function that is to see the rows before each.)
-        let of_calls = as_it_goes.by_row.then(|| crate::core::rql::returning_rows::written(stmt)).flatten();
-        for (part, table) in of_rows.into_iter().chain(of_calls) {
+        // (Or gives back what its rows without a key were joined to.)
+        // (Or has a query that gives each of two rows alike a value of its own.)
+        let by_row = as_it_goes.by_row
+            || later_calls.is_some()
+            || trigger_exec::gives_a_joined_column(database, stmt)
+            || Box::pin(trigger_exec::of_rows_alike(database, state, stmt)).await?;
+        let of_calls = by_row.then(|| crate::core::rql::returning_rows::written(stmt)).flatten();
+        let of_parts = trigger_exec::parts_by_row(database, stmt, &parts_go);
+        for (part, table) in of_rows.into_iter().chain(of_calls).chain(of_parts) {
             if !rls_checks.iter().any(|check| check.part == part) {
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
@@ -18020,6 +18067,8 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         state.as_it_goes = as_it_goes;
+        state.parts_go = parts_go;
+        state.later_calls = later_calls;
         let ran = trigger_exec::run_triggered_write_checked(
             database, state, stream, stmt, &rls_checks, result_formats, omit_description, source,
         )
@@ -18037,12 +18086,17 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         state.as_it_goes = as_it_goes;
+        state.parts_go = parts_go;
+        state.later_calls = later_calls;
         let ran =
             trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
         put_temporaries_back(state, hidden);
         return ran;
+    }
+    if later_calls.is_some() {
+        return fail_statement(state, stream, "XX000", "a write whose calls wait for its rows was not made a row at a time").await;
     }
     // Neither: the parents it reads are written out after all.
     let read_text;
@@ -18687,7 +18741,8 @@ where
             } else if !wrote {
                 let family = database.commit_transaction(tx);
                 if let Err(e) = database.publish_transaction(family).await {
-                    return Err(io::Error::other(e));
+                    result?;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
             } else {
                 // Commit locally, make the outcome durable, and only then
@@ -18710,13 +18765,7 @@ where
                     flush_outcomes(database);
                     // (Its client is gone.)
                     result?;
-                    // In the place of its completion, as after a failed
-                    // `sequence_catalog::flush`: the client may try again.
-                    if INTERNAL_RUN.try_with(|_| ()).is_err() {
-                        let _ = crate::core::cancel::STATEMENT_CANCEL
-                            .try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
-                    }
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
                 let family = match database.commit_written_transaction(tx) {
                     Ok(family) => family,
@@ -18724,38 +18773,49 @@ where
                         log::error!("Could not make the written rows durable: {}", e);
                         database.abort_transaction(tx);
                         flush_outcomes(database);
-                        return Err(io::Error::other(format!(
-                            "could not commit: the rows written could not be made durable ({})",
-                            e
-                        )));
+                        result?;
+                        let e = format!("could not commit: the rows written could not be made durable ({e})");
+                        return fail_in_place_of_completion(state, stream, &e).await;
                     }
                 };
                 if let Err(e) = database.log_committed(tx, &family) {
                     log::error!("Could not record the transaction outcome: {}", e);
                     database.abort_transaction(tx);
-                    return Err(io::Error::other(format!(
-                        "could not commit: the transaction outcome could not be made durable ({})",
-                        e
-                    )));
+                    result?;
+                    let e = format!("could not commit: the transaction outcome could not be made durable ({e})");
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
                 if state.synchronous_commit() {
                     if let Err(e) = database.sync_own_location() {
                         log::error!("Could not make the written rows durable: {}", e);
                         database.abort_transaction(tx);
                         flush_outcomes(database);
-                        return Err(io::Error::other(format!(
-                            "could not commit: the rows written could not be made durable ({})",
-                            e
-                        )));
+                        result?;
+                        let e = format!("could not commit: the rows written could not be made durable ({e})");
+                        return fail_in_place_of_completion(state, stream, &e).await;
                     }
                 }
                 if let Err(e) = database.publish_transaction(family).await {
-                    return Err(io::Error::other(e));
+                    result?;
+                    return fail_in_place_of_completion(state, stream, &e).await;
                 }
             }
         }
     }
     result
+}
+
+/// Fails a statement that has answered, with an error its end came to: in the
+/// place of its completion, where that is held back, which is outside a block
+/// and not for a statement run for another.
+async fn fail_in_place_of_completion<S>(state: &mut SessionState, stream: &mut S, message: &str) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        let _ = crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
+    }
+    fail_statement(state, stream, sqlstate_for(message), message).await
 }
 
 async fn execute_single_statement_inner<S>(

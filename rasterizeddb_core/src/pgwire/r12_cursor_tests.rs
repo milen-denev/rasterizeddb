@@ -257,12 +257,12 @@ async fn a_function_is_not_run_for_no_row() {
         ("select corr(id, a), fw(28) from ft where id = 9", &["NULL,28"]),
         ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27 28"]),
         // Refused here, where PostgreSQL runs it for each row: those sorted
-        // by it, and those of every part of a set operation.
+        // by it.
         ("select fw(29) as x from ft order by x limit 1", &["!0A000"]),
         ("select fw(30) from ft order by 1 limit 1", &["!0A000"]),
-        ("insert into ft select g, g from generate_series(20, 22) g union all select id, a from ft where id = 9 returning fw(31)", &["!0A000"]),
-        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27 28"]),
-        ("select count(*) from ft", &["2"]),
+        ("insert into ft select g, g from generate_series(20, 22) g union all select id, a from ft where id = 9 returning fw(31)", &["31", "31", "31"]),
+        ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27 28 31 31 31"]),
+        ("select count(*) from ft", &["5"]),
     ])
     .await;
 }

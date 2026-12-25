@@ -299,8 +299,8 @@ fn asks_a_query(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Cl
             return word == label && !text.sees_label(begin, &label);
         }
         toks[at - 1] != Tok::Punct('.')
-            && own.iter().any(|c| c.eq_ignore_ascii_case(&word))
-            && text.is_own(begin, columns) == Some(false)
+            && (own.iter().any(|c| c.eq_ignore_ascii_case(&word)) && text.is_own(begin, columns) == Some(false)
+                || own.contains(&word) && text.is_spelt_by_none(begin, columns))
     })
 }
 

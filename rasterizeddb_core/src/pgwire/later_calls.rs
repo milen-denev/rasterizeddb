@@ -1,0 +1,495 @@
+//! What a write works out for one of its rows when that row's turn comes, and
+//! not before the first is written: a call of a `VOLATILE` function in a `SET`
+//! list, a `RETURNING` list or the rows of an `INSERT` sees the rows the
+//! statement has written by then, and writes rows of its own.
+//!
+//! A function that is put into the statement is told by
+//! [`AsItGoes`](super::trigger_whole::AsItGoes). One that has to be run is
+//! taken out of the text before the others are put in, [`LaterCalls`], or it
+//! would be run once, ahead of the statement.
+
+use super::*;
+use crate::core::row::schema::SchemaField;
+use crate::core::rql::functions::Routine;
+use crate::core::rql::join::find_keyword;
+use crate::core::sql_scan::{contains_ignore_ascii_case, split_top_level, starts_with_keyword};
+
+/// The expressions taken out of a write, whose text has `NULL` where each
+/// was, or `*` for its `RETURNING` list.
+#[derive(Default)]
+pub(in crate::pgwire) struct LaterCalls {
+    /// What an `UPDATE` sets a column to.
+    pub(super) set: Vec<(String, String)>,
+    pub(super) returning: Option<String>,
+    /// Values of an `INSERT`: which tuple of its `VALUES` (0 for a query), and
+    /// which value of that.
+    pub(super) values: Vec<((usize, usize), String)>,
+}
+
+/// Whether `text` holds a query.
+pub(super) fn asks(text: &str) -> bool {
+    contains_ignore_ascii_case(text, b"select")
+}
+
+/// Whether a call of `routine` is written as its body.
+pub(super) fn is_put_in(routine: &Routine) -> bool {
+    use crate::core::rql::{functions, run_form};
+    match routine.language.as_str() {
+        "sql" => run_form::is_one_query(&routine.body),
+        "plpgsql" => functions::plpgsql_return_expression(&routine.body).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `routine` may read `written`: by its name, through a view, or by a
+/// function it calls in turn.
+pub(super) fn may_read(database: &Arc<Database>, routine: &Routine, written: Option<&str>) -> bool {
+    use crate::core::rql::{call_scope, functions};
+    written.is_none_or(|table| contains_ignore_ascii_case(&routine.body, table.as_bytes()))
+        || !functions::called_routines(database, &routine.body).is_empty()
+        || call_scope::Text::new(&routine.body).relations().iter().any(|n| database.views.contains(n))
+}
+
+/// Whether `text` calls a function that has to be run for each row of a write
+/// of `written`, at the row's turn: it reads the table, or where `acting` it
+/// writes something. Not beside what is to read as of the statement's start.
+async fn to_be_run(database: &Arc<Database>, state: &SessionState, text: &str, written: &str, acting: bool) -> bool {
+    use crate::core::rql::{functions, run_once};
+    if asks(text) {
+        return false;
+    }
+    let mut found = false;
+    for name in functions::called_routines(database, text) {
+        let loaded = Box::pin(functions::load(database, Some(&name), state.current_tx())).await.unwrap_or_default();
+        for routine in &loaded {
+            let reads = contains_ignore_ascii_case(&routine.body, b"from");
+            if routine.returns_set || !matches!(routine.language.as_str(), "sql" | "plpgsql") || (routine.volatility != 'v' && reads) {
+                return false;
+            }
+            if routine.volatility == 'v' && !is_put_in(routine) {
+                found |= (reads && may_read(database, routine, Some(written)))
+                    || (acting && Box::pin(run_once::may_act(database, &routine.body, state.current_tx())).await);
+            }
+        }
+    }
+    found
+}
+
+/// The parts of a plain query: its list, what it reads, and all from its
+/// `FROM` on. `None` where its rows are not the list worked out for each row
+/// it reads.
+fn plain_query(source: &str) -> Option<(&str, &str, &str)> {
+    if !starts_with_keyword(source, "SELECT") {
+        return None;
+    }
+    let list_at = "SELECT".len();
+    if ["DISTINCT", "ALL"].iter().any(|w| starts_with_keyword(source[list_at..].trim_start(), w))
+        || ["UNION", "INTERSECT", "EXCEPT", "GROUP", "HAVING", "WINDOW"].iter().any(|w| find_keyword(source, w, 0).is_some())
+    {
+        return None;
+    }
+    // (Not the FROM of `IS DISTINCT FROM`.)
+    let mut from = find_keyword(source, "FROM", list_at)?;
+    while source[..from].trim_end().to_ascii_uppercase().ends_with("DISTINCT") {
+        from = find_keyword(source, "FROM", from + "FROM".len())?;
+    }
+    let reads_at = from + "FROM".len();
+    let end = ["WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|w| find_keyword(source, w, reads_at))
+        .min()
+        .unwrap_or(source.len());
+    Some((&source[list_at..from], source[reads_at..end].trim(), &source[from..]))
+}
+
+/// The list of the query that gives the rows of the `INSERT` `head`, where
+/// that is a plain one with no aggregate, which makes one row of all.
+pub(super) fn list_of_insert(head: &str) -> Option<&str> {
+    let (_, source) = crate::core::rql::lexer_ir::insert_select_source(head)?;
+    let (list, ..) = plain_query(source.trim_start())?;
+    (!split_top_level(list, b',').iter().any(|item| of_one_row(item))).then_some(list)
+}
+
+/// `item` without the queries it asks, whose aggregates are their own.
+fn without_queries(item: &str) -> String {
+    let (mut own, mut rest) = (String::new(), item);
+    while let Some(at) = rest.find('(') {
+        let within = rest[at + 1..].trim_start();
+        let query = starts_with_keyword(within, "SELECT") || starts_with_keyword(within, "WITH");
+        match crate::core::sql_scan::matching_close(rest, at).filter(|_| query) {
+            Some(close) => {
+                own.push_str(&rest[..at]);
+                own.push_str(" NULL ");
+                rest = &rest[close + 1..];
+            }
+            None => {
+                own.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    own.push_str(rest);
+    own
+}
+
+/// Whether `item` holds an aggregate, of which a query without groups makes
+/// one row.
+fn of_one_row(item: &str) -> bool {
+    crate::core::sql_scan::contains_aggregate_call(&without_queries(item))
+}
+
+/// Whether `item` may hold a window function, which is worked out over all
+/// the rows there are.
+fn asks_a_window(item: &str) -> bool {
+    without_queries(item).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word.eq_ignore_ascii_case("OVER"))
+}
+
+impl LaterCalls {
+    /// The write `stmt` without the calls that wait for a row's turn, and
+    /// those; `None` for one that has none. A table's own statement: what is
+    /// written through a view, or to several partitions, is another by the
+    /// time its rows are.
+    pub(in crate::pgwire) async fn of(
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        stmt: &str,
+    ) -> io::Result<Option<(String, LaterCalls)>> {
+        use crate::core::rql::{functions, lexer_ir, lexer_ur, lock_set, policies};
+        let from = stmt.len() - crate::core::sql_scan::after_leading_comments(stmt).trim_start().len();
+        let text = stmt[from..].trim_end().trim_end_matches(';').trim_end();
+        let is = |verb: &str| starts_with_keyword(text, verb);
+        if !["INSERT", "UPDATE", "DELETE"].iter().any(|verb| is(verb)) || functions::called_routines(database, text).is_empty() {
+            return Ok(None);
+        }
+        let Some(table) = lock_set::relation_references(text).into_iter().find(|r| r.is_written()).map(|r| r.name) else {
+            return Ok(None);
+        };
+        if database.views.contains(&table) || database.declared_partitions.contains(&table) || database.schema_view(&table).is_none() {
+            return Ok(None);
+        }
+        let (head, list) = lexer_ir::returning_split(text).unwrap_or((text, ""));
+        let mut later = LaterCalls::default();
+        let mut made = head.trim_end().to_string();
+        if is("INSERT") {
+            // (What only acts is run for each row by `run_by_item`; and what a
+            // role may read of the row's source is not asked here.)
+            if !policy_paths::held_role(state) {
+                made = Self::of_insert(database, state, head, &table, &mut later).await;
+            }
+        } else {
+            let Some(target) = policies::write_target(head) else { return Ok(None) };
+            if target.joined.is_some() {
+                return Ok(None);
+            }
+            if is("UPDATE") {
+                let Some(assignments) = lexer_ur::assignments_of_update(head) else { return Ok(None) };
+                let start = target.set.as_ptr() as usize - head.as_ptr() as usize;
+                let (mut out, mut copied, mut at) = (String::new(), 0usize, start);
+                for (column, value) in assignments {
+                    // `(a, b) = (…)`, or a value that is not there as it reads.
+                    let found = head[at..].find(&value).map(|n| at + n);
+                    let (Some(found), false) = (found, column.starts_with('(')) else { return Ok(None) };
+                    at = found + value.len();
+                    if to_be_run(database, state, &value, &table, true).await {
+                        out.push_str(&head[copied..found]);
+                        out.push_str("NULL");
+                        copied = at;
+                        later.set.push((column, value));
+                    }
+                }
+                out.push_str(head[copied..].trim_end());
+                made = out;
+            }
+        }
+        if !list.is_empty() {
+            let waits = to_be_run(database, state, list, &table, true).await;
+            made.push_str(" RETURNING ");
+            made.push_str(if waits { "*" } else { list.trim() });
+            later.returning = waits.then(|| list.trim().to_string());
+        }
+        if later.set.is_empty() && later.returning.is_none() && later.values.is_empty() {
+            return Ok(None);
+        }
+        // The columns such an expression names are asked for no more.
+        if policy_paths::held_role(state) {
+            let may = format!("SELECT has_table_privilege({}, 'SELECT')", literal(&Some(quote_ident(&table)), None));
+            match query(database, state, &may).await? {
+                Ok(rows) if rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t") => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((format!("{}{made}", &stmt[..from]), later)))
+    }
+
+    /// The `INSERT` `head` without those of its values.
+    async fn of_insert(database: &Arc<Database>, state: &SessionState, head: &str, table: &str, later: &mut LaterCalls) -> String {
+        let plain = || head.trim_end().to_string();
+        // Where each list of values stands in `head`.
+        let lists: Vec<&str> = match list_of_insert(head) {
+            Some(list) => vec![list],
+            None => {
+                let Some(at) = find_keyword(head, "VALUES", 0) else { return plain() };
+                let mut lists = Vec::new();
+                let mut rest = head[at + "VALUES".len()..].trim_start();
+                while rest.starts_with('(') {
+                    let Some(close) = crate::core::sql_scan::matching_close(rest, 0) else { return plain() };
+                    lists.push(&rest[1..close]);
+                    rest = rest[close + 1..].trim_start();
+                    rest = rest.strip_prefix(',').map_or("", str::trim_start);
+                }
+                // (The only row sees none before it.)
+                if lists.len() < 2 {
+                    return plain();
+                }
+                lists
+            }
+        };
+        let (mut out, mut copied) = (String::new(), 0usize);
+        for (tuple, list) in lists.iter().enumerate() {
+            for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
+                let (value, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+                if to_be_run(database, state, value, table, false).await {
+                    // (Its alias stays, which the query may be sorted by.)
+                    let start = value.as_ptr() as usize - head.as_ptr() as usize;
+                    out.push_str(&head[copied..start]);
+                    out.push_str("NULL");
+                    copied = start + value.len();
+                    later.values.push(((tuple, at), value.to_string()));
+                }
+            }
+        }
+        out.push_str(head[copied..].trim_end());
+        out
+    }
+
+    /// The value at `place` that was taken out.
+    pub(super) fn value(&self, place: (usize, usize)) -> Option<&str> {
+        self.values.iter().find(|(at, _)| *at == place).map(|(_, text)| text.as_str())
+    }
+
+    /// The query `source` of an `INSERT` with what was taken out of its list,
+    /// for one that is read as it is after all.
+    pub(super) fn put_back(&self, source: &str) -> Option<String> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let (list, ..) = plain_query(source)?;
+        let (mut out, mut copied) = (String::new(), 0usize);
+        for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
+            let Some(value) = self.value((0, at)) else { continue };
+            let (null, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+            let start = null.as_ptr() as usize - source.as_ptr() as usize;
+            out.push_str(&source[copied..start]);
+            out.push_str(value);
+            copied = start + null.len();
+        }
+        out.push_str(&source[copied..]);
+        Some(out)
+    }
+}
+
+/// The rows of `source`, the query of an `INSERT`, as the values of tuples:
+/// those that call a function put into the statement (where `asked`, all the
+/// queries in its list), or taken out of it (`later`), as expressions still,
+/// over the row they are of. `piece` writes any other of its place, its value
+/// and its type. `None` for a query that is to be read as it is.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::pgwire) async fn rows_with_calls(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    source: &str,
+    later: Option<&LaterCalls>,
+    asked: bool,
+    as_caller: bool,
+    piece: &(dyn Fn(usize, &Option<String>, u32) -> String + Send + Sync),
+) -> io::Result<Result<Option<Vec<Vec<String>>>, Failure>> {
+    let source = source.trim().trim_end_matches(';').trim_end();
+    let Some((list, joined, rest)) = plain_query(source) else { return Ok(Ok(None)) };
+    let written: Vec<&str> = split_top_level(list, b',').into_iter().map(str::trim).collect();
+    let items: Vec<(&str, Option<String>)> = written.iter().map(|item| crate::core::rql::lexer_query::split_alias(item)).collect();
+    let calls: Vec<Option<&str>> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (item, _))| later.and_then(|l| l.value((0, at))).or_else(|| (asked && asks(item)).then_some(*item)))
+        .collect();
+    let stars: Vec<usize> = items.iter().enumerate().filter(|(_, (item, _))| *item == "*" || item.ends_with(".*")).map(|(at, _)| at).collect();
+    if calls.iter().all(Option::is_none)
+        || stars.len() > 1
+        || calls.iter().flatten().any(|call| asks_a_window(call) || of_one_row(call))
+        || items.iter().any(|(item, _)| of_one_row(item))
+    {
+        return Ok(Ok(None));
+    }
+    // Rows in the order of such a value have it worked out first.
+    if let Some(order) = find_keyword(rest, "ORDER", 0) {
+        let sorted = split_top_level(rest[order + "ORDER".len()..].trim_start().get("BY".len()..).unwrap_or(""), b',');
+        for term in sorted {
+            let word = term.split_whitespace().next().unwrap_or("").trim_matches('"');
+            let by = |at: usize| calls.get(at).is_some_and(Option::is_some);
+            let named = items.iter().position(|(_, alias)| alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(word)));
+            let itself = asks(term) || calls.iter().flatten().any(|call| term.trim_start().starts_with(call));
+            // (Beside a `*` a number counts its columns too.)
+            if itself || word.parse::<usize>().is_ok_and(|n| !stars.is_empty() || n > 0 && by(n - 1)) || named.is_some_and(by) {
+                return Ok(Ok(None));
+            }
+        }
+    }
+    let called = calls.iter().flatten().copied().collect::<Vec<_>>().join(", ");
+    let beside = match Box::pin(returned_beside(database, state, with, joined, joined, &called, "", &[])).await? {
+        Ok(Some(beside)) => beside,
+        Ok(None) => return Ok(Ok(None)),
+        Err(e) => return Ok(Err(e)),
+    };
+    // (A column a join has once is not one of either side.)
+    if !beside.is_empty() && merged_by(joined) != Merged::None {
+        return Ok(Ok(None));
+    }
+    // (With their aliases, which the query may be sorted by; what is read
+    // beside them has names of its own, so that it is not.)
+    let mut read: Vec<String> =
+        written.iter().zip(&calls).map(|(item, call)| if call.is_some() { "NULL".to_string() } else { item.to_string() }).collect();
+    for (at, (label, column)) in beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c))).enumerate() {
+        read.push(format!("{}.{} AS beside_{at}_", quote_ident(label), quote_ident(column)));
+    }
+    let text = format!("{with}SELECT {} {rest}", read.join(", "));
+    let found = match as_caller {
+        true => Box::pin(query_resolved_as_caller(database, state, &text, &[])).await?,
+        false => Box::pin(query_resolved(database, state, &text)).await?,
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => return Ok(Err(failure(e))),
+    };
+    let beside_at = found.types.len().saturating_sub(beside.iter().map(|b| b.columns.len()).sum::<usize>());
+    // How many columns the `*` has.
+    let starred = (beside_at + 1).saturating_sub(items.len());
+    let mut rows = Vec::with_capacity(found.rows.len());
+    for row in found.rows {
+        let mut tuple: Vec<String> = Vec::with_capacity(beside_at);
+        let mut at = 0usize;
+        for (item, call) in calls.iter().enumerate() {
+            let width = if stars.contains(&item) { starred } else { 1 };
+            for at in at..at + width {
+                let text = match call {
+                    Some(call) => format!("(SELECT ({call}){})", beside_row(&beside, row.get(beside_at..).unwrap_or_default())),
+                    None => piece(tuple.len(), row.get(at).unwrap_or(&None), found.types.get(at).copied().unwrap_or(0)),
+                };
+                tuple.push(text);
+            }
+            at += width;
+        }
+        let bytes = tuple.iter().map(|text| (std::mem::size_of::<String>() + text.len()) as u64).sum();
+        if let Err(e) = crate::core::cancel::charge(bytes) {
+            return Ok(Err(failure(e.as_str().to_string())));
+        }
+        rows.push(tuple);
+    }
+    Ok(Ok(Some(rows)))
+}
+
+/// A value of an `UPDATE`'s `SET` list, or its condition, worked out for each
+/// row by itself.
+pub(super) struct Own<'a> {
+    /// The column it is for.
+    pub(super) column: String,
+    expression: String,
+    /// The client's text still, held to its rights.
+    as_caller: bool,
+    read: ReadInReturning<'a>,
+}
+
+impl<'a> Own<'a> {
+    pub(super) async fn new(
+        database: &'a Arc<Database>,
+        state: &SessionState,
+        with: &str,
+        column: &str,
+        expression: &str,
+        as_caller: bool,
+    ) -> Own<'a> {
+        let read = ReadInReturning::of(database, with, expression, state.current_tx()).await;
+        Own { column: column.to_string(), expression: expression.to_string(), as_caller, read }
+    }
+
+    /// Its type and its value for the row `old`, which goes by `known_as`;
+    /// read under `began`, or as of now.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn value(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        with: &str,
+        known_as: &str,
+        old: &Values,
+        fields: &[SchemaField],
+        began: Option<crate::core::mvcc::Visibility>,
+    ) -> io::Result<Result<(u32, Option<String>), Failure>> {
+        let row = ReturningRow { target: known_as, event: Event::Update, old: Some(old), new: Some(old), beside: &[] };
+        let written = match project(&self.read, &self.expression, &row, fields) {
+            Ok(written) => written,
+            Err(e) => return Ok(Err(e)),
+        };
+        let text = match self.column.is_empty() {
+            true => format!("{with}SELECT CASE WHEN {written} THEN TRUE ELSE FALSE END"),
+            false => format!("{with}SELECT {written}"),
+        };
+        let run = async {
+            match self.as_caller {
+                true => query_resolved_as_caller(database, state, &text, &[]).await,
+                false => query_resolved(database, state, &text).await,
+            }
+        };
+        let found = match began {
+            Some(began) => crate::core::rql::statement_snapshot::under(Some(began), Box::pin(run)).await?,
+            None => fresh(Box::pin(run)).await?,
+        };
+        Ok(match found {
+            Ok(found) => {
+                let value = found.rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten();
+                Ok((found.types.first().copied().unwrap_or(0), value))
+            }
+            Err(e) => Err(failure(e)),
+        })
+    }
+}
+
+/// Whether `text`, part of a write of `target`, holds a query of its own that
+/// reads the row and may answer otherwise each time it is asked.
+pub(super) fn differs_by_row(text: &str, target: &str) -> bool {
+    use crate::core::rql::subquery::find_correlated_scalar_subquery;
+    crate::core::sql_scan::may_answer_anew(text) && find_correlated_scalar_subquery(&format!("SELECT 1 FROM {target} WHERE {text}")).is_some()
+}
+
+/// Whether the `UPDATE` or `DELETE` `stmt` of a table without a key asks such
+/// a query and two rows of the table are alike: the engine, which names the
+/// rows by all their values, gives both one answer.
+pub(in crate::pgwire) async fn of_rows_alike(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<bool> {
+    use crate::core::rql::correlated::RowKey;
+    let text = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if !["UPDATE", "DELETE"].iter().any(|verb| starts_with_keyword(text, verb)) || !asks(text) || !crate::core::sql_scan::may_answer_anew(text) {
+        return Ok(false);
+    }
+    let head = crate::core::rql::lexer_ir::returning_split(text).map_or(text, |(head, _)| head);
+    let Some(target) = crate::core::rql::policies::write_target(head) else { return Ok(false) };
+    if target.joined.is_some() {
+        return Ok(false);
+    }
+    let condition = find_keyword(head, "WHERE", 0).map_or("", |at| &head[at + "WHERE".len()..]);
+    let set = crate::core::rql::lexer_ur::assignments_of_update(head).unwrap_or_default();
+    if !differs_by_row(condition, &target.text) && !set.iter().any(|(_, value)| differs_by_row(value, &target.text)) {
+        return Ok(false);
+    }
+    let table = crate::core::sql_scan::bare_name(target.text.split_whitespace().next().unwrap_or(""));
+    let (key, fields) = match database.schema_view(&table) {
+        Some(view) if view.schema().special.is_column_only() => return Ok(false),
+        Some(view) => (key_columns(view.schema()), view.schema().fields.clone()),
+        None => return Ok(false),
+    };
+    if key.is_some() {
+        return Ok(false);
+    }
+    let Some(alike) = RowKey::of(&fields, None).alike(&table, text) else { return Ok(false) };
+    let found = crate::core::rql::statement_snapshot::apart(Box::pin(query_resolved(database, state, &format!("{alike} LIMIT 1")))).await?;
+    Ok(found.is_ok_and(|found| !found.rows.is_empty()))
+}

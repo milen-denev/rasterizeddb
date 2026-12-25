@@ -5546,6 +5546,14 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
     if !called && (numeral || literal_with_modifier(item)) && let Some(text) = modified_constant(item, &own)? {
         return Ok(Some(text));
     }
+    // `CAST('…' AS text)` over a text, as the `'…'::text` it is: worked out
+    // for every row, a list of them was not looked up by the key.
+    if called
+        && let Some(suffixed) = crate::core::rql::executor::cast_call_as_suffix(item)
+        && cast_literal(&suffixed).is_some_and(|(_, ty)| ty == own && EvaluatedOperand::compares(&ty))
+    {
+        return Ok(Some(suffixed));
+    }
     // `'…'::uuid` over a uuid, which the rewrite reads as the literal: a list
     // of thousands is not parsed item by item.
     if cast_literal(item).is_some_and(|(_, ty)| ty == own || EvaluatedOperand::compares(&ty)) {
@@ -13177,6 +13185,7 @@ mod typed_constant_tests {
             (format!("id = ANY(ARRAY['{A}'::uuid, '{B}'])"), format!("id IN ('{A}', '{B}')")),
             (format!("id <> ALL (ARRAY[CAST('{A}' AS uuid)])"), format!("id NOT IN ('{A}')")),
             ("tm IN (CAST('10:00' AS time))".to_string(), "tm IN ('10:00:00')".to_string()),
+            ("k IN (CAST('it''s' AS text), 'b')".to_string(), "k IN ('it''s'::text, 'b')".to_string()),
             ("n IN (CAST('1' AS int), 2)".to_string(), "n IN (1, 2)".to_string()),
             ("n IN (CAST(-1 AS bigint), CAST(2 AS integer))".to_string(), "n IN (-1, 2)".to_string()),
             ("n IN (CAST(-1.5 AS integer))".to_string(), "n IN (-2)".to_string()),
@@ -13195,6 +13204,7 @@ mod typed_constant_tests {
         let scan = |c: &str| rewrite_scan_where(c, &schema()).unwrap_or_else(|e| panic!("{c}: {e}"));
         assert_eq!(scan(&format!("id IN (CAST('{A}' AS uuid), '{B}'::uuid)")), scan(&format!("id IN ('{A}', '{B}')")));
         assert_eq!(scan(&format!("(id, n) IN ((CAST('{A}' AS uuid), 1))")), scan(&format!("(id, n) IN (('{A}', 1))")));
+        assert_eq!(scan("k IN (CAST('a' AS text), CAST('b' AS text))"), scan("k IN ('a'::text, 'b'::text)"));
     }
 
     /// What the rewrite reads as it is, or what is not a column's constant.

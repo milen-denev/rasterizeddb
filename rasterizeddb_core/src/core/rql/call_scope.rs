@@ -1027,6 +1027,22 @@ impl<'a> Text<'a> {
         told.then_some(false)
     }
 
+    /// Whether the word at the byte `at` is in quotes and no column of the
+    /// queries around it is spelt so: `"K"` beside a relation with a `k`, which
+    /// [`Self::is_own`] takes for that.
+    pub(crate) fn is_spelt_by_none(&self, at: usize, columns: Columns<'_>) -> bool {
+        let at = self.token_at(at);
+        let Some(Tok::Word { text, quoted: true }) = self.toks.get(at) else { return false };
+        let word = column_key(text, true);
+        if !self.reads_a_value(at) || self.means_an_output(at, &word, columns) {
+            return false;
+        }
+        self.scopes(at).into_iter().flat_map(|(_, items)| items).all(|item| {
+            let known = self.columns_of(item, columns, 0);
+            known.all && !known.names.contains(&word)
+        })
+    }
+
     /// Whether something that the queries around the byte `at` read goes by the
     /// name `word`: what another query reads is not seen there.
     pub(crate) fn sees_label(&self, at: usize, word: &str) -> bool {
@@ -1960,6 +1976,10 @@ mod tests {
         assert_eq!(own("(SELECT w AS id FROM w ORDER BY id)"), Some(true));
         assert_eq!(own("(SELECT sum(g) FROM generate_series(1, id) g)"), Some(false));
         assert_eq!(own("(SELECT 1 FROM nowhere WHERE id = 1)"), None);
+        let by_none = |sql: &str| Text::new(sql).is_spelt_by_none(sql.find('"').expect("a quoted name"), &tables);
+        assert!(by_none("(SELECT 1 FROM s WHERE id = \"ID\")"));
+        assert!(!by_none("(SELECT 1 FROM s WHERE v = \"id\")"));
+        assert!(!by_none("(SELECT 1 FROM nowhere WHERE v = \"ID\")"));
         assert_eq!(
             with_columns("WITH a AS (SELECT id, v AS b FROM s), c (d) AS (WITH e AS (SELECT 1) SELECT z FROM x)", &tables),
             [("a".to_string(), Some(vec!["id".to_string(), "b".to_string()])), ("c".to_string(), Some(vec!["d".to_string()]))]

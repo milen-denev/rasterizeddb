@@ -2235,6 +2235,16 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
         // A cross join pairs every combined row with every row of this
         // relation. No key, no hash index — just the product.
         if join.kind == JoinKind::Cross {
+            // But for an equality of two expressions in the `WHERE`, which a
+            // `RIGHT` or `FULL` join after this one may put a NULL under.
+            let padded_later = plan.relations.iter().any(|r| r.join.as_ref().is_some_and(|j| j.kind.nulls_earlier()));
+            if let (false, Some(filter)) = (padded_later, plan.post_join.as_ref())
+                && let Some(partners) = expression_partners(plan, filter, idx, scanned, width, &mut combined)?
+            {
+                combined = partners.pairs(idx, width, &combined, None, None)?;
+                tuples_room = room_for_tuples(&combined)?;
+                continue;
+            }
             let right_n = scanned[idx].len();
             let slots = combined.len().checked_mul(right_n).filter(|n| *n <= join_slots_limit());
             let Some(slots) = slots else {
@@ -2397,7 +2407,13 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
         // out NULL-padded (`Relation::pair_condition`).
         if let Some(pair) = relation.pair_condition.as_ref() {
             let mut room = crate::core::large_memory::Growth::in_engine();
-            let candidates: Vec<u32> = if join.keys.is_empty() {
+            let partners = match join.keys.is_empty() {
+                true => expression_partners(plan, pair, idx, scanned, width, &mut combined)?,
+                false => None,
+            };
+            let candidates: Vec<u32> = if let Some(partners) = partners {
+                partners.pairs(idx, width, &combined, eligible.as_deref(), left_ok.as_deref())?
+            } else if join.keys.is_empty() {
                 let right_n = scanned[idx].len();
                 let mut out = Vec::new();
                 for (t, tuple) in combined.chunks_exact(width).enumerate() {
@@ -2548,6 +2564,179 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     }
 
     Ok(joined)
+}
+
+/// The value an equality of two expressions is met by. Two are `=` exactly
+/// where these are the same.
+#[derive(PartialEq, Eq, Hash)]
+enum Met {
+    Text(Vec<u8>),
+    Whole(i64),
+}
+
+/// Which rows of a relation each tuple so far may pair with
+/// ([`expression_partners`]).
+struct Partners {
+    /// The rows of each value, ascending.
+    rows: ahash::HashMap<Met, Vec<u32>>,
+    /// Each tuple's value; `None` for a NULL, which meets nothing.
+    tuples: Vec<Option<Met>>,
+    _room: crate::core::large_memory::Growth,
+}
+
+impl Partners {
+    /// The pairs, as the product of the two sides would have them in order.
+    fn pairs(
+        &self,
+        idx: usize,
+        width: usize,
+        combined: &[u32],
+        eligible: Option<&[bool]>,
+        left_ok: Option<&[bool]>,
+    ) -> Result<Vec<u32>, String> {
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut out: Vec<u32> = Vec::new();
+        for (t, (tuple, met)) in combined.chunks_exact(width).zip(&self.tuples).enumerate() {
+            turn(A_PAIR)?;
+            if left_ok.is_some_and(|ok| !ok[t]) {
+                continue;
+            }
+            let Some(rows) = met.as_ref().and_then(|met| self.rows.get(met)) else { continue };
+            turn(rows.len() * A_PAIR)?;
+            for &r in rows.iter().filter(|r| eligible.is_none_or(|ok| ok[**r as usize])) {
+                let at = out.len();
+                out.extend_from_slice(tuple);
+                out[at + idx] = r;
+            }
+            if over_budget(&out) {
+                return Err(join_too_large(width));
+            }
+            room.reach(4 * out.capacity() as u64)?;
+        }
+        Ok(out)
+    }
+}
+
+/// The rows of relation `idx` that each tuple of `combined` may pair with, by
+/// an equality `filter` requires between an expression over the tuple and one
+/// over the row: `ON a.x || '1' = b.y`. Every pair was made and asked, which
+/// for the rows of a table without a key, met by the text of the whole row
+/// (`correlated::RowKey`), is their number squared. `None` where there is no
+/// such equality, or a value is of another type than text or a whole number.
+fn expression_partners(
+    plan: &JoinPlan,
+    filter: &PostJoinFilter,
+    idx: usize,
+    scanned: &[RowSet],
+    width: usize,
+    combined: &mut Vec<u32>,
+) -> Result<Option<Partners>, String> {
+    use crate::core::rql::expr::{self, Cmp, Cond, Expr, Value};
+    let (tuples_n, rows_n) = (combined.len() / width, scanned[idx].len());
+    if tuples_n.saturating_mul(rows_n) <= 8 * (tuples_n + rows_n) {
+        return Ok(None);
+    }
+    // (All tuples have the same relations but for one an outer join padded.)
+    let joined = |rel: usize| combined.chunks_exact(width).any(|tuple| tuple[rel] != NO_ROW);
+    let relation_of = |field: &SchemaField| filter.columns.iter().position(|c| c.contains(&field.write_order));
+    let reads = |e: &Expr, this: bool| {
+        let columns = expr::columns_of(e);
+        !columns.is_empty()
+            && repeats(e)
+            && columns.iter().all(|c| relation_of(c).is_some_and(|rel| if this { rel == idx } else { rel != idx && joined(rel) }))
+    };
+    let of_terms = filter.expr_terms.iter().flat_map(|term| match term {
+        Cond::And(parts) => parts.as_slice(),
+        term => std::slice::from_ref(term),
+    });
+    let found = of_terms.into_iter().find_map(|term| match term {
+        Cond::Cmp(c) if c.cmp == Cmp::Eq => {
+            let (left, right) = (&*c.left, c.right.as_deref()?);
+            if reads(left, false) && reads(right, true) {
+                Some((left, right))
+            } else if reads(right, false) && reads(left, true) {
+                Some((right, left))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    });
+    let Some((of_tuple, of_row)) = found else { return Ok(None) };
+    let companions = Companions::new(plan, &filter.columns);
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
+    let mut met_by = |e: &Expr, of: &Joined<'_>| -> Result<Option<Vec<Option<Met>>>, String> {
+        let mut out = Vec::with_capacity(of.len());
+        for tuple in of.iter() {
+            let row = combined_row_with(plan, &filter.columns, &companions, tuple);
+            out.push(match expr::eval(e, &row, &filter.schema) {
+                Ok(Value::Null) => None,
+                Ok(Value::Data { bytes, db_type: DbType::STRING }) => {
+                    held += bytes.len() as u64;
+                    Some(Met::Text(bytes))
+                }
+                Ok(value @ Value::Data { db_type: DbType::I16 | DbType::I32 | DbType::I64, .. }) => match expr::as_i64(&value) {
+                    Some(n) => Some(Met::Whole(n)),
+                    None => return Ok(None),
+                },
+                // One it fails for is told where its pair is asked.
+                _ => return Ok(None),
+            });
+            held += 48;
+            room.reach(held)?;
+        }
+        Ok(Some(out))
+    };
+    let mut slots = vec![NO_ROW; rows_n * width];
+    for r in 0..rows_n {
+        slots[r * width + idx] = r as u32;
+    }
+    let of_rows = Joined { scanned, width, slots, _room: crate::core::large_memory::Growth::in_engine() };
+    let Some(row_values) = met_by(of_row, &of_rows)? else { return Ok(None) };
+    let so_far =
+        Joined { scanned, width, slots: std::mem::take(combined), _room: crate::core::large_memory::Growth::in_engine() };
+    let tuples = met_by(of_tuple, &so_far);
+    *combined = so_far.slots;
+    let Some(tuples) = tuples? else { return Ok(None) };
+    // Text meets a number as the comparison reads it.
+    let kinds = |of: &[Option<Met>]| {
+        let text = of.iter().flatten().any(|m| matches!(m, Met::Text(_)));
+        (text, of.iter().flatten().any(|m| matches!(m, Met::Whole(_))))
+    };
+    let (of_rows, of_tuples) = (kinds(&row_values), kinds(&tuples));
+    if (of_rows.0 || of_tuples.0) && (of_rows.1 || of_tuples.1) {
+        return Ok(None);
+    }
+    let mut rows: ahash::HashMap<Met, Vec<u32>> = ahash::HashMap::default();
+    for (r, met) in row_values.into_iter().enumerate() {
+        if let Some(met) = met {
+            rows.entry(met).or_default().push(r as u32);
+        }
+    }
+    Ok(Some(Partners { rows, tuples, _room: room }))
+}
+
+/// Whether `e` is made of what gives a row the same value each time it is
+/// asked, and does nothing else.
+fn repeats(e: &crate::core::rql::expr::Expr) -> bool {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::{PgFunc, more};
+    match e {
+        Expr::Column(_) | Expr::Literal { .. } | Expr::Null | Expr::JsonPath { .. } => true,
+        Expr::Cast(value, _) | Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => repeats(value),
+        Expr::Concat(a, b) | Expr::Arith(a, _, b) | Expr::Mod(a, b) | Expr::NullIf(a, b) => repeats(a) && repeats(b),
+        Expr::Coalesce(args) => args.iter().all(repeats),
+        Expr::Call(func, args) => {
+            let known = match func {
+                TextFunc::Replace | TextFunc::Lower | TextFunc::Upper | TextFunc::CiKey | TextFunc::CiAiKey | TextFunc::Length => true,
+                TextFunc::Pg(PgFunc::More(index)) => more::name(*index) == crate::core::rql::records::TYPE_NAME,
+                _ => false,
+            };
+            known && args.iter().all(repeats)
+        }
+        _ => false,
+    }
 }
 
 /// Evaluates the post-join predicate over each combined tuple.

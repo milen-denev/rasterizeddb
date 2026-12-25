@@ -34,9 +34,12 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 pub(super) use trigger_whole::{
     alone as with_alone, as_it_goes, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
-    open_returning_mark, parts_write_a_parent, returning_as_of, returns_as_of, rows_left_out, run_with_clause, run_with_views, with_before,
+    open_returning_mark, parts_as_they_go, parts_by_row, parts_write_a_parent, returning_as_of, returns_as_of, rows_left_out, run_with_clause, run_with_views, with_before,
     writes_inside, written_with, AsItGoes, OverWrites,
 };
+#[path = "later_calls.rs"]
+mod later_calls;
+pub(super) use later_calls::{LaterCalls, of_rows_alike, rows_with_calls};
 #[path = "moved_rows.rs"]
 mod moved_rows;
 #[path = "trigger_upsert.rs"]
@@ -3033,6 +3036,7 @@ where
     let ran = Box::pin(super::execute_single_statement_unscoped(database, state, &mut sink, stmt, result_formats, omit_description)).await;
     // Not taken when the statement was refused before its calls.
     state.plpgsql_values = None;
+    state.later_next = None;
     let done = ran.is_ok() && !state.statement_failed && super::view_statements::error_in(sink.get_ref()).is_none();
     let ended = Box::pin(super::end_own_block(database, state, done)).await;
     ran?;
@@ -3641,7 +3645,8 @@ where
         if now || before.is_some() { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
     let (mark, began) = opened.unzip();
     let began = before.or(began);
-    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, goes);
+    let later = state.later_calls.take().map(std::sync::Arc::new);
+    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, goes).with_later(later);
     // What its triggers raise is sent with the reply, and not lost with a
     // statement run in between (`notice::hold`).
     let notices = crate::core::notice::hold();
@@ -3834,6 +3839,8 @@ struct RowWrite {
     moved: Option<usize>,
     /// What `RETURNING` reads of the rows it is joined to ([`Beside`]).
     beside: Vec<Option<String>>,
+    /// One of several equal rows, which may each become another.
+    one_of: bool,
 }
 
 /// The `FROM` list and the `WHERE` a write finds its rows by, where they are
@@ -3921,14 +3928,15 @@ fn read_set<'a>(
 /// `expr`, a value the `UPDATE` of `target` (which goes by `qualifier`) sets,
 /// as it is run once for each row where it is a column of a row query that
 /// reads the row and may answer otherwise each time; `None` for one that stays
-/// as it is.
+/// as it is. `Err` where no key names the row: rows alike in what it reads
+/// would share one answer.
 fn of_each_row(
     schema: &crate::core::row::schema::TableSchema,
     target: &str,
     qualifier: &str,
     joined: bool,
     expr: &str,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<String>, ()> {
     use crate::core::rql::{correlated, generated, replicated_values, subquery};
     let value = expr.trim();
     // (Beside a join the query may read the other relation's row, and one
@@ -3941,13 +3949,7 @@ fn of_each_row(
     }
     match key_columns(schema).and_then(|key| key.into_iter().next()) {
         Some(key) => Ok(correlated::own_to_each_row(value, &format!("{qualifier}.{}", quote_ident(&key)))),
-        // Rows alike in what it reads would share one answer.
-        None if replicated_values::calls_volatile(value) || generated::moves_a_sequence(value) => Err((
-            "0A000".into(),
-            "a correlated subquery that calls a volatile function is not supported in a write to a table without a primary key \
-             or a unique column to name each row by"
-                .into(),
-        )),
+        None if replicated_values::calls_volatile(value) || generated::moves_a_sequence(value) => Err(()),
         None => Ok(None),
     }
 }
@@ -4045,6 +4047,10 @@ async fn fire_write(
     let quoted = quote_ident(table);
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
     let mut returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
+    // One that calls what is run for each row, as the client wrote it.
+    let returning_later = fired.later().and_then(|later| later.returning.clone());
+    let returned_as_caller = returning_later.is_some();
+    returning_list = returning_later.or(returning_list);
     let head = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h).unwrap_or(stmt).trim();
     // The name RETURNING knows the target by.
     let known_as = known_as(head, table);
@@ -4092,6 +4098,8 @@ async fn fire_write(
     // The relations an `UPDATE … FROM` or `DELETE … USING` reads that its
     // `RETURNING` names.
     let mut beside: Vec<Beside> = Vec::new();
+    // What an `UPDATE` sets that is worked out when the row's turn comes.
+    let mut in_turn: Vec<later_calls::Own<'_>> = Vec::new();
     match event {
         // `trigger_whole::run_truncate`'s: it has several tables.
         Event::Truncate => return Ok(Err(("XX000".into(), "a TRUNCATE is not written row by row".into()))),
@@ -4141,8 +4149,9 @@ async fn fire_write(
                 Err(e) => return Ok(Err(e)),
             };
             let read_under = began.clone().or(read_under);
+            let later = fired.later().map(|later| &**later);
             let one_by_one = fired.values_one_by_one();
-            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, read_under, copied, one_by_one)).await? {
+            proposed = match Box::pin(insert_rows(database, state, &source, schema, fields, with, read_under, copied, one_by_one, later)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -4193,10 +4202,26 @@ async fn fire_write(
             let mut select = format!("{with}SELECT ");
             let list_at = select.len();
             select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
-            for (i, (_, expr)) in set.iter().enumerate() {
+            // What is worked out for each row before any is written.
+            let mut each: Vec<later_calls::Own<'_>> = Vec::new();
+            for (i, (column, expr)) in set.iter().enumerate() {
+                let taken_out = fired.later().and_then(|l| l.set.iter().find(|(c, _)| c.eq_ignore_ascii_case(column)));
+                if let Some((_, expr)) = taken_out {
+                    in_turn.push(later_calls::Own::new(database, state, with, column, expr, true).await);
+                    select.push_str(&format!(", NULL AS __new_{i}"));
+                    continue;
+                }
+                if fired.sets_one_by_one() && target.joined.is_none() && later_calls::asks(expr) {
+                    in_turn.push(later_calls::Own::new(database, state, with, column, expr, false).await);
+                    select.push_str(&format!(", NULL AS __new_{i}"));
+                    continue;
+                }
                 let own = match of_each_row(schema, &target.text, &target.qualifier, target.joined.is_some(), expr) {
                     Ok(own) => own,
-                    Err(e) => return Ok(Err(e)),
+                    Err(()) => {
+                        each.push(later_calls::Own::new(database, state, with, column, expr, false).await);
+                        Some("NULL".to_string())
+                    }
                 };
                 select.push_str(&format!(", ({}) AS __new_{i}", own.as_deref().unwrap_or(expr)));
             }
@@ -4210,6 +4235,15 @@ async fn fire_write(
             };
             let held_rows = rls_check.and_then(|checks| checks.rows.as_ref());
             let mut where_clause = where_clause;
+            let asked = where_clause.get("WHERE".len()..).unwrap_or("").trim();
+            let alone = key_columns(schema).is_none() && target.joined.is_none() && held_rows.is_none();
+            let condition = match alone && later_calls::differs_by_row(asked, &target.text) {
+                true => Some(later_calls::Own::new(database, state, with, "", asked, false).await),
+                false => None,
+            };
+            if condition.is_some() {
+                where_clause = String::new();
+            }
             if let Some(held) = held_rows {
                 (from, where_clause) = match read_held(held, table, fields, &target, &where_clause) {
                     Ok(read) => read,
@@ -4308,18 +4342,46 @@ async fn fire_write(
                 }
             }
             let assigned = list.columns();
-            for (row, copies) in rows {
+            // Equal rows that may become different ones are written one by one.
+            let apart_each = !each.is_empty() || !in_turn.is_empty() || condition.is_some();
+            let mut one_by_one: Vec<(&Vec<Option<String>>, Option<usize>, bool)> = Vec::with_capacity(rows.len());
+            for (row, copies) in &rows {
+                match copies.filter(|n| *n > 1 && apart_each) {
+                    Some(n) => one_by_one.extend(std::iter::repeat_n((row, Some(1), true), n)),
+                    None => one_by_one.push((row, *copies, false)),
+                }
+            }
+            for (row, copies, one_of) in one_by_one {
+                if one_of && schema.special.is_column_only() {
+                    return Ok(Err((
+                        "0A000".into(),
+                        format!("table \"{table}\" is column-only and needs a primary key to change rows that hold the same values differently"),
+                    )));
+                }
                 let old: Values = fields.iter().zip(row.iter()).map(|(f, v)| (f.name.clone(), v.clone())).collect();
                 // Another part of the `WITH` wrote it: that one's stands.
                 if apart && fired.wrote(table, &key_match(schema, fields, &old)) {
                     continue;
                 }
+                if let Some(condition) = &condition {
+                    match Box::pin(condition.value(database, state, with, &known_as, &old, fields, began.clone())).await? {
+                        Ok((_, met)) if met.as_deref() == Some("t") => {}
+                        Ok(_) => continue,
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
                 let mut new = (event == Event::Update).then(|| old.clone());
                 if let Some(new) = &mut new {
                     for (i, (column, _)) in set.iter().enumerate() {
                         let (Some(f), at) = (field(fields, column), fields.len() + i) else { continue };
-                        let value = row.get(at).cloned().flatten();
-                        let value = match as_assigned(database, state, f, types.get(at).copied().unwrap_or(0), value).await? {
+                        let (oid, value) = match each.iter().find(|own| own.column == *column) {
+                            Some(own) => match Box::pin(own.value(database, state, with, &known_as, &old, fields, began.clone())).await? {
+                                Ok(found) => found,
+                                Err(e) => return Ok(Err(e)),
+                            },
+                            None => (types.get(at).copied().unwrap_or(0), row.get(at).cloned().flatten()),
+                        };
+                        let value = match as_assigned(database, state, f, oid, value).await? {
                             Ok(value) => value,
                             Err(e) => return Ok(Err(e)),
                         };
@@ -4337,7 +4399,30 @@ async fn fire_write(
                 if let Err(e) = charge_rows(Some(&old), new.as_ref()) {
                     return Ok(Err(e));
                 }
-                work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false, moved: None, beside });
+                let assigned = assigned.clone();
+                work.push_back(RowWrite { event, old: Some(old), new, assigned, copies, fired: false, moved: None, beside, one_of });
+            }
+            // A join does not say how many equal rows there are, which those
+            // that take the values of one another are written by.
+            if event == Event::Update && !lockable && target.joined.is_some() && !schema.special.is_column_only() {
+                let exchange = !row_triggers(Timing::Before, event).is_empty() || {
+                    let there: std::collections::HashSet<&Values> = work.iter().filter_map(|w| w.old.as_ref()).collect();
+                    work.iter().any(|w| w.new != w.old && w.new.as_ref().is_some_and(|new| there.contains(new)))
+                };
+                for row in work.iter_mut().filter(|_| exchange) {
+                    let Some(old) = &row.old else { continue };
+                    let count = format!("SELECT count(*) FROM {quoted} WHERE {}", key_match(schema, fields, old));
+                    let read = Box::pin(query_resolved(database, state, &count));
+                    let found = match &began {
+                        Some(began) => crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?,
+                        None => fresh(read).await?,
+                    };
+                    let found = match found {
+                        Ok(found) => found.rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten(),
+                        Err(e) => return Ok(Err(failure(e))),
+                    };
+                    row.copies = found.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                }
             }
         }
     }
@@ -4402,10 +4487,26 @@ async fn fire_write(
                 {
                     return Ok(Err(e));
                 }
-                RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, moved: None, beside: Vec::new() }
+                RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, moved: None, beside: Vec::new(), one_of: false }
             }
         };
-        let RowWrite { mut event, old, mut new, assigned, copies, fired: before_ran, mut moved, beside: joined_row } = next;
+        let RowWrite { mut event, old, mut new, assigned, mut copies, fired: before_ran, mut moved, beside: joined_row, mut one_of } = next;
+        if !before_ran && event == Event::Update && let (Some(old), Some(new)) = (&old, &mut new) {
+            for own in &in_turn {
+                let Some(f) = field(fields, &own.column) else { continue };
+                let (oid, value) = match Box::pin(own.value(database, state, with, &known_as, old, fields, None)).await? {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let value = match as_assigned(database, state, f, oid, value).await? {
+                    Ok(value) => value,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if let Some(cell) = new.iter_mut().find(|(n, _)| *n == f.name) {
+                    cell.1 = value;
+                }
+            }
+        }
         // Moved, and not taken where it was to go.
         let mut out_of_table = false;
         // BEFORE row triggers, in name order, each over the last one's NEW;
@@ -4413,19 +4514,45 @@ async fn fire_write(
         if !before_ran {
             let before = row_triggers(Timing::Before, event);
             let mut made: Option<Option<Option<Values>>> = None;
-            let times = if before.is_empty() { 0 } else { copies.unwrap_or(1) };
+            let mut others: Vec<Option<Option<Values>>> = Vec::new();
+            let mut differ = false;
+            let mut times = if before.is_empty() { 0 } else { copies.unwrap_or(1) };
             for _ in 0..times {
                 let row = match Box::pin(fire_before(database, state, &before, event, &assigned, fields, new.clone(), old.as_ref())).await? {
                     Ok(row) => row,
                     Err(e) => return Ok(Err(e)),
                 };
-                if made.as_ref().is_some_and(|first| *first != row) {
+                differ |= made.as_ref().is_some_and(|first| *first != row);
+                if differ && (schema.special.is_column_only() || moves.is_some()) {
                     return Ok(Err((
                         "0A000".into(),
                         format!("table \"{table}\" needs a primary key for its triggers to change rows that hold the same values differently"),
                     )));
                 }
-                made = Some(row);
+                match made {
+                    None => made = Some(row),
+                    Some(_) => others.push(row),
+                }
+            }
+            // Each is written by itself, behind this one.
+            if differ {
+                (times, copies, one_of) = (1, Some(1), true);
+                for row in others.into_iter().rev() {
+                    match row {
+                        Some(new) => work.push_front(RowWrite {
+                            event,
+                            old: old.clone(),
+                            new,
+                            assigned: assigned.clone(),
+                            copies,
+                            fired: true,
+                            moved: None,
+                            beside: joined_row.clone(),
+                            one_of,
+                        }),
+                        None => fired.leave_out(1),
+                    }
+                }
             }
             match made {
                 None => {}
@@ -4462,7 +4589,18 @@ async fn fire_write(
                 (event, new) = (Event::Delete, None);
             }
         }
-        if !lockable && event == Event::Update && let (Some(was), Some(now)) = (&old, &new) {
+        // So many of the rows equal to it are written, whichever they are, and
+        // none waits for another. (Not where a foreign key may name one of
+        // them, by a key that holds no NULL: its action is part of the write.)
+        let null = |column: &str| old.iter().flatten().any(|(name, value)| value.is_none() && name.eq_ignore_ascii_case(column));
+        let unnamed = one_of
+            || (schema.unique_keys.iter().all(|k| k.is_deleted || k.columns.iter().any(|c| null(c)))
+                && fields.iter().all(|f| !f.is_unique || null(&f.name)));
+        let limited = copies.filter(|_| !lockable && unnamed && !schema.special.is_column_only());
+        if limited.is_some() && let Some(was) = &old && !unwritten.is_empty() {
+            unwritten.remove(&held(was));
+        }
+        if !lockable && limited.is_none() && event == Event::Update && let (Some(was), Some(now)) = (&old, &new) {
             let was = held(was);
             unwritten.remove(&was);
             let now = held(now);
@@ -4475,7 +4613,7 @@ async fn fire_write(
                     )));
                 }
                 unwritten.insert(was);
-                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true, moved, beside: joined_row });
+                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true, moved, beside: joined_row, one_of });
                 continue;
             }
             put_off = 0;
@@ -4573,9 +4711,15 @@ async fn fire_write(
         };
         state.triggers_suppressed.push(table.to_string());
         let run = fresh(Box::pin(query_resolved(database, state, &write)));
+        let run = Box::pin(async move {
+            match limited {
+                Some(rows) => crate::core::row::table::at_most(rows as u64, run).await,
+                None => run.await,
+            }
+        });
         let (written, actions) = fired.writing(table, triggers::holding(hold_all, run)).await;
         state.triggers_suppressed.pop();
-        let stored = match written? {
+        let mut stored = match written? {
             Ok(rows) => rows,
             Err(e) => {
                 // An upsert moves no row to another partition.
@@ -4623,6 +4767,7 @@ async fn fire_write(
                         fired: true,
                         moved: None,
                         beside: Vec::new(),
+                        one_of: false,
                     });
                     continue;
                 }
@@ -4692,11 +4837,16 @@ async fn fire_write(
                     fired: false,
                     moved: None,
                     beside: Vec::new(),
+                    one_of: false,
                 }),
                 Ok(None) => {}
                 Err(e) => return Ok(Err(e)),
             }
             continue;
+        }
+        // (What nothing is written of is only read.)
+        if let Some(rows) = limited {
+            stored.rows.truncate(rows);
         }
         // Without a lock, the row may have changed since it was read, or
         // another have come to hold the same values.
@@ -4817,7 +4967,12 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 };
                 let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
-                let read = Box::pin(query_resolved_in(database, state, &text, result_formats));
+                let read = Box::pin(async {
+                    match returned_as_caller {
+                        true => query_resolved_as_caller(database, state, &text, result_formats).await,
+                        false => query_resolved_in(database, state, &text, result_formats).await,
+                    }
+                });
                 let rows = match crate::core::rql::statement_snapshot::under(fired.returns_under(), read).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
@@ -4847,7 +5002,11 @@ async fn fire_write(
         };
         if !omit_description {
             let text = format!("{with}SELECT {projected}{} WHERE FALSE", beside_row(&beside, &[]));
-            if let Ok(rows) = query_resolved_in(database, state, &text, result_formats).await? {
+            let rows = match returned_as_caller {
+                true => Box::pin(query_resolved_as_caller(database, state, &text, result_formats)).await?,
+                false => Box::pin(query_resolved_in(database, state, &text, result_formats)).await?,
+            };
+            if let Ok(rows) = rows {
                 if let Some(description) = rows.description
                     && let Err(e) = out.put(&description)
                 {
@@ -5342,6 +5501,42 @@ fn returns_another_relation(list: &str, target: &str, joined: &str) -> bool {
             }
             _ => false,
         })
+}
+
+/// Whether `stmt` is an `UPDATE … FROM` of a table without a key whose
+/// `RETURNING` reads what the rows were joined to. The engine writes rows that
+/// are to have the values of one another by one statement, which has no word
+/// for the row each was joined to.
+pub(super) fn gives_a_joined_column(database: &Database, stmt: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "UPDATE") {
+        return false;
+    }
+    let Some((head, list)) = crate::core::rql::lexer_ir::returning_split(stmt) else { return false };
+    let Some(target) = crate::core::rql::policies::write_target(head) else { return false };
+    let Some(joined) = target.joined else { return false };
+    let table = crate::core::sql_scan::bare_name(target.text.split_whitespace().next().unwrap_or(""));
+    let Some(view) = database.schema_view(&table) else { return false };
+    if key_columns(view.schema()).is_some() || merged_by(joined) != Merged::None {
+        return false;
+    }
+    let known_as = crate::core::sql_scan::bare_name(&target.qualifier);
+    let Some(labels) = joined_labels(joined) else { return false };
+    if labels.iter().any(|l| l.eq_ignore_ascii_case(&known_as) || l == "old" || l == "new") {
+        return false;
+    }
+    let toks = tokens_spanned(list).0;
+    let another = |i: usize| match &toks[i] {
+        Tok::Word { text, quoted } => {
+            let name = column_key(text, *quoted);
+            let alone = toks.get(i + 1) != Some(&Tok::Punct('('))
+                && !is_kw(&toks[i], "AS")
+                && (i == 0 || toks[i - 1] != Tok::Punct('.') && !is_kw(&toks[i - 1], "AS"));
+            alone && !view.schema().fields.iter().any(|f| !f.is_deleted && f.name == name)
+        }
+        _ => false,
+    };
+    returns_another_relation(list, &known_as, joined) || (0..toks.len()).any(another)
 }
 
 /// A relation a write's target is joined to, as its `RETURNING` reads it.
@@ -6208,6 +6403,12 @@ fn project(
             let values = match names.last() {
                 None => {
                     let text = text.as_ref().filter(|_| open.iter().any(Option::is_some));
+                    // (`"K"` is the row's beside a relation with a `k`.)
+                    let spelt = |text: &&crate::core::rql::call_scope::Text<'_>| {
+                        column.as_ref().is_some_and(|c| fields.iter().any(|f| f.name == *c))
+                            && text.is_spelt_by_none(begin, &|name: &str| read.columns(name))
+                    };
+                    let text = text.filter(|text| !spelt(text));
                     match text.map_or(Some(false), |text| text.is_own(begin, &|name: &str| read.columns(name))) {
                         Some(true) => {
                             out.push_str(written);
@@ -6296,6 +6497,7 @@ async fn insert_rows(
     read_under: Option<crate::core::mvcc::Visibility>,
     copied: Option<Tuples>,
     one_by_one: bool,
+    later: Option<&LaterCalls>,
 ) -> io::Result<Result<Tuples, Failure>> {
     use crate::core::rql::column_default::identity_of;
     use crate::core::rql::lexer_ir::Overriding;
@@ -6305,7 +6507,7 @@ async fn insert_rows(
     };
     let mut rows = match copied {
         Some(rows) => rows,
-        None => match tuples_of_insert(database, state, &head, fields, with, read_under, false, one_by_one).await? {
+        None => match tuples_of_insert(database, state, &head, fields, with, read_under, false, one_by_one, later).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(e)),
         },
@@ -6351,8 +6553,9 @@ async fn insert_rows(
 }
 
 /// [`insert_rows`] as the statement wrote them. `as_caller`: the text is the
-/// client's still ([`read_fresh_as_caller`]). `one_by_one`: those of `VALUES`
-/// are left until each one's turn ([`Tuples::read_next`]).
+/// client's still ([`read_fresh_as_caller`]). `one_by_one`: those of `VALUES`,
+/// and those of a query that call a function, are left until each one's turn
+/// ([`Tuples::read_next`]); `later` are values taken out of the text.
 #[allow(clippy::too_many_arguments)]
 async fn tuples_of_insert(
     database: &Arc<Database>,
@@ -6363,7 +6566,9 @@ async fn tuples_of_insert(
     read_under: Option<crate::core::mvcc::Visibility>,
     as_caller: bool,
     one_by_one: bool,
+    later: Option<&LaterCalls>,
 ) -> io::Result<Result<Tuples, Failure>> {
+    let in_turn = one_by_one || later.is_some_and(|later| !later.values.is_empty());
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
     let into = crate::core::rql::join::find_keyword(head, "INTO", 0).map(|a| a + 4).unwrap_or(0);
@@ -6418,10 +6623,13 @@ async fn tuples_of_insert(
         }
         let mut selects = Vec::new();
         let mut defaults: Vec<Vec<bool>> = Vec::new();
-        for tuple in tuples {
-            let values = crate::core::sql_scan::split_top_level(tuple, b',');
+        for (number, tuple) in tuples.into_iter().enumerate() {
+            let mut values = crate::core::sql_scan::split_top_level(tuple, b',');
+            for (at, value) in values.iter_mut().enumerate() {
+                *value = later.and_then(|later| later.value((number, at))).unwrap_or(*value);
+            }
             defaults.push(values.iter().map(|v| v.trim().eq_ignore_ascii_case("DEFAULT")).collect());
-            let items: Vec<String> = values
+            let mut items: Vec<String> = values
                 .iter()
                 .zip(&columns)
                 .map(|(v, c)| {
@@ -6436,9 +6644,33 @@ async fn tuples_of_insert(
                     }
                 })
                 .collect();
+            // What reads a table beside a call taken out does so as of the
+            // statement's start.
+            let waits = |at: usize| later.is_some_and(|later| later.value((number, at)).is_some());
+            let reads = |v: &str| later_calls::asks(v) || !crate::core::rql::functions::called_routines(database, v).is_empty();
+            if !one_by_one && in_turn && values.iter().enumerate().any(|(at, v)| !waits(at) && reads(v)) {
+                let now: Vec<&str> = items.iter().enumerate().map(|(at, item)| if waits(at) { "NULL" } else { item.as_str() }).collect();
+                let select = format!("{with}SELECT {}", now.join(", "));
+                let read = Box::pin(async {
+                    match as_caller {
+                        true => query_resolved_as_caller(database, state, &select, &[]).await,
+                        false => query_resolved(database, state, &select).await,
+                    }
+                });
+                let found = match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(failure(e))),
+                };
+                let row = found.rows.into_iter().next().unwrap_or_default();
+                for (at, value) in row.iter().enumerate().filter(|(at, _)| !waits(*at)) {
+                    if let (Some(item), Some(column)) = (items.get_mut(at), columns.get(at)) {
+                        *item = literal(value, field(fields, column).and_then(cast_of));
+                    }
+                }
+            }
             selects.push(format!("{with}SELECT {}", items.join(", ")));
         }
-        if one_by_one {
+        if in_turn {
             let unread = |(select, defaulted): (String, Vec<bool>)| UnreadTuple {
                 select,
                 columns: columns.iter().zip(defaulted).map(|(c, d)| if d { String::new() } else { c.clone() }).collect(),
@@ -6472,6 +6704,35 @@ async fn tuples_of_insert(
         return Ok(Ok(Tuples::ready(out)));
     } else {
         trigger_whole::with_before(with, source)
+    };
+    if in_turn {
+        let cast = |at: usize| columns.get(at).and_then(|c| field(fields, c)).and_then(cast_of);
+        let piece = |at: usize, value: &Option<String>, _: u32| literal(value, cast(at));
+        let read = Box::pin(later_calls::rows_with_calls(database, state, with, source, later, one_by_one, as_caller, &piece));
+        match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
+            Ok(None) => {}
+            Ok(Some(rows)) => {
+                let unread = |values: Vec<String>| {
+                    let value = |(at, value): (usize, &String)| match cast(at) {
+                        Some(cast) => format!("CAST(({value}) AS {cast})"),
+                        None => value.clone(),
+                    };
+                    let items: Vec<String> = values.iter().take(columns.len()).enumerate().map(value).collect();
+                    let columns = columns.iter().take(items.len()).cloned().collect();
+                    UnreadTuple { select: format!("{with}SELECT {}", items.join(", ")), columns }
+                };
+                let later = rows.into_iter().map(unread).collect();
+                return Ok(Ok(Tuples { later, ..Tuples::ready(Vec::new()) }));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let query_text = match later.filter(|later| !later.values.is_empty()) {
+        Some(later) => match later.put_back(source) {
+            Some(whole) => trigger_whole::with_before(with, &whole),
+            None => return Ok(Err(("XX000".into(), "a value taken out of an INSERT was not put back".into()))),
+        },
+        None => query_text,
     };
     let read = Box::pin(HeldWire::of_query(database, state, &query_text, as_caller));
     Ok(match crate::core::rql::statement_snapshot::under(read_under, read).await? {
@@ -6523,7 +6784,7 @@ impl Copied {
             Ok((insert, _)) => insert,
             Err(e) => return Ok(Err(("42601".into(), e))),
         };
-        let mut tuples = match Box::pin(tuples_of_insert(database, state, &insert, &fields, "", None, false, false)).await? {
+        let mut tuples = match Box::pin(tuples_of_insert(database, state, &insert, &fields, "", None, false, false, None)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };

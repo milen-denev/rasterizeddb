@@ -195,7 +195,10 @@ fn encode_assignment(
     // `refusal_for_column`: an unconstrained NUMERIC's refusal names the
     // limit its slot has, and an old one's carries the conversion hint.
     let encoded = value_to_mb(trimmed, &literal_type)
-        .ok_or_else(|| crate::core::value_codec::refusal_for_column(field, trimmed))?;
+        .ok_or_else(|| {
+            crate::core::rql::lexer_ir::constant_mismatch(field, trimmed)
+                .unwrap_or_else(|| crate::core::value_codec::refusal_for_column(field, trimmed))
+        })?;
 
     if field.db_type == DbType::DECIMAL
         && encoded.into_slice().is_empty()

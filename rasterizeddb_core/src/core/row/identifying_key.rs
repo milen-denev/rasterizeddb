@@ -55,6 +55,17 @@ impl IdentifyingKey {
         self.fields.iter().map(|f| f.name.as_str())
     }
 
+    /// What a row is locked by: its key, or for one whose key holds a NULL
+    /// what all such rows are, since nothing tells them apart. More of them are
+    /// held than were asked for, and none is left out.
+    pub(crate) fn lock_key(&self, cells: &[&crate::core::row::row::Column]) -> Vec<u8> {
+        self.row_key(cells).unwrap_or_else(|_| Self::NULLS.to_vec())
+    }
+
+    /// [`Self::lock_key`] of a row whose key holds a NULL. (A key of these
+    /// bytes is locked with them.)
+    pub(crate) const NULLS: &'static [u8] = b"\0key\0of\0null\0";
+
     /// The bytes one row is locked and deduplicated by, from its key cells in
     /// [`Self::fields`] order: one column's stored bytes, exactly what a
     /// one-column key always used, or the framed tuple of several (each

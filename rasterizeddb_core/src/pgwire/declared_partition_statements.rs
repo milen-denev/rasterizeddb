@@ -2444,6 +2444,8 @@ pub(super) struct Statements {
     into: Vec<String>,
     /// What each is held to as the write of a view (`view_writes`).
     pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
+    /// What of the statement sees the rows written so far.
+    pub(super) goes: super::trigger_exec::AsItGoes,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -3726,6 +3728,9 @@ async fn route_insert(
     target: &lock_set::RelationRef,
     loaded: &Loaded,
 ) -> io::Result<Result<Rewrite, Failure>> {
+    // A function its values call reads the rows written before: each is worked
+    // out, and written, by a statement of its own.
+    let in_turn = std::mem::take(&mut state.as_it_goes).values;
     let parent = &loaded.parent;
     let Some(shape) = insert_shape(stmt, target) else {
         return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
@@ -3777,23 +3782,52 @@ async fn route_insert(
             // were asked before its views were put in: asked again, those
             // of the tables under a view were the role's to hold.
             let was = std::mem::replace(&mut state.partition_internal, true);
-            let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
-            state.partition_internal = was;
-            let found = match ran? {
-                Ok(found) => found,
-                Err(e) => return Ok(Err(engine(e))),
-            };
-            wire_at = each_message(&found).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum();
-            let described = decode(&found[..wire_at]);
-            types = described.types;
-            let given = described.names.len();
-            if given > named.len() {
-                return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
+            let mut with_calls = None;
+            if in_turn {
+                let piece = |at: usize, value: &Option<String>, oid: u32| {
+                    let cast = named.get(at).and_then(|column| field(&loaded.fields, column)).and_then(cast_of);
+                    routed_literal(value, oid, cast)
+                };
+                let query = &stmt[span.clone()];
+                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, None, true, true, &piece)).await;
+                with_calls = match read {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(e)) => {
+                        state.partition_internal = was;
+                        return Ok(Err(e));
+                    }
+                    Err(e) => return Err(e),
+                };
             }
-            if shape.columns.is_none() {
-                width = given;
+            if let Some(found) = with_calls {
+                state.partition_internal = was;
+                let given = found.first().map_or(0, Vec::len);
+                if given > named.len() {
+                    return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
+                }
+                if shape.columns.is_none() && given > 0 {
+                    width = given;
+                }
+                rows = found;
+            } else {
+                let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
+                state.partition_internal = was;
+                let found = match ran? {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(engine(e))),
+                };
+                wire_at = each_message(&found).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum();
+                let described = decode(&found[..wire_at]);
+                types = described.types;
+                let given = described.names.len();
+                if given > named.len() {
+                    return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
+                }
+                if shape.columns.is_none() {
+                    width = given;
+                }
+                wire = found;
             }
-            wire = found;
         }
     }
     let from_query = matches!(shape.source, InsertSource::Query(_));
@@ -4047,7 +4081,7 @@ async fn route_insert(
                 numbers.push(number);
             }
             number = number.wrapping_add(1);
-            if from_query && (*count >= most || tuples.len() >= ROUTED_BYTES) {
+            if in_turn || from_query && (*count >= most || tuples.len() >= ROUTED_BYTES) {
                 let more: Vec<String> = behind.iter().cloned().chain(left_out.iter().map(|(c, _)| c.clone())).collect();
                 let text = format!("{}{tuples} {tail}", head(name, &more, overrides));
                 text_bytes += text.len() as u64;
@@ -4821,6 +4855,7 @@ async fn run_each_of(
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         state.names_resolved = true;
+        state.goes_next = own_count.then_some(statements.goes);
         // Nor is it held to the views the client wrote through, and their
         // owner's policies: the UPDATE of each partition was. Held to them,
         // the copy was refused, or the row left where it was as well.
@@ -4850,6 +4885,7 @@ async fn run_each_of(
             one.await
         };
         state.names_resolved = false;
+        state.goes_next = None;
         state.through = None;
         state.triggers_suppressed.truncate(fired_before);
         state.native_capture = was_capturing;

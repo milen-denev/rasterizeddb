@@ -616,6 +616,18 @@ struct Assembly<'a, S: StorageIO> {
 /// before it returns and spawns the rest.
 type DeferredStart = Box<dyn FnOnce() + Send>;
 
+tokio::task_local! {
+    /// See [`at_most`].
+    static AT_MOST: u64;
+}
+
+/// Runs `write`, an `UPDATE` or `DELETE` that names its rows by all their
+/// values: no more than `rows` of those it finds in the row files are written.
+/// Equal rows a statement gives different values are written one by one.
+pub(crate) fn at_most<F: std::future::Future>(rows: u64, write: F) -> impl std::future::Future<Output = F::Output> {
+    AT_MOST.scope(rows, write)
+}
+
 /// What a column-only table refuses `what` with (0A000 on the wire: the
 /// text says "not supported").
 #[cfg(feature = "columnar")]
@@ -4950,7 +4962,7 @@ impl<S: StorageIO> Table<S> {
             let stale = own.as_deref().map(|o| &o.updated);
             #[cfg(feature = "columnar")]
             let found = if self.schema.special.is_column_only() {
-                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, written_by)).await?
+                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, visibility, written_by)).await?
             } else {
                 self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?
             };
@@ -5087,7 +5099,7 @@ impl<S: StorageIO> Table<S> {
             let stale = own.as_deref().map(|o| &o.updated);
             #[cfg(feature = "columnar")]
             let found = if self.schema.special.is_column_only() {
-                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
+                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, visibility, written_by)).await?
             } else {
                 self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?
             };
@@ -9283,8 +9295,12 @@ impl<S: StorageIO> Table<S> {
         let versioned = deleted_by != NO_TX && deleted_by != FROZEN_TX;
         let mut holding = 0u64;
         let (mut like_fetch, mut like_row) = (None::<RowFetch>, Row::default());
+        let at_most = AT_MOST.try_with(|rows| *rows).ok();
 
         for pwo in chunks.into_iter().flatten() {
+            if at_most.is_some_and(|rows| deleted_count >= rows) {
+                break;
+            }
             if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
@@ -10324,8 +10340,12 @@ impl<S: StorageIO> Table<S> {
         .then(rewrites::Rewrites::default);
         let MatchedPointers { chunks, mut held } = matches;
         let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
+        let at_most = AT_MOST.try_with(|rows| *rows).ok();
 
         for pwo in chunks.into_iter().flatten() {
+            if at_most.is_some_and(|rows| updated_count >= rows) {
+                break;
+            }
             if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }

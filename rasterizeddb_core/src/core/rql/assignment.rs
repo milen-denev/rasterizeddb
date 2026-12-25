@@ -1,4 +1,4 @@
-//! Whether an `INSERT … SELECT` or an `UPDATE` assigns a column a type it does not take.
+//! Whether an `INSERT` or an `UPDATE` assigns a column a type it does not take.
 //!
 //! PostgreSQL decides this from the types, before a row is read:
 //! `INSERT INTO t (n) SELECT s FROM u`, `s` text and `n` integer, is 42804
@@ -96,8 +96,8 @@ fn moment_becomes(from: i64, to: i64) -> bool {
         }
 }
 
-/// PostgreSQL's 42804 for `stmt`, an `INSERT … SELECT` one of whose items is
-/// a column of a type its target column does not take, or an `UPDATE` that
+/// PostgreSQL's 42804 for `stmt`, an `INSERT` one of whose values is of a
+/// type its target column does not take, or an `UPDATE` that
 /// assigns such a column, or an `ALTER TABLE` that gives a column a type its
 /// default does not have. `None` for every other statement.
 pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
@@ -115,7 +115,45 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
         return None;
     }
     let without_returning = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
-    selected_refusal(database, without_returning).or_else(|| conflict_refusal(database, without_returning))
+    selected_refusal(database, without_returning)
+        .or_else(|| listed_refusal(database, without_returning))
+        .or_else(|| conflict_refusal(database, without_returning))
+}
+
+/// [`refusal`] of the values an `INSERT … VALUES` lists.
+fn listed_refusal(database: &Database, insert: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, split_top_level};
+    let at = crate::core::rql::join::find_keyword(insert, "VALUES", 0)?;
+    let (prefix, rows) = (&insert[..at], &insert[at + "VALUES".len()..]);
+    // The one look a list of plain constants pays: a cast, a `||`, a call, a
+    // query or a word for the time.
+    let calls = rows.as_bytes().windows(2).any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_'));
+    let words = ["select", "current_", "localtime"];
+    if !calls && !rows.contains("::") && !rows.contains("||") && !words.iter().any(|w| contains_ignore_ascii_case(rows, w.as_bytes())) {
+        return None;
+    }
+    let says_a_type = |text: &str| text.contains("::") || text.contains("||") || text.contains('(');
+    let rows = match crate::core::rql::join::find_phrase(rows, &["ON", "CONFLICT"], 0) {
+        Some(at) => &rows[..at],
+        None => rows,
+    };
+    let targets = target_columns(database, prefix)?;
+    let scope = Scope { database, sources: None, seen: Default::default() };
+    split_top_level(rows, b',').into_iter().find_map(|row| {
+        let row = row.trim().trim_end_matches(';').trim_end().strip_prefix('(')?.strip_suffix(')')?;
+        split_top_level(row, b',').into_iter().zip(&targets).find_map(|(value, (name, to))| {
+            let value = value.trim();
+            if !says_a_type(value) && clock_type(value).is_none() {
+                return None;
+            }
+            let from = match scope.kind(value) {
+                Typed::Known(from) => from,
+                _ if joins_strings(value) && takes_no_joined(*to) => 25,
+                _ => return None,
+            };
+            (!takes(from, *to)).then(|| mismatch(name, *to, from))
+        })
+    })
 }
 
 /// [`refusal`] of the values an `INSERT … SELECT` gives.
@@ -541,7 +579,7 @@ impl Scope<'_> {
         if is_column_name(value) {
             return self.column(value).map_or(Typed::Uncertain, Typed::Known);
         }
-        if let Some(oid) = spelled_type(value) {
+        if let Some(oid) = spelled_type(value).or_else(|| clock_type(value)) {
             return Typed::Known(oid);
         }
         if let Some(inner) = in_parentheses(value) {
