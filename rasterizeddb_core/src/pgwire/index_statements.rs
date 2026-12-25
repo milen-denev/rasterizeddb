@@ -136,7 +136,10 @@ fn missing_column(
         {
             let name = lock_set::column_key(word, *quoted);
             let same = |f: &str| f.eq_ignore_ascii_case(&name) || shown_spaces(f).eq_ignore_ascii_case(&name);
-            if !fields.iter().any(|f| same(&f.name)) {
+            // (A dump's index over what a `search_text` column keeps beside it
+            // comes before the column has it.)
+            let of_a_search = crate::core::search::companion_of(&name).is_some_and(|(base, _)| fields.iter().any(|f| f.name.eq_ignore_ascii_case(base)));
+            if !of_a_search && !fields.iter().any(|f| same(&f.name)) {
                 return Some(format!("column \"{}\" does not exist", shown_spaces(&name)));
             }
         }
@@ -310,7 +313,8 @@ pub(super) fn dropped(stmt: &str) -> Option<(Vec<(String, bool)>, bool)> {
     let mut names = Vec::new();
     loop {
         let (name, _, next) = lock_set::relation_span_at(&toks, at)?;
-        names.push((name, matches!(toks.get(next - 1), Some(Tok::Word { quoted: true, .. }))));
+        let quoted = matches!(toks.get(next - 1), Some(Tok::Word { quoted: true, .. }));
+        names.push((if quoted { name } else { name.to_ascii_lowercase() }, quoted));
         if toks.get(next) != Some(&Tok::Punct(',')) {
             return Some((names, if_exists));
         }
