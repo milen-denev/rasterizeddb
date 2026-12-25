@@ -70,6 +70,7 @@ This release keeps the databases of different customers on one server further ap
 
 ### Queries
 
+- **A window function over a join takes aliases without `AS`**: `SELECT a.id n, CASE … END c, rank() OVER (…) FROM a JOIN b …`. It was refused, and so was a `CASE … END c` beside a window over an expression or an enum.
 - **`id=ANY(ARRAY[1, 2])` works without a space before `ANY`, `SOME` or `ALL`.** It was refused (`0A000`, function 'ANY' is not supported yet).
 - **`EXPLAIN EXECUTE name(args)` shows the plan of the prepared statement**, and with `ANALYZE` runs it. It answered `Utility statement: execute`.
 - **A search for `c++`, `c#`, `notepad++` or `.net` finds those words.** The punctuation was dropped, so `c++` found every text with a `c`, and `notepad++` every `notepad`. `+` and `#` after a word and a dot before it now count, in a phrase and after a minus too. Indexes and stored columns do not change ([docs/search.md](docs/search.md)).
@@ -119,6 +120,7 @@ This release keeps the databases of different customers on one server further ap
 - **A parameter sent without a type is read as the type of the column it is compared with.** `WHERE r = $1` on a `real` column finds its row.
 - **A subquery's value keeps its type** when a function or an operator reads it, and in `CREATE TABLE … AS SELECT (SELECT …)`. `length((SELECT b …))` of a `bytea` counted the characters of its text.
 - **`CREATE TABLE … AS` and `SELECT INTO` keep an enum that is computed**: `max(m)`, `'ok'::mood`, `coalesce(m, …)`, the columns of a `UNION` and those read through `WITH`. They became `text`, which took any value and sorted by its letters. Tables made before stay as they are.
+- **A temporary table that has the name of a permanent one is told from it in more statements**: in `t JOIN public.t p USING (id)`, in what `ALTER TYPE`, `ALTER DOMAIN`, `DROP TYPE … CASCADE` and `DROP SEQUENCE … CASCADE` do to the tables that use them, in `ALTER INDEX … RENAME`, in `REFRESH MATERIALIZED VIEW`, and when a `CASCADE` drops a materialized view. These took one table for the other. `CREATE TEMP TABLE … AS` keeps a column that is an array of an enum; it was refused.
 - **An enum column of a temporary table goes by the order of its labels** in `ORDER BY`, `<`, `>`, `min`, `max` and window functions. It went by its letters, however the table was made.
 - **`EXISTS (…)` is false, not `NULL`,** for a row whose compared column is `NULL`, so `NOT (EXISTS (…))` keeps that row.
 - **An expression over aggregates of a join has PostgreSQL's column name**: `SELECT coalesce(max(b.x), 0) FROM a JOIN b …` names its column `coalesce`, as it does over one table; it was `?column?`. Code that reads such a column by the old name needs an alias. `max` and `min` of a `timestamp` over a join are shown without `+00`.
@@ -181,6 +183,12 @@ This release keeps the databases of different customers on one server further ap
 - **A quoted column name in `RETURNS TABLE` keeps its case and its blanks**, for SQL functions too.
 - **A trigger function sees a `timestamptz` with its offset**, so `new Date(NEW.at)` is that instant, and a column it does not change keeps its value to the letter. A number for a `boolean` column is refused (42804).
 
+### Lists in statements
+
+- **`DROP INDEX a, b` drops every index it names**, all or none of them. It dropped the first and answered as if all were gone: look for indexes an earlier migration meant to drop.
+- An `INSERT` or a `COPY` that names a column twice is refused (`42701`). It stored one of the values.
+- `CREATE VIEW` over a condition that names no column is refused (`42703`), as the select list was. The view was made and failed when it was read.
+
 ### Functions and values
 
 - **A year and its day are a date with any mark**: `'2024/183'` and `'2024.183'` as well as `'2024-183'`, and `'2024.7.1'`. The 366th day of a year that has 365 is the first of the next, as in PostgreSQL.
@@ -206,8 +214,16 @@ This release keeps the databases of different customers on one server further ap
 - `make_interval(days := 3)`: `:=` names an argument as `=>` does, for PostgreSQL's functions and your own.
 - `bit '1010'` and `bit(3) '1010'` can be written, and a quoted constant in `mod()` and `round()` takes the type of the value beside it.
 
+### `COPY` and sequences
+
+- **`COPY … FROM` follows `FORCE_NULL` and `FORCE_NOT_NULL`** in CSV, in the older spelling too (`CSV FORCE NOT NULL a, b`), and `COPY … TO` follows `CSV FORCE QUOTE a, b`. They were accepted and did nothing, so a quoted null string was stored as text. If you load files with `FORCE_NULL`, look at the rows loaded earlier.
+- A sequence `OWNED BY` a table or a column that does not exist is refused (`42P01`, `42703`), and one owned by a view (`42809`). It was made.
+
 ### Triggers
 
+- **`ALTER TABLE … DISABLE TRIGGER` and `ENABLE TRIGGER` take effect**, for one trigger, `ALL` or `USER`. They were accepted and did nothing: a script that switches triggers off, as `pg_dump --disable-triggers` writes, now loads without firing them. `ALTER TABLE … INHERIT` is refused (`0A000`); it did nothing either.
+- In a trigger `FOR EACH STATEMENT`, `OLD` and `NEW` are `NULL`, as in PostgreSQL. They were an error.
+- What an `INSTEAD OF` trigger raises reaches the client also when the write has a `RETURNING`.
 - **Foreign key actions fire the triggers of the table they write**: `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` or `SET DEFAULT`, over the native protocol too, and after an `ON CONFLICT … DO UPDATE` that moves a referenced key. They fired none.
 - **`INSERT … ON CONFLICT` works on a table with triggers.** `DO UPDATE` fires the `UPDATE` triggers for each row it changes, and the statement-level ones of `INSERT` and `UPDATE` once. It was refused (0A000) with `INSERT` triggers, and fired nothing with `UPDATE` triggers only. `AFTER … FOR EACH ROW` triggers run right after their row; PostgreSQL runs them after the last row.
 - **Statement-level triggers mind `WHEN (…)` and `UPDATE OF`.** They fired for every write.

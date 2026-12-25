@@ -107,6 +107,8 @@ mod prepared_tests;
 mod sequence_block_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod temp_name_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod trigger_switch_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -15229,7 +15231,14 @@ where
         }
     };
     temp_views::say(state);
-    let named = if resolved { None } else { temp_views::named(&state.temp_tables, stmt) };
+    let named = if resolved {
+        None
+    } else {
+        temp_views::named(&state.temp_tables, stmt).or_else(|| temp_views::before_permanent(database, &state.temp_tables, stmt))
+    };
+    if named.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
     let stmt = named.as_deref().unwrap_or(stmt);
     if state.definer_caller.is_some()
         && !resolved
@@ -15709,7 +15718,7 @@ where
         if state.role_rights() && Box::pin(privilege_statements::check(database, state, &rename)).await.is_some() {
             return fail_statement(state, stream, "42501", &format!("must be owner of index {from}")).await;
         }
-        return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
+        return match Box::pin(view_statements::run_resolved_ddl(database, state, &rename)).await? {
             Ok(_) => {
                 if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
                     let message = format!("the columns that hold the index did not follow it: {e}");
@@ -16418,6 +16427,9 @@ where
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
         && Box::pin(declared_partition_statements::intercept(database, state, stream, stmt)).await?
     {
+        return Ok(());
+    }
+    if Box::pin(alter_objects::drop_indexes(database, state, stream, stmt)).await? {
         return Ok(());
     }
     // `DROP INDEX` names an index, not its table: one a parent made is

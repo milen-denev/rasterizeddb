@@ -115,6 +115,9 @@ fn unquote(name: &str) -> String {
 
 /// One relation of the `FROM` list and how it joins.
 struct Joined {
+    /// The schema written before the name, its dot included. Kept: `public.t` is
+    /// not the temporary `t`.
+    schema: String,
     table: String,
     label: String,
     /// The join words before `JOIN` (`LEFT`, `FULL OUTER`, …), upper case.
@@ -169,7 +172,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
     if first.contains(',') || first.contains('(') {
         return None;
     }
-    let relation = |text: &str| -> Option<(String, String)> {
+    let relation = |text: &str| -> Option<(String, String, String)> {
         let mut parts = text.split_whitespace();
         let table = parts.next()?.to_string();
         let alias = match parts.next() {
@@ -179,14 +182,17 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         if parts.next().is_some() {
             return None;
         }
-        let table_name = unquote(table.rsplit('.').next().unwrap_or(&table));
+        let (schema, name) = table.split_at(table.rfind('.').map_or(0, |dot| dot + 1));
+        let table_name = unquote(name);
         Some((
+            schema.to_string(),
             table_name.clone(),
             alias.map(|a| unquote(&a)).unwrap_or(table_name),
         ))
     };
-    let (table, label) = relation(first)?;
+    let (schema, table, label) = relation(first)?;
     out.push(Joined {
+        schema,
         table,
         label,
         kind: String::new(),
@@ -205,7 +211,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         if relation_text.contains('(') || relation_text.contains(',') {
             return None;
         }
-        let (table, label) = relation(relation_text.trim())?;
+        let (schema, table, label) = relation(relation_text.trim())?;
         let mut using = None;
         let mut rest_text = rest.to_string();
         if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("USING") {
@@ -221,6 +227,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         }
         let _ = (&upper, bytes);
         out.push(Joined {
+            schema,
             table,
             label,
             kind: starts[i].1.clone(),
@@ -925,7 +932,7 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
         .map(|c| (c.clone(), format!("{}.{}", quote(&first.label), quote(&c))))
         .collect();
     let mut merged: Vec<(String, String)> = Vec::new();
-    let mut from_out = format!("{} {}", quote(&first.table), quote(&first.label));
+    let mut from_out = format!("{}{} {}", first.schema, quote(&first.table), quote(&first.label));
     for r in relations.iter().skip(1) {
         let right: Vec<String> = columns_of(&r.table)?;
         let right_ref = |c: &str| format!("{}.{}", quote(&r.label), quote(c));
@@ -951,8 +958,9 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
                 // in `c` the name is ambiguous, there and from there on.
                 merged.retain(|(n, _)| !right.contains(n));
                 from_out.push_str(&format!(
-                    " {} {} {} {}",
+                    " {} {}{} {} {}",
                     join_words,
+                    r.schema,
                     quote(&r.table),
                     quote(&r.label),
                     replace_bare(&r.rest, &merged, columns_of)
@@ -1016,14 +1024,16 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
                 };
                 if join_words == "CROSS JOIN" {
                     from_out.push_str(&format!(
-                        " CROSS JOIN {} {}",
+                        " CROSS JOIN {}{} {}",
+                        r.schema,
                         quote(&r.table),
                         quote(&r.label)
                     ));
                 } else {
                     from_out.push_str(&format!(
-                        " {} {} {} {}",
+                        " {} {}{} {} {}",
                         join_words,
+                        r.schema,
                         quote(&r.table),
                         quote(&r.label),
                         on
@@ -1376,6 +1386,16 @@ mod tests {
         assert!(full.contains("FULL JOIN sb sb ON sa.id = sb.id"), "{full}");
         let right = rw("SELECT id FROM sa RIGHT JOIN sb USING (id)");
         assert!(right.starts_with("SELECT sb.id AS id"), "{right}");
+    }
+
+    /// Breaks when `public.sa` is written as `sa`, which a temporary table may be.
+    #[test]
+    fn a_schema_written_is_kept() {
+        assert_eq!(
+            rw("SELECT id, v FROM sb JOIN public.sa a USING (id)"),
+            "SELECT sb.id AS id, v FROM sb sb JOIN public.sa a ON sb.id = a.id"
+        );
+        assert_eq!(rw("SELECT w FROM \"public\".sa LEFT JOIN sb USING (id)"), "SELECT w FROM \"public\".sa sa LEFT JOIN sb sb ON sa.id = sb.id");
     }
 
     /// Breaks when a subquery's own `id` is read as the merged one.

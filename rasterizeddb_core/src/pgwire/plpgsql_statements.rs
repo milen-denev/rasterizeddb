@@ -736,6 +736,7 @@ async fn procedure_body(
         args: Vec::new(),
         old_table: None,
         new_table: None,
+        disabled: false,
     };
     let ctx = Context {
         database,

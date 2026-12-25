@@ -37331,6 +37331,11 @@ async fn execute_with_need_inner(
                         crate::core::value_codec::double_quoted(&row_data.table_name)
                     ));
                 }
+                // Named twice, a column took one of the values and the other
+                // was dropped.
+                if let Some(twice) = named.iter().enumerate().find_map(|(at, name)| named[..at].contains(name).then_some(name)) {
+                    return ddl_error(&format!("column {} specified more than once", crate::core::value_codec::double_quoted(twice)));
+                }
             }
 
             // Every tuple fits its target columns, before anything reads a

@@ -683,6 +683,11 @@ where
         }
     };
 
+    // A name of its condition that is no column was found by whoever read it.
+    // (What tells it is made for queries that failed, and takes the `u` of
+    // `current_user u` for one: the query is asked, below.)
+    let undefined = Box::pin(super::undefined_when_prepared(database, state, &query)).await;
+
     // The columns, as the query describes them.
     let read = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
     let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &read, tx)).await {
@@ -703,9 +708,9 @@ where
     };
     let expanded = if kind == ViewKind::Rollup { crate::core::rql::rollups::counted(&expanded) } else { expanded };
     let described: Vec<(String, DbType)> = match Box::pin(describe_query(database, &expanded)).await {
-        Ok(Some((fields, true))) if !fields.is_empty() => fields,
-        Ok(_) => {
-            // Not describable without running: run it for no rows, which
+        Ok(Some((fields, true))) if !fields.is_empty() && undefined.is_none() => fields,
+        Ok(given) => {
+            // Not describable without running, or in doubt: run it for no rows, which
             // reports the query's own error, or its columns.
             // A `WITH` stays outside the derived table (`SELECT * FROM (WITH
             // …)` is not read here): its definitions, then the outer query
@@ -720,8 +725,9 @@ where
                 }
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
+            let given = given.and_then(|(fields, whole)| (whole && !fields.is_empty()).then_some(fields));
             match run_for_view_described(database, state, &probe).await? {
-                Ok(columns) if !columns.is_empty() => columns,
+                Ok(columns) if given.is_some() || !columns.is_empty() => given.unwrap_or(columns),
                 Ok(_) => {
                     return fail_statement(
                         state,
@@ -731,10 +737,16 @@ where
                     )
                     .await;
                 }
-                Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                Err(e) => {
+                    let (code, message) = undefined.unwrap_or_else(|| (sqlstate_for(&e), e));
+                    return fail_statement(state, stream, code, &message).await;
+                }
             }
         }
-        Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
+        Err(e) => {
+            let (code, message) = undefined.unwrap_or_else(|| ("XX000", e.to_string()));
+            return fail_statement(state, stream, code, &message).await;
+        }
     };
     // (Two that differ only by case are told apart by stand-ins until here,
     // `rql::case_marks`.)
@@ -961,15 +973,16 @@ where
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
+            // (Its own name: a temporary table may hide it.)
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
         if let Some(rollup) = &view.rollup {
             let was = std::mem::replace(&mut state.system_catalog, true);
-            let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
+            let dropped = run_resolved_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
@@ -1068,7 +1081,11 @@ where
     };
     let mut ran = Ok(Ok(String::new()));
     for sql in statements.iter().filter(|_| failure.is_none()) {
+        // Its names are the permanent relations', whatever temporary table of
+        // the session has one of them.
+        state.names_resolved = true;
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }
@@ -1141,7 +1158,7 @@ where
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }

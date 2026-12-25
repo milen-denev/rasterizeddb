@@ -1902,6 +1902,9 @@ line, as in PostgreSQL: `COPY t, line 2, column a: "x"`. The line is left out
 where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
+`FORCE_NULL` and `FORCE_NOT_NULL` read the null string as PostgreSQL does; up to
+1.2.9 they were taken and not followed. `ON_ERROR`, `REJECT_LIMIT` (42601) and a
+`WHERE` (0A000) are refused.
 
 In the text format a line feed behind a backslash is one of the value, and a
 `\.` that is not alone on its line is refused (22P04). In a CSV file a line of
@@ -2615,6 +2618,13 @@ Refused by name rather than run in part:
   overloads. A function that a view or a policy calls is not renamed (0A000):
   they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
   there is one schema.
+- **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
+  and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
+  1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:
+  `ALL` leaves them checked. Written alone: beside other actions of an `ALTER
+  TABLE`, and as `ENABLE REPLICA TRIGGER`, they are refused (0A000). Version
+  1.2.9 fires a trigger that is switched off. `ALTER TABLE … INHERIT` is
+  refused (0A000).
 - **`REINDEX TABLE | INDEX | SCHEMA | DATABASE`** checks each index against
   its table's rows and rebuilds what does not agree, as `rdb_index_check` does.
 - **Text search languages (1.2.9)**: `pg_ts_config` lists PostgreSQL 17's 29

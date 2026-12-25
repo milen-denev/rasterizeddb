@@ -92,6 +92,8 @@ pub struct TriggerDef {
     pub old_table: Option<String>,
     /// `REFERENCING NEW TABLE AS n`: the rows as they are.
     pub new_table: Option<String>,
+    /// `ALTER TABLE … DISABLE TRIGGER`: it is kept and does not fire.
+    pub disabled: bool,
 }
 
 /// What a trigger's `REFERENCING` names, as it is written.
@@ -414,6 +416,7 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
             args,
             old_table: None,
             new_table: None,
+            disabled: false,
         },
         or_replace,
         referencing,
@@ -455,6 +458,9 @@ pub(super) fn run(
 /// no event.
 const OLD_TABLE: &str = "OLD TABLE ";
 const NEW_TABLE: &str = "NEW TABLE ";
+/// And what says there that the trigger does not fire. (An earlier release
+/// fires it.)
+const DISABLED: &str = "DISABLED";
 
 fn joined(items: &[String]) -> String {
     items.join("\u{1}")
@@ -490,6 +496,7 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
             TriggerDef {
                 old_table: named(OLD_TABLE),
                 new_table: named(NEW_TABLE),
+                disabled: events.iter().any(|e| e == DISABLED),
                 name: text(0),
                 table: text(1),
                 timing: match text(2).as_str() {
@@ -527,6 +534,7 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
     let mut events: Vec<String> = trigger.events.iter().map(|e| e.word().to_string()).collect();
     events.extend(trigger.old_table.iter().map(|name| format!("{OLD_TABLE}{name}")));
     events.extend(trigger.new_table.iter().map(|name| format!("{NEW_TABLE}{name}")));
+    events.extend(trigger.disabled.then(|| DISABLED.to_string()));
     let sql = format!(
         "INSERT INTO {TRIGGER_TABLE} (id, name, tbl, timing, events, update_columns, row_level, when_condition, function, args) \
          VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
@@ -1694,6 +1702,7 @@ mod tests {
                 args: vec!["x".into(), "y".into()],
                 old_table: None,
                 new_table: None,
+                disabled: false,
             }
         );
         assert_eq!(

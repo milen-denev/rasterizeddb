@@ -8110,7 +8110,11 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             if closed && !as_written && !roles && !of_a_role(&of, i, seen_on) {
                 let name = sql[i + 1..end - 1].replace("\"\"", "\"");
                 let stored = stored_identifier(&name);
-                if let std::borrow::Cow::Owned(stored) = &stored
+                // (A column's type beside its name, `mood[]`, is the engine's
+                // writing: `CREATE TEMP TABLE … AS` is read a second time.)
+                let typed = name.contains(crate::core::rql::ctas::TYPE_MARK);
+                if !typed
+                    && let std::borrow::Cow::Owned(stored) = &stored
                     && stored.replace(SPACE_IN_NAME, " ") != name
                     && !kept(&name.replace(' ', SPACE_IN_NAME))
                 {
@@ -8119,7 +8123,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                     text.push_str(stored);
                     text.push('"');
                     copied = end;
-                } else if let Some(held) = held(&name) {
+                } else if !typed && let Some(held) = held(&name) {
                     let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
                     text.push_str(&sql[copied..i]);
                     text.push_str(&held);

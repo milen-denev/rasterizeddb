@@ -85,6 +85,27 @@ pub(super) fn named(temps: &[TempTable], sql: &str) -> Option<String> {
     temp_tables::rewrite(temps, sql)
 }
 
+/// `sql`, a query or a write, with the session's temporary tables that have a
+/// permanent relation's name by their real ones: the steps before the one that
+/// writes all of them look a relation's columns up by its name, and found the
+/// permanent one's. `None` for any other.
+pub(super) fn before_permanent(database: &Database, temps: &[TempTable], sql: &str) -> Option<String> {
+    if temps.is_empty() {
+        return None;
+    }
+    let head = after_leading_comments(sql).trim_start();
+    if !head.starts_with('(') && !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(head, w)) {
+        return None;
+    }
+    let hiding: Vec<TempTable> = temps
+        .iter()
+        .filter(|t| !t.view && t.on_commit != OnCommit::Transition && contains_ignore_ascii_case(sql, t.name.as_bytes()))
+        .filter(|t| database.schema_view(&t.name).is_some() || database.views.contains(&t.name))
+        .cloned()
+        .collect();
+    temp_tables::rewrite(&hiding, sql)
+}
+
 /// `body`, a function's that a statement of the session calls, with the
 /// session's temporary views by their real names; `None` when it names none.
 /// They are before the permanent relations of their names there too, as in

@@ -4,6 +4,8 @@
 //! * `ALTER FUNCTION | PROCEDURE | ROUTINE f(…) RENAME TO g | OWNER TO r |
 //!   SET SCHEMA public`
 //! * `ALTER TRIGGER a ON t RENAME TO b`
+//! * `ALTER TABLE t ENABLE | DISABLE TRIGGER a | ALL | USER`, which was taken
+//!   and did nothing
 //! * `ALTER SCHEMA public RENAME TO …`, refused: there is one schema
 //! * `REINDEX [(…)] TABLE | INDEX | SCHEMA | DATABASE [CONCURRENTLY] name`,
 //!   which checks each index against its table's rows and rebuilds what does
@@ -42,6 +44,13 @@ pub(super) enum Statement {
         table: String,
         to: String,
     },
+    SwitchTriggers {
+        table: String,
+        /// `None` for `ALL` and `USER`.
+        name: Option<String>,
+        on: bool,
+        if_exists: bool,
+    },
     Reindex {
         what: What,
         name: Option<String>,
@@ -67,6 +76,9 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Statement, Failure>> {
         return None;
     }
     let object = stmt[5..].trim_start();
+    if crate::core::sql_scan::starts_with_keyword(object, "TABLE") {
+        return parse_switch(stmt);
+    }
     if !["FUNCTION", "PROCEDURE", "ROUTINE", "TRIGGER", "SCHEMA"]
         .iter()
         .any(|w| crate::core::sql_scan::starts_with_keyword(object, w))
@@ -134,6 +146,46 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Statement, Failure>> {
     Some(Ok(Statement::Routine { kind, name, arity, change }))
 }
 
+/// `ALTER TABLE [IF EXISTS] [ONLY] t ENABLE [ALWAYS] | DISABLE TRIGGER a`;
+/// `None` for any other `ALTER TABLE`.
+fn parse_switch(stmt: &str) -> Option<Result<Statement, Failure>> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"trigger") {
+        return None;
+    }
+    let w = words(stmt);
+    let is = |i: usize, kw: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(kw));
+    let switches = |i: usize| {
+        (is(i, "ENABLE") || is(i, "DISABLE")) && (is(i + 1, "TRIGGER") || (is(i, "ENABLE") && (is(i + 1, "ALWAYS") || is(i + 1, "REPLICA")) && is(i + 2, "TRIGGER")))
+    };
+    let mut at = 2;
+    let if_exists = is(at, "IF") && is(at + 1, "EXISTS");
+    at += if if_exists { 2 } else { 0 };
+    at += if is(at, "ONLY") { 1 } else { 0 };
+    let table = name_of(w.get(at)?);
+    at += 1;
+    at += if is(at, "*") { 1 } else { 0 };
+    if !switches(at) {
+        let later = (at + 1..w.len()).any(|i| w[i - 1] == "," && switches(i));
+        return later.then(|| Err(("0A000", "ENABLE and DISABLE TRIGGER beside other actions of an ALTER TABLE are not supported: write them alone".to_string())));
+    }
+    if is(at + 1, "REPLICA") {
+        return Some(Err(("0A000", "ENABLE REPLICA TRIGGER is not supported".to_string())));
+    }
+    let on = is(at, "ENABLE");
+    at += if is(at + 1, "TRIGGER") { 2 } else { 3 };
+    let Some(name) = w.get(at) else {
+        return Some(Err(("42601", "syntax error at end of input".to_string())));
+    };
+    if is(at + 1, ",") {
+        return Some(Err(("0A000", "ENABLE and DISABLE TRIGGER beside other actions of an ALTER TABLE are not supported: write them alone".to_string())));
+    }
+    if let Some(more) = w.get(at + 1) {
+        return Some(Err(("42601", format!("syntax error at or near \"{more}\""))));
+    }
+    let name = (!is(at, "ALL") && !is(at, "USER")).then(|| name_of(name));
+    Some(Ok(Statement::SwitchTriggers { table, name, on, if_exists }))
+}
+
 fn parse_reindex(stmt: &str) -> Result<Statement, Failure> {
     let syntax = |what: &str| ("42601", format!("syntax error in REINDEX: {what}"));
     let w = words(stmt);
@@ -180,6 +232,7 @@ where
         Statement::Routine { kind: Some(RoutineKind::Procedure), .. } => "ALTER PROCEDURE",
         Statement::Routine { kind: None, .. } => "ALTER ROUTINE",
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
+        Statement::SwitchTriggers { .. } => "ALTER TABLE",
         Statement::Reindex { .. } => "REINDEX",
     };
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
@@ -190,7 +243,7 @@ where
     // none, outside a block too. The row removed under the old name and not
     // yet written under the new one would be a function lost.
     let own_block = state.transaction.is_none()
-        && matches!(&statement, Statement::RenameTrigger { .. } | Statement::Routine { change: Change::Rename(_), .. });
+        && matches!(&statement, Statement::RenameTrigger { .. } | Statement::SwitchTriggers { .. } | Statement::Routine { change: Change::Rename(_), .. });
     if own_block {
         open_implicit_block(database, state);
     }
@@ -207,6 +260,7 @@ where
             }
         }
         Statement::RenameTrigger { name, table, to } => rename_trigger(database, state, &name, &table, &to).await,
+        Statement::SwitchTriggers { table, name, on, if_exists } => switch_triggers(database, state, &table, name.as_deref(), on, if_exists).await,
         Statement::Reindex { what, name } => reindex(database, state, what, name).await,
     };
     if own_block && let Some(t) = state.transaction.take() {
@@ -357,6 +411,108 @@ async fn rename_trigger(database: &Arc<Database>, state: &SessionState, name: &s
     triggers::remove(database, trigger, tx).await.map_err(internal)?;
     let renamed = triggers::TriggerDef { name: to.to_string(), ..trigger.clone() };
     triggers::store(database, &renamed, false, tx).await.map_err(internal)
+}
+
+/// Whether the triggers of `table`, or its `name` alone, fire from here on.
+async fn switch_triggers(
+    database: &Arc<Database>,
+    state: &SessionState,
+    table: &str,
+    name: Option<&str>,
+    on: bool,
+    if_exists: bool,
+) -> Result<(), Failure> {
+    let tx = state.current_tx();
+    if !database.has_table(table) {
+        if database.views.contains(table) {
+            let action = if on { "ENABLE" } else { "DISABLE" };
+            return Err(("42809", format!("ALTER action {action} TRIGGER cannot be performed on relation \"{table}\"")));
+        }
+        if if_exists {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{table}\" does not exist, skipping"));
+            return Ok(());
+        }
+        return Err(("42P01", format!("relation \"{table}\" does not exist")));
+    }
+    // (A temporary table is its session's, and has no triggers.)
+    let rows = privileges::load_shared(database, tx).await.map_err(internal)?;
+    if !state.temp_tables.iter().any(|t| t.real == table) && !owns(state, &rows, table) {
+        return Err(("42501", format!("must be owner of table {table}")));
+    }
+    // Once those who write the table have ended, as `CREATE TRIGGER`.
+    let set = [(table.to_string(), crate::core::mvcc::table_locks::TableMode::Exclusive)];
+    Box::pin(database.lock_names(&set, crate::core::mvcc::owner::ensure())).await.map_err(internal)?;
+    let of_table = triggers::load(database, Some(table), tx).await.map_err(internal)?;
+    if let Some(name) = name
+        && !of_table.iter().any(|t| t.name == name)
+    {
+        return Err(("42704", format!("trigger \"{name}\" for table \"{table}\" does not exist")));
+    }
+    for trigger in of_table.into_iter().filter(|t| t.disabled == on && name.is_none_or(|name| t.name == name)) {
+        let switched = triggers::TriggerDef { disabled: !on, ..trigger };
+        triggers::store(database, &switched, true, tx).await.map_err(internal)?;
+    }
+    Ok(())
+}
+
+/// `DROP INDEX a, b`: each as a statement of its own, all or none of them. The
+/// engine's reader takes one name, and the others stayed with the client told
+/// they were gone. `false` for any other statement.
+pub(super) async fn drop_indexes<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "DROP") {
+        return Ok(false);
+    }
+    let names = match crate::core::rql::declared_partitions::dropped_indexes(stmt) {
+        Some(names) if names.len() > 1 => names,
+        _ => return Ok(false),
+    };
+    crate::core::rql::prepared::note_rewritten();
+    if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
+        fail_statement(state, stream, "25006", &read_only_message("DROP INDEX")).await?;
+        return Ok(true);
+    }
+    if state.role_rights()
+        && let Some((code, message)) = Box::pin(super::privilege_statements::check(database, state, stmt)).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    let words = words(stmt);
+    let if_exists = words.windows(2).any(|w| w[0].eq_ignore_ascii_case("IF") && w[1].eq_ignore_ascii_case("EXISTS"));
+    let cascade = names.last().is_some_and(|n| n != "cascade") && words.last().is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"));
+    let own_block = state.transaction.is_none();
+    let mut failed: Option<Failure> = None;
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
+        failed = Some(internal(e));
+    }
+    if failed.is_none() {
+        for name in &names {
+            let sql = format!(
+                "DROP INDEX {}{}{}",
+                if if_exists { "IF EXISTS " } else { "" },
+                crate::core::rql::views::quote_ident(name),
+                if cascade { " CASCADE" } else { "" }
+            );
+            if let Err(e) = super::view_statements::run_internal_ddl(database, state, &sql).await? {
+                failed = Some(internal(e));
+                break;
+            }
+        }
+    }
+    if own_block
+        && let Err(e) = Box::pin(super::end_own_block(database, state, failed.is_none())).await
+        && failed.is_none()
+    {
+        failed = Some(e);
+    }
+    match failed {
+        None => send_command_complete(stream, "DROP INDEX").await?,
+        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
+    }
+    Ok(true)
 }
 
 /// The table `index` is on: one `CREATE INDEX` made, a unique constraint's,
