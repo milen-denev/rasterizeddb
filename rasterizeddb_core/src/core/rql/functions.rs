@@ -180,7 +180,7 @@ impl Routine {
     }
 
     /// The columns of `RETURNS TABLE (…)`, each with its type.
-    fn table_columns(&self) -> Result<Option<Vec<(String, String)>>, Refusal> {
+    pub(super) fn table_columns(&self) -> Result<Option<Vec<(String, String)>>, Refusal> {
         let Some(list) = self.return_type.strip_prefix("table(").filter(|_| self.returns_set) else { return Ok(None) };
         let (names, types, _) = parameters(list.strip_suffix(')').unwrap_or(list))?;
         Ok(Some(names.into_iter().zip(types).collect()))

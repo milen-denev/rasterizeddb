@@ -1027,8 +1027,28 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
     let begin = keyword_at(text, "BEGIN")?;
     let mut known: Vec<String> = routine.arg_names.iter().filter(|name| !name.is_empty()).cloned().collect();
     known.push("found".to_string());
-    // (The columns of `RETURNS TABLE (…)` are variables too.)
-    known.extend(routine.return_type.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_string));
+    if routine.return_type == "trigger" {
+        const OF_A_TRIGGER: &[&str] = &[
+            "new",
+            "old",
+            "tg_name",
+            "tg_when",
+            "tg_level",
+            "tg_op",
+            "tg_relid",
+            "tg_relname",
+            "tg_table_name",
+            "tg_table_schema",
+            "tg_nargs",
+            "tg_argv",
+        ];
+        known.extend(OF_A_TRIGGER.iter().map(|name| name.to_string()));
+    }
+    // The columns of `RETURNS TABLE (…)` are variables too, and have numbers
+    // behind the parameters'.
+    let columns = routine.table_columns().ok()?.unwrap_or_default();
+    let numbers = 1..=routine.arg_types.len() + columns.len();
+    known.extend(columns.into_iter().map(|(name, _)| name));
     for decl in statements(text.get(7..begin)?) {
         let decl = decl.trim();
         if decl.is_empty() {
@@ -1040,7 +1060,7 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
         };
         let named = name_of(&old);
         let there = match old.strip_prefix('$') {
-            Some(number) => number.parse::<usize>().is_ok_and(|n| (1..=routine.arg_types.len()).contains(&n)),
+            Some(number) => number.parse::<usize>().is_ok_and(|n| numbers.contains(&n)),
             None => old.contains('.') || known.iter().any(|name| name.eq_ignore_ascii_case(&named)),
         };
         if !there {
