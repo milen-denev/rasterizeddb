@@ -2268,6 +2268,7 @@ pub(crate) fn with_values_of(
     }
     let items = crate::core::rql::lock_set::function_references(sql);
     let mut edits = Vec::with_capacity(calls.len());
+    let mut within = Vec::new();
     let mut deepest = 0;
     for call in calls {
         let of = |run: &RunByValue| run.routine.name == call.name && run.routine.arg_types.len() == call.args.len();
@@ -2289,11 +2290,61 @@ pub(crate) fn with_values_of(
         };
         if bare_select_item(sql, &call.span) {
             value = format!("{value} AS {}", crate::core::rql::views::quote_ident(&routine.name));
+        } else {
+            within.push(call.span.start);
         }
         edits.push((call.span, value));
         deepest = deepest.max(below + 1);
     }
+    edits.extend(names_of_items(sql, &within).into_iter().map(|(at, name)| (at..at, format!(" AS {}", crate::core::rql::views::quote_ident(&name)))));
     Ok((crate::core::sql_scan::put_in(sql, edits), deepest))
+}
+
+/// The name of each select item of `sql` that one of `calls`, by where they
+/// start, is a part of, and where it is written: the item takes its name from
+/// the call (`f(a)::text`, a `CASE` whose `ELSE` it is), which is put in.
+fn names_of_items(sql: &str, calls: &[usize]) -> Vec<(usize, String)> {
+    use crate::core::rql::lock_set::{Tok, is_kw, past_parens, tokens_spanned};
+    const ENDS: [&str; 14] = [
+        "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO",
+    ];
+    let mut out = Vec::new();
+    if calls.is_empty() {
+        return out;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let is = |i: usize, word: &str| toks.get(i).is_some_and(|tok| is_kw(tok, word));
+    for select in (0..toks.len()).filter(|&i| is(i, "SELECT")) {
+        let mut first = select + 1;
+        if is(first, "DISTINCT") || is(first, "ALL") {
+            first += 1;
+            if is(first, "ON") {
+                first = past_parens(&toks, first + 1);
+            }
+        }
+        let mut i = first;
+        loop {
+            let tok = toks.get(i);
+            let ends = match tok {
+                None | Some(Tok::Punct(')' | ';')) => true,
+                Some(_) => ENDS.iter().any(|word| is(i, word)) && !(is(i, "FROM") && is(i - 1, "DISTINCT")),
+            };
+            if (ends || tok == Some(&Tok::Punct(','))) && i > first {
+                let item = spans[first].start..spans[i - 1].end;
+                let (expression, alias) = crate::core::rql::join::split_expr_alias(&sql[item.clone()]);
+                let name = crate::core::rql::join::pg_column_name(expression);
+                if alias.is_none() && name != "?column?" && calls.iter().any(|call| item.contains(call)) {
+                    out.push((item.end, name));
+                }
+                first = i + 1;
+            }
+            if ends {
+                break;
+            }
+            i = if tok == Some(&Tok::Punct('(')) { past_parens(&toks, i) } else { i + 1 };
+        }
+    }
+    out
 }
 
 /// The outermost calls of `runs` in `sql`: where each stands, its place in
@@ -4101,6 +4152,15 @@ mod tests {
         let columns = f.table_columns().unwrap().unwrap();
         assert_eq!(columns, [("OrderId".to_string(), "int".to_string()), ("My  Col".to_string(), "text".to_string())]);
         assert_eq!(type_text(" DOUBLE\n  Precision "), "double precision");
+    }
+
+    #[test]
+    fn an_item_with_a_call_in_it_has_its_name() {
+        let sql = "SELECT DISTINCT f(a)::text, CASE WHEN a > 0 THEN 1 ELSE f(a) END, f(a) + 1, abs(f(a)), f(a) AS x, b, (SELECT f(a)) \
+                   FROM t WHERE a IS DISTINCT FROM f(2)";
+        let calls: Vec<usize> = sql.match_indices("f(").map(|(at, _)| at).collect();
+        let names: Vec<String> = names_of_items(sql, &calls).into_iter().map(|(_, name)| name).collect();
+        assert_eq!(names, ["f", "f", "abs", "f", "f"]);
     }
 
     #[test]

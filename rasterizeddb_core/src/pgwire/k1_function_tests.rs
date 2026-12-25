@@ -185,6 +185,21 @@ async fn a_function_is_run_for_the_values_there_are() {
     agree(&cases).await;
 }
 
+/// A column is named after the function, as if its call stood there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_keeps_its_name() {
+    let cases: Vec<(&str, &[&str])> = RUN
+        .iter()
+        .copied()
+        .chain([
+            ("create table named as select lp(a), id from t where id = 3", &[] as &[&str]),
+            ("select lp, id from named", &["6,3"]),
+            ("select q.lp from (select lp(a)::text from t where id = 2) q", &["3"]),
+        ])
+        .collect();
+    agree(&cases).await;
+}
+
 /// One that writes, an item of the list by itself, is run once for each row in
 /// their order, and what it writes goes with the statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
