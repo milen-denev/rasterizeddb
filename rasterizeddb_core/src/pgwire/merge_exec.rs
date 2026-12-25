@@ -1479,10 +1479,13 @@ impl Run<'_> {
                     continue;
                 }
             }
-            if let Err(e) = Box::pin(self.write(state, out, next, None)).await? {
-                return Ok(Err(e));
+            // (All of the run: asked again from each, its rows were read as often.)
+            for one in &chosen[at..at + run] {
+                if let Err(e) = Box::pin(self.write(state, out, one, None)).await? {
+                    return Ok(Err(e));
+                }
             }
-            at += 1;
+            at += run;
         }
         Ok(Ok(()))
     }
