@@ -1877,7 +1877,21 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
     {
         return Some(("42501", "creating and removing broker objects needs a superuser here".to_string()));
     }
-    crate::core::rql::privileges::catalog_refusal(stmt)
+    let filled = state.fills.as_deref().and_then(|store| without_the_store(stmt, store));
+    crate::core::rql::privileges::catalog_refusal(filled.as_deref().unwrap_or(stmt))
+}
+
+/// `stmt`, an `INSERT INTO` the table `store`, with another name in that one
+/// place; `None` for any other statement.
+fn without_the_store(stmt: &str, store: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{is_kw, relation_span_at, tokens_spanned};
+    let (toks, spans) = tokens_spanned(stmt);
+    if !(is_kw(toks.first()?, "INSERT") && is_kw(toks.get(1)?, "INTO")) {
+        return None;
+    }
+    let (name, at, _) = relation_span_at(&toks, 2)?;
+    let span = spans.get(at).filter(|_| name == store)?;
+    Some(format!("{}rollup_{}", &stmt[..span.start], &stmt[span.end..]))
 }
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
@@ -3787,6 +3801,12 @@ struct SessionState {
     /// A session of a background job's (`analytics::Own`), which no one asked
     /// for: what it calls runs as its owner (`policy_paths::runs_as_owner`).
     engines_job: bool,
+    /// The store of a continuous materialized view that a background job is
+    /// writing (`rollups::fill`): the one catalogue its statement may name,
+    /// as the table it inserts into ([`catalogue_guard`]). Empty, for none,
+    /// while a job declares a partition (`run_recipe`) or settles rows
+    /// (`settling::move_in`): its text is a client's, its session the job's.
+    fills: Option<String>,
     /// The statements of the simple query being run were sent by a front
     /// end (MySQL, SQL Server) for its own catalogue, announced by a
     /// [`SYSTEM_STATEMENT_TAG`] message just before it: the catalogue guard
@@ -4380,6 +4400,7 @@ impl SessionState {
             analytics_made: Default::default(),
             system_catalog: false,
             engines_job: false,
+            fills: None,
             system_statement: false,
             system_next: false,
             refreshing_materialized: None,
@@ -12732,8 +12753,9 @@ where
     // forgotten by then.
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
-    // A relation this statement creates is owned by its creator.
-    let mut creating = if state.view_internal {
+    // A relation this statement creates is owned by its creator; one a front
+    // end makes for itself is no role's.
+    let mut creating = if state.view_internal || state.system_statement {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
@@ -13482,7 +13504,9 @@ where
     }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
-            Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
+            // (The analytics job makes a partition for its table's owner, who
+            // may have lost the right to make tables.)
+            Ok(statement) if state.role_rights() && !state.system_catalog => match privilege_statements::check(database, state, stmt).await {
                 Some((code, message)) => Err((code, message)),
                 // Its table is made by a step of its own, which asks nothing.
                 None => match Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await {

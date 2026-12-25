@@ -158,6 +158,50 @@ async fn a_creator_owns_its_tables_whatever_their_names() {
     assert!(!rows.iter().any(|r| r.relation == "Other_0x20_Name" || r.relation == "Weird_0x20_Name"), "{rows:?}");
 }
 
+/// The tables a front end keeps for itself are made and written by its own
+/// statements for any role, whoever's came first, and by no role's own text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_front_ends_own_tables_are_no_roles() {
+    use crate::core::rql::privileges::{self, AclRow};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    let table = "__rdb_routines";
+    let writes = [
+        format!("CREATE TABLE IF NOT EXISTS {table} (name text PRIMARY KEY, definition text NOT NULL)"),
+        format!("INSERT INTO {table} (name, definition) VALUES ('p', 'a')"),
+        format!("UPDATE {table} SET definition = 'b' WHERE name = 'p'"),
+        format!("DELETE FROM {table} WHERE name = 'p'"),
+    ];
+    for role in ["alice", "bob"] {
+        act_as(&mut s, Some(role));
+        s.state.system_statement = true;
+        for sql in &writes {
+            ok(&db, &mut s, sql).await;
+        }
+        s.state.system_statement = false;
+        for sql in &writes {
+            refused(&db, &mut s, sql).await;
+        }
+        refused(&db, &mut s, &format!("SELECT * FROM /* */ {table}")).await;
+        refused(&db, &mut s, "CREATE TABLE mine (id INT)").await;
+        let rows = privileges::load(&db, None).await.unwrap();
+        if role == "alice" {
+            assert_eq!(privileges::owner_of(&rows, table), None, "{rows:?}");
+            // As an earlier release left it.
+            let owner = AclRow {
+                relation: table.to_string(),
+                grantee: "alice".to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: "alice".to_string(),
+                grantable: false,
+            };
+            privileges::put(&db, &owner, None).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_drop_role_refuses_while_it_owns_a_function() {
     let db = db().await;
@@ -1614,6 +1658,7 @@ async fn grants_on_the_overloads_of_a_function_at_once_keep_its_rights() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["alice", "x1", "x2"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
     act_as(&mut s, Some("alice"));
     for sql in [
         "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
@@ -3764,6 +3809,7 @@ async fn a_sequence_is_asked_about_wherever_the_call_is_written() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["qa", "qb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO qa").await;
     act_as(&mut s, Some("qa"));
     for sql in [
         "CREATE SEQUENCE qs",
@@ -3826,6 +3872,7 @@ async fn a_default_is_asked_about_where_it_is_declared() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["ea", "eb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ea").await;
     ok(&db, &mut s, "CREATE SEQUENCE es").await;
     ok(&db, &mut s, "CREATE TABLE given (id INT, x BIGINT)").await;
     ok(&db, &mut s, "ALTER TABLE given OWNER TO ea").await;
@@ -3921,6 +3968,7 @@ async fn a_default_keeps_no_mark_of_its_declaration() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["kd", "ka", "kb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO kd, ka").await;
     act_as(&mut s, Some("kd"));
     ok(&db, &mut s, "CREATE SEQUENCE ks").await;
     ok(&db, &mut s, "CREATE FUNCTION knext() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT nextval(''ks'')'").await;
@@ -3954,6 +4002,7 @@ async fn a_definers_sequence_calls_are_its_owners() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["da", "db2"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO da").await;
     act_as(&mut s, Some("da"));
     for sql in [
         "CREATE SEQUENCE ds",
@@ -4218,6 +4267,145 @@ async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
     assert_eq!(first_cell(&db, &mut s, "SELECT nextval(lower('ORD_ITEMS_ID_SEQ'))").await.as_deref(), Some("31"));
 }
 
+/// What a role had on its column's sequence, as its owner or by a grant, is no
+/// right to the rows of another's table that is given a sequence of that name
+/// afterwards: by its `CREATE`, an identity or a SERIAL column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ea", "eb", "ec", "ed"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ea, eb").await;
+    let made: [&[&str]; 4] = [
+        &["CREATE TABLE T_items (id SERIAL PRIMARY KEY, v INT)"],
+        &["BEGIN", "CREATE TABLE T_items (id SERIAL PRIMARY KEY, v INT)", "COMMIT"],
+        &["CREATE TABLE T_items (id BIGINT NOT NULL, v INT)", "ALTER TABLE T_items ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY"],
+        &["CREATE TABLE T_items (v INT)", "ALTER TABLE T_items ADD COLUMN id SERIAL"],
+    ];
+    for (n, made) in made.iter().enumerate() {
+        let (table, seq) = (format!("es{n}"), format!("es{n}_items_id_seq"));
+        let calls = [
+            format!("SELECT nextval('{seq}')"),
+            format!("SELECT setval('{seq}', 1000)"),
+            format!("SELECT setval(lower('{seq}'), 1000)"),
+            format!("SELECT currval('{seq}')"),
+        ];
+        act_as(&mut s, Some("ea"));
+        for sql in [
+            format!("CREATE TABLE {table} (items_id SERIAL, v INT)"),
+            format!("ALTER TABLE {table} OWNER TO ea"),
+            format!("GRANT USAGE, UPDATE ON SEQUENCE {seq} TO ec"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO ed")).await;
+        for role in ["ea", "ec"] {
+            act_as(&mut s, Some(role));
+            for sql in &calls {
+                ok(&db, &mut s, sql).await;
+            }
+        }
+        act_as(&mut s, Some("eb"));
+        for sql in made.iter() {
+            ok(&db, &mut s, &sql.replace("T_items", &format!("{table}_items"))).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {table}_items (v) VALUES (1)")).await;
+        // (Given to itself again, its table brings `ea` nothing more.)
+        act_as(&mut s, Some("ea"));
+        ok(&db, &mut s, &format!("INSERT INTO {table} (v) VALUES (1)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} OWNER TO ea")).await;
+        for role in ["ea", "eb", "ec"] {
+            act_as(&mut s, Some(role));
+            for sql in &calls {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains(&format!("permission denied for sequence {seq}")), "{role}: {made:?}: {sql}: {e}");
+            }
+        }
+        act_as(&mut s, Some("ea"));
+        refused(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO ec")).await;
+        // What a superuser granted on the name stays.
+        act_as(&mut s, Some("ed"));
+        ok(&db, &mut s, &calls[0]).await;
+    }
+    // Both tables one role's, a copy, and a sequence made by itself: as before.
+    act_as(&mut s, Some("ea"));
+    for sql in [
+        "CREATE TABLE eo (items_id SERIAL, v INT)",
+        "ALTER TABLE eo OWNER TO ea",
+        "GRANT USAGE ON SEQUENCE eo_items_id_seq TO ec, eb",
+        "GRANT SELECT ON eo TO eb",
+        "CREATE TABLE eo_items (id SERIAL, v INT)",
+        "CREATE SEQUENCE ex_items_id_seq",
+        "GRANT USAGE ON SEQUENCE ex_items_id_seq TO ec, eb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("eb"));
+    ok(&db, &mut s, "CREATE TABLE eo_copy (LIKE eo INCLUDING ALL)").await;
+    ok(&db, &mut s, "CREATE TABLE ex_items (id SERIAL, v INT)").await;
+    act_as(&mut s, Some("ea"));
+    ok(&db, &mut s, "SELECT setval('eo_items_id_seq', 30)").await;
+    ok(&db, &mut s, "SELECT setval('ex_items_id_seq', 40)").await;
+    act_as(&mut s, Some("ec"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('eo_items_id_seq')").await.as_deref(), Some("31"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('ex_items_id_seq')").await.as_deref(), Some("41"));
+}
+
+/// `ALTER TABLE … OWNER TO` gives the table's new owner the sequences that are
+/// the table's, by the names they have, and none that is another role's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_takes_its_own_sequences_to_a_new_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["oa", "ob", "oc"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO oa, ob").await;
+    act_as(&mut s, Some("oa"));
+    ok(&db, &mut s, "CREATE TABLE own_items (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE lone (id SERIAL, v INT)").await;
+    act_as(&mut s, Some("ob"));
+    for made in [
+        &["CREATE TABLE own (items_id SERIAL, v INT)", "ALTER TABLE own OWNER TO ob"][..],
+        &[
+            "CREATE SEQUENCE \"OWN_ITEMS_ID_SEQ\"",
+            "CREATE TABLE oq (x BIGINT)",
+            "ALTER SEQUENCE \"OWN_ITEMS_ID_SEQ\" OWNED BY oq.x",
+            "ALTER TABLE oq OWNER TO ob",
+        ],
+    ] {
+        for sql in made {
+            ok(&db, &mut s, sql).await;
+        }
+        for sql in [
+            "SELECT setval('own_items_id_seq', 500)",
+            "SELECT nextval(lower('OWN_ITEMS_ID_SEQ'))",
+            "SELECT last_value FROM own_items_id_seq",
+        ] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("permission denied for sequence own_items_id_seq"), "{made:?}: {sql}: {e}");
+        }
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await.as_deref(), Some("1"));
+    act_as(&mut s, None);
+    for sql in ["ALTER TABLE oq OWNER TO oc", "ALTER TABLE lone OWNER TO oc", "ALTER TABLE own OWNER TO oa"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ob"));
+    let e = refused(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await;
+    assert!(e.contains("permission denied for sequence OWN_ITEMS_ID_SEQ"), "{e}");
+    act_as(&mut s, Some("oc"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('lone_id_seq')").await.as_deref(), Some("1"));
+    // Both tables are one role's now, and the sequence with them; it stays
+    // with the one that role gives away.
+    act_as(&mut s, Some("oa"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT setval('own_items_id_seq', 30)").await.as_deref(), Some("30"));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE own_items OWNER TO oc").await;
+    act_as(&mut s, Some("oc"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('own_items_id_seq')").await.as_deref(), Some("31"));
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4263,6 +4451,7 @@ async fn a_domains_default_is_one_expression_in_anothers_table() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["da", "dv"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO da, dv").await;
     act_as(&mut s, Some("da"));
     ok(&db, &mut s, "CREATE DOMAIN dd AS int DEFAULT 1").await;
     act_as(&mut s, Some("dv"));

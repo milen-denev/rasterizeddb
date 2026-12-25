@@ -2262,6 +2262,10 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
 /// role that holds the right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_statement_is_held_to_its_checks_as_it_opens_a_table() {
+    // (That mode refuses nothing.)
+    if crate::core::rights::shadowing() {
+        return;
+    }
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);

@@ -1840,6 +1840,19 @@ impl Session {
             }
         }
 
+        // `IF NOT EXISTS` over a relation that is there, maybe another login's,
+        // makes nothing, so nothing is recorded of it. Asked by the name it is
+        // kept by, which the translation does not know, and of a view too.
+        let mut records = !forward.system.is_empty();
+        if records && let Some(sql) = forward.statements.first() {
+            use crate::core::rql::views::{self, TableDdl};
+            let kept = crate::core::sql_scan::spaced_identifiers(sql);
+            if let Some(TableDdl::Create { name, if_not_exists: true }) = views::table_ddl(kept.as_deref().unwrap_or(sql)) {
+                let database = self.bridge().database.clone();
+                records = !database.has_table(&name) && matches!(Box::pin(views::lookup(&database, &name, None)).await, Ok(None));
+            }
+        }
+
         let capture = matches!(forward.kind, Kind::Insert { auto: Some(_), .. });
         let mut last: Option<Outcome> = None;
         let mut affected_total = 0u64;
@@ -1876,7 +1889,7 @@ impl Session {
         }
         // The DDL's record in this front end's catalogue, once the DDL has
         // run: the front end's own statements, past the session's guard.
-        if !forward.system.is_empty() && !matches!(last, Some(Outcome::Failed(_))) {
+        if records && !matches!(last, Some(Outcome::Failed(_))) {
             for sql in &forward.system {
                 if let Err(notice) = self.silent_system(sql).await {
                     last = Some(Outcome::Failed(notice));

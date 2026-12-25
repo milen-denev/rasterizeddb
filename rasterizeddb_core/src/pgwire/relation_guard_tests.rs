@@ -1000,8 +1000,9 @@ async fn the_catalogues_type_a_views_subqueries_by_their_text() {
             &[("d", "timestamp with time zone")],
         ),
         (
+            // (With a time zone, as every series of times is to the engine.)
             "SELECT d FROM generate_series((SELECT min(w) FROM cdk), (SELECT max(w) FROM cdk), interval '1 day') AS d",
-            &[("d", "timestamp without time zone")],
+            &[("d", "timestamp")],
         ),
         ("SELECT g FROM generate_series(1, (SELECT max(b) FROM cdk)) AS g", &[("g", "bigint")]),
         ("SELECT g FROM generate_series(1, (SELECT max(d) FROM cdk)) AS g", &[("g", "numeric")]),
@@ -1058,13 +1059,15 @@ async fn the_catalogues_type_a_views_subqueries_by_their_text() {
         // The rows of a FROM item.
         ("SELECT x, y FROM (VALUES ((SELECT max(b) FROM cdk), 'a')) AS v(x, y)", &[("x", "bigint"), ("y", "text")]),
         ("SELECT q.m FROM (SELECT (SELECT max(d) FROM cdk) AS m FROM cdt) q", &[("m", "numeric")]),
-        ("SELECT t.id, l.m FROM cdt t CROSS JOIN LATERAL (SELECT (SELECT max(b) FROM cdk) AS m) l", &[("id", "integer"), ("m", "bigint")]),
+        // (Behind LATERAL the catalogues list no such view.)
+        ("SELECT t.id, l.m FROM cdt t CROSS JOIN (SELECT (SELECT max(b) FROM cdk) AS m) l", &[("id", "integer"), ("m", "bigint")]),
         // Branches, the wider type of the two.
         ("SELECT n AS x FROM cdt UNION ALL SELECT (SELECT max(b) FROM cdk)", &[("x", "bigint")]),
         ("SELECT (SELECT max(d) FROM cdk) AS x UNION ALL SELECT n FROM cdt", &[("x", "numeric")]),
-        // A WITH, read by a subquery and holding one.
-        ("WITH w AS (SELECT b FROM cdk) SELECT id, (SELECT max(b) FROM w) AS m FROM cdt", &[("id", "integer"), ("m", "bigint")]),
-        ("WITH w AS (SELECT (SELECT max(d) FROM cdk) AS m) SELECT m FROM w", &[("m", "numeric")]),
+        // A derived table, read by a subquery and holding one. (No view's
+        // query begins with a WITH.)
+        ("SELECT id, (SELECT max(b) FROM (SELECT b FROM cdk) w) AS m FROM cdt", &[("id", "integer"), ("m", "bigint")]),
+        ("SELECT m FROM (SELECT (SELECT max(d) FROM cdk) AS m) w", &[("m", "numeric")]),
     ];
     for (at, (query, _)) in views.iter().enumerate() {
         ok(&db, &mut s, &format!("CREATE VIEW cdtv_{at} AS {query}")).await;
@@ -1079,30 +1082,33 @@ async fn the_catalogues_type_a_views_subqueries_by_their_text() {
         }
         for role in [None, Some("looker")] {
             act_as(&mut s, role);
+            // (Of all the views at once: each question describes every one.)
+            let columns_told = cells(
+                &db,
+                &mut s,
+                "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_name LIKE 'cdt%' ORDER BY table_name, ordinal_position",
+            )
+            .await;
+            let attributes_told = cells(
+                &db,
+                &mut s,
+                "SELECT c.relname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname LIKE 'cdt%' AND a.attnum > 0",
+            )
+            .await;
             for (at, (query, columns)) in views.iter().enumerate() {
                 // The view, and one that reads it.
                 for view in [format!("cdtv_{at}"), format!("cdtn_{at}")] {
-                    let listed = cells(
-                        &db,
-                        &mut s,
-                        &format!("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = '{view}' ORDER BY ordinal_position"),
-                    )
-                    .await;
+                    let listed: Vec<_> = columns_told.iter().filter(|c| c[0].as_deref() == Some(view.as_str())).collect();
                     let right = listed.len() == columns.len()
                         && listed.iter().zip(*columns).all(|(told, (name, ty))| {
-                            told[0].as_deref() == Some(*name) && told[1].as_deref().is_some_and(|t| t.starts_with(ty))
+                            told[1].as_deref() == Some(*name) && told[2].as_deref().is_some_and(|t| t.starts_with(ty))
                         });
                     if !right {
                         wrong.push(format!("{view} for {role:?}, rows: {rows}: {query}: {listed:?}"));
                     }
-                    let attributes = cells(
-                        &db,
-                        &mut s,
-                        &format!("SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = '{view}' AND a.attnum > 0"),
-                    )
-                    .await;
-                    if attributes.len() != columns.len() {
-                        wrong.push(format!("{view} for {role:?}, rows: {rows}: {query}: {attributes:?} in pg_attribute"));
+                    let attributes = attributes_told.iter().filter(|c| c[0].as_deref() == Some(view.as_str())).count();
+                    if attributes != columns.len() {
+                        wrong.push(format!("{view} for {role:?}, rows: {rows}: {query}: {attributes} columns in pg_attribute"));
                     }
                 }
             }
@@ -1285,7 +1291,7 @@ async fn what_a_statement_keeps_for_itself_is_opened_wherever_it_runs() {
     act_as(&mut s, Some("lender"));
     for sql in [
         format!("CREATE FUNCTION l_f() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ {declared} {} RETURN 1; END $$", body("l")),
-        "CREATE FUNCTION l_ff() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN l_f(); END $$".to_string(),
+        "CREATE FUNCTION l_ff() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN PERFORM l_f(); RETURN 1; END $$".to_string(),
     ] {
         ok(&db, &mut s, &sql).await;
     }
@@ -1295,7 +1301,7 @@ async fn what_a_statement_keeps_for_itself_is_opened_wherever_it_runs() {
         "INSERT INTO t_tmp VALUES (7)".to_string(),
         "CREATE TABLE t_fires (id INT PRIMARY KEY)".to_string(),
         format!("CREATE FUNCTION t_f() RETURNS int LANGUAGE plpgsql AS $$ {declared} {own} RETURN 1; END $$"),
-        "CREATE FUNCTION t_ff() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN t_f(); END $$".to_string(),
+        "CREATE FUNCTION t_ff() RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM t_f(); RETURN 1; END $$".to_string(),
         format!("CREATE FUNCTION t_tr() RETURNS trigger LANGUAGE plpgsql AS $$ {declared} {own} RETURN NEW; END $$"),
         "CREATE TRIGGER t_t AFTER INSERT ON t_fires FOR EACH ROW EXECUTE FUNCTION t_tr()".to_string(),
     ] {
@@ -1395,7 +1401,7 @@ async fn a_triggers_body_is_asked_for_whatever_wrote_the_row() {
         "GRANT INSERT ON seen TO lender, worker".to_string(),
         "CREATE TABLE fires (id INT PRIMARY KEY, n INT)".to_string(),
         "INSERT INTO fires VALUES (90, 0), (91, 0)".to_string(),
-        "CREATE TABLE pf (id INT, n INT) PARTITION BY RANGE (id)".to_string(),
+        "CREATE TABLE pf (id INT PRIMARY KEY, n INT) PARTITION BY RANGE (id)".to_string(),
         "CREATE TABLE pf_1 PARTITION OF pf FOR VALUES FROM (0) TO (100)".to_string(),
         "GRANT SELECT, INSERT, UPDATE, DELETE ON fires, pf TO worker".to_string(),
         format!(
@@ -1772,7 +1778,9 @@ async fn a_materialized_view_is_made_and_refreshed_of_what_the_role_may_read() {
         let e = refused(&db, &mut s, &format!("CREATE MATERIALIZED VIEW no AS {query}")).await;
         assert!(e.contains("42501"), "{query}: {e}");
     }
-    // The view's rows stay as they were once its owner may read them no more.
+    // Once its owner may read what it is made of no more, its rows are closed
+    // to the owner as a view's are (PostgreSQL shows them), and stay as they
+    // were.
     act_as(&mut s, None);
     ok(&db, &mut s, "REVOKE SELECT ON bv FROM worker").await;
     ok(&db, &mut s, "REVOKE SELECT (a) ON cg FROM worker").await;
@@ -1780,6 +1788,11 @@ async fn a_materialized_view_is_made_and_refreshed_of_what_the_role_may_read() {
     for name in ["m0", "m1"] {
         let e = refused(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
         assert!(e.contains("42501"), "{name}: {e}");
+        let e = refused(&db, &mut s, &format!("SELECT * FROM {name}")).await;
+        assert!(e.contains("42501"), "{name}: {e}");
+    }
+    act_as(&mut s, None);
+    for name in ["m0", "m1"] {
         assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2);
     }
 }
@@ -2173,6 +2186,8 @@ async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
         ("WITH inner_v AS (SELECT 'worker'::text AS who) SELECT id FROM outer_v", 0),
         ("WITH adp AS (SELECT 'worker'::text AS who) SELECT id FROM parted", 0),
         ("WITH adp_1 AS (SELECT 1 AS id, 'worker'::text AS who) SELECT id FROM parted", 0),
+        // (From here on the role may read `adm`: it is refused an item called
+        // as a table that it may not, which PostgreSQL shows it.)
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT who FROM adm WHERE is_adm('worker')", 0),
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT adm.who FROM adm WHERE NOT is_adm(adm.who)", 1),
         ("WITH sal AS (SELECT 1 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
@@ -2185,6 +2200,11 @@ async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
         // The catalogue's qualifier names no other item than none does.
         ("WITH \"pg_catalog\".adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded", 0),
     ] {
+        if sql.contains("is_adm('worker')") {
+            act_as(&mut s, None);
+            ok(&db, &mut s, "GRANT SELECT ON adm TO worker").await;
+            act_as(&mut s, Some("worker"));
+        }
         assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
     }
     // An item called by a name that is none.

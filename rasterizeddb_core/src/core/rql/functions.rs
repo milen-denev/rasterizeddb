@@ -2108,6 +2108,15 @@ async fn inline_marked(
                 }
                 _ => mark.clone(),
             };
+            // The marks are put in its body as it is written out
+            // (`plain_body`): a call in one of its strings is none there.
+            let plainly;
+            let routine = if routine.language != crate::core::js::LANGUAGE {
+                plainly = Routine { body: plain_body(&routine.body)?, ..routine.clone() };
+                &plainly
+            } else {
+                routine
+            };
             // And those of the engine's names in it that its writer means by
             // routines of its own, or who runs it as itself: not the caller,
             // where the body that calls it reads with another's rights.

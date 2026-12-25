@@ -4918,6 +4918,11 @@ async fn tiberius_procedures_have_an_owner() {
     assert!(batch(&mut maker, "DROP PROCEDURE Two").await.is_err());
     batch(&mut other, "DROP PROCEDURE Two").await.unwrap();
     batch(&mut root, "DROP PROCEDURE Mine").await.unwrap();
+    // The names of a table are recorded too, whoever's was the first.
+    batch(&mut root, "CREATE TABLE Kept (Id int)").await.unwrap();
+    batch(&mut maker, "CREATE TABLE Own2 (Id int, Pay int)").await.unwrap();
+    batch(&mut maker, "EXEC sp_rename 'Own2', 'Own3'").await.unwrap();
+    batch(&mut maker, "DROP TABLE Own3").await.unwrap();
 }
 
 /// sp_rdb_record_names writes the names of the login's own tables: another's
@@ -4938,7 +4943,8 @@ async fn tiberius_names_are_recorded_by_the_tables_owner() {
         let e = batch(&mut other, &format!("EXEC sp_rdb_record_names N'{script}'")).await.unwrap_err();
         assert_eq!(number(&e), Some(229), "{script}: {e}");
     }
-    // Nor of one that is not there yet.
+    // Nor of one that is not there yet. (No login here may CREATE in public:
+    // the front end's own table is made all the same.)
     batch(&mut other, "EXEC sp_rdb_record_names N'CREATE TABLE Later (PAY int)'").await.unwrap();
     let mut maker = connect_as(&s, "maker", "pw1234").await;
     batch(&mut maker, "ALTER TABLE q6 DROP CONSTRAINT ck_q6").await.unwrap();

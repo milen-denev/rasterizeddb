@@ -824,23 +824,35 @@ where
                         .collect();
                     // A serial column's has no catalogue row: it is known by
                     // its name, `<table>_<column>_seq`. One a default merely
-                    // names (`DEFAULT nextval('s')`) is not owned and stays.
+                    // names (`DEFAULT nextval('s')`) is not owned and stays;
+                    // so does one that is a column's of a table with another
+                    // owner too (`sequence_rights::tables_of`), but for one
+                    // that is the giver's own already.
                     let prefix = format!("{}_", moved.to_lowercase());
+                    let columns = sequence_catalog::implicit_sequences(database);
+                    let giver = privileges::owner_of(&rows, &moved);
+                    let anothers = |s: &str| {
+                        crate::core::rql::sequence_rights::tables_of(&columns, s)
+                            .iter()
+                            .any(|t| !of_table(t) && privileges::owner_of(&rows, t) != Some(row.grantee.as_str()))
+                    };
+                    let givers = |s: &str| giver.is_some() && privileges::owner_of(&rows, s) == giver;
                     sequences.extend(
-                        sequence_catalog::implicit_sequences(database)
-                            .into_iter()
+                        columns
+                            .iter()
                             .filter(|(s, t, _)| {
                                 of_table(t)
                                     && s.starts_with(&prefix)
                                     && s.ends_with("_seq")
-                                    && !explicit.iter().any(|d| d.name.eq_ignore_ascii_case(s))
+                                    && !explicit.iter().any(|d| d.name == *s)
+                                    && (givers(s) || !anothers(s))
                             })
-                            .map(|(s, _, _)| s),
+                            .map(|(s, _, _)| s.clone()),
                     );
                     sequences.sort();
                     sequences.dedup();
+                    // (By the name each has: `"T_ID_SEQ"` is not `t_id_seq`.)
                     for sequence in sequences {
-                        let sequence = sequence.to_lowercase();
                         privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail("XX000", e))?;
                         let row = AclRow {
                             relation: sequence,
@@ -988,8 +1000,9 @@ async fn check_run(database: &Arc<Database>, state: &SessionState, stmt: &str, r
     }
     // What another front end reads for itself, never a client's text: what it
     // moves an AUTO_INCREMENT counter past is not told to a login that may
-    // not read the column.
-    if state.system_statement && crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "SELECT") {
+    // not read the column. Nor is CREATE on the schema asked for the tables it
+    // keeps for itself.
+    if state.system_statement && ["SELECT", "CREATE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), w)) {
         return None;
     }
     // What this session made for itself is its own, though the catalogue has
@@ -1251,7 +1264,9 @@ pub(super) async fn check_parts(
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    if state.principal.may_administer() || state.view_internal {
+    // (A front end makes its own tables for whoever needs them first: what is
+    // recorded there was asked for with the statement it is recorded of.)
+    if state.principal.may_administer() || state.view_internal || state.system_catalog || state.system_statement {
         return None;
     }
     if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
@@ -1999,6 +2014,11 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
     }
 }
 
+/// The tables the MySQL and SQL Server front ends keep for every role, written
+/// by their own statements alone (`PgBridge::system_query`). Releases before
+/// 1.2.10 recorded the role whose statement came first as the owner.
+const FRONT_ENDS_OWN: [&str; 4] = ["__rdb_routines", "__rdb_mysql_on_update", "__rdb_mysql_names", "__rdb_tds_names"];
+
 /// Whether `name` is a relation the engine keeps for itself and names in the
 /// statements it writes: a catalogue, which the catalogue guard keeps clients
 /// off, or a statement's own temporary. A table a client made under such a
@@ -2006,7 +2026,7 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
 /// which is every session's (`mssql::conn`, `temp_name`), and one an earlier
 /// release made (`privileges::open_to_all`).
 pub(crate) fn not_asked(rows: &[AclRow], name: &str) -> bool {
-    if name.starts_with("__rdb_tmp_tds_global_") || privileges::open_to_all(rows, name) {
+    if name.starts_with("__rdb_tmp_tds_global_") || FRONT_ENDS_OWN.contains(&name) || privileges::open_to_all(rows, name) {
         return true;
     }
     ["__rdb_", crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::rql::catalog_views::TEMP_PREFIX]
@@ -3545,6 +3565,18 @@ fn view_owner_refusal<'a>(
             ViewKind::Rollup => owner,
             ViewKind::View => reader,
         };
+        // (A superuser's, or one of a name that is no role's, reads the source
+        // as a superuser, for whoever asks, as its refresh does.)
+        let of_a_role = match privileges::owner_of(rows, &view.name) {
+            Some(owner) if view.kind == ViewKind::Rollup => role_on_record(database, owner, tx).await == Some(false),
+            _ => false,
+        };
+        if view.kind == ViewKind::Rollup && !of_a_role {
+            let refusal = owners_bodies_refusal(database, rows, tx, &view.definition, walk).await;
+            if refusal.is_some() {
+                return walk.settle(key, refusal);
+            }
+        }
         let lenders: Vec<String> = owner.map(str::to_string).into_iter().collect();
         let definition = match crate::core::rql::functions::marked_for_owner_of(database, view.definition.clone(), rows, &view.name, tx).await {
             Ok(definition) => definition,
@@ -3699,6 +3731,94 @@ fn body_refusal<'a>(
             return refusal;
         }
         called_refusal(database, rows, tx, &text, reader, lenders, walk).await
+    })
+}
+
+/// The refusal of what the functions `query` calls read, for a background job
+/// that runs it as a superuser ([`owners_bodies_refusal`]).
+pub(super) async fn bodies_of_owners_refusal(database: &Arc<Database>, tx: Option<TxId>, query: &str) -> Option<Refusal> {
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let answered = Answered::default();
+    owners_bodies_refusal(database, &rows, tx, query, Walk::new(&answered)).await
+}
+
+/// The refusal of what the functions `query` calls read where it runs as a
+/// superuser that did not ask for it now: each body by the rights of its
+/// function's owner, who may have replaced it since, and by the policies that
+/// hold that role. A superuser's may read anything, and so may one with no
+/// owner on record; what those call, and what the views in them do, is asked
+/// in turn. (A domain's functions are called where it is used.)
+fn owners_bodies_refusal<'a>(
+    database: &'a Arc<Database>,
+    rows: &'a [AclRow],
+    tx: Option<TxId>,
+    query: &'a str,
+    walk: Walk<'a>,
+) -> Refused<'a> {
+    use crate::core::rql::functions;
+    use crate::core::rql::views::{self, ViewKind};
+    Box::pin(async move {
+        let mut seen = std::collections::HashSet::new();
+        let mut texts = vec![query.to_string()];
+        while let Some(text) = texts.pop() {
+            let plain = crate::core::rql::lexer_s1::strip_sql_comments(&text);
+            let with_domains = crate::core::rql::domains::rewrite(database, &plain, tx).await.ok().flatten();
+            let text = with_domains.unwrap_or(plain);
+            if views::may_name_a_view(database, &text).await {
+                for r in crate::core::rql::lock_set::relation_references(&text) {
+                    let view = match views::lookup(database, &r.name, tx).await {
+                        Ok(Some(view)) => view,
+                        Ok(None) => continue,
+                        Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+                    };
+                    if !seen.insert(format!("view {}", view.name)) {
+                        continue;
+                    }
+                    let refusal = view_owner_refusal(database, rows, tx, &view, None, "SELECT", true, walk).await;
+                    if refusal.is_some() {
+                        return refusal;
+                    }
+                    // (Its functions are called by who reads it.)
+                    if view.kind == ViewKind::View {
+                        texts.push(view.definition);
+                    }
+                }
+            }
+            if !functions::may_call_a_routine(database, &text).await {
+                continue;
+            }
+            for (name, args) in functions::called_with(database, &text) {
+                let routines = match functions::load(database, Some(&name), tx).await {
+                    Ok(routines) => routines,
+                    Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+                };
+                let Some(routine) = functions::called_one(&routines, args) else { continue };
+                let key = crate::core::rql::routine_rights::key_for(rows, routine);
+                if !seen.insert(format!("{key}/{args}")) {
+                    continue;
+                }
+                let Some(body) = functions::query_put_in(routine) else { continue };
+                let owner = match privileges::owner_of(rows, &key) {
+                    Some(owner) if role_on_record(database, owner, tx).await == Some(false) => owner,
+                    _ => {
+                        texts.push(body);
+                        continue;
+                    }
+                };
+                let refusal = body_refusal(database, rows, tx, &name, &body, Some(owner), None, walk).await;
+                if refusal.is_some() {
+                    return refusal;
+                }
+                let message = format!("permission denied for function {name}: row-level security holds its owner on what it reads");
+                if let Some((_, message)) = Box::pin(super::policy_paths::held_refusal_of(database, owner, tx, &[body], &message)).await {
+                    return Some(("42501", message));
+                }
+            }
+        }
+        None
     })
 }
 
@@ -4110,9 +4230,11 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
 
 /// What was granted on the sequence of a SERIAL column of a table called
 /// `name` that is gone is not granted on the new one's: a column's sequence
-/// went with its table, and its rows stayed.
+/// went with its table, and its rows stayed. Of one that another's table reads
+/// too, what [`forget_one_sided`] says.
 async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[AclRow], tx: Option<TxId>) -> Result<(), String> {
-    use crate::core::rql::{sequence::serial_column_of, sequence_catalog};
+    use crate::core::rql::sequence::{sequence_name, serial_column_of};
+    use crate::core::rql::sequence_catalog;
     let small = name.to_ascii_lowercase();
     let mut named: Vec<String> = rows
         .iter()
@@ -4128,8 +4250,11 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     // Its columns' own, by their names, and no other table's too (one whose
     // column was renamed since has it still).
     let mut columns = sequence_catalog::implicit_sequences(database);
-    columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     let own = |t: &str| t.eq_ignore_ascii_case(name);
+    let numbered: Vec<String> =
+        columns.iter().filter(|(s, t, c)| own(t) && sequence_name(t, c) == *s && named.contains(s)).map(|(s, _, _)| s.clone()).collect();
+    Box::pin(forget_one_sided(database, name, numbered, rows, tx)).await?;
+    columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     named.retain(|n| columns.iter().any(|(s, _, _)| s == n) && columns.iter().all(|(s, t, _)| s != n || own(t)));
     let kept = sequence_catalog::load(database, Some(&named), tx).await?;
     for sequence in named.iter().filter(|s| !kept.iter().any(|d| d.name == **s)) {
@@ -4138,30 +4263,90 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     Ok(())
 }
 
+/// A statement gave table `name` the columns' sequences `sequences`: of each
+/// that a table of another owner reads too, the owner and the grants from
+/// before go. They were given for that one's rows alone, and the right to both
+/// is asked for from here on (`sequence_rights::tables_of`). What a superuser
+/// granted stays, and a sequence that is in the catalogue what it is.
+async fn forget_one_sided(
+    database: &Arc<Database>,
+    name: &str,
+    mut sequences: Vec<String>,
+    rows: &[AclRow],
+    tx: Option<TxId>,
+) -> Result<(), String> {
+    use crate::auth::quote;
+    use crate::core::rql::{sequence_catalog, sequence_rights};
+    sequences.retain(|s| rows.iter().any(|r| r.relation == *s));
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let columns = sequence_catalog::implicit_sequences(database);
+    let owner = privileges::owner_of(rows, name);
+    let anothers = |t: &String| !t.eq_ignore_ascii_case(name) && privileges::owner_of(rows, t) != owner;
+    sequences.retain(|s| sequence_rights::tables_of(&columns, s).iter().any(anothers));
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let kept = sequence_catalog::load(database, Some(&sequences), tx).await?;
+    sequences.retain(|s| !kept.iter().any(|d| d.name == *s));
+    for row in rows.iter().filter(|r| sequences.contains(&r.relation)) {
+        let stays = match row.privilege.as_str() {
+            "OWNER" => false,
+            privileges::LEFT | privileges::ASKED => true,
+            _ => crate::auth::lookup_role_in(database, &row.grantor, tx).await.is_none_or(|role| role.is_superuser),
+        };
+        if !stays {
+            let gone = format!(
+                "relation = {} AND grantee = {} AND privilege = {}",
+                quote(&row.relation),
+                quote(&row.grantee),
+                quote(&row.privilege)
+            );
+            privileges::delete_where(database, &gone, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The sequences read before `stmt`, an `ALTER TABLE` that may give its table
-/// one of another name: by a new name of the table, or an identity
-/// ([`settle_sequences`]).
-pub(super) fn sequences_before(database: &Database, stmt: &str) -> Option<std::collections::HashSet<String>> {
+/// one of another name, each with the table that reads it: by a new name of
+/// the table, an identity or a SERIAL column ([`settle_sequences`]).
+pub(super) fn sequences_before(database: &Database, stmt: &str) -> Option<std::collections::HashSet<(String, String)>> {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     let may = database.has_table(privileges::ACL_TABLE)
-        && [&b"RENAME"[..], b"IDENTITY"].iter().any(|word| contains_ignore_ascii_case(stmt, word));
-    may.then(|| crate::core::rql::sequence_catalog::implicit_sequences(database).into_iter().map(|(s, _, _)| s).collect())
+        && [&b"RENAME"[..], b"IDENTITY", b"SERIAL"].iter().any(|word| contains_ignore_ascii_case(stmt, word));
+    may.then(|| crate::core::rql::sequence_catalog::implicit_sequences(database).into_iter().map(|(s, t, _)| (s, t)).collect())
 }
 
 /// After an `ALTER TABLE` of `was`, called `name` now: what was granted on a
 /// sequence that is gone is not granted on one the table has now and none
-/// read before; one that followed its table to a new name keeps its own.
+/// read before; one that followed its table to a new name keeps its own. One
+/// that another's table read before is as [`forget_one_sided`] says.
 pub(super) async fn settle_sequences(
     database: &Arc<Database>,
-    before: &std::collections::HashSet<String>,
+    before: &std::collections::HashSet<(String, String)>,
     was: &str,
     name: &str,
     tx: Option<TxId>,
 ) -> Result<(), String> {
     use crate::core::rql::{sequence, sequence_catalog};
-    let mut made: Vec<(String, Option<String>)> = sequence_catalog::implicit_sequences(database)
+    let mut read = sequence_catalog::implicit_sequences(database);
+    read.retain(|(_, t, _)| t == name);
+    let read_before = |s: &str| before.iter().any(|(b, _)| b == s);
+    let its_before = |s: &str| before.iter().any(|(b, t)| b == s && (t == was || t == name));
+    let joined: Vec<String> = read
+        .iter()
+        .filter(|(s, t, c)| sequence::sequence_name(t, c) == *s && read_before(s) && !its_before(s))
+        .map(|(s, _, _)| s.clone())
+        .collect();
+    if !joined.is_empty() {
+        let rows = privileges::load_shared(database, tx).await?;
+        Box::pin(forget_one_sided(database, name, joined, &rows, tx)).await?;
+    }
+    let mut made: Vec<(String, Option<String>)> = read
         .into_iter()
-        .filter(|(s, t, _)| t == name && !before.contains(s))
+        .filter(|(s, _, _)| !read_before(s))
         .map(|(s, _, _)| {
             let column = sequence::serial_column_of(name, &s).filter(|_| was != name);
             let from = column.map(|column| sequence::sequence_name(was, column));
