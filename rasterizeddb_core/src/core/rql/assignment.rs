@@ -363,7 +363,27 @@ pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str
 pub(crate) fn declared_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
     let value = crate::core::sql_scan::without_outer_parentheses(value).trim();
     let implicit = IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false);
-    known_type(database, sources, value).or_else(|| if implicit { None } else { number_type(value) })
+    known_type(database, sources, value).or_else(|| if implicit { None } else { number_type(value).or_else(|| clock_type(value)) })
+}
+
+/// The type of `value`, one of SQL's words for the time that take no
+/// parentheses but a precision's.
+fn clock_type(value: &str) -> Option<i64> {
+    let (word, precision) = match value.split_once('(') {
+        Some((word, rest)) => (word.trim_end(), Some(rest.trim_end().strip_suffix(')')?.trim())),
+        None => (value, None),
+    };
+    if precision.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    Some(match word.to_ascii_uppercase().as_str() {
+        "CURRENT_DATE" if precision.is_none() => 1082,
+        "CURRENT_TIME" => 1266,
+        "CURRENT_TIMESTAMP" => 1184,
+        "LOCALTIME" => 1083,
+        "LOCALTIMESTAMP" => 1114,
+        _ => return None,
+    })
 }
 
 /// The type of `value`, a number as PostgreSQL reads one written: the
@@ -616,6 +636,11 @@ fn is_one_term(text: &str) -> bool {
     if is_string(text) || is_column_name(text) || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
         return true;
     }
+    // `ARRAY['1']`
+    if text.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ARRAY")) && text[5..].trim_start().starts_with('[') {
+        let open = text.len() - text[5..].trim_start().len();
+        return crate::core::sql_scan::matching_close(text, open) == Some(text.len() - 1);
+    }
     let Some(open) = text.find('(') else { return false };
     let name = text[..open].trim();
     (name.is_empty() || (is_column_name(name) && !name.eq_ignore_ascii_case("not")))
@@ -731,13 +756,13 @@ mod tests {
 
     #[test]
     fn the_type_a_spelling_fixes() {
-        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("replace(s, 'a', 'b')", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184), ("f(x)::int", 23), ("(a - b)::int", 23), ("s::text::int", 23), ("'5'::int", 23), ("t.\"S\"::date", 1082)] {
+        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("replace(s, 'a', 'b')", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184), ("f(x)::int", 23), ("(a - b)::int", 23), ("s::text::int", 23), ("'5'::int", 23), ("t.\"S\"::date", 1082), ("ARRAY['1']::text[]", 1009)] {
             assert_eq!(spelled_type(v), Some(oid), "{v}");
         }
         // A cast of the last operand is not the whole value's.
         for v in [
             "a - b::date", "s = 'x'::text", "d + 1::int", "j -> 'k'::text", "x = 1 and id = 1::int", "'1 day'::interval * 2::int",
-            "not (a)::text", "not a::text", "-b::text", "f(a) - (b)::date", "a::date - b::date", "lower(r)", "substr(b, 1, 2)",
+            "ARRAY[1] || ARRAY[2]::bigint[]", "not (a)::text", "not a::text", "-b::text", "f(a) - (b)::date", "a::date - b::date", "lower(r)", "substr(b, 1, 2)",
         ] {
             assert_eq!(spelled_type(v), None, "{v}");
         }
@@ -771,6 +796,8 @@ mod tests {
         }
         assert_eq!(["1", "-1", "3000000000", "1.5", "1e3"].map(number_type), [Some(23), Some(23), Some(20), Some(1700), Some(1700)]);
         assert_eq!(["a1", "'1'", "", "1 + 1", "infinity"].map(number_type), [None; 5]);
+        assert_eq!(["current_date", "LOCALTIME", "current_timestamp (3)"].map(clock_type), [Some(1082), Some(1083), Some(1184)]);
+        assert_eq!(["current_date - 1", "current_user", "current_time()"].map(clock_type), [None; 3]);
         assert_eq!(settled(&[Typed::Literal, Typed::Known(23)]), Typed::Known(23));
         assert_eq!(settled(&[Typed::Known(20), Typed::Known(23)]), Typed::Known(20));
         assert_eq!(settled(&[Typed::Known(25), Typed::Known(23)]), Typed::Uncertain);

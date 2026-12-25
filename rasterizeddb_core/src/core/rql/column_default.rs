@@ -703,6 +703,10 @@ fn evaluate_in(
     }
 
     if upper == "TRUE" || upper == "FALSE" {
+        // Of a text column its text; MySQL's and SQL Server's is a number.
+        if matches!(db_type, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)) && !crate::core::statement_clock::front_end() {
+            return Ok(format!("'{}'", upper.to_ascii_lowercase()));
+        }
         return Ok(if upper == "TRUE" { "1" } else { "0" }.to_string());
     }
 
@@ -1175,6 +1179,7 @@ mod tests {
         assert_eq!(evaluate("-3.5", &DbType::F64, NO_DB).unwrap(), "-3.5");
         assert_eq!(evaluate("'EUR'", &DbType::STRING, NO_DB).unwrap(), "'EUR'");
         assert_eq!(evaluate("TRUE", &DbType::BOOL, NO_DB).unwrap(), "1");
+        assert_eq!(evaluate("TRUE", &DbType::STRING, NO_DB).unwrap(), "'true'");
         assert_eq!(evaluate("false", &DbType::BOOL, NO_DB).unwrap(), "0");
         assert_eq!(evaluate("NULL", &DbType::STRING, NO_DB).unwrap(), "NULL");
     }
