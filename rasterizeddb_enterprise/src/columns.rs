@@ -244,6 +244,7 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut i = 0usize;
+    let mut comments = rasterizeddb_core::core::sql_scan::CommentEnds::default();
     while i < b.len() {
         let c = b[i].1;
         if c.is_whitespace() {
@@ -257,11 +258,11 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '/' && at(i + 1) == Some('*') {
-            i += 2;
-            while i < b.len() && !(b[i].1 == '*' && at(i + 1) == Some('/')) {
+            // To where the engine ends it.
+            let end = comments.end(sql.as_bytes(), pos(i));
+            while i < b.len() && b[i].0 < end {
                 i += 1;
             }
-            i += 2;
             continue;
         }
         let start = i;
@@ -1213,6 +1214,27 @@ mod tests {
             "GRANT SELECT ON patients TO app",
         ] {
             check(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+    }
+
+    /// A comment ends where the engine ends it: what is behind one is judged,
+    /// and what is in one is not.
+    #[test]
+    fn comments_are_read_as_the_engine_reads_them() {
+        for ok in [
+            "/* a /* b */ don't */ SELECT id FROM patients",
+            "SELECT id /* a /* b */ , upper(ssn) */ FROM patients",
+            "/* it's */ SELECT ssn FROM patients /* open",
+        ] {
+            check(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in [
+            "/* /* */ ' */ COPY patients FROM STDIN --'",
+            "/* /* */ ' */ SELECT upper(ssn) FROM patients --'",
+            "/* /* */ SELECT upper(ssn) FROM patients",
+            "/* \u{e9} /* */ \u{e9} */ SELECT upper(ssn) FROM patients",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
         }
     }
 

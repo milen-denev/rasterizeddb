@@ -4127,6 +4127,11 @@ struct SessionTransaction {
     /// and dropped with it when it does not.
     #[cfg(feature = "broker")]
     after_commit: Vec<String>,
+    /// The roles this block renamed (to the second name) or dropped, each
+    /// with the transaction or savepoint that did: what they prepared
+    /// follows once the block has committed (`auth::prepared_role_changed`).
+    #[cfg(feature = "sharding_2pc")]
+    role_changes: Vec<(TxId, String, Option<String>)>,
     /// Tables whose row files give their room back once the block has
     /// committed: an export moved or drained the rows that waited in them.
     #[cfg(feature = "columnar")]
@@ -12392,8 +12397,7 @@ where
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
         for name in names {
-            let filter = format!("relation = {}", crate::auth::quote(name));
-            if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
+            if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(true);
             }
@@ -12454,11 +12458,22 @@ where
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
     // A relation this statement creates is owned by its creator.
-    let creating = if state.view_internal {
+    let mut creating = if state.view_internal {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, stmt, name)).await {
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
+            Err(e) => {
+                state.names_resolved = false;
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+        }
+    }
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => None,
@@ -12487,11 +12502,12 @@ where
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
-    if let Some(name) = creating
-        && ran.is_ok()
-        && !state.statement_failed
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() && !state.statement_failed {
+            privilege_statements::record_owner(database, state, &name).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     if ran.is_ok()
         && !state.statement_failed
@@ -14434,12 +14450,24 @@ where
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
                 let tx = state.current_tx();
+                #[cfg(feature = "sharding_2pc")]
+                let changed = match &statement {
+                    crate::auth::RoleStatement::Rename { name, to } => Some((name.clone(), Some(to.clone()))),
+                    crate::auth::RoleStatement::Drop { name, .. } => Some((name.clone(), None)),
+                    _ => None,
+                };
                 let session_user = state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone();
                 let kept = crate::auth::keep_session_user_on_first_role(database, &statement, &session_user, state.auth.method, tx).await;
                 let done = match kept {
                     Ok(()) => crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx).await,
                     Err(e) => Err(e),
                 };
+                #[cfg(feature = "sharding_2pc")]
+                if done.is_ok()
+                    && let (Some((from, to)), Some(id), Some(t)) = (changed, tx, state.transaction.as_mut())
+                {
+                    t.role_changes.push((id, from, to));
+                }
                 match done
                 {
                     Ok(()) => send_command_complete(stream, tag).await?,
@@ -16191,7 +16219,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `reserved_name`: a table created under, or renamed to, the statement
     // temporaries' prefix (`cte::reserved_name_refusal`). Early: the message
     // quotes the name, and the name is the client's.
-    if has("is reserved for the temporary tables a statement materialises") {
+    if has("is reserved for the temporary tables a statement materialises")
+        // (`privilege_statements::key_name_refusal`.)
+        || has("is reserved for the privilege catalogue")
+    {
         return "42939";
     }
     // Collations (`core::rql::collation`), in PostgreSQL's words and codes.
@@ -16807,6 +16838,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut comments = crate::core::sql_scan::CommentEnds::default();
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -16833,13 +16865,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = comments.end(bytes, i),
             b';' => {
                 out.push(query[start..i].to_string());
                 i += 1;
@@ -16944,6 +16970,8 @@ fn open_block(
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
         after_commit: Vec::new(),
+        #[cfg(feature = "sharding_2pc")]
+        role_changes: Vec::new(),
         #[cfg(feature = "columnar")]
         compact_after: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
@@ -17049,6 +17077,11 @@ async fn commit_block(
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
     let after_commit = std::mem::take(&mut t.after_commit);
+    // (Without those a savepoint took back, which only now can be told.)
+    #[cfg(feature = "sharding_2pc")]
+    let mut role_changes = std::mem::take(&mut t.role_changes);
+    #[cfg(feature = "sharding_2pc")]
+    role_changes.retain(|(id, ..)| database.transactions.outcome(*id) != crate::core::mvcc::TxOutcome::Aborted);
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
     let settings = t.settings.take();
@@ -17074,6 +17107,10 @@ async fn commit_block(
     // 08007 is a block that committed here and whose peers did not
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
+        #[cfg(feature = "sharding_2pc")]
+        for (_, from, to) in &role_changes {
+            crate::auth::prepared_role_changed(database, from, to.as_deref());
+        }
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }

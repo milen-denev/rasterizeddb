@@ -1437,6 +1437,196 @@ async fn a_table_with_two_underscores_is_granted_with_all_tables() {
     ok(&db, &mut s, "SELECT id FROM \"__newer\"").await;
 }
 
+/// A relation is its maker's however it is made, with nothing of one that
+/// had its name, and one whose name begins with two underscores is marked by
+/// the time it is there. A `CREATE` that fails leaves no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_relation_is_its_makers_alone() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE TABLE src (a INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON src TO alice").await;
+    // What an earlier release left of a table that is gone.
+    for (grantee, privilege) in [("bob", "OWNER"), ("bob", "SELECT")] {
+        let left = privileges::AclRow {
+            relation: "again".to_string(),
+            grantee: grantee.to_string(),
+            privilege: privilege.to_string(),
+            grantor: "bob".to_string(),
+            grantable: false,
+        };
+        privileges::put(&db, &left, None).await.unwrap();
+    }
+    ok(&db, &mut s, "DO $$ BEGIN CREATE TABLE __by_do (a INT); END $$").await;
+    act_as(&mut s, Some("alice"));
+    let made = ["again", "__made", "__into", "__view", "__mv2"];
+    for sql in [
+        "CREATE TABLE again (a INT)",
+        "CREATE TABLE __made (a INT)",
+        "SELECT a INTO __into FROM src",
+        "CREATE VIEW __view AS SELECT a FROM src",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM src",
+        "GRANT SELECT ON mv TO bob",
+        "ALTER MATERIALIZED VIEW mv RENAME TO __mv2",
+        "REFRESH MATERIALIZED VIEW __mv2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for name in made {
+        ok(&db, &mut s, &format!("SELECT a FROM {name}")).await;
+    }
+    refused(&db, &mut s, "CREATE TABLE __failed AS SELECT a / 0 AS a FROM nosuch").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE TABLE __undone (a INT)").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    act_as(&mut s, Some("bob"));
+    refused(&db, &mut s, "CREATE TABLE __not_his (a INT)").await;
+    ok(&db, &mut s, "SELECT a FROM __mv2").await;
+    for name in ["again", "__made", "__into", "__view", "__by_do"] {
+        let e = refused(&db, &mut s, &format!("SELECT a FROM {name}")).await;
+        assert!(e.contains("42501"), "{name}: {e}");
+    }
+    let rows = privileges::load(&db, None).await.unwrap();
+    for name in made {
+        assert_eq!(privileges::owner_of(&rows, name), Some("alice"), "{name}");
+    }
+    assert_eq!(rows.iter().filter(|r| r.relation == "again").count(), 1);
+    for name in ["__failed", "__undone", "__not_his", "mv"] {
+        assert!(rows.iter().all(|r| r.relation != name), "{name}");
+    }
+}
+
+/// What the catalogue keeps under a key of its own (the schema, the
+/// database, the roles' attributes) is no relation's: a statement on a
+/// relation called so leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_called_as_a_key_leaves_the_keys_rows() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    for sql in [
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        "GRANT CREATE ON SCHEMA public TO alice",
+        "CREATE ROLE maker CREATEDB CREATEROLE",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (relation, privilege) in [(privileges::DATABASE_KEY, "NOCONNECT"), (crate::auth::ROLE_ATTR_RELATION, "kept")] {
+        let row = privileges::AclRow {
+            relation: relation.to_string(),
+            grantee: "public".to_string(),
+            privilege: privilege.to_string(),
+            grantor: "rasterized".to_string(),
+            grantable: false,
+        };
+        privileges::put(&db, &row, None).await.unwrap();
+    }
+    async fn kept(db: &Arc<Database>) -> Vec<String> {
+        let rows = privileges::load(db, None).await.unwrap();
+        let mut keys: Vec<String> = rows.iter().filter(|r| r.relation.starts_with('@')).map(|r| format!("{r:?}")).collect();
+        keys.sort();
+        keys
+    }
+    let before = kept(&db).await;
+    assert!(before.len() >= 4, "{before:?}");
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (a INT)").await;
+    ok(&db, &mut s, "CREATE VIEW v AS SELECT a FROM t").await;
+    for sql in [
+        "CREATE TABLE \"@database\" (a INT)",
+        "CREATE TABLE \"@attr\" (a INT)",
+        "CREATE TABLE IF NOT EXISTS \"@schema:public\" (a INT)",
+        "CREATE VIEW \"@attr\" AS SELECT a FROM t",
+        "CREATE SEQUENCE \"@role:maker\"",
+        "SELECT a INTO \"@attr\" FROM t",
+        "ALTER VIEW v RENAME TO \"@database\"",
+        "ALTER TABLE t RENAME TO \"@attr\"",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42939"), "{sql}: {e}");
+        assert_eq!(kept(&db).await, before, "{sql}");
+    }
+    let e = refused(&db, &mut s, "DO $$ BEGIN CREATE TABLE \"@attr\" (a INT); END $$").await;
+    assert!(e.contains("is reserved"), "{e}");
+    for key in ["@schema:public", "@attr", "@database"] {
+        ok(&db, &mut s, &format!("DROP TABLE IF EXISTS \"{key}\"")).await;
+        refused(&db, &mut s, &format!("DROP TABLE \"{key}\"")).await;
+        assert_eq!(kept(&db).await, before, "{key}");
+    }
+    ok(&db, &mut s, "SELECT a FROM v").await;
+    // A superuser is not refused by the name, and changes no key either.
+    act_as(&mut s, None);
+    for sql in ["CREATE TABLE \"@attr\" (a INT)", "ALTER TABLE \"@attr\" RENAME TO \"@database\"", "DROP TABLE IF EXISTS \"@database\""] {
+        if let Err(e) = send(&db, &mut s, sql).await {
+            assert!(!e.contains("42939"), "{sql}: {e}");
+        }
+        assert_eq!(kept(&db).await, before, "{sql}");
+    }
+}
+
+/// `SELECT … INTO` a name with a space makes a table of its maker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_selected_into_a_name_with_a_space_is_its_makers() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE TABLE pay (amount INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON pay TO alice").await;
+    act_as(&mut s, Some("alice"));
+    for name in ["\"__my pay\"", "\"my pay\""] {
+        ok(&db, &mut s, &format!("SELECT amount INTO {name} FROM pay")).await;
+        ok(&db, &mut s, &format!("SELECT amount FROM {name}")).await;
+    }
+    act_as(&mut s, Some("bob"));
+    for name in ["\"__my pay\"", "\"my pay\""] {
+        for sql in [format!("SELECT amount FROM {name}"), format!("DELETE FROM {name}")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    let rows = privileges::load(&db, None).await.unwrap();
+    for name in ["__my_0x20_pay", "my_0x20_pay"] {
+        assert_eq!(privileges::owner_of(&rows, name), Some("alice"), "{name}");
+    }
+}
+
+/// A `CREATE` that finds the relation made since it was looked for, or that
+/// a failed block does not run, leaves the catalogue as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_makes_nothing_changes_no_rights() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (a INT)").await;
+    ok(&db, &mut s, "CREATE TABLE __t (a INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO bob").await;
+    let before = privileges::load(&db, None).await.unwrap();
+    act_as(&mut s, Some("bob"));
+    // As if each had been missing a moment ago.
+    for name in ["t", "__t"] {
+        let sql = format!("CREATE TABLE IF NOT EXISTS {name} (a INT)");
+        let done = Box::pin(privilege_statements::before_create(&db, &s.state, &sql, name)).await;
+        assert_eq!(done, Ok(None), "{name}");
+        ok(&db, &mut s, &sql).await;
+    }
+    assert_eq!(privileges::load(&db, None).await.unwrap(), before);
+    ok(&db, &mut s, "BEGIN").await;
+    refused(&db, &mut s, "SELECT a FROM nosuch").await;
+    let e = refused(&db, &mut s, "CREATE TABLE __x (a INT)").await;
+    assert!(e.contains("25P02"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(privileges::load(&db, None).await.unwrap(), before);
+}
+
 /// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
 /// start gives it to the database's owner and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

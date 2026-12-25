@@ -837,6 +837,9 @@ impl NativeSession {
     pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
         let stmt = query.trim();
+        // Names as they are kept, as in `needs_session_path`.
+        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+        let stmt = spaced.as_deref().unwrap_or(stmt);
         #[cfg(feature = "columnar")]
         if crate::core::columnar::exec::wants(database, stmt) {
             return true;
@@ -857,7 +860,7 @@ impl NativeSession {
         {
             return true;
         }
-        !self.resolve_admin().await && !self.checked_on_native_path(stmt).await
+        !self.resolve_admin().await && !self.checked_on_native_path(query).await
     }
 
     /// Whether a statement of this connection's role, which does not
@@ -875,9 +878,15 @@ impl NativeSession {
     /// parses make the same two checks and nothing more
     /// (`watch_step`). Off with `RDB_NATIVE_ROLE_FAST_PATH=0`
     /// ([`set_native_role_fast_path`]).
-    pub(crate) async fn checked_on_native_path(&self, stmt: &str) -> bool {
+    ///
+    /// Both checks read the text the native path runs, which is not the
+    /// client's (`rewrite_statement_text`), as pgwire's path makes them after
+    /// that same step. `query` is the request's whole text, cut and rewritten
+    /// here as `run_native_query` does it.
+    pub(crate) async fn checked_on_native_path(&self, query: &str) -> bool {
         use crate::core::rql::lexer_s1::QueryPurpose;
-        if !native_role_fast_path_on() || !begins_with_data_verb(stmt) {
+        let stmt = query;
+        if !native_role_fast_path_on() || !begins_with_data_verb(crate::core::sql_scan::after_leading_comments(stmt)) {
             return false;
         }
         // The functions pgwire's path answers itself, some of them a
@@ -889,6 +898,23 @@ impl NativeSession {
         {
             return false;
         }
+        // A string pgwire's path writes out before it splits a text (`E'…'`,
+        // `$$…$$`), which this one leaves as it is, and a comment, a string
+        // or a parenthesis left open: not two readings to choose between.
+        if !matches!(crate::core::sql_scan::normalize_string_literals(stmt), Ok(std::borrow::Cow::Borrowed(_)))
+            || crate::core::rql::lock_set::unclosed(stmt, false).is_some()
+        {
+            return false;
+        }
+        let mut alone = if stmt.contains(';') { super::split_statements(stmt) } else { Vec::new() };
+        if alone.len() > 1 {
+            return false;
+        }
+        let alone = alone.pop();
+        let Ok(rewritten) = super::rewrite_statement_text(&self.database, alone.as_deref().unwrap_or(stmt)) else {
+            return false;
+        };
+        let stmt = rewritten.as_ref();
         if !matches!(
             crate::core::rql::lexer_s1::recognize_query_purpose(stmt),
             Some(QueryPurpose::QueryRows(_) | QueryPurpose::InsertRow(_) | QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))
@@ -1010,6 +1036,10 @@ impl NativeSession {
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
         let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
+        // A quoted name with a space, as it is kept (`rewrite_statement_text`):
+        // looked for as written, none of what is asked below was found.
+        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+        let stmt = spaced.as_deref().unwrap_or(stmt);
         // Certified replication: a schema change runs in a block of its own
         // (`run_alone`), so a certification it fails is undone.
         if super::certified_ddl(stmt) {
@@ -1100,10 +1130,16 @@ impl NativeSession {
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
         // follow its columns' names (`policies::rename_column`).
-        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
-            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        // So are its owner and grants, and its columns' (`rql::privileges`).
+        if (upper_head.starts_with("ALTER") || upper_head.starts_with("DROP"))
+            && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
+                || database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
-            return true;
+            let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+            let mut words = plain.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+            if words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("TABLE")) {
+                return true;
+            }
         }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
@@ -1157,8 +1193,9 @@ impl NativeSession {
         // (`privilege_statements::check` fails closed), which the native
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
-        if (!self.resolve_admin().await && !self.checked_on_native_path(stmt).await)
-            || (upper_head.starts_with("CREATE") && database.has_table(crate::core::rql::privileges::ACL_TABLE))
+        if (!self.resolve_admin().await && !self.checked_on_native_path(query).await)
+            || ((upper_head.starts_with("CREATE") || super::privilege_statements::select_into(stmt).is_some())
+                && database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
             return true;
         }
@@ -2272,6 +2309,52 @@ mod tests {
             "CREATE -- a note\n LEDGER TABLE l (id INT PRIMARY KEY)",
         ] {
             assert!(native.needs_session_path(sql).await, "{sql}");
+        }
+    }
+
+    /// A table's owner and grants follow what a superuser does to it over
+    /// the native protocol, in a database with grants and no policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grants_follow_a_table_over_the_native_protocol() {
+        use crate::core::rql::privileges;
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        let run = async |sql: &str| {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+            let answer = Box::pin(native.run_alone(sql)).await;
+            assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+        };
+        for sql in ["CREATE ROLE alice LOGIN PASSWORD 'pw'", "CREATE TABLE t (id INT, a INT, b INT)", "CREATE TABLE u (id INT)"] {
+            assert_ne!(Box::pin(native.run_alone(sql)).await.first(), Some(&3), "{sql}");
+        }
+        for sql in [
+            "GRANT SELECT (a, b) ON t TO alice",
+            "GRANT SELECT ON u TO alice",
+            "ALTER TABLE t DROP COLUMN b",
+            "ALTER TABLE t RENAME COLUMN a TO c",
+            "ALTER TABLE t RENAME TO w",
+            "DROP TABLE u",
+            "SELECT 1 AS a INTO made",
+        ] {
+            run(sql).await;
+        }
+        assert!(!db.has_table(crate::core::rql::policies::POLICY_TABLE));
+        let rows = privileges::load(&db, None).await.unwrap();
+        let of = |relation: &str| {
+            let mut found: Vec<String> =
+                rows.iter().filter(|r| r.relation == relation).map(|r| format!("{} {}", r.grantee, r.privilege)).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(of("w"), ["alice SELECT:c", "rasterized OWNER"]);
+        assert_eq!(of("made"), ["rasterized OWNER"]);
+        assert!(of("t").is_empty() && of("u").is_empty());
+        for (sql, session) in [
+            ("ALTER  TABLE w ADD COLUMN d INT", true),
+            ("DROP /* a note */ TABLE w", true),
+            ("SELECT id FROM w", false),
+        ] {
+            assert_eq!(native.needs_session_path(sql).await, session, "{sql}");
         }
     }
 

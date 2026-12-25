@@ -1087,7 +1087,7 @@ pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &Session
     if state.principal.may_administer() || state.view_internal {
         return None;
     }
-    if let Some(refusal) = unread_ddl(stmt) {
+    if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
         return Some(refusal);
     }
     if !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
@@ -1111,6 +1111,43 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
         return Some(("42501", format!("permission denied to create temporary tables in database \"{}\"", database.name)));
     }
     None
+}
+
+/// The refusal of a statement that gives a relation a name the ACL keeps
+/// something else under ([`privileges::is_key`]).
+fn key_name_refusal(stmt: &str) -> Option<(&'static str, String)> {
+    // (Written with quotes, or it is no name.)
+    if !stmt.contains("\"@") || creates_temp_object(stmt) {
+        return None;
+    }
+    let name = new_relation_name(stmt).filter(|name| privileges::is_key(name))?;
+    Some(("42939", format!("relation name \"{name}\" is reserved for the privilege catalogue")))
+}
+
+/// The name a `CREATE` of a table, a view or a sequence gives it, or an
+/// `ALTER … RENAME TO` of one, without its schema.
+fn new_relation_name(stmt: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let words = ddl_words(stmt);
+    let object = words.iter().position(|w| matches!(w.as_str(), "TABLE" | "VIEW" | "SEQUENCE" | "VAULT"))?;
+    let (toks, _) = tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let mut at = object + 1;
+    match words[0].as_str() {
+        "CREATE" if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") => at += 3,
+        "CREATE" => {}
+        "ALTER" => at = (at..toks.len()).find(|&i| kw(i, "RENAME") && kw(i + 1, "TO"))? + 2,
+        _ => return None,
+    }
+    let mut name = None;
+    while let Some(Tok::Word { text, quoted }) = toks.get(at) {
+        name = Some(column_key(text, *quoted));
+        if toks.get(at + 1) != Some(&Tok::Punct('.')) {
+            break;
+        }
+        at += 2;
+    }
+    name
 }
 
 /// Whether `stmt` begins as a `CREATE`, `ALTER` or `DROP` does, whatever
@@ -2994,9 +3031,27 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
     None
 }
 
+/// `SELECT … INTO t …` as the `CREATE TABLE t AS SELECT …` it is run as
+/// (`sql_scan::statement_shorthands`); `None` for any other statement.
+pub(super) fn select_into(stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    let stmt = after_leading_comments(stmt);
+    if !starts_with_keyword(stmt, "SELECT") || !contains_ignore_ascii_case(stmt, b"into") {
+        return None;
+    }
+    let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    // Names as they are kept, first, as `rewrite_statement_text` has them: the
+    // shorthand takes the table's as one word.
+    let spaced = crate::core::sql_scan::spaced_identifiers(&plain);
+    let text = crate::core::sql_scan::statement_shorthands(spaced.as_deref().unwrap_or(&plain));
+    starts_with_keyword(&text, "CREATE").then(|| text.into_owned())
+}
+
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    let into = select_into(stmt);
+    let stmt = into.as_deref().unwrap_or(stmt);
     // Read past a leading note: behind one, the CREATE went unseen and its
     // creator was not recorded as the owner.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
@@ -3033,6 +3088,105 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
         return None;
     };
     (!relation_exists(database, &name, tx).await).then_some(name)
+}
+
+/// Before `stmt` makes `name`, which [`about_to_create`] found missing: what a
+/// relation gone by now left under the name goes, or its owner and grants
+/// would be the new one's; and a name that takes the marker
+/// (`privileges::mark_asked`) has it before there is a relation to ask about.
+/// Whether the marker was written: [`not_made`] takes it back. `None` when the
+/// statement makes nothing whose owner is to be written. An error is the
+/// statement's.
+pub(super) async fn before_create(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    name: &str,
+) -> Result<Option<bool>, String> {
+    // The rows under a key are not this relation's; and a failed block runs
+    // nothing more.
+    if privileges::is_key(name) || state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(None);
+    }
+    let read_only = state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only);
+    let mark = privileges::takes_mark(name);
+    if read_only || !(mark || database.has_table(privileges::ACL_TABLE)) {
+        return Ok(Some(false));
+    }
+    // One that is refused changes nothing.
+    let into = select_into(stmt);
+    let made = into.as_deref().unwrap_or(stmt);
+    if refused_elsewhere(database, state, stmt, made).await || schema_create_gate(database, state, made).await.is_some() {
+        return Ok(Some(false));
+    }
+    let tx = state.current_tx();
+    let _naming = match tx {
+        None => Some(privileges::naming(database, name).await),
+        Some(_) => None,
+    };
+    // Another session may have made it since: the rows are that one's.
+    if relation_exists(database, name, tx).await {
+        return Ok(None);
+    }
+    let rows = privileges::load_shared(database, tx).await?;
+    // Certified replication: a row may be on this member alone (each derives
+    // the first owners for itself), and its DDL never left one.
+    #[cfg(feature = "sharding_raft")]
+    let certified = crate::core::shard::certified::enabled();
+    #[cfg(not(feature = "sharding_raft"))]
+    let certified = false;
+    // (Each by itself: only what was there when the relation was not.)
+    for left in rows.iter().filter(|r| !certified && r.relation == name && r.privilege != privileges::ASKED) {
+        use crate::auth::quote;
+        let left = format!("relation = {} AND grantee = {} AND privilege = {}", quote(name), quote(&left.grantee), quote(&left.privilege));
+        privileges::delete_where(database, &left, tx).await?;
+    }
+    if !mark || rows.iter().any(|r| r.relation == name && r.privilege == privileges::ASKED) {
+        return Ok(Some(false));
+    }
+    privileges::mark_asked(database, name, &state.principal.name, tx).await?;
+    Ok(Some(true))
+}
+
+/// Whether the statement path refuses `stmt`, a `CREATE` written out as
+/// `made`, before it asks for privileges: by the operator's deny-list, or on
+/// a follower of the shard's Raft group, whose refusal names the leader.
+async fn refused_elsewhere(database: &Arc<Database>, state: &SessionState, stmt: &str, made: &str) -> bool {
+    use crate::core::policy_hooks;
+    if state.role_rights() && !state.system_catalog && !state.system_statement {
+        let ctx = policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        if policy_hooks::check_statement(&ctx, stmt).is_err() {
+            return true;
+        }
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::statement_barrier(crate::core::sql_scan::after_leading_comments(made)).await.is_err() {
+        return true;
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    let _ = made;
+    false
+}
+
+/// After a `CREATE` of `name` that failed: the marker [`before_create`] wrote
+/// goes. (In a block it goes with the block.)
+pub(super) async fn not_made(database: &Arc<Database>, state: &SessionState, name: &str) {
+    if state.transaction.is_some() {
+        return;
+    }
+    let _naming = privileges::naming(database, name).await;
+    if relation_exists(database, name, None).await {
+        return;
+    }
+    let mark = format!("relation = {} AND privilege = {}", crate::auth::quote(name), crate::auth::quote(privileges::ASKED));
+    if let Err(e) = privileges::delete_where(database, &mark, None).await {
+        log::warn!("the marker of \"{name}\", which was not made, stays: {e}");
+    }
 }
 
 /// Whether [`ungranted_by`] has anything to look for.
@@ -3075,9 +3229,13 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
 /// default privileges are granted on it.
 pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState, name: &str) {
     let tx = state.current_tx();
-    if !relation_exists(database, name, tx).await {
+    if privileges::is_key(name) || !relation_exists(database, name, tx).await {
         return;
     }
+    let _naming = match tx {
+        None => Some(privileges::naming(database, name).await),
+        Some(_) => None,
+    };
     let me = state.principal.name.clone();
     let owner = AclRow { relation: name.to_string(), grantee: me.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
     if let Err(e) = privileges::put(database, &owner, tx).await {
@@ -3197,6 +3355,44 @@ mod tests {
             assert!(!found.whole, "{sql}");
         }
         assert_eq!(used(&cases[0].0).reads, ["v", "u"], "a client's own text reads them");
+    }
+
+    #[test]
+    fn a_relation_is_not_named_as_a_key_of_the_catalogue() {
+        for sql in [
+            "CREATE TABLE \"@attr\" (a int)",
+            "CREATE UNLOGGED TABLE IF NOT EXISTS public . \"@database\" (a int)",
+            "CREATE/**/TABLE\"@schema:public\"(a int)",
+            "CREATE OR REPLACE VIEW \"@role:x\" AS SELECT 1",
+            "CREATE MATERIALIZED VIEW \"@function:f\" AS SELECT 1",
+            "CREATE SEQUENCE \"@default:x\"",
+            "ALTER TABLE IF EXISTS ONLY t RENAME TO \"@attr\"",
+            "ALTER MATERIALIZED VIEW v RENAME TO \"@topic:x\"",
+            "ALTER SEQUENCE s RENAME /* a */ TO \"@attr\"",
+        ] {
+            assert_eq!(key_name_refusal(sql).map(|r| r.0), Some("42939"), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE \"@mine\" (\"@attr\" int)",
+            "CREATE TEMP TABLE \"@attr\" (a int)",
+            "ALTER TABLE t RENAME COLUMN a TO \"@attr\"",
+            "ALTER TABLE t ADD COLUMN \"@attr\" int",
+            "ALTER TABLE \"@attr\" RENAME TO t",
+            "DROP TABLE \"@attr\"",
+            "CREATE INDEX \"@attr\" ON t (a)",
+            "SELECT 1 AS \"@attr\"",
+        ] {
+            assert_eq!(key_name_refusal(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_table_of_a_select_into_is_read_with_its_spaces() {
+        let made = |sql: &str| select_into(sql).and_then(|text| new_relation_name(&text));
+        assert_eq!(made("SELECT a INTO \"__my pay\" FROM pay").as_deref(), Some("__my_0x20_pay"));
+        assert_eq!(made("/* a */ SELECT a INTO TABLE public.\"My  Pay\" FROM pay").as_deref(), Some("My_0x20__0x20_Pay"));
+        assert_eq!(made("SELECT a INTO pay2 FROM pay").as_deref(), Some("pay2"));
+        assert_eq!(made("SELECT a AS \"into x\" FROM pay"), None);
     }
 
     #[test]

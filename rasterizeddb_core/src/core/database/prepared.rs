@@ -13,7 +13,8 @@
 //! The role that prepared it ends it, or a superuser, as in PostgreSQL. The
 //! role is kept beside, in `<data>/rdb_prepared_by`, which 1.2.9 neither
 //! writes nor reads: a transaction it prepared is a superuser's to end, and
-//! it ends one of this release for any role.
+//! it ends one of this release for any role. A role renamed or dropped on
+//! this server is there too ([`Database::prepared_role_changed`]).
 //!
 //! **What only memory holds of it** goes into a file of its own beside that
 //! one, `rdb_prepared_kept.<id>` ([`Kept`]), synced before the line that
@@ -307,6 +308,31 @@ impl Database {
         Ok(text.lines().filter_map(line).collect())
     }
 
+    fn save_prepared_by(&self, roles: &BTreeMap<TxId, String>) -> Result<(), String> {
+        let text: String = roles.iter().map(|(tx, by)| format!("{tx} {by}\n")).collect();
+        self.replace_file(BY_FILE, &text)
+    }
+
+    /// Role `from` is called `to` now, or is gone (`None`): the transactions
+    /// it prepared are the renamed role's, or a superuser's alone. A role
+    /// made later under the name did not prepare them.
+    pub(crate) fn prepared_role_changed(&self, from: &str, to: Option<&str>) -> Result<(), String> {
+        if self.location.is_none() {
+            return Ok(());
+        }
+        let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roles = self.prepared_by()?;
+        let from = role_text(from);
+        if !roles.values().any(|by| *by == from) {
+            return Ok(());
+        }
+        match to.map(role_text) {
+            Some(to) => roles.values_mut().filter(|by| **by == from).for_each(|by| by.clone_from(&to)),
+            None => roles.retain(|_, by| *by != from),
+        }
+        self.save_prepared_by(&roles)
+    }
+
     fn save_prepared(&self, all: &BTreeMap<String, TxId>) -> Result<(), String> {
         let mut text = String::new();
         for (gid, tx) in all {
@@ -396,8 +422,7 @@ impl Database {
         let mut roles = self.prepared_by()?;
         roles.retain(|tx, _| all.values().any(|t| t == tx));
         roles.insert(tx, role_text(by));
-        let text: String = roles.iter().map(|(tx, by)| format!("{tx} {by}\n")).collect();
-        self.replace_file(BY_FILE, &text)?;
+        self.save_prepared_by(&roles)?;
         all.insert(gid.to_string(), tx);
         self.save_prepared(&all)
     }

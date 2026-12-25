@@ -376,8 +376,7 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     // it for a client's own `DROP TABLE`): a table made later under one of
     // the names took them over.
     for gone in [name, found.settled.as_str(), found.whole.as_str()] {
-        let filter = format!("relation = {}", crate::auth::quote(gone));
-        tri!(crate::core::rql::privileges::delete_where(database, &filter, Some(tx)).await.map_err(engine));
+        tri!(crate::core::rql::privileges::forget_relation(database, gone, Some(tx)).await.map_err(engine));
         if database.has_table(crate::core::rql::policies::POLICY_TABLE) {
             tri!(crate::core::rql::policies::remove(database, gone, None, Some(tx)).await.map_err(engine));
         }

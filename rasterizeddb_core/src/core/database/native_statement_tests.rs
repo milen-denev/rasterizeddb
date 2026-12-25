@@ -2163,6 +2163,11 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         "GRANT SELECT, UPDATE ON t TO reader",
         "GRANT SELECT (id) ON c TO reader",
         "GRANT SELECT ON docs TO reader",
+        "CREATE TABLE \"my notes\" (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO \"my notes\" VALUES (1, 'n')",
+        "CREATE TABLE \"our notes\" (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO \"our notes\" VALUES (1, 'o')",
+        "GRANT SELECT ON \"our notes\" TO reader",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY own ON docs USING (owner_name = current_user)",
     ] {
@@ -2201,6 +2206,16 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         ("INSERT INTO t VALUES (3, 'x')", false, true),
         ("DELETE FROM t WHERE id = 1", false, true),
         ("SELECT id FROM docs ORDER BY id", false, false),
+        // Read as it is run, not as it is written.
+        ("SELECT id, name FROM \"our notes\"", true, false),
+        ("SELECT id FROM t /* a /* note */ here */ WHERE id = 1;", true, false),
+        ("SELECT name FROM t WHERE name = E'a'", false, false),
+        ("SELECT id FROM \"my notes\"", false, true),
+        ("UPDATE \"my notes\" SET name = 'x'", false, true),
+        ("DELETE FROM \"my notes\"", false, true),
+        ("SELECT id FROM t UNION ALL TABLE u", false, true),
+        ("SELECT id FROM t WHERE id IN (TABLE u)", false, true),
+        ("SELECT id FROM t UNION ALL TABLE t", true, false),
     ] {
         crate::pgwire::set_native_role_fast_path(false);
         let before = ask(sql).await;
@@ -2220,6 +2235,17 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         } else if !refused {
             assert!(!took, "{sql} went to pgwire's path");
         }
+    }
+    // A comment ends where PostgreSQL ends it, on either path; one that is
+    // left open is refused.
+    let answer = ask("SELECT id FROM t WHERE id = 1 /* /* */ UNION ALL SELECT id FROM u --*/").await;
+    assert_eq!(crate::core::row::row::vec_into_rows(&answer[1..]).expect("rows").len(), 1);
+    for sql in [
+        "SELECT id FROM t WHERE id = 1 /* /* */ UNION ALL SELECT id FROM u",
+        "/* /* */ SELECT id FROM t WHERE id = 1 /* a /* b */ UNION ALL SELECT id FROM u --*/",
+    ] {
+        let answer = ask(sql).await;
+        assert_eq!(answer.first(), Some(&3), "{sql}");
     }
     // Row-level security showed the role its own row alone.
     let rows = crate::core::row::row::vec_into_rows(&ask("SELECT id FROM docs ORDER BY id").await[1..]).expect("rows");
