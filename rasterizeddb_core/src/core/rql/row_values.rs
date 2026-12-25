@@ -3,7 +3,7 @@
 //! scalar subquery is, and is run as one:
 //!
 //! ```sql
-//! (SELECT (a, b) = (__row.c0, __row.c1) FROM (SELECT x, y …) AS __row(c0, c1))
+//! (SELECT (a, b) = (__row.__row_1, __row.__row_2) FROM (SELECT x, y …) AS __row(__row_1, __row_2))
 //! ```
 
 use super::whole_rows::{CLAUSES, Kind, Text, after_quantifier, with_edits};
@@ -39,6 +39,11 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         let stands = start.checked_sub(1).is_some_and(|before| {
             t.is_any(before, BEFORE) || t.paren(before) && (before == 0 || t.is_any(before - 1, BEFORE) || t.paren(before - 1))
         });
+        // An aggregate or a window of the row would be the new query's.
+        let own = t.span(open, close + 1);
+        if super::distinct_on::may_call_an_aggregate(own) || super::distinct_on::has_word(own, "OVER") {
+            continue;
+        }
         if row.len() < 2 || !stands || t.is_any(open + 1, &["SELECT", "VALUES", "WITH"]) || t.t[query].up != t.t[open].up {
             continue;
         }
@@ -50,7 +55,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         if star || items.len() != row.len() {
             continue;
         }
-        let names: Vec<String> = (0..row.len()).map(|n| format!("c{n}")).collect();
+        let names: Vec<String> = (1..=row.len()).map(|n| format!("__row_{n}")).collect();
         let read: Vec<String> = names.iter().map(|name| format!("__row.{name}")).collect();
         let compared = format!("(SELECT {} ({}) FROM (", &sql[t.t[start].start..t.t[query - 1].end], read.join(", "));
         edits.push((t.t[start].start, t.t[query].end, compared));
@@ -67,7 +72,7 @@ mod tests {
     fn a_row_is_compared_within_the_subquery() {
         assert_eq!(
             rewrite("SELECT id FROM t WHERE (id, a) <= (SELECT 1, max(a) FROM u) AND b").as_deref(),
-            Some("SELECT id FROM t WHERE (SELECT (id, a) <= (__row.c0, __row.c1) FROM (SELECT 1, max(a) FROM u) AS __row(c0, c1)) AND b")
+            Some("SELECT id FROM t WHERE (SELECT (id, a) <= (__row.__row_1, __row.__row_2) FROM (SELECT 1, max(a) FROM u) AS __row(__row_1, __row_2)) AND b")
         );
         for sql in [
             "UPDATE t SET (a, b) = (SELECT 1, 2)",
@@ -76,6 +81,8 @@ mod tests {
             "SELECT id FROM t WHERE (id, a) = (SELECT * FROM u)",
             "SELECT id FROM t WHERE f(id, a) = (SELECT 1, 2)",
             "SELECT id FROM t WHERE (id, a) IN (SELECT 1, 2)",
+            "SELECT (count(*), 1) = (SELECT 3, 1) FROM t",
+            "SELECT id, (rank() OVER (ORDER BY id), 1) = (SELECT 3, 1) FROM t",
         ] {
             assert_eq!(rewrite(sql), None, "{sql}");
         }
