@@ -511,8 +511,16 @@ fn deferral_of(words: &[String]) -> Result<Option<&'static str>, Failure> {
 }
 
 /// A foreign key with the times of checking that `rest` gives it, as the
-/// statements that put it in the place of what it is.
-fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[String]) -> Result<Vec<String>, Failure> {
+/// statements that put it in the place of what it is. `listed`: whether the
+/// catalogue has a constraint of a name, which the schema has not of a
+/// column's own `UNIQUE` and of a `NOT NULL`.
+fn constraint_changed(
+    head: &str,
+    table: &str,
+    schema: &TableSchema,
+    words: &[String],
+    listed: impl FnOnce(&str) -> bool,
+) -> Result<Vec<String>, Failure> {
     let Some(word) = words.first() else { return Err(near(None)) };
     let name = name_of(word);
     let has = |of: &[&str]| words[1..].windows(of.len()).any(|w| w.iter().zip(of).all(|(a, b)| a.eq_ignore_ascii_case(b)));
@@ -520,7 +528,8 @@ fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[St
     let Some(fk) = schema.foreign_keys.iter().find(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(&name)) else {
         let other = schema.checks.iter().any(|c| !c.is_deleted && c.name.eq_ignore_ascii_case(&name))
             || schema.unique_keys.iter().any(|k| !k.is_deleted && !k.is_index() && k.name.eq_ignore_ascii_case(&name))
-            || crate::core::rql::unique_key::primary_key_of_named(schema, table).is_some_and(|k| k.name.eq_ignore_ascii_case(&name));
+            || crate::core::rql::unique_key::primary_key_of_named(schema, table).is_some_and(|k| k.name.eq_ignore_ascii_case(&name))
+            || listed(&name);
         return Err(match other {
             true if has(&["ENFORCED"]) => ("42809", format!("cannot alter enforceability of constraint \"{}\" of relation \"{}\"", shown.0, shown.1)),
             true => ("42809", format!("constraint \"{}\" of relation \"{}\" is not a foreign key constraint", shown.0, shown.1)),
@@ -625,7 +634,9 @@ async fn of_a_table(database: &Arc<Database>, state: &SessionState, text: &str) 
                 Some(parent) => Some(("42P01", format!("relation \"{}\" is not a parent of relation \"{shown}\"", shown_spaces(&parent)))),
                 None => Some(near(None)),
             },
-            Some("ALTER") if word(action, 1, "CONSTRAINT") => match constraint_changed(&head, &table, schema, &action[2..]) {
+            Some("ALTER") if word(action, 1, "CONSTRAINT") => match constraint_changed(&head, &table, schema, &action[2..], |name| {
+                names_of_constraints(database, &table).iter().any(|c| c.eq_ignore_ascii_case(name))
+            }) {
                 Ok(changed) => {
                     rewritten = true;
                     statements.push(changed);
