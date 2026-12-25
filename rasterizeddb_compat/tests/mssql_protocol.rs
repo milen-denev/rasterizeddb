@@ -4694,3 +4694,46 @@ async fn tiberius_batches_end_with_their_client() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
+
+/// UPDATE and DELETE over a join write the joined rows alone, however the
+/// FROM is written; one that cannot be written so is refused and writes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Pj (Id int PRIMARY KEY, V int); INSERT INTO Pj VALUES (1, 1), (2, 2), (3, 3), (4, 4); \
+         CREATE TABLE Pn (I int PRIMARY KEY); INSERT INTO Pn VALUES (2)",
+    )
+    .await
+    .unwrap();
+    for (sql, values) in [
+        ("UPDATE Pj SET V = 20 FROM (Pj INNER JOIN Pn ON Pj.Id = Pn.I)", [1, 20, 3, 4]),
+        ("UPDATE Pj SET V = 30 FROM Pn JOIN Pj ON Pj.Id = Pn.I", [1, 30, 3, 4]),
+        ("UPDATE a SET V = 40 FROM Pn CROSS JOIN dbo.Pj a WHERE a.Id = Pn.I", [1, 40, 3, 4]),
+        ("UPDATE Pj SET V = 50 FROM Pj JOIN (SELECT I FROM Pn) x ON Pj.Id = x.I", [1, 50, 3, 4]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), values, "{sql}");
+    }
+    for sql in [
+        "UPDATE a SET V = 0 FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I",
+        "WITH n AS (SELECT 2 AS i) UPDATE Pj SET V = 0 FROM Pj JOIN n ON Pj.Id = n.i",
+        "DELETE FROM Pj JOIN Pn ON Pj.Id = Pn.I",
+        "DELETE FROM Pj, Pn WHERE Pj.Id = Pn.I",
+        "DELETE TOP (1) Pj FROM Pj JOIN Pn ON Pj.Id = Pn.I",
+    ] {
+        assert!(batch(&mut c, sql).await.is_err(), "{sql}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), [1, 50, 3, 4], "{sql}");
+    }
+    for (sql, ids) in [
+        ("DELETE a FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I WHERE Pn.I IS NULL AND a.Id = 3", vec![1, 2, 4]),
+        ("DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I)", vec![1, 4]),
+        ("DELETE dbo.Pj FROM Pn JOIN dbo.Pj ON Pj.Id = Pn.I + 2", vec![1]),
+        ("DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = a.Id) x", vec![1]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), ids, "{sql}");
+    }
+}
