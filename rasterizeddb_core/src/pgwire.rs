@@ -12393,6 +12393,16 @@ where
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, stmt, name)).await {
+            Ok(written) => marked = written,
+            Err(e) => {
+                state.names_resolved = false;
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+        }
+    }
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => None,
@@ -12421,11 +12431,12 @@ where
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
-    if let Some(name) = creating
-        && ran.is_ok()
-        && !state.statement_failed
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() && !state.statement_failed {
+            privilege_statements::record_owner(database, state, &name).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     if ran.is_ok()
         && !state.statement_failed

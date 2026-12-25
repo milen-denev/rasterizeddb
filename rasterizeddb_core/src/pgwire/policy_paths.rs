@@ -165,18 +165,31 @@ pub(super) async fn run_client_statement(
     state: &mut SessionState,
     sql: &str,
 ) -> io::Result<Result<String, String>> {
-    let mut creating = None;
-    if held_role(state) {
-        if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {
-            return Ok(Err(message));
+    if held_role(state)
+        && let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await
+    {
+        return Ok(Err(message));
+    }
+    // (A superuser's too: a table without an owner is closed to every role it
+    // is granted to, or open to all, by its name.)
+    let creating = match state.role_rights() {
+        true => Box::pin(privilege_statements::about_to_create(database, state, sql)).await,
+        false => None,
+    };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, sql, name)).await {
+            Ok(written) => marked = written,
+            Err(e) => return Ok(Err(e)),
         }
-        creating = privilege_statements::about_to_create(database, state, sql).await;
     }
     let ran = view_statements::run_as_caller(database, state, sql).await?;
-    if let Some(name) = creating
-        && ran.is_ok()
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() {
+            Box::pin(privilege_statements::record_owner(database, state, &name)).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     Ok(ran)
 }

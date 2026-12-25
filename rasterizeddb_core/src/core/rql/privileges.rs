@@ -1439,12 +1439,18 @@ pub fn open_to_all(rows: &[AclRow], name: &str) -> bool {
 }
 
 /// Writes the [`ASKED`] marker of `relation`, which `by` made; nothing for a
-/// name that needs none.
+/// name that needs none, or has it.
 pub async fn mark_asked(database: &Arc<Database>, relation: &str, by: &str, tx: Option<TxId>) -> Result<(), String> {
-    if !relation.starts_with("__") || relation.starts_with("__rdb_") {
+    if !takes_mark(relation) || load_shared(database, tx).await?.iter().any(|r| r.privilege == ASKED && r.relation == relation) {
         return Ok(());
     }
     put(database, &asked_row(relation, by), tx).await
+}
+
+/// Whether a relation called `name` is asked about only with the [`ASKED`]
+/// marker.
+pub(crate) fn takes_mark(name: &str) -> bool {
+    name.starts_with("__") && !name.starts_with("__rdb_")
 }
 
 fn asked_row(relation: &str, by: &str) -> AclRow {

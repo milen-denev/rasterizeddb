@@ -2826,6 +2826,54 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
     (!relation_exists(database, &name, tx).await).then_some(name)
 }
 
+/// Before `stmt` makes `name`, which [`about_to_create`] found missing: what a
+/// relation gone by now left under the name goes, or its owner and grants
+/// would be the new one's; and a name that takes the marker
+/// (`privileges::mark_asked`) has it before there is a relation to ask about.
+/// Whether the marker was written: [`not_made`] takes it back. An error is
+/// the statement's.
+pub(super) async fn before_create(database: &Arc<Database>, state: &SessionState, stmt: &str, name: &str) -> Result<bool, String> {
+    let read_only = state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only);
+    let mark = privileges::takes_mark(name);
+    if read_only || !(mark || database.has_table(privileges::ACL_TABLE)) {
+        return Ok(false);
+    }
+    // One that is refused changes nothing.
+    let into = select_into(stmt);
+    if schema_create_gate(database, state, into.as_deref().unwrap_or(stmt)).await.is_some() {
+        return Ok(false);
+    }
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await?;
+    // Certified replication: a row may be on this member alone (each derives
+    // the first owners for itself), and its DDL never left one.
+    #[cfg(feature = "sharding_raft")]
+    let certified = crate::core::shard::certified::enabled();
+    #[cfg(not(feature = "sharding_raft"))]
+    let certified = false;
+    if !certified && rows.iter().any(|r| r.relation == name && r.privilege != privileges::ASKED) {
+        let left = format!("relation = {} AND privilege <> {}", crate::auth::quote(name), crate::auth::quote(privileges::ASKED));
+        privileges::delete_where(database, &left, tx).await?;
+    }
+    if !mark || rows.iter().any(|r| r.relation == name && r.privilege == privileges::ASKED) {
+        return Ok(false);
+    }
+    privileges::mark_asked(database, name, &state.principal.name, tx).await?;
+    Ok(true)
+}
+
+/// After a `CREATE` of `name` that failed: the marker [`before_create`] wrote
+/// goes. (In a block it goes with the block.)
+pub(super) async fn not_made(database: &Arc<Database>, state: &SessionState, name: &str) {
+    if state.transaction.is_some() || relation_exists(database, name, None).await {
+        return;
+    }
+    let mark = format!("relation = {} AND privilege = {}", crate::auth::quote(name), crate::auth::quote(privileges::ASKED));
+    if let Err(e) = privileges::delete_where(database, &mark, None).await {
+        log::warn!("the marker of \"{name}\", which was not made, stays: {e}");
+    }
+}
+
 /// Whether [`ungranted_by`] has anything to look for.
 pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
     use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
