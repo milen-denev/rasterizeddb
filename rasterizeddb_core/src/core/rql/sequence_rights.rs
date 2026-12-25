@@ -58,9 +58,10 @@ pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table
 /// (`sequence_catalog::implicit_sequences`): by its name, or when it has no
 /// such name, every one that reads it. Two may share one
 /// (`ord_items.id` and `ord.items_id`), and neither's rights are the other's.
+/// By the table's part of the name: a renamed column's keeps the name it had.
 pub(crate) fn tables_of(columns: &[(String, String, String)], name: &str) -> Vec<String> {
     let readers: Vec<(&String, bool)> =
-        columns.iter().filter(|(s, _, _)| s == name).map(|(_, t, c)| (t, sequence::sequence_name(t, c) == name)).collect();
+        columns.iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| (t, sequence::serial_column_of(t, name).is_some())).collect();
     let named = readers.iter().any(|(_, by_name)| *by_name);
     readers.into_iter().filter(|(_, by_name)| *by_name || !named).map(|(table, _)| table.clone()).collect()
 }
@@ -445,6 +446,9 @@ mod tests {
         ];
         assert_eq!(tables_of(&columns, "ord_items_id_seq"), ["ord", "ord_items"]);
         assert_eq!(tables_of(&columns, "s"), ["a", "b"]);
+        // `ord_items.id` is called `no` now.
+        let renamed = [columns[0].clone(), of("ord_items_id_seq", "ord_items", "no"), columns[2].clone()];
+        assert_eq!(tables_of(&renamed, "ord_items_id_seq"), ["ord", "ord_items"]);
         assert!(tables_of(&columns, "t").is_empty());
         let row = |relation: &str, grantee: &str| AclRow {
             relation: relation.into(),

@@ -4111,6 +4111,32 @@ async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
         }
         ok(&db, &mut s, &format!("INSERT INTO inv{n} (v) VALUES (1)")).await;
     }
+    // The first table's column has another name since, and its sequence, with
+    // what was granted on it, the one it had.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE ROLE sb").await;
+    for n in 0..6 {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE TABLE ren{n}_h (id SERIAL, v INT)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO ren{n}_h (v) VALUES (1), (2)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE ren{n}_h RENAME COLUMN id TO no")).await;
+        let seq = format!("ren{n}_h_id_seq");
+        ok(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO sb")).await;
+        act_as(&mut s, Some("sa"));
+        ok(&db, &mut s, &format!("CREATE TABLE ren{n} (h_id SERIAL, v INT)")).await;
+        for sql in [
+            format!("SELECT setval('{seq}', 1)"),
+            format!("SELECT setval(lower('{seq}'), 1)"),
+            format!("SELECT nextval('{seq}')"),
+            format!("SELECT last_value FROM {seq}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains(&format!("permission denied for sequence {seq}")), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("sb"));
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT nextval('{seq}')")).await.as_deref(), Some("3"));
+    }
+    act_as(&mut s, Some("sa"));
     // Both its own.
     ok(&db, &mut s, "CREATE TABLE ord_items (id SERIAL PRIMARY KEY, v INT)").await;
     ok(&db, &mut s, "CREATE TABLE ord (items_id SERIAL, v INT)").await;

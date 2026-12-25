@@ -4090,7 +4090,7 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
 /// `name` that is gone is not granted on the new one's: a column's sequence
 /// went with its table, and its rows stayed.
 async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[AclRow], tx: Option<TxId>) -> Result<(), String> {
-    use crate::core::rql::{sequence::sequence_name, sequence_catalog};
+    use crate::core::rql::{sequence::serial_column_of, sequence_catalog};
     let small = name.to_ascii_lowercase();
     let mut named: Vec<String> = rows
         .iter()
@@ -4103,9 +4103,10 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     }
     named.sort();
     named.dedup();
-    // Its columns' own, by their names, and no other table's too.
+    // Its columns' own, by their names, and no other table's too (one whose
+    // column was renamed since has it still).
     let mut columns = sequence_catalog::implicit_sequences(database);
-    columns.retain(|(s, t, c)| sequence_name(t, c) == *s);
+    columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     let own = |t: &str| t.eq_ignore_ascii_case(name);
     named.retain(|n| columns.iter().any(|(s, _, _)| s == n) && columns.iter().all(|(s, t, _)| s != n || own(t)));
     let kept = sequence_catalog::load(database, Some(&named), tx).await?;

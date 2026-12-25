@@ -382,7 +382,7 @@ pub fn owned_by(
 ///
 /// The column part is whatever the column was called when the `SERIAL` was
 /// declared, which a later `RENAME COLUMN` does not change.
-fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
+pub(crate) fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
     let rest = name.strip_prefix(table.to_ascii_lowercase().as_str())?;
     let column = rest.strip_prefix('_')?.strip_suffix("_seq")?;
     (!column.is_empty()).then_some(column)
