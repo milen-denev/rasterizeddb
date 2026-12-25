@@ -151,3 +151,25 @@ async fn a_functions_argument_is_described_by_its_type() {
         assert_eq!(described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).0, want, "{sql}");
     }
 }
+
+/// The default of a column or parameter of an enum type is shown with its
+/// type: a dump that said `'ok'::text` was refused by PostgreSQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_given_as_a_default_keeps_its_type() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table en(b mood default 'ok'::mood, c mood default 'ok'::public.mood, d mood[] default '{ok}'::mood[], e varchar(5) default 'x'::character varying)", &[]),
+        (
+            "select attname, pg_get_expr(adbin, adrelid) from pg_attrdef d join pg_attribute a on attrelid = adrelid and attnum = adnum where adrelid = 'en'::regclass order by 1",
+            &["b,'ok'::mood", "c,'ok'::mood", "d,'{ok}'::mood[]", "e,'x'::character varying"],
+        ),
+        (
+            "select column_name, column_default from information_schema.columns where table_name = 'en' order by 1",
+            &["b,'ok'::mood", "c,'ok'::mood", "d,'{ok}'::mood[]", "e,'x'::character varying"],
+        ),
+        ("insert into en default values returning b, c, d, e", &["ok,ok,{ok},x"]),
+        ("create function mdd(m mood default 'ok'::mood) returns text language sql as 'select m::text'", &[]),
+        ("select mdd(), pg_get_function_arguments('mdd'::regproc)", &["ok,m mood DEFAULT 'ok'::mood"]),
+    ])
+    .await;
+}
