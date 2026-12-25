@@ -226,7 +226,9 @@ fn keys_and_rename() {
     }
     assert_eq!(seen.len(), 500);
     assert!(matches!(run(&s, &["RANDOMKEY"]), Item::Bulk(_)));
-    assert_eq!(run(&s, &["FLUSHDB"]), ok());
+    assert!(matches!(run(&s, &["FLUSHDB", "ASYNC", "k"]), Item::Error(_)));
+    assert!(matches!(run(&s, &["RANDOMKEY"]), Item::Bulk(_)));
+    assert_eq!(run(&s, &["FLUSHDB", "ASYNC"]), ok());
     assert_eq!(run(&s, &["RANDOMKEY"]), Item::Null);
 }
 
