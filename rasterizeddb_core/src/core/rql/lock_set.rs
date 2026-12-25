@@ -2116,6 +2116,11 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
         }
         // `TABLE t`, the query that reads all of `t`.
         if is_kw(t, "TABLE") && !in_call && !depth!().labels && (in_argument || table_is_a_query(toks, i)) {
+            // In a list still open the parsers may read either: a query, or
+            // a relation of that name and its alias.
+            if in_argument && depth!().list.is_some() && prev == Some(&Tok::Punct(',')) {
+                out.push(Found { name: "table".to_string(), mode: TableMode::AccessShare, start: i, next: i + 1, function: false, locking: false });
+            }
             notes.due.push((i + 1, TableMode::AccessShare));
             if let Some((name, start, next, reserved)) = name_at(toks, i + 1) {
                 if toks.get(next) == Some(&Tok::Punct('(')) && !reserved {
@@ -2281,6 +2286,14 @@ fn relation_list(
         found(toks, i, (name, start, next), mode, out);
         i = skip_alias(toks, next);
         if toks.get(i) == Some(&Tok::Punct(',')) {
+            // `f(SELECT v FROM t, TABLE u)`: the main scan, which goes on at
+            // the comma, knows whether a call's next argument may begin there.
+            if is_any(toks, i + 1, &["TABLE"])
+                && matches!(toks.get(i + 2), Some(Tok::Word { .. } | Tok::Other))
+                && !follows_relation(toks, i + 2)
+            {
+                return i;
+            }
             i += 1;
             continue;
         }
@@ -2611,9 +2624,16 @@ mod tests {
         ] {
             assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
         }
-        for sql in ["SELECT f(1, SELECT v FROM u) FROM t", "SELECT f(SELECT v FROM u, TABLE t)"] {
-            assert_eq!(set(sql), s(&[("t", AS), ("u", AS)]), "{sql}");
+        assert_eq!(set("SELECT f(1, SELECT v FROM u) FROM t"), s(&[("t", AS), ("u", AS)]));
+        // The next argument, or a table named `table` and its alias: both.
+        for sql in [
+            "SELECT f(SELECT v FROM u, TABLE t)",
+            "SELECT f(SELECT v FROM u x, TABLE t)",
+            "SELECT array(SELECT 1 FROM u, f(1) g, table t)",
+        ] {
+            assert_eq!(set(sql), s(&[("t", AS), ("table", AS), ("u", AS)]), "{sql}");
         }
+        assert_eq!(set("SELECT 1 FROM u, table a, t"), s(&[("table", AS), ("t", AS), ("u", AS)]));
     }
 
     #[test]
