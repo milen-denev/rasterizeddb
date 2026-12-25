@@ -70,6 +70,7 @@ pub mod replica_identity;
 pub(crate) mod not_null_names;
 pub(crate) mod declared_indexes;
 pub(crate) mod index_forms;
+pub(crate) mod unenforced;
 pub(crate) mod join_using;
 pub(crate) mod join_write;
 /// The values of a joined write's batch, found by each row's key.

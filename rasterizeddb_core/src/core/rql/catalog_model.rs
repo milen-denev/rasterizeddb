@@ -710,7 +710,12 @@ pub(crate) struct Constraint {
 impl Constraint {
     /// Whether the rows stored before it are known to keep it.
     pub(crate) fn validated(&self) -> bool {
-        !matches!(self.contype, "c" | "f") || !self.definition.ends_with(" NOT VALID")
+        !matches!(self.contype, "c" | "f") || !self.definition.ends_with(" NOT VALID") && self.enforced()
+    }
+
+    /// Whether any row is held to it.
+    pub(crate) fn enforced(&self) -> bool {
+        !matches!(self.contype, "c" | "f") || !self.definition.ends_with(crate::core::rql::unenforced::MARK)
     }
 }
 
@@ -1960,15 +1965,6 @@ fn table_indexes(
                 }
             })
     };
-    let shown = |column: &String| {
-        crate::core::rql::collation::companion_of(column).map_or_else(|| column.clone(), |(base, _)| base.to_string())
-    };
-    let attnum_of = |column: &str| {
-        columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(column))
-            .map(|c| c.attnum)
-    };
     let pkey = crate::core::rql::unique_key::primary_key_of(schema).map_or_else(|| pkey_name(&schema.name), |key| key.name);
     let mut indexes = Vec::new();
     let mut constraints = Vec::new();
@@ -2168,56 +2164,7 @@ fn table_indexes(
             predicate: None,
         });
     }
-    for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted) {
-        let (on_update, update_text) = action_code(&fk.on_update);
-        let (on_delete, delete_text) = action_code(&fk.on_delete);
-        let list = |columns: &[String]| columns.iter().map(|c| quote_ident(&shown(c))).collect::<Vec<_>>().join(", ");
-        // PostgreSQL's `pg_get_constraintdef`: `FOREIGN KEY (a, b)
-        // REFERENCES p(x, y) [MATCH FULL] [ON UPDATE …] [ON DELETE … [(cols)]]`.
-        let mut definition = format!(
-            "FOREIGN KEY ({}) REFERENCES {}({})",
-            list(&fk.columns),
-            quote_ident(&fk.parent_table),
-            list(&fk.parent_columns)
-        );
-        if fk.match_full {
-            definition.push_str(" MATCH FULL");
-        }
-        if !update_text.is_empty() {
-            definition.push_str(&format!(" ON UPDATE {update_text}"));
-        }
-        if !delete_text.is_empty() {
-            definition.push_str(&format!(" ON DELETE {delete_text}"));
-            if !fk.on_delete_columns.is_empty() {
-                definition.push_str(&format!(" ({})", list(&fk.on_delete_columns)));
-            }
-        }
-        definition.push_str(fk.deferral.sql());
-        if fk.not_valid {
-            definition.push_str(" NOT VALID");
-        }
-        constraints.push(Constraint {
-            oid: constraint_oid(name, &fk.name),
-            name: fk.name.clone(),
-            contype: "f",
-            index: 0,
-            // In key order, as `conkey` lists them; a column that is not
-            // there leaves the whole list out rather than a part of it.
-            keys: fk.columns.iter().map(|c| attnum_of(&shown(c))).collect::<Option<Vec<i64>>>().unwrap_or_default(),
-            foreign_table: oid_of(&fk.parent_table),
-            // The parent's attnums are resolved when the model is complete.
-            foreign_keys: Vec::new(),
-            on_update,
-            on_delete,
-            match_type: if fk.match_full { "f" } else { "s" },
-            foreign_columns: fk.parent_columns.iter().map(shown).collect(),
-            definition,
-            expression: None,
-            delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(&shown(c))).collect(),
-            deferral: fk.deferral,
-            operators: Vec::new(),
-        });
-    }
+    constraints.extend(schema.foreign_keys.iter().filter(|f| !f.is_deleted).map(|fk| foreign_constraint(name, fk, columns)));
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
         // As its client wrote it, a call of a function a call of it.
         let written = check.shown();
@@ -2263,6 +2210,100 @@ fn table_indexes(
         });
     }
     (indexes, constraints)
+}
+
+/// The row of the foreign key `fk` of `table`, which has `columns`.
+fn foreign_constraint(table: &str, fk: &crate::core::rql::foreign_key::ForeignKey, columns: &[Column]) -> Constraint {
+    let shown = |column: &String| {
+        crate::core::rql::collation::companion_of(column).map_or_else(|| column.clone(), |(base, _)| base.to_string())
+    };
+    let attnum_of = |column: &str| columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)).map(|c| c.attnum);
+    let (on_update, update_text) = action_code(&fk.on_update);
+    let (on_delete, delete_text) = action_code(&fk.on_delete);
+    let list = |columns: &[String]| columns.iter().map(|c| quote_ident(&shown(c))).collect::<Vec<_>>().join(", ");
+    // PostgreSQL's `pg_get_constraintdef`: `FOREIGN KEY (a, b)
+    // REFERENCES p(x, y) [MATCH FULL] [ON UPDATE …] [ON DELETE … [(cols)]]`.
+    let mut definition = format!(
+        "FOREIGN KEY ({}) REFERENCES {}({})",
+        list(&fk.columns),
+        quote_ident(&fk.parent_table),
+        list(&fk.parent_columns)
+    );
+    if fk.match_full {
+        definition.push_str(" MATCH FULL");
+    }
+    if !update_text.is_empty() {
+        definition.push_str(&format!(" ON UPDATE {update_text}"));
+    }
+    if !delete_text.is_empty() {
+        definition.push_str(&format!(" ON DELETE {delete_text}"));
+        if !fk.on_delete_columns.is_empty() {
+            definition.push_str(&format!(" ({})", list(&fk.on_delete_columns)));
+        }
+    }
+    definition.push_str(fk.deferral.sql());
+    if fk.not_valid {
+        definition.push_str(" NOT VALID");
+    }
+    Constraint {
+        oid: constraint_oid(table, &fk.name),
+        name: fk.name.clone(),
+        contype: "f",
+        index: 0,
+        // In key order, as `conkey` lists them; a column that is not
+        // there leaves the whole list out rather than a part of it.
+        keys: fk.columns.iter().map(|c| attnum_of(&shown(c))).collect::<Option<Vec<i64>>>().unwrap_or_default(),
+        foreign_table: oid_of(&fk.parent_table),
+        // The parent's attnums are resolved when the model is complete.
+        foreign_keys: Vec::new(),
+        on_update,
+        on_delete,
+        match_type: if fk.match_full { "f" } else { "s" },
+        foreign_columns: fk.parent_columns.iter().map(shown).collect(),
+        definition,
+        expression: None,
+        delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(&shown(c))).collect(),
+        deferral: fk.deferral,
+        operators: Vec::new(),
+    }
+}
+
+/// The row of the constraint `name` of `table` that is not enforced
+/// (`rql::unenforced`), by its definition; `None` for one it cannot read, or
+/// over a column that is gone.
+fn unenforced_constraint(table: &str, name: &str, definition: &str, columns: &[Column]) -> Option<Constraint> {
+    let body = definition.strip_suffix(crate::core::rql::unenforced::MARK)?;
+    let mut row = match body.strip_prefix("CHECK ") {
+        None => {
+            let fk = crate::core::rql::foreign_key::parse_clause(body, table, Some(name.to_string()), None).ok()?;
+            Some(foreign_constraint(table, &fk, columns)).filter(|c| !c.keys.is_empty())?
+        }
+        Some(checked) => {
+            let checked = checked.trim_start();
+            let close = crate::core::sql_scan::matching_close(checked, 0)?;
+            let expression = in_own_parentheses(&checked[1..close]);
+            Constraint {
+                oid: constraint_oid(table, name),
+                name: name.to_string(),
+                contype: "c",
+                index: 0,
+                keys: columns_read(&expression, columns),
+                foreign_table: 0,
+                foreign_keys: Vec::new(),
+                on_update: "a",
+                on_delete: "a",
+                match_type: " ",
+                foreign_columns: Vec::new(),
+                definition: String::new(),
+                expression: Some(expression),
+                delete_columns: Vec::new(),
+                deferral: Default::default(),
+                operators: Vec::new(),
+            }
+        }
+    };
+    row.definition = definition.to_string();
+    Some(row)
 }
 
 /// The columns a check's expression names, by number: its `conkey`.
@@ -2452,6 +2493,10 @@ pub(crate) async fn build_model(
             index_bytes,
             tuples,
         });
+    }
+    for (table, kept) in Box::pin(crate::core::rql::unenforced::load(database, tx)).await {
+        let Some(rel) = rels.iter_mut().find(|r| r.name == table) else { continue };
+        rel.constraints.extend(unenforced_constraint(&table, &kept.name, &kept.definition, &rel.columns));
     }
     // A foreign key's referenced column, by the parent's numbering.
     let parents: HashMap<i64, Vec<(String, i64)>> = rels
@@ -4321,7 +4366,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(kind),
                         t(if c.deferral.deferrable() { "YES" } else { "NO" }),
                         t(if c.deferral.initially_deferred() { "YES" } else { "NO" }),
-                        t("YES"),
+                        t(if c.enforced() { "YES" } else { "NO" }),
                         match c.contype {
                             "u" if rel.indexes.iter().any(|i| i.oid == c.index && i.nulls_equal) => t("NO"),
                             "u" => t("YES"),
@@ -4460,7 +4505,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::N,
                         if c.delete_columns.is_empty() { V::N } else { V::A(c.delete_columns.clone()) },
                         if c.operators.is_empty() { V::N } else { V::A(c.operators.clone()) },
-                        V::B(true),
+                        V::B(c.enforced()),
                         V::B(false),
                     ]
                 })

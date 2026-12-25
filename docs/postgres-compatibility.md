@@ -245,7 +245,7 @@ are `bigint` and `text`, so:
   `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
   A sequence there is refused (0A000);
 - the results of a function made with `CREATE FUNCTION` are described as `bigint`
-  and `text`; an enum is `text`, below.
+  and `text`, and one that returns `void` as `void`; an enum is `text`, below.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -921,8 +921,11 @@ silently: extensions, schemas,
 view too. What such a statement names is looked at all the same: an index, a
 tablespace, a column or an option that is not there is PostgreSQL's error.
 `CHECK` is enforced; see [CHECK constraints](#check-constraints). A `CHECK` or a
-`FOREIGN KEY` that is `NOT ENFORCED` is refused (0A000); PostgreSQL has no other
-constraint of the kind, and its refusals are given for those.
+`FOREIGN KEY` that is `NOT ENFORCED` (PostgreSQL 18) is declared, listed and
+dumped, and asked of no row; `ALTER CONSTRAINT … ENFORCED` makes a foreign key
+one that is, after a check of the rows there are. PostgreSQL has no other
+constraint of the kind, and its refusals are given for those. On a temporary
+table it is refused (0A000), and `LIKE … INCLUDING CONSTRAINTS` does not copy it.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`

@@ -9,6 +9,7 @@ use crate::core::row::schema::TableSchema;
 use crate::core::rql::catalog_model::{column_type_oid, format_type};
 use crate::core::rql::lock_set::{self, Tok};
 use crate::core::rql::triggers::{name_of, words};
+use crate::core::rql::unenforced;
 use crate::core::rql::views::{self, quote_ident};
 use crate::core::sql_scan::{shown_spaces, starts_with_keyword};
 
@@ -20,6 +21,18 @@ pub(super) enum Meant {
     Done(&'static str),
     /// These statements, all or none.
     Instead(Vec<String>, &'static str),
+    /// As many steps, not all of them statements.
+    Steps(Vec<Step>, &'static str),
+}
+
+/// A step of a statement on constraints that are not enforced
+/// (`rql::unenforced`).
+pub(super) enum Step {
+    Run(String),
+    /// `constraint` of `table`, added by `head`, listed and not enforced.
+    Keep { head: String, table: String, constraint: String },
+    Forget { table: String, name: String },
+    Rename { table: String, from: String, to: String },
 }
 
 /// `stmt` as one of this module's; `None` for one that runs as written.
@@ -32,7 +45,11 @@ pub(super) async fn read(database: &Arc<Database>, state: &SessionState, stmt: &
     if [&b"enforced"[..], b"valid"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(text, w))
         && let Some(refusal) = unmarkable(text)
     {
-        return Some(Err(refusal));
+        let taken = Some(&refusal).filter(|(_, message)| message == NOT_ENFORCED).and_then(|_| unenforced::taken(text));
+        return Some(match taken {
+            Some(taken) => without_unenforced(database, state, taken).await,
+            None => Err(refusal),
+        });
     }
     if !alters && let Some(message) = crate::core::rql::lexer_alter::misplaced_in_index(text) {
         return Some(Err(("42601", message)));
@@ -42,6 +59,9 @@ pub(super) async fn read(database: &Arc<Database>, state: &SessionState, stmt: &
     }
     let object = text["ALTER".len()..].trim_start();
     if starts_with_keyword(object, "TABLE") {
+        if let Some(meant) = of_unenforced(database, state, text).await {
+            return Some(meant);
+        }
         return of_a_table(database, state, text).await;
     }
     let done = if starts_with_keyword(object, "INDEX") {
@@ -59,23 +79,27 @@ pub(super) async fn run<S>(database: &Arc<Database>, state: &mut SessionState, s
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (statements, tag) = match meant {
+    let (steps, tag) = match meant {
         Ok(Meant::Done(tag)) => (Vec::new(), tag),
-        Ok(Meant::Instead(statements, tag)) => (statements, tag),
+        Ok(Meant::Instead(statements, tag)) => (statements.into_iter().map(Step::Run).collect(), tag),
+        Ok(Meant::Steps(steps, tag)) => (steps, tag),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
         return fail_statement(state, stream, "25006", &read_only_message(tag)).await;
     }
-    let own_block = state.transaction.is_none() && statements.len() > 1;
+    let own_block = state.transaction.is_none() && (steps.len() > 1 || steps.iter().any(|step| !matches!(step, Step::Run(_))));
     if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     let mut ran = Ok(());
-    for sql in &statements {
-        if let Err(e) = view_statements::run_ddl_as_caller(database, state, sql).await? {
-            // (Its words alone do not tell every code.)
-            ran = Err(super::trigger_exec::failed(state, e));
+    for step in &steps {
+        let done = match step {
+            Step::Run(sql) => run_one(database, state, sql).await?,
+            other => Box::pin(kept_step(database, state, other)).await?,
+        };
+        if done.is_err() {
+            ran = done;
             break;
         }
     }
@@ -89,10 +113,206 @@ where
     }
 }
 
+async fn run_one(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<(), (String, String)>> {
+    let ran = view_statements::run_ddl_as_caller(database, state, sql).await?;
+    // (Its words alone do not tell every code.)
+    Ok(ran.map(|_| ()).map_err(|e| super::trigger_exec::failed(state, e)))
+}
+
+/// Runs a [`Step`] that is no statement.
+async fn kept_step(database: &Arc<Database>, state: &mut SessionState, step: &Step) -> io::Result<Result<(), (String, String)>> {
+    use crate::core::rql::comments::{self, Target};
+    let unread = |e: String| (sqlstate_for(&e).to_string(), e);
+    let owned = |(code, message): Failure| (code.to_string(), message);
+    let of = |table: &String, name: &String| Target::Unenforced { table: table.clone(), name: name.clone() };
+    match step {
+        Step::Run(sql) => run_one(database, state, sql).await,
+        Step::Forget { table, name } => {
+            let target = of(table, name);
+            let tx = state.current_tx();
+            if let Some(refusal) = comments::refused(database, &target, tx).await {
+                return Ok(Err(owned(refusal)));
+            }
+            Ok(comments::note(database, target, None, tx).await.map_err(unread))
+        }
+        Step::Rename { table, from, to } => {
+            let tx = state.current_tx();
+            if let Some(refusal) = comments::refused(database, &of(table, from), tx).await {
+                return Ok(Err(owned(refusal)));
+            }
+            Ok(comments::rename_constraint(database, table, from, to, tx).await.map_err(unread))
+        }
+        Step::Keep { head, table, constraint } => {
+            // Declared as an enforced one is, asked of no row, for what is
+            // refused of it, its name and its definition; and taken off again.
+            let before = names_of_constraints(database, table);
+            if let Err(e) = run_one(database, state, &format!("{head} ADD {constraint} NOT VALID")).await? {
+                return Ok(Err(e));
+            }
+            let Some((stored, parts)) = constraints_of(database, table) else { return Ok(Ok(())) };
+            let Some(made) = parts.into_iter().find(|c| matches!(c.contype, "c" | "f") && !before.contains(&c.name)) else {
+                return Ok(Ok(()));
+            };
+            if let Err(e) = run_one(database, state, &format!("{head} DROP CONSTRAINT {}", quote_ident(&made.name))).await? {
+                return Ok(Err(e));
+            }
+            let kept = unenforced::of_table(database, &stored, state.current_tx()).await;
+            let has = |name: &str| kept.iter().any(|k| k.name == name);
+            let mut name = made.name.clone();
+            if has(&name) {
+                if crate::core::sql_scan::starts_with_keyword(constraint, "CONSTRAINT") {
+                    return Ok(Err(owned(already_there(&name, &stored))));
+                }
+                let free = |name: &str| !has(name) && !before.iter().any(|b| b.as_str() == name);
+                name = (1..=kept.len() + before.len() + 1).map(|n| format!("{}{n}", made.name)).find(|n| free(n)).unwrap_or(name);
+            }
+            let body = made.definition.strip_suffix(" NOT VALID").unwrap_or(&made.definition);
+            let body = format!("{body}{}", unenforced::MARK);
+            Ok(comments::note(database, Target::Unenforced { table: stored, name }, Some(&body), state.current_tx()).await.map_err(unread))
+        }
+    }
+}
+
+/// The constraints of `table` the engine keeps itself, and the table's name.
+fn constraints_of(database: &Arc<Database>, table: &str) -> Option<(String, Vec<crate::core::rql::catalog_model::Constraint>)> {
+    let stored = database.schema_view(table).map(|v| v.schema().name.clone())?;
+    let (_, _, constraints) = crate::core::rql::catalog_model::table_parts(database, &stored)?;
+    Some((stored, constraints))
+}
+
+fn names_of_constraints(database: &Arc<Database>, table: &str) -> Vec<String> {
+    constraints_of(database, table).map(|(_, all)| all.into_iter().map(|c| c.name).collect()).unwrap_or_default()
+}
+
+fn already_there(name: &str, table: &str) -> Failure {
+    ("42710", format!("constraint \"{}\" for relation \"{}\" already exists", shown_spaces(name), shown_spaces(table)))
+}
+
+/// A statement whose constraints marked `NOT ENFORCED` are `taken` out of it,
+/// as the statement and then each of those.
+async fn without_unenforced(database: &Arc<Database>, state: &SessionState, taken: unenforced::Taken) -> Result<Meant, Failure> {
+    let creates = taken.statement.as_deref().is_some_and(|s| starts_with_keyword(s, "CREATE"));
+    let tag = if creates { "CREATE TABLE" } else { "ALTER TABLE" };
+    if taken.table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) || state.temp_tables.iter().any(|t| t.real == taken.table) {
+        return Err(("0A000", NOT_ENFORCED.to_string()));
+    }
+    // (Another mark that has no place.)
+    if let Some(refusal) = taken.statement.as_deref().and_then(unmarkable) {
+        return Err(refusal);
+    }
+    let there = |column: &String| {
+        database.schema_view(&taken.table).is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
+    };
+    let mut steps: Vec<Step> = taken.statement.iter().cloned().map(Step::Run).collect();
+    if !(taken.unless_there && database.has_table(&taken.table)) {
+        for add in taken.adds.iter().filter(|add| !add.unless.as_ref().is_some_and(there)) {
+            steps.push(Step::Keep { head: taken.head.clone(), table: taken.table.clone(), constraint: add.constraint.clone() });
+        }
+    }
+    Ok(Meant::Steps(steps, tag))
+}
+
+/// An `ALTER TABLE` of a constraint that is not enforced, or is to be so no
+/// more, or of a column under one; `None` for any other.
+async fn of_unenforced(database: &Arc<Database>, state: &SessionState, text: &str) -> Option<Result<Meant, Failure>> {
+    let says = |word: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, word.as_bytes());
+    if !(says("constraint") || says("drop"))
+        || !(says("enforced") || database.has_table(crate::core::rql::comments::COMMENT_TABLE))
+    {
+        return None;
+    }
+    let (head, table, actions) = unenforced::actions(text)?;
+    let table = database.schema_view(&table).map(|v| v.schema().name.clone())?;
+    let kept = unenforced::of_table(database, &table, state.current_tx()).await;
+    let mut steps = Vec::with_capacity(actions.len());
+    let mut meant = false;
+    for action in actions {
+        let w = words(action);
+        let is = |i: usize, k: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+        let named = |at: usize| {
+            let name = name_of(w.get(at)?);
+            kept.iter().find(|k| k.name.eq_ignore_ascii_case(&name))
+        };
+        let of = |name: &str| format!("constraint \"{}\" of relation \"{}\"", shown_spaces(name), shown_spaces(&table));
+        let forget = |k: &unenforced::Kept| Step::Forget { table: table.clone(), name: k.name.clone() };
+        let on_constraint = is(1, "CONSTRAINT");
+        // (One the engine keeps of the same name is what is meant.)
+        let dropped = named(if is(2, "IF") { 4 } else { 2 }).filter(|k| !names_of_constraints(database, &table).contains(&k.name));
+        if is(0, "DROP") && on_constraint && let Some(k) = dropped {
+            steps.push(forget(k));
+        } else if is(0, "RENAME") && on_constraint && is(3, "TO") && let Some(k) = named(2) {
+            let Some(to) = w.get(4).map(|w| name_of(w)) else { return Some(Err(near(None))) };
+            if named(4).is_some() || names_of_constraints(database, &table).contains(&to) {
+                return Some(Err(already_there(&to, &table)));
+            }
+            steps.push(Step::Rename { table: table.clone(), from: k.name.clone(), to });
+        } else if is(0, "VALIDATE") && on_constraint && named(2).is_some() {
+            return Some(Err(("55000", "cannot validate NOT ENFORCED constraint".to_string())));
+        } else if is(0, "ADD") && on_constraint && let Some(k) = named(2) {
+            return Some(Err(already_there(&k.name, &table)));
+        } else if is(0, "ALTER") && on_constraint {
+            let given = w.get(3..).unwrap_or_default();
+            let enforced = given.iter().position(|x| x.eq_ignore_ascii_case("ENFORCED"));
+            let not = enforced.is_some_and(|at| at > 0 && given[at - 1].eq_ignore_ascii_case("NOT"));
+            let (name, body) = if let Some(k) = named(2) {
+                if k.is_check() {
+                    return Some(Err((
+                        "42809",
+                        match enforced {
+                            Some(_) => format!("cannot alter enforceability of {}", of(&k.name)),
+                            None => format!("{} is not a foreign key constraint", of(&k.name)),
+                        },
+                    )));
+                }
+                steps.push(forget(k));
+                (k.name.clone(), k.body().to_string())
+            } else {
+                // One that is enforced, from now on not.
+                let own = w.get(2).map(|w| name_of(w)).filter(|_| not);
+                let (_, constraints) = constraints_of(database, &table)?;
+                let own = own.and_then(|own| constraints.into_iter().find(|c| c.contype == "f" && c.name.eq_ignore_ascii_case(&own)));
+                let Some(own) = own else {
+                    steps.push(Step::Run(format!("{head} {action}")));
+                    continue;
+                };
+                steps.push(Step::Run(format!("{head} DROP CONSTRAINT {}", quote_ident(&own.name))));
+                let body = own.definition.strip_suffix(" NOT VALID").unwrap_or(&own.definition).to_string();
+                (own.name, body)
+            };
+            let body = match deferral_of(given) {
+                Ok(None) => body,
+                Ok(Some(when)) => {
+                    let plain = [" DEFERRABLE INITIALLY DEFERRED", " DEFERRABLE"].into_iter().find_map(|d| body.strip_suffix(d));
+                    format!("{}{when}", plain.unwrap_or(&body))
+                }
+                Err(e) => return Some(Err(e)),
+            };
+            let constraint = format!("CONSTRAINT {} {body}", quote_ident(&name));
+            steps.push(match enforced.is_some() && !not {
+                true => Step::Run(format!("{head} ADD {constraint}")),
+                false => Step::Keep { head: head.clone(), table: table.clone(), constraint },
+            });
+        } else {
+            steps.push(Step::Run(format!("{head} {action}")));
+            // What was over a column goes with it.
+            let mut at = if is(1, "COLUMN") { 2 } else { 1 };
+            at += if is(at, "IF") { 2 } else { 0 };
+            let gone = w.get(at).filter(|_| is(0, "DROP") && !on_constraint).map(|c| name_of(c));
+            let over: Vec<Step> = gone.iter().flat_map(|c| kept.iter().filter(move |k| k.reads(c))).map(forget).collect();
+            meant |= !over.is_empty();
+            steps.extend(over);
+            continue;
+        }
+        meant = true;
+    }
+    meant.then(|| Ok(Meant::Steps(steps, "ALTER TABLE")))
+}
+
 /// The refusal of a constraint of the `CREATE TABLE` or `ALTER TABLE` `text`
 /// marked `[NOT] ENFORCED` or `NOT VALID` where its kind takes no such mark:
-/// PostgreSQL's, and this engine's for a `CHECK` or a `FOREIGN KEY` that is not
-/// enforced. (A column of that name may be negated in a condition.)
+/// PostgreSQL's, and [`NOT_ENFORCED`] for a `CHECK` or a `FOREIGN KEY` that is
+/// not enforced, which [`read`] takes out of the statement. (A column of that
+/// name may be negated in a condition.)
 fn unmarkable(text: &str) -> Option<Failure> {
     let (toks, _) = lock_set::tokens_spanned(text);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
@@ -161,9 +381,8 @@ fn unmarkable(text: &str) -> Option<Failure> {
             _ => "NOT VALID",
         };
         match kind {
-            Some((_, "CHECK" | "REFERENCES")) | None => {
-                (enforced && negated).then(|| ("0A000", "NOT ENFORCED constraints are not supported".to_string()))
-            }
+            Some((_, "CHECK" | "REFERENCES")) => (enforced && negated).then(|| ("0A000", NOT_ENFORCED.to_string())),
+            None => (enforced && negated).then(|| ("42601", format!("misplaced {mark} clause"))),
             Some((at, "NOT NULL")) if !enforced && at == first => None,
             Some((at, kind)) if at == first => Some(("0A000", format!("{kind} constraints cannot be marked {mark}"))),
             Some(_) => enforced.then(|| ("42601", format!("misplaced {mark} clause"))),
@@ -177,6 +396,9 @@ fn near(word: Option<&String>) -> Failure {
         None => ("42601", "syntax error at end of input".to_string()),
     }
 }
+
+/// What is said of a constraint that is not enforced where one cannot be kept.
+const NOT_ENFORCED: &str = "NOT ENFORCED constraints are not supported";
 
 /// The refusal of a tablespace that is not there: `pg_default` is the one.
 fn tablespace(name: Option<&String>) -> Option<Failure> {
@@ -257,6 +479,24 @@ fn of_a_column(table: &str, schema: &TableSchema, column: &str, rest: &[String],
     }
 }
 
+/// The deferral `words` of an `ALTER CONSTRAINT` give, as a definition has it;
+/// `None` where they say nothing of it.
+fn deferral_of(words: &[String]) -> Result<Option<&'static str>, Failure> {
+    let has = |of: &[&str]| words.windows(of.len()).any(|w| w.iter().zip(of).all(|(a, b)| a.eq_ignore_ascii_case(b)));
+    if !has(&["DEFERRABLE"]) && !has(&["INITIALLY"]) {
+        return Ok(None);
+    }
+    let (never, late) = (has(&["NOT", "DEFERRABLE"]), has(&["INITIALLY", "DEFERRED"]));
+    if never && late {
+        return Err(("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string()));
+    }
+    Ok(Some(match (late, has(&["DEFERRABLE"]) && !never) {
+        (true, _) => " DEFERRABLE INITIALLY DEFERRED",
+        (_, true) => " DEFERRABLE",
+        _ => "",
+    }))
+}
+
 /// A foreign key with the times of checking that `rest` gives it, as the
 /// statements that put it in the place of what it is.
 fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[String]) -> Result<Vec<String>, Failure> {
@@ -275,7 +515,7 @@ fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[St
         });
     };
     if has(&["NOT", "ENFORCED"]) {
-        return Err(("0A000", "NOT ENFORCED constraints are not supported".to_string()));
+        return Err(("0A000", NOT_ENFORCED.to_string()));
     }
     if has(&["INHERIT"]) {
         return Err(("0A000", "ALTER CONSTRAINT … INHERIT is not supported: RasterizedDB has no table inheritance".to_string()));
@@ -285,20 +525,11 @@ fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[St
     }) {
         return Err(near(Some(odd)));
     }
-    if !has(&["DEFERRABLE"]) && !has(&["INITIALLY"]) {
+    let Some(when) = deferral_of(&words[1..])? else {
         return match has(&["ENFORCED"]) {
             true => Ok(Vec::new()),
             false => Err(near(None)),
         };
-    }
-    let (never, late) = (has(&["NOT", "DEFERRABLE"]), has(&["INITIALLY", "DEFERRED"]));
-    if never && late {
-        return Err(("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string()));
-    }
-    let when = match (late, has(&["DEFERRABLE"]) && !never) {
-        (true, _) => " DEFERRABLE INITIALLY DEFERRED",
-        (_, true) => " DEFERRABLE",
-        _ => "",
     };
     let list = |columns: &[String]| {
         columns.iter().map(|c| quote_ident(&crate::core::rql::collation::base_of_key(c))).collect::<Vec<_>>().join(", ")

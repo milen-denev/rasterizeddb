@@ -800,7 +800,7 @@ fn database_exists(database: &Arc<Database>, name: &str) -> bool {
 
 /// Whether this session may comment on `target`: its owner or a superuser,
 /// as PostgreSQL asks. A session of no one (an internal statement) may.
-async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
+pub(crate) async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     use crate::core::sql_scan::shown_spaces;
     let viewer = crate::core::cancel::reader()?;
@@ -1195,7 +1195,17 @@ fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
 pub(crate) fn rename<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
     let to = to.to_string();
     let from = from.to_string();
-    follow(database, tx, move |target| moved(target, &from, &to))
+    Box::pin(async move {
+        for stored in all(database, tx).await {
+            if matches!(stored.target, Target::Unenforced { .. })
+                && let Some(body) = crate::core::rql::unenforced::with_parent(&stored.body, &from, &to)
+            {
+                delete_row(database, &stored.target, tx).await?;
+                insert_row(database, &stored.target, &body, tx).await?;
+            }
+        }
+        follow(database, tx, move |target| moved(target, &from, &to)).await
+    })
 }
 
 /// The comments on the index or constraint `from`, once it is called `to`: a
@@ -1276,7 +1286,10 @@ fn in_texts(database: &Arc<Database>, table: String, from: String, to: String, t
             if !of.eq_ignore_ascii_case(&table) {
                 continue;
             }
-            if let Some(body) = crate::core::rql::declared_indexes::with_column(&stored.body, &from, &to) {
+            // (What a foreign key refers to is another table's.)
+            let own = stored.body.find(" REFERENCES ").filter(|_| stored.body.starts_with("FOREIGN KEY ")).unwrap_or(stored.body.len());
+            let (own, others) = stored.body.split_at(own);
+            if let Some(body) = crate::core::rql::declared_indexes::with_column(own, &from, &to).map(|own| format!("{own}{others}")) {
                 delete_row(database, &stored.target, tx).await?;
                 insert_row(database, &stored.target, &body, tx).await?;
             }
