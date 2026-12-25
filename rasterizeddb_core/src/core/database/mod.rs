@@ -2669,8 +2669,11 @@ impl Database {
     /// session, whatever aborted it: a COMMIT of one must fail, never report
     /// success for writes the abort discarded.
     pub fn certified_doomed(&self, tx: crate::core::mvcc::TxId) -> bool {
+        use crate::core::mvcc::TxOutcome;
         let root = self.transactions.top_level(tx);
-        if self.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+        // As recorded: the COMMIT may come long after the abort, when its
+        // outcome is forgotten. One nobody can tell of is not running.
+        if !matches!(self.transactions.recorded_outcome(root), Ok(TxOutcome::InProgress | TxOutcome::Committed)) {
             #[cfg(feature = "sharding_raft")]
             crate::core::shard::certified::take_doom(self.id, root);
             return true;

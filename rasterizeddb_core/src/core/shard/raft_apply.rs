@@ -542,8 +542,16 @@ impl ShardMachine {
         // when its transaction committed there; this node's own from before
         // the install are not decided by those outcomes at all.
         let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
-        let committed = || db.transactions.outcome(c.origin_tx) == crate::core::mvcc::TxOutcome::Committed;
-        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
+        // As recorded on disk: the entry may come long after vacuum let the
+        // outcome be forgotten (no quorum, a long backlog, the source still at
+        // ids below the horizon), and a forgotten one reads as committed. The
+        // entry was then skipped, and its rows were missing here for good. An
+        // outcome that cannot be read halts the replica: either guess diverges.
+        let committed = || match db.transactions.recorded_outcome(c.origin_tx) {
+            Ok(outcome) => Ok(outcome == crate::core::mvcc::TxOutcome::Committed),
+            Err(e) => Err(format!("entry {index} of {}: how transaction {} ended could not be read: {e}", c.database, c.origin_tx)),
+        };
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed()? {
             log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
             return Ok(());
         }
@@ -551,7 +559,7 @@ impl ShardMachine {
             && i.source == c.origin_node
             && i.source != self.node
             && horizon.is_some_and(|h| c.origin_tx < h)
-            && committed()
+            && committed()?
         {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
@@ -744,3 +752,7 @@ impl StateMachine for ShardMachine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "raft_apply_tests.rs"]
+mod tests;
