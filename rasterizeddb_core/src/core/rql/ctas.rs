@@ -333,17 +333,17 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
 /// is what undoes the `CREATE` a crash cut off from its rows: the empty table
 /// stayed, a materialized view's as a plain one nothing but `DROP TABLE` took.
 pub(crate) fn fills_a_new_table(sql: &str) -> bool {
-    let text = crate::core::sql_scan::after_leading_comments(sql).trim_start();
-    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let text = after_leading_comments(sql);
+    if !starts_with_keyword(text, "CREATE") {
         return crate::core::sql_scan::select_into(text).is_some();
     }
-    let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
-    let kind = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).skip(1).find(|w| !is(w, &["UNLOGGED"]));
-    match kind {
-        Some(word) if is(word, &["MATERIALIZED"]) => true,
-        Some(word) if is(word, &["TABLE"]) => crate::core::rql::join::find_keyword(text, "AS", 0).is_some(),
-        _ => false,
+    let mut made = after_leading_comments(&text["CREATE".len()..]);
+    if starts_with_keyword(made, "UNLOGGED") {
+        made = after_leading_comments(&made["UNLOGGED".len()..]);
     }
+    starts_with_keyword(made, "MATERIALIZED")
+        || (starts_with_keyword(made, "TABLE") && crate::core::rql::join::find_keyword(made, "AS", 0).is_some())
 }
 
 /// `text` without the trailing whitespace-separated `words`, matched
@@ -435,6 +435,7 @@ mod tests {
         for sql in [
             "CREATE TABLE t AS SELECT 1",
             "/* c */ create unlogged table if not exists t (a) using columnar as table s",
+            "CREATE /* c */ TABLE t AS SELECT 1",
             "SELECT a INTO t FROM s",
             "CREATE MATERIALIZED VIEW v AS SELECT 1",
         ] {
