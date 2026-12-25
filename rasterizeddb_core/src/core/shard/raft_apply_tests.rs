@@ -71,3 +71,33 @@ async fn an_entry_is_not_taken_for_applied_because_its_outcome_is_forgotten() {
         assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 2, "origin {origin}");
     }
 }
+
+/// Another leader's entry waits for this node's own before it, whose commit
+/// has begun: its index, durable first, would have the own one skipped after
+/// a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_waits_for_this_nodes_commit_before_it() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 3, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(3, DATABASE, own);
+    // A node and indexes no other test uses: both lists are the process's.
+    let (first, second) = (1_000_000, 1_000_001);
+    machine.apply(first, &entry_of(3, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) })).unwrap();
+    let other = entry_of(2, 900, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waited = !applied.is_finished() && value(&db, 2).await.is_none();
+    unregister_origin(3, DATABASE, own);
+    db.transactions.abort(own);
+    own_settled(first);
+    applied.await.unwrap().unwrap();
+    assert!(waited, "it did not wait");
+    assert_eq!(value(&db, 2).await, Some(2));
+}
