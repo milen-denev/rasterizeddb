@@ -2001,6 +2001,51 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     assert_eq!(ok(&db, &mut s, "SELECT greet(secret)").await, 1);
 }
 
+/// Any word may be a function's name, one that begins a clause too: what it is
+/// given is looked up as any argument is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_of_a_function_called_as_a_clause_reads_nothing_of_the_body() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT)",
+        "INSERT INTO sal VALUES (1, 'ann', 's1'), (2, 'bob', 's2')",
+        "CREATE FUNCTION greet(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT k || name FROM sal WHERE id = 1'",
+        "CREATE FUNCTION nested(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT greet(k)'",
+        "GRANT CREATE ON SCHEMA public TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for sql in [
+        "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO mine VALUES (1, 'm1'), (2, 'm2')",
+        "CREATE FUNCTION using(k text) RETURNS text LANGUAGE sql AS 'SELECT k'",
+        "CREATE FUNCTION update(k text) RETURNS text LANGUAGE sql AS 'SELECT k'",
+        "CREATE FUNCTION join(k text) RETURNS text LANGUAGE sql AS 'SELECT k'",
+        "CREATE FUNCTION called() RETURNS text LANGUAGE sql AS 'SELECT using(secret)'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "SELECT greet(using(secret))",
+        "SELECT greet(update(secret))",
+        "SELECT greet(upper(using(secret)))",
+        "SELECT greet(using(secret)) FROM mine",
+        "SELECT id FROM mine WHERE greet(using(secret)) = 's1ann'",
+        "SELECT greet((SELECT max(using(secret)) FROM mine))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE using(secret) = 's1'))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE join(secret) = 's1'))",
+        "SELECT nested(update(secret))",
+        "SELECT greet(called())",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42703"), "{sql}: {e}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM mine WHERE greet(using(v)) = v || 'ann'").await, 2);
+}
+
 /// A constraint cannot call a function that reads a table with rights its
 /// maker has not; any other is taken as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

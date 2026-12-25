@@ -318,7 +318,7 @@ impl<'a> Text<'a> {
         let mut i = start;
         loop {
             let ends = i >= to
-                || (self.any(i, &["FROM"]) && !self.no_list(i))
+                || (self.any(i, &["FROM"]) && self.opens_list(i, from))
                 || (self.any(i, &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR"])
                     && begins_clause(&self.toks, i));
             if ends || self.punct(i, ',') {
@@ -402,6 +402,69 @@ impl<'a> Text<'a> {
         out.more |= closes && head.is_none() && (cast || of_call.is_none());
         out.unsure([label, head, of_call].into_iter().flatten());
     }
+
+    /// Whether a value is due at `i`, the first token of its text being
+    /// `first`.
+    fn value_due(&self, i: usize, first: usize) -> bool {
+        i == first
+            || match &self.toks[i - 1] {
+                // `OPERATOR(=) a`, `DISTINCT ON (b) a`.
+                Tok::Punct(')') => self
+                    .opener(i - 1)
+                    .is_some_and(|at| self.before(at, 1, &["OPERATOR"]) || (self.before(at, 1, &["ON"]) && self.before(at, 2, &["DISTINCT"]))),
+                Tok::Punct(']' | '.') => false,
+                Tok::Punct(_) => true,
+                Tok::Word { .. } => (self.any(i - 1, BEFORE_A_VALUE) && !self.after_dot(i - 1)) || self.infix(i - 1, first),
+                Tok::Other => false,
+            }
+    }
+
+    /// Whether the word at `i` is an operator: it stands after a value.
+    fn infix(&self, i: usize, first: usize) -> bool {
+        self.any(i, INFIX)
+            && i > first
+            && match &self.toks[i - 1] {
+                Tok::Punct(c) => matches!(c, ')' | ']'),
+                Tok::Word { .. } => !self.any(i - 1, BEFORE_A_VALUE) || self.after_dot(i - 1),
+                Tok::Other => true,
+            }
+    }
+
+    /// Whether the `FROM` at `i`, in what begins at `first`, opens a relation
+    /// list. Before a parenthesis, where a value is due, it is the name of a
+    /// function (`'a' || from(b)`): any word may be one here.
+    fn opens_list(&self, i: usize, first: usize) -> bool {
+        if self.no_list(i) || !self.punct(i + 1, '(') {
+            return !self.no_list(i);
+        }
+        // The `*` of a select list, and not a product.
+        let star = i > first + 1
+            && self.punct(i - 1, '*')
+            && (matches!(self.toks[i - 2], Tok::Punct(',' | '.'))
+                || self.any(i - 2, &["SELECT", "DISTINCT", "ALL", "RETURNING"])
+                || self.before(i, 3, &["TOP"])
+                || self.opener(i - 2).is_some_and(|at| self.before(at, 1, &["ON"])));
+        star || !(self.value_due(i, first) || self.before(i, 1, &["RETURNING"]))
+    }
+
+    /// Whether the word at `i` comes right after the item of a relation list
+    /// that ends at `end`, or after the alias of a join in parentheses.
+    fn follows_item(&self, i: usize, end: Option<usize>) -> bool {
+        end.is_some_and(|end| i == end || (end > 0 && self.punct(end - 1, ')') && alias_at(&self.toks, end).is_some_and(|at| at + 1 == i)))
+    }
+
+    /// Whether the `JOIN` at `i` brings the next relation of the list whose
+    /// last item ends at `end`, and is not a function's name (`ON join(a)`).
+    fn joins(&self, i: usize, first: usize, end: Option<usize>) -> bool {
+        self.follows_item(i, end) || !self.value_due(i, first)
+    }
+
+    /// Whether the `UPDATE` at `i`, in what ends at `hi`, writes the relation
+    /// after it, and is not a function's name (`update(a)`).
+    fn updates(&self, i: usize, hi: usize) -> bool {
+        let named = matches!(self.toks.get(i + 1), Some(Tok::Word { .. })) && !(self.any(i + 1, &["ONLY"]) && self.punct(i + 2, '('));
+        named && (i + 2..hi).any(|at| self.within[at] == self.within[i] && self.any(at, &["SET"]))
+    }
 }
 
 struct Reader<'t, 'a> {
@@ -446,6 +509,8 @@ impl Reader<'_, '_> {
         let mut branch = lo;
         let (mut begun, mut list, mut writes) = (false, false, false);
         let mut target: Option<usize> = None;
+        // Where the last item read ends.
+        let mut end: Option<usize> = None;
         let mut i = lo;
         while i < hi {
             match &text.toks[i] {
@@ -456,6 +521,7 @@ impl Reader<'_, '_> {
                 }
                 Tok::Punct(',') if list => {
                     i = self.item(i + 1, hi, &mut own);
+                    end = Some(i);
                     continue;
                 }
                 Tok::Word { quoted: false, .. } if !text.after_dot(i) => {
@@ -480,14 +546,14 @@ impl Reader<'_, '_> {
                         if let Some((_, start, next, _)) = name_at(&text.toks, i + 1) {
                             self.mark(start..next);
                         }
-                    } else if text.any(i, &["UPDATE"]) && !list && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) {
-                        if !begun {
-                            branch = i;
-                        }
-                        begun = true;
+                    } else if text.any(i, &["UPDATE"]) && !begun && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) && text.updates(i, hi) {
+                        (branch, begun) = (i, true);
                         i = self.item(i + 1, hi, &mut own);
                         continue;
-                    } else if text.any(i, &["INTO"]) && text.before(i, 1, &["INSERT", "MERGE"]) {
+                    } else if text.any(i, &["INTO"])
+                        && text.before(i, 1, &["INSERT", "MERGE"])
+                        && matches!(text.toks.get(i + 1), Some(Tok::Word { .. }))
+                    {
                         begun = true;
                         let inserts = text.before(i, 1, &["INSERT"]);
                         if inserts {
@@ -501,26 +567,32 @@ impl Reader<'_, '_> {
                             }
                         } else {
                             i = self.item(i + 1, hi, &mut own);
+                            end = Some(i);
                         }
                         continue;
-                    } else if text.any(i, &["FROM"]) && begun && !text.no_list(i) {
+                    } else if text.any(i, &["FROM"]) && begun && text.opens_list(i, lo) {
                         list = true;
                         i = self.item(i + 1, hi, &mut own);
+                        end = Some(i);
                         continue;
                     } else if text.any(i, &["USING"]) {
-                        if writes && begun {
+                        // (Neither is the call of a function of that name.)
+                        let follows = text.follows_item(i, end);
+                        if writes && begun && (follows || !text.punct(i + 1, '(') || opens_a_query(text.toks.get(i + 2))) {
                             (list, writes) = (true, false);
                             i = self.item(i + 1, hi, &mut own);
+                            end = Some(i);
                             continue;
                         }
-                        if text.punct(i + 1, '(') {
+                        if list && follows && text.punct(i + 1, '(') {
                             // A join's columns.
                             self.mark(i + 1..text.past(i + 1));
                             i = text.past(i + 1);
                             continue;
                         }
-                    } else if text.any(i, &["JOIN"]) && list {
+                    } else if text.any(i, &["JOIN"]) && list && text.joins(i, lo, end) {
                         i = self.item(i + 1, hi, &mut own);
+                        end = Some(i);
                         continue;
                     } else if text.any(
                         i,
@@ -596,10 +668,12 @@ impl Reader<'_, '_> {
             }
             // A join in parentheses: its items are this list's.
             let mut at = self.item(i + 1, close, own);
+            let mut end = Some(at);
             while at < close {
-                if text.punct(at, ',') || text.any(at, &["JOIN"]) {
+                if text.punct(at, ',') || (text.any(at, &["JOIN"]) && text.joins(at, i + 1, end)) {
                     at = self.item(at + 1, close, own).max(at + 1);
-                } else if text.any(at, &["USING"]) && text.punct(at + 1, '(') {
+                    end = Some(at);
+                } else if text.any(at, &["USING"]) && text.punct(at + 1, '(') && text.follows_item(at, end) {
                     self.mark(at + 1..text.past(at + 1));
                     at = text.past(at + 1);
                 } else {
@@ -874,35 +948,6 @@ impl<'a> Scope<'a> {
             || (0..self.names.len()).any(|i| self.names[i] && self.text.word(i).is_some_and(|w| w.eq_ignore_ascii_case(label)))
     }
 
-    /// Whether a value is due at `i`, the first token of its text being
-    /// `first`.
-    fn value_due(&self, i: usize, first: usize) -> bool {
-        i == first
-            || match &self.text.toks[i - 1] {
-                // `OPERATOR(=) a`, `DISTINCT ON (b) a`.
-                Tok::Punct(')') => {
-                    let t = &self.text;
-                    t.opener(i - 1).is_some_and(|at| t.before(at, 1, &["OPERATOR"]) || (t.before(at, 1, &["ON"]) && t.before(at, 2, &["DISTINCT"])))
-                }
-                Tok::Punct(']' | '.') => false,
-                Tok::Punct(_) => true,
-                Tok::Word { .. } => (self.text.any(i - 1, BEFORE_A_VALUE) && !self.text.after_dot(i - 1)) || self.infix(i - 1, first),
-                Tok::Other => false,
-            }
-    }
-
-    /// Whether the word at `i` is an operator: it stands after a value.
-    fn infix(&self, i: usize, first: usize) -> bool {
-        let t = &self.text;
-        t.any(i, INFIX)
-            && i > first
-            && match &t.toks[i - 1] {
-                Tok::Punct(c) => matches!(c, ')' | ']'),
-                Tok::Word { .. } => !t.any(i - 1, BEFORE_A_VALUE) || t.after_dot(i - 1),
-                Tok::Other => true,
-            }
-    }
-
     /// Whether the word at `i` is of the `FOR [NO KEY] UPDATE` or `FOR [KEY]
     /// SHARE` of a query, and not the length in `substring(a FROM 1 FOR key)`.
     fn locks(&self, i: usize, first: usize) -> bool {
@@ -919,7 +964,7 @@ impl<'a> Scope<'a> {
     /// of the language there, or names no value: told by what is beside it.
     fn no_column(&self, i: usize, first: usize) -> bool {
         let t = &self.text;
-        let due = self.value_due(i, first);
+        let due = self.text.value_due(i, first);
         // The type after `::` or in a CAST, a label, a collation.
         if i > first && (t.before(i, 1, &["AS", "COLLATE"]) || (i > first + 1 && t.punct(i - 1, ':') && t.punct(i - 2, ':'))) {
             return true;
@@ -1038,7 +1083,7 @@ impl<'a> Scope<'a> {
         if within <= first || !(within..i).any(selects) {
             return false;
         }
-        if !self.value_due(i, first) {
+        if !self.text.value_due(i, first) {
             return self.ends_select_item(i);
         }
         // `ORDER BY a`, `GROUP BY b, a`: the whole of an item.
@@ -1061,7 +1106,7 @@ impl<'a> Scope<'a> {
         (within..i).any(|at| {
             t.within[at] == within
                 && t.word(at).is_some_and(|w| w == word)
-                && (t.before(at, 1, &["AS"]) || (self.ends_select_item(at) && (!self.value_due(at, first) || self.whole_item(at))))
+                && (t.before(at, 1, &["AS"]) || (self.ends_select_item(at) && (!self.text.value_due(at, first) || self.whole_item(at))))
         })
     }
 
@@ -1281,7 +1326,7 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
                 && !(i > 0 && t.punct(i - 1, ':'))
                 && !parameters.iter().any(|p| p.eq_ignore_ascii_case(label))
                 && !scope.items.iter().any(|item| item.function.is_some() && item.label.eq_ignore_ascii_case(label))
-                && scope.value_due(i, 0)
+                && scope.text.value_due(i, 0)
             {
                 // The whole row.
                 edits.insert((from, to), name.clone());
@@ -1581,6 +1626,52 @@ mod tests {
         // A relation called as an item of the body's own WITH.
         let own = "WITH mine AS (SELECT secret AS v FROM sal) SELECT max(v) FROM mine";
         assert_eq!(bound("SELECT f((SELECT max(v) FROM mine))", own).err().map(|e| e.0), Some("0A000"));
+    }
+
+    /// Any word may be a function's name: what one is given is looked up as
+    /// any argument is, and is no list of columns and no relation.
+    #[test]
+    fn the_arguments_of_a_function_called_as_a_word_of_a_query_are_looked_up() {
+        for sql in [
+            "SELECT f(using(secret))",
+            "SELECT f(update(secret))",
+            "SELECT f(upper(using(secret)))",
+            "SELECT f(using(secret)) FROM mine",
+            "SELECT f((SELECT max(using(secret)) FROM mine))",
+            "SELECT f((SELECT max(v) FROM mine WHERE using(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE join(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE update(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE from(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine GROUP BY v HAVING from(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine JOIN other ON join(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine JOIN other ON using(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM (mine JOIN other ON true AND join(secret) = 'a')))",
+            "SELECT f((SELECT max(v) FROM (mine JOIN other ON true AND using(secret) = 'a')))",
+            "SELECT f(('a', 'b') IN (SELECT from('a'), secret))",
+            "SELECT f(('a', 'b') IN (SELECT 2 * from('a'), secret))",
+            "SELECT f(delete('a') || using(secret))",
+            "SELECT f(delete('a') || from(secret))",
+        ] {
+            assert_eq!(bound(sql, BODY).err().map(|e| e.0), Some("42703"), "{sql}");
+        }
+        // Those of a query are read as before.
+        for (arg, want) in [
+            ("(SELECT max(v) FROM (mine JOIN other USING (id)))", "(SELECT max(v) FROM (mine JOIN other USING (id)))"),
+            ("(SELECT max(v) FROM mine CROSS JOIN (other JOIN seen USING (id)))", "(SELECT max(v) FROM mine CROSS JOIN (other JOIN seen USING (id)))"),
+            ("(SELECT max(v) FROM mine JOIN (other JOIN seen USING (id)) o USING (id))", "(SELECT max(v) FROM mine JOIN (other JOIN seen USING (id)) o USING (id))"),
+        ] {
+            assert_eq!(bound(&format!("SELECT f({arg})"), BODY).unwrap().args, [want]);
+        }
+        written("SELECT f((SELECT max(id) FROM (SELECT * FROM (mine)) q))", BODY, "(SELECT max(\"q\".id) FROM (SELECT * FROM (mine)) q)", &["q"]);
+        written("WITH o AS (SELECT 1) UPDATE mine SET v = f(id)", BODY, "\"mine\".id", &["mine"]);
+        written("UPDATE ONLY mine m SET v = f(id)", BODY, "\"m\".id", &["m"]);
+        written("DELETE FROM mine USING other WHERE f(v || w) = 'a'", UNTOLD, "\"mine\".v || \"other\".w", &["mine", "other"]);
+        written(
+            "MERGE INTO mine m USING (SELECT id AS n FROM other) o ON m.id = o.n WHEN MATCHED THEN UPDATE SET v = f(n)",
+            UNTOLD,
+            "\"o\".n",
+            &["o"],
+        );
     }
 
     #[test]
