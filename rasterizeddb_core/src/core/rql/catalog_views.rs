@@ -2113,7 +2113,7 @@ pub(crate) async fn model_for(
     let mut model = crate::core::rql::catalog_model::build_model(database, view_tx, gathered, &shared_declarations, &ready_of, &sizes).await;
     let temporaries = listed_temporaries(database, &dropped);
     if !temporaries.is_empty() {
-        for (_, real) in &temporaries {
+        for (_, real) in temporaries.iter().filter(|(_, real)| database.has_table(real)) {
             let (bytes, tuples, index_bytes) = relation_size(database, real).await?;
             sizes.insert(real.clone(), (bytes as i64, tuples, index_bytes as i64));
         }
@@ -2136,11 +2136,12 @@ fn listed_temporary_views(views: &[crate::core::rql::views::ViewDef]) -> Vec<(St
         .collect()
 }
 
-/// The session's temporary tables, (the name it writes, the real one), less
-/// those its block has dropped.
+/// The session's temporary tables and sequences, (the name it writes, the
+/// real one), less those its block has dropped.
 fn listed_temporaries(database: &Arc<Database>, dropped: &[String]) -> Vec<(String, String)> {
     let own = crate::core::rql::own_temporaries::all();
-    let there = |real: &str| database.has_table(real) && !dropped.iter().any(|d| d.eq_ignore_ascii_case(real));
+    let sequence = |real: &str| crate::core::rql::sequence_catalog::temporary_def(database, real).is_some();
+    let there = |real: &str| (database.has_table(real) || sequence(real)) && !dropped.iter().any(|d| d.eq_ignore_ascii_case(real));
     own.iter().flat_map(|own| own.iter()).filter(|(_, real)| there(real)).cloned().collect()
 }
 
@@ -2205,7 +2206,8 @@ async fn build(
         .filter(|name| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)))
         .collect();
     let temporaries = match view {
-        "tables" | "columns" => listed_temporaries(database, &dropped),
+        "tables" | "columns" => listed_temporaries(database, &dropped).into_iter().filter(|(_, real)| database.has_table(real)).collect(),
+        "sequences" | "pg_sequences" => listed_temporaries(database, &dropped),
         _ => Vec::new(),
     };
     // Every sequence: those `CREATE SEQUENCE` made, and those a column's
@@ -2369,13 +2371,33 @@ async fn build(
             let readable = |name: &str| {
                 reader.as_deref().is_none_or(|role| sequence_catalog::allowed(database, &acl, role, "currval", name, &implicit))
             };
-            let rows = sequences
-                .iter()
-                .map(|seq| match view {
+            // An identity column's is a part of the column in the standard.
+            let identities: Vec<String> = match view {
+                "sequences" => sequence_catalog::implicit_sequences(database)
+                    .into_iter()
+                    .filter(|(_, table, column)| {
+                        database.schema_view(table).is_some_and(|v| crate::core::rql::column_default::identity_of(column, &v.schema().defaults).is_some())
+                    })
+                    .map(|(name, _, _)| name)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut own = crate::core::rql::catalog_model::Model::default();
+            if !temporaries.is_empty() {
+                own.list_temporaries(database, &temporaries, &Default::default());
+            }
+            let me = crate::core::cancel::reader().map_or_else(|| "postgres".to_string(), |r| r.user);
+            let rows = own
+                .temporary_sequences()
+                .filter(|(_, _, identity)| !identity || view == "pg_sequences")
+                .map(|(shown, seq, _)| (shown, seq, true))
+                .chain(sequences.iter().filter(|s| !identities.contains(&s.name)).map(|s| (s.name.as_str(), s, false)))
+                .map(|(shown, seq, temporary)| (if temporary { crate::core::rql::own_temporaries::SCHEMA } else { SCHEMA }, shown, seq, temporary))
+                .map(|(schema, shown, seq, temporary)| match view {
                     "sequences" => vec![
                         text(&database.name),
-                        text(SCHEMA),
-                        text(&seq.name),
+                        text(schema),
+                        text(shown),
                         text(&seq.data_type),
                         text(&seq.start.to_string()),
                         text(&seq.min.to_string()),
@@ -2391,8 +2413,8 @@ async fn build(
                         V::I(0),
                     ],
                     _ => vec![
-                        text(SCHEMA),
-                        text(&seq.name),
+                        text(schema),
+                        text(shown),
                         text(&seq.data_type),
                         V::I(seq.start),
                         V::I(seq.min),
@@ -2400,8 +2422,8 @@ async fn build(
                         V::I(seq.increment),
                         V::B(seq.cycle),
                         V::I(seq.cache),
-                        seq.last.filter(|_| readable(&seq.name)).map_or(V::N, V::I),
-                        owner(seq.table.as_deref().unwrap_or(&seq.name)),
+                        seq.last.filter(|_| temporary || readable(&seq.name)).map_or(V::N, V::I),
+                        if temporary { text(&me) } else { owner(seq.table.as_deref().unwrap_or(&seq.name)) },
                     ],
                 })
                 .collect();

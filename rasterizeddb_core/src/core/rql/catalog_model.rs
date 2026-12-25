@@ -1134,6 +1134,17 @@ impl Model {
         }
     }
 
+    /// The sequences [`Self::list_temporaries`] listed: the name each is shown
+    /// by, its facts, and whether an identity column's.
+    pub(crate) fn temporary_sequences(&self) -> impl Iterator<Item = (&str, &crate::core::rql::catalog_views::SequenceRow, bool)> {
+        self.sequences.iter().filter_map(|seq| {
+            let (oid, _) = self.real_names.iter().find(|(_, real)| *real == seq.name)?;
+            let shown = self.temporaries.iter().find(|r| r.oid == *oid && r.kind == "S")?;
+            let identity = self.owned_sequences.iter().any(|(sequence, _, _, identity)| sequence == oid && *identity);
+            Some((shown.name.as_str(), seq, identity))
+        })
+    }
+
     /// Lists the session's temporary views, (the name it writes, the real
     /// one), which the model was built with under their real names, as its
     /// temporary tables are listed.
@@ -1215,7 +1226,7 @@ impl Model {
                     increment: 1,
                     cycle: false,
                     cache: 1,
-                    last: None,
+                    last: crate::core::rql::sequence::current(database.id, &counter).filter(|v| *v > 0),
                     table: Some(real.clone()),
                 });
                 self.temporaries.push(temporary_sequence(oid, shown, owner));
