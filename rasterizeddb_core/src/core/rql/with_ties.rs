@@ -49,7 +49,9 @@ pub(crate) fn rewrite(sql: &str) -> Result<Option<String>, String> {
 fn as_limit(t: &Text<'_>, with: usize) -> Result<Option<(usize, usize, String)>, String> {
     let up = t.t[with].up;
     let (lo, hi) = if up == NONE { (0, t.t.len()) } else { (up + 1, t.t[up].mate) };
-    let Some(select) = t.find(lo, with, &["SELECT"]) else { return Ok(None) };
+    // (`CREATE TABLE … AS SELECT`: after an `AS` it is a name to `find`.)
+    let made = || t.is(lo, "CREATE").then(|| (lo + 1..with).find(|&i| t.t[i].up == up && t.is(i, "SELECT"))).flatten();
+    let Some(select) = t.find(lo, with, &["SELECT"]).or_else(made) else { return Ok(None) };
     // (`(SELECT …) UNION SELECT …`: the first is in parentheses.)
     if select > lo && (t.is_any(select - 1, SETS) || t.is_any(select - 1, &["ALL", "DISTINCT"])) {
         return Ok(None);
@@ -188,6 +190,10 @@ mod tests {
             (
                 "SELECT * FROM t WHERE b > 1 ORDER BY a DESC FETCH FIRST 3 ROWS WITH TIES",
                 "LIMIT (SELECT count(*) FROM (SELECT rank() OVER (ORDER BY a DESC) AS reach FROM t WHERE b > 1) AS __ties WHERE __ties.reach <= (3))",
+            ),
+            (
+                "CREATE TABLE u AS SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES",
+                "LIMIT (SELECT count(*) FROM (SELECT rank() OVER (ORDER BY a) AS reach FROM t) AS __ties WHERE __ties.reach <= (3))",
             ),
             (
                 "SELECT a + 1 AS n FROM t ORDER BY n FETCH FIRST ROW WITH TIES",
