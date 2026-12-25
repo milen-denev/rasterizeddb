@@ -1507,3 +1507,34 @@ async fn a_table_made_from_a_query_inside_another_statement_reads_what_the_role_
         }
     }
 }
+
+/// `SELECT … INTO` that another statement runs makes a table as `CREATE TABLE
+/// … AS` does: of what the role may read, its own, and where it may make one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_select_into_inside_another_statement_is_a_create_table_as() {
+    let (db, mut s) = with_narrow_reads().await;
+    for (n, query) in ["SELECT * INTO {t} FROM bv", "SELECT id, a INTO {t} FROM cg"].iter().enumerate() {
+        for (made, sql) in [
+            (format!("e{n}"), format!("EXPLAIN ANALYZE {query}")),
+            (format!("d{n}"), format!("DO $$ BEGIN EXECUTE '{query}'; END $$")),
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &made)).await;
+            assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {made}")).await, 2, "{sql}");
+            ok(&db, &mut s, &format!("DROP TABLE {made}")).await;
+        }
+    }
+    let run = |query: &str| [format!("EXPLAIN ANALYZE {query}"), format!("DO $$ BEGIN EXECUTE '{query}'; END $$")];
+    for sql in run("SELECT * INTO no FROM base").into_iter().chain(run("SELECT secret INTO no FROM cg")) {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC, worker").await;
+    act_as(&mut s, Some("worker"));
+    for sql in run("SELECT * INTO no FROM bv") {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("permission denied for schema public"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    refused(&db, &mut s, "SELECT * FROM no").await;
+}
