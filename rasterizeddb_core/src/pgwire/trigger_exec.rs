@@ -6188,6 +6188,12 @@ fn project(
             let values = match names.last() {
                 None => {
                     let text = text.as_ref().filter(|_| open.iter().any(Option::is_some));
+                    // (`"K"` is the row's beside a relation with a `k`.)
+                    let spelt = |text: &&crate::core::rql::call_scope::Text<'_>| {
+                        column.as_ref().is_some_and(|c| fields.iter().any(|f| f.name == *c))
+                            && text.is_spelt_by_none(begin, &|name: &str| read.columns(name))
+                    };
+                    let text = text.filter(|text| !spelt(text));
                     match text.map_or(Some(false), |text| text.is_own(begin, &|name: &str| read.columns(name))) {
                         Some(true) => {
                             out.push_str(written);

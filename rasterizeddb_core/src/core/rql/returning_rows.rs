@@ -296,7 +296,10 @@ fn asks_a_query(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Cl
         }
         match qualifies(toks, at) {
             Some(name) => name == label && !text.has_label(&label),
-            None => own.iter().any(|c| c.eq_ignore_ascii_case(&word)) && text.is_own(begin, columns) == Some(false),
+            None => {
+                own.iter().any(|c| c.eq_ignore_ascii_case(&word)) && text.is_own(begin, columns) == Some(false)
+                    || own.contains(&word) && text.is_spelt_by_none(begin, columns)
+            }
         }
     })
 }
