@@ -949,6 +949,20 @@ async fn forget(db: &Arc<Database>) -> crate::core::mvcc::TxId {
     db.transactions.try_forget()
 }
 
+/// [`forget`], until `x` is forgotten. (An instance of a table that another
+/// has replaced holds its place until its vacuum task sees that it is gone.)
+async fn forget_past(db: &Arc<Database>, x: crate::core::mvcc::TxId) -> crate::core::mvcc::TxId {
+    let mut forgotten = forget(db).await;
+    for _ in 0..600 {
+        if forgotten > x {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        forgotten = db.transactions.try_forget();
+    }
+    forgotten
+}
+
 /// The copy a block holds of a table keeps the stamps of a transaction that
 /// rolled back before it, and no sweep looks at it: that one is not forgotten
 /// while the copy may go back, or its row would be there after a ROLLBACK or
@@ -986,7 +1000,7 @@ async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
 
             let db = end_block(db, root, if crash { End::Crash } else { End::Rollback }, dir.path()).await;
             assert_eq!(ids(&db, "t").await, 1, "{what}: the rolled-back row came back");
-            let forgotten = forget(&db).await;
+            let forgotten = forget_past(&db, x).await;
             assert!(forgotten > x, "{what}: forgotten below {forgotten} only: something still holds {x}");
             assert_eq!(ids(&db, "t").await, 1, "{what}: once forgotten");
             shut(db, dir.path());
@@ -1012,7 +1026,10 @@ async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
         exec(&db, &format!("CREATE TABLE {table} (id INT)")).await.expect("create");
         let tx = db.transactions.begin();
         if commits {
-            db.transactions.commit(tx);
+            // On disk, as a block's COMMIT is before it is answered.
+            db.commit_written_transaction(tx).expect("commit");
+            db.transactions.flush_deferred().expect("outcome");
+            db.sync_own_location().expect("sync");
         } else {
             db.transactions.abort(tx);
         }
@@ -1020,7 +1037,7 @@ async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
         rewrite::write_intent(&block_ddl::intent_path(&root, tx, 0), &block_ddl::encode(tx, &undo)).expect("intent");
         ended.push(tx);
     }
-    let forgotten = forget(&db).await;
+    let forgotten = forget_past(&db, ended[1]).await;
     assert!(ended.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {ended:?}");
     shut(db, dir.path());
 

@@ -353,7 +353,16 @@ async fn what_was_undone_stays_so_when_its_outcome_is_forgotten() {
                         t.neutralize_aborted_now().await.unwrap();
                     }
                 }
-                let forgotten = db.transactions.try_forget();
+                let mut forgotten = db.transactions.try_forget();
+                // (A replaced instance of a table holds its place until its
+                // vacuum task sees that it is gone.)
+                for _ in 0..600 {
+                    if undone.iter().all(|tx| *tx < forgotten) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    forgotten = db.transactions.try_forget();
+                }
                 assert!(undone.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {undone:?}");
             } else if round == "forgotten" {
                 drop(s);
