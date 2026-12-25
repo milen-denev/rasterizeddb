@@ -150,6 +150,34 @@ async fn an_upsert_of_many_rows_waits_for_one_of_them() {
     }
 }
 
+/// An autocommit `UPDATE … FROM` or `DELETE … USING` waits for a row that
+/// another transaction has, one past its first batch of rows too: that batch
+/// had logged the statement's outcome, and it could not be run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_write_waits_for_a_row_past_its_first_batch() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE TABLE ws (id INT PRIMARY KEY)").await;
+    ok(&db, &mut a, "INSERT INTO ws SELECT g FROM generate_series(1, 300) g").await;
+    for held in ["SELECT * FROM wt WHERE id = 250 FOR UPDATE", "UPDATE wt SET v = 1000 WHERE id = 250"] {
+        for (write, left) in [("UPDATE wt SET v = wt.v + ws.id FROM ws WHERE ws.id = wt.id", "300"), ("DELETE FROM wt USING ws WHERE ws.id = wt.id", "0")] {
+            ok(&db, &mut a, "DROP TABLE IF EXISTS wt").await;
+            ok(&db, &mut a, "CREATE TABLE wt (id INT PRIMARY KEY, v INT)").await;
+            ok(&db, &mut a, "INSERT INTO wt SELECT g, g FROM generate_series(1, 300) g").await;
+            ok(&db, &mut a, "BEGIN").await;
+            ok(&db, &mut a, held).await;
+            tokio::join!(ok(&db, &mut b, write), async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                ok(&db, &mut a, "COMMIT").await;
+            });
+            assert_eq!(cells(&db, &mut a, "SELECT count(*) FROM wt").await, [left], "{held}; {write}");
+            let sum = if held.starts_with("UPDATE") { 91050 } else { 90300 };
+            let of = format!("SELECT count(*) FROM wt HAVING count(*) = 0 OR sum(v) = {sum}");
+            assert_eq!(cells(&db, &mut a, &of).await, [left], "{held}; {write}");
+        }
+    }
+}
+
 /// The same where the key is of several columns, where a later row's key is
 /// one an earlier row's update gave up, and where one row breaks a CHECK.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
