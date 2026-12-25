@@ -4770,11 +4770,30 @@ async fn build_table_as(
     let column_list: Vec<String> = names.iter().map(|name| quote_ident(name)).collect();
     let column_list = column_list.join(", ");
     let count = rows.count();
+    let head = format!("INSERT INTO {} ({column_list})", statement.name);
     let filled: Result<(), String> = async {
+        use crate::core::rql::insert_lane::{Cell, Given, Later};
+        // The first rows go by the statement (`insert_lane`).
+        let mut direct = Later::new(None);
         loop {
             let chunk = rows.next_piece()?;
             if chunk.is_empty() {
                 break;
+            }
+            let whole = chunk.iter().all(|row| row.columns.len() >= columns.len());
+            if whole && let Some(lane) = direct.get(columns.len(), database, tx).await {
+                let given = |lane: &crate::core::rql::insert_lane::Lane, row: usize, at: usize| {
+                    let (cell, column) = (&chunk[row].columns[at], &columns[at]);
+                    let scale = column.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+                    let held = Cell { ty: cell_type(column, cell), bytes: cell.data.into_slice(), scale, zoned: None };
+                    match lane.stored(at, &held) {
+                        Some(stored) => Ok(stored),
+                        None => cell_literal(column, cell).map(|text| Given::Literal(text.into())).ok_or_else(String::new),
+                    }
+                };
+                if lane.write(chunk.len(), &given, database, 0, tx).await? {
+                    continue;
+                }
             }
             let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
             for row in &chunk {
@@ -4791,11 +4810,12 @@ async fn build_table_as(
                 tuples.push(format!("({})", parts.join(", ")));
             }
             crate::core::rql::executor::run_statement(
-                &format!("INSERT INTO {} ({}) VALUES {}", statement.name, column_list, tuples.join(", ")),
+                &format!("{head} VALUES {}", tuples.join(", ")),
                 database,
                 tx,
             )
             .await?;
+            direct.after(&head);
         }
         Ok(())
     }
@@ -5271,6 +5291,9 @@ async fn fill_with(
     temps.push(temp.to_string());
     let mut room = crate::core::large_memory::Growth::in_engine();
     let (mut given, mut bytes) = (0u64, 0u64);
+    let head = format!("INSERT INTO {temp} ({})", names.join(", "));
+    // The first rows go by the statement (`insert_lane`).
+    let mut direct = crate::core::rql::insert_lane::Later::new(None);
     while given < most {
         crate::core::cancel::go_on()?;
         let chunk = filling.next_rows(TABLE_AS_FILL_ROWS.min((most - given) as usize))?;
@@ -5280,14 +5303,29 @@ async fn fill_with(
         given += chunk.len() as u64;
         bytes += chunk.iter().map(|row| ROW_BYTES + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum::<u64>();
         room.hold(bytes)?;
+        if chunk.iter().all(|row| row.len() == names.len())
+            && let Some(lane) = direct.get(names.len(), database, tx).await
+        {
+            let value = |_: &crate::core::rql::insert_lane::Lane, row: usize, at: usize| {
+                Ok::<_, String>(crate::core::rql::insert_lane::Given::Literal(chunk[row][at].as_str().into()))
+            };
+            if lane
+                .write(chunk.len(), &value, database, 0, tx)
+                .await
+                .map_err(|e| crate::core::notice::within(&format!("could not fill '{alias}'"), &e))?
+            {
+                continue;
+            }
+        }
         let tuples: Vec<String> = chunk.iter().map(|row| format!("({})", row.join(", "))).collect();
         crate::core::rql::executor::run_statement(
-            &format!("INSERT INTO {} ({}) VALUES {}", temp, names.join(", "), tuples.join(", ")),
+            &format!("{head} VALUES {}", tuples.join(", ")),
             database,
             tx,
         )
         .await
         .map_err(|e| crate::core::notice::within(&format!("could not fill '{alias}'"), &e))?;
+        direct.after(&head);
     }
     crate::core::cancel::temporary_holds(temp, room);
     Ok(given)

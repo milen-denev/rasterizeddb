@@ -55,6 +55,8 @@ pub(crate) mod conflict_wait;
 /// A joined write's lost rows, locked before its next attempt.
 pub(crate) mod lock_first;
 pub mod cte;
+/// The rows of an `INSERT … SELECT` after its first, stored many at a time.
+pub(crate) mod insert_lane;
 pub(crate) mod ctas;
 pub(crate) mod distinct_on;
 pub(crate) mod join_on;
