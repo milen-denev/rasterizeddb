@@ -107,3 +107,26 @@ async fn a_trigger_reads_a_char_column_without_its_padding() {
     let returned = rows(&c, "UPDATE t SET vc = 'q' WHERE id = 1 RETURNING k, k AS other, '[' || k || ']'").await;
     assert_eq!(returned, "ab  |ab  |[ab]");
 }
+
+/// A record's `character(n)` field is written into a statement as a string.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_reads_a_char_column_as_text() {
+    let (_server, c) = started(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, k CHAR(4))",
+        "CREATE TABLE seen (id INT PRIMARY KEY, r text)",
+        "INSERT INTO t VALUES (1, 'ab')",
+    ])
+    .await;
+    rows(
+        &c,
+        "DO $$ DECLARE r record; v text; BEGIN
+           SELECT k INTO r FROM t WHERE id = 1;
+           v := (r.k LIKE '%x%')::text;
+           INSERT INTO seen VALUES (1, v);
+           v := (r.k LIKE 'ab%')::text;
+           INSERT INTO seen VALUES (2, v);
+         END $$",
+    )
+    .await;
+    assert_eq!(rows(&c, "SELECT r FROM seen ORDER BY id").await, "false true");
+}

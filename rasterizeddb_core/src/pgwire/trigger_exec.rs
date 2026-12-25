@@ -535,7 +535,9 @@ fn assign_row(
         let mut row = row.unwrap_or_else(|| vec![None; names.len()]);
         row.resize(names.len(), None);
         for ((name, oid), value) in names.iter().zip(types.iter().chain(std::iter::repeat(&0))).zip(row) {
-            let cast = cast_of_oid(*oid).unwrap_or("").to_string();
+            // A `character(n)` field is text, as it was: written with a cast
+            // it is refused where a statement reads a bare string.
+            let cast = cast_of_oid(*oid).map_or("", |c| if c == "bpchar" { "text" } else { c }).to_string();
             vars.push((format!("{prefix}{}", name.to_ascii_lowercase()), cast, value));
         }
         return Ok(());
