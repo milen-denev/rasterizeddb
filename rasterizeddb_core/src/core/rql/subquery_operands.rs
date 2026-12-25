@@ -175,6 +175,36 @@ fn own_names(sql: &str) -> Option<String> {
     });
     names.sort();
     names.dedup();
+    named_in_queries(sql, &names, Some((from, from_end)))
+}
+
+/// [`own_names`] of an `UPDATE` or a `DELETE`, whose outer relation is the one
+/// it writes: `UPDATE t … WHERE (SELECT t.id = r.m FROM (SELECT max(id) m FROM
+/// t) r)` was "missing FROM-clause entry for table t".
+pub(super) fn own_names_in_write(sql: &str, delete: bool) -> Option<String> {
+    use super::whole_rows::{Kind, Text};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"select") {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    let mut at = if delete { 2 } else { 1 };
+    at += usize::from(t.is(at, "ONLY"));
+    let mut past = at + 1;
+    while t.kind(past) == Some(Kind::Dot) {
+        (at, past) = (past + 1, past + 2);
+    }
+    past += usize::from(t.is(past, "AS"));
+    let aliased = matches!(t.kind(past), Some(Kind::Word | Kind::Quoted)) && !t.is_any(past, &["SET", "WHERE", "USING", "RETURNING"]);
+    let name = t.name(if aliased { past } else { at })?;
+    let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(&name));
+    if !plain { None } else { named_in_queries(sql, &[name], None) }
+}
+
+/// The queries in parentheses in `sql`, those of its `FROM` list aside, each
+/// with its own relations called by one of `names` under another ([`own_name`]).
+fn named_in_queries(sql: &str, names: &[String], from_list: Option<(usize, usize)>) -> Option<String> {
     let bytes = sql.as_bytes();
     let mut out = String::new();
     let (mut copied, mut i) = (0usize, 0usize);
@@ -183,14 +213,14 @@ fn own_names(sql: &str) -> Option<String> {
             i = end.max(i + 1);
             continue;
         }
-        if i == from {
-            i = from_end.max(i + 1);
+        if let Some((_, end)) = from_list.filter(|(from, _)| i == *from) {
+            i = end.max(i + 1);
             continue;
         }
         if bytes[i] == b'(' && opens_a_query(sql, i) {
             let close = matching_paren(sql, i)?;
             let mut body: Option<String> = None;
-            for name in &names {
+            for name in names {
                 if let Some(text) = own_name(body.as_deref().unwrap_or(&sql[i + 1..close]), name) {
                     body = Some(text);
                 }
@@ -930,6 +960,26 @@ mod tests {
     use super::*;
 
     /// Breaks when a test beside a window or in a `HAVING` stays as written.
+    #[test]
+    fn a_writes_own_relation_is_told_from_one_a_subquery_reads() {
+        let write = |sql: &str, delete: bool| super::own_names_in_write(sql, delete);
+        assert_eq!(
+            write("UPDATE t SET a = 1 WHERE (SELECT t.id = r.m FROM (SELECT max(id) m FROM t) r)", false).as_deref(),
+            Some("UPDATE t SET a = 1 WHERE (SELECT t.id = r.m FROM (SELECT max(id) m FROM t AS __own_t) r)")
+        );
+        assert_eq!(
+            write("DELETE FROM t WHERE (SELECT t.id = r.m FROM (SELECT max(id) m FROM t) r)", true).as_deref(),
+            Some("DELETE FROM t WHERE (SELECT t.id = r.m FROM (SELECT max(id) m FROM t AS __own_t) r)")
+        );
+        for (sql, delete) in [
+            ("UPDATE t q SET a = 1 WHERE (SELECT q.id = r.m FROM (SELECT max(id) m FROM t) r)", false),
+            ("UPDATE t SET a = 1 WHERE id = (SELECT max(id) FROM t)", false),
+            ("DELETE FROM t WHERE id IN (SELECT t.id FROM t)", true),
+        ] {
+            assert_eq!(write(sql, delete), None, "{sql}");
+        }
+    }
+
     #[test]
     fn a_window_or_a_having_is_read_of_a_derived_table() {
         assert_eq!(

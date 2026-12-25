@@ -4054,6 +4054,9 @@ pub(crate) fn exists_other_than_for_tests(inner: &str, outer: &[String], negated
 /// counted (`exists_as_counts`); `None` when it holds none. `by_values`: see
 /// [`has_null_key`].
 fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool, by_values: bool) -> Option<Result<WriteWhere, String>> {
+    if let Some(own) = crate::core::rql::subquery_operands::own_names_in_write(sql, delete) {
+        return Some(Ok(WriteWhere::Plain(own)));
+    }
     let in_from = subquery_select_list_functions(sql);
     let sql = in_from.as_deref().unwrap_or(sql);
     let qualified = qualify_outer_function_args(sql);
