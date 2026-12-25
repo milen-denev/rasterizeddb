@@ -179,11 +179,12 @@ impl UserTypes {
         let oid = self.domain(oid).map_or(oid, |d| self.base_of(d).0);
         if crate::core::rql::expr::is_one_literal(text) {
             let inner = &text[1..text.len() - 1];
-            if matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700)
-                && inner.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                && inner.parse::<f64>().is_ok()
-            {
-                return Some(inner.to_string());
+            // Bare are an `integer` and a `numeric` with a point; a number of
+            // another type is quoted, for without it it reads as one of those.
+            let digits = inner.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            if digits && matches!((oid, inner.contains('.')), (23, false) | (1700, true)) && inner.parse::<f64>().is_ok() {
+                let number = inner.parse::<i32>().map_or_else(|_| inner.to_string(), |n| n.to_string());
+                return Some(if number.starts_with('.') { format!("0{number}") } else { number });
             }
             if oid == 16 {
                 match inner.trim().to_ascii_lowercase().as_str() {
@@ -200,6 +201,15 @@ impl UserTypes {
             };
             return Some(format!("{text}::{ty}"));
         }
+        let whole_part;
+        let (sign, unsigned) = text.strip_prefix('-').map_or(("", text), |rest| ("-", rest));
+        let text = match unsigned.strip_prefix('.') {
+            Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                whole_part = format!("{sign}0{unsigned}");
+                whole_part.as_str()
+            }
+            _ => text,
+        };
         let digits = text.strip_prefix('-').unwrap_or(text);
         if digits.starts_with(|c: char| c.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             let negative = digits.len() < text.len();
