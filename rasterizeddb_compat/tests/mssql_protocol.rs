@@ -2828,7 +2828,12 @@ async fn tiberius_tinyint_cast_and_openjson() {
     // The cast's own value and type, at both ends of the range.
     let r = batch(&mut c, "SELECT CAST(0 AS tinyint), CAST(255 AS tinyint), CAST(N'7' AS tinyint), CAST(1.6 AS tinyint), CAST(NULL AS tinyint)").await.unwrap();
     let got: Vec<Option<u8>> = (0..5).map(|k| r[0][0].get::<u8, _>(k)).collect();
-    assert_eq!(got, [Some(0), Some(255), Some(7), Some(2), None]);
+    assert_eq!(got, [Some(0), Some(255), Some(7), Some(1), None]);
+    // A fraction is cut (1.6 is 1); a string that holds one is no whole number.
+    for sql in ["SELECT CAST(N'1.6' AS tinyint)", "SELECT CAST(N'1.6' AS int)"] {
+        let e = batch(&mut c, sql).await.expect_err(sql);
+        assert_eq!(number(&e), Some(245), "{sql}: {e}");
+    }
     // Past it: an overflow, never the low byte.
     for sql in ["SELECT CAST(256 AS tinyint)", "SELECT CAST(-1 AS tinyint)", "SELECT CAST(N'300' AS tinyint)", "SELECT [Id] FROM [State] WHERE [Watermark] = CAST(999 AS tinyint)"] {
         let e = batch(&mut c, sql).await.expect_err(sql);
