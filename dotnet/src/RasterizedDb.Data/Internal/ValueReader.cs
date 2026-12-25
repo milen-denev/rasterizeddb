@@ -42,6 +42,7 @@ internal static class Tag
     /// <summary><c>timestamp</c> (no zone): the same eight bytes as <see cref="DateTime"/>.</summary>
     public const byte Timestamp = 46;
     public const byte JsonText = 47;
+    public const byte Cidr = 52;
     public const byte Null = 253;
 
     /// <summary>
@@ -438,7 +439,7 @@ internal static class ValueReader
             Tag.Date => ReadDate(tag, raw).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             Tag.Time => ReadTime(tag, raw).ToString("HH:mm:ss.FFFFFF", CultureInfo.InvariantCulture),
             Tag.Interval => ReadInterval(tag, raw).ToString(),
-            Tag.Inet => InetText(raw),
+            Tag.Inet or Tag.Cidr => InetText(tag, raw),
             Tag.Array => ArrayText(tag, raw),
             Tag.I128 or Tag.U128 => ReadInt128(tag, raw).ToString(CultureInfo.InvariantCulture),
             Tag.U64 => Le<ulong>(raw).ToString(CultureInfo.InvariantCulture),
@@ -463,25 +464,26 @@ internal static class ValueReader
         return Encoding.UTF8.GetString(w.WrittenSpan);
     }
 
-    private static string InetText(ReadOnlySpan<byte> raw)
+    private static string InetText(byte tag, ReadOnlySpan<byte> raw)
     {
-        // [family][address, 16 bytes big endian][prefix]
+        // [family][address, 16 bytes big endian, an IPv4 one in the first four][prefix]
         if (raw.Length != 18)
         {
             throw BadSize(Tag.Inet, 18, raw.Length);
         }
 
         var v4 = raw[0] == 4 || raw[0] == 2;
-        var address = v4 ? new System.Net.IPAddress(raw.Slice(13, 4)) : new System.Net.IPAddress(raw.Slice(1, 16));
+        var address = v4 ? new System.Net.IPAddress(raw.Slice(1, 4)) : new System.Net.IPAddress(raw.Slice(1, 16));
         var full = v4 ? 32 : 128;
-        return raw[17] == full ? address.ToString() : $"{address}/{raw[17]}";
+        // A cidr prints its prefix always.
+        return raw[17] == full && tag != Tag.Cidr ? address.ToString() : $"{address}/{raw[17]}";
     }
 
     public static byte[] ReadBytes(byte tag, ReadOnlySpan<byte> raw)
     {
         switch (tag)
         {
-            case Tag.Bytea or Tag.String or Tag.Char or Tag.Uuid or Tag.Jsonb or Tag.Array or Tag.Inet:
+            case Tag.Bytea or Tag.String or Tag.Char or Tag.Uuid or Tag.Jsonb or Tag.Array or Tag.Inet or Tag.Cidr:
                 return raw.ToArray();
             case Tag.PgText:
                 if (raw.Length >= 2 && raw[0] == '\\' && raw[1] == 'x')
@@ -1482,7 +1484,7 @@ internal static class ValueReader
             case Tag.Interval: return IntervalObject(tag, raw);
             case Tag.Bytea: return raw.ToArray();
             case Tag.Array: return ReadArray<string?>(tag, raw);
-            case Tag.Inet: return InetText(raw);
+            case Tag.Inet or Tag.Cidr: return InetText(tag, raw);
             case Tag.Jsonb: throw JsonbDocument();
             default: throw new InvalidCastException($"type tag {tag} has no decoder in this driver");
         }
@@ -1590,6 +1592,7 @@ internal static class ValueReader
             Tag.Json or Tag.Jsonb => "jsonb",
             Tag.JsonText => "json",
             Tag.Inet => "inet",
+            Tag.Cidr => "cidr",
             Tag.Char => "character",
             _ => "text",
         };
