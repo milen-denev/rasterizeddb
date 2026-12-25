@@ -1508,6 +1508,9 @@ mod tests {
             ("SELECT CASE WHEN true THEN ma ELSE ta END FROM t", "42846 CASE/WHEN could not convert type mood[] to text[]"),
             ("SELECT coalesce(ia, i) FROM t", "42804 COALESCE types integer[] and integer cannot be matched"),
             ("VALUES (ARRAY[1]), (ARRAY['a'])", "42846 VALUES could not convert type text[] to integer[]"),
+            ("SELECT ARRAY[ARRAY[1], ARRAY['x']]", "42846 ARRAY could not convert type text[] to integer[]"),
+            ("SELECT ARRAY[ARRAY[1], ARRAY['x']]::text", "42846 ARRAY could not convert type text[] to integer[]"),
+            ("SELECT f(ARRAY[ARRAY[1], ARRAY['x']])::int[]", "42846 ARRAY could not convert type text[] to integer[]"),
         ] {
             assert_eq!(refused(sql).as_deref(), Some(expected), "{sql}");
         }
@@ -1519,6 +1522,9 @@ mod tests {
             "SELECT ia FROM t UNION SELECT ba FROM t UNION ALL SELECT '{1}'",
             "SELECT m = 'ok', m IN ('ok', 'sad'), m = ANY (ma), m::text = n, m IS NULL FROM t",
             "SELECT CASE m WHEN 'ok' THEN ma ELSE '{}' END FROM t",
+            // Each element of an array that is cast is cast itself.
+            "SELECT i = ANY (ARRAY[ARRAY[1], ARRAY['x']]::int[]) FROM t",
+            "SELECT (ARRAY[ARRAY[ia], (ARRAY[n])])::int[][], CAST((ARRAY[ARRAY[1], ARRAY['x']]) AS int[]) FROM t",
             // What the engine keeps as an array of text.
             "SELECT ra = ta, ra = ARRAY['[1,2)'::int4range] FROM t",
             "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING",
