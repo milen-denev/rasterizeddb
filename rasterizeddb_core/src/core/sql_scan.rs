@@ -7758,12 +7758,15 @@ fn unnest_items(sql: &str) -> Option<String> {
                     let close = matching_close(sql, open)?;
                     out.push_str(&sql[copied..i]);
                     out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
-                    if whole(i, close + 1) {
+                    // Its casts keep the name (`unnest(a)::text`).
+                    let item = casts_after(bytes, close + 1);
+                    out.push_str(&sql[close + 1..item]);
+                    if whole(i, item) {
                         out.push_str(" AS unnest");
                     }
-                    copied = close + 1;
+                    copied = item;
                     changed = true;
-                    i = close + 1;
+                    i = item;
                     continue;
                 }
                 SUBSCRIPTS if last.last().copied().flatten() == Some(true) && bytes.get(end) == Some(&b'(') => {
@@ -7808,6 +7811,28 @@ fn unnest_items(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// Where the casts written after a value that ends at `at` end, each to a
+/// type of one word: `::text`, `::numeric(10,2)::int[]`.
+fn casts_after(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while bytes[end..].starts_with(b"::") {
+        let name = end + 2 + bytes[end + 2..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        if name == end + 2 {
+            break;
+        }
+        end = name;
+        for (open, close) in [(b'(', b')'), (b'[', b']')] {
+            let closed = |from: usize| bytes[from..].iter().position(|b| *b == close).map(|n| from + n + 1);
+            if bytes.get(end) == Some(&open)
+                && let Some(after) = closed(end)
+            {
+                end = after;
+            }
+        }
+    }
+    end
 }
 
 /// `pg_index.indkey` and the other vectors selected as they are, printed as
@@ -11952,6 +11977,7 @@ mod tool_spelling_tests {
              generate_series(1, array_length(a, 1)) AS __ea1(__ean) ) q WHERE x > 1"
         );
         assert!(read("SELECT DISTINCT unnest(a) FROM t").contains("AS unnest FROM t"));
+        assert!(read("SELECT unnest(a)::text::int[], id FROM t").contains("]::text::int[] AS unnest, id"));
         assert!(read("SELECT unnest(a) AS x FROM t EXCEPT SELECT 1").ends_with("AS __ea1(__ean) EXCEPT SELECT 1"));
         // Each SELECT has its own.
         let two = read("SELECT unnest(a) AS x FROM t UNION ALL SELECT unnest(b) AS x FROM u");

@@ -11992,6 +11992,11 @@ pub fn common_type<'a>(branches: impl Iterator<Item = &'a Expr>) -> (DbType, boo
             .expect("non-empty");
         return (widest, true);
     }
+    // A `time[]` beside an `interval[]` is one: its times are written alike.
+    let intervals = DbType::ARRAYOF(DbType::INTERVAL.to_byte());
+    if first == DbType::ARRAYOF(DbType::TIME.to_byte()) && known.contains(&intervals) {
+        return (intervals, false);
+    }
     // A `json` column is typed as the text it is kept as; beside a call that
     // makes one, both are `json`.
     if first == DbType::STRING && known.contains(&DbType::JSONTEXT) {
@@ -12072,6 +12077,7 @@ pub fn check_branch_types<'a>(
                     use crate::core::rql::set_ops::{element_family, type_display};
                     if let (Some(x), Some(y)) = (element_family(*a), element_family(b))
                         && x != y
+                        && !crate::core::rql::set_ops::times_and_intervals(*a, b)
                     {
                         let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
                         let given = own_name(e).map_or_else(|| type_display(&DbType::ARRAYOF(b)), str::to_string);
@@ -12091,14 +12097,17 @@ pub fn check_branch_types<'a>(
             Some((DbType::JSONB, ..)) if json => return Err(format!("{construct} could not convert type json to jsonb")),
             Some((_, true, _)) if ty == DbType::JSONB => return Err(format!("{construct} could not convert type jsonb to json")),
             Some((f, ..)) => {
-                let named = |t: &DbType, array: Option<DbType>, name: Option<&'static str>| match is_array(t) {
-                    true => name.map_or_else(|| crate::core::rql::set_ops::type_display(array.as_ref().unwrap_or(t)), str::to_string),
-                    false => crate::core::value_codec::pg_input_type_name(t).to_string(),
+                use crate::core::rql::set_ops::{no_common_type, type_display, type_family};
+                let named = |t: &DbType, array: Option<DbType>, name: Option<&'static str>| match (is_array(t), t) {
+                    (true, _) => name.map_or_else(|| type_display(array.as_ref().unwrap_or(t)), str::to_string),
+                    (_, DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::TIMESTAMP | DbType::DATETIME) => type_display(t),
+                    _ => crate::core::value_codec::pg_input_type_name(t).to_string(),
                 };
-                return Err(format!(
-                    "{construct} types {} and {} cannot be matched",
-                    named(f, array.as_ref().map(|(t, ..)| t.clone()), array.as_ref().and_then(|a| a.2)),
-                    named(&ty, certain_array(e), own_name(e))
+                return Err(no_common_type(
+                    construct,
+                    &named(f, array.as_ref().map(|(t, ..)| t.clone()), array.as_ref().and_then(|a| a.2)),
+                    &named(&ty, certain_array(e), own_name(e)),
+                    (type_family(f, false), type_family(&ty, false)),
                 ));
             }
         }

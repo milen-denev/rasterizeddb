@@ -623,6 +623,11 @@ fn concatenates(a: i32, b: i32) -> bool {
 fn becomes(from: i32, to: i32) -> bool {
     const NUMBERS: &[i32] = &[INT2, INT4, INT8, NUMERIC, 700, 701];
     const TIMES: &[i32] = &[1082, 1114, 1184];
+    // A `time` becomes an `interval`, of another category, and a `timetz`, and
+    // neither of them another.
+    if let (1083 | 1266, _) | (_, 1083 | 1266) = (from, to) {
+        return from == to || (from == 1083 && matches!(to, 1266 | 1186));
+    }
     let widens = |order: &[i32]| match (order.iter().position(|t| *t == from), order.iter().position(|t| *t == to)) {
         (Some(from), Some(to)) => Some(from <= to),
         _ => None,
@@ -638,6 +643,8 @@ fn becomes(from: i32, to: i32) -> bool {
 pub(crate) fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usize) -> &'static str) -> Option<user_types::Refusal> {
     let array = |ty: usize| ty & ARRAY != 0;
     let kind = |ty: usize| if array(ty) { Some('A') } else { category(oid(ty)) };
+    // Times in an array's list, which nothing else judges.
+    let times = |ty: usize| what == "ARRAY" && matches!(kind(ty), Some('D' | 'T'));
     let implicit = |from: usize, to: usize| array(from) == array(to) && becomes(oid(from & !ARRAY), oid(to & !ARRAY));
     let mut chosen = UNKNOWN;
     for ty in types {
@@ -651,13 +658,13 @@ pub(crate) fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usiz
         } else if kind(chosen) != kind(ty) {
             let of_ours = [chosen, ty].into_iter().any(|ty| matches!(kind(ty), Some('A' | 'E')));
             let message = format!("{what} types {} and {} cannot be matched", shown(chosen)?, shown(ty)?);
-            return of_ours.then_some(("42804", message));
+            return (of_ours || times(chosen) && times(ty)).then_some(("42804", message));
         } else if implicit(chosen, ty) && !implicit(ty, chosen) {
             chosen = ty;
         }
     }
     let left = types.iter().position(|ty| ty.is_some_and(|ty| ty != UNKNOWN && !implicit(bare(ty), chosen)))?;
-    if !matches!(kind(chosen), Some('A' | 'E')) {
+    if !matches!(kind(chosen), Some('A' | 'E')) && !types.iter().all(|ty| ty.is_some_and(|ty| ty == UNKNOWN || times(bare(ty)))) {
         return None;
     }
     let message = format!("{what}{} could not convert type {} to {}", place(left), shown(bare(types[left]?))?, shown(chosen)?);

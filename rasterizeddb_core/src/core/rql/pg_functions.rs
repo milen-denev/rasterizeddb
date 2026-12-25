@@ -3049,7 +3049,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // An array of another type converts element by element, as that
             // type's cast does (`ARRAY[1.5, 2.25]::int[]` is `{2,2}`); its
             // text read as the new type's input would refuse `1.5`. To text,
-            // only a boolean's differs from the text kept: `t` is `true`.
+            // only a boolean's differs from the text kept: `t` is `true`,
+            // and an address's: `10.0.0.1` is `10.0.0.1/32`.
             // The element type, and the modifier when the tag carries one
             // (`expr::cast_to`).
             let (tag, modifier) = match &args[1] {
@@ -3068,7 +3069,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 // the whole `if`, and only timestamps would be cast.
                 && let stamped = (!zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP))
                 && let Some(target) =
-                    tag.clone().or_else(|| (source == DbType::BOOL || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING))
+                    tag.clone().or_else(|| {
+                        (matches!(source, DbType::BOOL | DbType::INET) || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING)
+                    })
                 && source != target
                 // (A numeric's text is what is kept, `1.50`.)
                 && !(source == DbType::DECIMAL && target == DbType::STRING)

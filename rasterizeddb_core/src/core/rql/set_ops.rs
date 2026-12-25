@@ -388,10 +388,33 @@ fn common_type(a: &DbType, b: &DbType) -> Option<DbType> {
         (DbType::DATE | DbType::TIMESTAMP, DbType::DATETIME) | (DbType::DATETIME, DbType::DATE | DbType::TIMESTAMP) => {
             Some(DbType::DATETIME)
         }
+        (DbType::ARRAYOF(x), DbType::ARRAYOF(y)) if times_and_intervals(*x, *y) => Some(DbType::ARRAYOF(DbType::INTERVAL.to_byte())),
         (DbType::ARRAYOF(x), DbType::ARRAYOF(y)) => {
             common_type(&DbType::from_byte(*x), &DbType::from_byte(*y)).map(|t| DbType::ARRAYOF(t.to_byte()))
         }
         _ => None,
+    }
+}
+
+/// Whether arrays of these elements are a `time[]` and an `interval[]`, which
+/// have a common type, the second, where a `time` and an `interval` have none.
+pub(crate) fn times_and_intervals(x: u8, y: u8) -> bool {
+    let (time, interval) = (DbType::TIME.to_byte(), DbType::INTERVAL.to_byte());
+    (x, y) == (time, interval) || (x, y) == (interval, time)
+}
+
+/// PostgreSQL's refusal of `later` in a column, a `CASE` or a call whose
+/// earlier values are a `first`: 42804 where the two are of two categories of
+/// types, 42846 where they are of one and neither becomes the other.
+pub(crate) fn no_common_type(construct: &str, first: &str, later: &str, families: (Option<u8>, Option<u8>)) -> String {
+    // The dates and times, and what PostgreSQL has no category for.
+    const CATEGORIES: [&[u8]; 2] = [&[4, 5, 6], &[7, 8, 12, 13]];
+    match families {
+        (Some(a), Some(b)) if CATEGORIES.iter().any(|c| c.contains(&a) && c.contains(&b)) => {
+            let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
+            format!("{construct} could not convert type {later} to {first}")
+        }
+        _ => format!("{construct} types {first} and {later} cannot be matched"),
     }
 }
 
@@ -935,7 +958,7 @@ struct SortKey {
 /// document, a bit string, `character(n)`, `bytea` and an array of a
 /// declared element type may each be carried as text, so there they are
 /// text. A column's declared type (`stored` false) tells them apart.
-fn type_family(t: &DbType, stored: bool) -> Option<u8> {
+pub(crate) fn type_family(t: &DbType, stored: bool) -> Option<u8> {
     Some(match t {
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 => 1,
         DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 | DbType::U128 => 1,
@@ -1054,11 +1077,11 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
                 Some((4, _)) if family == 5 => {}
                 Some((5, _)) if family == 4 => {}
                 Some((_, first)) => {
-                    return Err(format!(
-                        "{} types {} and {} cannot be matched",
+                    return Err(no_common_type(
                         operator_name(&ops, branch),
-                        shown(held_in, position, first),
-                        shown(branch, position, t)
+                        &shown(held_in, position, first),
+                        &shown(branch, position, t),
+                        (type_family(first, false), type_family(t, false)),
                     ));
                 }
             }
@@ -1183,6 +1206,7 @@ pub(crate) fn refuse_unlike_kinds(
             match held {
                 None => (held, held_in) = (Some((kind, t)), branch),
                 Some((first, _)) if first == kind => {}
+                Some((_, DbType::ARRAYOF(x))) if matches!(t, DbType::ARRAYOF(y) if times_and_intervals(*x, *y)) => {}
                 // (A document beside an array is of two families.)
                 Some((first, _)) if (first.0 == 2) != (kind.0 == 2) => {}
                 Some((_, first)) => {
@@ -1545,7 +1569,8 @@ impl Combined {
                         "a {op} of a date and a timestamp is not supported yet: cast the date (d::timestamp) in its branch"
                     ));
                 }
-                return Err(format!("{op} types {} and {} cannot be matched", type_display(&first), type_display(&cell.column_type)));
+                let families = (type_family(&first, false), type_family(&cell.column_type, false));
+                return Err(no_common_type(op, &type_display(&first), &type_display(&cell.column_type), families));
             }
             if !shown.is_empty() && shown.iter().all(|s| *s) {
                 break;

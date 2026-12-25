@@ -180,3 +180,39 @@ async fn a_merge_reads_a_join() {
     )
     .await;
 }
+
+/// Times beside intervals and dates, and addresses as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_beside_another() {
+    let (db, mut s) = with_tables().await;
+    ok(&db, &mut s, "CREATE TABLE ty (id INT, a TIME[], b INTERVAL[], i INET[], t TIME, d DATE, n INT[])").await;
+    ok(&db, &mut s, "INSERT INTO ty VALUES (1, '{10:00}', '{1 day}', '{10.0.0.1,10.0.0.0/8,::1}', '10:00', '2020-01-01', '{4,5}')").await;
+    ok(&db, &mut s, "INSERT INTO ty (id, b) VALUES (2, '{2 days}')").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            // A `time[]` becomes an `interval[]`; a `time` and an `interval` are two types.
+            ("SELECT a FROM ty WHERE id = 1 UNION ALL SELECT b FROM ty", &["{10:00:00}", "{\"1 day\"}", "{\"2 days\"}"]),
+            ("SELECT coalesce(a, b) FROM ty ORDER BY id", &["{10:00:00}", "{\"2 days\"}"]),
+            ("SELECT i::text[], i, array_to_string(i, '|') FROM ty WHERE id = 1", &[
+                "{10.0.0.1/32,10.0.0.0/8,::1/128},{10.0.0.1,10.0.0.0/8,::1},10.0.0.1|10.0.0.0/8|::1",
+            ]),
+            ("SELECT id FROM ty WHERE '10.0.0.1/32' = ANY (i::text[])", &["1"]),
+            ("SELECT q.unnest FROM (SELECT unnest(n)::text FROM ty) q ORDER BY 1", &["4", "5"]),
+        ],
+    )
+    .await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT t FROM ty UNION SELECT d FROM ty", "42846", "UNION could not convert type date to time without time zone"),
+            ("SELECT coalesce(t, d) FROM ty", "42846", "COALESCE could not convert type date to time without time zone"),
+            ("SELECT CASE WHEN id = 1 THEN t ELSE d END FROM ty", "42846", "CASE/WHEN could not convert type time without time zone to date"),
+            ("SELECT coalesce(t, '1 hour'::interval) FROM ty", "42804", "COALESCE types time without time zone and interval cannot be matched"),
+            ("SELECT ARRAY['10:00'::time, '1 hour'::interval]", "42804", "ARRAY types time without time zone and interval cannot be matched"),
+        ],
+    )
+    .await;
+}

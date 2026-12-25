@@ -160,6 +160,7 @@ This release keeps the databases of different customers on one server further ap
 - `ORDER BY` a position over a join sorts by the item in that place when an earlier item has the same name.
 - **A `WITH` may stand before `VALUES` and before a query in parentheses**, in a statement, a view, `CREATE TABLE … AS` and `INSERT INTO t WITH …`: `WITH q AS (…) (VALUES (2))`, `INSERT INTO t (WITH … SELECT …)`, `INSERT INTO t (VALUES …)`. These were syntax errors. `ORDER BY` or `LIMIT` inside and after the same parentheses is refused in a derived table too (`42601`).
 - **`MERGE … USING` takes a join, and a subquery without a name**: `MERGE INTO t USING a JOIN b USING (id) ON t.id = a.id …`. Each table's columns are read by its name.
+- **`time[]` beside `interval[]` in a `UNION`, `coalesce` or `CASE` is an `interval[]`**, and an `inet[]` cast to `text[]` keeps each address's length (`10.0.0.1/32`), as in PostgreSQL. A `time` beside a `date` or a timestamp reports `42846`, and `unnest(a)::text` is headed `unnest`.
 
 ### Functions a table calls
 
