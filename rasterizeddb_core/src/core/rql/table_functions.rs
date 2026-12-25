@@ -269,7 +269,7 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
                 None if name == "PG_LOGICAL_SLOT_PEEK_CHANGES" => Kind::Slot { args, consume: false },
                 None if name == "__RDB_JSON_TABLE" => Kind::JsonTable(args),
                 None if name == "__RDB_ROWS_FROM" => {
-                    Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
+                    Kind::Together(args.iter().map(|a| item_at(a, 0, a.len()).or_else(|| of_one_value(a))).collect::<Option<Vec<_>>>()?)
                 }
                 // `generate_subscripts(a, dim [, reverse])`: the subscripts
                 // of that dimension; none for a NULL or an empty array. It
@@ -354,6 +354,20 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
         _ => default.to_string(),
     };
     Some(Item { start: at, end: cursor, kind, alias, columns, ordinality })
+}
+
+/// `call`, a function of one value, as the item of one row it is beside others
+/// in `ROWS FROM (…)`.
+fn of_one_value(call: &str) -> Option<Item> {
+    let open = call.find('(')?;
+    let name = call[..open].trim();
+    let one = crate::core::rql::expr::is_function(name) || ["cast", "extract"].iter().any(|f| name.eq_ignore_ascii_case(f));
+    if !one || crate::core::sql_scan::matching_close(call, open)? + 1 != call.trim_end().len() {
+        return None;
+    }
+    let column = crate::core::rql::distinct_on::figure_name(call);
+    let kind = Kind::Values(vec![vec![call.to_string()]]);
+    Some(Item { start: 0, end: call.len(), kind, alias: column.clone(), columns: vec![column], ordinality: false })
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -1767,6 +1781,60 @@ pub(crate) fn unnest_heads(sql: &str) -> Result<Option<String>, (&'static str, S
     let columns = columns.join(", ");
     let items: Vec<&str> = items.into_iter().map(|one| if whole(one.trim()) { columns.as_str() } else { one.trim() }).collect();
     Ok(Some(format!("{} {} {}", &sql[..select + 6], items.join(", "), &sql[from..])))
+}
+
+/// `SELECT * FROM pg_try_advisory_lock(1)`, and `set_config` and `pg_notify`
+/// alone in a `FROM`: the call as the select item it means. The session
+/// answers these from the statement they are an item of.
+pub(crate) fn session_call_alone(sql: &str) -> Option<String> {
+    use super::whole_rows::{Kind, Text};
+    let named = |name: &str| {
+        ["pg_advisory_", "pg_try_advisory_"].iter().any(|start| name.starts_with(start)) || matches!(name, "set_config" | "pg_notify")
+    };
+    if !["advisory_", "set_config", "pg_notify"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(sql, w.as_bytes())) {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    let word = |i: usize| t.kind(i).filter(|k| matches!(k, Kind::Word | Kind::Quoted)).map(|_| t.text(i));
+    if !t.is(0, "SELECT") {
+        return None;
+    }
+    let from = (1..t.t.len()).find(|&i| t.is(i, "FROM"))?;
+    let mut at = from + 1;
+    if t.is(at, "pg_catalog") && t.kind(at + 1) == Some(Kind::Dot) {
+        at += 2;
+    }
+    let name = t.text(at).trim_matches('"').to_ascii_lowercase();
+    if !named(&name) || !t.paren(at + 1) {
+        return None;
+    }
+    let close = t.t[at + 1].mate;
+    let mut end = close + 1;
+    let marked = t.is(end, "AS");
+    end += usize::from(marked);
+    let alias = match word(end) {
+        Some(alias) => {
+            end += 1;
+            alias
+        }
+        None if marked => return None,
+        None => name.as_str(),
+    };
+    let mut column = alias;
+    if t.paren(end) {
+        column = word(end + 1).filter(|_| t.t[end].mate == end + 2)?;
+        end += 3;
+    }
+    if t.text(end) == ";" {
+        end += 1;
+    }
+    let same = |i: usize, name: &str| word(i).is_some_and(|w| w.trim_matches('"').eq_ignore_ascii_case(name.trim_matches('"')));
+    let whole = match from {
+        2 => t.kind(1) == Some(Kind::Star) || same(1, column),
+        4 => same(1, alias) && t.kind(2) == Some(Kind::Dot) && (t.kind(3) == Some(Kind::Star) || same(3, column)),
+        _ => false,
+    };
+    (whole && end >= t.t.len()).then(|| format!("SELECT {name}{} AS {column}", t.span(at + 1, close + 1)))
 }
 
 /// `SELECT generate_series(…) [AS name]` or `SELECT unnest(…) [AS name]`,

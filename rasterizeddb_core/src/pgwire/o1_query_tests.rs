@@ -122,3 +122,40 @@ async fn a_sort_operator_sorts() {
     .await;
 }
 
+/// Any function of one value may stand in a `FROM`, reading the items before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_function_is_a_relation_of_one_row() {
+    agree(&[
+        ("create table t (id int primary key, b text)", &[]),
+        ("insert into t values (1,'x'),(2,'yy'),(3,null)", &[]),
+        ("select id, l from t, length(b) l order by id", &["1,1", "2,2", "3,NULL"]),
+        ("select id, l from t left join lateral length(b) l on true order by id", &["1,1", "2,2", "3,NULL"]),
+        ("select id, l.n from t join length(t.b) as l(n) on l.n > 1 order by id", &["2,2"]),
+        ("select * from pg_sleep(0)", &[""]),
+        ("select n is not null from now() n where n is not null", &["t"]),
+        ("select * from to_char(date '2020-01-02', 'YYYY')", &["2020"]),
+        ("select * from extract(year from date '2020-01-02')", &["2020"]),
+        ("select int4 from cast('7' as int)", &["7"]),
+        ("select btrim from trim(' a ')", &["a"]),
+        ("select length(g::text) from gen_random_uuid() g", &["36"]),
+        ("select x > 0 from txid_current() as x", &["t"]),
+        ("select u is not null from current_user u", &["t"]),
+        ("select count(*) from current_date where current_date is not null", &["1"]),
+        ("select id from t where b is distinct from current_user order by id", &["1", "2", "3"]),
+        ("select * from pg_advisory_lock(77001)", &[""]),
+        ("select pg_advisory_unlock from pg_advisory_unlock(77001)", &["t"]),
+        ("select got.* from pg_try_advisory_lock(77002) as got", &["t"]),
+        ("select * from pg_advisory_unlock_all()", &[""]),
+        ("select * from set_config('o1.b', 'c', false)", &["c"]),
+        ("select * from current_setting('o1.b') s", &["c"]),
+        ("select * from pg_notify('o1', 'x')", &[""]),
+        ("select * from abs(-3), lower('B')", &["3,b"]),
+        ("select * from rows from (abs(-1), upper('x')) as r(a, b)", &["1,X"]),
+        ("select * from rows from (generate_series(1, 3), upper('x'))", &["1,X", "2,NULL", "3,NULL"]),
+        ("select * from count(*)", &["!42803"]),
+        ("select * from row_number()", &["!42809"]),
+        ("select * from nofn(1)", &["!42883"]),
+    ])
+    .await;
+}
+

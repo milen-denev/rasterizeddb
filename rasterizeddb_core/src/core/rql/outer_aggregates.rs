@@ -601,6 +601,20 @@ pub(crate) fn misplaced(sql: &str, columns_of: ColumnsOf<'_>) -> Option<(usize, 
     (0..read.toks.len()).find_map(|i| read.misplaced_call(i, columns_of).map(|refusal| (read.spans[i].start, refusal)))
 }
 
+/// PostgreSQL's refusal of `FROM name(…)` in `sql`, `name` being an aggregate
+/// or a window function.
+pub(crate) fn called_as_relation(sql: &str, name: &str) -> Option<Refusal> {
+    let aggregate = AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a));
+    let window = super::declared_text::WINDOW.iter().any(|w| name.eq_ignore_ascii_case(w));
+    if !(aggregate || window) || !super::lock_set::function_references(sql).iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    Some(match aggregate {
+        true => ("42803", "aggregate functions are not allowed in functions in FROM".to_string()),
+        false => ("42809", format!("window function {} requires an OVER clause", name.to_ascii_lowercase())),
+    })
+}
+
 impl Read<'_> {
     /// Whether `toks[i]` names a call of an aggregate or a window function,
     /// and then whether `OVER` follows it.

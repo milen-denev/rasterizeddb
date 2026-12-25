@@ -1042,8 +1042,12 @@ pub(super) fn listed_settings() -> Vec<&'static str> {
 /// current_schema()`, TypeORM's first statement).
 const SCALAR_RELATIONS: &[&str] = &[
     "current_schema", "current_database", "current_user", "session_user", "current_catalog", "version", "now",
-    "pg_backend_pid", "current_setting",
+    "pg_backend_pid", "current_setting", "txid_current", "txid_current_if_assigned", "pg_current_xact_id",
+    "pg_current_xact_id_if_assigned", "pg_is_in_recovery", "inet_client_addr", "inet_client_port",
 ];
+
+/// Those SQL writes without parentheses, there too.
+const SCALAR_NAMES: &[&str] = &["current_schema", "current_user", "current_role", "session_user", "current_catalog"];
 
 /// The relation named at `at`: where its name ends, and the name. A
 /// `pg_catalog` schema in front is left out, and either word may be quoted
@@ -1128,6 +1132,8 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         // the word it leaves behind it.
         let (j, word) = match quoted {
             true => (skip_quoted(bytes, i).unwrap_or(i + 1).max(i + 1), String::new()),
+            // (`x IS DISTINCT FROM current_user` names no relation.)
+            false if sql[i..j].eq_ignore_ascii_case("from") && previous.as_deref() == Some("distinct") => (j, String::new()),
             false => (j, sql[i..j].to_ascii_lowercase()),
         };
         let in_call = opens
@@ -1142,6 +1148,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         let name_start = i;
         let rest = &sql[name_end..];
         let call = rest.trim_start().starts_with('(');
+        let bare = !call && !quoted && SCALAR_NAMES.contains(&name.as_str());
         let derived = if let Some(derived) = (!call).then(|| statistics_relation(&name, session)).flatten() {
             Some(derived)
         } else if name == "pg_control_system" && call {
@@ -1185,8 +1192,10 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
                     rows.join(", ")
                 ))
             } else {
-                Some(format!("(SELECT {name}{args} AS \"{name}\")"))
+                Some(format!("(SELECT {name}{args} AS {})", scalar_column(&name, &sql[name_end..])))
             }
+        } else if bare {
+            Some(format!("(SELECT {name} AS {})", scalar_column(&name, rest)))
         } else {
             None
         };
@@ -1226,6 +1235,23 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         out = crate::core::rql::catalog_views::rewrite_reg_casts(&out);
     }
     Some(out)
+}
+
+/// The column of the function `name` read as a relation, `rest` being what
+/// follows it: the relation's alias, where it has one (`FROM now() n`).
+fn scalar_column(name: &str, rest: &str) -> String {
+    let item = format!("SELECT 1 FROM f() {rest}");
+    let alias = crate::core::rql::lock_set::function_references(&item).first().filter(|f| f.aliased).and_then(|f| {
+        let after = item[f.span.end..].trim_start();
+        let after = if crate::core::sql_scan::starts_with_keyword(after, "AS") { after[2..].trim_start() } else { after };
+        let end = if after.starts_with('"') {
+            skip_quoted(after.as_bytes(), 0)?
+        } else {
+            after.bytes().take_while(|b| is_identifier_byte(*b)).count()
+        };
+        after.get(..end).filter(|alias| !alias.is_empty()).map(str::to_string)
+    });
+    alias.unwrap_or_else(|| format!("\"{name}\""))
 }
 
 /// Whether `sql` is `SHOW SESSIONS` (any case, any spacing, a `;` after).

@@ -8768,6 +8768,9 @@ async fn describe_query_text(
     if stmt.is_empty() {
         return Ok(None);
     }
+    if let Some(text) = crate::core::rql::table_functions::session_call_alone(stmt) {
+        return Box::pin(describe_query(database, &text)).await;
+    }
     if let Some(text) = set_config::described(stmt) {
         return Box::pin(describe_query(database, &text)).await;
     }
@@ -10980,6 +10983,9 @@ where
     let diagnosed = diagnosed.or_else(|| {
         let name = message.strip_prefix("relation \"")?.strip_suffix("\" does not exist")?;
         let database = state.catalog.get(&state.database_name).filter(|_| !raised && sqlstate == "42P01")?;
+        if let Some(refused) = crate::core::rql::outer_aggregates::called_as_relation(&state.error_text, name) {
+            return Some(refused);
+        }
         let none = !undefined_names::is_postgres_function(name) && !database.functions.may_hold(name);
         none.then(|| undefined_names::undefined_call(&state.error_text, name, true)).flatten()
     });
@@ -16139,6 +16145,9 @@ where
             }
         };
     }
+    // `SELECT * FROM set_config(…)`, alone, as its item.
+    let alone = crate::core::rql::table_functions::session_call_alone(stmt);
+    let stmt = alone.as_deref().unwrap_or(stmt);
     // `set_config(…)` in a `SELECT` that reads no relation (`set_config`).
     let configured = if set_config_call(stmt).is_some() {
         None
