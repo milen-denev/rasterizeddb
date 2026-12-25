@@ -84,11 +84,25 @@ fn windows_over_one_row(sql: &str) -> Option<String> {
         });
         let Some((select, at, hi)) = query else { continue };
         let end = t.find(at, hi, SETS).unwrap_or(hi);
+        // The first of `words` that begins a clause: not `DISTINCT ON (a)` or
+        // `timestamp WITH time zone`.
+        let clause = |words: &[&str]| {
+            let mut from = select + 1;
+            while let Some(i) = t.find(from, end, words) {
+                let part = (t.is(i, "ON") && !t.is(i + 1, "CONFLICT"))
+                    || (t.is(i, "WITH") && !t.is_any(i + 1, &["NO", "DATA"]));
+                if !part {
+                    return Some(i);
+                }
+                from = i + 1;
+            }
+            None
+        };
         if t.find(select + 1, end, &["FROM", "INTO"]).is_some() {
             continue;
         }
-        let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
-        let list_end = t.find(select + 1, end, &clauses).unwrap_or(end);
+        let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "ON", "RETURNING", "WITH"];
+        let list_end = clause(&clauses).unwrap_or(end);
         // After its last token: a `;` may follow.
         let last = (select + 1..list_end).rev().find(|&i| t.text(i) != ";")?;
         let place = t.t[last].end;
@@ -555,6 +569,9 @@ mod tests {
             ("SELECT coalesce(lag(1) OVER w, 3) WINDOW w AS (ORDER BY 1)", format!("SELECT coalesce(lag(1) OVER w, 3){ROW} WINDOW w AS (ORDER BY 1)")),
             ("SELECT * FROM (SELECT rank() OVER ()) s", format!("SELECT * FROM (SELECT rank() OVER (){ROW}) s")),
             ("SELECT n FROM t UNION SELECT count(*) OVER ()", format!("SELECT n FROM t UNION SELECT count(*) OVER (){ROW}")),
+            ("INSERT INTO t SELECT count(*) OVER () ON CONFLICT DO NOTHING RETURNING n", format!("INSERT INTO t SELECT count(*) OVER (){ROW} ON CONFLICT DO NOTHING RETURNING n")),
+            ("CREATE TABLE w AS SELECT count(*) OVER () AS c WITH NO DATA", format!("CREATE TABLE w AS SELECT count(*) OVER () AS c{ROW} WITH NO DATA")),
+            ("SELECT 1 IS DISTINCT FROM count(*) OVER ()", format!("SELECT 1 IS DISTINCT FROM count(*) OVER (){ROW}")),
             ("SELECT count(*) OVER (), rank() OVER () UNION SELECT 1, n FROM t", format!("SELECT count(*) OVER (), rank() OVER (){ROW} UNION SELECT 1, n FROM t")),
         ] {
             assert_eq!(windows_over_one_row(sql).as_deref(), Some(expected.as_str()), "{sql}");
