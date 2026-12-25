@@ -1477,6 +1477,13 @@ async fn check_reading(
         _ => std::borrow::Cow::Borrowed(stmt),
     };
     let stmt: &str = &folded;
+    // `WITH … CREATE TABLE n AS …`, the form a CREATE TABLE AS with a WITH of
+    // its own is moved to: the CREATE stands behind the WITH.
+    if let Ok(Some((_, rest))) = crate::core::rql::cte::split_with(stmt)
+        && let Some(refusal) = create_refusal(database, &rows, me, crate::core::sql_scan::after_leading_comments(&rest))
+    {
+        return Some(refusal);
+    }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
     if let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
@@ -1512,12 +1519,12 @@ async fn check_reading(
         "MERGE" => "UPDATE",
         _ => "SELECT",
     };
-    if head == "TRUNCATE" {
+    if stmt.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("TRUNCATE")) {
         // Every table it empties, those CASCADE reaches too, as PostgreSQL
-        // asks: read as words, `TRUNCATE a,b` named one table of no such
-        // name, and was let through. One that does not parse is refused by
-        // who runs it.
-        let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
+        // asks. Read as the statement that runs reads it, comments out; one
+        // that does not parse is refused by who runs it.
+        let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+        let Some(Ok(truncate)) = crate::core::rql::truncate::parse(&plain) else {
             return None;
         };
         if let Err(e) = crate::core::rql::declared_partitions::know_partitions(database).await {
@@ -1545,7 +1552,18 @@ async fn check_reading(
         let privilege = if !r.is_written() {
             "SELECT"
         } else {
-            written_as(stmt, r.span.start).unwrap_or(write)
+            match written_as(stmt, r.span.start) {
+                Some(privilege) => privilege,
+                None if write != "SELECT" => write,
+                // Written, by words this does not know: every right to
+                // write it is asked for.
+                None => {
+                    if ["INSERT", "UPDATE"].iter().any(|p| !privileges::allows(&rows, me, &r.name, p)) {
+                        return Some(("42501", format!("permission denied for table {}", r.name)));
+                    }
+                    "DELETE"
+                }
+            }
         };
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
@@ -2534,14 +2552,23 @@ pub(super) async fn own_new(database: &Arc<Database>, state: &SessionState, kind
 /// before it at byte `at`: `INSERT INTO`, `UPDATE [ONLY]`, `DELETE FROM`,
 /// `MERGE INTO`.
 fn written_as(stmt: &str, at: usize) -> Option<&'static str> {
-    let before = stmt.get(..at)?.to_ascii_uppercase();
-    let words: Vec<&str> = before.split_whitespace().rev().take(3).collect();
-    match words.as_slice() {
-        ["INTO", "INSERT", ..] => Some("INSERT"),
-        ["INTO", "MERGE", ..] => Some("UPDATE"),
-        ["UPDATE", ..] | ["ONLY", "UPDATE", ..] => Some("UPDATE"),
-        ["FROM", "DELETE", ..] | ["ONLY", "FROM", "DELETE"] => Some("DELETE"),
-        _ => None,
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    // By tokens, as the scan that found the target reads them: `(DELETE
+    // FROM`, `)UPDATE` and a comment between two words are the keywords too.
+    let (tokens, _) = tokens_spanned(stmt.get(..at)?);
+    let mut words = tokens.iter().rev().skip_while(|t| **t == Tok::Punct('(') || is_kw(t, "ONLY"));
+    let (last, before) = (words.next()?, words.next());
+    let after = |keyword: &str| before.is_some_and(|t| is_kw(t, keyword));
+    if is_kw(last, "UPDATE") {
+        Some("UPDATE")
+    } else if is_kw(last, "INTO") && after("INSERT") {
+        Some("INSERT")
+    } else if is_kw(last, "INTO") && after("MERGE") {
+        Some("UPDATE")
+    } else if is_kw(last, "FROM") && after("DELETE") {
+        Some("DELETE")
+    } else {
+        None
     }
 }
 
