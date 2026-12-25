@@ -411,7 +411,9 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 return None;
             }
             // `USING partition` is a conversion, which moves every row.
-            if emptied.to_ascii_uppercase().contains(" USING PARTITION") {
+            // (Asked of what runs it: a line break before `USING` hid it from a
+            // look at the text, and the peer it came to again did not know it.)
+            if crate::core::partition::reshape::parse_partition_index(sql).is_some() {
                 return None;
             }
             let on = words.iter().position(|w| w.eq_ignore_ascii_case("ON"))?;
@@ -477,8 +479,12 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
             let mut existing = vec![(name, if leaves { FileSet::All } else { FileSet::Whole })];
             // A conversion, or a change of the partitions: rows move. (Not a
             // column called `partition`.)
-            let moves = up.contains(" PARTITION ")
-                && up.split_whitespace().nth(i + 1).is_some_and(|w| ["PARTITION", "ATTACH", "DETACH", "SPLIT", "MERGE"].contains(&w));
+            let mut after = up.split_whitespace().skip(i + 1);
+            let moves = match (after.next(), after.next()) {
+                (Some("PARTITION"), Some("BY")) => true,
+                (Some("ATTACH" | "DETACH" | "SPLIT" | "MERGE"), Some("PARTITION")) => true,
+                _ => false,
+            };
             if up.contains(" RENAME TO ") || moves {
                 return None;
             }
@@ -2091,6 +2097,11 @@ mod tests {
             "ALTER TABLE t PARTITION BY HASH (id)",
             "ALTER TABLE ONLY t ATTACH PARTITION a DEFAULT",
             "ALTER TABLE \"t\" DETACH PARTITION a",
+            "ALTER TABLE t\n  PARTITION BY HASH (id)",
+            "ALTER TABLE t\tPARTITION  BY\nHASH(id)",
+            "CREATE INDEX i ON t USING partition (id)",
+            "CREATE INDEX i ON t\nUSING partition (id)",
+            "CREATE INDEX ON t USING\t partition(id)",
         ] {
             assert!(targets(&db, sql).is_none(), "{sql}");
         }

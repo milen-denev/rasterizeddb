@@ -2012,7 +2012,12 @@ mod tests {
     /// `stayed_with_a_conversion`; no `stands_converted`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_conflict_beside_a_change_that_stays_is_one_each_time() {
-        for convert in ["ALTER TABLE repl_t PARTITION BY HASH (id) PARTITIONS 4", "CREATE INDEX ON repl_t USING partition (id)"] {
+        for convert in [
+            "ALTER TABLE repl_t PARTITION BY HASH (id) PARTITIONS 4",
+            "CREATE INDEX ON repl_t USING partition (id)",
+            "ALTER TABLE repl_t\n\tPARTITION BY\n\tHASH (id)",
+            "CREATE INDEX ON repl_t\nUSING  partition (id)",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let location = dir.path().to_string_lossy().into_owned();
             let database = database_at(&location).await;
