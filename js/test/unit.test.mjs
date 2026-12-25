@@ -80,6 +80,90 @@ test('the EXEC form: text, literals, spans', () => {
   assert.equal(new TextDecoder().decode(t.take()), "SELECT 7, 'it''s'");
 });
 
+// `$1 * 100000` with 5000000n was "integer out of range". `@` is where a
+// bigint is cast, `#` where only a NaN is; the Rust client's cases.
+test('a bigint keeps its type where no column says it', () => {
+  for (const marked of [
+    'SELECT $1@ / 2',
+    'SELECT 2 * -$1@',
+    'SELECT ($1@) / 2, a FROM t',
+    'SELECT DISTINCT a, $1@ AS c FROM t',
+    'SELECT 1 UNION ALL SELECT $1@',
+    'SELECT coalesce($1#, 0) FROM t',
+    'SELECT coalesce($1@, 0) /* c */ * 9 FROM t',
+    'SELECT 9 * (abs($1@)), 9 * abs($1@) FROM t',
+    'SELECT CASE WHEN a = $1 THEN $1# ELSE $1# END, $1@ FROM t',
+    'SELECT CASE WHEN a THEN $1@ END / 2 FROM t',
+    'SELECT ARRAY[$1#, 2]',
+    'SELECT x.p / 2 FROM (VALUES (1, $1@), (2, $1@)) x(id, p)',
+    'SELECT a IS DISTINCT FROM $1, $1@ FROM t',
+    "SELECT 'é''s (' || a, $1@ -- don't (\n FROM t",
+    'SELECT a FROM t WHERE b = $1@ * 100000 AND c = $1',
+    'SELECT a FROM t GROUP BY coalesce(a, $1#) HAVING sum(a) / $1@ > $1',
+    'UPDATE t SET p = $1@ / 2, q = $1 WHERE id = $1',
+    'UPDATE t SET p = q + $1@ WHERE id = $1',
+    'UPDATE t SET p = p + $1@ / 2',
+    'INSERT INTO t (a, b) VALUES ($1, $1@ / 2), ($1, coalesce($1#, 0)) RETURNING a + $1@',
+    'SELECT * FROM t WHERE id = $1 AND $1 < b AND c IN ($1, $1) AND d BETWEEN $1 AND $1',
+    'SELECT * FROM t WHERE (a, b) > ($1, $1) AND c = ($1) AND d = ANY ($1) AND e = -$1',
+    'SELECT * FROM t ORDER BY a, $1 LIMIT $1 OFFSET ($1 - 1) * $1',
+    'SELECT * FROM generate_series(1, $1) g',
+    'SELECT lag(a, $1) OVER (ORDER BY b ROWS $1 PRECEDING), j -> $1, r[$1] FROM t',
+    'SELECT now() - make_interval(days => $1), $1::int / 2',
+    'UPDATE t SET a = 1, "n" = n + $1 WHERE id = $1',
+    'INSERT INTO t VALUES ($1, -$1), ($1, $1) ON CONFLICT (a) DO UPDATE SET n = $1',
+    'EXECUTE p($1, 2)',
+  ]) {
+    const text = marked.replace(/[@#]/g, '');
+    const want = (value, bigint, alone) => marked.replaceAll('$1', value).replaceAll('@', bigint).replaceAll('#', alone);
+    for (const [value, expected] of [
+      [5n, want('5', '::bigint', '')],
+      [-5n, want('(-5)', '::bigint', '')],
+      [2n ** 64n, want('18446744073709551616', '', '')],
+      [NaN, want("'NaN'", '::float8', '::float8')],
+      [5, want('5', '', '')],
+      [null, want('NULL', '', '')],
+    ]) {
+      const st = { sql: text, params: [value] };
+      assert.equal(renderStatement(st), expected);
+      const plain = new Writer(16);
+      writeStatement(plain, st, false);
+      assert.equal(new TextDecoder().decode(plain.take()), expected);
+      assert.equal(renderExec(st), expected);
+    }
+  }
+});
+
+/** The text a server makes of a statement's EXEC form. */
+function renderExec(st) {
+  const w = new Writer(16);
+  writeStatement(w, st, true);
+  const b = w.take();
+  const dv = new DataView(b.buffer);
+  const text = (from, to) => new TextDecoder().decode(b.subarray(from, to));
+  const start = 10;
+  const length = dv.getUint32(6, true);
+  let at = start + length;
+  const literals = [];
+  const count = dv.getUint16(at, true);
+  at += 2;
+  for (let i = 0; i < count; i++) {
+    const n = dv.getUint32(at, true);
+    literals.push(text(at + 4, at + 4 + n));
+    at += 4 + n;
+  }
+  const spans = dv.getUint16(at, true);
+  at += 2;
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < spans; i++, at += 10) {
+    out += text(start + from, start + dv.getUint32(at, true)) + literals[dv.getUint16(at + 8, true)];
+    from = dv.getUint32(at + 4, true);
+  }
+  assert.equal(at, b.length);
+  return out + text(start + from, start + length);
+}
+
 test('more placeholders than values is refused', () => {
   assert.throws(() => writeStatement(new Writer(), { sql: 'SELECT $2', params: [1] }, true), /uses \$2/);
 });

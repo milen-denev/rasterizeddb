@@ -73,6 +73,10 @@ test('values survive the trip', { skip }, async () => {
   assert.deepEqual(r.tarr, values.tarr);
 });
 
+test('a bigint is 64 bits wide in arithmetic', { skip }, async () => {
+  assert.deepEqual((await db.query(sql`SELECT ${5000000n} * 100000 AS x`)).rows, [{ x: 500000000000n }]);
+});
+
 test('a value that looks like SQL stays a value', { skip }, async () => {
   const evil = "'); DROP TABLE kinds; --";
   const r = await db.query(sql`SELECT ${evil} AS v, ${'$1'} AS w`);

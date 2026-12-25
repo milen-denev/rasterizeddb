@@ -589,9 +589,7 @@ impl Client {
     /// [`Rows`] whose [`Rows::rows_affected`] says what it reported.
     pub async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Rows> {
         if self.sends_exec().await {
-            let request = crate::params::exec_request_with(sql, params.len(), |i, out| {
-                crate::params::push_param(out, &params[i])
-            })?;
+            let request = crate::params::exec_request_with(sql, params.len(), |i| params[i])?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
                 return decode_response(self.send_bytes(&request).await?, &self.notices);
@@ -629,9 +627,7 @@ impl Client {
     /// [`params!`](crate::params) builds them.
     pub async fn query_with(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Rows> {
         if self.sends_exec().await {
-            let request = crate::params::exec_request_with(sql, params.len(), |i, out| {
-                crate::params::push_param(out, &params[i].to_param())
-            })?;
+            let request = crate::params::exec_request_with(sql, params.len(), |i| params[i].to_param())?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
                 return decode_response(self.send_bytes(&request).await?, &self.notices);

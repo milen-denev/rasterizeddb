@@ -199,6 +199,8 @@ await db.close();
 
 Values are never pasted into the SQL text. They travel as separate literals, and the server reuses its parse of the statement text.
 
+A `bigint` keeps its type in arithmetic and as a select item: `${5000000n} * 100000` does not overflow an `INTEGER`. JavaScript has one type for 5 and 5.0, so a whole `number` is sent as an integer, and `${5} / 2` is 2. Where a fraction is wanted, write the type: `${5}::numeric / 2` or `${5}::float8 / 2`. A decimal passed as a string needs the cast too.
+
 Outside a transaction, statements share a few multiplexed connections (`rastcp/2`), many in flight on each, so `Promise.all` over thousands of queries does not need a large pool. Transactions take a connection of their own from the pool.
 
 `query` takes these options:

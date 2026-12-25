@@ -96,6 +96,12 @@ parenthesised, a NUL is refused. A value can never become syntax, and a placehol
 quoted name or a comment is left alone. Where the server knows the form, a statement's text and its
 values travel apart, so the text is the same bytes every time.
 
+A number keeps its type where no column says it: a whole `decimal` is written `5::numeric` in arithmetic, in a
+call, in a `CASE` branch and as a select item, so `@p / 2` with `5m` is 2.5, and a `long` is `5::bigint` in
+arithmetic and as a select item, so `@p * 100000` does not overflow an `integer`. In a comparison, an `IN` list,
+an `INSERT`'s row, `LIMIT` and `SET n = n + @p` it stays the bare number an index lookup reads. An integer value
+whose `DbType` is `Decimal`, `Double` or `Int64` counts as one.
+
 `RasterizedDbParameter<T>` holds its value unboxed.
 
 | .NET | SQL |

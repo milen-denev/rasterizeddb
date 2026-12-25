@@ -104,7 +104,10 @@ u16 span count, per span: u32 start, u32 end, u16 literal     where each placeho
 
 Spans are ascending, disjoint, on character boundaries, each naming a non-empty literal. The server
 splices the literals in, so what runs is the text the client would have sent; what it gains is the
-statement's shape, ready made, to answer from a parse it has learned. A client asks once whether the
+statement's shape, ready made, to answer from a parse it has learned. A bare `5` is an `integer` to the
+server, so a client that knows a value's type writes the cast on the placeholder in the sql
+(`$1::numeric / 2`) where no column says the type, and leaves it bare beside a column, where a key lookup
+reads it. A client asks once whether the
 server knows the form (an `EXEC` of `SELECT 1` answers 2) and otherwise sends text. A statement that
 would render past 8 MiB is sent as text.
 

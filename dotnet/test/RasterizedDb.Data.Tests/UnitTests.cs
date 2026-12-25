@@ -70,6 +70,99 @@ public class SqlParserTests
     }
 }
 
+/// <summary><c>5m</c> in <c>@p / 2</c> was the integer 2, and a <c>long</c> times 100000 "integer out of range".</summary>
+public class PlaceTests
+{
+    // `#` is where a decimal is cast, `~` where a long is too: the Rust client's cases (params.rs).
+    [Theory]
+    [InlineData("SELECT @p~ / 2")]
+    [InlineData("SELECT a*@p~, 2 * -@p~ FROM t")]
+    [InlineData("SELECT (@p~) / 2, a FROM t")]
+    [InlineData("SELECT DISTINCT a, @p~ AS c FROM t")]
+    [InlineData("SELECT 1 UNION ALL SELECT @p~")]
+    [InlineData("SELECT coalesce(@p#, 0) FROM t")]
+    [InlineData("SELECT coalesce(@p~, 0) /* c */ * 9 FROM t")]
+    [InlineData("SELECT 9 * (abs(@p~)), 9 * abs(@p~) FROM t")]
+    [InlineData("SELECT CASE WHEN a = @p THEN @p# ELSE @p# END, @p~ FROM t")]
+    [InlineData("SELECT CASE WHEN a THEN @p~ END / 2 FROM t")]
+    [InlineData("SELECT ARRAY[@p#, 2]")]
+    [InlineData("SELECT x.p / 2 FROM (VALUES (1, @p~), (2, @p~)) x(id, p)")]
+    [InlineData("SELECT a IS DISTINCT FROM @p, @p~ FROM t")]
+    [InlineData("SELECT 'é''s (' || a, @p~ -- don't (\n FROM t")]
+    [InlineData("SELECT $$ it's ( $$, @p~ FROM t")]
+    [InlineData("SELECT a FROM t WHERE b=@p~*100000 AND c=@p")]
+    [InlineData("SELECT a FROM t GROUP BY coalesce(a, @p#) HAVING sum(a) / @p~ > @p")]
+    [InlineData("UPDATE t SET p = @p~ / 2, q = @p WHERE id = @p")]
+    [InlineData("UPDATE t SET p = q + @p~ WHERE id = @p")]
+    [InlineData("UPDATE t SET p = p + @p~ / 2")]
+    [InlineData("INSERT INTO t (a, b) VALUES (@p, @p~ / 2), (@p, coalesce(@p#, 0)) RETURNING a + @p~")]
+    [InlineData("SELECT * FROM t WHERE id = @p AND @p < b AND c IN (@p, @p) AND d BETWEEN @p AND @p")]
+    [InlineData("SELECT * FROM t WHERE (a, b) > (@p, @p) AND c = (@p) AND d = ANY (@p) AND e = -@p")]
+    [InlineData("SELECT * FROM t ORDER BY a, @p LIMIT @p OFFSET (@p - 1) * @p")]
+    [InlineData("SELECT * FROM generate_series(1, @p) g")]
+    [InlineData("SELECT lag(a, @p) OVER (ORDER BY b ROWS @p PRECEDING), j -> @p, r[@p] FROM t")]
+    [InlineData("SELECT now() - make_interval(days => @p), @p::int / 2")]
+    [InlineData("UPDATE t SET a = 1, \"n\" = n + @p WHERE id = @p")]
+    [InlineData("INSERT INTO t VALUES (@p, -@p), (@p, @p) ON CONFLICT (a) DO UPDATE SET n = @p")]
+    [InlineData("EXECUTE p(@p, 2)")]
+    public void A_number_keeps_its_type_where_no_column_says_it(string marked)
+    {
+        Check(marked, new RasterizedDbParameter("p", 5m), "5", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter<decimal>("p", -5m), "(-5)", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter("p", 5) { DbType = System.Data.DbType.Decimal }, "5", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter("p", double.NaN), "'NaN'", "::float8", "::float8");
+        Check(marked, new RasterizedDbParameter("p", 5L), "5", "", "::bigint");
+        Check(marked, new RasterizedDbParameter<long>("p", -5L), "(-5)", "", "::bigint");
+        // Their digits say what they are.
+        Check(marked, new RasterizedDbParameter("p", 5.0m), "5.0", "", "");
+        Check(marked, new RasterizedDbParameter("p", 5.0), "5.0", "", "");
+        Check(marked, new RasterizedDbParameter("p", 5), "5", "", "");
+        Check(marked, new RasterizedDbParameter("p", null), "NULL", "", "");
+    }
+
+    private static void Check(string marked, RasterizedDbParameter parameter, string value, string inCall, string typed)
+    {
+        var want = marked.Replace("@p", value).Replace("#", inCall).Replace("~", typed);
+        using var command = new RasterizedDbCommand(marked.Replace("#", "").Replace("~", ""));
+        command.Parameters.Add(parameter);
+        var parsed = ParsedSql.Parse(command.CommandText);
+
+        using var text = new ByteWriter();
+        RasterizedDbCommand.WriteRendered(text, parsed, command.Parameters.Items);
+        Assert.Equal(want, Encoding.UTF8.GetString(text.WrittenSpan));
+
+        using var exec = new ByteWriter();
+        Assert.True(command.TryWriteExec(exec, parsed));
+        Assert.Equal(want, Rendered(exec.WrittenSpan.ToArray()));
+    }
+
+    /// <summary>The text a server makes of an EXEC request.</summary>
+    private static string Rendered(byte[] request)
+    {
+        using var reader = new BinaryReader(new MemoryStream(request, 6, request.Length - 6));
+        var sql = reader.ReadBytes(reader.ReadInt32());
+        var literals = new byte[reader.ReadUInt16()][];
+        for (var i = 0; i < literals.Length; i++)
+        {
+            literals[i] = reader.ReadBytes(reader.ReadInt32());
+        }
+
+        using var text = new ByteWriter();
+        var copied = 0;
+        for (var left = reader.ReadUInt16(); left > 0; left--)
+        {
+            var start = reader.ReadInt32();
+            text.Write(sql.AsSpan(copied, start - copied));
+            copied = reader.ReadInt32();
+            text.Write(literals[reader.ReadUInt16()]);
+        }
+
+        text.Write(sql.AsSpan(copied));
+        Assert.Equal(reader.BaseStream.Length, reader.BaseStream.Position);
+        return Encoding.UTF8.GetString(text.WrittenSpan);
+    }
+}
+
 public class LiteralTests
 {
     private static string Literal(object? value)
