@@ -2759,3 +2759,384 @@ async fn a_column_in_an_array_is_no_relation() {
     ok(&db, &mut s, "DELETE FROM t WHERE tags = ARRAY[a, status]").await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM t WHERE id > 0").await, 0);
 }
+
+/// Acts as `chief`, a superuser on record, whose rights a view or a function
+/// of its own lends.
+async fn act_as_chief(db: &Arc<Database>, s: &mut Session) {
+    act_as(s, None);
+    if crate::auth::lookup_role_in(db, "chief", None).await.is_none() {
+        ok(db, s, "CREATE ROLE chief SUPERUSER LOGIN PASSWORD 'pw'").await;
+    }
+    s.state.principal = Principal { name: "chief".to_string(), superuser: true, authenticated: true };
+}
+
+/// A `SECURITY DEFINER` body is read as it is run, with its owner's rights,
+/// whatever its query looks like and wherever the call stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definers_body_is_read_as_it_runs() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "caller"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, caller",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE TABLE \"kept too\" (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO \"kept too\" (id, v) VALUES (1, 'k')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE FUNCTION listed() RETURNS text[] LANGUAGE sql SECURITY DEFINER AS $$ SELECT ARRAY((SELECT 'a'::text) UNION ALL SELECT v FROM kept_t) $$",
+        "CREATE FUNCTION spaced() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT v FROM \"kept too\" LIMIT 1 $$",
+        "CREATE FUNCTION spaced_rows() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS $$ SELECT v FROM \"kept too\" $$",
+        "CREATE FUNCTION spaced_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT t.v FROM \"kept too\" t WHERE t.id = k $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let calls = ["SELECT listed()", "SELECT spaced()", "SELECT * FROM spaced_rows()", "SELECT spaced_of(o.id) FROM open_t o"];
+    // Without row security in the database, and with it.
+    for rls in [false, true] {
+        act_as(&mut s, None);
+        if rls {
+            ok(&db, &mut s, "REVOKE SELECT ON kept_t, \"kept too\" FROM maker").await;
+            ok(&db, &mut s, "CREATE TABLE guarded_t (id INT PRIMARY KEY)").await;
+            ok(&db, &mut s, "ALTER TABLE guarded_t ENABLE ROW LEVEL SECURITY").await;
+        }
+        for role in ["maker", "caller"] {
+            act_as(&mut s, Some(role));
+            for call in calls {
+                let e = refused(&db, &mut s, call).await;
+                assert!(e.contains("42501"), "{role}, {rls}: {call}: {e}");
+            }
+        }
+        // What its owner may read, its caller is given.
+        act_as(&mut s, None);
+        ok(&db, &mut s, "GRANT SELECT ON kept_t, \"kept too\" TO maker").await;
+        act_as(&mut s, Some("caller"));
+        for call in calls.into_iter().skip(usize::from(rls)) {
+            assert_eq!(ok(&db, &mut s, call).await, 1, "{rls}: {call}");
+        }
+        refused(&db, &mut s, "SELECT v FROM kept_t").await;
+    }
+}
+
+/// A function a view calls reads with the rights of its own owner, through
+/// views over the view and whoever owns those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_definers_read_with_their_owners_rights() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE FUNCTION all_of() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM open_t'",
+        "CREATE FUNCTION one_of() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM open_t WHERE id = 1'",
+        "CREATE VIEW rows_v AS SELECT * FROM all_of()",
+        "CREATE VIEW value_v AS SELECT one_of() AS q",
+        "CREATE VIEW over_v AS SELECT * FROM rows_v",
+        "GRANT SELECT ON rows_v, value_v, over_v TO viewer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as_chief(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE VIEW super_v AS SELECT * FROM rows_v").await;
+    ok(&db, &mut s, "GRANT SELECT ON super_v TO maker, viewer").await;
+    let reads = ["SELECT * FROM rows_v", "SELECT q FROM value_v", "SELECT * FROM over_v", "SELECT * FROM super_v"];
+    act_as(&mut s, Some("viewer"));
+    for read in reads {
+        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("o"), "{read}");
+    }
+    // Given another body, after the views were made.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION all_of() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM kept_t'").await;
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION one_of() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM kept_t WHERE id = 1'").await;
+    for role in ["maker", "viewer"] {
+        act_as(&mut s, Some(role));
+        for read in reads {
+            let e = refused(&db, &mut s, read).await;
+            assert!(e.contains("permission denied for table kept_t"), "{role}: {read}: {e}");
+        }
+    }
+    act_as(&mut s, Some("maker"));
+    let e = refused(&db, &mut s, "CREATE TABLE copied AS SELECT * FROM rows_v").await;
+    assert!(e.contains("42501"), "{e}");
+    // A superuser reads them all the same, and so does anyone once the
+    // functions' owner may read the table.
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT * FROM rows_v").await.as_deref(), Some("k"));
+    ok(&db, &mut s, "GRANT SELECT ON kept_t TO maker").await;
+    act_as(&mut s, Some("viewer"));
+    for read in reads {
+        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{read}");
+    }
+}
+
+/// EXECUTE on a function a view calls is asked of who reads the view, as
+/// PostgreSQL asks it; not on what a materialized view has stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_is_read_with_execute_on_what_it_calls() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE FUNCTION all_of() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM kept_t'",
+        "CREATE FUNCTION one_of() RETURNS text LANGUAGE sql AS 'SELECT v FROM kept_t WHERE id = 1'",
+        "CREATE VIEW super_v AS SELECT one_of() AS q",
+        "CREATE MATERIALIZED VIEW stored_v AS SELECT one_of() AS q",
+        "GRANT SELECT ON super_v, stored_v TO viewer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE VIEW rows_v AS SELECT * FROM all_of()").await;
+    ok(&db, &mut s, "GRANT SELECT ON rows_v TO viewer").await;
+    let reads = [("SELECT * FROM rows_v", "all_of"), ("SELECT q FROM super_v", "one_of")];
+    act_as(&mut s, Some("viewer"));
+    for (read, _) in reads {
+        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{read}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION all_of() FROM PUBLIC").await;
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION one_of() FROM PUBLIC").await;
+    for (read, _) in reads {
+        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "a superuser: {read}");
+    }
+    act_as(&mut s, Some("viewer"));
+    for (read, function) in reads {
+        let e = refused(&db, &mut s, read).await;
+        assert!(e.contains(&format!("permission denied for function {function}")), "{read}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT q FROM stored_v").await.as_deref(), Some("k"));
+    act_as(&mut s, Some("maker"));
+    refused(&db, &mut s, "SELECT * FROM rows_v").await;
+    // The reader's grant, not the view owner's, lets it be read.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION all_of TO viewer").await;
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION one_of TO viewer").await;
+    act_as(&mut s, Some("viewer"));
+    for (read, _) in reads {
+        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{read}");
+    }
+    act_as(&mut s, Some("maker"));
+    refused(&db, &mut s, "SELECT * FROM rows_v").await;
+}
+
+/// A definer function that calls another runs that one as its own owner, and
+/// one that calls itself is still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definer_called_by_another_reads_as_its_own_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["keeper", "maker", "caller"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO keeper, maker",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "GRANT SELECT ON kept_t TO keeper",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("keeper"));
+    ok(&db, &mut s, "CREATE FUNCTION inner_f() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM kept_t'").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE FUNCTION outer_f() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT * FROM inner_f()'").await;
+    ok(&db, &mut s, "CREATE FUNCTION theirs() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM kept_t'").await;
+    act_as_chief(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE FUNCTION super_f() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT * FROM theirs()'").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION inner_f() FROM PUBLIC").await;
+    act_as(&mut s, Some("caller"));
+    let e = refused(&db, &mut s, "SELECT * FROM outer_f()").await;
+    assert!(e.contains("permission denied for function inner_f"), "{e}");
+    // The owner of the one that calls it needs EXECUTE, not the caller.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION inner_f TO maker").await;
+    act_as(&mut s, Some("caller"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT * FROM outer_f()").await.as_deref(), Some("k"));
+    let e = refused(&db, &mut s, "SELECT * FROM super_f()").await;
+    assert!(e.contains("permission denied for table kept_t"), "{e}");
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE FUNCTION again(n int) RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT again(n)'").await;
+    let e = refused(&db, &mut s, "SELECT again(1)").await;
+    assert!(e.contains("54001"), "{e}");
+}
+
+/// A query written as an argument of a function is read with the rights of
+/// the role that makes the call, wherever it stands among the arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_arguments_query_is_read_by_who_makes_the_call() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "caller"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, caller",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE FUNCTION rows_of(a int, t text) RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS 'SELECT t'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE FUNCTION plain(a int, t text) RETURNS text LANGUAGE sql AS 'SELECT t'").await;
+    ok(&db, &mut s, "CREATE FUNCTION lent(a int, t text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT t'").await;
+    let arguments = [
+        "(SELECT v FROM kept_t LIMIT 1)",
+        "SELECT v FROM kept_t LIMIT 1",
+        "(SELECT 'a') UNION ALL SELECT v FROM kept_t OFFSET 1 LIMIT 1",
+        "TABLE kept_t",
+    ];
+    for (n, argument) in arguments.into_iter().enumerate() {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("CREATE FUNCTION value_{n}() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT plain(1, {argument}) $$")).await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION set_{n}() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lent(1, {argument}) $$")).await;
+        for made in ["plain", "lent"] {
+            refused(&db, &mut s, &format!("CREATE VIEW {made}_{n} AS SELECT {made}(1, {argument}) AS q")).await;
+        }
+        for role in ["maker", "caller"] {
+            act_as(&mut s, Some(role));
+            for sql in [
+                format!("SELECT value_{n}()"),
+                format!("SELECT * FROM set_{n}()"),
+                format!("SELECT plain(1, {argument})"),
+                format!("SELECT lent(1, {argument})"),
+                format!("SELECT * FROM rows_of(1, {argument})"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                // (`TABLE t` there may not be read as SQL at all.)
+                assert!(e.contains("42501") || n == 3, "{role}: {sql}: {e}");
+            }
+        }
+    }
+    // What the caller may read is an argument like any other.
+    act_as(&mut s, Some("caller"));
+    for sql in ["SELECT plain(1, (SELECT v FROM open_t))", "SELECT lent(1, (SELECT v FROM open_t))"] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("o"), "{sql}");
+    }
+    // What the function's owner may read, its body gives as one.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON kept_t TO maker").await;
+    act_as(&mut s, Some("caller"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT value_0()").await.as_deref(), Some("k"));
+    refused(&db, &mut s, "SELECT lent(1, (SELECT v FROM kept_t LIMIT 1))").await;
+}
+
+/// A call written in a string of a function's body is a part of the string,
+/// however the string is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_string_in_a_body_is_left_as_it_is() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("maker"));
+    for (name, body) in [
+        ("part", "SELECT ' || 1 || '"),
+        ("escaped", "SELECT E'\\' || part() || \\''"),
+        ("noted", "SELECT /* ' */ ' part() '"),
+    ] {
+        let body = body.replace('\'', "''");
+        ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS text LANGUAGE sql SECURITY DEFINER AS '{body}'")).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT escaped()").await.as_deref(), Some("' || part() || '"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT noted()").await.as_deref(), Some(" part() "));
+}
+
+/// Of several functions by one name, the one a call is of is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_function_a_view_calls_is_told_by_its_arguments() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, viewer",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO kept_t (id, v) VALUES (1, 'k')",
+        "CREATE FUNCTION price(a int) RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = a'",
+        "CREATE FUNCTION price(a int, b int) RETURNS text LANGUAGE sql AS 'SELECT v FROM kept_t WHERE id = a'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE VIEW one_v AS SELECT price(1) AS q",
+        "CREATE VIEW two_v AS SELECT price(1, 2) AS q",
+        "CREATE FUNCTION one_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT price(1)'",
+        "CREATE FUNCTION two_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT price(1, 2)'",
+        "GRANT SELECT ON one_v, two_v TO viewer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["maker", "viewer"] {
+        act_as(&mut s, Some(role));
+        for sql in ["SELECT q FROM one_v", "SELECT one_f()"] {
+            assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("o"), "{role}: {sql}");
+        }
+        for sql in ["SELECT q FROM two_v", "SELECT two_f()", "SELECT one_f(), two_f()"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("permission denied for table kept_t"), "{role}: {sql}: {e}");
+        }
+    }
+}
+
+/// A view over a view is made without EXECUTE on what that one calls, which
+/// is asked of who reads it; one that keeps its rows is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_is_made_over_one_whose_functions_its_owner_may_not_run() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "viewer"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON open_t TO maker, viewer",
+        "CREATE TABLE kept_t (id INT PRIMARY KEY)",
+        "CREATE FUNCTION price(a int) RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = a'",
+        "CREATE VIEW under_v AS SELECT price(1) AS q",
+        "CREATE VIEW kept_v AS SELECT id FROM kept_t",
+        "REVOKE EXECUTE ON FUNCTION price(int) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION price TO viewer",
+        "GRANT SELECT ON under_v TO maker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE VIEW over_v AS SELECT * FROM under_v").await;
+    ok(&db, &mut s, "GRANT SELECT ON over_v TO viewer").await;
+    for sql in [
+        "SELECT q FROM over_v",
+        "CREATE MATERIALIZED VIEW stored_v AS SELECT * FROM under_v",
+        "CREATE TABLE stored_t AS SELECT * FROM under_v",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for function price"), "{sql}: {e}");
+    }
+    // What it reads is asked for as before.
+    refused(&db, &mut s, "CREATE VIEW more_v AS SELECT * FROM kept_v").await;
+    act_as(&mut s, Some("viewer"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT q FROM over_v").await.as_deref(), Some("o"));
+}

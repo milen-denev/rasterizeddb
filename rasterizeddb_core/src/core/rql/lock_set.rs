@@ -29,7 +29,8 @@
 //! `FROM` inside a function call's parentheses (`EXTRACT(year FROM ts)`,
 //! `SUBSTRING(s FROM 2)`, `TRIM(BOTH FROM s)`) and in `IS DISTINCT FROM` is
 //! not a relation list, but a paren that opens with `SELECT`, `WITH` or
-//! `VALUES` is a subquery whatever word precedes it (`ARRAY(SELECT …)`). A
+//! `VALUES` is a subquery whatever word precedes it (`ARRAY(SELECT …)`), and
+//! so is what a query begins in after other arguments. A
 //! `FROM`/`USING` list is followed per paren depth, so a comma after a
 //! subquery, a function, a parenthesised join or a join's `ON` still names
 //! the next relation. A name that is not a table (a CTE's, an alias that
@@ -1004,11 +1005,28 @@ fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
     t.is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH") || is_kw(t, "VALUES") || is_kw(t, "TABLE"))
 }
 
+/// Whether the word at `i`, among the arguments of a call and not the first,
+/// begins a query there without parentheses of its own (`f(1, SELECT …)`,
+/// `f((SELECT 1) UNION SELECT …)`): the parsers may read one as such.
+fn begins_an_argument_query(toks: &[Tok<'_>], i: usize) -> bool {
+    // Reserved: no column's name, wherever it stands.
+    if is_any(toks, i, &["SELECT"]) {
+        return true;
+    }
+    let due = matches!(i.checked_sub(1).map(|p| &toks[p]), Some(Tok::Punct(',' | '[' | ')')))
+        || i > 0 && is_any(toks, i - 1, &["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT"]);
+    due && (opens_a_query(toks.get(i)) || (is_any(toks, i, &["DELETE"]) && is_any(toks, i + 1, &["FROM"])))
+}
+
 /// One level of parentheses or brackets in [`statement_lock_set`]'s scan (the
 /// statement's top level is the first).
 struct Depth {
-    /// A function call's arguments: `FROM` here is `EXTRACT(year FROM ts)`'s.
+    /// A function call's arguments: `FROM` here is `EXTRACT(year FROM ts)`'s,
+    /// until a query begins among them.
     call: bool,
+    /// The parentheses are written after a name, as a call's are, or the
+    /// brackets are among a call's arguments.
+    arguments: bool,
     /// The `FROM`/`USING` list open at this depth and its mode: a comma here
     /// names the next relation in it, until a word that [`ends_list`] or the
     /// depth's `)`. Kept across a parenthesised item, a join and its `ON`,
@@ -1026,7 +1044,7 @@ struct Depth {
 
 impl Depth {
     fn opened(call: bool) -> Depth {
-        Depth { call, list: None, labels: false, writes: false, bracket: false }
+        Depth { call, arguments: false, list: None, labels: false, writes: false, bracket: false }
     }
 }
 
@@ -1683,14 +1701,16 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
         let prev = i.checked_sub(1).map(|p| &toks[p]);
         match t {
             Tok::Punct('(') => {
-                let call = !opens_a_query(toks.get(i + 1))
+                let arguments = match prev {
+                    Some(prev @ Tok::Word { quoted, .. }) => *quoted || !NOT_A_CALL.iter().any(|kw| is_kw(prev, kw)),
+                    _ => false,
+                };
+                let call = arguments
+                    && !opens_a_query(toks.get(i + 1))
                     && !is_any(toks, i + 1, &["INSERT", "UPDATE", "DELETE", "MERGE"])
-                    && matches!(
-                        prev,
-                        Some(prev @ Tok::Word { quoted: false, .. }) if !NOT_A_CALL.iter().any(|kw| is_kw(prev, kw))
-                    );
+                    && matches!(prev, Some(Tok::Word { quoted: false, .. }));
                 let outer = depth!().list;
-                depths.push(Depth::opened(call));
+                depths.push(Depth { arguments, ..Depth::opened(call) });
                 i += 1;
                 if item_paren.take() == Some(i - 1) && !call {
                     let mode = outer.unwrap_or(TableMode::AccessShare);
@@ -1713,8 +1733,8 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
                 continue;
             }
             Tok::Punct('[') => {
-                let labels = depth!().labels;
-                depths.push(Depth { labels, bracket: true, ..Depth::opened(false) });
+                let (labels, arguments) = (depth!().labels, depth!().arguments);
+                depths.push(Depth { labels, arguments, bracket: true, ..Depth::opened(false) });
                 i += 1;
                 continue;
             }
@@ -1722,14 +1742,20 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
                 if let Some(inner) = depths.pop_if(|d| d.bracket)
                     && inner.list.is_some()
                 {
-                    // A list opened in it goes on past it.
-                    depth!().list = inner.list;
+                    // A list opened in it goes on past it, among the
+                    // arguments of a call too.
+                    let depth = depth!();
+                    (depth.call, depth.list) = (false, inner.list);
                 }
                 i += 1;
                 continue;
             }
             Tok::Punct(',') => {
                 let depth = depth!();
+                if depth.arguments && begins_an_argument_query(toks, i + 1) {
+                    i += 1;
+                    continue;
+                }
                 if let (false, Some(mode)) = (depth.call, depth.list) {
                     i = list_from(toks, i + 1, mode, &mut out, &mut item_paren, &mut notes.due);
                     continue;
@@ -1742,6 +1768,13 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
                 i += 1;
                 continue;
             }
+        }
+        // From the first word of a query on, a call's parentheses hold one,
+        // which the next begins anew.
+        let in_argument = depth!().arguments && begins_an_argument_query(toks, i);
+        if in_argument {
+            let depth = depth!();
+            (depth.call, depth.list, depth.labels) = (false, None, false);
         }
         let in_call = depth!().call;
         if depth!().list.is_some() && ends_list(toks, i, depth!().writes) {
@@ -1872,7 +1905,7 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
             }
         }
         // `TABLE t`, the query that reads all of `t`.
-        if is_kw(t, "TABLE") && !in_call && !depth!().labels && table_is_a_query(toks, i) {
+        if is_kw(t, "TABLE") && !in_call && !depth!().labels && (in_argument || table_is_a_query(toks, i)) {
             notes.due.push((i + 1, TableMode::AccessShare));
             if let Some((name, start, next, reserved)) = name_at(toks, i + 1) {
                 if toks.get(next) == Some(&Tok::Punct('(')) && !reserved {
@@ -2236,6 +2269,38 @@ mod tests {
         }
         for odd in ["d\u{a0}", "\u{2003}d", "1\u{a0}", "$1\u{a0}", "a = 1$$ ( $$", "a = $1$$ ( $$", "a = 1.E'\\' ( '", "a[1", "(a[1)]", "a]"] {
             assert!(unclosed(odd, false).is_some(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_query_among_the_arguments_of_a_call_is_read() {
+        for sql in [
+            "SELECT f(1, SELECT v FROM t LIMIT 1)",
+            "SELECT f(1, SELECT v FROM t, 2)",
+            "SELECT f(1, 2, WITH x AS (SELECT 1) SELECT v FROM t)",
+            "SELECT f(1, TABLE t)",
+            "SELECT \"f\"(1, TABLE t)",
+            "SELECT f(1, SELECT 1, TABLE t)",
+            "SELECT f(1, (SELECT 'a') UNION ALL SELECT v FROM t OFFSET 1)",
+            "SELECT f((SELECT 'a') UNION ALL SELECT v FROM t)",
+            "SELECT f((SELECT 'a') UNION TABLE t)",
+            "SELECT f(1, /* , */ select v FROM t)",
+            "SELECT f(ARRAY[SELECT v FROM t])",
+            "SELECT g(f(1, SELECT v FROM t))",
+            "SELECT * FROM f(1, SELECT v FROM t) x",
+        ] {
+            assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
+        }
+        // No query: `FROM` is the call's own word there.
+        for sql in [
+            "SELECT f(1, substring(a FROM b)), trim(both FROM c) FROM t",
+            "SELECT f(1, a IS DISTINCT FROM b, t.table, \"select\") FROM t",
+            "SELECT overlay(a PLACING b FROM c FOR 2), count(DISTINCT a) FROM t",
+        ] {
+            assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
+        }
+        for sql in ["SELECT f(1, SELECT v FROM u) FROM t", "SELECT f(SELECT v FROM u, TABLE t)"] {
+            assert_eq!(set(sql), s(&[("t", AS), ("u", AS)]), "{sql}");
         }
     }
 

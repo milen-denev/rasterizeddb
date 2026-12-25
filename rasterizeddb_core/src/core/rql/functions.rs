@@ -420,6 +420,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         strict,
         volatility,
     };
+    types_are_whole(&routine)?;
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
 
@@ -636,9 +637,6 @@ struct Call {
     args: Vec<String>,
 }
 
-/// Every `name(…)` in `sql` outside literals, quoted identifiers and
-/// comments, whose name is one of `names` and which is not qualified by
-/// another relation (`t.f(…)` is no call here).
 /// The names of the routines of `database` that `sql` calls.
 pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     let known = |n: &str| database.functions.names.contains_key(n);
@@ -648,6 +646,27 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
     out
 }
 
+/// [`called_routines`], each with the number of arguments it is given: one
+/// name may be several functions ([`called_one`]).
+pub(crate) fn called_with(database: &Database, sql: &str) -> Vec<(String, usize)> {
+    let known = |n: &str| database.functions.names.contains_key(n);
+    let mut out: Vec<(String, usize)> = calls_in(sql, &known).into_iter().map(|c| (c.name, c.args.len())).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The function of `routines`, those of one name, that a call with `args`
+/// arguments is of: the one that takes as many, or the first, whose call is
+/// then refused.
+pub(crate) fn called_one(routines: &[Routine], args: usize) -> Option<&Routine> {
+    let mut functions = routines.iter().filter(|r| r.kind == RoutineKind::Function);
+    functions.clone().find(|r| r.arg_types.len() == args).or_else(|| functions.next())
+}
+
+/// Every `name(…)` in `sql` outside literals, quoted identifiers and
+/// comments, whose name is one of `names` and which is not qualified by
+/// another relation (`t.f(…)` is no call here).
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
@@ -1142,6 +1161,24 @@ fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
     out
 }
 
+/// `body` with its strings in the standard form and no comments, as the text
+/// of a statement is before its calls are looked for: what is put in it, and
+/// what it calls, is found where it is read.
+fn plain_body(body: &str) -> Result<String, Refusal> {
+    let text = crate::core::sql_scan::normalize_string_literals(body).map_err(|e| ("22025", e))?;
+    Ok(crate::core::rql::lexer_s1::strip_sql_comments(&text).trim().trim_end_matches(';').trim().to_string())
+}
+
+/// Refuses a routine whose types are not each one whole piece of text, which
+/// stays where a cast is written with it.
+fn types_are_whole(routine: &Routine) -> Result<(), Refusal> {
+    let mut types = routine.arg_types.iter().chain([&routine.return_type]);
+    match types.any(|ty| crate::core::rql::lock_set::unclosed(ty, true).is_some()) {
+        true => Err(("42601", format!("syntax error in a type of {} {}", routine.kind.noun(), routine.name))),
+        false => Ok(()),
+    }
+}
+
 /// What a call of `routine` with `args` is written as in a statement.
 fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {
@@ -1153,12 +1190,14 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     if routine.language == crate::core::js::LANGUAGE {
         return js_call_text(routine, args, in_from, alias, from);
     }
+    // What is put in stays inside the parentheses written around it.
+    types_are_whole(routine)?;
     let body = match routine.language.as_str() {
-        "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
+        "sql" => plain_body(&routine.body)?,
         _ => match plpgsql_return_expression(&routine.body)
             .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
         {
-            Some(expression) => format!("SELECT {expression}"),
+            Some(expression) => plain_body(&format!("SELECT {expression}"))?,
             None if routine.return_type == "trigger" => {
                 return Err((
                     "0A000",
@@ -1217,6 +1256,23 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
         return Ok(format!("(({value}) IS NULL AND NULL)"));
     }
     Ok(format!("CAST(({value}) AS {})", routine.return_type))
+}
+
+/// The query a call of `routine` puts in a statement ([`call_text`]), with a
+/// NULL of its type for each parameter: what the check of a function's body
+/// reads. `None` for one no call can put in, or that holds no query.
+pub(crate) fn query_put_in(routine: &Routine) -> Option<String> {
+    let body = match routine.language.as_str() {
+        "sql" => plain_body(&routine.body).ok()?,
+        "plpgsql" => {
+            let expression = plpgsql_return_expression(&routine.body)
+                .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))?;
+            plain_body(&format!("SELECT {expression}")).ok()?
+        }
+        _ => return None,
+    };
+    let nulls = vec!["NULL".to_string(); routine.arg_types.len()];
+    (!body.contains(';')).then(|| substitute(&body, routine, &nulls))
 }
 
 /// What a call in a `FROM` list is written with, beyond the call: the name
@@ -1389,13 +1445,7 @@ pub async fn inline_calls(
                 cache.insert(call.name.clone(), found);
             }
             let routines = &cache[&call.name];
-            let Some(routine) = routines
-                .iter()
-                .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
-                .or_else(|| routines.iter().find(|r| r.kind == RoutineKind::Function))
-            else {
-                continue;
-            };
+            let Some(routine) = called_one(routines, call.args.len()) else { continue };
             if role.is_some() || invokers_only {
                 if acl.is_none() {
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
@@ -1540,6 +1590,32 @@ mod tests {
         let r = create("CREATE FUNCTION d(v text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN upper(v); END $$");
         assert_eq!(call_text(&r, &["'q'".into()], false, "", &FromCall::default()).unwrap(), "CAST((upper(CAST(('q') AS text))) AS text)");
         assert!(call_text(&r, &[], false, "", &FromCall::default()).is_err());
+    }
+
+    #[test]
+    fn a_body_is_read_as_the_query_a_call_puts_in() {
+        let r = create("CREATE FUNCTION g(a int) RETURNS SETOF int LANGUAGE sql AS 'SELECT id FROM t WHERE id > a OR id = $1;'");
+        assert_eq!(
+            query_put_in(&r).as_deref(),
+            Some("SELECT id FROM t WHERE id > CAST((NULL) AS int) OR id = CAST((NULL) AS int)")
+        );
+        let r = create("CREATE FUNCTION g() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT max(id) FROM t); END $$");
+        assert_eq!(query_put_in(&r).as_deref(), Some("SELECT (SELECT max(id) FROM t)"));
+        let r = create("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 1; RETURN NEW; END $$");
+        assert_eq!(query_put_in(&r), None);
+    }
+
+    #[test]
+    fn a_body_is_put_in_with_standard_strings_and_no_comments() {
+        let r = create("CREATE FUNCTION g(a text) RETURNS text LANGUAGE sql AS 'SELECT E''\\'' a'' || a /* '' a */ || $q$ a $q$; -- a'");
+        let body = |a: &str| format!("''' a' || CAST(({a}) AS text)   || ' a '");
+        assert_eq!(call_text(&r, &["x.b".into()], false, "", &FromCall::default()).unwrap(), format!("CAST(({}) AS text)", body("x.b")));
+        assert_eq!(query_put_in(&r), Some(format!("SELECT {}", body("NULL"))));
+        // A type is one whole piece of text.
+        let mut r = create("CREATE FUNCTION g() RETURNS numeric(10, 2) LANGUAGE sql AS 'SELECT 1'");
+        assert!(call_text(&r, &[], false, "", &FromCall::default()).is_ok());
+        r.return_type = "text) || (text".to_string();
+        assert_eq!(call_text(&r, &[], false, "", &FromCall::default()).unwrap_err().0, "42601");
     }
 
     #[test]

@@ -13531,8 +13531,9 @@ where
                 crate::core::rql::prepared::note_rewritten();
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
-                // when the statement's own were put in. As the view's, not
-                // the reader's: EXECUTE is not asked of who reads the view.
+                // when the statement's own were put in. EXECUTE on them, and
+                // what their bodies read, was asked for with the view
+                // (`privilege_statements::check`).
                 let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);

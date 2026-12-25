@@ -1033,12 +1033,20 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
         text = inlined;
         changed = true;
     }
-    // Asked with the views still named.
+    // Asked with the views still named, and with the tables named as they are
+    // once the text of the functions is rewritten, as it is below.
     let read = format!("SELECT 1 WHERE {}", condition(&text)?);
-    if !crate::core::rql::lock_set::relation_references(&read).is_empty()
-        && let Some(refusal) = privilege_statements::check_role(database, actor.role, tx, &read).await
-    {
-        return Err(refusal);
+    let rewritten = match crate::pgwire::rewrite_statement_text(database, &read) {
+        Ok(rewritten) => Some(rewritten.into_owned()).filter(|rewritten| *rewritten != read),
+        Err(refusal) if changed => return Err(refusal),
+        Err(_) => None,
+    };
+    for read in std::iter::once(&read).chain(&rewritten) {
+        if !crate::core::rql::lock_set::relation_references(read).is_empty()
+            && let Some(refusal) = privilege_statements::check_role(database, actor.role, tx, read).await
+        {
+            return Err(refusal);
+        }
     }
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, actor.role, tx, &text).await {
         return Err(refusal);

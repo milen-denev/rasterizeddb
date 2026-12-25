@@ -42,14 +42,17 @@ pub(super) async fn held_refusal_of(
     let actor = policies::Actor { role, superuser: false };
     for read in reads {
         let mut text = read.clone();
+        let mut grown = false;
         // A body that cannot be put in is run instead, and held as it runs.
         if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
             text = inlined;
+            grown = true;
         }
         text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
+                grown = true;
                 text = match functions::inline_calls(database, &expanded, tx, None, false).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
@@ -57,10 +60,17 @@ pub(super) async fn held_refusal_of(
             }
             Err(refusal) => return Some(refusal),
         }
-        // A body's names as the catalogue keeps them, and its `TABLE t` as the
-        // SELECT it is.
-        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
-        text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
+        // A body names its tables as it is run: after the rewrites every
+        // statement's text gets.
+        let rewritten = rewrite_statement_text(database, &text).map(std::borrow::Cow::into_owned);
+        text = match rewritten {
+            Ok(rewritten) => rewritten,
+            Err(refusal) if grown => return Some(refusal),
+            Err(_) => {
+                let kept = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+                crate::core::sql_scan::statement_shorthands(&kept).into_owned()
+            }
+        };
         match policies::context(database, &text, &actor, tx).await {
             Ok(None) => {}
             Ok(Some(_)) => return Some(("0A000", message.to_string())),
