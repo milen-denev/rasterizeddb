@@ -303,6 +303,25 @@ async fn a_sequence_that_came_round_goes_on_after_a_crash() {
     assert!((61..=100).contains(&next), "{next} after 60 of the second round");
 }
 
+/// A temporary sequence has no row to reserve in, in a second round either.
+///
+/// Mutation: `next_explicit` that lowers its reservation (57P03: there is no
+/// table of the sequences to write it to).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_sequence_that_came_round_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_round_temp").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TEMP SEQUENCE c MAXVALUE 100 CYCLE").await;
+    ok(&db, &mut a, "CREATE TABLE t (id bigint)").await;
+    ok(&db, &mut a, "INSERT INTO t SELECT nextval('c') FROM generate_series(1, 150) g").await;
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "INSERT INTO t SELECT nextval('c') FROM generate_series(1, 60) g").await;
+    ok(&db, &mut a, "COMMIT").await;
+    assert_eq!(one(&db, &mut a, "SELECT count(*) || ' ' || max(id) FROM t").await, "210 100");
+    assert_eq!(one(&db, &mut a, "SELECT nextval('c')").await, "11");
+}
+
 /// A row left behind the ids, as 1.2.9 left one at a crash: the first insert
 /// goes on after them.
 ///

@@ -1590,7 +1590,7 @@ pub fn reserve_target(sequence: &ExplicitSequence, last: i64) -> i64 {
 /// The next value of an explicit sequence, as PostgreSQL's `nextval`:
 /// `last + increment`, wrapping to the other bound when it cycles, and an
 /// error at a bound when it does not (2200H).
-fn next_explicit(name: &str, sequence: &ExplicitSequence) -> Result<i64, String> {
+fn next_explicit(database: u64, name: &str, sequence: &ExplicitSequence) -> Result<i64, String> {
     loop {
         let called = sequence.called.load(Ordering::SeqCst);
         let last = sequence.last.load(Ordering::SeqCst);
@@ -1604,8 +1604,11 @@ fn next_explicit(name: &str, sequence: &ExplicitSequence) -> Result<i64, String>
                         if sequence.increment > 0 { (sequence.min, sequence.max) } else { (sequence.max, sequence.min) };
                     // Its row is of the round before this one and says of none
                     // of its values: lowered before the first is given. (Not
-                    // of a round so short that one row says of all of it.)
-                    if reserve_target(sequence, first) != end {
+                    // of a round so short that one row says of all of it; nor
+                    // of a temporary one, which has no row to be written.)
+                    if reserve_target(sequence, first) != end
+                        && !crate::core::rql::sequence_catalog::is_temporary(database, &crate::core::sql_scan::stored_identifier(name))
+                    {
                         sequence.reserved.store(first.saturating_sub(sequence.increment), Ordering::SeqCst);
                     }
                     first
@@ -1721,7 +1724,7 @@ fn draw(database: u64, name: &str) -> Result<(i64, u64, Option<std::sync::Arc<Ex
     let at = key(database, name);
     loop {
         if let Some(sequence) = EXPLICIT.get(&at) {
-            let value = next_explicit(name, &sequence)?;
+            let value = next_explicit(database, name, &sequence)?;
             let covered = sequence.covers(value);
             let signs = signs();
             return Ok((value, signs, (signs != 0 || !covered).then(|| sequence.value().clone()), 0));
