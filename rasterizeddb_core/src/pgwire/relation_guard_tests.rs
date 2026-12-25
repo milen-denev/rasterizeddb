@@ -594,3 +594,39 @@ async fn a_column_named_as_a_table_lends_no_table() {
     let e = refused(&db, &mut s, &format!("INSERT INTO mine SELECT v.id + 20, 1 FROM holder_v v JOIN {K} ON true")).await;
     assert!(e.contains("42501"), "{e}");
 }
+
+/// A block's `DROP TABLE` runs at its commit, and is asked about when it is
+/// issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocks_drop_is_asked_about_as_it_is_issued() {
+    const K: &str = "guard_kept_i";
+    let (db, mut s) = with_kept(K).await;
+    act_as(&mut s, Some("worker"));
+    for sql in [format!("DROP TABLE {K}"), format!("DROP TABLE IF EXISTS mine, {K} CASCADE")] {
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM mine").await, 2);
+    // Its own are dropped, one made in the block and a temporary one too.
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE made (id INT PRIMARY KEY)",
+        "CREATE TEMP TABLE made_t (id INT)",
+        "DROP TABLE made",
+        "DROP TABLE made_t",
+        "DROP TABLE mine",
+        "CREATE TABLE mine (id INT PRIMARY KEY)",
+        "INSERT INTO mine VALUES (7)",
+        "COMMIT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM mine").await, 1);
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {K}")).await, 2);
+    for sql in ["BEGIN".to_string(), format!("DROP TABLE {K}"), "COMMIT".to_string()] {
+        ok(&db, &mut s, &sql).await;
+    }
+}

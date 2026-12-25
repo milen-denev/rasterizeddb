@@ -1473,6 +1473,10 @@ async fn check_reading(
             return Some(("42601", format!("syntax error: the table of this {verb} TABLE could not be read")));
         };
         for name in names {
+            #[cfg(any(test, feature = "test_tokens"))]
+            if rights::test_hooks::passed_over(&name) {
+                continue;
+            }
             if let Some(refusal) = table_owner_refusal(database, rows, me, &name, tx).await {
                 return Some(refusal);
             }

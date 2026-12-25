@@ -139,7 +139,11 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     let result = if let Some(drops) = deferred_drops(database, root, sql) {
         transactional = true;
         Ok(match drops {
-            Ok(drops) => database.block_drop_defer(root, drops).await.map(|_| "DROP TABLE".to_string()),
+            Ok(drops) => {
+                use crate::core::rights::{Runs, Step, held};
+                let runs = if client_text { state.opens(database, sql) } else { Runs::Unasked(Step::EngineDdl) };
+                held(runs, database.block_drop_defer(root, drops)).await.map(|_| "DROP TABLE".to_string())
+            }
             Err((_, message)) => Err(message),
         })
     } else {

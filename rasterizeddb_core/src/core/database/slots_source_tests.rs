@@ -767,12 +767,14 @@ const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("execute_with_sync", "pgwire.rs", "execute_prepared", 1),
     ("execute_with_sync", "pgwire.rs", "run_learned_write", 1),
     ("execute_with_sync", "pgwire.rs", "execute_single_statement_inner", 1),
+    ("block_drop_defer", "pgwire.rs", "guarded_deferral", 1),
+    ("block_drop_defer", "pgwire/view_statements.rs", "run_ddl_held", 1),
     ("materialize_derived", "pgwire.rs", "execute_single_statement_unscoped", 1),
     ("substitute_in_subqueries", "pgwire.rs", "execute_single_statement_inner", 1),
     ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
     // Describes a statement, and sends none of its rows.
     ("substitute_in_subqueries", "pgwire.rs", "describe_query", 1),
-    // A block's drops, asked about when they were issued.
+    // A block's drops, asked about when they were issued (`block_drop_defer`).
     ("execute_in_txn", "pgwire.rs", "run_deferred_drops", 1),
 ];
 

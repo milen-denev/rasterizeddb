@@ -10189,29 +10189,16 @@ where
                             let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
                             // A DROP TABLE runs at the block's commit, so a
                             // ROLLBACK keeps the table (`deferred_drops`).
-                            if ddl.is_some() && !read_only && !state.view_internal {
-                                // Views, sequences and triggers first: a
-                                // deferred DROP never reaches the statement
-                                // path's guards (`catalog_guards`).
-                                match Box::pin(catalog_guards(database, state, stream, stmt)).await {
-                                    Ok(true) => return Ok(()),
-                                    Ok(false) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
                             if ddl.is_some() && !read_only {
                                 // (A temporary table is under its real name
                                 // here: `temp_tables::rewrite_ddl`, above.)
-                                match deferred_drops(database, root, stmt) {
-                                    Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
-                                    Some(Ok(drops)) => {
-                                        if let Err(e) = database.block_drop_defer(root, drops).await {
-                                            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                                        }
+                                match Box::pin(guard_and_defer(database, state, stream, root, stmt)).await? {
+                                    Deferral::Answered => return Ok(()),
+                                    Deferral::Deferred => {
                                         transactional = true;
                                         return send_command_complete(stream, "DROP TABLE").await;
                                     }
-                                    None => {}
+                                    Deferral::NoDrop => {}
                                 }
                                 // A table created under a name the block's
                                 // pending drop holds: the dropped table is
@@ -17516,6 +17503,66 @@ async fn publish_block(
         let _ = database.replication.commit_record(root);
     }
     sent
+}
+
+/// What a block's table DDL came to before it runs ([`guard_and_defer`]).
+enum Deferral {
+    /// A guard refused it, or answered it.
+    Answered,
+    /// A `DROP TABLE`, kept for the block's commit.
+    Deferred,
+    /// It is run as any statement.
+    NoDrop,
+}
+
+/// The guards of a block's table DDL, and its `DROP TABLE` deferred. The
+/// drop is asked about here as its tables are opened, by what the guards'
+/// check noted: at the commit nobody's statement runs.
+async fn guard_and_defer<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    root: crate::core::mvcc::TxId,
+    stmt: &str,
+) -> io::Result<Deferral>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let around = state.begin_rights();
+    let ended = guarded_deferral(database, state, stream, root, stmt).await;
+    state.rights = around;
+    ended
+}
+
+async fn guarded_deferral<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    root: crate::core::mvcc::TxId,
+    stmt: &str,
+) -> io::Result<Deferral>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Views, sequences and triggers first: a deferred DROP never reaches the
+    // statement path's guards (`catalog_guards`).
+    if !state.view_internal && Box::pin(catalog_guards(database, state, stream, stmt)).await? {
+        return Ok(Deferral::Answered);
+    }
+    let drops = match deferred_drops(database, root, stmt) {
+        None => return Ok(Deferral::NoDrop),
+        Some(Ok(drops)) => drops,
+        Some(Err((code, message))) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(Deferral::Answered);
+        }
+    };
+    let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, drops)).await;
+    if let Err(e) = deferred {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(Deferral::Answered);
+    }
+    Ok(Deferral::Deferred)
 }
 
 /// A committed block's deferred drops, each run under its locks. The
