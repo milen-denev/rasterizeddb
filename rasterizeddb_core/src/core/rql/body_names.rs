@@ -5,6 +5,7 @@
 //! plain text, and `SELECT x FROM t, f(t.id)` did not find the `x` it
 //! declares.
 
+use crate::core::rql::expr::matching_paren;
 use crate::core::rql::join::{find_keyword, pg_column_name};
 use crate::core::rql::views::quote_ident;
 use crate::core::sql_scan::{is_identifier_byte, split_top_level, starts_with_keyword};
@@ -125,13 +126,26 @@ pub(super) fn one_value(body: &str, name: &str, own: Option<&[String]>) -> Optio
 
 /// `body`, a query of one column that has no name to ask for it by, with that
 /// called `name`. A `SELECT` may sort by another column of that name, so its
-/// own gets one of the engine's first.
+/// own gets one of the engine's first. (No `__rdb_…`: a statement that says
+/// one is refused.)
 pub(super) fn unnamed(body: &str, name: &str) -> Option<String> {
+    // Of a `WITH` in its last query, where a row beside the call is read too.
+    if starts_with_keyword(body, "WITH")
+        && find_keyword(body, "INSERT", 0).is_none()
+        && let Some(at) = find_keyword(body, "SELECT", 0)
+        && let Some(named) = in_place(&body[at..], std::slice::from_ref(&name.to_string()))
+    {
+        return Some(format!("{}{named}", &body[..at]));
+    }
     let name = quote_ident(name);
     if !starts_with_keyword(body, "SELECT") {
-        return Some(format!("SELECT * FROM ({body}) AS __rows({name})"));
+        let mut body = body.trim();
+        while body.starts_with('(') && matching_paren(body, 0) == Some(body.len() - 1) {
+            body = body[1..body.len() - 1].trim();
+        }
+        return Some(format!("SELECT {name} FROM ({body}) AS __rows({name})"));
     }
-    let value = "__rdb_value".to_string();
+    let value = "__value".to_string();
     let named = in_place(body, std::slice::from_ref(&value))?;
     Some(format!("SELECT {} AS {name} FROM ({named}) AS __rows", quote_ident(&value)))
 }
@@ -172,9 +186,11 @@ mod tests {
         // One without a name is not asked for by one.
         assert_eq!(
             one_value("SELECT f(a) + 1 FROM t ORDER BY f", "f", None).unwrap(),
-            "SELECT \"__rdb_value\" AS \"f\" FROM (SELECT f(a) + 1 AS \"__rdb_value\" FROM t ORDER BY f) AS __rows"
+            "SELECT \"__value\" AS \"f\" FROM (SELECT f(a) + 1 AS \"__value\" FROM t ORDER BY f) AS __rows"
         );
-        assert_eq!(one_value("(SELECT 1) UNION ALL (SELECT 2)", "f", None).unwrap(), "SELECT * FROM ((SELECT 1) UNION ALL (SELECT 2)) AS __rows(\"f\")");
+        assert_eq!(one_value("(SELECT 1) UNION ALL (SELECT 2)", "f", None).unwrap(), "SELECT \"f\" FROM ((SELECT 1) UNION ALL (SELECT 2)) AS __rows(\"f\")");
+        assert_eq!(one_value("(VALUES (1), (2))", "f", None).unwrap(), "SELECT \"f\" FROM (VALUES (1), (2)) AS __rows(\"f\")");
+        assert_eq!(one_value("WITH w AS (SELECT 3 AS n) SELECT n + 1 FROM w", "f", None).unwrap(), "WITH w AS (SELECT 3 AS n) SELECT n + 1 AS \"f\" FROM w");
         assert_eq!(one_value("SELECT a, b FROM t", "f", None), None);
     }
 }
