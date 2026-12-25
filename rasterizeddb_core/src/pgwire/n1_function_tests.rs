@@ -268,3 +268,62 @@ async fn functions_of_one_name_have_rights_of_their_own() {
     ])
     .await;
 }
+
+/// CREATE FUNCTION refuses types that do not exist, options given twice and results
+/// its last statement does not give, as PostgreSQL does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_create_function_refuses() {
+    agree(&[
+        ("create function f1() returns int language sql as $$select '5'$$", &["!42P13"]),
+        ("create function f2() returns int language sql as $$select null$$", &["!42P13"]),
+        ("create function f3() returns date language sql as $$select '2020-01-01'$$", &["!42P13"]),
+        ("create function f4() returns text language sql as $$select 5$$", &[]),
+        ("create function f5() returns varchar language sql as $$select 'x'$$", &[]),
+        ("create function f6() returns int[] language sql as $$select '{1}'$$", &["!42P13"]),
+        ("create function f7() returns nosuch language sql as $$select 1$$", &["!42704"]),
+        ("create function f8() returns nosuch[] language sql as $$select 1$$", &["!42704"]),
+        ("create function f9() returns setof nosuch language plpgsql as $$begin end$$", &["!42704"]),
+        ("create function g1(nosuch) returns int language sql as $$select 1$$", &["!42704"]),
+        ("create function g2(a nosuch[]) returns int language sql as $$select 1$$", &["!42704"]),
+        ("create function g3(out a nosuch) language sql as $$select 1$$", &["!42704"]),
+        ("create function g4() returns table(a int, b nosuch) language sql as $$select 1,2$$", &["!42704"]),
+        ("create function g5() returns sch.nosuch language sql as $$select 1$$", &["!3F000"]),
+        ("create function g6(a public.nosuch) returns int language sql as $$select 1$$", &["!42704"]),
+        ("create function g7(a numeric(3)) returns numeric(4,2) language sql as $$select 1$$", &[]),
+        ("create function g8() returns table(a int, b text) language sql as $$select 1, 2$$", &[]),
+        ("create function g9() returns table(a int, b int) language sql as $$select 1, 'x'$$", &["!42P13"]),
+        ("create procedure h1(nosuch) language sql as $$select 1$$", &["!42704"]),
+        ("create function h2(a \"NoSuch\") returns int language sql as $$select 1$$", &["!42704"]),
+        ("create function h3() returns int language sql as $$select 1;select 'a'::text$$", &["!42P13"]),
+        ("create function k1() returns int not leakproof language sql as $$select 1$$", &[]),
+        ("select k1()", &["1"]),
+        ("create function k2() returns setof int rows 5 language sql as $$select 1$$", &[]),
+        ("select k2()", &["1"]),
+        ("create function k3() returns int\nimmutable language sql as $$select 1$$", &[]),
+        ("select k3()", &["1"]),
+        ("create function k4() returns int language sql immutable stable as $$select 1$$", &["!42601"]),
+        ("create function k5() returns int language sql language sql as $$select 1$$", &["!42601"]),
+        ("create function k6() returns int language sql cost 0 as $$select 1$$", &["!22023"]),
+        ("create function k7() returns int language sql rows 5 as $$select 1$$", &["!22023"]),
+        ("create function k8() returns setof int language sql rows -1 as $$select 1$$", &["!22023"]),
+        ("create function k9() returns int language sql parallel maybe as $$select 1$$", &["!42601"]),
+        ("create procedure l1() strict language sql as $$select 1$$", &["!42P13"]),
+        ("create function l2() returns int language sql as 'select 1', 'x'", &["!42P13"]),
+        ("create function l3(setof int) returns int language sql as $$select 1$$", &["!42P13"]),
+        ("create function l4() returns anyelement language sql as $$select 1$$", &["!42P13"]),
+        ("create function l5() returns anycompatiblearray language sql as $$select 1$$", &["!42P13"]),
+        ("create function l6() returns anyrange language sql as $$select 1$$", &["!42P13"]),
+        ("create function l7(out a anyarray) language sql as $$select 1$$", &["!42P13"]),
+        ("create function l8() returns trigger language sql as $$select 1$$", &["!42P13"]),
+        ("create function l9(cstring) returns int language sql as $$select 1$$", &["!42P13"]),
+        ("create function m1() returns internal language sql as $$select 1$$", &["!42P13"]),
+        ("create function m2(internal) returns int language plpgsql as $$begin return 1; end$$", &["!0A000"]),
+        ("create function m3() returns cstring language plpgsql as $$begin return 1; end$$", &["!0A000"]),
+        ("create function m4() returns int language sql as $$select 1, 2$$", &["!42P13"]),
+        ("create function m5() returns table(a int, b int) language sql as $$select 1$$", &["!42P13"]),
+        ("create function m6() returns table(a int, b int) language sql as $$select 1, 2, 3$$", &["!42P13"]),
+        ("create function m7() returns int language sql as $$create table mz(a int)$$", &["!42P13"]),
+        ("create function m8() returns int language sql as $$$$", &["!42P13"]),
+    ])
+    .await;
+}

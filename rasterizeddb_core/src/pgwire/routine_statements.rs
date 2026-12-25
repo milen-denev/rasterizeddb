@@ -134,8 +134,9 @@ where
                 }
             }
             if state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
-                && let Some((code, message)) = crate::core::rql::run_form::mismatch(&routine)
+                && let Some((code, message)) = crate::core::rql::run_form::mismatch(database, &routine, true)
             {
+                state.raised_in.push(format!("SQL function \"{}\"", routine.name));
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
             // The internal call of a JavaScript function, written by hand in a
@@ -340,6 +341,19 @@ async fn refused_parameters(
     state: &mut SessionState,
     routine: &functions::Routine,
 ) -> io::Result<Option<super::trigger_exec::Failure>> {
+    let tx = state.current_tx();
+    let columns = routine.table_columns().ok().flatten().unwrap_or_default();
+    let of_columns = columns.iter().map(|(_, ty)| ty.as_str());
+    let given = routine.arg_types.iter().map(String::as_str).chain(routine.declared.iter().map(|d| d.ty.as_str())).chain(of_columns);
+    // (A procedure returns none, a function of `OUT` parameters theirs.)
+    let returned = Some(routine.return_type.as_str()).filter(|ty| !ty.is_empty() && !ty.starts_with("table(") && routine.declared.is_empty());
+    for (ty, returned) in given.map(|ty| (ty, false)).chain(returned.map(|ty| (ty, true))) {
+        match Box::pin(crate::core::rql::reg_casts::no_type_of_a_routine(database, ty, returned, tx)).await {
+            Ok(None) => {}
+            Ok(Some((code, message))) => return Ok(Some((code.into(), message))),
+            Err(e) => return Ok(Some(("XX000".into(), e))),
+        }
+    }
     let is_a_row = |ty: &str| ty == "record" || crate::core::rql::expr::cast_target(ty).is_none() && database.schema_view(ty).is_some();
     let outputs = routine.out_columns();
     let of_a_row = outputs.iter().find(|(mode, _, ty)| is_a_row(ty) && (outputs.len() > 1 || *mode == 'b' || ty == "record"));

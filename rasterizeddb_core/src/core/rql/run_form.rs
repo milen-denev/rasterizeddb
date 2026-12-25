@@ -54,36 +54,84 @@ fn gives_rows(text: &str) -> bool {
 }
 
 /// Why the last statement of the SQL function `routine` cannot be what it
-/// returns; `None` where it can, or nothing is returned.
-pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
+/// returns; `None` where it can, or nothing is returned. The types of its
+/// columns are asked of a function that is `new`: one made before they were is
+/// run as it was.
+pub(crate) fn mismatch(database: &Database, routine: &Routine, new: bool) -> Option<Refusal> {
+    use crate::core::rql::catalog_model::{format_type, type_oid_by_name};
     if routine.language != "sql" || routine.kind != RoutineKind::Function || routine.return_type.eq_ignore_ascii_case("void") {
         return None;
     }
-    if let Some(last) = statements(&routine.body).last().filter(|last| gives_rows(last)) {
-        let head = after_leading_comments(last).trim_start();
-        let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(head, w));
-        let given = match crate::core::rql::join::find_keyword(head, "RETURNING", 0).filter(|_| writes) {
-            Some(at) => output_width(&format!("SELECT {}", &head[at + "RETURNING".len()..])),
-            None => output_width(last),
-        }?;
-        let (outputs, returns) = match routine.table_columns().ok().flatten() {
+    let printed = |ty: &str| super::overloads::printed(&[ty.to_string()]).concat();
+    let refused = |returns: &str, detail: &str| {
+        Some(("42P13", format!("return type mismatch in function declared to return {returns} (DETAIL: {detail}.)")))
+    };
+    let body = statements(&routine.body);
+    let Some(last) = body.last().filter(|last| gives_rows(last)) else {
+        let detail = "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING";
+        return refused(&printed(routine.returns()), detail);
+    };
+    let head = after_leading_comments(last).trim_start();
+    let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(head, w));
+    let query = match crate::core::rql::join::find_keyword(head, "RETURNING", 0).filter(|_| writes) {
+        Some(at) => {
+            let written = crate::core::rql::lock_set::relation_references(head).into_iter().find(|r| r.is_written());
+            let from = written.map(|r| format!(" FROM {}", crate::core::rql::views::quote_ident(&r.name))).unwrap_or_default();
+            format!("SELECT {}{from}", &head[at + "RETURNING".len()..])
+        }
+        None => last.to_string(),
+    };
+    let given = output_width(&query)?;
+    let is_a_value = |ty: &str| crate::core::rql::expr::cast_target(ty).is_some();
+    let types = |given: usize| {
+        let types = if new { crate::core::rql::assignment::written_types(database, &query) } else { None };
+        types.filter(|types| types.len() == given).unwrap_or_else(|| vec![None; given])
+    };
+    // (Not a type of the user's, nor a polymorphic one.)
+    let takes = |ty: &str, given: Option<i64>| {
+        let to = type_oid_by_name(ty);
+        let known = to != 0 && is_a_value(ty) && !super::overloads::is_polymorphic(ty);
+        given.is_none_or(|from| !known || crate::core::rql::assignment::takes(from, to))
+    };
+    let shown = |oid: Option<i64>| oid.and_then(|oid| format_type(oid, None)).unwrap_or_default();
+    let columns = match routine.table_columns().ok().flatten() {
+        Some(columns) if columns.len() == 1 => match is_a_value(&columns[0].1) {
+            true => Err(columns[0].1.clone()),
             // (Of a composite type it may be given as its fields.)
-            Some(columns) if columns.len() == 1 && crate::core::rql::expr::cast_target(&columns[0].1).is_none() => return None,
-            Some(columns) if columns.len() == 1 => (1, columns[0].1.clone()),
-            Some(columns) => (columns.len(), "record".to_string()),
-            None if crate::core::rql::expr::cast_target(&routine.return_type).is_some() => (1, routine.returns().to_string()),
-            None => return None,
-        };
-        // One value may be the whole row.
-        return (given != outputs && given != 1).then(|| ("42P13", format!("return type mismatch in function declared to return {returns}")));
+            false => return None,
+        },
+        Some(columns) => Ok(columns.into_iter().map(|(_, ty)| Some(ty)).collect::<Vec<Option<String>>>()),
+        None if is_a_value(&routine.return_type) => Err(routine.returns().to_string()),
+        None => {
+            let view = database.schema_view(&routine.return_type)?;
+            let fields = view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name));
+            Ok(fields.map(|_| None).collect())
+        }
+    };
+    let columns = match columns {
+        Err(ty) => {
+            let types = types(given);
+            return match types.as_slice() {
+                [one] if takes(&ty, *one) => None,
+                [one] => refused(&printed(&ty), &format!("Actual return type is {}", shown(*one))),
+                _ => refused(&printed(&ty), "Final statement must return exactly one column"),
+            };
+        }
+        Ok(columns) => columns,
+    };
+    let returns = if routine.returns().starts_with("table(") { "record".to_string() } else { printed(routine.returns()) };
+    let types = types(given);
+    // One value may be the whole row.
+    if given == 1 && columns.len() > 1 && types[0].is_none() {
+        return None;
     }
-    Some((
-        "42P13",
-        format!(
-            "return type mismatch in function declared to return {}: its final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING",
-            routine.returns()
-        ),
-    ))
+    if given != columns.len() {
+        let which = if given < columns.len() { "few" } else { "many" };
+        return refused(&returns, &format!("Final statement returns too {which} columns"));
+    }
+    let wrong = columns.iter().zip(&types).position(|(ty, given)| ty.as_deref().is_some_and(|ty| !takes(ty, *given)))?;
+    let to = columns[wrong].as_deref().map(printed).unwrap_or_default();
+    refused(&returns, &format!("Final statement returns {} instead of {to} at column {}", shown(types[wrong]), wrong + 1))
 }
 
 /// Whether `statement` may read a parameter: a query, a write, or a `CREATE
@@ -125,7 +173,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
 /// The PL/pgSQL body that does what `routine` does; `returned` what the one
 /// `RETURN` of a PL/pgSQL body gives.
 fn as_run(database: &Database, routine: &Routine, returned: Option<String>) -> Result<Routine, Refusal> {
-    if let Some(refusal) = mismatch(routine) {
+    if let Some(refusal) = mismatch(database, routine, false) {
         return Err(refusal);
     }
     if let Some(expression) = returned {

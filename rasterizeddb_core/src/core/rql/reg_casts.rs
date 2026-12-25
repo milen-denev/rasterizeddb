@@ -2212,6 +2212,48 @@ pub(crate) async fn resolve(
     Ok(Some(out))
 }
 
+/// The refusal of the type `written` for a routine, one that does not exist;
+/// `None` for any other, and for a spelling that is no name alone.
+/// `returned` for its result, which PostgreSQL names in quotes.
+pub(crate) async fn no_type_of_a_routine(
+    database: &Arc<Database>,
+    written: &str,
+    returned: bool,
+    tx: Option<TxId>,
+) -> Result<Option<(&'static str, String)>, String> {
+    use crate::core::rql::{catalog_model, expr, overloads, own_temporaries};
+    let element = written.split('[').next().unwrap_or(written).trim_end();
+    let plain = |part: &str| match part.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(inner) => (!inner.contains('"')).then(|| inner.to_string()),
+        None => (!part.is_empty() && part.bytes().all(|b| b == b'_' || b == b'$' || b.is_ascii_alphanumeric() || !b.is_ascii())).then(|| part.to_string()),
+    };
+    let (schema, name) = match element.split_once('.') {
+        Some((schema, name)) => (plain(schema), plain(name)),
+        None => (None, plain(element)),
+    };
+    let Some(name) = name.filter(|_| schema.is_some() || !element.contains('.')) else { return Ok(None) };
+    let built_in = type_oid(element) != 0
+        || type_oid(&name) != 0
+        || expr::cast_target(element).is_some()
+        || overloads::is_polymorphic(&name)
+        || ["record", "void", "trigger", "event_trigger", "internal", "citext"].contains(&name.as_str());
+    let known = built_in
+        || names_a_type(database, &name)
+        || database.is_partitioned(&name)
+        || catalog_model::catalogue_relation_oid(&name).is_some()
+        || own_temporaries::all().is_some_and(|own| own.iter().any(|(own, _)| *own == name));
+    if known || type_exists(database, &name, tx).await? {
+        return Ok(None);
+    }
+    if let Some(schema) = schema.as_deref().filter(|s| !["public", "pg_catalog", "information_schema", "pg_temp"].contains(s)) {
+        return Ok(Some(("3F000", format!("schema \"{schema}\" does not exist"))));
+    }
+    let schema = schema.map(|s| s + ".").unwrap_or_default();
+    let array = if written.contains('[') { "[]" } else { "" };
+    let quote = if returned { "\"" } else { "" };
+    Ok(Some(("42704", format!("type {quote}{schema}{name}{array}{quote} does not exist"))))
+}
+
 /// Whether `tx` sees an enum or a domain called `name`.
 async fn type_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
     let names = [name.to_string()];

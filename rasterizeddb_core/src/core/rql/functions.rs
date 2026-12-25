@@ -823,6 +823,12 @@ fn parameters(list: &str) -> Result<Parameters, Refusal> {
         if words.is_empty() || default.is_some_and(str::is_empty) {
             return Err(("42601", format!("syntax error at or near \"{piece}\"")));
         }
+        if words.last().is_some_and(|w| w.eq_ignore_ascii_case("any")) {
+            return Err(("42601", "syntax error at or near \"any\"".to_string()));
+        }
+        if words.len() > 1 && words.iter().take(2).any(|w| w.eq_ignore_ascii_case("setof")) {
+            return Err(("42P13", "functions cannot accept set arguments".to_string()));
+        }
         // `name type …` unless the first word is itself a type (`int`, or a
         // multi-word one such as `double precision`).
         let first_is_type = words.len() == 1
@@ -1024,6 +1030,79 @@ pub fn parse_routine_statement(sql: &str) -> Option<Result<RoutineStatement, Ref
     }
 }
 
+/// The words that begin what may follow the type a function returns.
+const AFTER_A_TYPE: [&str; 20] = [
+    "LANGUAGE", "AS", "IMMUTABLE", "STABLE", "VOLATILE", "STRICT", "RETURN", "RETURNS", "BEGIN", "SECURITY", "EXTERNAL", "COST", "ROWS", "PARALLEL",
+    "CALLED", "NOT", "LEAKPROOF", "SET", "WINDOW", "SUPPORT",
+];
+
+/// The number `COST` or `ROWS` is given, `what`, at the start of `text`, and
+/// where it ends.
+fn planning_number(what: &str, text: &str) -> Result<usize, Refusal> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let word = &text[..end];
+    let digits = word.strip_prefix(['-', '+']).unwrap_or(word);
+    match word.parse::<f64>() {
+        Ok(n) if digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') => match n > 0.0 {
+            true => Ok(end),
+            false => Err(("22023", format!("{what} must be positive"))),
+        },
+        _ if word.is_empty() => Err(("42601", "syntax error at end of input".to_string())),
+        _ => Err(("42601", format!("syntax error at or near \"{word}\""))),
+    }
+}
+
+/// Why a routine in `language` cannot have the parameters `list` or return
+/// `return_type`: a pseudo-type it has no value of, or a polymorphic result
+/// that no parameter gives a type.
+fn unfit_types(list: &Parameters, return_type: &str, language: &str, kind: RoutineKind) -> Option<Refusal> {
+    use super::overloads::is_polymorphic;
+    const PSEUDO: [&str; 11] = [
+        "\"any\"", "cstring", "event_trigger", "fdw_handler", "index_am_handler", "internal", "language_handler", "table_am_handler", "trigger",
+        "tsm_handler", "void",
+    ];
+    let is_pseudo = |ty: &str| PSEUDO.contains(&ty);
+    let of = |ty: &str, name: &str| ty.eq_ignore_ascii_case(name);
+    let given: Vec<&str> = list.types.iter().zip(&list.modes).filter(|(_, mode)| **mode != 'o').map(|(ty, _)| ty.as_str()).collect();
+    let columns = return_type.strip_prefix("table(").and_then(|l| parameters(l.strip_suffix(')').unwrap_or(l)).ok()).map(|p| p.types).unwrap_or_default();
+    let outputs = list.types.iter().zip(&list.modes).filter(|(_, mode)| matches!(mode, 'o' | 'b')).map(|(ty, _)| ty.as_str());
+    for ty in std::iter::once(return_type).chain(outputs).chain(columns.iter().map(String::as_str)).filter(|ty| is_polymorphic(ty)) {
+        let ty = ty.to_ascii_lowercase();
+        let of_one = ["anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange"];
+        let compatible = ["anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange"];
+        let family: &[&str] = if ty.starts_with("anycompatible") { &compatible } else { &of_one };
+        let from: Vec<&str> = family.iter().copied().filter(|t| !ty.ends_with("range") || t.ends_with("range")).collect();
+        if given.iter().any(|g| from.iter().any(|t| of(g, t))) {
+            continue;
+        }
+        let listed = match from.as_slice() {
+            [one, other] => format!("{one} or {other}"),
+            [before @ .., last] => format!("{}, or {last}", before.join(", ")),
+            [] => String::new(),
+        };
+        let detail = format!("A result of type {ty} requires at least one input of type {listed}.");
+        return Some(("42P13", format!("cannot determine result data type (DETAIL: {detail})")));
+    }
+    if of(return_type, "internal") && !given.iter().any(|g| of(g, "internal")) {
+        let detail = "A result of type internal requires at least one input of type internal.";
+        return Some(("42P13", format!("unsafe use of pseudo-type \"internal\" (DETAIL: {detail})")));
+    }
+    let returned = Some(return_type).filter(|ty| kind == RoutineKind::Function && is_pseudo(ty) && !of(ty, "void"));
+    match language {
+        "sql" => match (returned, given.iter().find(|ty| is_pseudo(ty) || of(ty, "record"))) {
+            (Some(ty), _) => Some(("42P13", format!("SQL functions cannot return type {ty}"))),
+            (None, Some(ty)) => Some(("42P13", format!("SQL functions cannot have arguments of type {ty}"))),
+            _ => None,
+        },
+        "plpgsql" => match (returned.filter(|ty| !matches!(*ty, "trigger" | "event_trigger")), given.iter().find(|ty| is_pseudo(ty))) {
+            (Some(ty), _) => Some(("0A000", format!("PL/pgSQL functions cannot return type {ty}"))),
+            (None, Some(ty)) => Some(("0A000", format!("PL/pgSQL functions cannot accept type {ty}"))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<RoutineStatement, Refusal> {
     let syntax = |what: &str| ("42601", format!("syntax error in CREATE {}: {what}", kind.noun().to_uppercase()));
     let keyword = kind.noun().to_ascii_uppercase();
@@ -1043,14 +1122,44 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let mut language: Option<String> = None;
     let mut body: Option<String> = None;
     let mut settings: Vec<String> = Vec::new();
+    // The options there have been, and whether a second `AS` item was one.
+    let mut given: Vec<&'static str> = Vec::new();
+    let (mut rows, mut items) = (false, false);
     while !tail.is_empty() {
         let upper = tail.to_ascii_uppercase();
         let word_end = upper.find(char::is_whitespace).unwrap_or(upper.len());
         let word = &upper[..word_end];
+        let option = match word {
+            "LANGUAGE" => "LANGUAGE",
+            "AS" => "AS",
+            "IMMUTABLE" | "STABLE" | "VOLATILE" => "VOLATILE",
+            "STRICT" | "CALLED" => "STRICT",
+            "RETURNS" if upper.starts_with("RETURNS NULL") => "STRICT",
+            "LEAKPROOF" | "NOT" => "LEAKPROOF",
+            "SECURITY" => "SECURITY",
+            "COST" => "COST",
+            "ROWS" => "ROWS",
+            "PARALLEL" => "PARALLEL",
+            "WINDOW" => "WINDOW",
+            _ => "",
+        };
+        if kind == RoutineKind::Procedure && !matches!(option, "" | "LANGUAGE" | "AS" | "SECURITY") {
+            return Err(("42P13", "invalid attribute in procedure definition".to_string()));
+        }
+        if !option.is_empty() {
+            if given.contains(&option) {
+                return Err(("42601", "conflicting or redundant options".to_string()));
+            }
+            given.push(option);
+        }
         match word {
             "RETURNS" if upper.starts_with("RETURNS NULL ON NULL INPUT") => {
                 strict = true;
                 tail = tail["RETURNS NULL ON NULL INPUT".len()..].trim_start();
+            }
+            "RETURNS" if kind == RoutineKind::Procedure => {
+                let next = tail[word_end..].split_whitespace().next().unwrap_or("");
+                return Err(("42601", format!("syntax error at or near \"{next}\"")));
             }
             "RETURNS" => {
                 tail = tail[word_end..].trim_start();
@@ -1067,10 +1176,9 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                         tail = tail[6..].trim_start();
                     }
                     // The type runs to the next clause keyword.
-                    let upper = tail.to_ascii_uppercase();
-                    let end = [" LANGUAGE ", " AS ", " IMMUTABLE", " STABLE", " VOLATILE", " STRICT", " RETURN ", " BEGIN ", " SECURITY ", " COST ", " PARALLEL ", " CALLED ", " LEAKPROOF", " SET ", " RETURNS NULL"]
+                    let end = AFTER_A_TYPE
                         .iter()
-                        .filter_map(|k| upper.find(k))
+                        .filter_map(|word| crate::core::rql::join::find_keyword(tail, word, 0).filter(|at| *at > 0))
                         .min()
                         .unwrap_or(tail.len());
                     return_type = type_text(&tail[..end]);
@@ -1089,8 +1197,10 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 body = Some(text);
                 tail = tail[used..].trim_start();
                 // `AS 'obj_file', 'link_symbol'`: a C function.
-                if tail.starts_with(',') {
-                    return Err(("0A000", "functions in C are not supported".to_string()));
+                if let Some(symbol) = tail.strip_prefix(',') {
+                    let (_, used) = quoted_body(symbol.trim_start()).ok_or_else(|| syntax("expected the body as a quoted string"))?;
+                    tail = symbol.trim_start()[used..].trim_start();
+                    items = true;
                 }
             }
             // The SQL-standard body: `RETURN <expression>` or `BEGIN ATOMIC
@@ -1131,9 +1241,18 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 let skip = if security_definer { "SECURITY DEFINER" } else { "SECURITY INVOKER" };
                 tail = tail[skip.len().min(tail.len())..].trim_start();
             }
-            "PARALLEL" | "COST" | "ROWS" => {
+            "PARALLEL" => {
                 let after = tail[word_end..].trim_start();
                 let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                if !["SAFE", "RESTRICTED", "UNSAFE"].iter().any(|w| after[..end].eq_ignore_ascii_case(w)) {
+                    return Err(("42601", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string()));
+                }
+                tail = after[end..].trim_start();
+            }
+            "COST" | "ROWS" => {
+                rows |= word == "ROWS";
+                let after = tail[word_end..].trim_start();
+                let end = planning_number(word, after)?;
                 tail = after[end..].trim_start();
             }
             "WINDOW" => return Err(("0A000", "window functions defined by CREATE FUNCTION are not supported".to_string())),
@@ -1146,6 +1265,15 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         }
     }
     let language = language.ok_or_else(|| ("42P13", "no language specified".to_string()))?;
+    if items {
+        return Err(match matches!(language.as_str(), "sql" | "plpgsql") {
+            true => ("42P13", format!("only one AS item needed for language \"{language}\"")),
+            false => ("0A000", "functions in C are not supported".to_string()),
+        });
+    }
+    if return_type == "any" {
+        return Err(("42601", "syntax error at or near \"any\"".to_string()));
+    }
     // PREVIEW: `javascript` (or `js`), a scalar function run by `core::js`.
     let language = if crate::core::js::is_language(&language) { crate::core::js::LANGUAGE.to_string() } else { language };
     if !matches!(language.as_str(), "sql" | "plpgsql" | crate::core::js::LANGUAGE) {
@@ -1164,6 +1292,12 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
+    }
+    if let Some(refusal) = unfit_types(&list, &return_type, &language, kind) {
+        return Err(refusal);
+    }
+    if rows && !returns_set {
+        return Err(("22023", "ROWS is not applicable when function does not return a set".to_string()));
     }
     // (A JavaScript function's result is rounded to what it declares.)
     let (mut arg_types, return_type) = match language == crate::core::js::LANGUAGE {
