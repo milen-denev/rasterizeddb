@@ -10478,42 +10478,35 @@ impl<S: StorageIO> Table<S> {
             // Many rows are written a run at a time (`table_rewrites`).
             let taken = runs.is_some() && rewrites::Rewrites::takes(&row_write);
             // One that is not comes after those before it, as it would alone.
-            if let Some(run) = runs.as_mut().filter(|_| !taken)
+            if let Some(run) = runs.as_mut().filter(|run| !taken && !run.is_empty())
                 && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
             {
                 d.io_pointers.abort_txn(txn).await;
                 return Err(e);
             }
-            let alone = match runs.as_mut().filter(|_| taken) {
-                None => Some(row_write),
-                Some(run) => {
-                    let stored = match RowPointer::encode_row(&row_write, Some(&self.schema.compression)) {
-                        Ok(stored) => stored,
-                        Err(e) => {
-                            d.io_pointers.abort_txn(txn).await;
-                            return Err(e.into());
-                        }
-                    };
-                    let cells = d.maintains_indexes().then(|| StagedCells::of(row_write, maintained.as_deref()));
-                    staged += cells.as_ref().map_or(0, |cells| cells.bytes() as u64);
-                    if !run.take(&mut pointer, record_pos, stored.into_slice(), cells, written_by)
-                        && let Err(e) = Box::pin(pointer.delete(d.io_pointers.clone(), record_pos, Some(txn), written_by)).await
-                    {
+            if let Some(run) = runs.as_mut().filter(|_| taken) {
+                let stored = match RowPointer::encode_row(&row_write, Some(&self.schema.compression)) {
+                    Ok(stored) => stored,
+                    Err(e) => {
                         d.io_pointers.abort_txn(txn).await;
                         return Err(e.into());
                     }
-                    if (run.is_full() || staged > staged_at_most())
-                        && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
-                    {
-                        d.io_pointers.abort_txn(txn).await;
-                        return Err(e);
-                    }
-                    None
+                };
+                let cells = d.maintains_indexes().then(|| StagedCells::of(row_write, maintained.as_deref()));
+                staged += cells.as_ref().map_or(0, |cells| cells.bytes() as u64);
+                if !run.take(&mut pointer, record_pos, stored.into_slice(), cells, written_by)
+                    && let Err(e) = Box::pin(pointer.delete(d.io_pointers.clone(), record_pos, Some(txn), written_by)).await
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
                 }
-            };
-            // The rows of an open run are asked about with its last.
-            let between_runs = runs.as_ref().is_none_or(|run| run.is_empty());
-            if let Some(row_write) = alone {
+                if (run.is_full() || staged > staged_at_most())
+                    && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e);
+                }
+            } else {
                 // Outside a transaction a row that does not grow is overwritten
                 // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
                 // for `write_columns_in_place`.
@@ -10585,6 +10578,8 @@ impl<S: StorageIO> Table<S> {
                     }
                 }
             }
+            // The rows of an open run are asked about with its last.
+            let between_runs = runs.as_ref().is_none_or(|run| run.is_empty());
 
             updated_count = updated_count.saturating_add(1);
             #[cfg(feature = "columnar")]

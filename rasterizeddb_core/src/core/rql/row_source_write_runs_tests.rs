@@ -5,8 +5,9 @@
 
 use rclite::Arc;
 
-use super::tests::{close, exec, exec_ok, ints, open, rows};
+use super::tests::{close, exec, exec_ok, ints, open, path_str, rows};
 use crate::core::database::Database;
+use crate::core::database::relation::Relation;
 
 /// More than two runs.
 const ROWS: i64 = 1300;
@@ -64,18 +65,36 @@ async fn same(db: &Arc<Database>, what: &str) {
     assert_eq!(ints(db, &one("many")).await, ints(db, &one("few")).await, "{what}");
 }
 
+/// How many rows of `table` went into room other rows left.
+fn reused(db: &Arc<Database>, table: &str) -> u64 {
+    match db.relation(table) {
+        Some(Relation::Plain(t)) => t.data().unwrap().free_space.reused_rows(),
+        _ => panic!("{table} is not a plain table"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_of_rows_is_written_as_its_rows_one_by_one() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "write_runs").await;
     twins(&db).await;
+    // A row alone is three records of the log; in a run, its stamp and its
+    // share of two.
+    let log = crate::core::wal::wal_for(&path_str(dir.path())).expect("the database's log");
+    let logged = log.issued_through();
+    exec_ok(&db, "UPDATE many SET t = t || ''").await;
+    let logged = log.issued_through() - logged;
+    assert!((ROWS as u64..2 * ROWS as u64).contains(&logged), "{logged} log records: the rows were written one by one");
+    drop(log);
     both(&db, "UPDATE @ SET t = t || '!', g = g + 100", "id > 0").await;
     both(&db, "UPDATE @ SET n = NULL, t = 'short'", "id % 3 = 0").await;
     both(&db, "DELETE FROM @", "id % 4 = 1").await;
     // Into the room the versions before left.
     exec_ok(&db, "VACUUM many").await;
     exec_ok(&db, "VACUUM few").await;
+    let before = reused(&db, "many");
     both(&db, "UPDATE @ SET t = t || '?', n = 7", "id % 2 = 0").await;
+    assert!(reused(&db, "many") > before + 64, "no run went into the room");
     both(&db, "UPDATE @ SET g = 7, t = 'last'", "id > 0").await;
     let before = cells(&db, "many").await;
     close(db, dir.path());
