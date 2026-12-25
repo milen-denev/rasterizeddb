@@ -6,7 +6,7 @@
  */
 import { hex, Writer } from './bytes.js';
 import { RasterizedDbError } from './errors.js';
-import { BARE, TYPED } from './places.js';
+import { BARE, TYPED, WIDE } from './places.js';
 import type { Interval } from './values.js';
 
 const usage = (m: string) => new RasterizedDbError('usage', m);
@@ -76,8 +76,8 @@ function numberLiteral(w: Writer, v: number): void {
  * text. A `number` has none: whether 5 is an integer or a float is not known.
  */
 export function castOf(value: unknown, keeps: number): string {
-  if (typeof value === 'bigint') return keeps === TYPED && BigInt.asIntN(64, value) === value ? '::bigint' : '';
-  return typeof value === 'number' && keeps !== BARE && !Number.isFinite(value) ? '::float8' : '';
+  if (typeof value === 'bigint') return keeps >= TYPED && BigInt.asIntN(64, value) === value ? '::bigint' : '';
+  return typeof value === 'number' && keeps !== BARE && keeps !== WIDE && !Number.isFinite(value) ? '::float8' : '';
 }
 
 /** Writes `value` as a SQL literal. */

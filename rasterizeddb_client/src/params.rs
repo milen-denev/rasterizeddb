@@ -24,8 +24,10 @@ pub enum Param<'a> {
     I16(i16),
     /// An `INTEGER`.
     I32(i32),
-    /// A `BIGINT`. Written `5::bigint` in arithmetic and as a select item,
-    /// where a bare small number is an `integer` and `$1 * 100000` overflows.
+    /// A `BIGINT`. Written `5::bigint` in arithmetic, beside a bit operator and
+    /// in a select list, where a bare small number is an `integer`:
+    /// `$1 * 100000` overflows and `$1 << 40` is 256. Not in a `SUM`, which
+    /// over a `bigint` is a `NUMERIC`.
     I64(i64),
     /// Rendered as a single-quoted literal. Must not contain a NUL, which no
     /// text value can hold.
@@ -46,7 +48,10 @@ pub enum Param<'a> {
     /// An exact decimal, as text (`-12.50`, `1e-9`, `NaN`). Checked to be a
     /// number before it is written: it is not quoted. A whole one is an
     /// integer as it stands, so [`render`] writes `5::numeric` where no column
-    /// says its type (`$1 / 2`, `coalesce($1, 0)`, `SELECT $1`).
+    /// says its type (`$1 / 2`, `coalesce($1, 0)`, `SELECT $1`). The places of
+    /// `round` and `trunc`, and a number of days beside a date written out
+    /// (`'2026-01-01'::date + $1`), stay plain. A `date` column takes no
+    /// decimal: `day + $1` needs an integer.
     Numeric(&'a str),
     /// A UUID, as its canonical text.
     Uuid(Uuid),
@@ -972,10 +977,15 @@ pub(crate) fn exec_request_with<'p>(
 /// A column, an `IN` list or an `INSERT`'s row reads the value and says its
 /// type: the bare number is what a key lookup, a learned plan and a batch know.
 const BARE: u8 = 0;
-/// Alone in a call or a `CASE` branch: a decimal keeps its type.
-const IN_CALL: u8 = 1;
-/// In arithmetic, or alone as a select item: a `bigint` keeps its type too.
-const TYPED: u8 = 2;
+/// In an `ARRAY[…]` or a `SUM`: a decimal alone keeps its type.
+const DECIMAL: u8 = 1;
+/// Alone in a condition's or an assignment's call or `CASE`: as [`DECIMAL`],
+/// and [`TYPED`] once arithmetic takes the call.
+const IN_CALL: u8 = 2;
+/// In arithmetic, or in a select list: a `bigint` keeps its type too.
+const TYPED: u8 = 3;
+/// Beside a bit operator, which takes no decimal: a `bigint` alone does.
+const WIDE: u8 = 4;
 
 /// The casts of one statement's values.
 struct Types<'s> {
@@ -991,28 +1001,29 @@ impl<'s> Types<'s> {
 
     /// The cast that `param` needs at the placeholder `start..end`, or `""`.
     fn cast(&mut self, param: &Param<'_>, start: usize, end: usize) -> &'static str {
-        let (least, cast) = match *param {
+        let (bigint, cast) = match *param {
             Param::Numeric(n)
                 if n.eq_ignore_ascii_case("nan")
                     || n.strip_prefix(['+', '-']).unwrap_or(n).bytes().all(|b| b.is_ascii_digit()) =>
             {
-                (IN_CALL, "::numeric")
+                (false, "::numeric")
             }
-            Param::I64(_) => (TYPED, "::bigint"),
-            Param::U64(v) if i64::try_from(v).is_ok() => (TYPED, "::bigint"),
-            Param::I128(v) if i64::try_from(v).is_ok() => (TYPED, "::bigint"),
-            Param::F64(v) if !v.is_finite() => (IN_CALL, "::float8"),
+            Param::I64(_) => (true, "::bigint"),
+            Param::U64(v) if i64::try_from(v).is_ok() => (true, "::bigint"),
+            Param::I128(v) if i64::try_from(v).is_ok() => (true, "::bigint"),
+            Param::F64(v) if !v.is_finite() => (false, "::float8"),
             _ => return "",
         };
         // `WHERE id = $1`, most statements, is told without reading the rest.
         let bytes = self.sql.as_bytes();
         let compared = matches!(bytes[..start].trim_ascii_end().last(), Some(b'=' | b'<' | b'>'));
-        if compared && !operator_at(bytes, after_trivia(bytes, end)).1 {
+        if compared && !operator_at(bytes, after_trivia(bytes, end)).1.computes() {
             return "";
         }
         let places = self.places.get_or_insert_with(|| places(self.sql));
         let kept = places.binary_search_by_key(&start, |p| p.0).map_or(BARE, |i| places[i].1);
-        if kept >= least { cast } else { "" }
+        let keeps = if bigint { kept >= TYPED } else { kept != BARE && kept != WIDE };
+        if keeps { cast } else { "" }
     }
 }
 
@@ -1025,7 +1036,9 @@ enum Before<'s> {
     /// `SELECT`, `THEN` and the like: a value after it is the whole of an item.
     Lead,
     Arithmetic,
-    /// A comparison, or any operator but arithmetic.
+    /// `&`, `|`, `#`, or a `~` before a value.
+    Bits,
+    /// A comparison, or any other operator.
     Operator,
     /// A `.` or a `::`: the word after it is no keyword.
     Name,
@@ -1043,6 +1056,13 @@ struct Around {
     /// In a `LIMIT` or an `OFFSET`, which take plain constants.
     count: bool,
     case: bool,
+    /// In a `SUM`: over a bigint it is a `numeric`, which a program that reads
+    /// the sum of an `integer` column as an `i64` does not expect.
+    sum: bool,
+    /// In a `ROUND` or a `TRUNC`, whose places are a plain constant.
+    rounds: bool,
+    /// In a condition, where `<<` is a shift only beside a number.
+    condition: bool,
     /// How many placeholders came before it.
     first: usize,
 }
@@ -1063,7 +1083,8 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
     let one_of = |words: &[&str], word: &str| words.iter().any(|w| w.eq_ignore_ascii_case(word));
 
     let bytes = sql.as_bytes();
-    let outside = Around { alone: BARE, in_call: IN_CALL, count: false, case: false, first: 0 };
+    let outside =
+        Around { alone: BARE, in_call: IN_CALL, count: false, case: false, sum: false, rounds: false, condition: false, first: 0 };
     let mut around = vec![outside];
     let mut before = Before::Start;
     // The last word is an operand of arithmetic: `9 * abs($1)`.
@@ -1071,7 +1092,7 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
     let mut out: Vec<(usize, u8)> = Vec::new();
     // `coalesce($1, 0) * 9`: what stands alone in the call is in arithmetic.
     let closed = |out: &mut Vec<(usize, u8)>, first: usize, end: usize| {
-        if operator_at(bytes, after_trivia(bytes, end)).1 {
+        if operator_at(bytes, after_trivia(bytes, end)).1.computes() {
             out[first..].iter_mut().filter(|p| p.1 == IN_CALL).for_each(|p| p.1 = TYPED);
         }
     };
@@ -1106,15 +1127,28 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                     while before == Before::Open && bytes.get(past) == Some(&b')') {
                         past = after_trivia(bytes, past + 1);
                     }
-                    let kept = if top.count || bytes[next..].starts_with(b"::") {
+                    let (len, after) = operator_at(bytes, past);
+                    let shifted = after == Op::Shift
+                        && (!top.condition || matches!(bytes.get(after_trivia(bytes, past + len)), Some(b'$' | b'0'..=b'9')));
+                    let dated = if before == Before::Arithmetic {
+                        after != Op::Arithmetic && follows_a_date(&sql[..start])
+                    } else {
+                        precedes_a_date(&sql[next..])
+                    };
+                    let kept = if top.count || dated || bytes[next..].starts_with(b"::") {
                         BARE
-                    } else if before == Before::Arithmetic || operator_at(bytes, past).1 {
+                    } else if before == Before::Arithmetic || after == Op::Arithmetic {
                         if added_to_its_column(&sql[..start], &sql[next..]) { BARE } else { TYPED }
+                    } else if shifted {
+                        WIDE
+                    } else if before == Before::Bits || after == Op::Bits {
+                        if top.sum { BARE } else { WIDE }
                     } else if matches!(before, Before::Open | Before::Comma | Before::Lead) && !read_by(sql, next) {
                         top.alone
                     } else {
                         BARE
                     };
+                    let kept = if top.sum && !shifted && matches!(kept, IN_CALL | TYPED) { DECIMAL } else { kept };
                     out.push((start, kept));
                 }
                 before = Before::Value;
@@ -1122,8 +1156,9 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
             open @ (b'(' | b'[') => {
                 let (alone, in_call) = match before {
                     Before::Arithmetic => (TYPED, TYPED),
+                    Before::Bits => (if top.sum { BARE } else { WIDE }, top.in_call),
                     Before::Operator => (BARE, top.in_call),
-                    Before::Word(w) if open == b'[' && w.eq_ignore_ascii_case("ARRAY") => (top.alone.min(IN_CALL), top.in_call),
+                    Before::Word(w) if open == b'[' && w.eq_ignore_ascii_case("ARRAY") => (top.alone.min(DECIMAL), top.in_call),
                     // A subscript.
                     Before::Word(_) | Before::Value if open == b'[' => (BARE, BARE),
                     Before::Word(w) if one_of(COUNTS, w) => (BARE, BARE),
@@ -1132,7 +1167,16 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                     Before::Word(_) => (top.in_call, top.in_call),
                     _ => (top.alone, top.in_call),
                 };
-                around.push(Around { alone, in_call, count: top.count, case: false, first: out.len() });
+                let calls = |words: &[&str]| open == b'(' && matches!(before, Before::Word(w) if one_of(words, w));
+                around.push(Around {
+                    alone,
+                    in_call,
+                    count: top.count,
+                    sum: top.sum || calls(&["SUM"]),
+                    rounds: calls(&["ROUND", "TRUNC"]),
+                    first: out.len(),
+                    ..outside
+                });
                 before = Before::Open;
                 i += 1;
             }
@@ -1149,6 +1193,8 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                 before = Before::Value;
             }
             b',' => {
+                let last = around.len() - 1;
+                around[last].count |= top.rounds;
                 before = Before::Comma;
                 i += 1;
             }
@@ -1177,6 +1223,12 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                     before = Before::Value;
                     continue;
                 }
+                // `n AS offset`: a name, but where a query follows.
+                if matches!(before, Before::Word(w) if w.eq_ignore_ascii_case("AS")) && !one_of(&["SELECT", "VALUES"], word) {
+                    before = Before::Word("");
+                    operand = false;
+                    continue;
+                }
                 let came = std::mem::replace(&mut before, Before::Word(word));
                 operand = came == Before::Arithmetic;
                 let mut upper = [0u8; 9];
@@ -1184,11 +1236,11 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                 upper.copy_from_slice(word.as_bytes());
                 upper.make_ascii_uppercase();
                 let last = around.len() - 1;
-                let clause = |alone, in_call| Around { alone, in_call, count: false, ..top };
+                let clause = |alone, in_call| Around { alone, in_call, case: top.case, first: top.first, ..outside };
                 match &*upper {
                     b"CASE" => {
                         let in_call = if came == Before::Arithmetic { TYPED } else { top.in_call };
-                        around.push(Around { alone: BARE, in_call, count: top.count, case: true, first: out.len() });
+                        around.push(Around { in_call, count: top.count, case: true, sum: top.sum, first: out.len(), ..outside });
                     }
                     b"END" if top.case => {
                         around.pop();
@@ -1201,16 +1253,19 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                         before = Before::Lead;
                     }
                     b"SELECT" | b"RETURNING" => {
-                        around[last] = clause(TYPED, IN_CALL);
+                        around[last] = clause(TYPED, TYPED);
                         before = Before::Lead;
                     }
                     b"DISTINCT" | b"ALL" => before = Before::Lead,
-                    b"WHERE" | b"HAVING" | b"BY" | b"ON" | b"SET" | b"WHEN" => around[last] = clause(BARE, IN_CALL),
+                    // Matched with the select list by their text: a call has one there.
+                    b"HAVING" | b"BY" => around[last] = clause(BARE, TYPED),
+                    b"WHERE" | b"ON" | b"WHEN" => around[last] = Around { condition: true, ..clause(BARE, IN_CALL) },
+                    b"SET" => around[last] = clause(BARE, IN_CALL),
                     // The rows of a query (`FROM (VALUES ($1))`), or an `INSERT`'s.
                     b"VALUES" if bytes.get(after_trivia(bytes, i)) == Some(&b'(') => {
                         let query = matches!(came, Before::Open | Before::Lead)
                             || matches!(came, Before::Word(w) if one_of(&["UNION", "EXCEPT", "INTERSECT"], w));
-                        around[last] = clause(if query { TYPED } else { BARE }, IN_CALL);
+                        around[last] = if query { clause(TYPED, TYPED) } else { clause(BARE, IN_CALL) };
                         before = Before::Lead;
                     }
                     // `IS DISTINCT FROM`
@@ -1222,11 +1277,17 @@ fn places(sql: &str) -> Vec<(usize, u8)> {
                 }
             }
             b => {
-                let (len, arithmetic) = operator_at(bytes, i);
+                let (len, op) = operator_at(bytes, i);
                 // A sign leaves the value where it was: `= -$1`, `(-$1`.
-                let sign = len == 1 && matches!(b, b'-' | b'+') && !matches!(before, Before::Word(_) | Before::Value | Before::Name);
+                let prefix = !matches!(before, Before::Word(_) | Before::Value | Before::Name);
+                let sign = len == 1 && matches!(b, b'-' | b'+') && prefix;
                 if len > 0 && !sign {
-                    before = if arithmetic { Before::Arithmetic } else { Before::Operator };
+                    before = match op {
+                        Op::Arithmetic => Before::Arithmetic,
+                        Op::Bits => Before::Bits,
+                        Op::Not if prefix => Before::Bits,
+                        _ => Before::Operator,
+                    };
                 }
                 i += len.max(1);
             }
@@ -1248,9 +1309,29 @@ fn after_trivia(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// The length of the operator at `at`, 0 for none, and whether it is
-/// arithmetic. A sign written against it (`*-`, `=-`) is taken with it.
-fn operator_at(bytes: &[u8], at: usize) -> (usize, bool) {
+/// What an operator does with the numbers beside it.
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Arithmetic,
+    /// `<<` and `>>`, computed in the width of what is on their left.
+    Shift,
+    /// `&`, `|` and `#`, in the width of the wider side.
+    Bits,
+    /// `~`, a bit operator before a value and a match between two.
+    Not,
+    Other,
+}
+
+impl Op {
+    /// Whether the type of what stands before it is the result's.
+    fn computes(self) -> bool {
+        matches!(self, Op::Arithmetic | Op::Shift | Op::Bits)
+    }
+}
+
+/// The length of the operator at `at`, 0 for none, and what it is. A sign
+/// written against it (`*-`, `=-`) is taken with it.
+fn operator_at(bytes: &[u8], at: usize) -> (usize, Op) {
     let rest = &bytes[at.min(bytes.len())..];
     let mut len = 0;
     while len < rest.len()
@@ -1266,7 +1347,16 @@ fn operator_at(bytes: &[u8], at: usize) -> (usize, bool) {
     {
         run = head;
     }
-    (len, matches!(run, [b'+' | b'-' | b'*' | b'/' | b'%' | b'^']))
+    let op = match run {
+        [b'+' | b'-' | b'*' | b'/' | b'%' | b'^'] => Op::Arithmetic,
+        b"<<" | b">>" => Op::Shift,
+        [b'&' | b'|'] => Op::Bits,
+        // (`#-` is a JSON operator.)
+        [b'#'] if len == 1 => Op::Bits,
+        [b'~'] => Op::Not,
+        _ => Op::Other,
+    };
+    (len, op)
 }
 
 /// Whether what stands at `at` reads the value before it as its own type: a
@@ -1282,6 +1372,43 @@ fn read_by(sql: &str, at: usize) -> bool {
 fn word_at(bytes: &[u8], at: usize, word: &str) -> bool {
     let end = at + word.len();
     bytes.get(at..end).is_some_and(|b| b.eq_ignore_ascii_case(word.as_bytes())) && bytes.get(end).is_none_or(|b| !is_ident_byte(*b))
+}
+
+/// Whether `before` ends in a date or an interval written out and an operator:
+/// `'…'::date + `, `interval '1 day' * `. The server computes such a bound
+/// once from bare numbers alone, and a date takes no decimal.
+fn follows_a_date(before: &str) -> bool {
+    let left = before.trim_end_matches(|c: char| c.is_ascii_whitespace() || "+-*/".contains(c));
+    let word = |text: &str| text.len() - text.bytes().rev().take_while(|b| is_ident_byte(*b)).count();
+    if let Some(quoted) = left.strip_suffix('\'') {
+        return quoted.rfind('\'').is_some_and(|open| {
+            let typed = quoted[..open].trim_end();
+            is_a_time(&typed[word(typed)..]) && !typed[..word(typed)].ends_with(['.', ':'])
+        });
+    }
+    let (rest, name) = left.split_at(word(left));
+    is_a_time(name) && rest.trim_end().strip_suffix("::").is_some_and(|value| value.trim_end().ends_with('\''))
+}
+
+/// Whether `after` is an operator and a date or an interval written out:
+/// ` * interval '1 day'`.
+fn precedes_a_date(after: &str) -> bool {
+    let Some(right) = after.strip_prefix(['*', '+']) else { return false };
+    let right = right.trim_start();
+    let word = |text: &str| text.bytes().take_while(|b| is_ident_byte(*b)).count();
+    if let Some(quoted) = right.strip_prefix('\'') {
+        return quoted
+            .find('\'')
+            .and_then(|close| quoted[close + 1..].trim_start().strip_prefix("::"))
+            .map(str::trim_start)
+            .is_some_and(|ty| is_a_time(&ty[..word(ty)]));
+    }
+    let (name, rest) = right.split_at(word(right));
+    is_a_time(name) && rest.trim_start().starts_with('\'')
+}
+
+fn is_a_time(name: &str) -> bool {
+    ["DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL"].into_iter().any(|t| name.eq_ignore_ascii_case(t))
 }
 
 /// Whether the value is all that is added to (or taken from, or multiplies)
@@ -1689,10 +1816,10 @@ mod tests {
             "SELECT $1@",
             "SELECT DISTINCT a, $1@ AS c FROM t",
             "SELECT 1 UNION ALL SELECT $1@",
-            "SELECT coalesce($1#, 0) FROM t",
+            "SELECT coalesce($1@, 0), to_hex($1@), sum(coalesce(a, $1#)) FROM t",
             "SELECT coalesce($1@, 0) /* c */ * 9 FROM t",
             "SELECT 9 * (abs($1@)), 9 * abs($1@) FROM t",
-            "SELECT CASE WHEN a = $1 THEN $1# ELSE $1# END, $1@ FROM t",
+            "SELECT CASE WHEN a = $1 THEN $1@ ELSE $1@ END, $1@ FROM t",
             "SELECT CASE WHEN a THEN $1@ END / 2 FROM t",
             "SELECT ARRAY[$1#, 2]",
             "SELECT x.p / 2 FROM (VALUES (1, $1@), (2, $1@)) x(id, p)",
@@ -1700,7 +1827,14 @@ mod tests {
             "SELECT 'it''s (' || a, $1@ -- don't (\n FROM t",
             "SELECT a FROM t WHERE b = $1@ * 100000 AND c = $1",
             "SELECT a FROM t WHERE b = coalesce($1#, 0)",
-            "SELECT a FROM t GROUP BY coalesce(a, $1#) HAVING sum(a) / $1@ > $1",
+            "SELECT a FROM t GROUP BY coalesce(a, $1@) HAVING sum(a) / $1@ > $1 AND coalesce(a, $1@) * 2 > 5",
+            "SELECT coalesce(a, $1@) * 2, sum(a * $1#) * $1@ FROM t GROUP BY coalesce(a, $1@) ORDER BY coalesce(a, $1@)",
+            "SELECT a FROM t WHERE b = coalesce($1#, 0) AND c = coalesce($1@, 0) * 2",
+            "SELECT round($1@, 2), round(a, $1), trunc(a / $1@, $1 + 1) * 2 FROM t",
+            "SELECT n AS offset, a AS limit, $1@ / 2 FROM t",
+            "CREATE TABLE u AS SELECT $1@ AS n",
+            "SELECT a FROM t WHERE d < '2026-01-01'::date + $1 AND e > now() - interval '1 day' * $1 AND f < $1 * INTERVAL '1 day'",
+            "SELECT date '2026-01-01' + $1@ * 2, 1 / $1@ * interval '1 day', '5'::int * $1@, b.date + $1@ FROM b",
             "UPDATE t SET p = $1@ / 2, q = $1 WHERE id = $1",
             "UPDATE t SET p = q + $1@ WHERE id = $1",
             "UPDATE t SET p = p / $1@ WHERE id = $1",
@@ -1749,6 +1883,23 @@ mod tests {
                 push_param(&mut bare, &param).unwrap();
                 assert_eq!(exec.literals[0], bare);
             }
+        }
+    }
+
+    /// `1 << 40` is 256 in 32 bits. A decimal is no operand of these.
+    #[test]
+    fn a_bigint_is_64_bits_wide_beside_a_bit_operator() {
+        for marked in [
+            "SELECT $1@ << 40, ($1@) >> 2, a << $1, sum($1@ << a), sum(a & $1) FROM t",
+            "SELECT a & $1@, $1@ | a, a # $1@, ~$1@, a & -$1@, a & ($1@ | 1)",
+            "UPDATE t SET mask = $1@ << a WHERE b = $1@ << 4 AND (c & $1@) <> 0 AND d = ~$1@",
+            // Beside a column there `<<` is a network's operator to the server.
+            "SELECT a FROM t WHERE b = $1 << a AND c = ($1@ << a)",
+            "SELECT a FROM t WHERE b && $1 AND c ~ $1 AND d #- $1 AND e || $1 = 'x' AND f #> $1 = g",
+        ] {
+            let sql = marked.replace('@', "");
+            assert_eq!(r(&sql, &[Param::I64(1)]), marked.replace("$1", "1").replace('@', "::bigint"));
+            assert_eq!(r(&sql, &[Param::Numeric("1")]), sql.replace("$1", "1"));
         }
     }
 

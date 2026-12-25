@@ -252,6 +252,11 @@ async fn values_round_trip_through_parameters() {
             ("SELECT ($1 / 2)::text", Param::Numeric("5"), "2.5000000000000000"),
             ("SELECT (coalesce($1, 0) / 2)::text", Param::Numeric("-5"), "-2.5000000000000000"),
             ("SELECT ($1 * 100000)::text", Param::I64(5_000_000), "500000000000"),
+            ("SELECT ($1 << 40)::text", Param::I64(1), "1099511627776"),
+            ("SELECT to_hex($1)", Param::I64(-1), "ffffffffffffffff"),
+            ("SELECT round(2.345, $1)::text", Param::Numeric("2"), "2.35"),
+            ("SELECT (coalesce(x, $1) * 2)::text FROM m WHERE x = 5 GROUP BY coalesce(x, $1)", Param::I64(0), "10"),
+            ("SELECT ('2026-01-01'::date + $1)::text", Param::I64(7), "2026-01-08"),
             ("SELECT x::text FROM m WHERE x * 100000 = $1 * 50000", Param::I64(10), "5"),
         ] {
             let rows = client.query(sql, &[param]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
