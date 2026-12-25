@@ -26,10 +26,13 @@ use crate::core::mvcc::transaction::TxId;
 
 /// Fewer outer values are asked for one by one.
 const FEWEST: usize = 16;
-/// The most rows the item's tables have where no equality joins them to the
-/// outer values: each is compared with every value then, and a run for one
-/// value may read an index.
+/// The most rows that are compared with each value beside those its
+/// equalities find for it alone: all of the item's tables where no equality
+/// joins them, and otherwise those of the values that are alike in what the
+/// equalities read. A run for one value may read an index.
 const MOST_COMPARED: u64 = 256;
+/// The most pairs of a row and a value in one query.
+const MOST_PAIRS: u64 = 1 << 24;
 /// With an equality: rows of the item's tables that are read as fast as the
 /// item is run for one value.
 const READ_FOR_ONE: u64 = 1000;
@@ -57,7 +60,9 @@ struct Asked {
     order: String,
     /// Its tables.
     tables: Vec<String>,
-    by_equality: bool,
+    /// The outer columns that equal one of its own, counted through all the
+    /// outer items.
+    equal: Vec<usize>,
     /// Its list reads an outer column.
     list_reads: bool,
     /// The columns of [`VALUES`] an aggregate's list may read.
@@ -180,20 +185,21 @@ fn read(
         }
         None
     };
-    let joins = |term: &str| -> bool {
-        let Some((left, right)) = term.split_once('=') else { return false };
+    let joins = |term: &str| -> Option<usize> {
+        let (left, right) = term.split_once('=')?;
         if right.contains('=') || left.ends_with(['<', '>', '!']) {
-            return false;
+            return None;
         }
-        let (Some(left), Some(right)) = (plain(left), plain(right)) else { return false };
+        let (left, right) = (plain(left)?, plain(right)?);
         let (inner, at) = match (outer_at(&left), outer_at(&right)) {
             (Some(at), None) => (right, at),
             (None, Some(at)) => (left, at),
-            _ => return false,
+            _ => return None,
         };
-        tables.iter().find(|(name, _)| same_name(name, &inner.0)).is_some_and(|(_, relation)| alike(relation, &inner.1, at))
+        let (_, relation) = tables.iter().find(|(name, _)| same_name(name, &inner.0))?;
+        alike(relation, &inner.1, at).then_some(at)
     };
-    let mut by_equality = false;
+    let mut equal: Vec<usize> = Vec::new();
     let mut terms: Vec<String> = match condition.is_empty() {
         true => Vec::new(),
         false => conjuncts(condition["WHERE".len()..].trim()),
@@ -203,8 +209,8 @@ fn read(
         for (at, (alias, _, _)) in outers.iter().enumerate() {
             bare = without_casts(&bare, alias, &|column: &str| own(at, column));
         }
-        if joins(&bare) {
-            by_equality = true;
+        if let Some(at) = joins(&bare) {
+            equal.push(at);
             *term = bare;
         }
     }
@@ -228,7 +234,7 @@ fn read(
         condition: of_values(&condition)?,
         order: of_values(&order)?,
         tables: tables.into_iter().map(|(_, relation)| relation).collect(),
-        by_equality,
+        equal,
         list_reads: named(list),
         keys: outers.iter().map(|(_, _, columns)| columns.len()).sum(),
     })
@@ -270,18 +276,68 @@ pub(super) async fn asked_together(
         }
         rows = rows.saturating_add(super::join_parts::rows_about(database, table).await);
     }
-    let few = match asked.by_equality {
-        true => rows <= READ_FOR_ONE.saturating_mul(tuples.len() as u64),
-        false => rows <= MOST_COMPARED && asked.tables.len() == 1,
+    // `u.kind = t.kind AND u.at < t.at` pairs a row with every value of its
+    // kind: ten kinds and two thousand values took twenty seconds so, and one
+    // when each was asked for by itself.
+    let of = tuples.len() as u64;
+    let few = match most_alike(&asked.equal, asked.keys, tuples) {
+        None => rows <= MOST_COMPARED && asked.tables.len() == 1,
+        Some(1) => rows <= READ_FOR_ONE.saturating_mul(of),
+        Some(alike) => rows.saturating_mul(alike) <= MOST_COMPARED.saturating_mul(of).min(MOST_PAIRS),
     };
-    if !few {
+    // Its first row of many: a call that is counted would be made for each.
+    let anew = asked.kind == Kind::First && answers_anew(&asked.list, database);
+    if !few || anew {
         return Ok(None);
     }
 
-    let mut temps: Vec<String> = Vec::new();
-    let ran = Box::pin(rows_of(&asked, body, types, tuples, keys, body_of, one, &mut temps, database, tx)).await;
-    super::cte::drop_temps(database, &temps, tx).await;
-    ran
+    let most = match asked.equal.is_empty() {
+        true => (MOST_PAIRS / rows.max(1)) as usize,
+        false => tuples.len(),
+    };
+    let mut all: KeyedRows = (Vec::new(), None);
+    for (part, given) in tuples.chunks(most).enumerate() {
+        let from = part * most;
+        let mut temps: Vec<String> = Vec::new();
+        let of_part = |at: usize| body_of(from + at);
+        let keys = &keys[from..from + given.len()];
+        let ran = Box::pin(rows_of(&asked, body, types, given, keys, &of_part, one, &mut temps, database, tx)).await;
+        super::cte::drop_temps(database, &temps, tx).await;
+        let Some((rows, scales)) = ran? else { return Ok(None) };
+        // (The scale of a column that has none may differ from part to part.)
+        if part > 0 && scales != all.1 {
+            return Ok(None);
+        }
+        all.0.extend(rows);
+        all.1 = scales;
+    }
+    Ok(Some(all))
+}
+
+/// How many of `tuples` are alike at most in the columns `equal`, of all
+/// `keys` of them; `None` where there are no such columns.
+fn most_alike(equal: &[usize], keys: usize, tuples: &[Vec<Option<String>>]) -> Option<u64> {
+    if equal.is_empty() {
+        return None;
+    }
+    if (0..keys).all(|at| equal.contains(&at)) {
+        return Some(1);
+    }
+    let mut alike: std::collections::HashMap<Vec<&str>, u64> = std::collections::HashMap::new();
+    for tuple in tuples {
+        // (A NULL equals nothing.)
+        let Some(values) = equal.iter().map(|at| tuple.get(*at).and_then(Option::as_deref)).collect::<Option<Vec<&str>>>() else {
+            continue;
+        };
+        *alike.entry(values).or_default() += 1;
+    }
+    Some(alike.into_values().max().unwrap_or(1))
+}
+
+fn answers_anew(text: &str, database: &Arc<Database>) -> bool {
+    super::replicated_values::calls_volatile(text)
+        || super::generated::moves_a_sequence(text)
+        || super::stored_calls::calls_volatile(database.id, text)
 }
 
 fn alike(database: &Arc<Database>, relation: &str, column: &str, ty: &str) -> bool {
@@ -382,10 +438,7 @@ async fn rows_of(
 
     // An aggregate has a row over none too: the same one for every value that
     // had no rows, unless its list says otherwise.
-    let own = asked.list_reads
-        || super::replicated_values::calls_volatile(&asked.list)
-        || super::generated::moves_a_sequence(&asked.list)
-        || super::stored_calls::calls_volatile(database.id, &asked.list);
+    let own = asked.list_reads || answers_anew(&asked.list, database);
     let mut empty: Option<crate::core::row::row::Row> = None;
     for (number, _) in seen.iter().enumerate().filter(|(_, seen)| !**seen) {
         let mut row = match empty.clone().filter(|_| !own) {
@@ -417,11 +470,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn values_alike_in_what_an_equality_reads_are_counted() {
+        let tuple = |a: Option<&str>, b: &str| vec![a.map(str::to_string), Some(b.to_string())];
+        let tuples = [tuple(Some("x"), "1"), tuple(Some("x"), "2"), tuple(Some("y"), "1"), tuple(None, "1"), tuple(None, "2"), tuple(None, "3")];
+        assert_eq!(most_alike(&[], 2, &tuples), None);
+        assert_eq!(most_alike(&[0], 2, &tuples), Some(2));
+        assert_eq!(most_alike(&[1], 2, &tuples), Some(3));
+        assert_eq!(most_alike(&[1, 0], 2, &tuples), Some(1));
+    }
+
+    #[test]
     fn an_item_is_joined_to_the_values_it_reads() {
         let outers = [("t".to_string(), "t".to_string(), vec!["a".to_string(), "b".to_string()])];
         let types = ["INTEGER".to_string(), "TEXT".to_string()];
         let query = |body: &str| {
-            read(body, &outers, &types, &|_, column, _| column != "other").map(|asked| (asked.query("v", 9), asked.by_equality))
+            read(body, &outers, &types, &|_, column, _| column != "other").map(|asked| (asked.query("v", 9), !asked.equal.is_empty()))
         };
         for (body, want, by_equality) in [
             (

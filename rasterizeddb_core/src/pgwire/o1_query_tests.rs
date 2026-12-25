@@ -358,6 +358,8 @@ async fn with_ties_takes_the_rows_equal_to_the_last() {
         ("select distinct a from t order by a fetch first 2 rows with ties", &["1", "2"]),
         ("select a from t union all select 1 order by 1 fetch first 1 row with ties", &["1", "1", "1"]),
         ("select * from t order by a fetch first 0 rows with ties", &[]),
+        ("create table kept as select * from t order by a fetch first 1 row with ties", &[]),
+        ("select id from kept order by id", &["1", "2"]),
         ("select * from t fetch first 1 row with ties", &["!42601"]),
     ])
     .await;
@@ -433,6 +435,8 @@ async fn a_cast_may_be_written_as_a_call() {
         ("select int4(3.7), int8(5), float8(2), text(3)", &["4,5,2,3"]),
         ("select id, text(a) || 'x', int4(id::text || a::text) from t where int8(a) > 1", &["2,2x,22"]),
         ("select int4(text(a)) from t order by int4(a) desc", &["2", "1"]),
+        ("select s.int4 + 1, s.text from (select int4(a), text(id) from t) s order by 1", &["2,1", "3,2"]),
+        ("select distinct int8(a) from t order by int8(a)", &["1", "2"]),
         ("select int4('x')", &["!22P02"]),
     ])
     .await;
@@ -454,7 +458,31 @@ async fn a_row_is_compared_with_a_subquerys() {
         ("select id from t where (id, a) = (select 1)", &["!42601"]),
         ("select (1, 2) = (select 1, 2)", &["t"]),
         ("update t set a = 9 where row(id, a) = (select 2, 2) returning id", &["2"]),
+        ("create table c (c0 int, c1 int)", &[]),
+        ("insert into c values (1,1),(2,2)", &[]),
+        ("select c0 from c where (c0, c1) = (select 2, 2)", &["2"]),
     ])
     .await;
 }
 
+/// A range beside an equality pairs a row with many outer values, and a first
+/// row's `nextval()` is called for that row alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_alike_in_an_equality_are_asked_for_the_rows_of_each() {
+    agree(&[
+        ("create table ev (kind text, at int, v int)", &[]),
+        ("insert into ev select 'k' || (n % 2), n, n from generate_series(1, 400) n", &[]),
+        ("create table ask (id int primary key, kind text, at int)", &[]),
+        ("insert into ask select n, 'k' || (n % 2), n * 3 from generate_series(1, 100) n", &[]),
+        ("select sum(v), count(v) from (select (select ev.v from ev where ev.kind = ask.kind and ev.at < ask.at order by ev.at desc limit 1) v from ask) s", &["14950,100"]),
+        ("select sum(v) from (select (select count(*) from ev where ev.kind = ask.kind and ev.at < ask.at) v from ask) s", &["7500"]),
+        ("create table o (id int primary key, a int)", &[]),
+        ("insert into o select n, n % 3 from generate_series(1, 40) n", &[]),
+        ("create table d (k int primary key, v int)", &[]),
+        ("insert into d values (0, 1), (1, 2), (2, 3), (3, 4)", &[]),
+        ("create sequence sq", &[]),
+        ("select sum(x) from (select (select nextval('sq') from d where d.k >= o.a limit 1) x from o) q", &["820"]),
+        ("select nextval('sq')", &["41"]),
+    ])
+    .await;
+}
