@@ -14425,6 +14425,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::alias_marks::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
+    // `WITH RECURSIVE t AS (…) SEARCH … CYCLE …`, as the columns they stand for
+    // (`rql::search_cycle`), before any reader of a `WITH`.
+    if let Some(text) = crate::core::rql::search_cycle::rewrite_in(database, &stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // `LIMIT 1 + 1` as `LIMIT 2`, before any reader of a page
     // (`pagination::constant_page_counts`).
     match crate::core::tokenizer::pagination::constant_page_counts(&stmt) {

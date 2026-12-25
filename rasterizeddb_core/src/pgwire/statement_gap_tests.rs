@@ -394,3 +394,70 @@ async fn a_to_reg_of_a_number_is_what_has_the_oid() {
     ])
     .await;
 }
+
+/// Breaks when `SEARCH` or `CYCLE` of a recursive `WITH` is refused, orders
+/// the rows another way or goes round a cycle for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recursive_with_is_searched_and_stops_at_a_cycle() {
+    let edges = "(SELECT f, t FROM ge WHERE f = 1 UNION ALL SELECT c.f, c.t FROM ge c, s WHERE c.f = s.t)";
+    let on = |clause: &str, query: &str| format!("WITH RECURSIVE s AS {edges} {clause} {query}");
+    let tree = |clause: &str| {
+        format!(
+            "WITH RECURSIVE t(id, name) AS (SELECT id, name FROM gt WHERE link IS NULL UNION ALL SELECT gt.id, gt.name FROM gt JOIN t ON gt.link = t.id) \
+             {clause} SELECT id, o FROM t ORDER BY o"
+        )
+    };
+    let refused = |clause: &str| on(clause, "SELECT * FROM s");
+    let steps: Vec<(String, &str)> = vec![
+        ("CREATE TABLE gt (id int, link int, name text)".into(), ""),
+        ("INSERT INTO gt VALUES (1, NULL, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 2, 'd'), (5, 3, 'e')".into(), ""),
+        ("CREATE TABLE ge (f int, t int)".into(), ""),
+        ("INSERT INTO ge VALUES (1, 2), (2, 3), (3, 1), (1, 4)".into(), ""),
+        (tree("SEARCH DEPTH FIRST BY id SET o"), "1|{(1)} / 2|{(1),(2)} / 4|{(1),(2),(4)} / 3|{(1),(3)} / 5|{(1),(3),(5)}"),
+        (tree("SEARCH BREADTH FIRST BY id SET o"), "1|(0,1) / 2|(1,2) / 3|(1,3) / 4|(2,4) / 5|(2,5)"),
+        (
+            on("CYCLE f, t SET ic USING p", "SELECT * FROM s ORDER BY p"),
+            "1|2|f|{\"(1,2)\"} / 2|3|f|{\"(1,2)\",\"(2,3)\"} / 3|1|f|{\"(1,2)\",\"(2,3)\",\"(3,1)\"} / \
+             1|2|t|{\"(1,2)\",\"(2,3)\",\"(3,1)\",\"(1,2)\"} / 1|4|f|{\"(1,2)\",\"(2,3)\",\"(3,1)\",\"(1,4)\"} / 1|4|f|{\"(1,4)\"}",
+        ),
+        (
+            on("CYCLE f SET ic TO 'Y' DEFAULT 'N' USING p", "SELECT f, t, ic FROM s ORDER BY p, t"),
+            "1|2|N / 1|4|N / 2|3|N / 3|1|N / 1|2|Y / 1|4|Y",
+        ),
+        (
+            on("SEARCH BREADTH FIRST BY f, t SET o CYCLE f, t SET ic USING p", "SELECT f, t, ic, o FROM s ORDER BY o"),
+            "1|2|f|(0,1,2) / 1|4|f|(0,1,4) / 2|3|f|(1,2,3) / 3|1|f|(2,3,1) / 1|2|t|(3,1,2) / 1|4|f|(3,1,4)",
+        ),
+        (on("CYCLE f, t SET ic USING p", "SELECT count(*) FROM s WHERE NOT ic"), "5"),
+        ("WITH RECURSIVE s AS (SELECT 1 AS a UNION ALL SELECT * FROM s) CYCLE a SET ic USING p SELECT * FROM s".into(), "1|f|{(1)} / 1|t|{(1),(1)}"),
+        (
+            "WITH RECURSIVE s AS (VALUES (1, 2) UNION ALL SELECT c.f, c.t FROM ge c, s WHERE c.f = s.column2) CYCLE column1 SET ic USING p \
+             SELECT column1, column2, ic FROM s ORDER BY p, 2"
+                .into(),
+            "1|2|f / 2|3|f / 3|1|f / 1|2|t / 1|4|t",
+        ),
+        (
+            "SELECT * FROM (WITH RECURSIVE s AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM s WHERE a < 3) SEARCH BREADTH FIRST BY a SET o \
+             SELECT a FROM s ORDER BY o DESC) q"
+                .into(),
+            "3 / 2 / 1",
+        ),
+        (format!("CREATE VIEW gv AS {}", on("CYCLE f, t SET ic USING p", "SELECT f, t, ic FROM s")), ""),
+        ("SELECT * FROM gv ORDER BY 1, 2, 3".into(), "1|2|f / 1|2|t / 1|4|f / 1|4|f / 2|3|f / 3|1|f"),
+        (
+            "WITH RECURSIVE s AS (SELECT f, t FROM ge) SEARCH BREADTH FIRST BY f SET o SELECT * FROM s".into(),
+            "!42601 WITH query is not recursive",
+        ),
+        (refused("SEARCH BREADTH FIRST BY zz SET o"), "!42601 search column \"zz\" not in WITH query column list"),
+        (refused("SEARCH BREADTH FIRST BY f, f SET o"), "!42701 search column \"f\" specified more than once"),
+        (refused("CYCLE f SET f USING p"), "!42601 cycle mark column name \"f\" already used in WITH query column list"),
+        (refused("CYCLE f SET o USING o"), "!42601 cycle mark column name and cycle path column name are the same"),
+        (
+            "WITH RECURSIVE s AS (SELECT f, t FROM ge UNION ALL SELECT * FROM (SELECT c.f, c.t FROM ge c JOIN s ON c.f = s.t) q) \
+             CYCLE f SET o USING p SELECT * FROM s"
+                .into(),
+            "!0A000 with a SEARCH or CYCLE clause, the recursive reference to WITH query \"s\" must be at the top level of its right-hand SELECT",
+        ),
+    ];
+    in_order(&steps.iter().map(|(sql, expected)| (sql.as_str(), *expected)).collect::<Vec<_>>()).await;
+}

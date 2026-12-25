@@ -2527,7 +2527,9 @@ source) all run now and are no longer gaps. What is still missing:
   have it, `TABLESAMPLE … REPEATABLE` (0A000: the sample is drawn anew on
   every run; `TABLESAMPLE BERNOULLI|SYSTEM (p)` itself works, `SYSTEM`
   sampling rows rather than pages),
-  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause no
+  a `SEARCH`/`CYCLE` clause of a recursive CTE whose columns have no names in
+  the text (`SELECT 1 … UNION ALL`, or a `*` over several relations: name them
+  after the CTE's), and a `WINDOW` clause no
   window function uses.
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
   needs no key. Rows without a key are named by all their values and, but in a

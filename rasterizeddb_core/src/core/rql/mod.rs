@@ -163,6 +163,7 @@ pub mod set_ops;
 pub(crate) mod union_stream;
 /// A select item's alias written without `AS`.
 pub(crate) mod select_aliases;
+pub(crate) mod search_cycle;
 pub(crate) mod select_sets;
 pub(crate) mod kept_rows;
 /// The branches of a set operation, one at a time.
