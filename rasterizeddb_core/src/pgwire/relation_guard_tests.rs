@@ -1536,6 +1536,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "WITH q(a) AS (SELECT 1 AS secret) SELECT greet((SELECT max(secret) FROM q))",
         "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(pg_catalog.=) secret))",
         "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(=) secret))",
+        "SELECT greet((SELECT x FROM (SELECT 1 AS secret) a, (SELECT secret AS x) b))",
+        "SELECT greet((SELECT max(b.x) FROM (SELECT 1 AS secret) a JOIN (SELECT secret AS x FROM mine) b ON true))",
     ] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42703") || e.contains("42P01"), "{sql}: {e}");

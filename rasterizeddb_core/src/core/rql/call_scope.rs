@@ -87,6 +87,8 @@ struct Item {
     function: Option<String>,
     /// The tokens that may name its columns.
     visible: Range<usize>,
+    /// It may read the items before it: `LATERAL`, or a function.
+    lateral: bool,
 }
 
 /// A text's tokens, each with the parenthesis or bracket that closes it.
@@ -430,14 +432,24 @@ impl Reader<'_, '_> {
                         all.append(&mut own);
                         (branch, begun, list) = (i, false, false);
                     } else if text.any(i, &["SELECT"]) {
+                        // (What its `WITH` holds does not read its items.)
+                        if !text.before(i, 1, &["AS"]) {
+                            branch = i;
+                        }
                         (begun, list) = (true, false);
                     } else if text.any(i, &["DELETE", "MERGE"]) {
+                        if !begun {
+                            branch = i;
+                        }
                         (begun, writes) = (true, true);
                     } else if text.any(i, &["TABLE"]) && !begun && (i == lo || text.before(i, 1, &["UNION", "INTERSECT", "EXCEPT", "ALL"])) {
                         if let Some((_, start, next, _)) = name_at(&text.toks, i + 1) {
                             self.mark(start..next);
                         }
                     } else if text.any(i, &["UPDATE"]) && !list && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) {
+                        if !begun {
+                            branch = i;
+                        }
                         begun = true;
                         i = self.item(i + 1, hi, &mut own);
                         continue;
@@ -514,6 +526,7 @@ impl Reader<'_, '_> {
                 alias: None,
                 function: None,
                 visible: at..hi,
+                lateral: false,
             };
             self.items.push(excluded);
         }
@@ -524,7 +537,9 @@ impl Reader<'_, '_> {
     fn item(&mut self, mut i: usize, hi: usize, own: &mut Vec<usize>) -> usize {
         crate::core::stack_limit::must();
         let text = self.text;
+        let mut lateral = false;
         while text.any(i, &["ONLY", "LATERAL"]) && matches!(text.toks.get(i + 1), Some(Tok::Word { .. } | Tok::Punct('('))) {
+            lateral |= text.any(i, &["LATERAL"]);
             i += 1;
         }
         if i >= hi {
@@ -540,7 +555,10 @@ impl Reader<'_, '_> {
             if opens_a_query(text.toks.get(inner)) && (inner == i + 1 || alias.is_some()) {
                 self.query(i + 1, close);
                 let outputs = text.outputs(i + 1, close);
-                return self.add(String::new(), outputs, false, i..close + 1, alias, None, hi, own);
+                let n = self.items.len();
+                let past = self.add(String::new(), outputs, false, i..close + 1, alias, None, hi, own);
+                self.items[n].lateral = lateral;
+                return past;
             }
             // A join in parentheses: its items are this list's.
             let mut at = self.item(i + 1, close, own);
@@ -607,7 +625,7 @@ impl Reader<'_, '_> {
             label = text.word(at).unwrap_or(label);
         }
         own.push(self.items.len());
-        self.items.push(Item { label, outputs, opaque, span: start..next, alias, function: None, visible: 0..0 });
+        self.items.push(Item { label, outputs, opaque, span: start..next, alias, function: None, visible: 0..0, lateral: false });
         alias.map_or(next, |at| at + 1)
     }
 
@@ -685,7 +703,8 @@ impl Reader<'_, '_> {
         }
         let span = span.start..span.end.min(text.toks.len());
         own.push(self.items.len());
-        self.items.push(Item { label, outputs, opaque, span, alias, function, visible: 0..0 });
+        let lateral = function.is_some();
+        self.items.push(Item { label, outputs, opaque, span, alias, function, visible: 0..0, lateral });
         past.min(hi).max(1)
     }
 }
@@ -716,12 +735,16 @@ impl<'a> Scope<'a> {
     /// The items whose columns can be named at the token `i`, those of the
     /// innermost query first, by query.
     fn around(&self, i: usize) -> Vec<Vec<usize>> {
-        // The item `i` is written in reads only those before it.
+        // The item `i` is written in reads only those before it, and none
+        // of its list when it is a query without `LATERAL`.
         let inside: Vec<&Item> = self.items.iter().filter(|item| item.span.contains(&i)).collect();
         let mut seen: Vec<usize> = (0..self.items.len())
             .filter(|&n| {
                 let item = &self.items[n];
-                item.visible.contains(&i) && !inside.iter().any(|around| around.visible == item.visible && item.span.start >= around.span.start)
+                item.visible.contains(&i)
+                    && !inside
+                        .iter()
+                        .any(|around| around.visible == item.visible && (!around.lateral || item.span.start >= around.span.start))
             })
             .collect();
         seen.sort_by_key(|&n| std::cmp::Reverse(self.items[n].visible.start));
@@ -1203,6 +1226,12 @@ mod tests {
             ("SELECT f((SELECT max(secret) FROM (SELECT id FROM mine) q(a)))", "42703"),
             ("WITH q(a) AS (SELECT 1 AS secret) SELECT f((SELECT max(secret) FROM q))", "42703"),
             ("SELECT f((SELECT max(secret) FROM other secret(a)))", "42703"),
+            // The items beside a query without LATERAL, and those of the
+            // query a WITH stands before.
+            ("SELECT f((SELECT x FROM (SELECT 1 AS secret) a, (SELECT secret AS x) b))", "42703"),
+            ("SELECT f((SELECT max(b.x) FROM (SELECT 1 AS secret) a JOIN (SELECT secret AS x FROM mine) b ON true))", "42703"),
+            ("SELECT f((SELECT x FROM (SELECT 1 AS secret) sal, (SELECT sal.secret AS x) b))", "42P01"),
+            ("SELECT f((WITH c AS (SELECT secret AS x) SELECT max(c.x) FROM (SELECT 1 AS secret) a, c))", "42703"),
             // A label only where one is given, or is the whole of what the
             // rows are put in order by.
             ("SELECT f((SELECT max(v) FROM mine WHERE 'a' OPERATOR(pg_catalog.=) secret))", "42703"),
@@ -1256,6 +1285,12 @@ mod tests {
             ("INSERT INTO mine VALUES (1) ON CONFLICT (id) DO UPDATE SET v = f(excluded.id)", "excluded.id", &["excluded"]),
             ("INSERT INTO mine VALUES (1) RETURNING f(id)", "\"mine\".id", &["mine"]),
             ("SELECT * FROM mine, f(id)", "\"mine\".id", &["mine"]),
+            (
+                "SELECT f((SELECT x FROM mine m, LATERAL (SELECT id AS x) b))",
+                "(SELECT x FROM mine m, LATERAL (SELECT \"m\".id AS x) b)",
+                &["m"],
+            ),
+            ("WITH c AS (SELECT 1) SELECT f(id) FROM mine, c", "\"mine\".id", &["mine"]),
         ] {
             let got = bound(sql, BODY).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             assert_eq!(got.args, [arg], "{sql}");
