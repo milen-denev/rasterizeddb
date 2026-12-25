@@ -406,7 +406,7 @@ pub(super) async fn raise(
                 let Some(arg) = args.next() else { break };
                 match told_value(database, state, ctx, arg, rows, vars).await? {
                     Ok(value) => text.push_str(value.as_deref().unwrap_or("<NULL>")),
-                    Err(e) => return Ok(Err(e)),
+                    Err(e) => return part_failed(state, ctx, arg, vars, e),
                 }
             }
             text.push_str(piece);
@@ -426,7 +426,7 @@ pub(super) async fn raise(
         let value = match told_value(database, state, ctx, expr, rows, vars).await? {
             Ok(Some(value)) => value,
             Ok(None) => return Ok(Err(("22004".into(), "RAISE statement option cannot be null".into()))),
-            Err(e) => return Ok(Err(e)),
+            Err(e) => return part_failed(state, ctx, expr, vars, e),
         };
         let field = field_of(option);
         let given = match (option.as_str(), field) {
@@ -470,6 +470,12 @@ pub(super) async fn raise(
         log::info!("{severity} {code}: {message}");
     }
     Ok(Ok(()))
+}
+
+/// The failure `e` of the expression `text`, one of several of its statement.
+fn part_failed(state: &mut SessionState, ctx: &Context<'_>, text: &str, vars: &Vars, e: Failure) -> io::Result<Result<(), Failure>> {
+    super::plpgsql_context::of_part(state, ctx, &e.0, text, vars);
+    Ok(Err(e))
 }
 
 /// Puts the error a handler took among its variables, for `SQLSTATE`,
@@ -644,12 +650,12 @@ pub(super) async fn assert(
     match is_true(database, state, &text).await? {
         Ok(true) => return Ok(Ok(())),
         Ok(false) => {}
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return part_failed(state, ctx, condition, vars, e),
     }
     let said = match message {
         Some(expr) => match told_value(database, state, ctx, expr, rows, vars).await? {
             Ok(value) => value,
-            Err(e) => return Ok(Err(e)),
+            Err(e) => return part_failed(state, ctx, expr, vars, e),
         },
         None => None,
     };
