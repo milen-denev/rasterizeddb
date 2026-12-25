@@ -65,7 +65,7 @@ fn type_of(oid: i64) -> Option<&'static str> {
 /// `text`, which is printed already, with the parentheses that it needs and
 /// no other: `pg_get_expr(…, true)`.
 pub(crate) fn plain(text: &str, columns: &[Column]) -> String {
-    match read_over(text, columns) {
+    match read_over(text, columns, true) {
         Some(node) if !matches!(node.kind, Kind::Unknown(_) | Kind::Null) => node.plain,
         _ => crate::core::rql::column_default::peel_enclosing_parens(text).to_string(),
     }
@@ -73,15 +73,16 @@ pub(crate) fn plain(text: &str, columns: &[Column]) -> String {
 
 /// `text`, a condition or a value a table of `columns` computes, printed.
 fn over(text: &str, columns: &[Column]) -> Option<String> {
-    let node = read_over(text, columns)?;
+    let node = read_over(text, columns, false)?;
     (!matches!(node.kind, Kind::Unknown(_) | Kind::Null)).then_some(node.text)
 }
 
-fn read_over(text: &str, columns: &[Column]) -> Option<Node> {
-    read(text, &|name| {
+fn read_over(text: &str, columns: &[Column], printed: bool) -> Option<Node> {
+    let named = |name: &str| {
         let column = columns.iter().find(|c| c.name == name)?;
         Some((pg_ident(&column.name), type_of(column.type_oid)?.to_string()))
-    })
+    };
+    read_as(text, &named, printed)
 }
 
 /// `text`, a check of a domain over the type `base`, printed, and as
@@ -139,10 +140,15 @@ pub(crate) fn index_definition(definition: &str, columns: &[Column]) -> Option<(
 }
 
 fn read(text: &str, columns: Columns<'_>) -> Option<Node> {
+    read_as(text, columns, false)
+}
+
+/// [`read`] of a text that a client wrote, or that is `printed` already.
+fn read_as(text: &str, columns: Columns<'_>, printed: bool) -> Option<Node> {
     if text.len() > MOST {
         return None;
     }
-    let mut parser = Parser { tokens: tokens(text)?, at: 0, depth: 0, columns };
+    let mut parser = Parser { tokens: tokens(text)?, at: 0, depth: 0, columns, printed };
     let node = parser.or()?;
     // (A `CASE` inside another expression is indented by where it stands.)
     let cases = node.text.matches("\nCASE").count();
@@ -662,6 +668,7 @@ struct Parser<'a> {
     at: usize,
     depth: usize,
     columns: Columns<'a>,
+    printed: bool,
 }
 
 impl Parser<'_> {
@@ -947,7 +954,12 @@ impl Parser<'_> {
                 value = Node { plain, ..node(format!("{}[{}]", value.text, index.text), &of) };
             } else if self.sign("::") {
                 let ty = self.type_name()?;
-                value = cast_to(value, &ty)?;
+                // (The cast of an array a client writes goes to its elements;
+                // one that is printed is of the array an `IN` made.)
+                value = match self.printed && value.ty != ty && matches!(value.kind, Kind::Array(_)) {
+                    true => cast(&value, &ty),
+                    false => cast_to(value, &ty)?,
+                };
             } else {
                 return Some(value);
             }
@@ -1390,6 +1402,10 @@ mod tests {
             // `(- 5)` is a number, in PostgreSQL too.
             if !["])::text[]", ")) AND bo)", "(- 5)"].iter().any(|part| shown.contains(part)) {
                 assert_eq!(expression(shown, &columns), both, "{written}");
+            }
+            if ![")) AND bo)", "(- 5)"].iter().any(|part| shown.contains(part)) {
+                let again = super::read_as(shown, &columns, true).map(|node| node.plain);
+                assert_eq!(again.as_deref(), Some(plain), "{shown}");
             }
         }
         for left in ["f(a) > 0", "b ->> 'a' = 'x'", "(a, b) = (1, 'x')", "a = 1 --", "j @> '{}'", "b = E'x'", "(a > 0", "coalesce(a, 1.5) > 0", "c > 1", "length(a) > 1", "v::varchar = b"] {
