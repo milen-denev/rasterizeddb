@@ -729,6 +729,14 @@ literal.
 
 Values the *engine* generates internally are not affected — see §3.1.
 
+Each peer evaluates a statement by its own release's rules, so where a release
+corrects how a value is read, peers of the older one store the older value.
+1.2.10 reads `'20240131'` written for a `timestamp` column as that day; 1.2.9
+reads it as microseconds after 1970. Bring all peers to one release soon after
+each other, and while they differ write dates as `'2024-01-31'`, which every
+release reads alike. A Raft group ships rows, not statements, and is not
+affected.
+
 ### 9.2 What authentication does not cover
 
 `pinned` and `ca` establish that the peer holds a certificate this cluster
