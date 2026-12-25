@@ -527,69 +527,45 @@ where
                                 }
                                 continue;
                             }
-                            let existing = rows.iter().find(|r| r.relation == *table && r.grantee == *grantee && r.privilege == *p);
-                            // What the grantee passed on with its grant
-                            // option goes with it, or stops the REVOKE.
-                            let dependents = privileges::dependent_grants(&rows, table, p, grantee);
-                            if existing.is_some() && !dependents.is_empty() {
-                                if !cascade {
+                            // The grant on the table, and the grantee's own on
+                            // its columns, which go with it as in PostgreSQL.
+                            // What it passed on of each with that one's grant
+                            // option goes with it, or stops the REVOKE; what
+                            // was granted on a column otherwise stays.
+                            let mut held: Vec<(&AclRow, Vec<String>)> = Vec::new();
+                            for row in rows.iter().filter(|r| r.relation == *table && r.grantee == *grantee) {
+                                let column = row.privilege.split_once(':').filter(|(base, _)| label == "table" && base == p);
+                                if row.privilege != *p && column.is_none() {
+                                    continue;
+                                }
+                                let dependents = match column {
+                                    Some(_) if !row.grantable => Vec::new(),
+                                    _ => privileges::dependent_grants(&rows, table, &row.privilege, grantee),
+                                };
+                                if !dependents.is_empty() && !cascade {
+                                    let of = column.map_or_else(String::new, |(_, column)| format!(" ({column})"));
                                     return Err(fail(
                                         "2BP01",
                                         format!(
-                                            "dependent privileges exist: {grantee} granted {p} on {shown} to {}; use CASCADE to revoke them too",
+                                            "dependent privileges exist: {grantee} granted {p}{of} on {shown} to {}; use CASCADE to revoke them too",
                                             dependents.join(", ")
                                         ),
                                     ));
                                 }
-                                for d in &dependents {
-                                    let filter = format!(
-                                        "relation = {} AND grantee = {} AND privilege = {}",
-                                        crate::auth::quote(table),
-                                        crate::auth::quote(d),
-                                        crate::auth::quote(p)
-                                    );
-                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
-                                }
+                                held.push((row, dependents));
                             }
-                            match (existing, grant_option_only) {
-                                (Some(row), true) => {
-                                    let mut row = row.clone();
-                                    row.grantable = false;
+                            for (row, mut gone) in held {
+                                if !grant_option_only {
+                                    gone.push(grantee.clone());
+                                } else if row.grantable {
+                                    let row = AclRow { grantable: false, ..row.clone() };
                                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                                 }
-                                (Some(_), false) => {
+                                for role in &gone {
                                     let filter = format!(
                                         "relation = {} AND grantee = {} AND privilege = {}",
                                         crate::auth::quote(table),
-                                        crate::auth::quote(grantee),
-                                        crate::auth::quote(p)
-                                    );
-                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
-                                }
-                                (None, _) => {}
-                            }
-                            if label == "table" {
-                                // Its grants on the table's columns too, as
-                                // in PostgreSQL, and those of the roles that
-                                // lost the privilege with it, just above.
-                                let lost = |role: &str| role == grantee || (existing.is_some() && dependents.iter().any(|d| d == role));
-                                let on_columns = |r: &&AclRow| {
-                                    r.relation == *table
-                                        && r.privilege.split_once(':').is_some_and(|(base, _)| base == p)
-                                        && lost(&r.grantee)
-                                };
-                                for row in rows.iter().filter(on_columns) {
-                                    if grant_option_only && row.grantee == *grantee {
-                                        if row.grantable {
-                                            let row = AclRow { grantable: false, ..row.clone() };
-                                            privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
-                                        }
-                                        continue;
-                                    }
-                                    let filter = format!(
-                                        "relation = {} AND grantee = {} AND privilege = {}",
-                                        crate::auth::quote(table),
-                                        crate::auth::quote(&row.grantee),
+                                        crate::auth::quote(role),
                                         crate::auth::quote(&row.privilege)
                                     );
                                     privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;

@@ -272,6 +272,49 @@ async fn a_revoke_on_the_table_takes_the_columns_grants() {
     ok(&db, &mut s, "SELECT a FROM ct").await;
 }
 
+/// What the role passed on goes with the grant it came from: the table's with
+/// the table's, a column's with that column's. A grant on a column from
+/// anything else stays (as PostgreSQL 18 answers each of these).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_leaves_the_grants_on_columns_that_come_from_elsewhere() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cu", "dave"]).await;
+    for table in ["c1", "c2", "c3"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (a INT, b INT)")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {table} TO cu WITH GRANT OPTION")).await;
+    }
+    // The owner's own grant on a column.
+    ok(&db, &mut s, "GRANT SELECT (a) ON c1 TO dave").await;
+    // The grant option on both, the table and the column.
+    ok(&db, &mut s, "GRANT SELECT (a) ON c3 TO cu WITH GRANT OPTION").await;
+    act_as(&mut s, Some("cu"));
+    ok(&db, &mut s, "GRANT SELECT ON c1 TO dave").await;
+    ok(&db, &mut s, "GRANT SELECT (a) ON c2 TO dave").await;
+    ok(&db, &mut s, "GRANT SELECT (a) ON c3 TO dave").await;
+    act_as(&mut s, None);
+    for revoke in ["REVOKE SELECT ON c1 FROM cu", "REVOKE SELECT ON c3 FROM cu", "REVOKE GRANT OPTION FOR SELECT ON c3 FROM cu"] {
+        let e = refused(&db, &mut s, revoke).await;
+        assert!(e.contains("2BP01"), "{revoke}: {e}");
+    }
+    act_as(&mut s, Some("dave"));
+    ok(&db, &mut s, "SELECT a, b FROM c1").await;
+    ok(&db, &mut s, "SELECT a FROM c3").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON c1 FROM cu CASCADE").await;
+    ok(&db, &mut s, "REVOKE SELECT ON c2 FROM cu").await;
+    ok(&db, &mut s, "REVOKE SELECT ON c3 FROM cu CASCADE").await;
+    act_as(&mut s, Some("cu"));
+    for sql in ["SELECT a FROM c1", "SELECT a FROM c2", "SELECT a FROM c3"] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("dave"));
+    ok(&db, &mut s, "SELECT a FROM c1").await;
+    refused(&db, &mut s, "SELECT b FROM c1").await;
+    ok(&db, &mut s, "SELECT a FROM c2").await;
+    refused(&db, &mut s, "SELECT a FROM c3").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_sequence_calls_need_their_privileges() {
     let db = db().await;
