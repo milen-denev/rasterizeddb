@@ -932,3 +932,67 @@ async fn an_add_column_outside_a_block_moves_the_waiting_rows_first() {
     assert_eq!(count(&db, "SELECT id FROM cold WHERE u IS NOT NULL").await, 0, "a made-up value");
     shut(db, dir.path());
 }
+
+/// Forgets as far as the registry lets it, with every open table swept.
+async fn forget(db: &Arc<Database>) -> crate::core::mvcc::TxId {
+    for _ in 0..9_000 {
+        db.transactions.commit(db.transactions.begin());
+    }
+    db.transactions.settle_now();
+    for name in db.table_names() {
+        if let Some(t) = db.table_for_tests(&name)
+            && !t.is_shell()
+        {
+            t.neutralize_aborted_now().await.expect("sweep");
+        }
+    }
+    db.transactions.try_forget()
+}
+
+/// The copy a block holds of a table keeps the stamps of a transaction that
+/// rolled back before it, and no sweep looks at it: that one is not forgotten
+/// while the copy may go back, or its row would be there after a ROLLBACK or
+/// a crash.
+///
+/// Mutation: `hold_aside` registers its step without a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
+    #[cfg(feature = "columnar")]
+    const KINDS: &[&str] = &["", " USING column_only"];
+    #[cfg(not(feature = "columnar"))]
+    const KINDS: &[&str] = &[""];
+    for kind in KINDS {
+        for crash in [false, true] {
+            let what = format!("t{kind}, crash: {crash}");
+            let dir = tempfile::tempdir().expect("dir");
+            let db = Arc::new(open(dir.path()).await);
+            exec(&db, &format!("CREATE TABLE t (id INT, v INT){kind}")).await.expect("create");
+            exec(&db, "INSERT INTO t (id, v) VALUES (1, 10)").await.expect("insert");
+            let x = db.transactions.begin();
+            let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, x);
+            in_block(&db, x, "INSERT INTO t (id, v) VALUES (999, 0)").await.expect("insert");
+            db.abort_transaction(x);
+            owner.release();
+            assert_eq!(ids(&db, "t").await, 1, "{what}");
+            // (Outcomes are settled by thousands, below whoever runs.)
+            for _ in 0..9_000 {
+                db.transactions.commit(db.transactions.begin());
+            }
+            let root = db.transactions.begin();
+            block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
+            assert!(db.block_holds_rows("t"), "{what}: no copy, so nothing is shown");
+            let forgotten = forget(&db).await;
+            assert!(forgotten <= x, "{what}: forgotten below {forgotten}, past the {x} of the copy");
+
+            let db = end_block(db, root, if crash { End::Crash } else { End::Rollback }, dir.path()).await;
+            assert_eq!(ids(&db, "t").await, 1, "{what}: the rolled-back row came back");
+            let forgotten = forget(&db).await;
+            assert!(forgotten > x, "{what}: forgotten below {forgotten} only: something still holds {x}");
+            assert_eq!(ids(&db, "t").await, 1, "{what}: once forgotten");
+            shut(db, dir.path());
+            let db = Arc::new(open(dir.path()).await);
+            assert_eq!(ids(&db, "t").await, 1, "{what}: opened again");
+            shut(db, dir.path());
+        }
+    }
+}
