@@ -28,12 +28,29 @@ async fn a_trigger_that_fires_itself_is_refused() {
 }
 
 /// A cascade that does end runs to its end, the rows of every level kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_long_cascade_runs_to_its_end() {
+///
+/// On a stack of its own size: a level takes some 70 KB as released, where
+/// the 32 MB are a worker's, and some 880 KB in a build without optimization.
+#[test]
+fn a_long_cascade_runs_to_its_end() {
+    let stack = if cfg!(debug_assertions) { 256 << 20 } else { 32 << 20 };
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(stack)
+            .enable_all()
+            .build()
+            .unwrap();
+        // (Polled on this thread, whose stack it is.)
+        runtime.block_on(a_long_cascade());
+    };
+    std::thread::Builder::new().stack_size(stack).spawn(run).unwrap().join().unwrap();
+}
+
+async fn a_long_cascade() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    // A level takes several times the stack in a build without optimization.
-    let levels = if cfg!(debug_assertions) { 30 } else { 200 };
+    let levels = 200;
     for (table, timing) in [("down_b", "BEFORE"), ("down_a", "AFTER")] {
         ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
         ok(&db, &mut s, &format!("CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO {table} VALUES (NEW.id + 1, NEW.n - 1); END IF; RETURN NEW; END $$")).await;

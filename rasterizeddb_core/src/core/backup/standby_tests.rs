@@ -783,7 +783,6 @@ async fn x_table(db: &Arc<Database>, name: &str, from: u64, n: u64) {
 }
 
 async fn through_a_change(change: Change) {
-    super::FENCE_SNAPSHOT_DELAY_MS.store(3000, std::sync::atomic::Ordering::Relaxed);
     let mut pair = Pair::new(&format!("{change:?}").to_lowercase()).await;
     let live_shop = pair.base.path().join("live").join("shop");
     ok(&pair.shop, "CREATE TABLE x (id INT, note STRING)").await;
@@ -800,6 +799,11 @@ async fn through_a_change(change: Change) {
     let before = answers(&pair.shop, &before_tables).await;
     tick().await;
 
+    // The backup's snapshot after a fence waits for this until `t_at` is past.
+    // Held back by a delay alone, it was done before `t_at` when the disk was
+    // busy, and a restore to `t_at` rightly started from it.
+    let backup = pair.backup.clone();
+    let no_snapshot = backup.snapshot_lock.lock().await;
     let x_before = file_len(&live_shop, "x.db");
     let after_tables: Vec<&str> = match change {
         Change::RenameIdle => {
@@ -853,6 +857,9 @@ async fn through_a_change(change: Change) {
         let _ = standby.round_now("shop").await;
         let status = status_of(&standby, "shop");
         assert!(matches!(status.state.as_str(), "reseeding" | "following"), "{status:?}");
+    }
+    drop(no_snapshot);
+    if !change.replayable() {
         snapshot_of_current_generation(&pair).await;
         tick().await;
     }
