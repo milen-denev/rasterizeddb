@@ -637,13 +637,6 @@ async fn of_a_table(database: &Arc<Database>, state: &SessionState, text: &str) 
                 let name = if word(action, 1, "COLUMN") { 2 } else { 1 };
                 let column = action.get(name).map(|c| name_of(c)).unwrap_or_default();
                 let rest = action.get(name + 1..).unwrap_or_default();
-                if word(rest, 0, "RESTART")
-                    && let Some(sequence) = identity_sequence(schema, &column)
-                {
-                    rewritten = true;
-                    statements.push(vec![format!("ALTER SEQUENCE {} {}", quote_ident(&sequence), rest.join(" "))]);
-                    continue;
-                }
                 match identity_changed(database, state, &head, &table, schema, &column, rest).await {
                     Ok(None) => {}
                     Ok(Some(instead)) => {

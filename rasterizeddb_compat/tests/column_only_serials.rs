@@ -39,6 +39,8 @@ impl Site {
         pool.close().await;
         if self.clean {
             let _ = server.database().seal_for_shutdown(Duration::from_secs(10)).await;
+        } else {
+            server.catalog().leave_as_killed();
         }
     }
 

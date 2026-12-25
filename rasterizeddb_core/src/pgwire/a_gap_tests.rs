@@ -102,6 +102,10 @@ async fn a_position_and_a_merged_key_of_a_join_are_computed() {
         ("SELECT id + 1, count(*) FROM a FULL JOIN b USING (id) GROUP BY id ORDER BY 1", "2|1 / 3|1 / 4|1 / 5|1"),
         ("SELECT a.id FROM a FULL JOIN b USING (id) GROUP BY id",
             "!42803 column \"a.id\" must appear in the GROUP BY clause or be used in an aggregate function"),
+        ("SELECT A.X FROM a JOIN b ON a.id = b.id GROUP BY a.id",
+            "!42803 column \"a.x\" must appear in the GROUP BY clause or be used in an aggregate function"),
+        ("SELECT \"Q r\".X AS n FROM a AS \"Q r\" JOIN b ON \"Q r\".id = b.id GROUP BY b.id",
+            "!42803 column \"Q r.x\" must appear in the GROUP BY clause or be used in an aggregate function"),
     ])
     .await;
 }
