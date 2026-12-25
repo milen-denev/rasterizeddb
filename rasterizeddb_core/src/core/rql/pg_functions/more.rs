@@ -101,8 +101,8 @@ pub static MORE: &[More] = &[
     f("GET_BIT", (2, 2), i32_, get_bit),
     f("SET_BIT", (3, 3), as_first, set_bit),
     f("BIT_COUNT", (1, 1), i64_, bit_count),
-    f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0xEDB8_8320) as i64))),
-    f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0x82F6_3B78) as i64))),
+    f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&bytea_argument(&a[0]), 0xEDB8_8320) as i64))),
+    f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&bytea_argument(&a[0]), 0x82F6_3B78) as i64))),
     f("HASHTEXT", (1, 1), i32_, |a| Ok(i32_value(hash_bytes(text_of(&a[0]).as_bytes(), 0) as i32))),
     f("HASHTEXTEXTENDED", (2, 2), i64_, |a| {
         Ok(i64_value(hash_bytes(text_of(&a[0]).as_bytes(), int_of(&a[1], "the seed")? as u64) as i64))

@@ -2535,9 +2535,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             data(vec![u8::from(!matches!(text.as_str(), "infinity" | "-infinity"))], DbType::BOOL)
         }
         GetByte => {
-            let Value::Data { bytes, db_type: DbType::BYTEA } = &args[0] else {
+            let Value::Data { db_type: DbType::BYTEA | DbType::STRING, .. } = &args[0] else {
                 return Err("function get_byte needs a bytea".to_string());
             };
+            let bytes = bytea_argument(&args[0]);
             let n = int_of(&args[1], "the offset")?;
             match usize::try_from(n).ok().and_then(|i| bytes.get(i)) {
                 Some(b) => int_value(i64::from(*b)),
@@ -2763,12 +2764,17 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         // `timestamp.c`'s three: whole days out of the time, whole months
         // out of the days (thirty each), then the signs made to agree.
         JustifyHours | JustifyDays | JustifyInterval => {
-            let Value::Data { bytes, db_type: DbType::INTERVAL } = &args[0] else {
-                return Err(format!("function {}(unknown) does not exist", format!("{func:?}").to_lowercase()));
+            let iv = match &args[0] {
+                Value::Data { bytes, db_type: DbType::INTERVAL } => {
+                    crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?
+                }
+                // `justify_hours('30 hours')`.
+                Value::Data { db_type: DbType::STRING, .. } => crate::core::pg_types::parse_interval(&s(0))
+                    .ok_or_else(|| format!("invalid input syntax for type interval: \"{}\"", s(0)))?,
+                _ => return Err(format!("function {}(unknown) does not exist", format!("{func:?}").replace("fy", "fy_").to_lowercase())),
             };
-            let iv = crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?;
             if iv.infinity().is_some() {
-                return Ok(args[0].clone());
+                return Ok(data(crate::core::pg_types::encode_interval(iv), DbType::INTERVAL));
             }
             let (mut month, mut day, mut time) = (iv.months as i64, iv.days as i64, iv.micros);
             const DAY: i64 = 86_400_000_000;
@@ -2940,7 +2946,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             data(crate::core::pg_types::encode_interval(age(later, earlier)), DbType::INTERVAL)
         }
         Encode => {
+            // `encode('\xdead', 'hex')`: the constant is a bytea there.
             let bytes = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => bytea_argument(&args[0]),
                 Value::Data { bytes, .. } => bytes.clone(),
                 Value::Null => return Ok(Value::Null),
             };
@@ -4590,98 +4598,19 @@ fn to_char_scientific(value: &Value, fmt: &str) -> Result<String, String> {
     Ok(format!("{}{mantissa}{}", if negative { '-' } else { ' ' }, exponent(e)))
 }
 
-/// `to_char(number, template)` over the digit patterns `9` (a digit, a
-/// leading zero shown as a space) and `0` (a digit always), `.`, `,`, and
-/// `FM` (no padding, no trailing zeros a `9` holds). The value is rounded
-/// half away from zero to the template's places; one too wide for it is
-/// `#` in every digit place, as PostgreSQL shows it.
+/// `to_char(number, template)` ([`super::number_format`]).
 fn to_char_number(value: &Value, fmt: &str) -> Result<String, String> {
+    use super::number_format::{Number, to_char};
     if fmt.to_ascii_uppercase().contains("EEEE") {
         return to_char_scientific(value, fmt);
     }
-    let fill = fmt.to_ascii_uppercase().contains("FM");
-    let body: String = {
-        let mut b = fmt.to_string();
-        while let Some(at) = b.to_ascii_uppercase().find("FM") {
-            b.replace_range(at..at + 2, "");
-        }
-        b
+    let number = match value {
+        Value::Data { db_type: DbType::F32, .. } => Number::Float(float_of(value)?, 6),
+        Value::Data { db_type: DbType::F64, .. } => Number::Float(float_of(value)?, 15),
+        Value::Data { bytes, db_type: DbType::DECIMAL } => Number::Exact(crate::core::rql::expr::decimal_value_as_any(bytes)?.to_text()),
+        other => Number::Exact(numeric_of(other)?.to_text()),
     };
-    if body.chars().any(|c| !matches!(c, '9' | '0' | '.' | ',' | 'D' | 'G')) {
-        return Err(format!("to_char with the template '{fmt}' is not supported yet"));
-    }
-    let body = body.replace('D', ".").replace('G', ",");
-    let (int_part, frac_part) = match body.find('.') {
-        Some(at) => (&body[..at], Some(&body[at + 1..])),
-        None => (body.as_str(), None),
-    };
-    let places = frac_part.map_or(0, |f| f.chars().filter(|c| matches!(c, '9' | '0')).count()) as u32;
-    let n = numeric_of(value)?.round_to(places).ok_or("numeric out of range")?;
-    let negative = n.m < 0;
-    let units = n.m.unsigned_abs();
-    let whole = (units / 10u128.pow(places)).to_string();
-    let frac_digits = format!("{:0width$}", units % 10u128.pow(places), width = places as usize);
-    let int_slots = int_part.chars().filter(|c| matches!(c, '9' | '0')).count();
-    let whole_digits: Vec<char> = if whole == "0" { Vec::new() } else { whole.chars().collect() };
-    if whole_digits.len() > int_slots {
-        let hashes: String = body.chars().map(|c| if matches!(c, '9' | '0') { '#' } else { c }).collect();
-        return Ok(format!("{}{}", if fill { "" } else { " " }, hashes));
-    }
-    let mut int_out = String::new();
-    let mut started = false;
-    let mut slot = 0usize;
-    let first_zero = int_part.chars().filter(|c| matches!(c, '9' | '0')).position(|c| c == '0');
-    for c in int_part.chars() {
-        match c {
-            '9' | '0' => {
-                let digit_at = slot as isize - (int_slots - whole_digits.len()) as isize;
-                let forced = first_zero.is_some_and(|z| slot >= z);
-                if digit_at >= 0 {
-                    int_out.push(whole_digits[digit_at as usize]);
-                    started = true;
-                } else if forced || (c == '0') {
-                    int_out.push('0');
-                    started = true;
-                } else if slot + 1 == int_slots && places == 0 {
-                    // A value of zero with no fraction still shows one digit.
-                    int_out.push('0');
-                    started = true;
-                } else if !fill {
-                    int_out.push(' ');
-                }
-                slot += 1;
-            }
-            ',' => {
-                if started {
-                    int_out.push(',');
-                } else if !fill {
-                    int_out.push(' ');
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut frac_out = String::new();
-    if let Some(frac) = frac_part {
-        let pattern: Vec<char> = frac.chars().filter(|c| matches!(c, '9' | '0')).collect();
-        let digits: Vec<char> = frac_digits.chars().collect();
-        let mut keep = digits.len();
-        if fill {
-            while keep > 0 && pattern[keep - 1] == '9' && digits[keep - 1] == '0' {
-                keep -= 1;
-            }
-        }
-        frac_out = digits[..keep].iter().collect();
-    }
-    // The sign sits just before the first character shown.
-    let lead = int_out.len() - int_out.trim_start().len();
-    let sign = if negative { "-" } else if fill { "" } else { " " };
-    let mut out = format!("{}{}{}", &int_out[..lead], sign, &int_out[lead..]);
-    if frac_part.is_some() {
-        out.push('.');
-        out.push_str(&frac_out);
-    }
-    Ok(out)
+    to_char(&number, fmt)
 }
 
 struct Parsed {
