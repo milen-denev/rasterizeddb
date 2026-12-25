@@ -449,8 +449,39 @@ pub fn parse_alter_table_actions_tagged(sql: &str) -> Result<Vec<(AlterTable, bo
         actions.push((action, false));
         actions.extend(inline.into_iter().map(|c| (c, true)));
     }
+    let actions = in_passes(actions);
     reads_what_it_changed(&actions)?;
     Ok(actions)
+}
+
+/// `actions` in the order PostgreSQL does them in: what is dropped, the
+/// types, the added columns, their attributes, the constraints. `ADD CHECK (u
+/// > 0), ALTER u TYPE int USING f(u)` asks the check of the new values. (A
+/// column is not dropped before a type: a `USING` may read it.)
+fn in_passes(actions: Vec<(AlterTable, bool)>) -> Vec<(AlterTable, bool)> {
+    let pass = |action: &AlterAction| {
+        let starts = |detail: &str, word: &str| crate::core::sql_scan::starts_with_keyword(detail.trim_start(), word);
+        match action {
+            AlterAction::ConstraintClause { drop: true, .. } | AlterAction::SetDefault { expression: None, .. } => 0,
+            AlterAction::AlterColumn { detail, .. } if starts(detail, "DROP") => 0,
+            AlterAction::AlterColumn { detail, .. } if starts(detail, "TYPE") => 1,
+            AlterAction::DropColumn { .. } => 1,
+            AlterAction::AddColumn { .. } => 2,
+            AlterAction::AlterColumn { .. } | AlterAction::SetDefault { .. } => 3,
+            AlterAction::ConstraintClause { drop: false, .. } => 4,
+            _ => 5,
+        }
+    };
+    // A column's own constraints stay behind it.
+    let mut with_theirs: Vec<Vec<(AlterTable, bool)>> = Vec::with_capacity(actions.len());
+    for one in actions {
+        match with_theirs.last_mut() {
+            Some(before) if one.1 => before.push(one),
+            _ => with_theirs.push(vec![one]),
+        }
+    }
+    with_theirs.sort_by_key(|one| pass(&one[0].0.action));
+    with_theirs.into_iter().flatten().collect()
 }
 
 /// Refuses a `USING` that reads a column the same statement gave other values

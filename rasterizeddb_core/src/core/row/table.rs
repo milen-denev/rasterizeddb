@@ -4791,7 +4791,7 @@ impl<S: StorageIO> Table<S> {
             columns.push(if crate::core::rql::expression_key::is_column(&field.name) {
                 crate::core::rql::expression_key::shown(&field.name, &self.schema.generated)
             } else {
-                crate::core::rql::collation::ident(&field.name)
+                crate::core::rql::catalog_views::pg_ident(&field.name)
             });
             values.push(match field.literal_type() {
                 _ if null => "null".to_string(),

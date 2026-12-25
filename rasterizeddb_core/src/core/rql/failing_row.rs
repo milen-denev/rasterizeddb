@@ -179,7 +179,7 @@ pub(crate) fn duplicated(
             let shown = if expression_key::is_column(&field.name) {
                 expression_key::shown(&field.name, generated)
             } else {
-                collation::ident(&field.name)
+                super::catalog_views::pg_ident(&field.name)
             };
             Some((shown, if null(of) { "null".to_string() } else { text_of(field, &cell(field)?)? }))
         })

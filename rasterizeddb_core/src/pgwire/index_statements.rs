@@ -50,6 +50,9 @@ pub(super) async fn as_meant(database: &Arc<Database>, state: &SessionState, stm
         );
         return Err(("42809", message));
     }
+    if let Some(message) = missing_column(database, &table, text, &toks, &spans, on) {
+        return Err(("42703", message));
+    }
     if !unnamed {
         let Some((name, first, next)) = lock_set::relation_span_at(&toks, at) else { return Ok(None) };
         // An index of a temporary table is its session's, as the table is:
@@ -93,6 +96,58 @@ pub(super) async fn as_meant(database: &Arc<Database>, state: &SessionState, stm
     };
     let Some(before) = spans.get(on).map(|s| s.start) else { return Ok(None) };
     Ok(Some(format!("{}{} {}", &text[..before], quote_ident(&name), &text[before..])))
+}
+
+/// PostgreSQL's refusal of the `CREATE INDEX` `text` for a column its keys or
+/// its predicate name that `table` has not: an index over an expression that
+/// is only recorded was made over anything.
+fn missing_column(
+    database: &Database,
+    table: &str,
+    text: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    on: usize,
+) -> Option<String> {
+    use crate::core::rql::{executor::unknown_column, expr, generated};
+    use crate::core::sql_scan::{matching_close, shown_spaces, split_top_level};
+    let view = database.schema_view(table)?;
+    let fields: Vec<crate::core::row::schema::SchemaField> = view.schema().fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+    let list = (on..toks.len()).find(|&i| toks[i] == Tok::Punct('('))?;
+    let open = spans.get(list)?.start;
+    let close = matching_close(text, open)?;
+    for item in split_top_level(&text[open + 1..close], b',') {
+        let item = item.trim();
+        let (words, _) = lock_set::tokens_spanned(item);
+        let Some(first) = words.first() else { continue };
+        // An expression to the end of its parentheses: what follows is how
+        // it is ordered.
+        if (*first == Tok::Punct('(') || words.get(1) == Some(&Tok::Punct('(')))
+            && let Some(end) = item.find('(').and_then(|at| matching_close(item, at))
+        {
+            let expression = &item[..=end];
+            if generated::parse_expression(expression, &fields).is_err()
+                && let Some(missing) = unknown_column(expression, &fields)
+            {
+                return Some(missing);
+            }
+        } else if let Tok::Word { text: word, quoted } = first
+            && matches!(words.get(1), None | Some(Tok::Word { .. }))
+        {
+            let name = lock_set::column_key(word, *quoted);
+            let same = |f: &str| f.eq_ignore_ascii_case(&name) || shown_spaces(f).eq_ignore_ascii_case(&name);
+            if !fields.iter().any(|f| same(&f.name)) {
+                return Some(format!("column \"{}\" does not exist", shown_spaces(&name)));
+            }
+        }
+    }
+    let after = lock_set::past_parens(toks, list);
+    let at = lock_set::find_at_depth(toks, after..toks.len(), |i| lock_set::is_kw(&toks[i], "WHERE"))?;
+    let predicate = text[spans.get(at)?.end..].trim().trim_end_matches(';');
+    match expr::parse_cond(predicate, &fields) {
+        Ok(_) => None,
+        Err(_) => unknown_column(predicate, &fields),
+    }
 }
 
 /// The keys an unnamed index is named after; `None` for one that is only

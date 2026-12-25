@@ -375,3 +375,56 @@ async fn psql_reads_a_tables_triggers() {
     ])
     .await;
 }
+
+/// The actions of one `ALTER TABLE` are done in PostgreSQL's order, and a
+/// partial unique index is asked only of the rows it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_is_changed_under_what_reads_the_column() {
+    let rows = "A select u from pb order by id";
+    in_order(&[""], &[
+        ("A create table pa (id int primary key, u int, s text)", ""),
+        ("A insert into pa values (1, 5, 'a'), (2, 5, 'b'), (3, 7, 'c')", ""),
+        ("A create unique index pu on pa (u) where s = 'a'", ""),
+        ("A alter table pa alter u type bigint", ""),
+        ("A alter table pa alter u type text using u::text", ""),
+        ("A alter table pa alter u type int using u::int", ""),
+        ("A insert into pa values (4, 5, 'a')", "!23505 duplicate key value violates unique constraint \"pu\""),
+        ("A insert into pa values (4, 5, 'z')", ""),
+        ("A insert into pa values (5, 8, 'a')", ""),
+        ("A alter table pa alter u type int using 1", "!23505"),
+        ("A select u from pa where id = 5", "8"),
+        ("A create table pb (id int primary key, u int, s text)", ""),
+        ("A insert into pb values (1, 5, 'a'), (2, 6, 'b'), (3, 7, 'c')", ""),
+        ("A create function h(int) returns int language sql immutable as 'select $1 * 2'", ""),
+        ("A alter table pb add constraint c2 check (h(u) < 50), alter u type int using h(u)", ""),
+        (rows, "10 / 12 / 14"),
+        ("A alter table pb drop constraint c2, add constraint c5 check (u > 15), alter u type int using u + 100", ""),
+        (rows, "110 / 112 / 114"),
+        ("A alter table pb add constraint c6 check (u > 115), alter u type int using u - 1", "!23514"),
+        (rows, "110 / 112 / 114"),
+        ("A alter table pb add constraint c7 check (s > 5), alter s type int using ascii(s)", ""),
+        ("A select s from pb order by id", "97 / 98 / 99"),
+        ("A insert into pb values (4, 116, 5)", "!23514"),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_table_keeps_names_its_columns() {
+    let missing = "!42703 column \"nosuch\" does not exist";
+    in_order(&[""], &[
+        ("A create table n1 (a int, check (nosuch > 0))", missing),
+        ("A create table n1 (a int, b int generated always as (nosuch + 1) stored)", missing),
+        ("A create table n1 (date date, text text, value int, check (value > 0), check (text <> ''), check (date > '2000-01-01'))", ""),
+        ("A insert into n1 values ('2001-01-01', 'x', 1)", ""),
+        ("A insert into n1 values ('2001-01-01', '', 1)", "!23514"),
+        ("A insert into n1 values ('1999-01-01', 'x', 1)", "!23514"),
+        ("A alter table n1 add check (nosuch > 0)", missing),
+        ("A alter table n1 add column c int generated always as (nosuch + 1) stored", missing),
+        ("A create index on n1 (nosuch)", missing),
+        ("A create index on n1 ((nosuch + 1))", missing),
+        ("A create index on n1 (value) where nosuch > 0", missing),
+        ("A create index on n1 (value) where text = 'x'", ""),
+    ])
+    .await;
+}
