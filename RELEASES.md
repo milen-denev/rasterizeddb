@@ -208,6 +208,9 @@ This release keeps the databases of different customers on one server further ap
 
 ### Triggers
 
+- **`ALTER TABLE … DISABLE TRIGGER` and `ENABLE TRIGGER` take effect**, for one trigger, `ALL` or `USER`. They were accepted and did nothing: a script that switches triggers off, as `pg_dump --disable-triggers` writes, now loads without firing them. `ALTER TABLE … INHERIT` is refused (`0A000`); it did nothing either.
+- In a trigger `FOR EACH STATEMENT`, `OLD` and `NEW` are `NULL`, as in PostgreSQL. They were an error.
+- What an `INSTEAD OF` trigger raises reaches the client also when the write has a `RETURNING`.
 - **Foreign key actions fire the triggers of the table they write**: `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` or `SET DEFAULT`, over the native protocol too, and after an `ON CONFLICT … DO UPDATE` that moves a referenced key. They fired none.
 - **`INSERT … ON CONFLICT` works on a table with triggers.** `DO UPDATE` fires the `UPDATE` triggers for each row it changes, and the statement-level ones of `INSERT` and `UPDATE` once. It was refused (0A000) with `INSERT` triggers, and fired nothing with `UPDATE` triggers only. `AFTER … FOR EACH ROW` triggers run right after their row; PostgreSQL runs them after the last row.
 - **Statement-level triggers mind `WHEN (…)` and `UPDATE OF`.** They fired for every write.

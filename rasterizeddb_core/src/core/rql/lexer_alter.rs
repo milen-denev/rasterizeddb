@@ -983,7 +983,8 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 (None, _) => return Err("VALIDATE CONSTRAINT names no constraint".to_string()),
             }
         }
-        "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "INHERIT" | "NO" => AlterAction::NoOp {
+        "INHERIT" => return Err("0A000: ALTER TABLE ... INHERIT is not supported: RasterizedDB has no table inheritance".to_string()),
+        "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "NO" => AlterAction::NoOp {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
         "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {

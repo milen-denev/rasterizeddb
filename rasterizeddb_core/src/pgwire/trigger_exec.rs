@@ -643,6 +643,20 @@ struct Context<'a> {
     returned: Option<&'a returned_rows::ReturnedRows<'a>>,
 }
 
+impl Context<'_> {
+    /// Whether `word` is `NEW` or `OLD` of a trigger: rows, and NULL to a
+    /// statement's trigger, as in PostgreSQL. There not where `REFERENCING`
+    /// calls the rows so (`NEW TABLE AS new`), nor in a `DO`, which is for no
+    /// table.
+    fn names_a_row(&self, word: &str) -> bool {
+        if self.function || (word != "new" && word != "old") {
+            return false;
+        }
+        let referenced = || [&self.trigger.old_table, &self.trigger.new_table].into_iter().flatten().any(|t| t.eq_ignore_ascii_case(word));
+        self.row_level || (!self.trigger.table.is_empty() && !referenced())
+    }
+}
+
 pub(super) fn field<'a>(fields: &'a [crate::core::row::schema::SchemaField], name: &str) -> Option<&'a crate::core::row::schema::SchemaField> {
     fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
 }
@@ -744,7 +758,7 @@ fn substitute(
                     continue;
                 }
             }
-            if !after_dot && !ctx.function && (word == "new" || word == "old") && bytes.get(j) == Some(&b'.') {
+            if !after_dot && ctx.names_a_row(&word) && bytes.get(j) == Some(&b'.') {
                 // `NEW.col` or `NEW."Col"`.
                 let mut k = j + 1;
                 let column = if bytes.get(k) == Some(&b'"') {
@@ -885,7 +899,7 @@ fn held_record(
     old: Option<&Values>,
     vars: &[(String, String, Option<String>)],
 ) -> Option<Held> {
-    if !ctx.function && ctx.row_level && (word == "new" || word == "old") {
+    if ctx.names_a_row(word) {
         let Some(row) = (if word == "new" { new } else { old }) else { return Some(None) };
         let columns = row.iter().map(|(name, value)| {
             let f = field(ctx.fields, name);
@@ -2247,6 +2261,7 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         args: Vec::new(),
         old_table: None,
         new_table: None,
+        disabled: false,
     };
     let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
     let mut vars = plpgsql_statements::first_variables();
@@ -2321,6 +2336,7 @@ pub(super) async fn run_function(
         args: Vec::new(),
         old_table: None,
         new_table: None,
+        disabled: false,
     };
     let returned = rows
         .filter(|rows| rows.shape != crate::core::rql::functions::RowsShape::Value)
@@ -2961,7 +2977,7 @@ async fn triggers_for(
 ) -> Result<Vec<(TriggerDef, PlBlock)>, Failure> {
     let mut out = Vec::new();
     for trigger in triggers::load(database, Some(table), tx).await.map_err(failure)? {
-        if !trigger.events.iter().any(|e| events.contains(e)) {
+        if trigger.disabled || !trigger.events.iter().any(|e| events.contains(e)) {
             continue;
         }
         let routine = crate::core::rql::functions::load(database, Some(&trigger.function), tx)

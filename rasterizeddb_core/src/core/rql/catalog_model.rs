@@ -4546,7 +4546,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(&trigger.name),
                     V::I(routine_oid(&trigger.function, &[])),
                     V::I(objects::trigger_type(trigger)),
-                    t("O"),
+                    t(if trigger.disabled { "D" } else { "O" }),
                     V::B(false),
                     V::I(0),
                     V::I(0),
@@ -4813,6 +4813,7 @@ mod tests {
                 args: vec!["it's".to_string()],
                 old_table: None,
                 new_table: None,
+                disabled: false,
             }],
             policies: vec![crate::core::rql::policies::Policy {
                 table: "orders".to_string(),

@@ -107,6 +107,8 @@ mod prepared_tests;
 mod sequence_block_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod temp_name_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod trigger_switch_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]

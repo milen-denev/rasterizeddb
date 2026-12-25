@@ -1595,7 +1595,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("tgrelid", s(rel.oid)),
                         ("tgname", s(&t.name)),
                         ("tgdef", s(catalog_model::trigger_definition(t, false, true))),
-                        ("tgenabled", s("O")),
+                        ("tgenabled", s(if t.disabled { "D" } else { "O" })),
                         ("tableoid", s(PG_TRIGGER)),
                         ("oid", s(catalog_model::trigger_oid(&t.table, &t.name))),
                         ("tgispartition", flag(false)),

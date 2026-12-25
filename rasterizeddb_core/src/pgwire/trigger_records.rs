@@ -516,7 +516,7 @@ fn row_named(word: &str, ctx: &Context<'_>, new: Option<&Values>, old: Option<&V
         let fields = fields_of(vars, &word);
         return Some((!fields.is_empty() && !is_null_row(vars, &word)).then_some(fields));
     }
-    if ctx.function || !ctx.row_level || (word != "new" && word != "old") {
+    if !ctx.names_a_row(&word) {
         return None;
     }
     let row = if word == "new" { new } else { old };

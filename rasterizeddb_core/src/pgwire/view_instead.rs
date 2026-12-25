@@ -455,6 +455,9 @@ where
     if own_block && let Err(e) = super::super::view_statements::open_own_block(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    // What the triggers raise is said with the answer: a `RETURNING` is a
+    // statement for each row.
+    let notices = crate::core::notice::hold();
     let mut out = HeldWire::new(database);
     let fired = trigger_whole::StatementTriggers::of_statement();
     // Its rights are asked: of what is read below, before it is.
@@ -468,6 +471,7 @@ where
             Err(e) => ran = Err(e),
         }
     }
+    drop(notices);
     answer_held(database, state, stream, own_block, out, ran?).await
 }
 
