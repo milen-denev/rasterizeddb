@@ -1458,7 +1458,7 @@ impl Run<'_> {
         let together = self.rows_together().await;
         let inserts = together && !self.inserts_call_a_routine().await;
         // (A check's function sees the rows updated before its own too.)
-        let named_by = if inserts { self.one_key(state) } else { None };
+        let named_by = if inserts { self.short_key(state) } else { None };
         let mut at = 0;
         while let Some(next) = chosen.get(at) {
             let run = if together { chosen[at..].iter().take(ROWS_AT_ONCE).take_while(|c| std::ptr::eq(c.clause, next.clause)).count() } else { 1 };
@@ -1470,9 +1470,9 @@ impl Run<'_> {
                 continue;
             }
             if run > 1
-                && let Some(key) = named_by
+                && let Some(key) = &named_by
             {
-                let text = match self.keyed_text(&self.fields[key], &chosen[at..at + run]) {
+                let text = match self.keyed_text(key, &chosen[at..at + run]) {
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -1505,37 +1505,58 @@ impl Run<'_> {
             && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
     }
 
-    /// The place of the column whose value names a row, a whole number or a `uuid`: rows
+    /// The columns whose values name a row, each a whole number, a `uuid` or a
+    /// text (no `character(n)`, which is compared without its blanks): rows
     /// named by a list of them are found by the key.
-    fn one_key(&self, state: &SessionState) -> Option<usize> {
+    fn short_key(&self, state: &SessionState) -> Option<Vec<SchemaField>> {
         use crate::core::db_type::DbType;
+        use crate::core::rql::type_modifier::TextTypmod;
         if policy_paths::held_role(state) || crate::core::rql::declared_partitions::may_be_a_parent(self.database, &self.merge.target) {
             return None;
         }
         let columns = crate::core::rql::triggers::key_columns(self.schema)?;
-        let [column] = columns.as_slice() else { return None };
-        self.fields.iter().position(|f| {
-            f.name.eq_ignore_ascii_case(column) && matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID)
-        })
+        let short = |f: &SchemaField| match f.db_type {
+            DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID => true,
+            DbType::STRING => !f.json_text && !matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))),
+            _ => false,
+        };
+        let named = |column: &String| self.fields.iter().find(|f| f.name.eq_ignore_ascii_case(column) && short(f)).cloned();
+        columns.iter().map(named).collect::<Option<Vec<_>>>().filter(|key| !key.is_empty())
     }
 
     /// One statement for `rows`, which one clause updates or deletes and `key`
     /// names: one for each took 0.7 ms a row. `None` where they are not
     /// certain to be written as one by one.
-    fn keyed_text(&self, key: &SchemaField, rows: &[Chosen<'_>]) -> Result<Option<String>, Failure> {
+    fn keyed_text(&self, key: &[SchemaField], rows: &[Chosen<'_>]) -> Result<Option<String>, Failure> {
+        use crate::core::db_type::DbType;
         let mut keys: Vec<String> = Vec::with_capacity(rows.len());
+        let mut bytes = 0;
         for chosen in rows {
-            let value = chosen.target.as_ref().and_then(|row| row.iter().find(|(name, _)| *name == key.name));
-            let Some((_, value @ Some(text))) = value else { return Ok(None) };
-            // (A whole number is written bare, which is read faster.)
-            keys.push(match text.parse::<i64>() {
-                Ok(number) if key.db_type != crate::core::db_type::DbType::UUID => number.to_string(),
-                _ => literal(value, cast_of(key)),
-            });
+            let mut values: Vec<String> = Vec::with_capacity(key.len());
+            for column in key {
+                let value = chosen.target.as_ref().and_then(|row| row.iter().find(|(name, _)| *name == column.name));
+                let Some((_, value @ Some(text))) = value else { return Ok(None) };
+                // (A whole number is written bare, which is read faster.)
+                values.push(match text.parse::<i64>() {
+                    Ok(number) if !matches!(column.db_type, DbType::UUID | DbType::STRING) => number.to_string(),
+                    _ => literal(value, cast_of(column)),
+                });
+            }
+            keys.push(values.join(", "));
+            bytes += keys.last().map_or(0, String::len);
+            if bytes > BYTES_AT_ONCE {
+                return Ok(None);
+            }
         }
+        // `k IN (1, 2)`, `(a, b) IN ((1, 'x'), (2, 'y'))`.
+        let columns = key.iter().map(|k| quote_ident(&k.name)).collect::<Vec<_>>().join(", ");
+        let named = |keys: &[String]| match key.len() {
+            1 => format!("{columns} IN ({})", keys.join(", ")),
+            _ => format!("({columns}) IN (({}))", keys.join("), (")),
+        };
         let set = match rows.first().map(|c| &c.clause.action) {
             Some(Action::Delete) => {
-                return Ok(Some(format!("DELETE FROM {} WHERE {} IN ({}) RETURNING 1", self.target, quote_ident(&key.name), keys.join(", "))));
+                return Ok(Some(format!("DELETE FROM {} WHERE {} RETURNING 1", self.target, named(&keys))));
             }
             Some(Action::Update(set)) => set,
             _ => return Ok(None),
@@ -1546,13 +1567,12 @@ impl Run<'_> {
             self.fields.iter().any(|f| f.is_unique && f.name.eq_ignore_ascii_case(column))
                 || self.schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
         };
-        let one_key = self.schema.generated.is_empty() && !set.iter().any(|(column, _)| unique(column) || *column == key.name);
+        let one_key = self.schema.generated.is_empty() && !set.iter().any(|(column, _)| unique(column) || key.iter().any(|k| k.name == *column));
         let typed = self.source.types.iter().all(|oid| cast_of_oid(*oid).is_some()) && self.fields.iter().all(|f| cast_of(f).is_some());
         if !one_key || !typed {
             return Ok(None);
         }
         let mut values: Vec<Vec<(String, String)>> = Vec::with_capacity(rows.len());
-        let mut bytes = 0;
         for chosen in rows {
             let items = if chosen.set.is_empty() { self.set_list(chosen)? } else { chosen.set.clone() };
             // What one call gives is one row's.
@@ -1567,7 +1587,7 @@ impl Run<'_> {
         }
         let Some(first) = values.first().cloned() else { return Ok(None) };
         let mut assigned: Vec<String> = Vec::with_capacity(first.len());
-        let mut names = vec!["k".to_string()];
+        let mut names: Vec<String> = (0..key.len()).map(|at| format!("k{at}")).collect();
         let mut tuples = keys;
         for (at, (column, expression)) in first.iter().enumerate() {
             let column = quote_ident(column);
@@ -1582,16 +1602,19 @@ impl Run<'_> {
                 tuple.push_str(&row[at].1);
             }
         }
-        let (target, key) = (&self.target, quote_ident(&key.name));
+        let target = &self.target;
         // (With no value of its own a row needs no list of them.)
-        if names.len() == 1 {
-            return Ok(Some(format!("UPDATE {target} SET {} WHERE {key} IN ({}) RETURNING 1", assigned.join(", "), tuples.join(", "))));
+        if names.len() == key.len() {
+            return Ok(Some(format!("UPDATE {target} SET {} WHERE {} RETURNING 1", assigned.join(", "), named(&tuples))));
         }
+        let met: Vec<String> =
+            key.iter().enumerate().map(|(at, k)| format!("merged_row.{} = merged_set.k{at}", quote_ident(&k.name))).collect();
         Ok(Some(format!(
-            "UPDATE {target} AS merged_row SET {} FROM (VALUES ({})) AS merged_set({}) WHERE merged_row.{key} = merged_set.k RETURNING 1",
+            "UPDATE {target} AS merged_row SET {} FROM (VALUES ({})) AS merged_set({}) WHERE {} RETURNING 1",
             assigned.join(", "),
             tuples.join("), ("),
-            names.join(", ")
+            names.join(", "),
+            met.join(" AND ")
         )))
     }
 
