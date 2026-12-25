@@ -38,6 +38,19 @@ pub(crate) struct TempTable {
     pub(super) on_commit: OnCommit,
     /// A view, which no table has the real name of (`temp_views`).
     pub(super) view: bool,
+    /// Those of its name the open block dropped before it was made, oldest
+    /// first: a rollback brings one of them back under the same real name.
+    pub(super) before: Vec<Before>,
+}
+
+/// A temporary table whose name another was made under in the same block.
+#[derive(Debug, Clone)]
+pub(super) struct Before {
+    /// Which it is of those under its real name (`Database::incarnation_of`).
+    incarnation: u128,
+    on_commit: OnCommit,
+    /// The block that made the next one.
+    block: TxId,
 }
 
 fn ident(word: &str) -> String {
@@ -368,13 +381,21 @@ where
             return Ok(true);
         }
     }
+    let before = match state.transaction.as_ref().map(|t| t.id) {
+        Some(block) => state.temp_dropped.iter().chain(&state.temp_tables).find(|t| t.real == real && dropped.contains(&t.real)).map(|was| {
+            let one = Before { incarnation: database.incarnation_of(&real), on_commit: was.on_commit, block };
+            was.before.iter().cloned().chain([one]).collect()
+        }),
+        None => None,
+    };
     let ran = crate::core::rql::cte::allowing_temporaries(super::view_statements::run_ddl_as_caller(database, state, &sql)).await?;
     match ran {
         Ok(tag) => {
             state.temp_tables.retain(|t| t.real != real);
+            state.temp_dropped.retain(|t| t.real != real);
             // (What was said of one of the name before is not of this one.)
             database.views.temporary.forget_table(database, &real, state.current_tx());
-            state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit, view: false });
+            state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit, view: false, before: before.unwrap_or_default() });
             let tag = if tag.starts_with("SELECT") { tag } else { "CREATE TABLE".to_string() };
             send_command_complete(stream, &tag).await?;
         }
@@ -451,7 +472,7 @@ pub(super) fn follow_rename(database: &Database, state: &mut SessionState, ddl: 
     if !database.has_table(to) || state.temp_tables.iter().any(|t| t.real == *to) {
         return;
     }
-    let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit, view: was.view };
+    let renamed = TempTable { name: new.to_string(), real: to.clone(), on_commit: was.on_commit, view: was.view, before: was.before.clone() };
     database.views.temporary.rename_table(database, name, to, state.current_tx());
     state.temp_tables.push(renamed);
 }
@@ -860,7 +881,7 @@ pub(super) fn with_counters(database: &Database, temps: &[TempTable], stmt: &str
     for table in temps.iter().filter(|t| !t.view && t.on_commit != OnCommit::Transition) {
         for (real, _) in sequence_catalog::temporary_counters(database, &table.real) {
             let Some(name) = temp_views::shown_name(&real).map(str::to_string) else { continue };
-            counters.push(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false });
+            counters.push(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false, before: Vec::new() });
         }
     }
     let mut text = stmt.to_string();
@@ -1067,12 +1088,33 @@ pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState)
     }
 }
 
+/// `table` as the one of its name that is there since a rollback, if one is:
+/// taken for the later one, it was dropped as `ON COMMIT DROP` said of that.
+fn back_again(database: &Database, table: &mut TempTable, open: bool) {
+    let there = database.incarnation_of(&table.real);
+    let at = table.before.iter().position(|b| b.incarnation == there).or_else(|| {
+        // (An `ALTER TABLE` of the block gave it another.)
+        let undone = |b: &Before| database.transactions.outcome(b.block) == crate::core::mvcc::transaction::TxOutcome::Aborted;
+        (!open && table.before.first().is_some_and(undone)).then_some(0)
+    });
+    if let Some(at) = at {
+        table.on_commit = table.before[at].on_commit;
+        table.before.truncate(at);
+    } else if !open {
+        table.before.clear();
+    }
+}
+
 /// Sets aside the temporary tables the open block has dropped, for the
 /// permanent ones of their names to be found; one is back when the block has
 /// taken its drop back.
 pub(super) fn settle(database: &Database, state: &mut SessionState) {
     if state.temp_tables.is_empty() && state.temp_dropped.is_empty() {
         return;
+    }
+    let open = state.transaction.is_some();
+    for table in state.temp_tables.iter_mut().chain(&mut state.temp_dropped).filter(|t| !t.before.is_empty()) {
+        back_again(database, table, open);
     }
     let pending = state.transaction.as_ref().map_or_else(Vec::new, |t| database.block_drops_pending(t.id));
     if pending.is_empty() && state.temp_dropped.is_empty() {
@@ -1112,7 +1154,7 @@ mod tests {
 
     #[test]
     fn the_rows_of_a_trigger_are_read_and_not_written() {
-        let temps = vec![TempTable { name: "n".into(), real: "__cte_n".into(), on_commit: OnCommit::Transition, view: false }];
+        let temps = vec![TempTable { name: "n".into(), real: "__cte_n".into(), on_commit: OnCommit::Transition, view: false, before: Vec::new() }];
         assert_eq!(rewrite(&temps, "INSERT INTO log SELECT id FROM n").as_deref(), Some("INSERT INTO log SELECT id FROM \"__cte_n\" AS n"));
         for ddl in ["DROP TABLE n", "TRUNCATE n", "ALTER TABLE n ADD COLUMN a int", "CREATE INDEX i ON n (id)"] {
             assert_eq!(rewrite(&temps, ddl), None, "{ddl}");
@@ -1156,7 +1198,7 @@ mod tests {
 
     #[test]
     fn references_are_written_as_the_real_name() {
-        let temps = vec![TempTable { name: "t".into(), real: "__cte_tmp_1_t".into(), on_commit: OnCommit::PreserveRows, view: false }];
+        let temps = vec![TempTable { name: "t".into(), real: "__cte_tmp_1_t".into(), on_commit: OnCommit::PreserveRows, view: false, before: Vec::new() }];
         assert_eq!(
             rewrite(&temps, "SELECT t.a FROM t JOIN u ON u.a = t.a").as_deref(),
             Some("SELECT t.a FROM \"__cte_tmp_1_t\" AS t JOIN u ON u.a = t.a")
@@ -1234,7 +1276,7 @@ mod tests {
             assert_eq!(rewrite(&temps, sql), expected, "{sql}");
         }
         // Statements about a view, which a table's name is not taken for.
-        let view = |name: &str| TempTable { name: name.into(), real: format!("__cte_tmp_1_{name}"), on_commit: OnCommit::PreserveRows, view: true };
+        let view = |name: &str| TempTable { name: name.into(), real: format!("__cte_tmp_1_{name}"), on_commit: OnCommit::PreserveRows, view: true, before: Vec::new() };
         let both = vec![temps[0].clone(), view("v"), view("w")];
         let (v, w) = ("\"__cte_tmp_1_v\"", "\"__cte_tmp_1_w\"");
         for (sql, expected) in [

@@ -335,6 +335,8 @@ mod k1_function_tests;
 #[cfg(test)]
 mod m1_feature_tests;
 #[cfg(test)]
+mod n1_function_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;

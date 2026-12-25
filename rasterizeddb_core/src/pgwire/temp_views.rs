@@ -51,7 +51,7 @@ pub(super) fn sync(database: &Database, state: &mut SessionState) {
         if hidden.contains(&name.to_ascii_lowercase()) {
             return None;
         }
-        Some(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: true })
+        Some(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: true, before: Vec::new() })
     }));
     state.temp_views_seen = Some(now);
     // What a statement was described with, when a name in it was another's.
@@ -120,7 +120,7 @@ pub(crate) fn in_a_body(database: &Database, body: &str) -> Option<String> {
     let own = crate::core::rql::own_temporaries::all()?;
     let views = own.iter().filter(|(_, real)| held.holds(real));
     let views: Vec<TempTable> = views
-        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: true })
+        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: true, before: Vec::new() })
         .collect();
     named(&views, body)
 }
@@ -133,7 +133,7 @@ pub(crate) fn in_a_default(database: &Database, text: &str) -> Option<(String, b
     let held = &database.views.temporary;
     let temps: Vec<TempTable> = own
         .iter()
-        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: held.holds(real) })
+        .map(|(name, real)| TempTable { name: name.clone(), real: real.clone(), on_commit: OnCommit::PreserveRows, view: held.holds(real), before: Vec::new() })
         .collect();
     let named = temp_tables::rewrite(&temps, text)?;
     let views = temps.iter().any(|t| t.view && named.contains(&t.real));
@@ -547,7 +547,7 @@ mod tests {
     use super::*;
 
     fn temps() -> Vec<TempTable> {
-        let one = |name: &str, view: bool| TempTable { name: name.into(), real: format!("__cte_tmp_1_{name}"), on_commit: OnCommit::PreserveRows, view };
+        let one = |name: &str, view: bool| TempTable { name: name.into(), real: format!("__cte_tmp_1_{name}"), on_commit: OnCommit::PreserveRows, view, before: Vec::new() };
         vec![one("t", false), one("v", true)]
     }
 

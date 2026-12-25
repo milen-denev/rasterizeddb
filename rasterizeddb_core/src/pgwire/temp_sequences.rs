@@ -31,7 +31,7 @@ fn of(database: &Database, temps: &[TempTable]) -> Vec<Own> {
             // (A default may read a permanent one.)
             let Some(name) = sequence_catalog::name_of_temporary(&real).map(str::to_string) else { continue };
             out.push(Own {
-                named: TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false },
+                named: TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false, before: Vec::new() },
                 table: table.name.clone(),
                 column: default.column.clone(),
             });
@@ -44,7 +44,7 @@ fn of(database: &Database, temps: &[TempTable]) -> Vec<Own> {
 pub(super) fn made(database: &Database, session: u64) -> Vec<TempTable> {
     let named = |def: sequence_catalog::SequenceDef| {
         let name = temp_views::shown_name(&def.name)?.to_string();
-        Some(TempTable { name, real: def.name, on_commit: OnCommit::PreserveRows, view: false })
+        Some(TempTable { name, real: def.name, on_commit: OnCommit::PreserveRows, view: false, before: Vec::new() })
     };
     sequence_catalog::temporaries(database, &temp_views::real_name(session, "")).into_iter().filter_map(named).collect()
 }
