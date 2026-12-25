@@ -2642,8 +2642,13 @@ async fn mysql_a_set_list_reads_what_it_assigned() {
     c.execute("INSERT INTO lwb VALUES (1, 0, 0, 3, '')").await.unwrap();
     for (list, on) in [
         ("a = 1, label = IF(a, 'on', 'off')", true),
+        ("a = NOT (n > 5), label = IF(a, 'on', 'off')", true),
+        ("a = !(n < 5), label = IF(a, 'on', 'off')", false),
+        ("a = (n > 1) AND (n < 3), label = IF(a, 'on', 'off')", false),
+        ("a = 0, b = NOT a, label = IF(b, 'on', 'off')", true),
         ("a = 1, label = IF(a AND n BETWEEN 1 AND 5, 'on', 'off')", true),
         ("a = 1, label = IF(n BETWEEN 4 AND 5 AND a, 'on', 'off')", false),
+        ("a = 1, b = a AND n BETWEEN 1 AND 5, label = IF(b, 'on', 'off')", true),
     ] {
         c.execute(sqlx::AssertSqlSafe(format!("UPDATE lwb SET {list} WHERE id = 1"))).await.unwrap();
         let label: String = sqlx::query_scalar("SELECT label FROM lwb WHERE id = 1").fetch_one(&mut c).await.unwrap();

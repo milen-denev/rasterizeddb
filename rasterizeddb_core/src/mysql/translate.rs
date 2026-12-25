@@ -2749,6 +2749,8 @@ struct Assigned {
     /// Whether the column is a boolean here: the value given is a number as
     /// a rule, which is no condition by itself.
     truth: bool,
+    /// Whether the value given is a condition already ([`compares`]).
+    condition: bool,
 }
 
 /// The SET list `assignments` of `table`, called `label`, with each column
@@ -2781,6 +2783,7 @@ fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usi
         out.extend(value.iter().cloned());
         let default = matches!(value.as_slice(), [d] if d.is_word("DEFAULT"));
         let truth = is_boolean(env.database(), table, &name);
+        let condition = truth && compares(&value, env.mode().pipes_as_concat);
         let held = match column_cast(env.database(), table, &name) {
             _ if default => value,
             Some(ty) => {
@@ -2790,7 +2793,7 @@ fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usi
             }
             None => wrap(value),
         };
-        earlier.insert(name, Assigned { held, truth });
+        earlier.insert(name, Assigned { held, truth, condition });
     }
     Ok(out)
 }
@@ -2838,6 +2841,43 @@ fn is_boolean(database: &Database, table: &str, column: &str) -> bool {
         let mut fields = view.schema().fields.iter();
         fields.any(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::BOOL && f.name.eq_ignore_ascii_case(column))
     })
+}
+
+/// Whether `value` is itself a condition, `NOT a`, `n > 5`, `(a AND b)`: its
+/// outermost operator, within the parentheses around the whole of it, is a
+/// comparison or joins conditions. Not `IF(n > 5, 1, 0)`, a query, nor `1`.
+fn compares(value: &[Token], pipes_as_concat: bool) -> bool {
+    const WORDS: &[&str] = &["NOT", "AND", "OR", "XOR", "IS", "IN", "LIKE", "REGEXP", "RLIKE", "BETWEEN", "EXISTS"];
+    let mut depth = 0usize;
+    let mut cases = 0usize;
+    let mut outermost = usize::MAX;
+    let mut found = false;
+    let mut query = false;
+    for t in value {
+        if t.is_op("(") {
+            depth += 1;
+            continue;
+        }
+        if t.is_op(")") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth < outermost {
+            outermost = depth;
+            found = false;
+            query = t.is_word("SELECT") || t.is_word("WITH");
+        }
+        if t.is_word("CASE") {
+            cases += 1;
+        } else if cases > 0 {
+            cases -= usize::from(t.is_word("END"));
+        } else if depth == outermost {
+            found |= COMPARISONS.iter().chain(&["!", "&&"]).any(|o| t.is_op(o))
+                || !pipes_as_concat && t.is_op("||")
+                || WORDS.iter().any(|w| t.is_word(w));
+        }
+    }
+    found && !query
 }
 
 /// The places in `value` of each AND that joins the bounds of a BETWEEN: the
@@ -3014,7 +3054,7 @@ fn with_assigned(
                         })))
             // `VALUES(a)` is the row proposed, not the one being written.
             || within.is_some_and(|o| matches!(o.function.as_str(), "DEFAULT" | "VALUES"));
-        let Some(Assigned { held, truth }) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
+        let Some(Assigned { held, truth, condition }) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
             out.push(t.clone());
             j += 1;
             continue;
@@ -3046,6 +3086,7 @@ fn with_assigned(
         writes(held.len())?;
         let past = j + if dotted { 3 } else { 1 };
         if *truth
+            && !*condition
             && is_condition(value, j, past, bounds.get_or_insert_with(|| bounds_joined(value)), env.mode().pipes_as_concat)
         {
             // A number, a parameter or a truth, as the boolean the column
@@ -6133,6 +6174,27 @@ mod tests {
         ] {
             assert_eq!(read(&format!("a = 1, {rest}")), expected, "{rest}");
         }
+        // One given a condition is that condition where it is read as one.
+        for (given, cast) in [
+            ("NOT (n > 5)", false),
+            ("!(n > 5)", false),
+            ("(n > 5)", false),
+            ("(n > 5) AND (id < 3)", false),
+            ("n BETWEEN 1 AND 5", false),
+            ("label LIKE ('x%')", false),
+            ("IF(n > 5, 1, 0)", true),
+            ("CASE WHEN n > 5 THEN 1 ELSE 0 END", true),
+            ("n + (id > 1)", true),
+            ("(((0)))", true),
+            ("(SELECT 1 FROM b WHERE x = 1)", true),
+            ("(SELECT 1 FROM b WHERE x = 1) = 1", false),
+        ] {
+            let got = read(&format!("a = {given}, label = IF(a, 'on', 'off')"));
+            let held = format!("({given})").replace(' ', "");
+            let held = if cast { format!("({held}::BOOLEAN)") } else { held };
+            assert!(got.ends_with(&format!("label=IF({held},'on','off')")), "{given}: {got}");
+        }
+        assert!(read("a = 0, b = NOT a, label = IF(b, 'on', 'off')").ends_with("label=IF((NOT((0)::BOOLEAN)),'on','off')"));
         assert!(tr(&e, "UPDATE flags SET a = ?, label = IF(a, 'on', 'off')").replace(' ', "").contains("(CASEWHEN(($1)::BOOLEAN)THEN"));
         // ON DUPLICATE KEY UPDATE is assigned so too; the row proposed is
         // read as it was written.
