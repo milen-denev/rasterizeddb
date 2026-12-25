@@ -1557,7 +1557,7 @@ pub(crate) fn case_blocks_in_parentheses(text: &str) -> Option<String> {
 pub const FUNCTIONS: &[&str] = &[
     "COALESCE", "NULLIF", "LEAST", "GREATEST", "QUOTE_IDENT", "LOWER", "UPPER", "LENGTH", "CHAR_LENGTH",
     "CHARACTER_LENGTH", "OCTET_LENGTH", "DATE_TRUNC", "REPLACE", "ARRAY_LENGTH", "ARRAY_NDIMS",
-    "UUID_EXTRACT_TIMESTAMP", "UUID_EXTRACT_VERSION", "ABS", "ROUND", "TRUNC", "__RDB_ROUND_KEPT", "__RDB_TRUNC_KEPT", "__RDB_CUT", "__RDB_BUCKET", "DATE_PART", "MOD", "BTRIM", "LTRIM", "RTRIM", "RPAD", "LPAD", "JSONB_TYPEOF",
+    "UUID_EXTRACT_TIMESTAMP", "UUID_EXTRACT_VERSION", "ABS", "ROUND", "TRUNC", "__RDB_ROUND_KEPT", "__RDB_TRUNC_KEPT", "__RDB_BUCKET", "DATE_PART", "MOD", "BTRIM", "LTRIM", "RTRIM", "RPAD", "LPAD", "JSONB_TYPEOF",
     "REGEXP_LIKE", "__RDB_REGEXP", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
     "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY", "TS_MATCH_VQ",
     "TS_MATCH_TQ", "TS_MATCH_TT", "TS_RANK",
@@ -3377,19 +3377,6 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Err("the places of round must be an integer".to_string());
                     }
                     Ok(Expr::Call(func, args))
-                }
-                // What SQL Server makes a whole number of: a decimal or a
-                // float cut toward zero, where a cast here rounds it. Any
-                // other value is itself. `mssql::translate` writes it.
-                "__RDB_CUT" => {
-                    let mut args = args;
-                    if args.len() != 1 {
-                        return Err("__rdb_cut takes one value".to_string());
-                    }
-                    if matches!(static_type(&args[0]), DbType::DECIMAL | DbType::F32 | DbType::F64) {
-                        return Ok(Expr::Call(TextFunc::Trunc, args));
-                    }
-                    Ok(args.remove(0))
                 }
                 "ROUND" | "TRUNC" => {
                     let mut args = args;
@@ -12940,26 +12927,50 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
-    /// SQL Server's conversion to a whole number, whose text has no fraction
-    /// left; what is no such number passes.
+    /// What `mssql::translate` writes to cut a value of no known type: every
+    /// digit of a bigint is kept, and a NULL of no type is taken.
     #[test]
-    fn a_number_is_cut_for_sql_server() {
-        let schema = vec![field("n", DbType::I32, 0), field("s", DbType::STRING, 1)];
-        let int = |text: &str| as_i64(&eval(&parse(text, &schema).unwrap(), &Row::default(), &[]).unwrap());
-        for (text, want) in [
-            ("CAST(__rdb_cut(5::numeric / 2) AS integer)", 2),
-            ("CAST(__rdb_cut((-5)::numeric / 2) AS integer)", -2),
-            ("CAST(__rdb_cut('7'::float8 / 2) AS integer)", 3),
-            ("CAST(__rdb_cut('-7'::float8 / 2) AS bigint)", -3),
-            ("CAST(__rdb_cut(5 / 2) AS integer)", 2),
-            ("CAST(__rdb_cut('7') AS integer)", 7),
-            ("CAST(CAST(__rdb_cut(5::numeric / 2) AS text) AS integer)", 2),
+    fn a_number_is_cut_through_its_text() {
+        let schema = vec![field("n", DbType::I32, 0)];
+        let cut = |value: &str| {
+            let text = format!("CAST(trunc(CAST(replace(replace(CAST(({value}) AS text), 'true', '1'), 'false', '0') AS numeric)) AS bigint)");
+            as_i64(&eval(&parse(&text, &schema).unwrap(), &Row::default(), &[]).unwrap())
+        };
+        for (value, want) in [
+            ("5::numeric / 2", Some(2)),
+            ("(-5)::numeric / 2", Some(-2)),
+            ("'7'::float8 / 2", Some(3)),
+            ("'2.9999999999999996'::float8", Some(2)),
+            ("'1e15'::float8", Some(1_000_000_000_000_000)),
+            ("9007199254740993", Some(9_007_199_254_740_993)),
+            ("'7'", Some(7)),
+            ("true", Some(1)),
+            ("NULL", None),
         ] {
-            assert_eq!(int(text), Some(want), "{text}");
+            assert_eq!(cut(value), want, "{value}");
         }
-        for (cut, itself) in [("__rdb_cut(n + 1)", "n + 1"), ("__rdb_cut(s)", "s"), ("__rdb_cut(NULL)", "NULL")] {
-            let tree = |text: &str| format!("{:?}", parse(text, &schema).unwrap());
-            assert_eq!(tree(cut), tree(itself), "{cut}");
+        // Of a type it does not know the translator asks: a text that holds
+        // a fraction is refused, not cut.
+        let asked = |value: &str| {
+            let text = format!(
+                "CAST(CASE WHEN pg_typeof({value}) IN ('numeric', 'real', 'double precision', 'boolean') THEN \
+                 CAST(trunc(CAST(replace(replace(CAST(({value}) AS text), 'true', '1'), 'false', '0') AS numeric)) AS bigint) \
+                 ELSE CAST(CAST(({value}) AS text) AS bigint) END AS bigint)"
+            );
+            parse(&text, &schema).and_then(|e| eval(&e, &Row::default(), &[])).map(|v| as_i64(&v))
+        };
+        for (value, want) in [
+            ("5::numeric / 2", Some(2)),
+            ("'-7'::float8 / 2", Some(-3)),
+            ("9007199254740993", Some(9_007_199_254_740_993)),
+            ("'7'::text", Some(7)),
+            ("true", Some(1)),
+            ("NULL", None),
+        ] {
+            assert_eq!(asked(value), Ok(want), "{value}");
+        }
+        for value in ["'2.7'::text", "'true'::text"] {
+            assert!(asked(value).is_err(), "{value}");
         }
     }
 
