@@ -2126,6 +2126,34 @@ async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() 
     }
 }
 
+/// Every item of a relation list is asked for, one after a window list that
+/// is left in the statement too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_is_asked_for_beside_named_windows() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reader"]).await;
+    for sql in [
+        "CREATE TABLE theirs (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO theirs (id, v) VALUES (1, 'b')",
+        "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO mine (id, v) VALUES (1, 'a')",
+        "GRANT SELECT ON mine TO reader",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("reader"));
+    for sql in [
+        "SELECT v, (SELECT count(*) OVER () FROM mine) FROM mine WINDOW w$ AS (ORDER BY 1), theirs AS (ORDER BY 1)",
+        "SELECT v FROM (SELECT count(*) OVER () AS n FROM mine) q WINDOW w$ AS (n), theirs AS (n)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    let windows = "SELECT rank() OVER w, rank() OVER theirs FROM mine WINDOW w AS (ORDER BY id), theirs AS (ORDER BY v)";
+    assert_eq!(ok(&db, &mut s, windows).await, 1);
+}
+
 /// A relation goes by a name; what is no name, and a call of a table, are
 /// PostgreSQL's errors for every role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
