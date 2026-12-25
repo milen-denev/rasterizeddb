@@ -21689,6 +21689,13 @@ async fn declare_calls(
         for key in &create_table.unique_keys {
             repeated::peers_have_the_key(database, table, key, tx)?;
         }
+        let keyed = create_table.primary_key.is_some()
+            || !create_table.unique_columns.is_empty()
+            || !create_table.unique_keys.is_empty()
+            || !create_table.foreign_keys.is_empty();
+        if keyed && create_table.special.is_column_only() {
+            repeated::peers_key_columns(database, table, tx)?;
+        }
         let calls = create_table.checks.iter().map(|c| &c.written).chain(create_table.generated.iter().map(|g| &g.written));
         for written in calls {
             repeated::members_call(database, table, written.as_deref(), tx)?;
@@ -30235,6 +30242,11 @@ async fn set_access_method(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
                 ));
             }
+            if (has_any_key(&schema) || schema.foreign_keys.iter().any(|k| !k.is_deleted))
+                && let Err(e) = repeated::peers_key_columns(database, table_name, tx)
+            {
+                return ddl_error(&e);
+            }
             #[cfg(feature = "sharding_raft")]
             if has_any_key(&schema)
                 && let Err(e) = crate::core::shard::members::may_have_keys(table_name)
@@ -30609,6 +30621,11 @@ async fn alter_table_action(
     if let Err(e) = crate::core::ledger_hooks::admit(&schema, crate::core::ledger_hooks::WriteKind::Alter(clause)) {
         return ddl_error(&e);
     }
+    if schema.special.is_column_only()
+        && let Err(e) = repeated::peers_alter_columns(database, &plan.table_name, &plan.action, tx)
+    {
+        return ddl_error(&e);
+    }
 
     // The rest of the action's complete lock set (§7 step 1, finding L11):
     // the RENAME target, the FK children whose sidecars it rewrites, the
@@ -30687,6 +30704,9 @@ async fn alter_table_action(
             };
         }
         AlterAction::ReplicaIdentity { to } => {
+            if let Err(e) = repeated::peers_know(database, &plan.table_name, "ALTER TABLE … REPLICA IDENTITY", tx) {
+                return ddl_error(&e);
+            }
             let records = match Box::pin(crate::core::rql::replica_identity::records(database, &plan.table_name, &schema, &to, tx)).await {
                 Ok(records) => records,
                 Err(e) => return ddl_error(&e),
@@ -37351,6 +37371,13 @@ async fn insert_row_resolved(
     };
 
     let schema = &table.schema;
+    if is_sent
+        && schema.special.is_column_only()
+        && (row_data.on_conflict_do_nothing || row_data.on_conflict_update.is_some())
+        && let Err(e) = repeated::no_older_peer(&database, table_name, "INSERT … ON CONFLICT into column-only table", tx)
+    {
+        return ddl_error(&e);
+    }
 
     // A RETURNING clause turns the write into a statement that also
     // produces rows. Resolving it before the insert means a bad column
@@ -39059,6 +39086,9 @@ async fn execute_with_need_inner(
             if by_column && let Err(e) = Box::pin(refuse_settled(&database, &table_name, tx)).await {
                 return ddl_error(&e);
             }
+            if by_column && let Err(e) = repeated::no_older_peer(&database, &table_name, "UPDATE of column-only table", tx) {
+                return ddl_error(&e);
+            }
 
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
@@ -39559,6 +39589,17 @@ async fn execute_with_need_inner(
                 if crate::core::rql::join::find_keyword(sql, "USING", 0).is_some() {
                     return Box::pin(execute_delete_using(sql, &database, depth, tx)).await;
                 }
+                // As the UPDATE arm does.
+                if crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth) {
+                    match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                        Ok(None) => {}
+                        Ok(Some(text)) => {
+                            let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse DELETE query") };
+                            return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                        }
+                        Err(e) => return ddl_error(&e),
+                    }
+                }
             }
             // Parse DELETE ... using schema
             let table_name = match &query {
@@ -39597,17 +39638,6 @@ async fn execute_with_need_inner(
                     {
                         error!("{}", e);
                         return ddl_error(&e);
-                    }
-                }
-                // As the UPDATE arm does.
-                if crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth) {
-                    match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
-                        Ok(None) => {}
-                        Ok(Some(text)) => {
-                            let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse DELETE query") };
-                            return execute_with_context_boxed(again, database.clone(), depth, tx).await;
-                        }
-                        Err(e) => return ddl_error(&e),
                     }
                 }
             }

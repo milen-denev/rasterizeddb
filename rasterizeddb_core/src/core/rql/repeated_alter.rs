@@ -248,6 +248,36 @@ pub(super) fn peers_have_the_key(
     Ok(())
 }
 
+/// Refuses what 1.2.9 refuses to do with the rows of `table`, while a peer
+/// runs that. (Not while one is away: what it runs is not known, and its writes
+/// would wait for it.)
+pub(super) fn no_older_peer(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
+    if is_logged(database, table, tx) || !repeats(database, table, tx) {
+        return Ok(());
+    }
+    database.replication.no_peer_is_older().map_err(|why| format!("0A000: {what} \"{table}\" is not supported yet: {why}"))
+}
+
+/// [`peers_know`] of the keys of a column-only table, which has none in 1.2.9.
+pub(super) fn peers_key_columns(database: &Database, table: &str, tx: TxId) -> Result<(), String> {
+    peers_know(database, table, "a PRIMARY KEY, UNIQUE or FOREIGN KEY constraint of a column-only table", tx)
+}
+
+/// [`no_older_peer`] of a change of a column-only table, of which 1.2.9 takes
+/// few.
+pub(super) fn peers_alter_columns(
+    database: &Database,
+    table: &str,
+    action: &crate::core::rql::lexer_alter::AlterAction,
+    tx: TxId,
+) -> Result<(), String> {
+    let label = action.ledger_label();
+    if label.starts_with("RENAME") || matches!(label, "NO-OP" | "ADD COLUMN NULL" | "SET ACCESS METHOD") {
+        return Ok(());
+    }
+    no_older_peer(database, table, &format!("ALTER TABLE … {label} of column-only table"), tx)
+}
+
 tokio::task_local! {
     static BY_THE_SERVER: ();
 }
