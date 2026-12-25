@@ -218,7 +218,7 @@ async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Ve
 
 /// The stored name of a table or view `name` spells, and its columns (none
 /// for a view, whose columns are not checked).
-fn relation(database: &Arc<Database>, name: &str) -> Option<(String, Option<Vec<String>>)> {
+pub(crate) fn relation(database: &Arc<Database>, name: &str) -> Option<(String, Option<Vec<String>>)> {
     let stored = database
         .table_names()
         .into_iter()

@@ -94,6 +94,12 @@ where
             }
             sequence::forget_explicit(database.id, &name);
             sequence_catalog::register(database, &def);
+            // Its owner and grants follow it.
+            if rename_to.is_some()
+                && let Err(e) = crate::core::rql::privileges::rename(database, &name, &def.name, tx).await
+            {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {

@@ -12553,6 +12553,10 @@ where
         };
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
+        // Its owner's, asked here: what runs it asks nothing of internal DDL.
+        if let Some((code, message)) = privilege_statements::check_parts(database, state, true, &[&rename]).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
             Err(message) => {
@@ -12625,6 +12629,9 @@ where
     // defaulting to it (`lexer_alter::serial_add_column`). Both as the
     // block's own DDL, so a ROLLBACK takes them back together.
     if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        if let Some((code, message)) = privilege_statements::check_parts(database, state, resolved, &[&alter]).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         for sql in [sequence.as_str(), alter.as_str()] {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
@@ -12660,6 +12667,10 @@ where
             let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
             statements.push(format!("DROP INDEX {}", quote(index)));
             statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(name)));
+        }
+        let parts: Vec<&str> = statements.iter().map(String::as_str).collect();
+        if let Some((code, message)) = privilege_statements::check_parts(database, state, resolved, &parts).await {
+            return fail_statement(state, stream, code, &message).await;
         }
         for sql in &statements {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
@@ -12999,25 +13010,37 @@ where
         return view_statements::handle_view_statement(database, state, stream, parsed).await;
     }
     if let Some(parsed) = crate::core::rql::sequence_catalog::parse_sequence_statement(stmt) {
+        if let Ok(statement) = &parsed
+            && let Some((code, message)) = Box::pin(privilege_statements::sequence_refusal(database, state, statement)).await
+        {
+            return fail_statement(state, stream, code, &message).await;
+        }
         return sequence_statements::handle_sequence_statement(database, state, stream, parsed).await;
     }
     // Functions, procedures, types, domains and triggers: their owners'
     // (R1), checked here because they are answered before `check`.
-    if let Some((code, message)) = privilege_statements::object_ddl_gate(database, state, stmt).await {
-        return fail_statement(state, stream, code, &message).await;
-    }
+    let made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
+        Ok(made) => made,
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
     if let Some(parsed) = crate::core::rql::user_types::parse_type_statement(stmt) {
         // Boxed, as each rare statement's handler below and in
         // `execute_single_statement_inner` is: held inline, the largest of
         // them (14 to 24 KB) set the size of every text statement's future,
         // which is allocated and copied whole several times a statement.
-        return Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
+        let ran = Box::pin(type_statements::handle_type_statement(database, state, stream, parsed)).await;
+        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        return ran;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
-        return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
+        let ran = Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
+        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        return ran;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
+        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed).await;
+        Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
+        return ran;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
         return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;

@@ -1337,13 +1337,21 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
 /// and is given an owner but no grants.
 const UPGRADE_MARKER: &str = "@upgrade:r0";
 
+/// Whether `name` begins as the relations the engine makes for itself do: its
+/// catalogues, a statement's temporaries, JSON shadow tables, and the copies
+/// a block's DDL, a rewrite and a hash partition keep.
+fn engine_relation(name: &str) -> bool {
+    ["__rdb_", "__cte_", "__cat_", "__json_", "__tx", "__rwb_", "__pt_"].iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// The relations a client names and owners are kept for: tables, views and
-/// sequences, not the engine's own (`__…`) nor the role catalogue.
+/// sequences, not the engine's own nor the role catalogue. A client's table may
+/// begin with `__` too (`__EFMigrationsHistory`).
 async fn owned_relation_names(database: &Arc<Database>) -> Vec<String> {
     let mut names: Vec<String> = database
         .relation_names()
         .into_iter()
-        .filter(|n| !n.starts_with("__") && n != crate::auth::ROLE_TABLE)
+        .filter(|n| !engine_relation(n) && n != crate::auth::ROLE_TABLE)
         .collect();
     names.extend(crate::core::rql::views::load(database, None, None).await.unwrap_or_default().into_iter().map(|v| v.name));
     names.extend(

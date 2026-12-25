@@ -831,6 +831,28 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
 }
 
+/// [`check`] of table DDL the engine runs in parts of its own, before the
+/// first of them: as the client's statement is, with the names in it the
+/// temporary tables' own (unless `resolved`: they are already).
+pub(super) async fn check_parts(
+    database: &Arc<Database>,
+    state: &SessionState,
+    resolved: bool,
+    parts: &[&str],
+) -> Option<(&'static str, String)> {
+    if !state.role_rights() || state.principal.may_administer() {
+        return None;
+    }
+    for part in parts {
+        let plain = crate::core::rql::lexer_s1::strip_sql_comments(part);
+        let named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, &plain) };
+        if let Some(refusal) = Box::pin(check(database, state, named.as_deref().unwrap_or(&plain))).await {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
 /// The refusal of a `CREATE` of a schema object by a role that may not
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
@@ -858,9 +880,26 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
     None
 }
 
+/// The first words of a `CREATE`, `ALTER` or `DROP`, in capitals, read as the
+/// parsers read them: a comment is no word, and a word ends where a quote
+/// begins (`TABLE"x"`). A quoted name or a sign is an empty one. No word for
+/// any other statement.
+fn ddl_words(stmt: &str) -> Vec<String> {
+    use crate::core::rql::lock_set::{Tok, tokens_spanned};
+    let is_ddl = |verb: &&str| crate::core::sql_scan::starts_with_keyword(stmt, verb);
+    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| is_ddl(verb)) {
+        return Vec::new();
+    }
+    let word = |t: &Tok<'_>| match t {
+        Tok::Word { text, quoted: false } => text.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    tokens_spanned(stmt).0.iter().take(6).map(word).collect()
+}
+
 /// Whether `stmt` creates a temporary table, view or sequence.
 fn creates_temp_object(stmt: &str) -> bool {
-    let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
+    let words = ddl_words(stmt);
     if words.first().map(String::as_str) != Some("CREATE") {
         return false;
     }
@@ -879,7 +918,7 @@ fn creates_temp_object(stmt: &str) -> bool {
 /// An index or a trigger is its table's owner's to make, and is not asked
 /// about here.
 fn creates_schema_object(stmt: &str) -> bool {
-    let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
+    let words = ddl_words(stmt);
     if words.first().map(String::as_str) != Some("CREATE") {
         return false;
     }
@@ -962,6 +1001,25 @@ async fn check_reading(
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    // DDL is read below by its words, as those that run it read it: with no
+    // comment between them.
+    let plain;
+    let stmt = if (stmt.contains("--") || stmt.contains("/*")) && !ddl_words(stmt).is_empty() {
+        plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+        plain.trim_start()
+    } else {
+        stmt
+    };
+    // A quoted name is one word here, whatever it holds. A space in one is
+    // written out before anything reads the statement
+    // (`sql_scan::spaced_identifiers`); another blank is not.
+    let blank = |c: char| c.is_whitespace() && c != ' ';
+    if stmt.contains('"')
+        && stmt.contains(blank)
+        && let Some(word) = crate::core::rql::lock_set::named_words(stmt).iter().find(|w| !w.alias && w.name.contains(blank))
+    {
+        return Some(("0A000", format!("a name with a tab or a line break in it is not supported: {:?}", word.name)));
+    }
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
         && crate::core::rql::lock_set::named_words(stmt)
@@ -978,18 +1036,14 @@ async fn check_reading(
     let rows: &[AclRow] = if own.is_empty() {
         &rows
     } else {
-        let owned = own.iter().map(|name| AclRow {
-            relation: name.to_string(),
-            grantee: me.to_string(),
-            privilege: "OWNER".into(),
-            grantor: me.to_string(),
-            grantable: false,
-        });
-        with_own = rows.iter().cloned().chain(owned).collect();
+        with_own = rows_with_own(&rows, me, own);
         &with_own
     };
     // Indexes, triggers and the non-relation objects (roles plan R1).
-    if let Some(refusal) = object_ddl_refusal(database, &rows, me, stmt, tx).await {
+    let words = ddl_words(stmt);
+    if !words.is_empty()
+        && let Some(refusal) = Box::pin(object_ddl_refusal(database, rows, me, stmt, tx)).await
+    {
         return Some(refusal);
     }
     // Creating an object needs CREATE on the schema, which every role has
@@ -1013,27 +1067,22 @@ async fn check_reading(
     }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
-    if let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
-        use crate::core::rql::views::TableDdl;
-        let names: Vec<String> = match ddl {
-            TableDdl::Drop { names, .. } => names,
-            TableDdl::Alter { name, .. } => vec![name],
-            TableDdl::Create { .. } => Vec::new(),
+    if let [verb, object, ..] = words.as_slice()
+        && matches!(verb.as_str(), "ALTER" | "DROP")
+        && object == "TABLE"
+    {
+        let Some(names) = changed_tables(stmt) else {
+            return Some(("42601", format!("syntax error: the table of this {verb} TABLE could not be read")));
         };
-        let creating = names.is_empty();
         for name in names {
-            // One that is not there is the engine's to report (42P01, or
-            // nothing for `IF EXISTS`).
-            if !relation_exists(database, &name, tx).await {
-                continue;
-            }
-            if !privileges::owns(&rows, me, &name) {
-                return Some(("42501", format!("must be owner of table {name}")));
+            if let Some(refusal) = table_owner_refusal(database, rows, me, &name, tx).await {
+                return Some(refusal);
             }
         }
-        if !creating {
-            return None;
-        }
+        return None;
+    }
+    if let Some(refusal) = maintenance_refusal(database, rows, me, stmt, tx).await {
+        return Some(refusal);
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
     let write = match head.as_str() {
@@ -1077,7 +1126,7 @@ async fn check_reading(
     }
     let locking = locking_read(stmt);
     for r in crate::core::rql::lock_set::relation_references(stmt) {
-        if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+        if engines_own(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
         // What this reference does, from the keyword written before it, so
@@ -1116,6 +1165,11 @@ async fn check_reading(
             let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {}", r.name)));
         }
+        // What a write reads of its own target, and what an INSERT does to a
+        // row that is there.
+        if r.is_written() && view.is_none() && !target_use_allowed(database, rows, me, stmt, &r, privilege, asked.contains(&r.name)) {
+            return Some(("42501", format!("permission denied for table {}", r.name)));
+        }
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
         // them from the owner closes the view too.
@@ -1126,6 +1180,323 @@ async fn check_reading(
         }
     }
     None
+}
+
+/// Whether `name` is a relation the engine keeps for itself and names in the
+/// statements it writes: a catalogue, which the catalogue guard keeps clients
+/// off, or a statement's own temporary. A table a client made under such a
+/// name has an owner, and is asked about as any.
+fn engines_own(rows: &[AclRow], name: &str) -> bool {
+    ["__rdb_", crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::rql::catalog_views::TEMP_PREFIX]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && privileges::owner_of(rows, name).is_none()
+}
+
+/// The refusal of what only the owner of table `name` may do; `None` for its
+/// owner, and for a name that is no relation, which is the statement's to
+/// report (42P01, or nothing for `IF EXISTS`).
+async fn table_owner_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    name: &str,
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    // The name it is kept by: the engine finds a table in another case too.
+    let name = database.resolve_key(name).unwrap_or_else(|| name.to_string());
+    if !relation_exists(database, &name, tx).await || privileges::owns(rows, me, &name) {
+        return None;
+    }
+    Some(("42501", format!("must be owner of table {name}")))
+}
+
+/// The tables an `ALTER TABLE` or a `DROP TABLE` changes, as the catalogue
+/// guards read them and as those that run it do: a name either finds is one.
+/// `None` when it cannot be read.
+fn changed_tables(stmt: &str) -> Option<Vec<String>> {
+    use crate::core::rql::lexer_alter::{expand_multi_drop, parse_alter_table_actions, parse_drop_table};
+    use crate::core::rql::views::TableDdl;
+    let mut names = match crate::core::rql::views::table_ddl(stmt)? {
+        TableDdl::Drop { names, .. } => names,
+        TableDdl::Alter { name, .. } => vec![name],
+        TableDdl::Create { .. } => return None,
+    };
+    if let Ok(actions) = parse_alter_table_actions(stmt) {
+        names.extend(actions.into_iter().map(|a| a.table_name));
+    }
+    let trimmed = stmt.trim().trim_end_matches(';').trim_end();
+    for one in expand_multi_drop(trimmed).unwrap_or_else(|| vec![trimmed.to_string()]) {
+        if let Ok((name, _)) = parse_drop_table(&one) {
+            names.push(name);
+        }
+    }
+    names.dedup();
+    Some(names)
+}
+
+/// The refusal of a `COMMENT ON`, `LOCK` or `VACUUM` of a table by a role
+/// that may not: a comment and a vacuum are the owner's, a lock takes a right
+/// to write the table (`ACCESS SHARE` to read it), as in PostgreSQL. A
+/// `VACUUM` that names no table and only frees rows is anyone's; one that
+/// rewrites every table is the database's owner's.
+async fn maintenance_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    stmt: &str,
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    use crate::core::mvcc::table_locks::PgLockMode;
+    use crate::core::sql_scan::starts_with_keyword;
+    if starts_with_keyword(stmt, "COMMENT") {
+        let Some(Ok(comment)) = crate::core::rql::comments::parse(stmt) else {
+            return None;
+        };
+        let (table, _) = crate::core::rql::comments::relation(database, &comment.table)?;
+        return table_owner_refusal(database, rows, me, &table, tx).await;
+    }
+    if starts_with_keyword(stmt, "LOCK") {
+        let Some(Ok(lock)) = crate::core::rql::row_lock::parse_lock_table(stmt) else {
+            return None;
+        };
+        let enough: &[&str] = match lock.mode {
+            PgLockMode::AccessShare => &["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"],
+            PgLockMode::RowShare | PgLockMode::RowExclusive => &["INSERT", "UPDATE", "DELETE", "TRUNCATE"],
+            _ => &["UPDATE", "DELETE", "TRUNCATE"],
+        };
+        for name in lock.tables {
+            let name = database.resolve_key(&name).unwrap_or(name);
+            if relation_exists(database, &name, tx).await && !enough.iter().any(|p| privileges::allows(rows, me, &name, p)) {
+                return Some(("42501", format!("permission denied for table {name}")));
+            }
+        }
+        return None;
+    }
+    if starts_with_keyword(stmt, "VACUUM")
+        && let Some(crate::core::rql::lexer_s1::QueryPurpose::Vacuum(vacuum)) = recognize_query_purpose(stmt)
+    {
+        return match vacuum.table_name {
+            Some(name) => table_owner_refusal(database, rows, me, &name, tx).await,
+            None if (vacuum.full || vacuum.recompress) && !privileges::owns(rows, me, privileges::DATABASE_KEY) => {
+                Some(("42501", format!("must be owner of database {} to rewrite all its tables", database.name)))
+            }
+            None => None,
+        };
+    }
+    None
+}
+
+/// What a write does with its target besides what its verb says.
+#[derive(Debug, Default, PartialEq)]
+struct TargetUse {
+    /// An INSERT that updates a row already there (`ON CONFLICT … DO UPDATE`).
+    updates: bool,
+    /// The columns its SET assigns.
+    set: Vec<String>,
+    /// The columns of the target it reads: in `WHERE`, `RETURNING`, a value.
+    reads: Vec<String>,
+    /// It reads whole rows (`RETURNING *`).
+    whole: bool,
+}
+
+/// [`TargetUse`] of the write in `stmt` whose target is `target`, a table of
+/// `columns`; `columns_of` gives those of another relation. `None` when the
+/// target is not found among the words.
+///
+/// A word that names a column of the target is a read of it, but for one that
+/// is written as something else: a SET target, an alias, a type, a function,
+/// another relation's column. Where the two cannot be told apart it is a
+/// read, so this may ask for more than PostgreSQL does, never for less.
+fn target_use(
+    stmt: &str,
+    target: &crate::core::rql::lock_set::RelationRef,
+    insert: bool,
+    columns: &[String],
+    columns_of: &dyn Fn(&str) -> Vec<String>,
+) -> Option<TargetUse> {
+    use crate::core::rql::lock_set::{Tok, find_at_depth, is_kw, label_of, query_around, relation_references, skip_alias, tokens_spanned, word_text};
+    let (toks, spans) = tokens_spanned(stmt);
+    let token_at = |byte: usize| spans.iter().position(|s| s.start == byte);
+    let past = |byte: usize| spans.iter().position(|s| s.start >= byte).unwrap_or(toks.len());
+    let start = token_at(target.span.start)?;
+    let next = past(target.span.end);
+    let scope = query_around(&toks, start);
+    let label = label_of(&toks, next, &target.name);
+    let mut found = TargetUse::default();
+    let mut at = skip_alias(&toks, next);
+    if insert {
+        // The row an INSERT adds is its own: only a row that was there is
+        // read or changed.
+        let conflict = |i: usize| is_kw(&toks[i], "DO") && toks.get(i + 1).is_some_and(|t| is_kw(t, "UPDATE"));
+        let Some(update) = find_at_depth(&toks, next..scope.end, conflict) else {
+            return Some(found);
+        };
+        found.updates = true;
+        at = update + 2;
+    }
+    // The SET list's targets.
+    let mut assigned: Vec<usize> = Vec::new();
+    if let Some(set) = find_at_depth(&toks, at..scope.end, |i| is_kw(&toks[i], "SET")) {
+        let (mut depth, mut naming) = (0usize, true);
+        for i in set + 1..scope.end {
+            match &toks[i] {
+                t if depth == 0 && ["WHERE", "FROM", "RETURNING"].iter().any(|kw| is_kw(t, kw)) => break,
+                // A comma in an array is no next target.
+                Tok::Punct('[') => {
+                    naming = false;
+                    depth += 1;
+                }
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+                Tok::Punct('=') if depth == 0 => naming = false,
+                Tok::Punct(',') if depth == 0 => naming = true,
+                Tok::Word { text, quoted } if naming => {
+                    assigned.push(i);
+                    if toks.get(i + 1) != Some(&Tok::Punct('.')) {
+                        found.set.push(word_text(text, *quoted));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // The other relations: what their columns are qualified by, and the
+    // subqueries whose bare names are theirs.
+    let mut others: Vec<String> = Vec::new();
+    if insert {
+        others.push("excluded".to_string());
+    }
+    let mut theirs: Vec<(std::ops::Range<usize>, Vec<String>)> = Vec::new();
+    let mut named: Vec<std::ops::Range<usize>> = Vec::new();
+    let with = toks.iter().any(|t| is_kw(t, "WITH"));
+    for other in relation_references(stmt) {
+        if other.span == target.span {
+            continue;
+        }
+        let (Some(first), after) = (token_at(other.span.start), past(other.span.end)) else {
+            continue;
+        };
+        named.push(first..after);
+        others.push(label_of(&toks, after, &other.name));
+        let query = query_around(&toks, first);
+        let alias = if toks.get(after).is_some_and(|t| is_kw(t, "AS")) { after + 1 } else { after };
+        let renames = matches!(toks.get(alias), Some(Tok::Word { .. })) && toks.get(alias + 1) == Some(&Tok::Punct('('));
+        let joins_queries = || toks[query.clone()].iter().any(|t| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| is_kw(t, kw)));
+        if with || renames || query.start < at || query.end > scope.end || joins_queries() {
+            continue;
+        }
+        let its = columns_of(&other.name);
+        theirs.push((query, its));
+    }
+    // A derived table's name, after its `)`.
+    for i in at..scope.end {
+        if toks[i] == Tok::Punct(')') {
+            let alias = if toks.get(i + 1).is_some_and(|t| is_kw(t, "AS")) { i + 2 } else { i + 1 };
+            if let Some(Tok::Word { text, quoted }) = toks.get(alias) {
+                others.push(word_text(text, *quoted));
+            }
+        }
+    }
+    let returning = find_at_depth(&toks, at..scope.end, |i| is_kw(&toks[i], "RETURNING"));
+    // Whether the word before the `.` at `dot` is another relation's name.
+    let of_another = |dot: usize| match dot.checked_sub(1).and_then(|q| toks.get(q)) {
+        Some(Tok::Word { text, quoted }) => {
+            let name = word_text(text, *quoted);
+            !name.eq_ignore_ascii_case(&label) && others.iter().any(|o| o.eq_ignore_ascii_case(&name))
+        }
+        _ => false,
+    };
+    let mut depth = 0usize;
+    for i in at..scope.end {
+        let before = &toks[i - 1];
+        let follows = |c: char| toks.get(i + 1) == Some(&Tok::Punct(c));
+        match &toks[i] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct('*') if *before == Tok::Punct('.') => found.whole |= !of_another(i - 1),
+            Tok::Punct('*') => {
+                let item = is_kw(before, "RETURNING") || *before == Tok::Punct(',');
+                found.whole |= item && depth == 0 && returning.is_some_and(|r| r < i);
+            }
+            Tok::Word { text, quoted } => {
+                if assigned.contains(&i) || named.iter().any(|n| n.contains(&i)) {
+                    continue;
+                }
+                let name = word_text(text, *quoted);
+                // The column a hidden companion of it answers for.
+                let name = crate::core::rql::collation::companion_of(&name).map_or(name.as_str(), |(base, _)| base);
+                let is_it = |c: &String| c.eq_ignore_ascii_case(name);
+                let qualified = *before == Tok::Punct('.');
+                if qualified {
+                    if of_another(i - 1) {
+                        continue;
+                    }
+                } else {
+                    let typed = *before == Tok::Punct(':') && toks.get(i.wrapping_sub(2)) == Some(&Tok::Punct(':'));
+                    let hidden = theirs.iter().any(|(query, its)| query.contains(&i) && its.iter().any(is_it));
+                    if follows('.') || follows('(') || is_kw(before, "AS") || typed || hidden {
+                        continue;
+                    }
+                }
+                if let Some(column) = columns.iter().find(|c| is_it(c)) {
+                    if !found.reads.contains(column) {
+                        found.reads.push(column.clone());
+                    }
+                } else if !qualified && name.eq_ignore_ascii_case(&label) {
+                    found.whole = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+/// Whether `me`, who may do to `target` what its verb asks (`privilege`), may
+/// do the rest of what `stmt` does with it ([`TargetUse`]): SELECT on what it
+/// reads, on the table or by column, unless that was `asked` for already, and
+/// UPDATE where an INSERT updates.
+fn target_use_allowed(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    stmt: &str,
+    target: &crate::core::rql::lock_set::RelationRef,
+    privilege: &str,
+    asked: bool,
+) -> bool {
+    let insert = privilege == "INSERT";
+    let reads_all = asked || privileges::allows(rows, me, &target.name, "SELECT");
+    if reads_all && (!insert || privileges::allows(rows, me, &target.name, "UPDATE")) {
+        return true;
+    }
+    let columns_of = |table: &str| -> Vec<String> {
+        database.schema_view(table).map_or_else(Vec::new, |view| {
+            let live = view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name));
+            live.map(|f| f.name.clone()).collect()
+        })
+    };
+    let columns = columns_of(&target.name);
+    let Some(used) = target_use(stmt, target, insert, &columns, &columns_of) else {
+        return false;
+    };
+    if used.updates && !privileges::allows(rows, me, &target.name, "UPDATE") {
+        let granted = privileges::granted_columns(rows, me, &target.name, "UPDATE");
+        if used.set.is_empty() || !used.set.iter().all(|c| granted.contains(c)) {
+            return false;
+        }
+    }
+    if reads_all {
+        return true;
+    }
+    if columns.is_empty() {
+        // A table whose columns are not known.
+        return insert && !used.updates;
+    }
+    let readable = privileges::granted_columns(rows, me, &target.name, "SELECT");
+    let needed = if used.whole { &columns } else { &used.reads };
+    needed.iter().all(|c| readable.contains(c))
 }
 
 /// Whether `table` has a live column `column`.
@@ -1253,6 +1624,178 @@ fn object_name(word: &str) -> String {
     if w.starts_with('"') { w.trim_matches('"').to_string() } else { w.to_ascii_lowercase() }
 }
 
+/// The ownership gate of a function, procedure, type, domain or trigger
+/// statement, which is answered before [`check`] runs (R1): a role that is
+/// not a superuser is refused another's object. Without it those statements
+/// skipped the check entirely: any role could replace or drop any function,
+/// and no function had an owner (so none could be SECURITY DEFINER).
+///
+/// `Ok` holds the object a `CREATE` is to make, a superuser's as anyone's,
+/// which is its creator's once it is made ([`record_object_owner`]).
+pub(super) async fn object_ddl_gate(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+) -> Result<Option<Object>, (&'static str, String)> {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    if !state.role_rights() {
+        return Ok(None);
+    }
+    let head = ddl_words(stmt);
+    let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
+    if !matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER")) {
+        return Ok(None);
+    }
+    let tx = state.current_tx();
+    let me = state.principal.name.as_str();
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Err(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    if !state.principal.may_administer() {
+        // A temporary table's trigger is asked of the session's own table.
+        let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+        let with_own = rows_with_own(&rows, me, &own);
+        // Making one needs CREATE on the schema (`privileges::may_create`).
+        if let Some(refusal) = Box::pin(object_ddl_refusal(database, &with_own, me, stmt, tx))
+            .await
+            .or_else(|| create_refusal(database, &rows, me, stmt))
+        {
+            return Err(refusal);
+        }
+    }
+    let Some(Named { kind, names, creates: true }) = named_objects(stmt) else {
+        return Ok(None);
+    };
+    let Some(name) = names.into_iter().next() else {
+        return Ok(None);
+    };
+    let new = privileges::owner_of(&rows, &format!("@{kind}:{name}")).is_none() && !Box::pin(object_exists(database, kind, &name, tx)).await;
+    Ok(new.then_some(Object { kind, name }))
+}
+
+/// A function, procedure, type or domain.
+pub(super) struct Object {
+    kind: &'static str,
+    name: String,
+}
+
+/// The functions, procedures, types or domains a statement makes or changes.
+struct Named {
+    kind: &'static str,
+    names: Vec<String>,
+    creates: bool,
+}
+
+/// What `stmt` names, as the handler that runs it reads it; `None` for any
+/// other statement, and for one that handler refuses.
+fn named_objects(stmt: &str) -> Option<Named> {
+    use crate::core::rql::domains::{DomainStatement, parse_domain_statement};
+    use crate::core::rql::functions::{RoutineStatement, parse_routine_statement};
+    use crate::core::rql::user_types::{TypeStatement, parse_type_statement};
+    if let Some(parsed) = parse_type_statement(stmt) {
+        let (names, creates) = match parsed.ok()? {
+            TypeStatement::Create { name, .. } => (vec![name], true),
+            TypeStatement::Drop { names, .. } => (names, false),
+            TypeStatement::AddValue { name, .. } | TypeStatement::Rename { name, .. } | TypeStatement::RenameValue { name, .. } => {
+                (vec![name], false)
+            }
+        };
+        return Some(Named { kind: "type", names, creates });
+    }
+    if let Some(parsed) = parse_domain_statement(stmt) {
+        let (names, creates) = match parsed.ok()? {
+            DomainStatement::Create(domain) => (vec![domain.name], true),
+            DomainStatement::Drop { names, .. } => (names, false),
+            DomainStatement::Alter { name, .. } => (vec![name], false),
+        };
+        return Some(Named { kind: "domain", names, creates });
+    }
+    match parse_routine_statement(stmt)?.ok()? {
+        RoutineStatement::Create { routine, .. } => {
+            Some(Named { kind: routine.kind.noun(), names: vec![routine.name], creates: true })
+        }
+        RoutineStatement::Drop { kind, targets, .. } => {
+            Some(Named { kind: kind.noun(), names: targets.into_iter().map(|(name, _)| name).collect(), creates: false })
+        }
+        RoutineStatement::Call { .. } => None,
+    }
+}
+
+/// The table a `CREATE [UNIQUE] INDEX` is on; `None` when it cannot be read.
+fn indexed_table(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at};
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let word = |i: usize| matches!(toks.get(i), Some(Tok::Word { .. }));
+    let mut at = if kw(1, "UNIQUE") { 3 } else { 2 };
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") {
+        at += 3;
+    }
+    // Its name, which may be left out, and may be `on`.
+    if !kw(at, "ON") || kw(at + 1, "ON") {
+        if !word(at) {
+            return None;
+        }
+        at += 1;
+        while toks.get(at) == Some(&Tok::Punct('.')) && word(at + 1) {
+            at += 2;
+        }
+    }
+    if !kw(at, "ON") {
+        return None;
+    }
+    let (name, _, next) = relation_span_at(toks, at + 1)?;
+    (toks.get(next) == Some(&Tok::Punct('(')) || kw(next, "USING")).then_some(name)
+}
+
+/// The indexes a `DROP INDEX` names; `None` when it cannot be read.
+fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<String>> {
+    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at};
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let mut at = 2;
+    if kw(at, "CONCURRENTLY") {
+        at += 1;
+    }
+    if kw(at, "IF") && kw(at + 1, "EXISTS") {
+        at += 2;
+    }
+    let mut names = Vec::new();
+    loop {
+        let (name, _, next) = relation_span_at(toks, at)?;
+        names.push(name);
+        at = next;
+        if toks.get(at) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at += 1;
+    }
+    if kw(at, "CASCADE") || kw(at, "RESTRICT") {
+        at += 1;
+    }
+    toks.get(at..).unwrap_or(&[]).iter().all(|t| *t == Tok::Punct(';')).then_some(names)
+}
+
+/// The tables that hold an index named in `names`, found as `DROP INDEX`
+/// finds them.
+async fn index_holders(database: &Arc<Database>, names: &[String], tx: Option<TxId>) -> Vec<String> {
+    let is = |index: &str| names.iter().any(|n| n.eq_ignore_ascii_case(index));
+    let mut held: Vec<String> = Vec::new();
+    database.each_schema(|table, schema| {
+        if schema.secondary_indexes.iter().any(|i| !i.is_deleted && is(&i.name))
+            || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_index() && is(&k.name))
+            || schema.path_indexes.iter().any(|p| !p.is_deleted && is(&p.name))
+        {
+            held.push(table.to_string());
+        }
+    });
+    let declared = Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await;
+    held.extend(declared.into_iter().filter(|d| is(&d.name)).map(|d| d.table));
+    held
+}
+
 /// Ownership of the objects that are not relations, and of what is built on
 /// a table (roles plan R1):
 /// - `CREATE INDEX … ON t` and `DROP INDEX`: the table's owner;
@@ -1260,36 +1803,8 @@ fn object_name(word: &str) -> String {
 ///   `DROP TRIGGER … ON t`: the owner;
 /// - functions, procedures, domains and types: their creator is recorded as
 ///   owner (`@function:name`, …); only the owner may replace, alter or drop
-///   one. One with no owner recorded (made before owners existed) is a
-///   superuser's to change, never the first comer's.
-/// The ownership gate of a function, procedure, type, domain or trigger
-/// statement, which is answered before [`check`] runs (R1): a role that is
-/// not a superuser is refused another's object, and a CREATE records its
-/// creator as owner, a superuser's as anyone's. Without it those statements
-/// skipped the check entirely: any role could replace or drop any function,
-/// and no function had an owner (so none could be SECURITY DEFINER).
-pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    let head: Vec<String> = stmt.split_whitespace().take(4).map(str::to_ascii_uppercase).collect();
-    let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
-    let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
-        && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || !state.role_rights() {
-        return None;
-    }
-    let tx = state.current_tx();
-    let rows = match privileges::load_shared(database, tx).await {
-        Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
-    };
-    let refusal = object_ddl_refusal(database, &rows, &state.principal.name, stmt, tx).await;
-    if state.principal.may_administer() {
-        return None;
-    }
-    // Making one needs CREATE on the schema (`privileges::may_create`).
-    refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
-}
-
+///   one, each of a list. One with no owner recorded (made before owners
+///   existed) is a superuser's to change, never the first comer's.
 async fn object_ddl_refusal(
     database: &Arc<Database>,
     rows: &[privileges::AclRow],
@@ -1297,118 +1812,177 @@ async fn object_ddl_refusal(
     stmt: &str,
     tx: Option<TxId>,
 ) -> Option<(&'static str, String)> {
-    // Asked of every statement, whose words may be millions.
-    let verb = stmt.split_whitespace().next()?;
-    if !["CREATE", "ALTER", "DROP"].iter().any(|w| verb.eq_ignore_ascii_case(w)) {
-        return None;
+    use crate::core::rql::lock_set::{Tok, relation_span_at, tokens_spanned};
+    use crate::core::rql::triggers::{TriggerStatement, parse_trigger_statement};
+    let words = ddl_words(stmt);
+    let word = |i: usize| words.get(i).map(String::as_str).unwrap_or("");
+    let unread = |what: &str| Some(("42601", format!("syntax error: the {what} of this statement could not be read")));
+    if word(0) == "CREATE" && (word(1) == "INDEX" || (word(1) == "UNIQUE" && word(2) == "INDEX")) {
+        let Some(table) = indexed_table(&tokens_spanned(stmt).0) else {
+            return unread("table");
+        };
+        return table_owner_refusal(database, rows, me, &table, tx).await;
     }
-    let words: Vec<&str> = stmt.split_whitespace().collect();
-    let up: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
-    let on_table = || {
-        up.iter().position(|w| w == "ON").and_then(|i| {
-            let mut j = i + 1;
-            if up.get(j).is_some_and(|w| w == "ONLY") {
-                j += 1;
+    if word(0) == "DROP" && word(1) == "INDEX" {
+        let Some(names) = dropped_indexes(&tokens_spanned(stmt).0) else {
+            return unread("index");
+        };
+        for table in index_holders(database, &names, tx).await {
+            if let Some(refusal) = table_owner_refusal(database, rows, me, &table, tx).await {
+                return Some(refusal);
             }
-            words.get(j).map(|w| object_name(w))
-        })
-    };
-    let first = up.first().map(String::as_str).unwrap_or("");
-    let second = up.get(1).map(String::as_str).unwrap_or("");
-    let third = up.get(2).map(String::as_str).unwrap_or("");
-    let is_index = second == "INDEX" || (second == "UNIQUE" && third == "INDEX");
-    if first == "CREATE" && is_index {
-        if let Some(t) = on_table()
-            && relation_exists(database, &t, tx).await
-            && !privileges::owns(rows, me, &t)
-        {
-            return Some(("42501", format!("must be owner of table {t}")));
         }
         return None;
     }
-    let trigger = second == "TRIGGER" || (second == "OR" && third == "REPLACE" && up.get(3).is_some_and(|w| w == "TRIGGER"));
-    if first == "CREATE" && trigger {
-        if let Some(t) = on_table()
-            && relation_exists(database, &t, tx).await
-            && !privileges::owns(rows, me, &t)
-            && !privileges::allows(rows, me, &t, "TRIGGER")
-        {
-            return Some(("42501", format!("permission denied for table {t}")));
-        }
+    // Asked of every statement, most of which are none of these.
+    if words.is_empty() || matches!(word(1), "TABLE" | "INDEX") {
         return None;
     }
-    if first == "DROP" && second == "TRIGGER" {
-        if let Some(t) = on_table()
-            && relation_exists(database, &t, tx).await
-            && !privileges::owns(rows, me, &t)
-        {
-            return Some(("42501", format!("must be owner of table {t}")));
-        }
-        return None;
+    // The table the statement's own parser reads: a trigger may be named `on`.
+    if let Some(parsed) = parse_trigger_statement(stmt) {
+        return match parsed.ok()? {
+            TriggerStatement::Create { trigger, .. } => {
+                let table = database.resolve_key(&trigger.table).unwrap_or(trigger.table);
+                if privileges::allows(rows, me, &table, "TRIGGER") || !relation_exists(database, &table, tx).await {
+                    return None;
+                }
+                Some(("42501", format!("permission denied for table {table}")))
+            }
+            TriggerStatement::Drop { table, .. } => table_owner_refusal(database, rows, me, &table, tx).await,
+        };
     }
     // Functions, procedures, domains, types.
-    let replace = second == "OR" && third == "REPLACE";
-    let kind_at = if replace { 3 } else { 1 };
-    let kind = up.get(kind_at).map(String::as_str).unwrap_or("");
-    let kind = match kind {
-        "FUNCTION" | "PROCEDURE" | "DOMAIN" | "TYPE" => kind.to_ascii_lowercase(),
-        _ => return None,
-    };
-    if !matches!(first, "CREATE" | "ALTER" | "DROP") {
-        return None;
-    }
-    let mut at = kind_at + 1;
-    if first == "DROP" && up.get(at).is_some_and(|w| w == "IF") && up.get(at + 1).is_some_and(|w| w == "EXISTS") {
-        at += 2;
-    }
-    let name = object_name(words.get(at)?);
-    let key = format!("@{kind}:{name}");
-    match privileges::owner_of(rows, &key) {
-        Some(owner) if owner == me => None,
-        Some(owner) => Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
-        // Unowned: a CREATE of a new one makes this role its owner (OR
-        // REPLACE too, when nothing by that name exists); changing one made
-        // before owners existed is a superuser's.
-        None if first == "CREATE" && (!replace || !routine_exists(database, &kind, &name, tx).await) => {
-            let row = privileges::AclRow {
-                relation: key.clone(),
-                grantee: me.to_string(),
-                privilege: "OWNER".to_string(),
-                grantor: me.to_string(),
-                grantable: false,
+    let named = match (word(0), word(1)) {
+        // `ALTER FUNCTION`, which the routines' own parser does not read.
+        ("ALTER", "FUNCTION" | "PROCEDURE") => {
+            let (toks, _) = tokens_spanned(stmt);
+            let Some((name, _, next)) = relation_span_at(&toks, 2) else {
+                return unread("routine");
             };
-            if let Err(e) = privileges::put(database, &row, tx).await {
-                return Some(("42501", format!("permission denied: recording the owner of {kind} {name} failed ({e})")));
-            }
-            // A function or procedure takes its creator's default privileges
-            // for functions (R2), PUBLIC's EXECUTE marker among them.
-            if kind == "function" || kind == "procedure" {
-                let defaults = privileges::DefaultKind::Functions.relation(me);
-                for d in rows.iter().filter(|r| r.relation == defaults) {
-                    let row = privileges::AclRow { relation: key.clone(), grantor: me.to_string(), grantable: false, ..d.clone() };
-                    let _ = privileges::put(database, &row, tx).await;
-                }
-            }
-            None
+            let quoted = matches!(toks.get(next - 1), Some(Tok::Word { quoted: true, .. }));
+            let name = if quoted { name } else { name.to_ascii_lowercase() };
+            let kind = if word(1) == "FUNCTION" { "function" } else { "procedure" };
+            Named { kind, names: vec![name], creates: false }
         }
-        None => Some(("42501", format!("must be owner of {kind} {name}"))),
+        _ => named_objects(stmt)?,
+    };
+    let kind = named.kind;
+    for name in named.names {
+        match privileges::owner_of(rows, &format!("@{kind}:{name}")) {
+            Some(owner) if owner == me => {}
+            Some(owner) => return Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
+            // Unowned: a new one is its creator's once it is made. A second
+            // type or domain of a name is refused by who makes it; a second
+            // function of one, or a change of it, is the owner's.
+            None if named.creates && matches!(kind, "type" | "domain") => {}
+            None if !object_exists(database, kind, &name, tx).await => {}
+            None => return Some(("42501", format!("must be owner of {kind} {name}"))),
+        }
+    }
+    None
+}
+
+/// After a `CREATE` that `object_ddl_gate` let run: what it made is its
+/// creator's. A function or procedure takes its creator's default privileges
+/// for functions too (R2), PUBLIC's EXECUTE marker among them.
+pub(super) async fn record_object_owner(database: &Arc<Database>, state: &SessionState, made: Option<Object>) {
+    let Some(Object { kind, name }) = made else {
+        return;
+    };
+    let tx = state.current_tx();
+    if !object_exists(database, kind, &name, tx).await {
+        return;
+    }
+    let me = state.principal.name.as_str();
+    let relation = format!("@{kind}:{name}");
+    let owner = AclRow {
+        relation: relation.clone(),
+        grantee: me.to_string(),
+        privilege: "OWNER".to_string(),
+        grantor: me.to_string(),
+        grantable: false,
+    };
+    if let Err(e) = privileges::put(database, &owner, tx).await {
+        log::warn!("the owner of {kind} \"{name}\" could not be recorded: {e}");
+        return;
+    }
+    if kind == "function" || kind == "procedure" {
+        let defaults = privileges::DefaultKind::Functions.relation(me);
+        for d in privileges::load(database, tx).await.unwrap_or_default().into_iter().filter(|r| r.relation == defaults) {
+            let row = AclRow { relation: relation.clone(), grantor: me.to_string(), grantable: false, ..d };
+            let _ = privileges::put(database, &row, tx).await;
+        }
     }
 }
 
-/// Whether a function, procedure or domain named `name` exists.
-async fn routine_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
-    match kind {
-        "function" | "procedure" => crate::core::rql::functions::load(database, Some(name), tx)
-            .await
-            .map(|r| !r.is_empty())
-            // Unreadable: treat as existing, so it is not taken over.
-            .unwrap_or(true),
-        "domain" => crate::core::rql::domains::load(database, Some(&[name.to_string()]), tx)
-            .await
-            .map(|r| !r.is_empty())
-            .unwrap_or(true),
-        _ => true,
+/// Whether a function, procedure, domain or type named `name` exists.
+async fn object_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
+    let only = [name.to_string()];
+    let found = match kind {
+        "function" | "procedure" => crate::core::rql::functions::load(database, Some(name), tx).await.map(|r| !r.is_empty()),
+        "domain" => crate::core::rql::domains::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
+        _ => crate::core::rql::user_types::load(database, Some(&only), tx).await.map(|r| !r.is_empty()),
+    };
+    // Unreadable: treated as existing, so it is not taken over.
+    found.unwrap_or(true)
+}
+
+/// The refusal of an `ALTER` or `DROP SEQUENCE` by a role that does not own
+/// the sequence, and of an `OWNED BY` a table that is not its own. A sequence
+/// with no owner of its own is that of the tables that number their rows by
+/// it.
+pub(super) async fn sequence_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    statement: &crate::core::rql::sequence_catalog::SequenceStatement,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::sequence_catalog::{self, SequenceStatement};
+    if !state.role_rights() || state.principal.may_administer() {
+        return None;
     }
+    let tx = state.current_tx();
+    let me = state.principal.name.as_str();
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let rows = rows_with_own(&rows, me, &own);
+    let (changed, owned_by): (&[String], Option<&String>) = match statement {
+        SequenceStatement::Create { options, .. } => (&[][..], options.owned_by.as_ref()),
+        SequenceStatement::Alter { name, options, .. } => (std::slice::from_ref(name), options.owned_by.as_ref()),
+        SequenceStatement::Drop { names, .. } => (names.as_slice(), None),
+    };
+    for name in changed {
+        if !sequence_catalog::exists(database, name, tx).await || privileges::owns(&rows, me, name) {
+            continue;
+        }
+        let mut tables: Vec<String> = Vec::new();
+        if privileges::owner_of(&rows, name).is_none() {
+            tables.extend(sequence_catalog::implicit_sequences(database).into_iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| t));
+            let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+            tables.extend(kept.iter().filter_map(|d| d.owned_by.rsplit_once('.')).map(|(t, _)| t.to_string()));
+        }
+        if tables.is_empty() || !tables.iter().all(|t| privileges::owns(&rows, me, t)) {
+            return Some(("42501", format!("must be owner of sequence {name}")));
+        }
+    }
+    match owned_by.and_then(|column| column.rsplit_once('.')) {
+        Some((table, _)) => table_owner_refusal(database, &rows, me, table, tx).await,
+        None => None,
+    }
+}
+
+/// `rows`, and `me` the owner of each of `own`.
+fn rows_with_own(rows: &[AclRow], me: &str, own: &[&str]) -> Vec<AclRow> {
+    let owned = own.iter().map(|name| AclRow {
+        relation: name.to_string(),
+        grantee: me.to_string(),
+        privilege: "OWNER".into(),
+        grantor: me.to_string(),
+        grantable: false,
+    });
+    rows.iter().cloned().chain(owned).collect()
 }
 
 /// The privilege a write target needs, from the keyword written right
@@ -1487,7 +2061,7 @@ fn view_owner_refusal<'a>(
             return None;
         }
         for r in crate::core::rql::lock_set::relation_references(&view.definition) {
-            if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+            if engines_own(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                 continue;
             }
             if !privileges::allows(rows, owner, &r.name, privilege) {
@@ -1568,7 +2142,7 @@ pub(crate) async fn definer_refusal_of(
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
-                if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+                if engines_own(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
                 if !privileges::allows(&rows, owner, &r.name, "SELECT") {
@@ -1686,5 +2260,109 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     for d in defaults {
         let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: false };
         let _ = privileges::put(database, &row, tx).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::rql::lock_set::{relation_references, tokens_spanned};
+
+    fn used(sql: &str) -> TargetUse {
+        let columns = ["id".to_string(), "v".to_string()];
+        let of = |table: &str| if table == "oth" { vec!["id".to_string(), "w".to_string()] } else { Vec::new() };
+        let target = relation_references(sql).into_iter().find(|r| r.is_written()).expect(sql);
+        let insert = written_as(sql, target.span.start) == Some("INSERT");
+        target_use(sql, &target, insert, &columns, &of).expect(sql)
+    }
+
+    #[test]
+    fn a_write_reads_what_it_names_of_its_target() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("UPDATE sec SET v = 1", &[], false),
+            ("UPDATE sec s SET v = 1", &[], false),
+            ("DELETE FROM sec", &[], false),
+            ("UPDATE sec SET v = v + 1", &["v"], false),
+            ("UPDATE sec SET v = (ARRAY[1, id])[2]", &["id"], false),
+            ("UPDATE sec SET v = cardinality(ARRAY[1]), id = ARRAY[1, v][1]", &["v"], false),
+            ("UPDATE sec SET (id, v) = (1, 2) WHERE id = 3", &["id"], false),
+            ("UPDATE sec AS s SET v = 1 WHERE s.id = 3", &["id"], false),
+            ("UPDATE sec SET v = 1 RETURNING *", &[], true),
+            ("UPDATE sec SET v = 1 RETURNING 1, sec.*", &[], true),
+            ("DELETE FROM sec RETURNING sec", &[], true),
+            ("DELETE FROM sec WHERE v > 3", &["v"], false),
+            ("DELETE FROM sec RETURNING 1 AS v", &[], false),
+            // Another relation's columns are not the target's.
+            ("UPDATE sec SET v = o.id FROM oth o", &[], false),
+            ("UPDATE sec SET v = d.id FROM (SELECT 1 AS id) d", &[], false),
+            ("UPDATE sec SET v = (SELECT id FROM oth)", &[], false),
+            ("UPDATE sec SET v = (SELECT w FROM oth WHERE w = v)", &["v"], false),
+            ("UPDATE sec SET v = (SELECT id FROM oth o (a, b))", &["id"], false),
+            // What an INSERT adds is its own; a row that was there is not.
+            ("INSERT INTO sec (id, v) VALUES (1, 2) RETURNING *", &[], false),
+            ("INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO NOTHING", &[], false),
+            ("INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v", &[], false),
+            ("INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = sec.v + 1", &["v"], false),
+            ("INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 0 RETURNING *", &[], true),
+        ];
+        for (sql, reads, whole) in cases.iter().copied() {
+            let found = used(sql);
+            assert_eq!((found.reads.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), found.whole), (reads, whole), "{sql}");
+        }
+        let upsert = used("INSERT INTO sec VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 0, id = 1");
+        assert!(upsert.updates);
+        assert_eq!(upsert.set, ["v", "id"]);
+        assert!(!used("INSERT INTO sec VALUES (1, 2)").updates);
+    }
+
+    #[test]
+    fn the_words_of_ddl_end_where_a_quote_begins() {
+        assert_eq!(ddl_words("CREATE TABLE\"x\" (a int)")[..3], ["CREATE", "TABLE", ""]);
+        assert!(ddl_words("SELECT 1").is_empty());
+        assert!(creates_schema_object("CREATE TABLE\"x\" (a int)"));
+        assert!(creates_schema_object("CREATE/**/VIEW v AS SELECT 1"));
+        assert!(!creates_schema_object("CREATE TEMP TABLE\"x\" (a int)"));
+        assert!(creates_temp_object("CREATE TEMP TABLE\"x\" (a int)"));
+    }
+
+    #[test]
+    fn the_table_of_an_index_and_the_indexes_of_a_drop_are_read() {
+        let on = |sql: &str| indexed_table(&tokens_spanned(sql).0);
+        for sql in [
+            "CREATE INDEX\"i\" ON sec (v)",
+            "CREATE UNIQUE INDEX\"i\" ON sec (v)",
+            "CREATE INDEX ON sec (v)",
+            "CREATE INDEX on ON sec (v)",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS public.i ON ONLY public.sec USING btree (v)",
+        ] {
+            assert_eq!(on(sql).as_deref(), Some("sec"), "{sql}");
+        }
+        assert_eq!(on("CREATE INDEX i sec (v)"), None);
+        let dropped = |sql: &str| dropped_indexes(&tokens_spanned(sql).0);
+        assert_eq!(dropped("DROP INDEX CONCURRENTLY IF EXISTS a, public.\"B\" CASCADE;").unwrap(), ["a", "B"]);
+        assert_eq!(dropped("DROP INDEX\"a\"").unwrap(), ["a"]);
+        assert_eq!(dropped("DROP INDEX a b"), None);
+    }
+
+    #[test]
+    fn every_table_an_alter_or_a_drop_may_reach_is_named() {
+        let names = |sql: &str| changed_tables(sql).unwrap_or_default();
+        assert!(names("DROP TABLE a CASCADE, sec").contains(&"sec".to_string()));
+        assert!(names("ALTER TABLE IF x sec DROP COLUMN v").contains(&"sec".to_string()));
+        assert_eq!(names("ALTER TABLE ONLY sec ADD COLUMN z INT"), ["sec"]);
+        assert_eq!(changed_tables("ALTER TABLE"), None);
+    }
+
+    #[test]
+    fn an_object_is_named_as_its_statement_names_it() {
+        let names = |sql: &str| named_objects(sql).map(|n| (n.kind, n.names, n.creates));
+        assert_eq!(
+            names("CREATE OR REPLACE FUNCTION public . f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(("function", vec!["f".to_string()], true))
+        );
+        assert_eq!(names("DROP FUNCTION mine(), theirs()"), Some(("function", vec!["mine".to_string(), "theirs".to_string()], false)));
+        assert_eq!(names("DROP TYPE a, b"), Some(("type", vec!["a".to_string(), "b".to_string()], false)));
+        assert_eq!(names("DROP DOMAIN a, b"), Some(("domain", vec!["a".to_string(), "b".to_string()], false)));
+        assert_eq!(names("SELECT 1"), None);
     }
 }
