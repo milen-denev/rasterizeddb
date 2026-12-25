@@ -219,7 +219,14 @@ pub(crate) async fn applied(database: &Arc<Database>, tx: TxId) -> Result<(), St
     if put_off.is_empty() {
         return Ok(());
     }
-    validate_all(database, tx, &put_off).await
+    // (By its owner, as its statements were: a parent is locked for it.)
+    crate::core::mvcc::owner::under(
+        &database.transactions,
+        tx,
+        crate::core::mvcc::owner::OwnerKind::Replication,
+        validate_all(database, tx, &put_off),
+    )
+    .await
 }
 
 /// The block ended, committed or not: what it noted is forgotten.
