@@ -3837,6 +3837,8 @@ async fn a_default_is_asked_about_where_it_is_declared() {
         "CREATE FUNCTION emine() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''mine'')'",
         "CREATE TABLE plain (id INT, x BIGINT)",
         "CREATE TABLE parted (id INT, x BIGINT) PARTITION BY RANGE (id)",
+        "CREATE DOMAIN edom AS bigint DEFAULT 1",
+        "CREATE TABLE of_edom (id INT PRIMARY KEY, x edom)",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -3860,7 +3862,14 @@ async fn a_default_is_asked_about_where_it_is_declared() {
             format!("ALTER TABLE plain ALTER COLUMN x SET DEFAULT {default}"),
             format!("ALTER TABLE parted ALTER COLUMN x SET DEFAULT {default}"),
             format!("ALTER TABLE plain ADD COLUMN y BIGINT DEFAULT {default}"),
+            format!("ALTER DOMAIN edom SET DEFAULT {default}"),
         ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("permission denied for sequence es"), "{sql}: {e}");
+        }
+        #[cfg(feature = "columnar")]
+        {
+            let sql = format!("CREATE SETTLING TABLE no (id INT PRIMARY KEY, x BIGINT DEFAULT {default}) SETTLE WHEN (id < 0)");
             let e = refused(&db, &mut s, &sql).await;
             assert!(e.contains("permission denied for sequence es"), "{sql}: {e}");
         }
@@ -3875,6 +3884,17 @@ async fn a_default_is_asked_about_where_it_is_declared() {
         "CREATE TABLE later (id INT, x BIGINT DEFAULT (1 + nextval(lower('MINE'))))",
         "INSERT INTO later (id) VALUES (1)",
         "GRANT INSERT ON own, later TO eb",
+        "INSERT INTO of_edom (id) VALUES (1)",
+        "ALTER DOMAIN edom SET DEFAULT nextval('mine')",
+        "INSERT INTO of_edom (id) VALUES (2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM of_edom WHERE id = 1").await.as_deref(), Some("1"));
+    #[cfg(feature = "columnar")]
+    for sql in [
+        "CREATE SETTLING TABLE own_s (id BIGINT DEFAULT nextval('mine') PRIMARY KEY, a INT) SETTLE WHEN (a < 0)",
+        "INSERT INTO own_s (a) VALUES (1)",
     ] {
         ok(&db, &mut s, sql).await;
     }
