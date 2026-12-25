@@ -2367,6 +2367,18 @@ async fn merge_rows(
             Action::Insert { values: Some(values), .. } => values.iter().any(|value| has_a_query(value)),
             Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => false,
         };
+        // One value is worked out for rows that are alike: not where each is
+        // to have its own.
+        if let Action::Update(set) = &next.clause.action
+            && !keyed
+            && next.copies > 1
+            && set
+                .iter()
+                .enumerate()
+                .any(|(at, (_, value))| crate::core::sql_scan::may_answer_anew(value) && run.asked_once(next, at, value).is_none())
+        {
+            return Ok(Err(needs_a_key(merge)));
+        }
         if computed
             && let Err(e) = Box::pin(run.compute(state, next)).await?
         {

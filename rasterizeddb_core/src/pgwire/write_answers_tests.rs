@@ -1437,6 +1437,36 @@ async fn all_answer(db: &Arc<Database>, s: &mut Session, cases: &[(&str, Option<
     }
 }
 
+/// Rows that are alike, of a table without a key, are not given one value of a
+/// sequence between them by a `MERGE`: it says that it cannot tell them apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_does_not_give_equal_rows_one_value_of_a_sequence() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE k (a INT, v INT)", None),
+        ("CREATE TABLE src (a INT, c INT)", None),
+        ("CREATE SEQUENCE sq", None),
+        ("INSERT INTO k VALUES (1, 0), (1, 0), (2, 0)", None),
+        ("INSERT INTO src VALUES (1, 7)", None),
+    ])
+    .await;
+    let merge = |set: &str| format!("MERGE INTO k USING src ON k.a = src.a WHEN MATCHED THEN UPDATE SET v = {set}");
+    let refused = q(&db, &mut s, &merge("nextval('sq')")).await.unwrap_err();
+    assert!(refused.contains("0A000") && refused.contains("primary key"), "{refused}");
+    assert_eq!(cells(&db, &mut s, "SELECT a, v FROM k ORDER BY a, v").await, ["1,0", "1,0", "2,0"]);
+    // One value for the statement, and one that is the same for both.
+    ok(&db, &mut s, &merge("(SELECT nextval('sq') + 100)")).await;
+    let given = cells(&db, &mut s, "SELECT count(DISTINCT v), min(v) > 100 FROM k WHERE a = 1").await;
+    assert_eq!(given, ["1,t"]);
+    ok(&db, &mut s, &merge("src.c + abs(k.a)")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT a, v FROM k ORDER BY a, v").await, ["1,8", "1,8", "2,0"]);
+    // Rows that differ have a value each.
+    ok(&db, &mut s, "UPDATE k SET v = nextval('sq')").await;
+    ok(&db, &mut s, &merge("nextval('sq')")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT v) FROM k").await, ["3"]);
+}
+
 /// So does one in the list of an `INSERT … SELECT` and in a `SET`, run or put
 /// into the statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
