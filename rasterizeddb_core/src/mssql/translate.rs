@@ -22,7 +22,7 @@ use rclite::Arc;
 use super::lex::{Tok, Token, matching_paren, split_commas};
 use crate::core::database::Database;
 use crate::sqlcompat::{
-    call, find_top, ident_sql, kw, literal_str, quote_ident, render_text, wrap,
+    call, find_top, ident_sql, key_columns, key_items, key_operand, kw, literal_str, quote_ident, render_text, wrap,
 };
 
 /// A local variable's, or a function's, value.
@@ -6932,6 +6932,9 @@ struct Related {
     label: String,
     join: Join,
     on: Vec<Token>,
+    /// Something follows its name, alias and hints (TABLESAMPLE, an OPENJSON
+    /// read row by row).
+    more: bool,
     /// From inside a join in parentheses.
     nested: bool,
 }
@@ -7059,28 +7062,73 @@ fn old_hint(tokens: &[Token], at: usize) -> bool {
         && tokens.get(at + 2).is_some_and(|t| t.is_op(")"))
 }
 
+/// The alias of a table whose name ends before `at`, and where what is no
+/// alias, hint or OPTION (…) starts.
+fn alias_at(tokens: &[Token], at: usize) -> (Option<String>, usize) {
+    let past = |open: usize| matching_paren(tokens, open).map_or(tokens.len(), |c| c + 1);
+    let opens = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("("));
+    let hints = |mut k: usize| loop {
+        if old_hint(tokens, k) {
+            k = past(k);
+        } else if kw(tokens, k, "WITH") && opens(k + 1) {
+            k = past(k + 1);
+        } else {
+            return k;
+        }
+    };
+    let mut k = hints(at);
+    if kw(tokens, k, "AS") {
+        k += 1;
+    }
+    let alias = tokens.get(k).filter(|t| !is_clause_word(t)).and_then(|t| t.ident()).map(str::to_lowercase);
+    if alias.is_some() {
+        k = hints(k + 1);
+    }
+    if kw(tokens, k, "OPTION") && opens(k + 1) {
+        k = past(k + 1);
+    }
+    (alias, k)
+}
+
 fn related(written: Vec<Token>, join: Join, on: Vec<Token>) -> Related {
     let past = |open: usize| matching_paren(&written, open).map_or(written.len(), |c| c + 1);
     let opens = |k: usize| written.get(k).is_some_and(|t| t.is_op("("));
-    let (name, mut k) = match table_name_at(&written, 0) {
+    let (name, k) = match table_name_at(&written, 0) {
         // `f(…)`; `t (NOLOCK)` is a table under a hint.
         Some((_, after)) if opens(after) && !old_hint(&written, after) => (None, past(after)),
         Some((name, after)) => (Some(name), after),
         None if opens(0) => (None, past(0)),
         None => (None, 1),
     };
-    if old_hint(&written, k) {
-        k = past(k);
-    }
-    if kw(&written, k, "WITH") && opens(k + 1) {
-        k = past(k + 1);
-    }
-    if kw(&written, k, "AS") {
-        k += 1;
-    }
-    let alias = written.get(k).filter(|t| !is_clause_word(t)).and_then(|t| t.ident()).map(str::to_lowercase);
+    let (alias, end) = alias_at(&written, k);
+    let more = end < written.len();
     let label = alias.clone().or_else(|| name.clone()).unwrap_or_default();
-    Related { written, name, alias, label, join, on, nested: false }
+    Related { written, name, alias, label, join, on, more, nested: false }
+}
+
+/// Refuses a FROM clause of which the write would keep less than it says:
+/// more than a name, an alias and hints at the target (`own`), or a relation
+/// that `openjson::pass` joined standing in an ON.
+fn all_of_it_kept(related: &[Related], own: Option<usize>) -> Result<(), TsqlError> {
+    if own.and_then(|k| related.get(k)).is_some_and(|r| r.more) {
+        return Err(TsqlError::unsupported("a clause after the table that an UPDATE or a DELETE writes"));
+    }
+    let applied = |on: &[Token]| {
+        let mut depth = 0i32;
+        on.iter().any(|t| {
+            if t.is_op("(") {
+                depth += 1;
+            } else if t.is_op(")") {
+                depth -= 1;
+            }
+            depth == 0
+                && matches!(&t.tok, Tok::Raw(r) if r.starts_with("CROSS JOIN LATERAL ") || r.starts_with("LEFT JOIN LATERAL "))
+        })
+    };
+    if related.iter().any(|r| applied(&r.on)) {
+        return Err(TsqlError::unsupported("APPLY of an OPENJSON over a column after a JOIN in UPDATE or DELETE"));
+    }
+    Ok(())
 }
 
 /// `related` among the relations whose columns may keep a 100 ns digit:
@@ -7115,14 +7163,12 @@ fn target_of(related: &[Related], target: &str, bare: bool) -> Result<Option<usi
     Ok(first)
 }
 
-/// Refuses what stands between a write's target and its next clause when it
-/// joins (`DELETE FROM t JOIN n ON …`), which is no T-SQL.
+/// Refuses what stands between a write's target and its next clause and is
+/// no alias or hint (`DELETE FROM t JOIN n ON …`, `DELETE FROM t WHER id =
+/// 1`): it is not sent on, so the engine could not refuse it.
 fn only_a_target(rest: &[Token]) -> Result<(), TsqlError> {
-    if split_commas(rest).len() > 1 {
-        return Err(TsqlError::syntax("Incorrect syntax near ','."));
-    }
-    match find_top(rest, 0, &["JOIN", "APPLY", "USING"]) {
-        Some(k) => Err(TsqlError::syntax(format!("Incorrect syntax near '{}'.", rest[k].ident().unwrap_or_default()))),
+    match rest.get(alias_at(rest, 0).1) {
+        Some(t) => Err(TsqlError::syntax(format!("Incorrect syntax near '{}'.", render_text(std::slice::from_ref(t))))),
         None => Ok(()),
     }
 }
@@ -7187,6 +7233,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
         }
         // The target wherever it stands among them.
         let own = target_of(&related, &target_name, target_end == 1)?;
+        all_of_it_kept(&related, own)?;
         // The others to FROM, each ON to WHERE (inner joins only).
         let mut others: Vec<Vec<Token>> = Vec::new();
         for (k, r) in related.into_iter().enumerate() {
@@ -7384,6 +7431,7 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
                 .ok_or_else(|| TsqlError::unsupported("a DELETE over an outer join that does not name its table"))?;
             return delete_by_key(&tokens, &table, &label, f, output_at, cx);
         }
+        all_of_it_kept(&related, own)?;
         for (k, r) in related.into_iter().enumerate() {
             if own == Some(k) {
                 table = r.name.ok_or_else(|| TsqlError::unsupported("a DELETE from a derived table"))?;
@@ -7474,22 +7522,19 @@ fn delete_by_key(
     output: Option<usize>,
     cx: &mut Cx,
 ) -> Result<Forward, TsqlError> {
-    let key = primary_key(cx.env.database(), &name_key(table))
+    let ticks = tick_columns(cx.env, table);
+    let keys = key_columns(cx.env.database(), table)
         // A time's 100 ns digit is not in the column alone.
-        .filter(|k| !tick_columns(cx.env, table).iter().any(|(c, _)| c.eq_ignore_ascii_case(k)))
-        .ok_or_else(|| TsqlError::unsupported("a DELETE over an outer join from a table without a primary key of one column"))?;
+        .filter(|keys| !keys.iter().any(|k| ticks.iter().any(|(c, _)| c.eq_ignore_ascii_case(k))))
+        .ok_or_else(|| TsqlError::unsupported("a DELETE over an outer join from a table without a key"))?;
     if output.is_some_and(|o| o > from) {
         return Err(TsqlError::syntax("OUTPUT stands before FROM"));
     }
-    let mut select = vec![
-        Token::word("SELECT"),
-        Token::new(Tok::Quoted(label.to_string())),
-        Token::op("."),
-        Token::new(Tok::Quoted(key.clone())),
-    ];
+    let mut select = vec![Token::word("SELECT")];
+    select.extend(key_items(label, &keys));
     select.extend(tokens[from..].iter().cloned());
     let rows = render_text(&rewrite_select("", select, cx, false)?);
-    let mut statement = format!("DELETE FROM {} WHERE {} IN ({rows})", ident_sql(table), ident_sql(&key));
+    let mut statement = format!("DELETE FROM {} WHERE {} IN ({rows})", ident_sql(table), key_operand(&keys));
     let mut kind = Kind::Write;
     if let Some(at) = output {
         statement.push(' ');
@@ -9807,7 +9852,7 @@ mod tests {
     fn a_joined_write_keeps_its_conditions() {
         let e = env();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for sql in ["CREATE TABLE d (id INT PRIMARY KEY, v INT)", "CREATE TABLE heap (id INT, v INT)"] {
+        for sql in ["CREATE TABLE d (id INT PRIMARY KEY, v INT)", "CREATE TABLE heap (id INT, v INT)", "CREATE TABLE line (o INT, n INT, PRIMARY KEY (o, n))"] {
             let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
             let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
             assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
@@ -9834,6 +9879,13 @@ mod tests {
                 "DELETE a FROM d a LEFT JOIN n ON a.id = n.i WHERE n.i IS NULL",
                 "deletefromdwhereidin(selecta.idfromdaleftjoinnona.id=n.iwheren.iisnull)",
             ),
+            (
+                "DELETE a FROM line a LEFT JOIN n ON a.o = n.i WHERE n.v = 1",
+                "deletefromlinewhere(o,n)in(selecta.o,a.nfromlinealeftjoinnona.o=n.iwheren.v=1)",
+            ),
+            // Hints and OPTION name no rows.
+            ("DELETE FROM d WITH (ROWLOCK) WHERE id = 1", "deletefromdwhere(id=1)"),
+            ("DELETE a FROM d AS a WITH (ROWLOCK) OPTION (MAXDOP 1)", "deletefromdasa"),
         ] {
             assert_eq!(squashed(sql), expected, "{sql}");
         }
@@ -9855,6 +9907,14 @@ mod tests {
             ("DELETE dbo.a FROM d a JOIN n ON a.id = n.i", 8154),
             ("DELETE FROM d JOIN n ON d.id = n.i", 102),
             ("DELETE FROM d, n WHERE d.id = n.i", 102),
+            ("DELETE FROM d WHER id = 1", 102),
+            ("UPDATE d WHER id SET v = 1", 102),
+            ("DELETE d FROM d CROSS APPLY OPENJSON(d.v) j", 40000),
+            ("DELETE a FROM d a OUTER APPLY OPENJSON(a.v) j WHERE a.id > 0", 40000),
+            ("UPDATE d SET v = 1 FROM d CROSS APPLY OPENJSON(d.v) j", 40000),
+            ("DELETE d FROM d JOIN n ON d.id = n.i CROSS APPLY OPENJSON(n.j) j", 40000),
+            ("DELETE a FROM d a TABLESAMPLE (1 PERCENT)", 40000),
+            ("DELETE d FROM d TABLESAMPLE (1 PERCENT)", 40000),
         ] {
             assert_eq!(translate(sql, lex(sql).unwrap(), &e).err().map(|e| e.number), Some(number), "{sql}");
         }

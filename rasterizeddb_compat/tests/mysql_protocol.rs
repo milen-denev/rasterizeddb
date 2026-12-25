@@ -2439,4 +2439,25 @@ async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
         assert_eq!(ids, left, "{sql}");
     }
+    // Prepared, with a parameter: by a key of two columns, and over a CROSS
+    // JOIN.
+    c.execute("CREATE TABLE jw_l (o BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY (o, n))").await.unwrap();
+    c.execute("INSERT INTO jw_l VALUES (2, 1), (2, 2), (3, 1), (4, 1), (9, 1)").await.unwrap();
+    for (sql, y, left) in [
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.y = ? AND l.n = 1", 2i64, vec![22i64, 31, 41, 91]),
+        ("DELETE l FROM jw_l l CROSS JOIN jw_b b WHERE l.o = b.id AND b.y = ?", 3, vec![22, 41, 91]),
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.id IS NULL AND l.n = ?", 1, vec![22, 41]),
+    ] {
+        assert_eq!(sqlx::query(sql).bind(y).execute(&mut c).await.unwrap().rows_affected(), 1, "{sql}");
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT o * 10 + n FROM jw_l ORDER BY o, n").fetch_all(&mut c).await.unwrap();
+        assert_eq!(rows, left, "{sql}");
+    }
+    // Of two rows alike, the one the target's label names.
+    c.execute("CREATE TABLE jw_c (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    c.execute("INSERT INTO jw_c VALUES (1, 7), (2, 7)").await.unwrap();
+    let e = c.execute("DELETE jw_c FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id < jw_c.id").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1235), "{e}");
+    c.execute("DELETE z FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id > jw_c.id").await.unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_c").fetch_all(&mut c).await.unwrap();
+    assert_eq!(ids, [1]);
 }

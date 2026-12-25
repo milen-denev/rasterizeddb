@@ -4736,4 +4736,27 @@ async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
         batch(&mut c, sql).await.unwrap();
         assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), ids, "{sql}");
     }
+    // By a key of two columns.
+    batch(
+        &mut c,
+        "CREATE TABLE Pl (O int NOT NULL, N int NOT NULL, PRIMARY KEY (O, N)); INSERT INTO Pl VALUES (1, 1), (1, 2), (2, 1), (3, 1); \
+         INSERT INTO Pn VALUES (1)",
+    )
+    .await
+    .unwrap();
+    for (sql, left) in [
+        ("DELETE FROM Pl WHER O = 1", 4),
+        ("DELETE l FROM Pl l TABLESAMPLE (1 PERCENT)", 4),
+    ] {
+        assert!(batch(&mut c, sql).await.is_err(), "{sql}");
+        assert_eq!(int(&batch(&mut c, "SELECT O FROM Pl").await.unwrap()[0]).len(), left, "{sql}");
+    }
+    for (sql, left) in [
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 2", vec![11, 12, 31]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I IS NULL", vec![11, 12]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 1 AND l.N = 2", vec![11]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), left, "{sql}");
+    }
 }

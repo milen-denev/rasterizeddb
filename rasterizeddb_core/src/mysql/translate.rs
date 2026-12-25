@@ -31,6 +31,7 @@ use super::lex::{Mode, Tok, Token, matching_paren, split_commas};
 pub(crate) use crate::sqlcompat::{
     call, find_top, ident_sql, kw, literal_str, quote_ident, string_sql, wrap,
 };
+use crate::sqlcompat::{key_columns, key_items, key_operand};
 
 /// Tokens back to text. Never fails today; kept fallible so a rewrite that
 /// leaves something unrenderable can say so.
@@ -2851,6 +2852,46 @@ fn relations_of(sources: &[Token]) -> Vec<(String, String)> {
     relations
 }
 
+/// The label a multi-table DELETE names a target by (`a`, `db.a`, `a.*`).
+fn target_label(target: &[Token]) -> String {
+    let name = match target {
+        [name @ .., dot, star] if dot.is_op(".") && star.is_op("*") => name,
+        name => name,
+    };
+    name.last().and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or_default()
+}
+
+/// `DELETE a FROM t a LEFT JOIN u b ON … WHERE …`: the rows of `target` whose
+/// key is among those the join answers, in one statement.
+fn delete_by_key(tokens: &[Token], target: &[Token], from_at: usize, cx: &mut Cx) -> Result<Forward, MyError> {
+    if find_top(tokens, from_at, &["ORDER", "LIMIT"]).is_some() {
+        return Err(MyError::syntax("Incorrect usage of DELETE and ORDER BY or LIMIT"));
+    }
+    let where_at = find_top(tokens, from_at, &["WHERE"]);
+    let label = target_label(target);
+    let mut called = relations_of(&tokens[from_at + 1..where_at.unwrap_or(tokens.len())])
+        .into_iter()
+        .filter(|(_, l)| *l == label);
+    let (Some((table, _)), None) = (called.next(), called.next()) else {
+        return Err(MyError::new(1109, "42S02", format!("Unknown table '{label}' in MULTI DELETE")));
+    };
+    let keys = key_columns(cx.env.database(), &table)
+        .ok_or_else(|| MyError::unsupported("a multi-table DELETE of a table without a key"))?;
+    let mut select = vec![Token::word("SELECT")];
+    select.extend(key_items(&label, &keys));
+    select.extend(tokens[from_at..].iter().cloned());
+    let mut found = false;
+    let rows = render(&rewrite_select(b"", select, cx, false, &mut found)?)?;
+    Ok(Forward {
+        statements: vec![format!("DELETE FROM {} WHERE {} IN ({rows})", ident_sql(&table), key_operand(&keys))],
+        kind: Kind::Write,
+        found_rows: None,
+        params: 0,
+        deferred: Vec::new(),
+        system: Vec::new(),
+    })
+}
+
 /// Numbers the key tables of [`delete_several`], unique in the process.
 static MULTI_DELETE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2875,11 +2916,7 @@ fn delete_several(tokens: &[Token], targets: &[Vec<Token>], from_at: usize, cx: 
     let database = cx.env.database().clone();
     let mut picked: Vec<(String, String, String)> = Vec::new();
     for target in targets {
-        let mut name: &[Token] = target;
-        if name.len() >= 2 && name[name.len() - 1].is_op("*") && name[name.len() - 2].is_op(".") {
-            name = &name[..name.len() - 2];
-        }
-        let label = name.last().and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or_default();
+        let label = target_label(target);
         let Some((table, label)) = relations.iter().find(|(_, l)| *l == label).cloned() else {
             return Err(MyError::new(1109, "42S02", format!("Unknown table '{label}' in MULTI DELETE")));
         };
@@ -2961,20 +2998,20 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
             }
             return rewrite_delete(plain, cx);
         }
-        let join_at = find_top(sources, 0, &["JOIN", "INNER"])
+        let join_at = find_top(sources, 0, &["JOIN", "INNER", "CROSS"])
             .ok_or_else(|| MyError::unsupported("this form of multi-table DELETE"))?;
         // An outer or a NATURAL join, a USING: no condition of the DELETE
         // says what they join. The rows by the keys the join answers.
-        if find_top(&sources[..join_at], 0, &["LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN"]).is_some()
+        if find_top(&sources[..join_at], 0, &["LEFT", "RIGHT", "NATURAL", "STRAIGHT_JOIN"]).is_some()
             || find_top(sources, join_at, &["NATURAL", "USING"]).is_some()
         {
-            return delete_several(&tokens, &targets, from_at, cx);
+            return delete_by_key(&tokens, &targets[0], from_at, cx);
         }
         if split_commas(sources).len() > 1 {
             return Err(MyError::unsupported("this form of multi-table DELETE"));
         }
-        // Each inner join after the first table: its relation and its ON (a
-        // JOIN without ON is a cross join, its condition in the WHERE:
+        // Each inner or CROSS join after the first table: its relation and
+        // its ON (a JOIN without ON is a cross join, its condition in the WHERE:
         // Hibernate 6's form, `delete cc from a cc join b uc join c u where
         // …`, Keycloak's realm delete). `DELETE FROM first USING the others
         // WHERE every ON AND the WHERE`.
@@ -2983,14 +3020,14 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         let mut at = join_at;
         loop {
             let mut k = at;
-            if sources[k].is_word("INNER") {
+            if sources[k].is_word("INNER") || sources[k].is_word("CROSS") {
                 k += 1;
             }
             if !sources.get(k).is_some_and(|t| t.is_word("JOIN")) {
                 return Err(MyError::unsupported("this form of multi-table DELETE"));
             }
             let next = find_top(sources, k + 1, &["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"]);
-            if next.is_some_and(|n| ["LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"].iter().any(|w| sources[n].is_word(w))) {
+            if next.is_some_and(|n| ["LEFT", "RIGHT", "STRAIGHT_JOIN"].iter().any(|w| sources[n].is_word(w))) {
                 return Err(MyError::unsupported("an outer join in a multi-table DELETE"));
             }
             let end = next.unwrap_or(sources.len());
@@ -3010,11 +3047,18 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
             .and_then(|t| t.ident())
             .unwrap_or("")
             .to_lowercase();
-        let main_names: Vec<String> = main
-            .iter()
-            .filter_map(|t| t.ident().map(|s| s.to_lowercase()))
-            .collect();
-        if !main_names.contains(&target) {
+        // The relation called so, else the one table of that name. Of `c x
+        // JOIN c`, `c` is the second.
+        let relations = relations_of(sources);
+        let called = |by_label: bool| {
+            let name = |(table, label): &(String, String)| if by_label { *label == target } else { *table == target };
+            (relations.iter().filter(|r| name(*r)).count(), relations.first().is_some_and(name))
+        };
+        let first = match called(true) {
+            (0, _) => called(false) == (1, true),
+            is => is == (1, true),
+        };
+        if !first {
             return Err(MyError::unsupported(
                 "a multi-table DELETE whose target is not the first table",
             ));
@@ -5683,7 +5727,12 @@ mod tests {
     fn a_joined_write_keeps_its_conditions() {
         let e = env();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for sql in ["CREATE TABLE a (id INT PRIMARY KEY, x INT)", "CREATE TABLE b (id INT PRIMARY KEY, x INT)"] {
+        for sql in [
+            "CREATE TABLE a (id INT PRIMARY KEY, x INT)",
+            "CREATE TABLE b (id INT PRIMARY KEY, x INT)",
+            "CREATE TABLE line (o INT, n INT, PRIMARY KEY (o, n))",
+            "CREATE TABLE heap (id INT, x INT)",
+        ] {
             let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
             let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
             assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
@@ -5691,18 +5740,24 @@ mod tests {
         for from in [
             "a LEFT JOIN b ON a.id = b.id WHERE b.id IS NULL",
             "a RIGHT JOIN b ON a.id = b.id",
-            "a CROSS JOIN b WHERE a.id = b.id",
+            "a LEFT JOIN b ON a.id = b.id WHERE b.x = ?",
             "a NATURAL JOIN b",
             "a JOIN b USING (id)",
         ] {
             for sql in [format!("DELETE a FROM {from}"), format!("DELETE FROM a USING {from}")] {
+                // One statement: its reads and its write are of one moment.
                 let got = tr(&e, &sql);
-                assert!(got.starts_with("CREATE TEMP TABLE rdb_multi_delete_"), "{sql}: {got}");
-                assert!(got.contains("DELETE FROM a WHERE id IN (SELECT k0 FROM rdb_multi_delete_"), "{sql}: {got}");
+                assert!(got.starts_with("DELETE FROM a WHERE id IN (SELECT a.id FROM a "), "{sql}: {got}");
+                assert_eq!(got.contains("$1"), sql.contains('?'), "{sql}: {got}");
             }
         }
+        let got = tr(&e, "DELETE l FROM line l LEFT JOIN b ON l.o = b.id WHERE b.x = 1");
+        assert!(got.starts_with("DELETE FROM line WHERE (o, n) IN (SELECT l.o, l.n FROM line l LEFT JOIN "), "{got}");
         for (sql, expected) in [
             ("DELETE FROM a USING a JOIN b ON a.id = b.id", "DELETE FROM a USING b WHERE (a.id = b.id)"),
+            ("DELETE a FROM a CROSS JOIN b WHERE a.id = b.id", "DELETE FROM a USING b WHERE (a.id = b.id)"),
+            ("DELETE z FROM a z CROSS JOIN b WHERE z.id = b.id AND b.x = ?", "DELETE FROM a z USING b WHERE (z.id = b.id AND b.x = $1)"),
+            ("DELETE z FROM a z JOIN a ON z.x = a.x AND z.id > a.id", "DELETE FROM a z USING a WHERE (z.x = a.x AND z.id > a.id)"),
             ("UPDATE a z JOIN b ON z.id = b.id SET z.x = b.x", "UPDATE a z SET x = b.x FROM b WHERE (z.id = b.id)"),
         ] {
             assert_eq!(tr(&e, sql), expected, "{sql}");
@@ -5713,7 +5768,10 @@ mod tests {
             ("UPDATE a STRAIGHT_JOIN b ON a.id = b.id SET a.x = 1", 1235),
             ("UPDATE a, b SET a.x = 1 WHERE a.id = b.id", 1235),
             ("DELETE a FROM a, b JOIN c ON b.id = c.id WHERE a.id = b.id", 1235),
-            ("DELETE a FROM a LEFT JOIN b ON a.id = b.id WHERE a.x = ?", 1235),
+            ("DELETE a FROM a z JOIN a ON z.x = a.x AND z.id < a.id", 1235),
+            ("DELETE FROM a USING a z JOIN a ON z.x = a.x AND z.id < a.id", 1235),
+            ("DELETE a FROM a y JOIN a z ON y.x = z.x AND y.id < z.id", 1235),
+            ("DELETE heap FROM heap LEFT JOIN b ON heap.id = b.id", 1235),
             ("DELETE FROM a USING a z JOIN b ON z.id = b.id", 1109),
         ] {
             assert_eq!(err(&e, sql).code, code, "{sql}");
