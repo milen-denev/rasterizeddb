@@ -1,0 +1,46 @@
+//! Queries: subqueries that read the row around them, names in a sort, windows,
+//! functions in FROM and functions run for the rows of a statement. Every
+//! answer is PostgreSQL 18's.
+
+use super::k1_function_tests::agree;
+
+/// A set operation with a branch that has no FROM reads the row around it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branches_without_a_from_read_the_row_around_them() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text)", &[]),
+        ("insert into t values (1,10,'x'),(2,20,'y'),(3,30,null)", &[]),
+        ("create table d(k int primary key, a int)", &[]),
+        ("insert into d values (10,3),(20,2),(30,1)", &[]),
+        ("select id, (select 7 where false union all select t.id) from t order by id", &["1,1", "2,2", "3,3"]),
+        ("select id, (select 7 where false union all select a - 9) from t order by id", &["1,1", "2,11", "3,21"]),
+        ("select id, (values (t.id) union select t.id) from t order by id", &["1,1", "2,2", "3,3"]),
+        ("select id, (values (7) except values (t.id)) from t order by id", &["1,7", "2,7", "3,7"]),
+        ("select id, (select 7 where false union all values (t.id)) from t order by id", &["1,1", "2,2", "3,3"]),
+        ("select id, (select t.id intersect select 2) + 1 as z from t order by id", &["1,NULL", "2,3", "3,NULL"]),
+        ("select id, (select t.id union all select 7 limit 1) from t order by t.id", &["1,1", "2,2", "3,3"]),
+        ("select id, (select t.id union select t.id + 1) from t order by t.id", &["!21000"]),
+        ("select id, ((select 1 where false) union all (select t.id)) from t order by id", &["1,1", "2,2", "3,3"]),
+        ("select id, (select 1 where false union all select t.id order by 1 limit 1) from t order by id", &["1,1", "2,2", "3,3"]),
+        ("select id from t where (select t.id intersect select 2) is null order by id", &["1", "3"]),
+        ("select t.id, (select x.id union select t.id) from t join t x on x.id = t.id order by 1", &["1,1", "2,2", "3,3"]),
+        ("select id, (select 7 where false union all select d.a from d where d.k = t.a) from t order by id", &["1,3", "2,2", "3,1"]),
+        ("select id, (select 7 where false union all select d.a from d where k = b::int + t.a) from t where b is null", &["3,NULL"]),
+        ("select id, coalesce((select 7 where t.id > 1 union all select 8 where t.id < 2), 0) from t order by id", &["1,8", "2,7", "3,7"]),
+        ("select sum((select 7 where false union all select t.id)) from t", &["6"]),
+        ("select sum((select d.a from d where d.k = t.a union all select 7 where false)) from t", &["6"]),
+        ("select x.\"?column?\" from (select (select 7 where false union all select t.id) from t) x order by 1", &["1", "2", "3"]),
+        ("create function s1(int) returns int language sql as 'select 7 where false union all select $1'", &[]),
+        ("create function s2(x int) returns int language sql as 'select 7 where x > 1 union all select 8 where x < 2'", &[]),
+        ("create function s3(x int) returns int language sql as 'select x union select a from d where k = x * 1000'", &[]),
+        ("create function s4(x int) returns int language sql as '(select 7 where false) union all (select x)'", &[]),
+        ("select id, s1(id), s2(id), s3(id), s4(id) from t order by id", &["1,1,8,1,1", "2,2,7,2,2", "3,3,7,3,3"]),
+        ("select id from t where s2(id) = 7 order by id", &["2", "3"]),
+        ("select sum(s1(id)) from t", &["6"]),
+        ("update t set a = (select 7 where false union all select t.a + 1) where id < 3 returning id, a", &["1,11", "2,21"]),
+        ("update t set a = (select 1 intersect select t.id) where id = 3 returning id, a", &["3,NULL"]),
+        ("delete from t where (select t.id intersect select 2) = 2 returning id", &["2"]),
+    ])
+    .await;
+}
+

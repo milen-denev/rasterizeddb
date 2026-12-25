@@ -967,7 +967,14 @@ fn starts_with_word_end(text: &str, word: &str) -> bool {
 /// The subquery `inner` (`SELECT expr [AS a] FROM …`) with its one value
 /// named [`VALUE`], and the name PostgreSQL gives its column.
 pub(super) fn value_body(inner: &str) -> Result<(String, String), String> {
-    let inner = inner.trim();
+    // A set operation whose first branch has no FROM: what is read below is
+    // another branch's.
+    let of_rows = {
+        let set = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|w| find_keyword(inner, w, 0)).min();
+        set.filter(|&set| find_keyword(inner, "FROM", 0).is_none_or(|from| set < from))
+            .and_then(|_| super::from_less_values::rows_of_branches(inner))
+    };
+    let inner = of_rows.as_deref().unwrap_or(inner).trim();
     let Some(from) = find_keyword(inner, "FROM", 0) else {
         return Err("a correlated scalar subquery without FROM is not supported yet".to_string());
     };

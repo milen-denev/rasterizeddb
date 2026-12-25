@@ -5651,6 +5651,26 @@ pub fn in_own_parentheses(text: &str) -> String {
     if !inner.is_empty() && at >= inner.len() || call { inner.to_string() } else { format!("({inner})") }
 }
 
+/// Whether the parenthesis at `open` holds the arguments of a call: a name is
+/// before it, and no word of the language that a query follows.
+fn is_a_calls(sql: &str, open: usize) -> bool {
+    const WORDS: &[&str] = &[
+        "ALL", "AND", "ANY", "ARRAY", "AS", "BETWEEN", "BY", "CASE", "DISTINCT", "ELSE", "EXCEPT", "EXISTS", "FROM", "HAVING", "ILIKE",
+        "IN", "INTERSECT", "IS", "JOIN", "LATERAL", "LIKE", "LIMIT", "MATERIALIZED", "NOT", "OFFSET", "ON", "OR", "RETURNING", "SELECT",
+        "SOME", "SYMMETRIC", "THEN", "UNION", "USING", "VALUES", "WHEN", "WHERE",
+    ];
+    let before = sql[..open].trim_end();
+    if before.ends_with('"') {
+        return true;
+    }
+    let start = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |at| at + 1);
+    // (`INSERT INTO s.t ((SELECT …))`.)
+    let named = before.bytes().rposition(|b| !is_identifier_byte(b) && b != b'.').map_or(0, |at| at + 1);
+    let head = before[..named].trim_end();
+    let target = head.len() >= 4 && head.as_bytes()[head.len() - 4..].eq_ignore_ascii_case(b"INTO");
+    start < before.len() && !target && !WORDS.iter().any(|word| before[start..].eq_ignore_ascii_case(word))
+}
+
 /// The words that begin a clause after the parentheses around a query.
 const OUTER_CLAUSES: [&str; 5] = ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
 
@@ -5704,6 +5724,13 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
             i += 1;
             continue;
         };
+        // `sum((SELECT … UNION …))`: a pair is the call's, the other the
+        // subquery's.
+        let inside = text[i + 1..close].trim();
+        if inside.starts_with('(') && matching_close(inside, 0) == Some(inside.len() - 1) && is_a_calls(text, i) {
+            i += 1;
+            continue;
+        }
         if let Cow::Owned(plain) = plain_branch_parentheses(&text[i + 1..close]) {
             if starts_with_keyword(plain.trim_start(), "SELECT") {
                 crate::core::cancel::text_read(text.len());
@@ -11592,6 +11619,10 @@ mod branch_parentheses_tests {
         assert_eq!(nested("SELECT a FROM t WHERE a IN ((SELECT 1) UNION (SELECT 2))"), "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT 2)");
         assert_eq!(nested("SELECT EXISTS ((SELECT 1) EXCEPT (SELECT 1))"), "SELECT EXISTS (SELECT 1 EXCEPT SELECT 1)");
         assert_eq!(nested("SELECT ((SELECT 1) UNION (SELECT 1)) AS one"), "SELECT (SELECT 1 UNION SELECT 1) AS one");
+        // The parentheses of a call are its own.
+        assert_eq!(nested("SELECT sum((SELECT 1 UNION SELECT 1)) FROM t"), "SELECT sum((SELECT 1 UNION SELECT 1)) FROM t");
+        assert_eq!(nested("SELECT sum(((SELECT 1) UNION (SELECT 1))) FROM t"), "SELECT sum((SELECT 1 UNION SELECT 1)) FROM t");
+        assert_eq!(nested("SELECT 1 IN ((SELECT 1 UNION SELECT 1))"), "SELECT 1 IN (SELECT 1 UNION SELECT 1)");
         assert_eq!(nested("SELECT a FROM t WHERE a IN (SELECT 1 UNION (SELECT b FROM u))"), "SELECT a FROM t WHERE a IN (SELECT 1 UNION SELECT b FROM u)");
         // A group inside a group.
         assert_eq!(

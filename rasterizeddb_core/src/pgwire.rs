@@ -341,6 +341,8 @@ mod n1_catalog_tests;
 #[cfg(test)]
 mod n1_function_tests;
 #[cfg(test)]
+mod o1_query_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;

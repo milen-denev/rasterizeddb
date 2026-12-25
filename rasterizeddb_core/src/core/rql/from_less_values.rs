@@ -14,6 +14,9 @@
 //! may give several rows, a `LIMIT`) is given a relation of one row to read,
 //! and is then a correlated subquery like any other.
 //!
+//! So is a set operation with such a branch, `(SELECT 7 WHERE false UNION ALL
+//! SELECT cu.id)`: a query over the rows of its branches ([`rows_of_branches`]).
+//!
 //! One that reads nothing around it is left as it is written: it is answered
 //! once, not for each row.
 //!
@@ -32,6 +35,11 @@ const ROUNDS: usize = 32;
 
 /// The relation of one row.
 const ONE_ROW: &str = "FROM (SELECT 1 AS __rdb_none) AS __rdb_rows";
+
+/// The rows of a set operation's branches, and their column where PostgreSQL
+/// names it `?column?`.
+const OF_BRANCHES: &str = "__of_branches";
+const ONE_COLUMN: &str = "__one_value";
 
 /// Words a value follows.
 const BEFORE_A_VALUE: &[&str] = &[
@@ -126,14 +134,15 @@ fn rewrite(sql: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         // The last ones first: one inside another starts after it.
         for open in (0..t.t.len()).rev() {
-            if !(t.paren(open) && t.is(open + 1, "SELECT")) {
+            if !(t.paren(open) && (t.is_any(open + 1, &["SELECT", "VALUES"]) || t.paren(open + 1))) {
                 continue;
             }
             let end = t.t[t.t[open].mate].end;
             if edits.last().is_some_and(|(from, to, _)| *from < end && *to > t.t[open].start) {
                 continue;
             }
-            if let Some(edit) = value_of(&t, open, own) {
+            let edit = if t.is(open + 1, "SELECT") { value_of(&t, open, own) } else { None };
+            if let Some(edit) = edit.or_else(|| set_of_rows(&t, open)) {
                 edits.push(edit);
             }
         }
@@ -158,8 +167,95 @@ fn may_have_one(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     memchr::memchr_iter(b'(', bytes).any(|at| {
         let rest = bytes[at + 1..].trim_ascii_start();
-        rest.len() > 6 && rest[..6].eq_ignore_ascii_case(b"SELECT")
+        rest.len() > 6 && (rest[..6].eq_ignore_ascii_case(b"SELECT") || rest[..6].eq_ignore_ascii_case(b"VALUES"))
     })
+}
+
+/// The edit that has a set operation read as a value select from the rows of
+/// its branches, where one with no `FROM` reads the row around it: the readers
+/// of a correlated subquery know one by its `FROM`.
+fn set_of_rows(t: &Text<'_>, open: usize) -> Option<(usize, usize, String)> {
+    let close = t.t[open].mate;
+    let mut branches: Vec<(usize, usize)> = Vec::new();
+    let mut from = open + 1;
+    while let Some(at) = t.find(from, close, SETS) {
+        branches.push((from, at));
+        from = if t.is_any(at + 1, &["ALL", "DISTINCT"]) { at + 2 } else { at + 1 };
+    }
+    if branches.is_empty() {
+        return None;
+    }
+    branches.push((from, close));
+    let reads = |&(lo, hi): &(usize, usize)| lo < hi && t.find(lo, hi, &["FROM"]).is_none() && reads_around(t.span(lo, hi));
+    if !branches.iter().any(reads) || !matches!(place_of(t, open)?, Place::Value) {
+        return None;
+    }
+    let text = rows_of_branches_in(t, open + 1, close)?;
+    Some((t.t[open].start, t.t[close].end, format!("({text})")))
+}
+
+/// `query`, a set operation of one column, as a `SELECT` of that column from
+/// its rows, under the name it has. `None` for any other query.
+pub(super) fn rows_of_branches(query: &str) -> Option<String> {
+    let t = Text::new(query)?;
+    t.find(0, t.t.len(), SETS)?;
+    rows_of_branches_in(&t, 0, t.t.len())
+}
+
+fn rows_of_branches_in(t: &Text<'_>, lo: usize, hi: usize) -> Option<String> {
+    // The first branch names the column, in however many parentheses.
+    let (mut first, mut end) = (lo, t.find(lo, hi, SETS).unwrap_or(hi));
+    let (name, edit) = loop {
+        if t.paren(first) && t.t[first].mate < end {
+            (first, end) = (first + 1, t.t[first].mate);
+            end = t.find(first, end, SETS).unwrap_or(end);
+            continue;
+        }
+        if t.is(first, "VALUES") {
+            if !t.paren(first + 1) || t.split(first + 2, t.t[first + 1].mate).len() != 1 {
+                return None;
+            }
+            break ("column1".to_string(), None);
+        }
+        if !t.is(first, "SELECT") {
+            return None;
+        }
+        let list = if t.is_any(first + 1, &["DISTINCT", "ALL"]) { first + 2 } else { first + 1 };
+        if t.is(list, "ON") {
+            return None;
+        }
+        let clauses = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+        let list_end = t.find(list, end, &clauses).unwrap_or(end);
+        if list_end <= list || t.split(list, list_end).len() != 1 {
+            return None;
+        }
+        if t.kind(list_end - 1) == Some(Kind::Star) {
+            // `SELECT * FROM (…) x`, as a branch in parentheses is written.
+            if list + 1 != list_end || !t.is(list_end, "FROM") || !t.paren(list_end + 1) {
+                return None;
+            }
+            (first, end) = (list_end + 2, t.t[list_end + 1].mate);
+            end = t.find(first, end, SETS).unwrap_or(end);
+            continue;
+        }
+        let item = t.span(list, list_end);
+        let (expression, alias) = super::lexer_query::split_alias(item);
+        if let Some(alias) = alias {
+            let quoted = item.ends_with('"');
+            break (if quoted { alias.trim_matches('"').to_string() } else { alias.to_ascii_lowercase() }, None);
+        }
+        let name = figure_name(expression);
+        let named = if name == "?column?" { ONE_COLUMN } else { name.as_str() };
+        let at = t.t[list_end - 1].end;
+        break (name.clone(), Some((at, format!(" AS {}", quote_ident(named)))));
+    };
+    let (start, stop) = (t.t[lo].start, t.t[hi - 1].end);
+    let rows = match edit {
+        Some((at, alias)) => format!("{}{alias}{}", &t.sql[start..at], &t.sql[at..stop]),
+        None => t.sql[start..stop].to_string(),
+    };
+    let named = if name == "?column?" { ONE_COLUMN } else { name.as_str() };
+    Some(format!("SELECT {OF_BRANCHES}.{} AS {} FROM ({rows}) AS {OF_BRANCHES}", quote_ident(named), quote_ident(&name)))
 }
 
 /// Where a subquery stands.
@@ -557,6 +653,43 @@ mod tests {
             ("SELECT (SELECT (SELECT max(k) FROM od WHERE cid = cu.id)) FROM cu", "SELECT ((SELECT max(k) FROM od WHERE cid = cu.id)) AS \"max\" FROM cu"),
         ] {
             assert_eq!(seen(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_set_operation_that_reads_its_row_is_a_query_over_its_rows() {
+        for (sql, expected) in [
+            (
+                "SELECT id, (SELECT 7 WHERE false UNION ALL SELECT cu.id) FROM cu",
+                "SELECT id, (SELECT __of_branches.\"__one_value\" AS \"?column?\" FROM (SELECT 7 AS \"__one_value\" WHERE false UNION ALL SELECT cu.id) AS __of_branches) FROM cu",
+            ),
+            (
+                "SELECT id, (VALUES (cu.id) UNION SELECT cu.id) FROM cu",
+                "SELECT id, (SELECT __of_branches.\"column1\" AS \"column1\" FROM (VALUES (cu.id) UNION SELECT cu.id) AS __of_branches) FROM cu",
+            ),
+            (
+                "SELECT id FROM cu WHERE (SELECT cu.id INTERSECT SELECT 2) = 2",
+                "SELECT id FROM cu WHERE (SELECT __of_branches.\"id\" AS \"id\" FROM (SELECT cu.id AS \"id\" INTERSECT SELECT 2) AS __of_branches) = 2",
+            ),
+            (
+                "SELECT id, (SELECT * FROM (SELECT 1 WHERE false) AS __rdb_first UNION ALL SELECT cu.id) FROM cu",
+                "SELECT id, (SELECT __of_branches.\"__one_value\" AS \"?column?\" FROM (SELECT * FROM (SELECT 1 AS \"__one_value\" WHERE false) AS __rdb_first UNION ALL SELECT cu.id) AS __of_branches) FROM cu",
+            ),
+            (
+                "SELECT (SELECT max(k) AS M FROM od UNION SELECT cu.id ORDER BY m LIMIT 1) FROM cu",
+                "SELECT (SELECT __of_branches.\"m\" AS \"m\" FROM (SELECT max(k) AS M FROM od UNION SELECT cu.id ORDER BY m LIMIT 1) AS __of_branches) FROM cu",
+            ),
+        ] {
+            assert_eq!(seen(sql), expected, "{sql}");
+        }
+        for sql in [
+            "SELECT (SELECT 1 UNION SELECT 1) FROM cu",
+            "SELECT id FROM cu WHERE EXISTS (SELECT cu.id EXCEPT SELECT 2)",
+            "SELECT x FROM cu, LATERAL (SELECT cu.id AS x UNION ALL SELECT 2) l",
+            "SELECT 1 FROM (SELECT x UNION SELECT y) l",
+            "SELECT (SELECT cu.id, 1 UNION SELECT 2, 3) FROM cu",
+        ] {
+            assert_eq!(seen(sql), "as written", "{sql}");
         }
     }
 
