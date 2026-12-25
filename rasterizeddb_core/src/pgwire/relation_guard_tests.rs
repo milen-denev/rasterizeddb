@@ -1900,7 +1900,7 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "INSERT INTO sal VALUES (1, 'ann', 's1', 2), (2, 'bob', 's2', 2), (3, 'cy', 's3', 2)",
         "CREATE FUNCTION greet(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT k || name FROM sal WHERE id = 1'",
         "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
-        "CREATE FUNCTION name_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT name FROM sal WHERE id = k'",
+        "CREATE FUNCTION name_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT s.name FROM sal s WHERE s.id = k'",
         "CREATE FUNCTION nested(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT greet(k)'",
         "CREATE FUNCTION pl(k text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT k || name FROM sal WHERE id = 1); END $$",
         "GRANT CREATE ON SCHEMA public TO worker",
