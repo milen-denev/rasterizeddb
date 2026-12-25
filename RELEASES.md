@@ -73,6 +73,11 @@ This release keeps the databases of different customers on one server further ap
 - **An empty statement in the extended protocol** is answered with EmptyQueryResponse, as in PostgreSQL. It was an error (26000).
 - **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
 - **A function a view calls needs EXECUTE from the role that reads the view**, as in PostgreSQL (42501). Every role has it unless it was revoked from PUBLIC: where it was, grant it to the readers of the view. What a `SECURITY DEFINER` function reads is asked of its owner in a view too. A role that reads a view over another view needs nothing new, but the owner of each view under it does need its rights, whoever owns the one above.
+- **Each overload of a function has its own owner, `EXECUTE` grants and `SECURITY DEFINER`**, as in PostgreSQL. They were kept for the name, so a `CREATE`, `DROP` or `GRANT` of one overload changed the others. `GRANT` and `REVOKE` that name argument types are for that overload, and fail with 42883 where there is none that takes as many; without a list of types they are for all of the name. What 1.2.9 recorded holds for every overload until one is changed.
+- **`nextval`, `currval` and `setval` ask for the sequence's privilege wherever they are written**, as in PostgreSQL (42501). Only a call that named its sequence as a literal in the statement itself was asked about; one in a function's body or a view's query, or with a computed name (`nextval(n)`), was not. Grant USAGE on the sequence to the roles that call such a function or read such a view, or make the function `SECURITY DEFINER`, whose calls are its owner's. A column's default still needs only the right to write the row, but the role that declares it needs the right to the sequences it takes values from, in a function it calls and in a partitioned table too. A default that computes the name for each row asks the role that writes the row: grant it USAGE. Look over the defaults that roles declared on 1.2.9 with `SELECT table_name, column_name, column_default FROM information_schema.columns WHERE column_default LIKE '%val%'`, which are not asked about again.
+- **MySQL and SQL Server procedures have an owner**, the login that creates them. Only it and a superuser may `ALTER`, `CREATE OR ALTER` or `DROP` one (error 1142 or 229), and creating one needs CREATE on the schema. A procedure made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed.
+- **`EXEC sp_rdb_record_names` records names only for tables the login owns** (error 229), or for any as a superuser. Run it as the owner of the tables the script makes.
+- **`pg_sequences.last_value` is NULL for a role that may not read the sequence**, as in PostgreSQL: it takes USAGE or SELECT on it, or SELECT on the table for a `SERIAL` or identity column's. `pg_dump` needs the same.
 - **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
 - **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
 - **A sequence that 1.2.9 renamed has no owner under its new name**, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. The log names the owners whose relation is not there at the start.
@@ -82,6 +87,11 @@ This release keeps the databases of different customers on one server further ap
 ### Going back to 1.2.9
 
 A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings first.
+
+1.2.9 keeps the rights of a function by its name, and what it changes there is for every overload when you update again. Two changes it makes to a function with overloads that have different rights are not seen by 1.2.10, on a 1.2.9 node of a mixed group too. Repeat them on 1.2.10:
+
+- **A `GRANT` or `REVOKE` that one of the overloads had already**: `REVOKE EXECUTE ON FUNCTION f(int, int) FROM PUBLIC` when only `f(int)` was revoked. Until it is repeated, `f(int, int)` is open to PUBLIC.
+- **A `CREATE OR REPLACE` without `SECURITY DEFINER`** of the one overload that had it. Until it is repeated, the new body runs with the rights of the function's owner.
 
 ## 1.2.9 (2026-12-22)
 

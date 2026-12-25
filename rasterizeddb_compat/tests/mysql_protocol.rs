@@ -2666,3 +2666,36 @@ async fn mysql_a_set_list_reads_what_it_assigned() {
         assert_eq!(got, row, "{sql}");
     }
 }
+
+/// A procedure is its maker's to drop: another login's DROP and CREATE put a
+/// body of its own under the name, which ran with the rights of who called it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_procedures_have_an_owner() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    for user in ["maker", "other"] {
+        root.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw1234'"))).await.unwrap();
+    }
+    let login = |user: &str| format!("mysql://{user}:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut maker = sqlx::MySqlConnection::connect(&login("maker")).await.unwrap();
+    let mut other = sqlx::MySqlConnection::connect(&login("other")).await.unwrap();
+    postgres(&s).await.batch_execute("GRANT CREATE ON SCHEMA public TO maker, other").await.unwrap();
+    root.execute("CREATE PROCEDURE monthly() SELECT 1 AS n").await.unwrap();
+    maker.execute("CREATE PROCEDURE mine() SELECT 2 AS n").await.unwrap();
+    for sql in ["DROP PROCEDURE monthly", "DROP PROCEDURE IF EXISTS monthly", "DROP PROCEDURE mine"] {
+        let e = other.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1142), "{sql}: {e}");
+    }
+    assert!(maker.execute("DROP PROCEDURE monthly").await.is_err());
+    other.execute("CALL mine()").await.unwrap();
+    // Its own, and again under the name.
+    maker.execute("DROP PROCEDURE mine").await.unwrap();
+    other.execute("CREATE PROCEDURE mine() SELECT 3 AS n").await.unwrap();
+    assert!(maker.execute("DROP PROCEDURE mine").await.is_err());
+    other.execute("DROP PROCEDURE IF EXISTS nothere").await.unwrap();
+    root.execute("DROP PROCEDURE mine").await.unwrap();
+    // CREATE on the schema is asked for, as of a function.
+    postgres(&s).await.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC, other").await.unwrap();
+    assert!(other.execute("CREATE PROCEDURE late() SELECT 4 AS n").await.is_err());
+}

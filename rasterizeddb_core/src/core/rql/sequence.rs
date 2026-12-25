@@ -806,6 +806,9 @@ pub mod session {
     pub struct Scope {
         pub database: u64,
         pub values: Arc<Mutex<SessionSequences>>,
+        /// Whose rights the calls are held to; `None` for a superuser and
+        /// for the engine's own text.
+        pub asked: Option<Arc<crate::core::rql::sequence_rights::Asked>>,
     }
 
     tokio::task_local! {
@@ -836,6 +839,11 @@ pub mod session {
     /// The scope's database, when a statement set one.
     pub fn database() -> Option<u64> {
         SCOPE.try_with(|s| s.database).ok()
+    }
+
+    /// Whose rights the statement's calls are held to, if anyone's.
+    pub(crate) fn asked() -> Option<Arc<crate::core::rql::sequence_rights::Asked>> {
+        SCOPE.try_with(|s| s.asked.clone()).ok().flatten()
     }
 
     pub(super) fn record(name: &str, value: i64) {

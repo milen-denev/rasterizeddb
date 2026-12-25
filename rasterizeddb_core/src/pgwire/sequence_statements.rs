@@ -5,6 +5,7 @@
 use super::*;
 use crate::core::rql::sequence;
 use crate::core::rql::sequence_catalog::{self, SequenceDef, SequenceStatement};
+use crate::core::rql::sequence_rights::{self, Asked};
 
 fn read_only(state: &SessionState) -> bool {
     state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
@@ -189,11 +190,88 @@ pub(super) async fn prepare_statement(
     }
 }
 
+/// Whose rights the sequence calls of a statement of this session are held to
+/// where they run (`sequence_rights`): the role's, as `prepare_calls` asks
+/// about those the statement names, and for a step of another statement who
+/// that one's are.
+pub(super) fn asked_of(database: &Arc<Database>, state: &SessionState) -> Option<std::sync::Arc<Asked>> {
+    if state.principal.may_administer() {
+        return None;
+    }
+    let role = state.principal.name.as_str();
+    match sequence::session::asked().filter(|around| around.role() == role) {
+        Some(around) => Some(around),
+        None if state.role_rights() => {
+            let own = state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone()));
+            Some(Asked::of(database, role, own.collect()))
+        }
+        None => None,
+    }
+}
+
+/// Before `stmt` runs: the privileges the sequence functions in it are judged
+/// by ([`asked_of`]). One it has no word of is not called.
+pub(super) async fn read_rights(database: &Arc<Database>, tx: Option<TxId>, asked: Option<&Asked>, stmt: &str) {
+    use crate::core::rql::privileges;
+    let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
+    let Some(asked) = asked else {
+        return;
+    };
+    if !(has(b"nextval") || has(b"currval") || has(b"setval")) {
+        // A column's default may call one all the same. It is judged by the
+        // cached rows (`Asked::may`): read here while there are none, as
+        // after a GRANT of this block.
+        if privileges::cached(database).is_none()
+            && (has(b"INSERT") || has(b"COPY") || has(b"UPDATE") || has(b"MERGE"))
+            && let Ok(rows) = privileges::load_shared(database, tx).await
+        {
+            asked.read(rows, Vec::new());
+        }
+        return;
+    }
+    // (None read is every call refused.)
+    let Ok(rows) = privileges::load_shared(database, tx).await else {
+        return;
+    };
+    // The sequences that have an owner and are a column's of a table all the
+    // same: those of any name when a call computes its.
+    let mut serials = Vec::new();
+    let named = sequence_catalog::calls_in(stmt);
+    let any = sequence_catalog::computes_a_name(stmt);
+    if any || named.iter().any(|(func, name)| !sequence_rights::allowed(&rows, asked.role(), func, name, || None)) {
+        for (name, table, column) in sequence_catalog::implicit_sequences(database) {
+            if (any || named.iter().any(|(_, n)| *n == name))
+                && privileges::owner_of(&rows, &name).is_some()
+                && sequence::sequence_name(&table, &column) == name
+                && made_with(database, &rows, &name, &table, tx).await
+            {
+                serials.push((name, table));
+            }
+        }
+    }
+    asked.read(rows, serials);
+}
+
+/// The refusal when who makes the declaration `stmt` has no right to a
+/// sequence that a default or another expression it keeps takes values from
+/// (`sequence_rights::Asked::declared`), in the body of a function it calls
+/// too; `None` for any other statement.
+pub(super) async fn declared_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::{functions, lock_set};
+    let asked = sequence::session::asked()?;
+    // (A `CREATE TABLE … AS` runs its query, and keeps none.)
+    if !lock_set::is_declaration(stmt) || lock_set::declared_queries(stmt).1 {
+        return None;
+    }
+    // (An error of the functions' is the statement's when it writes them out.)
+    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked)).await.ok().flatten();
+    let text = inlined.as_deref().unwrap_or(stmt);
+    read_rights(database, tx, Some(&asked), text).await;
+    asked.declared(text).err().map(|e| ("42501", e))
+}
+
 /// The refusal when `role` may not make the sequence calls `stmt` makes
-/// (R2), as PostgreSQL checks them: `nextval` needs USAGE or UPDATE,
-/// `currval` USAGE or SELECT, `setval` UPDATE. A SERIAL or identity
-/// column's sequence, which has no ACL of its own here, is its table's: a
-/// write to the table lets it advance, a read lets it be read.
+/// ([`sequence_rights::allowed`]).
 async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: &str) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     let calls = sequence_catalog::calls_in(stmt);
@@ -205,22 +283,11 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
     };
     let mut implicit = None;
     for (func, name) in calls {
-        let explicit = privileges::owner_of(&rows, &name).is_some();
-        let (relation, needs): (String, &[&str]) = if explicit {
-            (name.clone(), match func {
-                "nextval" => &["USAGE", "UPDATE"],
-                "currval" => &["USAGE", "SELECT"],
-                _ => &["UPDATE"],
-            })
-        } else {
+        let table_of = || {
             let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
-            match all.iter().find(|(s, _, _)| *s == name) {
-                Some((_, table, _)) => (table.clone(), if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] }),
-                // Neither owned nor a column's: a superuser's alone.
-                None => (name.clone(), &["USAGE"]),
-            }
+            all.iter().find(|(s, _, _)| *s == name).map(|(_, table, _)| table.clone())
         };
-        if !needs.iter().any(|p| privileges::allows(&rows, role, &relation, p)) {
+        if !sequence_rights::allowed(&rows, role, func, &name, table_of) {
             return Some(("42501", format!("permission denied for sequence {name}")));
         }
     }
@@ -238,16 +305,27 @@ pub(super) async fn table_of_serial(
     name: &str,
     tx: Option<TxId>,
 ) -> Option<String> {
-    use crate::core::rql::privileges::owner_of;
     let (_, table, _) = sequence_catalog::implicit_sequences(database)
         .into_iter()
         .find(|(s, table, column)| s == name && sequence::sequence_name(table, column) == *name)?;
-    let given = match owner_of(rows, name) {
+    made_with(database, rows, name, &table, tx).await.then_some(table)
+}
+
+/// [`table_of_serial`] for a sequence that has the name of one of a column of
+/// `table`, which reads it.
+async fn made_with(
+    database: &Arc<Database>,
+    rows: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    table: &str,
+    tx: Option<TxId>,
+) -> bool {
+    use crate::core::rql::privileges::owner_of;
+    match owner_of(rows, name) {
         None => true,
-        Some(owner) if owner_of(rows, &table) == Some(owner) => true,
+        Some(owner) if owner_of(rows, table) == Some(owner) => true,
         Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
-    };
-    given.then_some(table)
+    }
 }
 
 /// The tables the block of `tx` has dropped, which are there until its COMMIT.
@@ -369,7 +447,9 @@ async fn prepare_calls(
     role: Option<&str>,
 ) -> Result<Option<String>, (&'static str, String)> {
     let lower_has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
-    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence")) {
+    // (`nextval  ('s')`, with more between the two, is a call as well.)
+    let calls = || (lower_has(b"tval") || lower_has(b"currval")) && !sequence_catalog::calls_in(stmt).is_empty();
+    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence") || calls()) {
         return Ok(None);
     }
     for name in sequence_catalog::named_in(stmt) {

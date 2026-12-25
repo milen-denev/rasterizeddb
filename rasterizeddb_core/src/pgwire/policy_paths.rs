@@ -245,28 +245,31 @@ fn begin_definer(state: &mut SessionState) -> BeforeDefiner {
     BeforeDefiner { principal, session_user, caller }
 }
 
-/// Makes the session the owner of the routine `key` (`@function:f`,
-/// `@procedure:p`) when it is `SECURITY DEFINER`, for as long as its body
-/// runs: `None` when it is not, and the body runs as its caller. The caller
-/// of this gives the answer back to [`leave_definer`], however the body ends.
+/// Makes the session the owner of the routine `name` (`kind` a `function` or
+/// a `procedure`) that takes `args` arguments when it is `SECURITY DEFINER`,
+/// for as long as its body runs: `None` when it is not, and the body runs as
+/// its caller. The caller of this gives the answer back to [`leave_definer`],
+/// however the body ends.
 pub(super) async fn enter_definer(
     database: &Arc<Database>,
     state: &mut SessionState,
-    key: &str,
+    kind: &str,
+    name: &str,
+    args: usize,
 ) -> Result<Option<BeforeDefiner>, Refusal> {
     let tx = state.current_tx();
     let rows = privileges::load_settled(database, tx)
         .await
         .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
-    if !privileges::is_definer(&rows, key) {
+    let key = crate::core::rql::routine_rights::key_of(&rows, kind, name, args);
+    if !privileges::is_definer(&rows, &key) {
         return Ok(None);
     }
-    let Some(owner) = privileges::owner_of(&rows, key) else {
+    let Some(owner) = privileges::owner_of(&rows, &key) else {
         if state.principal.may_administer() {
             return Ok(Some(begin_definer(state)));
         }
-        let name = key.rsplit(':').next().unwrap_or(key);
-        return Err(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
+        return Err(("42501", format!("permission denied for {kind} {name}: a SECURITY DEFINER function with no owner")));
     };
     Ok(Some(become_role(database, state, owner).await))
 }

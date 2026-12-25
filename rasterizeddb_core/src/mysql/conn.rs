@@ -4790,6 +4790,15 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the session about a procedure of this front end's, or tells it
+    /// (`routine_rights::front_end`).
+    async fn procedure_rights(&mut self, asked: crate::core::rql::routine_rights::FrontEnd, name: &str) -> Result<(), MyError> {
+        self.silent_system(&crate::core::rql::routine_rights::front_end(asked, "mysql", name))
+            .await
+            .map(|_| ())
+            .map_err(|e| results::error_from_engine(&e))
+    }
+
     async fn define_procedure(
         &mut self,
         sql: &[u8],
@@ -4797,6 +4806,7 @@ impl Session {
         def: super::routine::ProcDef,
         more: bool,
     ) -> io::Result<bool> {
+        use crate::core::rql::routine_rights::FrontEnd;
         let r: Result<(), MyError> = async {
             self.implicit_commit().await?;
             let start = tokens.first().map(|t| t.span.0).unwrap_or(0);
@@ -4806,6 +4816,7 @@ impl Session {
                 .unwrap_or(sql.len())
                 .min(sql.len());
             let definition = String::from_utf8_lossy(&sql[start..end]).into_owned();
+            self.procedure_rights(FrontEnd::Make, &def.name).await?;
             if !self.has_routines() {
                 self.silent_system(super::routine::CREATE_ROUTINE_TABLE)
                     .await
@@ -4843,7 +4854,7 @@ impl Session {
             ))
             .await
             .map_err(|e| results::error_from_engine(&e))?;
-            Ok(())
+            self.procedure_rights(FrontEnd::Own, &def.name).await
         }
         .await;
         match r {
@@ -4859,6 +4870,7 @@ impl Session {
     }
 
     async fn drop_procedure(&mut self, tokens: &[Token], more: bool) -> io::Result<bool> {
+        use crate::core::rql::routine_rights::FrontEnd;
         use crate::sqlcompat::kw;
         let kind = if kw(tokens, 1, "FUNCTION") {
             "FUNCTION"
@@ -4877,9 +4889,10 @@ impl Session {
             .to_lowercase();
         let r: Result<u64, MyError> = async {
             self.implicit_commit().await?;
-            if kind == "FUNCTION" || !self.has_routines() {
+            if kind == "FUNCTION" || self.procedure_definition(&name).await?.is_none() {
                 return Ok(0);
             }
+            self.procedure_rights(FrontEnd::Change, &name).await?;
             let tag = self
                 .silent_system(&format!(
                     "DELETE FROM {} WHERE name = {} AND dialect = 'mysql'",
@@ -4888,6 +4901,7 @@ impl Session {
                 ))
                 .await
                 .map_err(|e| results::error_from_engine(&e))?;
+            self.procedure_rights(FrontEnd::Forget, &name).await?;
             Ok(tag_count(&tag).unwrap_or(0))
         }
         .await;

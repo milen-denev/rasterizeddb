@@ -1015,7 +1015,11 @@ where
         Some(r) => Some(r),
         // Before the catalogue guards, which hold the owner's check.
         None if state.role_rights() => {
-            privilege_statements::check(database, state, stmt).await.map(|(code, message)| (code.to_string(), message))
+            let refused = match privilege_statements::check(database, state, stmt).await {
+                None => Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await,
+                refused => refused,
+            };
+            refused.map(|(code, message)| (code.to_string(), message))
         }
         None => None,
     };

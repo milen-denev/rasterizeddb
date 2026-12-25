@@ -4858,3 +4858,86 @@ async fn tiberius_a_write_stays_in_its_database() {
     batch(&mut c, "UPDATE OTHERDB.dbo.Od SET V = 7 WHERE Id = 1").await.unwrap();
     assert_eq!(int(&batch(&mut c, "SELECT V FROM Od ORDER BY Id").await.unwrap()[0]), [7, 2]);
 }
+
+async fn superuser_over_postgres(s: &Servers) -> tokio_postgres::Client {
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    pg
+}
+
+async fn connect_as(s: &Servers, user: &str, password: &str) -> Client<Compat<tokio::net::TcpStream>> {
+    let mut c = config(s, password, EncryptionLevel::Required);
+    c.authentication(AuthMethod::sql_server(user, password));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    Client::connect(c, tcp.compat_write()).await.expect("tds connect")
+}
+
+/// A procedure is its maker's to alter and to drop: another login's body ran
+/// with the rights of who called it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_procedures_have_an_owner() {
+    let s = start_with(true);
+    let pg = superuser_over_postgres(&s).await;
+    pg.batch_execute("CREATE ROLE maker LOGIN PASSWORD 'pw1234'; CREATE ROLE other LOGIN PASSWORD 'pw1234'; \
+         GRANT CREATE ON SCHEMA public TO maker, other").await.unwrap();
+    let mut root = connect(&s).await;
+    let mut maker = connect_as(&s, "maker", "pw1234").await;
+    let mut other = connect_as(&s, "other", "pw1234").await;
+    batch(&mut root, "CREATE PROCEDURE Monthly AS SELECT 1").await.unwrap();
+    batch(&mut maker, "CREATE PROCEDURE Mine AS SELECT 2").await.unwrap();
+    for sql in [
+        "ALTER PROCEDURE Monthly AS SELECT 9",
+        "CREATE OR ALTER PROCEDURE Monthly AS SELECT 9",
+        "DROP PROCEDURE Monthly",
+        "ALTER PROCEDURE Mine AS SELECT 9",
+        "DROP PROCEDURE IF EXISTS Mine",
+    ] {
+        let e = batch(&mut other, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(229), "{sql}: {e}");
+    }
+    assert_eq!(int(&batch(&mut other, "EXEC Mine").await.unwrap()[0]), [2]);
+    batch(&mut maker, "CREATE OR ALTER PROCEDURE Mine AS SELECT 3").await.unwrap();
+    batch(&mut maker, "ALTER PROCEDURE Mine AS SELECT 4").await.unwrap();
+    assert_eq!(int(&batch(&mut other, "EXEC Mine").await.unwrap()[0]), [4]);
+    // Made and altered in one transaction.
+    batch(&mut other, "BEGIN TRAN").await.unwrap();
+    batch(&mut other, "CREATE PROCEDURE Two AS SELECT 5").await.unwrap();
+    batch(&mut other, "ALTER PROCEDURE Two AS SELECT 6").await.unwrap();
+    batch(&mut other, "COMMIT").await.unwrap();
+    assert!(batch(&mut maker, "DROP PROCEDURE Two").await.is_err());
+    batch(&mut other, "DROP PROCEDURE Two").await.unwrap();
+    batch(&mut root, "DROP PROCEDURE Mine").await.unwrap();
+}
+
+/// sp_rdb_record_names writes the names of the login's own tables: another's
+/// recorded a DEFAULT's name over a CHECK's, and the owner's DROP CONSTRAINT
+/// then dropped the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_names_are_recorded_by_the_tables_owner() {
+    let s = start_with(true);
+    let pg = superuser_over_postgres(&s).await;
+    pg.batch_execute(
+        "CREATE ROLE maker LOGIN PASSWORD 'pw1234'; CREATE ROLE other LOGIN PASSWORD 'pw1234'; \
+         CREATE TABLE q6 (id int, pay int DEFAULT 7, CONSTRAINT ck_q6 CHECK (pay > 0)); ALTER TABLE q6 OWNER TO maker",
+    )
+    .await
+    .unwrap();
+    let mut other = connect_as(&s, "other", "pw1234").await;
+    for script in ["ALTER TABLE q6 ADD CONSTRAINT ck_q6 DEFAULT 5 FOR pay", "EXEC sp_rename ''q6'', ''nowhere''", "CREATE TABLE Q6 (ID int)"] {
+        let e = batch(&mut other, &format!("EXEC sp_rdb_record_names N'{script}'")).await.unwrap_err();
+        assert_eq!(number(&e), Some(229), "{script}: {e}");
+    }
+    // Nor of one that is not there yet.
+    batch(&mut other, "EXEC sp_rdb_record_names N'CREATE TABLE Later (PAY int)'").await.unwrap();
+    let mut maker = connect_as(&s, "maker", "pw1234").await;
+    batch(&mut maker, "ALTER TABLE q6 DROP CONSTRAINT ck_q6").await.unwrap();
+    batch(&mut maker, "INSERT INTO q6 (id) VALUES (1); INSERT INTO q6 (id, pay) VALUES (2, -1)").await.unwrap();
+    assert_eq!(int(&batch(&mut maker, "SELECT pay FROM q6 ORDER BY id").await.unwrap()[0]), [7, -1]);
+    // The owner's, through a table's earlier name.
+    batch(&mut maker, "EXEC sp_rdb_record_names N'CREATE TABLE Old6 (ID int, Pay int); EXEC sp_rename ''Old6'', ''q6'''").await.unwrap();
+    let mut q = maker.simple_query("SELECT * FROM q6").await.unwrap();
+    let names: Vec<String> = q.columns().await.unwrap().unwrap_or_default().iter().map(|c| c.name().to_string()).collect();
+    assert_eq!(names, ["ID", "Pay"]);
+}

@@ -1974,7 +1974,9 @@ async fn drop_role_privileges(
         names.push(folded);
     }
     let rows = privileges::load(database, tx).await?;
-    let owned: Vec<&str> = rows
+    // (Of a function's overloads, each that has an owner of its own.)
+    let named = crate::core::rql::routine_rights::by_name(&rows);
+    let owned: Vec<&str> = named
         .iter()
         // Every object's OWNER row: a function's, a type's or a domain's
         // (`@kind:name`) too. Skipped, a role owning only a function was

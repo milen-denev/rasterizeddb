@@ -241,6 +241,8 @@ pub struct Aggregate {
     /// The message of this shape's latest failure, empty when it never
     /// failed; cut as a statement's text is.
     pub last_error: String,
+    /// Whose statement that was: the message is worded for that role.
+    pub last_error_of: String,
 }
 
 impl Aggregate {
@@ -753,6 +755,7 @@ pub fn finish_coded(
         last_seen_unix_us: 0,
         last_sqlstate: String::new(),
         last_error: String::new(),
+        last_error_of: String::new(),
     });
     entry.calls += 1;
     entry.errors += u64::from(error.is_some());
@@ -760,6 +763,7 @@ pub fn finish_coded(
         entry.last_sqlstate.clear();
         entry.last_sqlstate.push_str(sqlstate.unwrap_or("XX000"));
         entry.last_error = bounded(e);
+        entry.last_error_of = username.to_string();
     }
     entry.total_us += duration_us;
     entry.min_us = entry.min_us.min(duration_us);
@@ -1091,6 +1095,7 @@ fn settle() {
                 last_seen_unix_us: 0,
                 last_sqlstate: String::new(),
                 last_error: String::new(),
+                last_error_of: String::new(),
             });
             entry.calls += shape.calls;
             entry.total_us += shape.total_us;
@@ -2203,6 +2208,7 @@ mod tests {
         assert_eq!(recent[0].error.as_deref(), Some("table not found"));
         assert_eq!(aggregated()[0].errors, 1);
         assert_eq!(aggregated()[0].last_error, "table not found");
+        assert_eq!(aggregated()[0].last_error_of, "u");
         assert_eq!(aggregated()[0].last_sqlstate, "XX000", "a message without a code is an internal error");
         reset();
     }
@@ -2246,6 +2252,7 @@ mod tests {
             last_seen_unix_us: 0,
             last_sqlstate: String::new(),
             last_error: String::new(),
+            last_error_of: String::new(),
         };
         for d in [10u64, 20, 30] {
             agg.calls += 1;

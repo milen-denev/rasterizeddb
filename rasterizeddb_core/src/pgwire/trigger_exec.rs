@@ -1280,7 +1280,7 @@ pub(super) async fn run_function(
     }
     // The body from here on, its arguments the caller's: with the caller's
     // rights and policies, or a SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", routine.name)).await {
+    let before = match policy_paths::enter_definer(database, state, "function", &routine.name, routine.arg_types.len()).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -1445,7 +1445,7 @@ async fn fire_one(
     // The body is a client's text, also when the write that fired it is the
     // engine's: with the rights and policies of who wrote the row, or a
     // SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", trigger.function)).await {
+    let before = match policy_paths::enter_definer(database, state, "function", &trigger.function, 0).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };

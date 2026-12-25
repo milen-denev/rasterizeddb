@@ -21,6 +21,7 @@ use rclite::Arc;
 use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
+use crate::core::rql::routine_rights::FrontEnd;
 use crate::pgwire::proxied::{
     BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
@@ -3720,9 +3721,30 @@ impl Session {
                     let me = &*self;
                     me.reading(script.len(), || translate::names_from_script(&script, &Scope { s: me, params: None }))?
                 };
-                for sql in &statements {
-                    self.silent_as(sql, true).await.map_err(|e| self.engine_error(&e))?;
+                // What is recorded of a table is its owner's to write.
+                let tables = translate::recorded_relations(&statements)
+                    .ok_or_else(|| TsqlError::syntax("sp_rdb_record_names could not read what the script records"))?;
+                let mut missing = Vec::new();
+                for table in tables {
+                    let asked = crate::core::rql::routine_rights::front_end(FrontEnd::Table, "tsql", &table);
+                    let tag = self.system_guarded(&asked).await.map_err(|e| self.engine_error(&e))?;
+                    if tag == crate::core::rql::routine_rights::NO_TABLE {
+                        missing.push(table);
+                    }
                 }
+                let mut recorded = Ok(());
+                for sql in &statements {
+                    recorded = self.silent_as(sql, true).await.map(|_| ()).map_err(|e| self.engine_error(&e));
+                    if recorded.is_err() {
+                        break;
+                    }
+                }
+                // A table the script renames or drops is there under no such
+                // name: one made later is not this login's to have named.
+                for table in &missing {
+                    let _ = self.silent_as(&translate::forget_names(table), true).await;
+                }
+                recorded?;
                 self.names.dirty = true;
                 let recorded = statements.iter().filter(|s| s.starts_with("INSERT INTO")).count();
                 self.info_token(0, &format!("Declared names recorded from {recorded} statement(s)."));
@@ -4806,6 +4828,15 @@ impl Session {
         })
     }
 
+    /// Asks the session about a procedure of this front end's, or tells it
+    /// (`routine_rights::front_end`).
+    async fn procedure_rights(&mut self, asked: FrontEnd, name: &str) -> Result<(), TsqlError> {
+        self.system_guarded(&crate::core::rql::routine_rights::front_end(asked, "tsql", name))
+            .await
+            .map(|_| ())
+            .map_err(|e| self.engine_error(&e))
+    }
+
     async fn define_procedure(
         &mut self,
         text: &str,
@@ -4832,6 +4863,9 @@ impl Session {
         };
         if self.bridge().database.has_table(&def.name) {
             return Err(taken());
+        }
+        if def.mode != routines::Mode::Alter {
+            self.procedure_rights(FrontEnd::Make, &def.name).await?;
         }
         if !self.has_routine_table() {
             self.system_guarded(routines::CREATE_ROUTINE_TABLE)
@@ -4861,6 +4895,9 @@ impl Session {
             _ => {}
         }
         let lit = |v: &str| crate::sqlcompat::string_sql(v.as_bytes());
+        if existing.is_some() {
+            self.procedure_rights(FrontEnd::Change, &def.name).await?;
+        }
         let sql = if existing.is_some() {
             format!("UPDATE __rdb_routines SET definition = {} WHERE name = {}", lit(&definition), lit(&def.name))
         } else {
@@ -4874,6 +4911,9 @@ impl Session {
             .await
             .map_err(|e| self.engine_error(&e))?;
         self.routine_cache = None;
+        if existing.is_none() {
+            self.procedure_rights(FrontEnd::Own, &def.name).await?;
+        }
         Ok(())
     }
 
@@ -4893,7 +4933,8 @@ impl Session {
             break;
         }
         for name in names {
-            let removed = if self.has_routine_table() {
+            let removed = if self.load_procedure(&name).await?.is_some() {
+                self.procedure_rights(FrontEnd::Change, &name).await?;
                 let tag = self
                     .system_guarded(&format!(
                         "DELETE FROM __rdb_routines WHERE name = {} AND dialect = 'tsql'",
@@ -4901,6 +4942,7 @@ impl Session {
                     ))
                     .await
                     .map_err(|e| self.engine_error(&e))?;
+                self.procedure_rights(FrontEnd::Forget, &name).await?;
                 tag_count(&tag).unwrap_or(0)
             } else {
                 0

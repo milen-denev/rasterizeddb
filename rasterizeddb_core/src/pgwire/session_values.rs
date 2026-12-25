@@ -150,6 +150,13 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         return None;
     }
     let superuser = session.superuser && role == session.user;
+    // `f(integer, text)`: which of the functions of a name is asked about.
+    let arguments = match function {
+        "has_function_privilege" => {
+            name_argument(rest[0], session).and_then(|named| crate::core::rql::functions::named_with_arguments(&named).1)
+        }
+        _ => None,
+    };
     let holds = |object: &str, privilege: &str| -> bool {
         let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
             Some(base) => (base.trim(), true),
@@ -169,7 +176,14 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
-            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
+            "has_function_privilege" => {
+                use crate::core::rql::routine_rights::{key_of, keys_of};
+                let keys = match arguments {
+                    Some(args) => vec![key_of(acl, "function", object, args)],
+                    None => keys_of(acl, "function", object),
+                };
+                privilege == "EXECUTE" && keys.iter().all(|key| p::may_execute(acl, &role, key))
+            }
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
             "has_database_privilege" => object == session.database && p::may_use_database(acl, &role, privilege),

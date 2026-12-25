@@ -3400,7 +3400,11 @@ where
                 };
                 let query = read_cstring(&payload);
                 state.system_statement = std::mem::take(&mut state.system_next);
-                let handled = handle_simple_query(database, state, stream, query).await;
+                let asked = state.system_statement.then(|| crate::core::rql::routine_rights::read_front_end(query)).flatten();
+                let handled = match asked {
+                    Some((asked, key)) => Box::pin(routine_statements::answer_front_end(database, state, stream, asked, &key)).await,
+                    None => handle_simple_query(database, state, stream, query).await,
+                };
                 state.system_statement = false;
                 handled?;
                 state.copy_in_ran = false;
@@ -12703,7 +12707,9 @@ where
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
+        asked: sequence_statements::asked_of(database, state),
     };
+    sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
@@ -13393,7 +13399,11 @@ where
         let parsed = match parsed {
             Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
                 Some((code, message)) => Err((code, message)),
-                None => Ok(statement),
+                // Its table is made by a step of its own, which asks nothing.
+                None => match Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await {
+                    Some((code, message)) => Err((code, message)),
+                    None => Ok(statement),
+                },
             },
             other => other,
         };
@@ -13467,7 +13477,7 @@ where
     }
     // Functions, procedures, types, domains and triggers: their owners'
     // (R1), checked here because they are answered before `check`.
-    let mut made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
+    let made = match privilege_statements::object_ddl_gate(database, state, stmt).await {
         Ok(made) => made,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
@@ -13490,11 +13500,7 @@ where
         return ran;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        let ran = routine_statements::handle_routine_statement(database, state, stream, parsed, &mut made).await;
-        if ran.is_ok() && !state.statement_failed {
-            Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
-        }
-        return ran;
+        return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
         return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;
@@ -13595,6 +13601,12 @@ where
             return Ok(());
         }
     };
+    // And the sequences a declaration keeps in its expressions.
+    if sequence_role.is_some()
+        && let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A call of a `CREATE FUNCTION` function, as its body
     // (`rql::functions`), before views are expanded: a body may read one.
     let inlined_calls;
@@ -13701,10 +13713,24 @@ where
             fail_statement(state, stream, code, &message).await?;
             return Ok(());
         }
-        match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), None, false).await {
+        let asked = crate::core::rql::sequence::session::asked();
+        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref()).await;
+        // What a declaration keeps is read by later statements, and by
+        // earlier releases: without the marks of this one.
+        let inlined = match (inlined, &asked) {
+            (Ok(Some(text)), Some(asked))
+                if crate::core::rql::lock_set::is_declaration(stmt) && !crate::core::rql::lock_set::declared_queries(stmt).1 =>
+            {
+                Ok(Some(asked.as_kept(&text)))
+            }
+            (inlined, _) => inlined,
+        };
+        match inlined {
             Ok(None) => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
                 Ok(again) => {
+                    // (The marks in it are this statement's alone.)
+                    crate::core::rql::prepared::note_rewritten();
                     inlined_definers = again.into_owned();
                     inlined_definers.as_str()
                 }
@@ -13753,7 +13779,8 @@ where
                 // when the statement's own were put in. EXECUTE on them, and
                 // what their bodies read, was asked for with the view
                 // (`privilege_statements::check`).
-                let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                let asked = crate::core::rql::sequence::session::asked();
+                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), asked.as_deref()).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -13807,6 +13834,9 @@ where
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();
+    // The sequence calls in it are asked about where they run.
+    let asked = crate::core::rql::sequence::session::asked();
+    sequence_statements::read_rights(database, state.current_tx(), asked.as_deref(), stmt).await;
     // A partitioned parent (`rql::declared_partitions`), after the views: a
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.

@@ -2346,7 +2346,17 @@ pub(crate) fn queries_in(text: &str) -> Vec<String> {
     queries_between(text, &toks, &spans)
 }
 
+/// Where in `sql` the queries are that [`queries_in`] reads.
+pub(crate) fn query_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
+    let (toks, spans) = tokens_spanned(sql);
+    spans_between(sql, &toks, &spans)
+}
+
 fn queries_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<String> {
+    spans_between(sql, toks, spans).into_iter().map(|query| sql[query].to_string()).collect()
+}
+
+fn spans_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -2357,7 +2367,7 @@ fn queries_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]
         }
         let past = past_parens(toks, i);
         let end = if toks[past - 1] == Tok::Punct(')') { spans[past - 1].start } else { sql.len() };
-        out.push(sql[spans[i + 1].start..end].to_string());
+        out.push(spans[i + 1].start..end);
         i = past;
     }
     out
