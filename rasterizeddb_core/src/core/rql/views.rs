@@ -923,6 +923,8 @@ pub async fn expand(
             }
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        // The words of the queries put in.
+        let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -964,6 +966,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
+                    brought.extend(crate::core::rql::lock_set::named_words(query).into_iter().map(|w| w.name.to_lowercase()));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {
@@ -975,6 +978,13 @@ pub async fn expand(
         }
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
+        }
+        // A view's query names the relations of the catalogue: an item of the
+        // statement's WITH called as one of them would stand in for it.
+        if let Some(renamed) = crate::core::rql::policies::with_items_renamed(&text, &brought)? {
+            text = renamed;
+            changed = true;
+            continue;
         }
         replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         for (span, derived) in replaced {

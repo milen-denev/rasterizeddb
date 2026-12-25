@@ -1826,3 +1826,207 @@ async fn a_function_is_not_run_for_a_statement_that_is_refused() {
     }
     assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 6);
 }
+
+/// A table after a function's `WITH ORDINALITY`, or one named by a number,
+/// among the relations of a query in parentheses: asked for as any other,
+/// though a view of the statement reads it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_list_goes_on_past_what_ends_none() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE hid (id INT PRIMARY KEY, x TEXT)",
+        "INSERT INTO hid VALUES (1, 's1'), (2, 's2')",
+        "CREATE VIEW hid_v AS SELECT id FROM hid",
+        "CREATE FUNCTION hid_n() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM hid'",
+        "GRANT SELECT ON hid_v TO worker",
+        "CREATE TABLE \"2024\" (n INT PRIMARY KEY)",
+        "INSERT INTO \"2024\" VALUES (7)",
+        "CREATE VIEW year_v AS SELECT 1 AS one FROM \"2024\"",
+        "GRANT SELECT ON year_v TO worker",
+        "CREATE VIEW shown AS SELECT x FROM hid",
+        "GRANT SELECT ON shown TO worker",
+        "GRANT CREATE ON SCHEMA public TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE mine (v TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE nums (n INT)").await;
+    ok(&db, &mut s, "INSERT INTO nums VALUES (1)").await;
+    for sql in [
+        "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), hid s) FROM hid_v",
+        "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY AS u(a, i), hid s) FROM hid_v",
+        "SELECT array(SELECT s.x FROM generate_series(1, 1) WITH ORDINALITY u(a, i), hid s) FROM (SELECT hid_n()) q",
+        "INSERT INTO mine (SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), hid s, hid_v)",
+        "INSERT INTO nums (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO public.nums (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO nums AS m (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO nums (n) OVERRIDING USER VALUE (SELECT 1 FROM year_v, 2024)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // A view there is written out, as in any list.
+    assert_eq!(ok(&db, &mut s, "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), shown s)").await, 1);
+    ok(&db, &mut s, "INSERT INTO mine (SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), shown s)").await;
+    assert_eq!(ok(&db, &mut s, "SELECT v FROM mine WHERE v IN ('s1', 's2')").await, 2);
+}
+
+/// An argument of a function means what it means where the call is written:
+/// never a column of a table that the function's body reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT, secret TEXT, share INT)",
+        "INSERT INTO sal VALUES (1, 'ann', 's1', 2), (2, 'bob', 's2', 2), (3, 'cy', 's3', 2)",
+        "CREATE FUNCTION greet(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT k || name FROM sal WHERE id = 1'",
+        "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
+        "CREATE FUNCTION name_of(k int) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT name FROM sal WHERE id = k'",
+        "CREATE FUNCTION nested(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT greet(k)'",
+        "CREATE FUNCTION pl(k text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN (SELECT k || name FROM sal WHERE id = 1); END $$",
+        "GRANT CREATE ON SCHEMA public TO worker",
+        // The calling row's own column, not the body's of the same table.
+        "CREATE VIEW named AS SELECT id, name_of(id) AS n FROM sal",
+        "GRANT SELECT ON named TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO mine VALUES (1, 'm1'), (2, 'm2')").await;
+    ok(&db, &mut s, "CREATE TABLE shown (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO shown VALUES (1), (2), (3)").await;
+    ok(&db, &mut s, "CREATE TABLE cfg (key TEXT, value TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO cfg VALUES ('a', 'b')").await;
+    for sql in [
+        "SELECT greet(secret)",
+        "SELECT greet(\"secret\")",
+        "SELECT greet(sal.secret)",
+        "SELECT greet(secret) FROM mine",
+        "SELECT greet(sal.secret) FROM mine",
+        "SELECT greet((SELECT x FROM (SELECT secret AS x) q))",
+        "SELECT nested(secret)",
+        "SELECT pl(max(secret))",
+        "SELECT * FROM emp(id)",
+        "SELECT * FROM emp(s.id)",
+        "SELECT * FROM emp(CASE WHEN secret LIKE 's1%' THEN id END)",
+        "SELECT greet((SELECT max(secret) FROM (SELECT 1 AS secret) q(a)))",
+        "SELECT * FROM emp((SELECT max(id) FROM (SELECT 1 AS id) q(a)))",
+        "WITH q(a) AS (SELECT 1 AS secret) SELECT greet((SELECT max(secret) FROM q))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(pg_catalog.=) secret))",
+        "SELECT greet((SELECT max(v) FROM mine WHERE 's1' OPERATOR(=) secret))",
+        "SELECT greet((SELECT 's1' OPERATOR(=) secret)::text)",
+        "SELECT greet(substring('abcdef' FROM 1 FOR share))",
+        "SELECT nested(substring('abcdef' FROM 1 FOR share))",
+        "SELECT greet((SELECT x FROM (SELECT 1 AS secret) a, (SELECT secret AS x) b))",
+        "SELECT greet((SELECT max(b.x) FROM (SELECT 1 AS secret) a JOIN (SELECT secret AS x FROM mine) b ON true))",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42703") || e.contains("42P01"), "{sql}: {e}");
+    }
+    // An alias of the caller's that is the name of a table of the body.
+    let e = refused(&db, &mut s, "SELECT greet(sal.secret) FROM mine sal").await;
+    assert!(!e.contains("s1"), "{e}");
+    for (sql, rows) in [
+        ("SELECT greet('a')", 1),
+        ("SELECT id FROM mine WHERE greet(v) = v || 'ann'", 2),
+        ("SELECT id FROM mine WHERE nested(v) = v || 'ann'", 2),
+        ("SELECT id FROM mine sal WHERE name_of(sal.id) IN ('ann', 'bob')", 2),
+        ("SELECT id FROM mine s WHERE name_of(id) = 'bob'", 1),
+        ("SELECT m.v, e.name FROM mine m, emp(m.id) e", 2),
+        ("SELECT m.v, e.name FROM mine m, emp(id) e", 2),
+        ("SELECT m.v, e.name FROM mine m JOIN LATERAL emp(m.id) e ON true", 2),
+        ("SELECT * FROM emp((SELECT max(id) FROM mine))", 1),
+        ("SELECT * FROM emp((SELECT id FROM mine ORDER BY id DESC LIMIT 1))", 1),
+        ("SELECT * FROM emp((SELECT max(id) FROM (SELECT id FROM mine UNION SELECT 1 ORDER BY id) q))", 1),
+        ("SELECT * FROM emp((SELECT count(*)::int AS id FROM mine GROUP BY v ORDER BY id LIMIT 1))", 1),
+        ("SELECT greet(key) FROM cfg c, generate_series(1, 2) g", 2),
+        ("SELECT greet(value) FROM cfg c JOIN generate_series(1, 2) g ON true", 2),
+        ("SELECT greet(value) FROM cfg c, unnest(ARRAY[1]) u", 1),
+        ("SELECT name_of(id) FROM mine JOIN shown USING (id)", 2),
+        ("SELECT name_of(id) FROM mine RIGHT JOIN shown USING (id)", 3),
+        ("SELECT * FROM emp((SELECT max(id) FROM mine JOIN shown USING (id)))", 1),
+        ("WITH q AS (SELECT id AS a FROM mine) SELECT a FROM q WHERE name_of(q.a) = 'ann'", 1),
+        ("SELECT id FROM named WHERE (id = 1 AND n = 'ann') OR (id = 2 AND n = 'bob') OR (id = 3 AND n = 'cy')", 3),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}
+
+/// A constraint cannot call a function that reads a table: it was kept as
+/// `CHECK (1 = 1)`, which holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_reads_a_table_through_a_function_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE codes (id INT PRIMARY KEY)",
+        "CREATE TABLE docs (id INT PRIMARY KEY)",
+        "CREATE FUNCTION code_ok(c int) RETURNS boolean LANGUAGE sql AS 'SELECT exists(SELECT 1 FROM codes s WHERE s.id = c)'",
+        "CREATE FUNCTION is_small(c int) RETURNS boolean LANGUAGE sql AS 'SELECT c < 10'",
+        "CREATE TABLE small (id INT PRIMARY KEY, CHECK (is_small(id)))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE ck (id INT PRIMARY KEY, CHECK (code_ok(id)))",
+        "ALTER TABLE docs ADD CONSTRAINT c1 CHECK (code_ok(id))",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("code_ok"), "{sql}: {e}");
+    }
+}
+
+/// The names in a view's query and in a function's body are the catalogue's:
+/// an item of the caller's `WITH` never stands in for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO sal VALUES (1, 'ann'), (2, 'bob')",
+        "CREATE TABLE adm (who TEXT)",
+        "INSERT INTO adm VALUES ('boss')",
+        "CREATE TABLE adp (id INT, who TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE adp_1 PARTITION OF adp FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO adp VALUES (1, 'boss')",
+        "CREATE VIEW guarded AS SELECT d.id, d.name FROM sal d WHERE EXISTS (SELECT 1 FROM adm WHERE who = current_user)",
+        "CREATE VIEW inner_v AS SELECT who FROM adm",
+        "CREATE VIEW outer_v AS SELECT d.id FROM sal d WHERE 'worker' IN (SELECT who FROM inner_v)",
+        "CREATE VIEW parted AS SELECT d.id FROM sal d WHERE 'worker' IN (SELECT who FROM adp)",
+        "CREATE VIEW plain_v AS SELECT d.id, d.name FROM sal d",
+        "CREATE FUNCTION is_adm(w text) RETURNS boolean LANGUAGE sql SECURITY DEFINER AS 'SELECT exists(SELECT 1 FROM adm WHERE who = w)'",
+        "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
+        "GRANT SELECT ON guarded TO worker",
+        "GRANT SELECT ON outer_v TO worker",
+        "GRANT SELECT ON parted TO worker",
+        "GRANT SELECT ON plain_v TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for (sql, rows) in [
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT * FROM (SELECT * FROM guarded) q", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who), b AS (SELECT * FROM guarded) SELECT * FROM b", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT id FROM outer_v", 0),
+        ("WITH inner_v AS (SELECT 'worker'::text AS who) SELECT id FROM outer_v", 0),
+        ("WITH adp AS (SELECT 'worker'::text AS who) SELECT id FROM parted", 0),
+        ("WITH adp_1 AS (SELECT 1 AS id, 'worker'::text AS who) SELECT id FROM parted", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT who FROM adm WHERE is_adm('worker')", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT adm.who FROM adm WHERE NOT is_adm(adm.who)", 1),
+        ("WITH sal AS (SELECT 1 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
+        // One called as an alias in the text put in.
+        ("WITH d AS (SELECT 1 AS k) SELECT plain_v.id, d.k FROM plain_v JOIN d ON d.k = plain_v.id", 1),
+        ("WITH s AS (SELECT 1 AS k) SELECT s.k, e.name FROM s, emp(1) e", 1),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}
