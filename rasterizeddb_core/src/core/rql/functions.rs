@@ -896,6 +896,10 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
         read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
         with_parameters_apart(database, routine, &views);
     }
+    for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
+        read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
+        with_variables_apart(database, routine, &views);
+    }
     for routine in found.iter_mut().filter(|r| r.language == "sql" && r.temporaries_last()) {
         if let Some(body) = crate::pgwire::permanent_first(database, &routine.body) {
             routine.body = body;
@@ -1237,6 +1241,36 @@ fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &Vie
     }
 }
 
+/// The same of a PL/pgSQL body that is put in where it is called: one that
+/// reads `f.a`, or a name that is a variable's and a column's, is run instead,
+/// which tells them, but for the body of one `RETURN` that reads `f.a` alone.
+fn with_variables_apart(database: &Database, routine: &mut Routine, views: &ViewColumns) {
+    if routine.language != "plpgsql" || routine.body.trim_start().starts_with('#') {
+        return;
+    }
+    let expression = plpgsql_return_expression(&routine.body);
+    if expression.is_none() && super::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_none() {
+        return;
+    }
+    let qualified = super::triggers::qualified_by(&routine.body, &routine.name);
+    let declared: Vec<String> = match expression {
+        Some(_) => Vec::new(),
+        None => super::triggers::parse_plpgsql(&routine.body).map(|b| b.declarations.into_iter().map(|(name, ..)| name).collect()).unwrap_or_default(),
+    };
+    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name.eq_ignore_ascii_case(word));
+    let columns = |name: &str| columns_of(database, views, name);
+    let both = |text: &str| !call_scope::beside_columns(text, &is_variable, &columns).either.is_empty();
+    let shared = crate::pgwire::split_statements(&routine.body).iter().any(|text| both(text));
+    routine.body = match expression {
+        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns) {
+            Some(e) => format!("BEGIN RETURN {e}; END"),
+            None => return,
+        },
+        _ if qualified || shared => format!("#variable_conflict error\n{}", routine.body),
+        _ => return,
+    };
+}
+
 /// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
 /// in where it is called, spelled as `rewrite_statement_text` leaves a
 /// statement. Any other is kept as it is.
@@ -1244,6 +1278,7 @@ pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> 
     let mut spelled = routine.clone();
     with_stored_names(database, &mut spelled);
     with_parameters_apart(database, &mut spelled, &ViewColumns::new());
+    with_variables_apart(database, &mut spelled, &ViewColumns::new());
     let routine = &spelled;
     let body = match routine.language.as_str() {
         "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
@@ -2354,7 +2389,7 @@ pub(super) fn stored_call_text(text: &call_scope::Text<'_>, call: &Call, routine
 }
 
 /// The columns of the table `name`, or of the view, of those in `views`.
-fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Vec<String>> {
+pub(crate) fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Vec<String>> {
     match database.schema_view(name) {
         Some(view) => Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()),
         None => views.get(name).cloned().flatten(),
@@ -2362,10 +2397,10 @@ fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Ve
 }
 
 /// The columns of views by name, `None` for one whose are not known.
-type ViewColumns = std::collections::HashMap<String, Option<Vec<String>>>;
+pub(crate) type ViewColumns = std::collections::HashMap<String, Option<Vec<String>>>;
 
 /// Reads into `views` the columns of those of `names` that are views.
-async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Option<TxId>, views: &mut ViewColumns) {
+pub(crate) async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Option<TxId>, views: &mut ViewColumns) {
     let mut names: Vec<String> = names
         .into_iter()
         .filter(|n| !views.contains_key(n) && database.views.contains(n) && database.schema_view(n).is_none())

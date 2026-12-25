@@ -126,11 +126,12 @@ pub(in crate::pgwire) async fn unknown_type(
     block: &PlBlock,
     arguments: Vec<(String, String)>,
 ) -> io::Result<Option<Failure>> {
-    if !block.declarations.iter().any(|(_, ty, _)| ty.contains('%')) {
+    let is_bound = crate::core::rql::plpgsql_cursors::is_bound;
+    if !block.declarations.iter().any(|(_, ty, _)| ty.contains('%') && !is_bound(ty)) {
         return Ok(None);
     }
     let mut vars: Vars = arguments.into_iter().map(|(name, ty)| (name.to_ascii_lowercase(), ty, None)).collect();
-    for (name, ty, _) in &block.declarations {
+    for (name, ty, _) in block.declarations.iter().filter(|(_, ty, _)| !is_bound(ty)) {
         let (ty, ..) = crate::core::rql::plpgsql_statements::plain_type(ty);
         match shape_of(database, state, ty, &vars).await? {
             Ok(Shape::Value(ty)) => vars.push((name.clone(), ty, None)),
@@ -298,7 +299,7 @@ fn constant(name: &str) -> Failure {
     ("22005".into(), format!("variable \"{name}\" is declared CONSTANT"))
 }
 
-fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
+pub(super) fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
     if let Some(at) = vars.iter().rposition(|(name, _, _)| name == target) {
         return Ok(at);
     }
@@ -324,12 +325,33 @@ fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
             }
         });
     }
+    // `f.a`, `block.a`.
+    if let Some((label, rest)) = target.split_once('.')
+        && let Some(at) = plpgsql_statements::of_label(vars, label.trim(), &rest.trim().replace('"', ""))
+    {
+        return Ok(at);
+    }
     Err(("42601".into(), format!("\"{target}\" is not a known variable")))
+}
+
+/// Where the other of a parameter's two names is: its place, `$1`, stands
+/// right after the name.
+fn twin(vars: &Vars, at: usize) -> Option<usize> {
+    let placed = |at: usize| vars.get(at).is_some_and(|(name, _, _)| name.starts_with('$'));
+    let named = |at: usize| vars.get(at).is_some_and(|(name, _, _)| !name.starts_with(['$', '#']));
+    if placed(at) {
+        return at.checked_sub(1).filter(|before| named(*before));
+    }
+    (named(at) && placed(at + 1)).then_some(at + 1)
 }
 
 /// Gives the variable at `at` its value; a row one of whose fields has one is
 /// no longer NULL.
 fn set(vars: &mut Vars, at: usize, value: Option<String>) {
+    // A parameter goes by its name and by its place.
+    if let Some(twin) = twin(vars, at) {
+        vars[twin].2 = value.clone();
+    }
     vars[at].2 = value;
     let Some(row) = vars[at].0.split_once('.').map(|(row, _)| row.to_string()) else { return };
     if let Some(row) = vars.iter_mut().rev().find(|(name, ty, _)| *name == row && ty == RECORD)
@@ -341,7 +363,7 @@ fn set(vars: &mut Vars, at: usize, value: Option<String>) {
 
 /// [`set`] of a value the variable is declared to take: no NULL into one that
 /// is `NOT NULL`.
-fn put(vars: &mut Vars, at: usize, value: Option<String>) -> Result<(), Failure> {
+pub(super) fn put(vars: &mut Vars, at: usize, value: Option<String>) -> Result<(), Failure> {
     if value.is_none() && plpgsql_statements::holds(vars, at, plpgsql_statements::NOT_NULL) {
         return Err(("22004".into(), format!("null value cannot be assigned to variable \"{}\" declared NOT NULL", vars[at].0)));
     }
@@ -541,6 +563,17 @@ pub(super) async fn row_value(
     vars: &Vars,
 ) -> io::Result<Result<Option<Fields>, Failure>> {
     let e = expr.trim();
+    // `ROW(…)::t`: the target gives the fields their types.
+    let e = match e.rsplit_once("::") {
+        Some((row, table))
+            if row.trim_end().ends_with(')')
+                && table.trim().chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"'))
+                && crate::core::sql_scan::matching_close(row, row.find('(').unwrap_or(0)) == Some(row.trim_end().len() - 1) =>
+        {
+            row.trim_end()
+        }
+        _ => e,
+    };
     let named = |word: &str| match word.trim().eq_ignore_ascii_case("NULL") {
         true => Some(None),
         false => row_named(word, ctx, new, old, vars),
@@ -997,7 +1030,16 @@ pub(super) fn names_a_column(text: &str, at: usize, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_its_digits, is_kept, is_value, names_a_column, with_values};
+    use super::{has_its_digits, is_kept, is_value, names_a_column, set, twin, with_values};
+
+    #[test]
+    fn a_parameters_two_names_hold_one_value() {
+        let var = |name: &str| (name.to_string(), "text".to_string(), None);
+        let mut vars = vec![var("#returns"), var("$1"), var("b"), var("$2"), var("c")];
+        assert_eq!([1, 2, 3, 4].map(|at| twin(&vars, at)), [None, Some(3), Some(2), None]);
+        set(&mut vars, 3, Some("x".to_string()));
+        assert_eq!(vars[2].2.as_deref(), Some("x"));
+    }
 
     #[test]
     fn a_column_written_is_no_variable() {

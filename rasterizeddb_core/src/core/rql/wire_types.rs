@@ -64,6 +64,7 @@ const REGCOLLATION: i32 = 4191;
 const BPCHAR: i32 = 1042;
 const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
+const REFCURSOR: i32 = 1790;
 
 /// The array types that matter here, each with its element's.
 const ARRAYS: &[(i32, i32)] = &[
@@ -207,7 +208,7 @@ pub(crate) fn number_of(ty: usize) -> i64 {
 
 /// Whether `ty` is a text, of whatever length.
 pub(crate) fn of_text(ty: usize) -> bool {
-    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), TEXT | VARCHAR | BPCHAR | NAME | CHAR)
+    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), TEXT | VARCHAR | BPCHAR | NAME | CHAR | REFCURSOR)
 }
 
 /// Whether `ty` is a number an oid may be cast to.
@@ -351,6 +352,7 @@ pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
         XID8 => Some("xid8"),
         NAME => Some("name"),
         CHAR => Some("char"),
+        REFCURSOR => Some("refcursor"),
         _ => None,
     }
 }
@@ -401,6 +403,7 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
     match name {
         "char" if quoted => typed(CHAR, -1),
         "name" => typed(NAME, -1),
+        "refcursor" => typed(REFCURSOR, -1),
         "oid" => typed(OID, -1),
         "xid" => typed(XID, -1),
         "cid" => typed(CID, -1),
@@ -506,7 +509,7 @@ pub(crate) fn own_name(ty: usize) -> Option<String> {
     let of = oid(ty & !ARRAY);
     // The engine has the array of whole numbers `VALUES` or a `CASE` gives as
     // one of the widest.
-    let kept_as_another = matches!(of, CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR)
+    let kept_as_another = matches!(of, CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR | REFCURSOR)
         || shows_a_name(of)
         || (ty & ARRAY != 0 && matches!(of, INT2 | INT4 | INT8 | NUMERIC));
     (ty != UNKNOWN && kept_as_another).then(|| shown(ty)).flatten()
@@ -948,7 +951,7 @@ pub(crate) async fn told<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx:
 pub(crate) async fn is_text(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
     let ty = certain(database, sql, tx, k, count).await;
     // (An enum's label is one here.)
-    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR) || (ty & ARRAY == 0 && is_row(oid(ty))))
+    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR | REFCURSOR) || (ty & ARRAY == 0 && is_row(oid(ty))))
 }
 
 /// Whether that column is certainly an `integer`.
@@ -1019,7 +1022,7 @@ pub(crate) fn named_by_the_engine(name: &str) -> bool {
 /// Whether [`cast_names`] may find a name in `sql`: one of the types
 /// [`cast_name`] has a name for is written in it.
 pub(crate) fn may_name_a_cast(sql: &str) -> bool {
-    sql.len() <= LONGEST && ["oid", "name", "char", "xid", "cid"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
+    sql.len() <= LONGEST && ["oid", "name", "char", "xid", "cid", "refcursor"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
 }
 
 /// The names of `fields` that casts to a type of the catalogues give
@@ -1034,7 +1037,7 @@ pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &st
 /// when it says nothing more, or is another kind of value.
 fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
-        (25, CHAR | NAME | BPCHAR | VARCHAR) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
+        (25, CHAR | NAME | BPCHAR | VARCHAR | REFCURSOR) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
         (25, oid) if shows_a_name(oid) => *own != DbType::U8,
         // A statement of a body is given the oid, and reads whose it is.
         (20 | 23, oid) if shows_a_name(oid) => *own != DbType::U8 && crate::pgwire::names_reg_types(),

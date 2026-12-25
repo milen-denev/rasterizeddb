@@ -21,6 +21,9 @@ pub(super) const ROUTINE_OID: &str = "#routine_oid";
 /// After a variable: it is `CONSTANT`, or `NOT NULL`.
 pub(super) const CONSTANT: &str = "#constant";
 pub(super) const NOT_NULL: &str = "#not null";
+/// Before the variables of a block with a label, or of a function: its name
+/// stands for the type.
+pub(super) use crate::core::rql::plpgsql_statements::LABEL;
 /// The type a function's `RETURN` gives its value.
 pub(super) const RETURNS: &str = "#returns";
 /// In a handler, the error it took.
@@ -141,7 +144,28 @@ async fn told_value(
 
 /// Whether the variable at `at` was declared with `what`.
 pub(super) fn holds(vars: &Vars, at: usize, what: &str) -> bool {
-    vars[at + 1..].iter().take_while(|(n, _, _)| n == CONSTANT || n == NOT_NULL).any(|(n, _, _)| n == what)
+    vars[at + 1..].iter().take_while(|(n, _, _)| is_mark(n)).any(|(n, _, _)| n == what)
+}
+
+/// Whether `name` is of a mark after a variable.
+pub(super) fn is_mark(name: &str) -> bool {
+    name == CONSTANT || name == NOT_NULL || name == plpgsql_cursors::BOUND
+}
+
+/// Where the variable `rest` of the block or function `label` is: `f.a`, and
+/// a record's field, `f.r.b`, though one inside hides it.
+pub(super) fn of_label(vars: &[(String, String, Option<String>)], label: &str, rest: &str) -> Option<usize> {
+    let from = vars.iter().rposition(|(name, of, _)| name == LABEL && of == label)? + 1;
+    let named = |wanted: &str| (from..vars.len()).find(|at| vars[*at].0 == wanted);
+    let (row, field) = match rest.split_once('.') {
+        None => return named(rest),
+        Some(names) => names,
+    };
+    let at = named(row).filter(|at| vars[*at].1 == RECORD)?;
+    // Hidden once for each inner one of the row's name.
+    let depth = vars[at + 1..].iter().filter(|(name, _, _)| name == row).count();
+    let field = format!("{}{row}.{field}", HIDDEN.to_string().repeat(depth));
+    vars.iter().position(|(name, _, _)| *name == field)
 }
 
 /// `name := value`, a value of the type `from`.
@@ -164,7 +188,7 @@ const HIDDEN: char = '\0';
 
 /// The fields of the record `name`, hidden while an inner variable has its
 /// name, and once deeper for those hidden before.
-fn hide_fields(vars: &mut Vars, name: &str) {
+pub(super) fn hide_fields(vars: &mut Vars, name: &str) {
     let prefix = format!("{name}.");
     for (n, _, _) in vars.iter_mut().filter(|(n, _, _)| n.trim_start_matches(HIDDEN).starts_with(&prefix)) {
         n.insert(0, HIDDEN);
@@ -210,6 +234,18 @@ async fn declare_each(
 ) -> io::Result<Result<(), Failure>> {
     let (new, old) = rows;
     for (name, ty, init) in declarations {
+        if name == LABEL {
+            vars.push((LABEL.to_string(), ty.clone(), None));
+            *made += 1;
+            continue;
+        }
+        if crate::core::rql::plpgsql_cursors::is_bound(ty) {
+            hide_fields(vars, name);
+            vars.push((name.clone(), crate::core::rql::plpgsql_cursors::REFCURSOR.to_string(), None));
+            vars.push((plpgsql_cursors::BOUND.to_string(), ty.clone(), None));
+            *made += 1;
+            continue;
+        }
         let (ty, constant, not_null) = plain_type(ty);
         if not_null && init.is_none() {
             return Ok(Err(("22004".into(), format!("variable \"{name}\" must have a default value, since it's declared NOT NULL"))));
@@ -279,7 +315,7 @@ fn mark(vars: &mut Vars, name: &str, constant: bool, not_null: bool) {
 pub(super) fn undeclare(vars: &mut Vars, declarations: &[(String, String, Option<String>)]) {
     for (name, _, _) in declarations.iter().rev() {
         if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
-            let marks = vars[at + 1..].iter().take_while(|(n, _, _)| n == CONSTANT || n == NOT_NULL).count();
+            let marks = vars[at + 1..].iter().take_while(|(n, _, _)| is_mark(n)).count();
             vars.drain(at..=at + marks);
             show_fields(vars, name);
         }
@@ -753,6 +789,7 @@ async fn procedure_body(
     // Each parameter by its position and by its name, which is the one the
     // body sets; `places` is where each ends up.
     let mut vars = first_variables();
+    vars.push((LABEL.to_string(), routine.name.clone(), None));
     let mut places = Vec::with_capacity(args.len());
     for (n, arg) in args.iter().enumerate() {
         let ty = crate::core::rql::type_modifier::without_bit_length(&routine.arg_types[n]).to_string();
@@ -769,9 +806,9 @@ async fn procedure_body(
             }
         };
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
-            vars.push((format!("${}", n + 1), ty.clone(), value.clone()));
             places.push(vars.len());
-            vars.push((name.to_ascii_lowercase(), ty, value));
+            vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
+            vars.push((format!("${}", n + 1), ty, value));
         } else {
             places.push(vars.len());
             vars.push((format!("${}", n + 1), ty, value));
@@ -846,6 +883,24 @@ mod tests {
         undeclare(&mut vars, &inner);
         assert_eq!(vars.len(), 3);
         assert_eq!(vars[place_of(&vars, "x").unwrap()].2.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_label_reaches_what_an_inner_name_hides() {
+        let var = |n: &str, ty: &str, v: &str| (n.to_string(), ty.to_string(), Some(v.to_string()));
+        let mut vars = first_variables();
+        vars.push((LABEL.to_string(), "f".to_string(), None));
+        vars.push(var("a", "int", "1"));
+        vars.push(var("$1", "int", "1"));
+        vars.push((LABEL.to_string(), "o".to_string(), None));
+        vars.push(var("a", "int", "2"));
+        vars.push(("r".to_string(), RECORD.to_string(), None));
+        vars.push(var("r.k", "int", "3"));
+        hide_fields(&mut vars, "r");
+        vars.push(var("r", "int", "4"));
+        let read = |label: &str, rest: &str| of_label(&vars, label, rest).and_then(|at| vars[at].2.as_deref());
+        assert_eq!([read("f", "a"), read("o", "a"), read("o", "r.k")], [Some("1"), Some("2"), Some("3")]);
+        assert_eq!([read("o", "r.z"), read("o", "z"), read("x", "a")], [None, None, None]);
     }
 
     #[test]

@@ -74,6 +74,62 @@ fn closes(text: &str) -> bool {
         && !text[word.len()..].trim_start().starts_with([':', '='])
 }
 
+/// The name of the declaration that marks where the variables of a labelled
+/// block begin, its label standing as the type: no variable is called so.
+pub(crate) const LABEL: &str = "#label";
+
+/// `x ALIAS FOR y`: the two names.
+pub(crate) fn alias(decl: &str) -> Option<(String, String)> {
+    let mut words = decl.split_whitespace();
+    let (new, is, of, old) = (words.next()?, words.next()?, words.next()?, words.next()?);
+    (is.eq_ignore_ascii_case("ALIAS") && of.eq_ignore_ascii_case("FOR") && words.next().is_none())
+        .then(|| (name_of(new), old.to_string()))
+}
+
+/// `text` with each of the new names of `aliases` as the one it stands for.
+pub(crate) fn without_aliases(text: &str, aliases: &[(String, String)]) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0, 0);
+    let mut before = "";
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i] == b'"' {
+            i = sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+        } else if let Some(end) = sql_scan::skip_quoted(bytes, i).or_else(|| sql_scan::skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        } else if sql_scan::is_identifier_byte(bytes[i]) {
+            i += bytes[i..].iter().take_while(|b| sql_scan::is_identifier_byte(**b)).count();
+        } else {
+            i += 1;
+            continue;
+        }
+        let end = i.min(bytes.len());
+        let word = &text[start..end];
+        let said = std::mem::replace(&mut before, word);
+        let after = text[end..].trim_start();
+        if (start > 0 && matches!(bytes[start - 1], b'.' | b'$')) || said.eq_ignore_ascii_case("AS") || after.starts_with(['(', '\'']) || after.starts_with("=>") {
+            continue;
+        }
+        // (One of a name that was itself a new one is that one's.)
+        let mut named = name_of(word);
+        let mut found = None;
+        for _ in 0..aliases.len() {
+            let Some((_, old)) = aliases.iter().find(|(new, _)| *new == named) else { break };
+            found = Some(old);
+            named = name_of(old);
+        }
+        if let Some(old) = found {
+            out.push_str(&text[copied..start]);
+            out.push_str(old);
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// One variable's declaration: its name, its type and its first value. The
 /// type keeps `CONSTANT` before it and `NOT NULL` after it ([`plain_type`]).
 pub(crate) fn declaration(decl: &str) -> Result<(String, String, Option<String>), Refusal> {
@@ -85,6 +141,13 @@ pub(crate) fn declaration(decl: &str) -> Result<(String, String, Option<String>)
         decl.find(char::is_whitespace).ok_or_else(bad)?
     };
     let (name, rest) = (&decl[..end], decl[end..].trim());
+    if let Some(cursor) = super::plpgsql_cursors::declared(rest) {
+        return Ok((name_of(name), cursor?, None));
+    }
+    // (Those of the body's own block are written out already.)
+    if alias(decl).is_some() {
+        return Err(("0A000", "ALIAS FOR in a block inside the body is not supported".to_string()));
+    }
     // `:=`, `=` or `DEFAULT`, whichever comes first.
     let sign = rest.find('=').map(|at| if rest[..at].ends_with(':') { (at - 1, 2) } else { (at, 1) });
     let word = keyword_at(rest, "DEFAULT").map(|at| (at, 7));
@@ -379,6 +442,28 @@ pub(crate) fn written_names(text: &str) -> Written {
 mod tests {
     use super::*;
     use crate::core::rql::triggers::parse_plpgsql;
+
+    #[test]
+    fn an_alias_is_written_out() {
+        let block = parse_plpgsql("DECLARE x ALIAS FOR $1; n ALIAS FOR new; k int := x; y ALIAS FOR x; BEGIN x := k + y; SELECT a AS x INTO n.b FROM t WHERE t.x = 'x'; END").unwrap();
+        assert_eq!(block.declarations, [("k".to_string(), "int".to_string(), Some("$1".to_string()))]);
+        assert_eq!(block.body[0], PlStmt::Assign { target: "$1".into(), expr: "k + $1".into() });
+        let PlStmt::SelectInto { targets, query, .. } = &block.body[1] else { panic!("{:?}", block.body[1]) };
+        assert_eq!((targets.as_slice(), query.contains("a AS x"), query.contains("t.x = 'x'")), (&["new.b".to_string()][..], true, true));
+        assert_eq!(parse_plpgsql("BEGIN DECLARE x ALIAS FOR y; BEGIN NULL; END; END").unwrap_err().0, "0A000");
+    }
+
+    #[test]
+    fn a_label_and_an_option_are_read() {
+        use crate::core::rql::triggers::Conflict;
+        let block = parse_plpgsql("\n#variable_conflict use_column\n<<o>> DECLARE a int; BEGIN o.a := 1; <<i>> FOR n IN 1..2 LOOP a := i.n; END LOOP; END").unwrap();
+        assert_eq!(block.conflict, Conflict::Column);
+        assert_eq!(block.declarations[0], (LABEL.to_string(), "o".to_string(), None));
+        let PlStmt::Scoped { declarations, block } = &block.body[1] else { panic!("{:?}", block.body[1]) };
+        assert_eq!(declarations[0].1, "i");
+        assert!(matches!(&**block, PlStmt::Named { label, .. } if label == "i"));
+        assert_eq!(parse_plpgsql("#variable_conflict maybe\nBEGIN END").unwrap_err().1, "syntax error at or near \"maybe\"");
+    }
 
     #[test]
     fn an_empty_block_or_branch_is_a_null() {

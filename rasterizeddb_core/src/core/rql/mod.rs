@@ -197,6 +197,7 @@ pub(crate) mod plpgsql_inline;
 pub(crate) mod plpgsql_conditions;
 pub(crate) mod plpgsql_types;
 pub(crate) mod plpgsql_statements;
+pub(crate) mod plpgsql_cursors;
 pub mod triggers;
 pub mod merge;
 pub mod policies;

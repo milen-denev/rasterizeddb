@@ -972,6 +972,27 @@ impl<'a> Text<'a> {
             .is_some_and(|items| items.into_iter().any(|piece| self.goes_by(piece.clone(), word, 0) && !same(&piece)))
     }
 
+    /// Whether the bare word `word` at `at` is a whole key of an `ORDER BY` or
+    /// `DISTINCT ON` and the name of something the query answers, a column it
+    /// reads or not: PostgreSQL looks there first.
+    fn orders_by_an_output(&self, at: usize, word: &str) -> bool {
+        let Some(query) = self.queries.iter().filter(|q| q.range.contains(&at)).min_by_key(|q| q.range.len()) else {
+            return false;
+        };
+        if !self.keys_around(query, at).is_some_and(|(by, grouped)| !grouped && self.is_a_whole_key(by, grouped, at, query.range.end)) {
+            return false;
+        }
+        let Some(part) = query.parts.iter().find(|p| p.range.contains(&at)) else { return true };
+        self.select_items(part).is_some_and(|items| {
+            items.into_iter().any(|piece| self.goes_by(piece.clone(), word, 0) || (!piece.is_empty() && self.punct(piece.end - 1, '*')))
+        })
+    }
+
+    /// Whether something it reads goes by the name `word`.
+    pub(crate) fn has_label(&self, word: &str) -> bool {
+        self.items().any(|i| i.label == word)
+    }
+
     /// The `ORDER BY`, `DISTINCT ON (` or `GROUP BY` of `query` itself whose
     /// keys `at` is among: the token before the first key, and whether it is
     /// a `GROUP BY`.
@@ -1427,6 +1448,61 @@ pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String]
     (!edits.is_empty()).then(|| edited(body, edits))
 }
 
+/// What the names of a PL/pgSQL statement mean that are both a variable of its
+/// body and a column where they stand.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Beside {
+    /// Those that can only be a column's: what a write names, and a key that
+    /// is one of the query's own columns.
+    pub columns: Vec<(Range<usize>, String)>,
+    /// Those PostgreSQL finds ambiguous.
+    pub either: Vec<(Range<usize>, String)>,
+    /// Those of a relation whose columns are not known.
+    pub unsure: Vec<(Range<usize>, String)>,
+}
+
+/// The names in `sql`, a statement of a PL/pgSQL body, that are a variable
+/// (`is_variable`) and may be a column.
+pub(crate) fn beside_columns(sql: &str, is_variable: &dyn Fn(&str) -> bool, columns: Columns<'_>) -> Beside {
+    let text = Text::new(sql);
+    let mut found = Beside::default();
+    if !text.reads_relations() {
+        return found;
+    }
+    for at in 0..text.toks.len() {
+        let Some(word) = text.key(at) else { continue };
+        if text.after_dot(at)
+            || text.punct(at + 1, '.')
+            || matches!(text.toks[at], Tok::Word { quoted: true, .. })
+            || !is_variable(&word)
+        {
+            continue;
+        }
+        let place = (text.spans[at].clone(), word.clone());
+        if text.names_a_target(at) {
+            found.columns.push(place);
+        } else if !text.reads_a_value(at) {
+            continue;
+        } else {
+            let owner = text.owner(&word, at, columns);
+            // (An item that is the variable alone has no name once its value
+            // stands there.)
+            let named = !matches!(owner, Owner::Nobody) || (1..text.toks.len()).any(|i| text.kw(i - 1, "AS") && text.key(i).as_ref() == Some(&word));
+            if named && (text.means_an_output(at, &word, columns) || text.orders_by_an_output(at, &word)) {
+                found.columns.push(place);
+                continue;
+            }
+            match owner {
+                Owner::Column(item) if text.has(item, &word, columns) == Some(true) => found.either.push(place),
+                Owner::Merged(..) => found.either.push(place),
+                Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
+                Owner::Row(_) | Owner::Nobody => {}
+            }
+        }
+    }
+    found
+}
+
 /// `body` with each relation that goes by one of the names `free` under
 /// another alias; `None` when there is none. `list` is the text those names
 /// are used in.
@@ -1705,6 +1781,26 @@ mod tests {
         let end = crate::core::sql_scan::matching_close(sql, start + 1).expect("closed") + 1;
         placed(&text, &(start..end), body, &["k".to_string()], &tables)
             .map(|p| (p.args.join("; "), p.body.unwrap_or_default(), p.lateral))
+    }
+
+    #[test]
+    fn a_variable_and_a_column_of_one_name_are_told_apart() {
+        let names = |list: &[(Range<usize>, String)]| list.iter().map(|(at, w)| format!("{w}@{}", at.start)).collect::<Vec<_>>().join(" ");
+        for (sql, want) in [
+            ("SELECT v FROM s WHERE id = 1", " / v@7 id@22 / "),
+            ("SELECT s.v FROM s WHERE s.id = n", " /  / "),
+            ("SELECT s.id FROM s ORDER BY id", "id@28 /  / "),
+            ("SELECT * FROM s ORDER BY v", "v@25 /  / "),
+            ("SELECT n FROM s ORDER BY n", " /  / "),
+            ("UPDATE s SET v = n WHERE s.id = 1", "v@13 /  / "),
+            ("INSERT INTO s (id, v) SELECT n, z FROM x", "id@15 v@19 /  / "),
+            ("SELECT v FROM nosuch", " /  / v@7"),
+            ("SELECT v + 1", " /  / "),
+        ] {
+            let found = beside_columns(sql, &|w| ["id", "v", "n"].contains(&w), &tables);
+            let got = [&found.columns, &found.either, &found.unsure].map(|l| names(l)).join(" / ");
+            assert_eq!(got, want, "{sql}");
+        }
     }
 
     #[test]

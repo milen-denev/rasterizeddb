@@ -225,3 +225,118 @@ async fn a_string_of_a_body_is_any_of_postgresqls() {
     ])
     .await;
 }
+
+/// DECLARE c CURSOR, OPEN, FETCH, MOVE, CLOSE and FOR over one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_of_a_body_is_opened_read_and_closed() {
+    agree(&[
+        ("create table t (id int, v text)", &[]),
+        ("insert into t values (1,'a'),(2,'b'),(3,'c'),(4,'d')", &[]),
+        ("create function f1() returns text language plpgsql as $$ declare c cursor for select id, v from t order by id; r record; o text := ''; begin open c; loop fetch c into r; exit when not found; o := o || r.id || r.v; end loop; close c; return o; end $$", &[]),
+        ("select f1()", &["1a2b3c4d"]),
+        ("create function f2(lo int) returns text language plpgsql as $$ declare c cursor (a int, b int) for select id from t where id between a and b order by id; o text := ''; begin for r in c(lo, 3) loop o := o || r.id || ','; end loop; for r in c(b := 4, a := 4) loop o := o || r.id; end loop; return o; end $$", &[]),
+        ("select f2(2)", &["2,3,4"]),
+        ("create function f3() returns text language plpgsql as $$ declare c scroll cursor for select id from t order by id; a int; b int; d int; e int; begin open c; fetch last from c into a; fetch prior from c into b; fetch absolute 1 from c into d; fetch relative 2 from c into e; return a||','||b||','||d||','||e; end $$", &[]),
+        ("select f3()", &["4,3,1,3"]),
+        ("create function f4() returns text language plpgsql as $$ declare c refcursor; a int; n int; begin open c for select id from t order by id; move forward 2 from c; get diagnostics n = row_count; fetch c into a; close c; return n || ',' || a || ',' || (c is null)::text; end $$", &[]),
+        ("select f4()", &["2,3,false"]),
+        ("create function f5(k int) returns int language plpgsql as $$ declare c refcursor; a int; begin open c for execute 'select id * 10 from t where id = $1' using k; fetch c into a; close c; return a; end $$", &[]),
+        ("select f5(3)", &["30"]),
+        ("create function f6() returns int language plpgsql as $$ declare c cursor for select id from t; begin open c; open c; return 1; end $$", &[]),
+        ("select f6()", &["!42P03"]),
+        ("create function f7() returns int language plpgsql as $$ declare c refcursor; a int; begin fetch c into a; return a; end $$", &[]),
+        ("select f7()", &["!22004"]),
+        ("create function f8() returns int language plpgsql as $$ declare c cursor for select id from t where id = 2 for update; r record; begin open c; fetch c into r; update t set v = 'x' where current of c; close c; return r.id; end $$", &[]),
+        ("select f8()", &["2"]),
+        ("select * from t order by id", &["1,a", "2,x", "3,c", "4,d"]),
+        ("create function f9() returns int language plpgsql as $$ declare c cursor (a int) for select 1; begin open c; return 1; end $$", &["!42601"]),
+        ("create function f9() returns int language plpgsql as $$ declare c cursor for select 1; a int; begin open c; fetch all from c into a; return a; end $$", &["!0A000"]),
+    ])
+    .await;
+}
+
+/// A cursor a function opened is the transaction's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refcursor_a_function_gives_is_read_after_it() {
+    agree(&[
+        ("create table t (id int)", &[]),
+        ("insert into t values (1),(2),(3)", &[]),
+        ("create function g(c refcursor) returns refcursor language plpgsql as $$ begin open c for select id from t order by id; return c; end $$", &[]),
+        ("begin", &[]),
+        ("select g('mine')", &["mine"]),
+        ("fetch 2 from mine", &["1", "2"]),
+        ("fetch all from mine", &["3"]),
+        ("commit", &[]),
+        ("begin", &[]),
+        ("select g('mine')", &["mine"]),
+        ("close mine", &[]),
+        ("fetch 1 from mine", &["!34000"]),
+        ("rollback", &[]),
+    ])
+    .await;
+}
+
+/// f.a, label.a and an alias name the variable they say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_told_by_its_blocks_label() {
+    agree(&[
+        ("create table t (id int, a int)", &[]),
+        ("insert into t values (1, 10), (2, 20)", &[]),
+        ("create function f(a int) returns int language plpgsql as $$ declare r int; begin select t.a into r from t where t.id = f.a; return r; end $$", &[]),
+        ("select f(2)", &["20"]),
+        ("create function g(a int) returns text language plpgsql as $$ <<o>> declare b int := 1; begin declare b int := 2; begin b := b + 10; o.b := o.b + g.a; return o.b || ',' || b; end; end $$", &[]),
+        ("select g(5)", &["6,12"]),
+        ("create function h(int, y text) returns text language plpgsql as $$ declare x alias for $1; z alias for y; begin z := z || '!'; return x || y || z || $2; end $$", &[]),
+        ("select h(4, 'q')", &["4q!q!q!"]),
+        ("create function k(int) returns text language plpgsql as $$ declare x alias for nope; begin return x; end $$", &["!42704"]),
+        ("create function f2(a int) returns int language plpgsql as $$ begin return f2.a * 2; end $$", &[]),
+        ("select f2(id) from t order by id", &["2", "4"]),
+    ])
+    .await;
+}
+
+/// A name that is a variable and a column is refused, or is what the option says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn variable_conflict_says_which_a_name_is() {
+    agree(&[
+        ("create table t (id int, a int)", &[]),
+        ("insert into t values (1, 10), (2, 20)", &[]),
+        ("create function e(a int) returns int language plpgsql as $$ declare r int; begin select a into r from t where id = 1; return r; end $$", &[]),
+        ("select e(7)", &["!42702"]),
+        ("create function v(a int) returns int language plpgsql as $$ #variable_conflict use_variable\ndeclare r int; begin select a into r from t where id = 1; return r; end $$", &[]),
+        ("select v(7)", &["7"]),
+        ("create function c(a int) returns int language plpgsql as $$ #variable_conflict use_column\ndeclare r int; begin select a into r from t where id = 1; return r; end $$", &[]),
+        ("select c(7)", &["10"]),
+        ("create function n(a int) returns int language plpgsql as $$ #variable_conflict nope\nbegin return a; end $$", &["!42601"]),
+        ("create function u(id int, a int) returns int language plpgsql as $$ #variable_conflict use_variable\nbegin update t set a = u.a where t.id = u.id; return 1; end $$", &[]),
+        ("select u(1, 77)", &["1"]),
+        ("select * from t order by id", &["1,77", "2,20"]),
+    ])
+    .await;
+}
+
+/// WHEN query_canceled takes statement_timeout, and OTHERS does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_takes_a_cancelled_statement() {
+    agree(&[
+        ("create function f() returns text language plpgsql as $$ begin perform pg_sleep(5); return 'slept'; exception when query_canceled then return 'taken'; end $$", &[]),
+        ("create function g() returns text language plpgsql as $$ begin perform pg_sleep(5); return 'slept'; exception when others then return 'taken'; end $$", &[]),
+        ("set statement_timeout = 200", &[]),
+        ("select f()", &["taken"]),
+        ("select g()", &["!57014"]),
+        ("reset statement_timeout", &[]),
+        ("select 1", &["1"]),
+    ])
+    .await;
+}
+
+/// RETURN NEXT ROW(…)::t.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_written_out_is_given_as_the_tables() {
+    agree(&[
+        ("create table t (id int, v text)", &[]),
+        ("create function f() returns setof t language plpgsql as $$ begin return next row(7, 'z')::t; return next (8, 'y')::t; return; end $$", &[]),
+        ("select * from f()", &["7,z", "8,y"]),
+    ])
+    .await;
+}

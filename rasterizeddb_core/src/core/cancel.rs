@@ -78,6 +78,9 @@ pub struct StatementCancel {
     /// When this statement stops being allowed to run. `None` disables it,
     /// which is what `statement_timeout = 0` means.
     deadline: Option<Instant>,
+    /// The deadline has passed and a PL/pgSQL handler took the error
+    /// ([`Self::taken_by_a_handler`]): it is not met again.
+    past_deadline: std::sync::atomic::AtomicBool,
     /// Set out of band — by the connection noticing its client left. 0 is
     /// "not cancelled"; otherwise it is a `CancelReason` discriminant.
     flagged: AtomicU8,
@@ -276,6 +279,7 @@ impl StatementCancel {
     pub fn new(deadline: Option<Instant>) -> Self {
         Self {
             deadline,
+            past_deadline: std::sync::atomic::AtomicBool::new(false),
             flagged: AtomicU8::new(0),
             gone: None,
             ask_gone_from: None,
@@ -576,6 +580,23 @@ impl StatementCancel {
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// A `WHEN query_canceled` took the timeout or the cancel that this
+    /// statement was to stop for: it goes on, with no deadline, as in
+    /// PostgreSQL. `false` for one that has to end all the same: held to a
+    /// limit that is not its session's own, or stopped for another reason.
+    pub(crate) fn taken_by_a_handler(&self) -> bool {
+        if self.held_to_limit || self.within.is_some() {
+            return false;
+        }
+        for code in [1, 3] {
+            let _ = self.flagged.compare_exchange(code, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.past_deadline.store(true, Ordering::Relaxed);
+        }
+        self.tripped().is_none()
+    }
+
     /// Why it was asked to stop ([`Self::flag`]), its clock and its client
     /// aside.
     #[inline]
@@ -604,7 +625,7 @@ impl StatementCancel {
             self.hand_worker_over();
         }
         if let Some(at) = self.deadline {
-            if Instant::now() >= at {
+            if Instant::now() >= at && !self.past_deadline.load(Ordering::Relaxed) {
                 return Some(CancelReason::Timeout);
             }
         }
@@ -2298,6 +2319,22 @@ mod peer_ask_tests {
         // Flagged out of band, it still stops: the delay is on the question only.
         cancel.flag(CancelReason::UserRequest);
         assert!(matches!(cancel.tripped(), Some(CancelReason::UserRequest)));
+    }
+
+    /// A handler that took its timeout lets it go on, but for one under a
+    /// limit that is not its own.
+    #[test]
+    fn a_taken_timeout_is_not_met_again() {
+        let late = || StatementCancel::new(Some(Instant::now()));
+        let own = late();
+        assert!(own.tripped().is_some());
+        assert!(own.taken_by_a_handler());
+        assert!(own.tripped().is_none());
+        own.flag(CancelReason::MemoryBudget);
+        assert!(!own.taken_by_a_handler());
+        let held = late().held_to_limit(true);
+        assert!(!held.taken_by_a_handler());
+        assert!(held.tripped().is_some());
     }
 
     /// Once it has, every check asks, and a client that left stops it.

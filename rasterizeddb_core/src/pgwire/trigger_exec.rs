@@ -46,6 +46,8 @@ mod trigger_records;
 mod transition_tables;
 #[path = "plpgsql_statements.rs"]
 mod plpgsql_statements;
+#[path = "plpgsql_cursors.rs"]
+mod plpgsql_cursors;
 #[path = "returned_rows.rs"]
 mod returned_rows;
 #[path = "reg_variables.rs"]
@@ -564,7 +566,7 @@ pub(super) fn cast_of_oid(oid: u32) -> Option<&'static str> {
         700 => "real",
         701 => "double precision",
         1700 => "numeric",
-        25 | 1043 | 19 => "text",
+        25 | 1043 | 19 | 1790 => "text",
         1042 => "bpchar",
         1082 => "date",
         1114 => "timestamp",
@@ -642,9 +644,98 @@ struct Context<'a> {
     volatile: bool,
     /// The rows of a function called in a `FROM` list.
     returned: Option<&'a returned_rows::ReturnedRows<'a>>,
+    /// What a name is that is a variable's and a column's.
+    conflict: triggers::Conflict,
+    /// What the session's names stand for, to tell such a name by.
+    seen: parking_lot::Mutex<Seen>,
+}
+
+/// What a body's statements name that no table of the database is.
+#[derive(Default)]
+struct Seen {
+    /// The temporary relations, by name and by the name they are kept under.
+    temporaries: Vec<(String, String)>,
+    /// The columns of the views asked for so far.
+    views: crate::core::rql::functions::ViewColumns,
+}
+
+/// Whether `text` can read or write a table's columns.
+fn may_read_columns(text: &str) -> bool {
+    ["FROM", "UPDATE", "RETURNING", "MERGE"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(text, w.as_bytes()))
+}
+
+/// Whether a column may have the name of the variable `name`: one the body
+/// declares, and no field of a row.
+fn is_plain_variable(name: &str) -> bool {
+    !name.starts_with(['#', '$', '\0']) && !name.contains('.') && name != plpgsql_statements::FOUND
 }
 
 impl Context<'_> {
+    /// Reads what `stmt` needs to tell its variables from columns.
+    async fn learn(&self, database: &Arc<Database>, state: &SessionState, stmt: &PlStmt, vars: &[(String, String, Option<String>)]) {
+        let text = match stmt {
+            PlStmt::Assign { expr: text, .. }
+            | PlStmt::Return(Some(text))
+            | PlStmt::ReturnNext(Some(text))
+            | PlStmt::ReturnQuery { query: text, dynamic: false }
+            | PlStmt::Perform(text)
+            | PlStmt::Sql(text)
+            | PlStmt::SelectInto { query: text, .. }
+            | PlStmt::ForQuery { query: text, dynamic: false, .. }
+            | PlStmt::Open { of: crate::core::rql::plpgsql_cursors::Opened::Query(text), .. } => text,
+            _ => return,
+        };
+        let mentioned = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes());
+        if !may_read_columns(text) || !vars.iter().any(|(name, _, _)| is_plain_variable(name) && mentioned(name)) {
+            return;
+        }
+        let mut names = crate::core::rql::call_scope::Text::new(text).relations();
+        let mut views = {
+            let mut seen = self.seen.lock();
+            seen.temporaries = state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect();
+            for name in names.iter_mut() {
+                if let Some((_, real)) = seen.temporaries.iter().find(|(temporary, _)| temporary.as_str() == name.as_str()) {
+                    *name = real.clone();
+                }
+            }
+            std::mem::take(&mut seen.views)
+        };
+        Box::pin(crate::core::rql::functions::read_view_columns(database, names, state.current_tx(), &mut views)).await;
+        self.seen.lock().views = views;
+    }
+
+    /// `text` with its names that are a variable and a column told apart as
+    /// the body's `#variable_conflict` says: a column's is quoted, which
+    /// keeps the variable out of it.
+    fn told_from_columns(&self, text: &str, vars: &[(String, String, Option<String>)]) -> Result<Option<String>, Failure> {
+        use triggers::Conflict;
+        if !may_read_columns(text) {
+            return Ok(None);
+        }
+        let is_variable = |word: &str| vars.iter().any(|(name, _, _)| name == word && is_plain_variable(name));
+        let columns = |name: &str| {
+            let seen = self.seen.lock();
+            let real = seen.temporaries.iter().find(|(temporary, _)| temporary == name).map_or(name, |(_, real)| real.as_str());
+            crate::core::rql::functions::columns_of(self.database, &seen.views, real)
+        };
+        let found = crate::core::rql::call_scope::beside_columns(text, &is_variable, &columns);
+        let mut quoted = found.columns;
+        match self.conflict {
+            Conflict::Error => {
+                if let Some((_, name)) = found.either.first() {
+                    return Err(ambiguous(name));
+                }
+            }
+            Conflict::Column => {
+                quoted.extend(found.either);
+                quoted.extend(found.unsure);
+            }
+            Conflict::Variable => {}
+        }
+        let edits: Vec<_> = quoted.into_iter().map(|(at, name)| (at, quote_ident(&name))).collect();
+        Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(text, edits)))
+    }
+
     /// Whether `word` is `NEW` or `OLD` of a trigger: rows, and NULL to a
     /// statement's trigger, as in PostgreSQL. There not where `REFERENCING`
     /// calls the rows so (`NEW TABLE AS new`), nor in a `DO`, which is for no
@@ -662,6 +753,12 @@ pub(super) fn field<'a>(fields: &'a [crate::core::row::schema::SchemaField], nam
     fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
 }
 
+/// A name that is a variable's and a column's.
+fn ambiguous(name: &str) -> Failure {
+    let detail = "It could refer to either a PL/pgSQL variable or a table column.";
+    plpgsql_statements::refused_with("42702", &format!("column reference \"{name}\" is ambiguous"), (b'D', detail))
+}
+
 /// `text` with `NEW.col`, `OLD.col`, the `TG_` variables and the function's
 /// own variables written as literals, outside quotes.
 fn substitute(
@@ -671,8 +768,18 @@ fn substitute(
     old: Option<&Values>,
     vars: &[(String, String, Option<String>)],
 ) -> Result<String, Failure> {
-    let told_apart = ctx.returned.map(|returned| returned.told_apart(text)).transpose()?;
+    let told_apart = match ctx.returned.filter(|_| ctx.conflict == triggers::Conflict::Error) {
+        Some(returned) => Some(returned.told_apart(text)?),
+        None => None,
+    };
     let text = told_apart.as_deref().unwrap_or(text);
+    let told_apart = ctx.told_from_columns(text, vars)?;
+    let text = told_apart.as_deref().unwrap_or(text);
+    // The blocks with a name whose variables this text may read by it.
+    let labels: Vec<&str> =
+        vars.iter().filter(|(name, label, _)| name == plpgsql_statements::LABEL && triggers::qualified_by(text, label)).map(|(_, label, _)| label.as_str()).collect();
+    let read = (!labels.is_empty()).then(|| crate::core::rql::call_scope::Text::new(text));
+    let labelled = |word: &str| labels.contains(&word) && read.as_ref().is_some_and(|read| !read.has_label(word));
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
@@ -735,6 +842,38 @@ fn substitute(
                 out.push_str(&text[i..j]);
                 i = j;
                 continue;
+            }
+            // `f.a`, `block.a` and `block.r.b`.
+            if !after_dot && bytes.get(j) == Some(&b'.') && labelled(&word) && !vars.iter().any(|(name, ty, _)| *name == word && ty == RECORD) {
+                let mut k = j;
+                let mut rest = String::new();
+                let mut found = None;
+                while bytes.get(k) == Some(&b'.') {
+                    let start = k + 1;
+                    let end = if bytes.get(start) == Some(&b'"') {
+                        crate::core::sql_scan::quoted_end(bytes, start, b'"')
+                    } else {
+                        start + bytes[start..].iter().take_while(|b| crate::core::sql_scan::is_identifier_byte(**b)).count()
+                    };
+                    if end == start {
+                        break;
+                    }
+                    if !rest.is_empty() {
+                        rest.push('.');
+                    }
+                    rest.push_str(&triggers::name_of(&text[start..end]));
+                    k = end;
+                    if let Some(at) = plpgsql_statements::of_label(vars, &word, &rest) {
+                        found = Some((at, k));
+                    }
+                }
+                if let Some((at, end)) = found
+                    && vars[at].1 != RECORD
+                {
+                    out.push_str(&variable_literal(ctx.database, &vars[at].1, &vars[at].2));
+                    i = end;
+                    continue;
+                }
             }
             // `to_jsonb(NEW)`, `NEW IS DISTINCT FROM OLD`, `SELECT NEW.*`.
             let star = text[j..].starts_with(".*");
@@ -810,6 +949,13 @@ fn substitute(
                     variable.filter(|at| *at > 0 || word != plpgsql_statements::FOUND || trigger_records::is_value(text, i, j));
                 if let Some((_, ty, value)) = variable.map(|at| &vars[at]) {
                     if bytes.get(j) != Some(&b'.') {
+                        if let Some(at) = variable
+                            && let Some(cursor) = plpgsql_cursors::current_of(text, i, &vars[at])
+                        {
+                            out.push_str(&cursor?);
+                            i = j;
+                            continue;
+                        }
                         // The name of a table or an alias, as `FROM t r`,
                         // or of a column that is written.
                         if ty == RECORD || trigger_records::names_a_column(text, i, j) {
@@ -817,13 +963,8 @@ fn substitute(
                             i = j;
                             continue;
                         }
-                        if written.assigned.contains(&word) {
-                            let detail = "It could refer to either a PL/pgSQL variable or a table column.";
-                            return Err(plpgsql_statements::refused_with(
-                                "42702",
-                                &format!("column reference \"{word}\" is ambiguous"),
-                                (b'D', detail),
-                            ));
+                        if ctx.conflict == triggers::Conflict::Error && written.assigned.contains(&word) {
+                            return Err(ambiguous(&word));
                         }
                         out.push_str(&variable_literal(ctx.database, ty, value));
                         i = j;
@@ -1158,12 +1299,12 @@ fn variable_literal(database: &Database, ty: &str, value: &Option<String>) -> St
         // A text value is its quoted string, with no cast around it: `(v
         // LIKE '%x%')::text` did not read with one ("trailing text after
         // CAST(…)").
-        "text" | "varchar" | "character varying" if value.is_some() => literal(value, None),
+        "text" | "varchar" | "character varying" | "refcursor" if value.is_some() => literal(value, None),
         // (Held to its length when it was assigned.)
         _ if value.is_some() && (ty.starts_with("varchar(") || ty.starts_with("character varying(")) && !ty.ends_with(']') => {
             literal(value, None)
         }
-        "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" | "regrole" | "name" | "oid" => {
+        "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" | "regrole" | "name" | "oid" | "refcursor" => {
             literal(value, Some("text"))
         }
         ty => literal(value, Some(ty)),
@@ -1253,6 +1394,7 @@ async fn run_statements(
         {
             return Ok(Err(stopped(e)));
         }
+        ctx.learn(database, state, stmt, vars).await;
         match stmt {
             PlStmt::Null => {}
             // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.
@@ -1401,6 +1543,22 @@ async fn run_statements(
                     return Ok(Err(e));
                 }
             }
+            PlStmt::Open { cursor, scroll, of } => {
+                let rows = (new.as_ref(), old.as_ref());
+                if let Err(e) = Box::pin(plpgsql_cursors::open(database, state, ctx, cursor, scroll, of, rows, vars)).await? {
+                    return Ok(Err(e));
+                }
+            }
+            PlStmt::Fetch { .. } => {
+                if let Err(e) = Box::pin(plpgsql_cursors::fetch(database, state, ctx, stmt, new, old.as_ref(), vars)).await? {
+                    return Ok(Err(e));
+                }
+            }
+            PlStmt::Close(cursor) => {
+                if let Err(e) = Box::pin(plpgsql_cursors::close(database, state, cursor, vars)).await? {
+                    return Ok(Err(e));
+                }
+            }
             PlStmt::Case { operand, branches, otherwise } => {
                 let rows = (new.as_ref(), old.as_ref());
                 let operand = match Box::pin(plpgsql_statements::operand(database, state, ctx, operand, rows, vars)).await? {
@@ -1446,6 +1604,13 @@ async fn run_statements(
             },
             PlStmt::Block { body, handlers } => {
                 match Box::pin(run_block(database, state, ctx, body, handlers, new, old, vars)).await? {
+                    Ok(None) => {}
+                    other => return Ok(other),
+                }
+            }
+            PlStmt::ForQuery { targets, query: source, dynamic: false, array: None, body } if plpgsql_cursors::loops_over(source, vars) => {
+                let ran = plpgsql_cursors::each_row(database, state, ctx, targets, source, body, new, old, vars);
+                match Box::pin(ran).await? {
                     Ok(None) => {}
                     other => return Ok(other),
                 }
@@ -1828,6 +1993,18 @@ async fn run_handled_block(
     let Some((_, stmts)) = handler else {
         return Ok(Err((code, message)));
     };
+    // A session that was ended is not kept by a handler, nor is a statement
+    // past a limit of the server's.
+    if code == "57014" && crate::core::cancel::tripped().is_some() {
+        let ended = || super::current_session_cancel().is_some_and(|s| s.is_terminated());
+        let goes_on = !ended() && crate::core::cancel::current().is_some_and(|c| c.taken_by_a_handler());
+        if goes_on && ended() {
+            let _ = crate::core::cancel::current().map(|c| c.flag(crate::core::cancel::CancelReason::UserRequest));
+        }
+        if !goes_on || ended() {
+            return Ok(Err((code, message)));
+        }
+    }
     // The error was handled: it is not the statement's. Cleared before the
     // savepoint is rolled back to, which would otherwise be reported as
     // failing with it.
@@ -2264,7 +2441,7 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         new_table: None,
         disabled: false,
     };
-    let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default() };
     let mut vars = plpgsql_statements::first_variables();
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, &ctx, &block.declarations, (None, None), &mut vars)).await? {
         return Ok(Err(e));
@@ -2352,10 +2529,13 @@ pub(super) async fn run_function(
         function: true,
         volatile: routine.volatility == 'v',
         returned: returned.as_ref(),
+        conflict: block.conflict,
+        seen: Default::default(),
     };
     // Each parameter, by its name and by its position, at its type.
     let mut vars = plpgsql_statements::first_variables();
     vars.push((plpgsql_statements::RETURNS.to_string(), routine.return_type.clone(), None));
+    vars.push((plpgsql_statements::LABEL.to_string(), routine.name.clone(), None));
     for (n, arg) in args.iter().enumerate() {
         // (A bare `bit` of a declaration has no length, that of a cast one bit.)
         let ty = routine.arg_types.get(n).map(|ty| crate::core::rql::type_modifier::without_bit_length(ty).to_string()).unwrap_or_default();
@@ -2753,7 +2933,7 @@ async fn fire_body(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: block.conflict, seen: Default::default() };
     let mut vars = plpgsql_statements::first_variables();
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, &ctx, &block.declarations, (new.as_ref(), old.as_ref()), &mut vars)).await? {
         return Ok(Err(e));
@@ -2965,7 +3145,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
+    let ctx = Context { database, trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None, conflict: Default::default(), seen: Default::default() };
     // A constant kept without an offset was a UTC session's.
     let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
     let text = match substitute(&when, &ctx, new, old, &[]) {
@@ -3005,7 +3185,7 @@ async fn triggers_for(
             .ok_or_else(|| ("42883".to_string(), format!("function {}() does not exist", trigger.function)))?;
         if routine.language == crate::core::js::LANGUAGE {
             let body = vec![PlStmt::JavaScript { function: routine.name, body: routine.body }];
-            out.push((trigger, PlBlock { declarations: Vec::new(), body, settings: Vec::new() }));
+            out.push((trigger, PlBlock { declarations: Vec::new(), body, settings: Vec::new(), conflict: Default::default() }));
             continue;
         }
         if routine.language != "plpgsql" {

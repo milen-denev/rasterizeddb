@@ -23,7 +23,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::plpgsql_statements;
+use crate::core::rql::{plpgsql_cursors, plpgsql_statements};
 
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
@@ -812,6 +812,17 @@ pub struct PlBlock {
     pub body: Vec<PlStmt>,
     /// Those of the function a trigger runs (`Routine::settings`).
     pub settings: Vec<String>,
+    /// What a name is that is a variable's and a column's.
+    pub conflict: Conflict,
+}
+
+/// `#variable_conflict { error | use_variable | use_column }`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Conflict {
+    #[default]
+    Error,
+    Variable,
+    Column,
 }
 
 /// One PL/pgSQL statement.
@@ -837,6 +848,12 @@ pub enum PlStmt {
     Reraise,
     /// `CALL procedure(…)`, as written.
     Call(String),
+    /// `OPEN cursor …`.
+    Open { cursor: String, scroll: String, of: plpgsql_cursors::Opened },
+    /// `FETCH way count FROM cursor INTO targets`, or a `MOVE`.
+    Fetch { cursor: String, way: String, count: Option<String>, targets: Vec<String>, moving: bool },
+    /// `CLOSE cursor`.
+    Close(String),
     Assert { condition: String, message: Option<String> },
     /// `GET [STACKED] DIAGNOSTICS variable = ITEM, …`.
     Diagnostics { stacked: bool, items: Vec<(String, String)> },
@@ -902,8 +919,12 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // Comments first: one before a statement was read as part of it
     // ("syntax error in PL/pgSQL: -- …"). The statement's own were taken
     // off before it got here, but not those inside its dollar-quoted body.
+    // Nor were its `E'…'` and `$$…$$` strings made plain ones, which is all
+    // that its statements are searched for.
     let body = without_comments(body);
-    let mut text = body.trim().trim_end_matches(';').trim_end().to_string();
+    let body = crate::core::sql_scan::normalize_string_literals(&body).map_err(|e| ("22025", e))?;
+    let (options, conflict) = compile_options(&body)?;
+    let mut text = body[options..].trim().trim_end_matches(';').trim_end().to_string();
     // A `<<label>>` before the block.
     let mut label = None;
     if text.starts_with("<<") {
@@ -913,7 +934,17 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         }
     }
     let mut declarations = Vec::new();
+    if let Some(label) = label.as_ref().filter(|label| qualified_by(&text, label)) {
+        declarations.push((plpgsql_statements::LABEL.to_string(), label.clone(), None));
+    }
     if head(&text) == "DECLARE" {
+        let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
+        let aliases: Vec<(String, String)> = statements(&text[7..begin]).iter().filter_map(|decl| plpgsql_statements::alias(decl)).collect();
+        if !aliases.is_empty() {
+            let kept: Vec<String> =
+                statements(&text[7..begin]).into_iter().filter(|decl| plpgsql_statements::alias(decl).is_none()).collect();
+            text = plpgsql_statements::without_aliases(&format!("DECLARE {};\n{}", kept.join(";"), &text[begin..]), &aliases);
+        }
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
         for decl in statements(&text[7..begin]) {
             let decl = decl.trim();
@@ -947,7 +978,32 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         Some(label) if names_it(b"EXIT") || names_it(b"CONTINUE") => vec![PlStmt::Named { label, body }],
         _ => body,
     };
-    Ok(PlBlock { declarations, body, settings: Vec::new() })
+    if let Some(refusal) = plpgsql_cursors::misused(&declarations, &body, &mut Vec::new()) {
+        return Err(refusal);
+    }
+    Ok(PlBlock { declarations, body, settings: Vec::new(), conflict })
+}
+
+/// The `#option` lines a body starts with: where they end, and what they say
+/// of a name that is a variable's and a column's.
+fn compile_options(body: &str) -> Result<(usize, Conflict), Refusal> {
+    let mut conflict = Conflict::default();
+    let mut at = body.len() - body.trim_start().len();
+    while body[at..].starts_with('#') {
+        let end = body[at..].find('\n').map_or(body.len(), |n| at + n);
+        let mut words = body[at + 1..end].split_whitespace();
+        let (name, value) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        conflict = match (name.to_ascii_lowercase().as_str(), value.to_ascii_lowercase().as_str()) {
+            ("variable_conflict", "error") => Conflict::Error,
+            ("variable_conflict", "use_variable") => Conflict::Variable,
+            ("variable_conflict", "use_column") => Conflict::Column,
+            // (What they add to a message or a log is not given here.)
+            ("option", "dump") | ("print_strict_params", "on" | "off") => conflict,
+            _ => return Err(("42601", format!("syntax error at or near \"{}\"", if value.is_empty() { "#" } else { value }))),
+        };
+        at = end + (body[end..].len() - body[end..].trim_start().len());
+    }
+    Ok((at, conflict))
 }
 
 /// `t.c%TYPE` or `t%ROWTYPE`, its words in lowercase but for a quoted name.
@@ -1038,6 +1094,8 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
         _ if item.starts_with("<<") => {
             let end = item.find(">>").ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?;
             let label = ident(&item[2..end]);
+            // (Asked of the whole body: a name before the block is no harm.)
+            let qualifies = items.iter().any(|item| qualified_by(item, &label));
             let mut labelled = statement(item[end + 2..].trim_start(), items, at)?;
             match &mut labelled {
                 PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => {
@@ -1047,10 +1105,24 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
                 PlStmt::Block { .. } | PlStmt::Scoped { .. } => {}
                 _ => return Err(("42601", format!("syntax error in PL/pgSQL: {item}"))),
             }
-            Ok(PlStmt::Named { label, body: vec![labelled] })
+            let named = PlStmt::Named { label: label.clone(), body: vec![labelled] };
+            Ok(match qualifies {
+                true => PlStmt::Scoped { declarations: vec![(plpgsql_statements::LABEL.to_string(), label, None)], block: Box::new(named) },
+                false => named,
+            })
         }
         _ => simple(item),
     }
+}
+
+/// Whether `text` may name something of the block or function `label`:
+/// `label.x`.
+pub(crate) fn qualified_by(text: &str, label: &str) -> bool {
+    if !text.contains('.') {
+        return false;
+    }
+    crate::core::sql_scan::contains_ignore_ascii_case(text, format!("{label}.").as_bytes())
+        || crate::core::sql_scan::contains_ignore_ascii_case(text, format!("\"{label}\".").as_bytes())
 }
 
 /// What follows a loop's label in the name of its body, one turn of it.
@@ -1411,7 +1483,6 @@ pub(crate) fn is_utility(first: &str) -> bool {
 }
 
 fn simple(item: &str) -> Result<PlStmt, Refusal> {
-    let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     let first = head(item);
     // A variable may have the name of a statement: `lock := 1`, `set = 2`.
     let after = item[first.len()..].trim_start();
@@ -1512,9 +1583,9 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Sql(item.to_string())
         }
-        "OPEN" | "FETCH" | "CLOSE" => {
-            return Err(unsupported(&first));
-        }
+        "OPEN" => plpgsql_cursors::open(item)?,
+        "FETCH" | "MOVE" => plpgsql_cursors::fetch(item, first == "MOVE")?,
+        "CLOSE" => plpgsql_cursors::close(item)?,
         _ => assignment(item)?,
     })
 }

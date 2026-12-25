@@ -2707,7 +2707,7 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
             let text = String::from_utf8_lossy(value);
             let parsed = match oid {
                 // text, varchar, name, char, bpchar, unknown, json
-                25 | 1043 | 19 | 18 | 1042 | 705 | 114 => Some(cell(DbType::STRING, value)),
+                25 | 1043 | 19 | 18 | 1042 | 705 | 114 | 1790 => Some(cell(DbType::STRING, value)),
                 16 => match text.as_ref() {
                     "t" | "true" => Some(cell(DbType::BOOL, &[1])),
                     "f" | "false" => Some(cell(DbType::BOOL, &[0])),
