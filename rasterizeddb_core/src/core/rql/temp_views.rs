@@ -110,8 +110,7 @@ impl Slot {
 struct Session {
     views: BTreeMap<String, Slot>,
     /// The comments on its temporary tables, each as if on a view of the
-    /// table's name: what is written of a
-    /// table is kept no longer than it, either.
+    /// table's name: kept no longer than the table is.
     tables: BTreeMap<String, Slot>,
     /// Moved by each change of `views` ([`Hold::changed`]).
     changed: StdArc<AtomicU64>,

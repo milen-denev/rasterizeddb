@@ -24723,6 +24723,12 @@ where
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
+            if let comments::Target::Constraint { table, .. } = &comment.target
+                && state.temp_tables.iter().any(|t| !t.view && t.real == *table)
+            {
+                fail_statement(state, stream, "0A000", "COMMENT ON CONSTRAINT of a temporary table is not supported").await?;
+                return Ok(true);
+            }
             let named = match &comment.target {
                 comments::Target::Relation(name) | comments::Target::Column { table: name, .. } => Some(name),
                 _ => None,

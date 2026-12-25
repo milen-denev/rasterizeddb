@@ -459,6 +459,12 @@ pub(super) fn places_of_objects(toks: &[Tok<'_>]) -> Option<Vec<std::ops::Range<
         if kw(2, "VIEW") || kw(2, "TABLE") {
             return Some(one(3).into_iter().collect());
         }
+        if kw(2, "CONSTRAINT") || kw(2, "TRIGGER") || kw(2, "POLICY") {
+            // `ON DOMAIN d` has one name more, and no table.
+            let at = on(3)?;
+            let domain = kw(at, "DOMAIN") && !kw(at + 1, "IS");
+            return (!domain).then(|| one(at).into_iter().collect());
+        }
         // (The last of the names is the column's.)
         let named = if kw(2, "COLUMN") { one(3)? } else { return None };
         return (named.len() >= 3).then(|| vec![named.start..named.end - 2]);
@@ -642,14 +648,16 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     // Names by position, none with an alias: read as a query's these had
     // one written after them, or were missed and the permanent table taken.
     let (toks, spans) = lock_set::tokens_spanned(sql);
-    if temps.iter().any(|t| t.view)
+    // A comment is on a temporary table as it is on a view.
+    let comment = toks.first().is_some_and(|t| lock_set::is_kw(t, "COMMENT"));
+    if (comment || temps.iter().any(|t| t.view))
         && let Some(places) = places_of_objects(&toks)
     {
         for at in places {
             let (Some(first), Some(last)) = (spans.get(at.start), spans.get(at.end - 1)) else { continue };
             let span = first.start..last.end;
-            if let Some(view) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view) {
-                edits.push((span, crate::core::rql::views::quote_ident(&view.real)));
+            if let Some(own) = meant_by(temps, &sql[span.clone()]).filter(|t| t.view || comment) {
+                edits.push((span, crate::core::rql::views::quote_ident(&own.real)));
             }
         }
         if !edits.is_empty() || !lock_set::is_kw(&toks[0], "CREATE") {
@@ -1162,6 +1170,11 @@ mod tests {
             ("COMMENT ON VIEW v IS 'w'", Some(format!("COMMENT ON VIEW {v} IS 'w'"))),
             ("COMMENT ON COLUMN pg_temp.v.w IS 'v'", Some(format!("COMMENT ON COLUMN {v}.w IS 'v'"))),
             ("COMMENT ON COLUMN u.v IS 'v'", None),
+            ("COMMENT ON TABLE t IS 't'", Some(format!("COMMENT ON TABLE {real} IS 't'"))),
+            ("COMMENT ON TABLE public.t IS 't'", None),
+            ("COMMENT ON COLUMN t.t IS 't'", Some(format!("COMMENT ON COLUMN {real}.t IS 't'"))),
+            ("COMMENT ON CONSTRAINT t ON t IS 't'", Some(format!("COMMENT ON CONSTRAINT t ON {real} IS 't'"))),
+            ("COMMENT ON CONSTRAINT t ON DOMAIN t IS 't'", None),
             ("GRANT SELECT (v) ON TABLE v, w TO v", Some(format!("GRANT SELECT (v) ON TABLE {v}, {w} TO v"))),
             ("REVOKE ALL ON v FROM w", Some(format!("REVOKE ALL ON {v} FROM w"))),
             ("GRANT USAGE ON SCHEMA v TO w", None),
