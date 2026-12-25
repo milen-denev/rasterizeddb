@@ -2891,7 +2891,7 @@ pub(super) struct RanValues {
 /// The text in a call's place once it returned `value`.
 fn standing_for(call: &crate::core::rql::functions::RunCall, value: &Option<String>) -> Result<String, (&'static str, String)> {
     let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
-        "NULL".to_string()
+        "CAST(NULL AS text)".to_string()
     } else {
         crate::core::rql::functions::returned_as(&call.routine, &literal(value, None), &call.routine.return_type)?
     };

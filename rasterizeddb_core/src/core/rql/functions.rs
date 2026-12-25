@@ -479,6 +479,8 @@ pub struct FunctionRegistry {
     /// The parameters of the routines of a name, for the types of those a
     /// client's statement gives as `$n`.
     parameters: dashmap::DashMap<String, Vec<CallParameters>>,
+    /// Whether one that returns `void` was among them.
+    void: std::sync::atomic::AtomicBool,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -496,15 +498,26 @@ struct CallParameters {
     each: Vec<(String, i64)>,
     left_out: usize,
     variadic: bool,
+    /// The oid of the one value it gives, 0 for a row, none or an unknown
+    /// type.
+    result: i64,
+    /// Whether it returns `void`.
+    void: bool,
 }
 
 impl CallParameters {
     fn of(routine: &Routine) -> Self {
         let oid = |ty: &String| crate::core::rql::catalog_model::type_oid_by_name(&base_type(&routine.types, ty));
+        let void = routine.return_type.trim().eq_ignore_ascii_case("void");
         CallParameters {
+            void,
             each: routine.arg_names.iter().cloned().zip(routine.arg_types.iter().map(oid)).collect(),
             left_out: routine.left_out(),
             variadic: routine.variadic,
+            result: match routine.kind {
+                RoutineKind::Function if !void => oid(&routine.return_type),
+                _ => 0,
+            },
         }
     }
 }
@@ -518,6 +531,9 @@ impl FunctionRegistry {
         }
         // (A routine is its name and the number of its parameters.)
         let given = CallParameters::of(routine);
+        if given.void {
+            self.void.store(true, Ordering::Relaxed);
+        }
         let mut parameters = self.parameters.entry(routine.name.clone()).or_default();
         parameters.retain(|p| p.each.len() != given.each.len());
         parameters.push(given);
@@ -567,6 +583,27 @@ impl FunctionRegistry {
             found = Some(oid);
         }
         found
+    }
+
+    /// The type of what a call of `name` with `args` arguments gives, as
+    /// [`Self::argument_oid`] knows theirs.
+    pub(crate) fn result_oid(&self, name: &str, args: usize) -> Option<i64> {
+        let routines = self.parameters.get(name)?;
+        let called = |p: &&CallParameters| args + p.left_out >= p.each.len() && (args <= p.each.len() || p.variadic);
+        let mut results = routines.iter().filter(called).map(|p| p.result);
+        let first = results.next().filter(|oid| *oid != 0)?;
+        results.all(|oid| oid == first).then_some(first)
+    }
+
+    /// Whether a call of `name` with `args` arguments returns `void`.
+    pub(crate) fn is_void(&self, name: &str, args: usize) -> bool {
+        let of = |p: &CallParameters| p.void && args + p.left_out >= p.each.len() && (args <= p.each.len() || p.variadic);
+        self.parameters.get(name).is_some_and(|routines| routines.iter().any(of))
+    }
+
+    /// Whether any function returned `void` when they were read last.
+    pub(crate) fn some_void(&self) -> bool {
+        self.void.load(Ordering::Relaxed)
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
@@ -2258,7 +2295,7 @@ impl RunCall {
                 _ => "NULL".to_string(),
             };
             let value = match json {
-                _ if ty == "void" => "NULL".to_string(),
+                _ if ty == "void" => "CAST(NULL AS text)".to_string(),
                 Some(_) => returned_as(&self.routine, &value, ty)?,
                 None => cast_as(&self.routine, &value, ty)?,
             };
@@ -3015,7 +3052,7 @@ async fn described_rows(database: &Arc<Database>, sql: &str) -> Option<String> {
             continue;
         }
         let mut value = match call.routine.return_type.eq_ignore_ascii_case("void") {
-            true => "NULL".to_string(),
+            true => "CAST(NULL AS text)".to_string(),
             false => format!("CAST(NULL AS {})", call.routine.return_type),
         };
         if call.bare {
@@ -3323,6 +3360,12 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     call_text_of(routine, None, args, in_from, alias, from)
 }
 
+/// A `void` function's NULL: the call is computed and its value is not given.
+/// ([`super::stored_calls`] knows the words.)
+fn nothing_of(call: &str) -> String {
+    format!("(CASE WHEN ({call}) IS NULL THEN CAST(NULL AS text) END)")
+}
+
 /// What a call of `routine` with `args` is written as in a statement, its
 /// body being `body` when that is given.
 fn call_text_of(
@@ -3341,6 +3384,13 @@ fn call_text_of(
     }
     if routine.language == crate::core::js::LANGUAGE {
         return js_call_text(routine, args, in_from, alias, from);
+    }
+    if in_from && routine.return_type == "void" && !routine.returns_set {
+        // One row of nothing, whatever the body's query gives.
+        let value = call_text_of(routine, body, args, false, "", from)?;
+        let quoted = crate::core::rql::views::quote_ident;
+        let one = format!("(SELECT {value} AS {})", quoted(from.value.as_deref().unwrap_or(&routine.name)));
+        return Ok(if alias.is_empty() { one } else { format!("{one} AS {}", quoted(alias)) });
     }
     let body = match body {
         Some(body) => body,
@@ -3394,7 +3444,7 @@ fn call_text_of(
         if sorted { format!("{body} LIMIT 1") } else { body }
     };
     if routine.return_type == "void" {
-        return Ok(format!("(({value}) IS NULL AND NULL)"));
+        return Ok(nothing_of(&value));
     }
     let value = cast_as(routine, &value, &routine.return_type)?;
     Ok(match maybe_null {
@@ -3584,7 +3634,7 @@ fn js_value(routine: &Routine, args: &[String]) -> Result<String, Refusal> {
     }
     let call = js_call(routine, args, None)?;
     if routine.return_type == "void" {
-        return Ok(format!("(({call}) IS NULL AND NULL)"));
+        return Ok(nothing_of(&call));
     }
     cast_as(routine, &call, &routine.return_type)
 }
