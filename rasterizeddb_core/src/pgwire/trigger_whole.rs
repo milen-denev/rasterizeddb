@@ -396,9 +396,10 @@ impl StatementTriggers {
     }
 
     /// Whether the rows of an `INSERT` are worked out one by one, each when
-    /// those before it are written.
+    /// those before it are written, for the functions put into them. (Those
+    /// taken out of them say so themselves, [`LaterCalls`].)
     pub(super) fn values_one_by_one(&self) -> bool {
-        self.values_now || self.later.as_ref().is_some_and(|later| !later.values.is_empty())
+        self.values_now
     }
 
     /// Whether what an `UPDATE` sets by a query, all of them functions', is

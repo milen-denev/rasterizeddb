@@ -1755,3 +1755,39 @@ async fn a_merge_writes_text_and_composite_keys_together() {
         assert_eq!(cells(&db, &mut s, &format!("SELECT n FROM {t} WHERE k IN ('it''s 101', 'it''s 200') ORDER BY n")).await, ["202", "400"]);
     }
 }
+
+/// A function that has to be run in the list of `INSERT ... SELECT`, or of
+/// `VALUES`, beside what is read as of the statement's start, and in a query
+/// whose rows are not worked out one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_run_for_each_row_stands_beside_other_values() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, z INT)",
+        "CREATE TABLE src (id INT PRIMARY KEY, k INT)",
+        "INSERT INTO src VALUES (1, 5), (2, 6), (3, 7)",
+        "CREATE FUNCTION fpl() RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r bigint; BEGIN SELECT count(*) INTO r FROM t; RETURN r; END'",
+        "CREATE FUNCTION fg() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM t'",
+        "CREATE FUNCTION fs() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM t'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, rows) in [
+        ("SELECT *, fpl() FROM src", &["1,5,0", "2,6,1", "3,7,2"][..]),
+        ("SELECT id, fpl(), (SELECT count(*) FROM t) FROM src", &["1,0,0", "2,1,0", "3,2,0"]),
+        ("SELECT id, fpl(), fg() FROM src", &["1,0,0", "2,1,0", "3,2,0"]),
+        ("SELECT id, fpl(), fs() FROM src", &["1,0,0", "2,1,1", "3,2,2"]),
+        ("SELECT id, fpl() AS v FROM src ORDER BY v, id", &["1,0,NULL", "2,0,NULL", "3,0,NULL"]),
+        ("SELECT 10 - id AS d, fpl() FROM src ORDER BY d", &["7,0,NULL", "8,1,NULL", "9,2,NULL"]),
+        ("SELECT a.id, fpl() FROM src a NATURAL JOIN src b ORDER BY a.id", &["1,0,NULL", "2,1,NULL", "3,2,NULL"]),
+        ("SELECT row_number() OVER (ORDER BY id DESC), fpl() FROM src ORDER BY id DESC", &["1,0,NULL", "2,1,NULL", "3,2,NULL"]),
+        ("SELECT max(id), fpl() FROM src", &["3,0,NULL"]),
+        ("VALUES (1, fpl(), fg()), (2, fpl(), DEFAULT), (3, 5, fpl())", &["1,0,0", "2,1,NULL", "3,5,2"]),
+        ("VALUES (1, fpl(), (SELECT count(*) FROM t)), (2, fpl(), (SELECT count(*) FROM t))", &["1,0,0", "2,1,0"]),
+    ] {
+        ok(&db, &mut s, &format!("INSERT INTO t {sql}")).await;
+        assert_eq!(cells(&db, &mut s, "SELECT * FROM t ORDER BY id").await, rows, "{sql}");
+        ok(&db, &mut s, "DELETE FROM t").await;
+    }
+}

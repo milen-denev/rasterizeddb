@@ -6548,6 +6548,7 @@ async fn tuples_of_insert(
     one_by_one: bool,
     later: Option<&LaterCalls>,
 ) -> io::Result<Result<Tuples, Failure>> {
+    let in_turn = one_by_one || later.is_some_and(|later| !later.values.is_empty());
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
     let into = crate::core::rql::join::find_keyword(head, "INTO", 0).map(|a| a + 4).unwrap_or(0);
@@ -6608,7 +6609,7 @@ async fn tuples_of_insert(
                 *value = later.and_then(|later| later.value((number, at))).unwrap_or(*value);
             }
             defaults.push(values.iter().map(|v| v.trim().eq_ignore_ascii_case("DEFAULT")).collect());
-            let items: Vec<String> = values
+            let mut items: Vec<String> = values
                 .iter()
                 .zip(&columns)
                 .map(|(v, c)| {
@@ -6623,9 +6624,33 @@ async fn tuples_of_insert(
                     }
                 })
                 .collect();
+            // What reads a table beside a call taken out does so as of the
+            // statement's start.
+            let waits = |at: usize| later.is_some_and(|later| later.value((number, at)).is_some());
+            let reads = |v: &str| later_calls::asks(v) || !crate::core::rql::functions::called_routines(database, v).is_empty();
+            if !one_by_one && in_turn && values.iter().enumerate().any(|(at, v)| !waits(at) && reads(v)) {
+                let now: Vec<&str> = items.iter().enumerate().map(|(at, item)| if waits(at) { "NULL" } else { item.as_str() }).collect();
+                let select = format!("{with}SELECT {}", now.join(", "));
+                let read = Box::pin(async {
+                    match as_caller {
+                        true => query_resolved_as_caller(database, state, &select, &[]).await,
+                        false => query_resolved(database, state, &select).await,
+                    }
+                });
+                let found = match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
+                    Ok(found) => found,
+                    Err(e) => return Ok(Err(failure(e))),
+                };
+                let row = found.rows.into_iter().next().unwrap_or_default();
+                for (at, value) in row.iter().enumerate().filter(|(at, _)| !waits(*at)) {
+                    if let (Some(item), Some(column)) = (items.get_mut(at), columns.get(at)) {
+                        *item = literal(value, field(fields, column).and_then(cast_of));
+                    }
+                }
+            }
             selects.push(format!("{with}SELECT {}", items.join(", ")));
         }
-        if one_by_one {
+        if in_turn {
             let unread = |(select, defaulted): (String, Vec<bool>)| UnreadTuple {
                 select,
                 columns: columns.iter().zip(defaulted).map(|(c, d)| if d { String::new() } else { c.clone() }).collect(),
@@ -6660,10 +6685,10 @@ async fn tuples_of_insert(
     } else {
         trigger_whole::with_before(with, source)
     };
-    if one_by_one {
+    if in_turn {
         let cast = |at: usize| columns.get(at).and_then(|c| field(fields, c)).and_then(cast_of);
         let piece = |at: usize, value: &Option<String>, _: u32| literal(value, cast(at));
-        let read = Box::pin(later_calls::rows_with_calls(database, state, with, source, later, as_caller, &piece));
+        let read = Box::pin(later_calls::rows_with_calls(database, state, with, source, later, one_by_one, as_caller, &piece));
         match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
             Ok(None) => {}
             Ok(Some(rows)) => {
@@ -6682,6 +6707,13 @@ async fn tuples_of_insert(
             Err(e) => return Ok(Err(e)),
         }
     }
+    let query_text = match later.filter(|later| !later.values.is_empty()) {
+        Some(later) => match later.put_back(source) {
+            Some(whole) => trigger_whole::with_before(with, &whole),
+            None => return Ok(Err(("XX000".into(), "a value taken out of an INSERT was not put back".into()))),
+        },
+        None => query_text,
+    };
     let read = Box::pin(HeldWire::of_query(database, state, &query_text, as_caller));
     Ok(match crate::core::rql::statement_snapshot::under(read_under, read).await? {
         Ok(held) => Ok(Tuples::of_held(held, columns)),

@@ -103,10 +103,45 @@ fn plain_query(source: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The list of the query that gives the rows of the `INSERT` `head`, where
-/// that is a plain one.
+/// that is a plain one with no aggregate, which makes one row of all.
 pub(super) fn list_of_insert(head: &str) -> Option<&str> {
     let (_, source) = crate::core::rql::lexer_ir::insert_select_source(head)?;
-    plain_query(source.trim_start()).map(|(list, ..)| list)
+    let (list, ..) = plain_query(source.trim_start())?;
+    (!split_top_level(list, b',').iter().any(|item| of_one_row(item))).then_some(list)
+}
+
+/// `item` without the queries it asks, whose aggregates are their own.
+fn without_queries(item: &str) -> String {
+    let (mut own, mut rest) = (String::new(), item);
+    while let Some(at) = rest.find('(') {
+        let within = rest[at + 1..].trim_start();
+        let query = starts_with_keyword(within, "SELECT") || starts_with_keyword(within, "WITH");
+        match crate::core::sql_scan::matching_close(rest, at).filter(|_| query) {
+            Some(close) => {
+                own.push_str(&rest[..at]);
+                own.push_str(" NULL ");
+                rest = &rest[close + 1..];
+            }
+            None => {
+                own.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    own.push_str(rest);
+    own
+}
+
+/// Whether `item` holds an aggregate, of which a query without groups makes
+/// one row.
+fn of_one_row(item: &str) -> bool {
+    crate::core::sql_scan::contains_aggregate_call(&without_queries(item))
+}
+
+/// Whether `item` may hold a window function, which is worked out over all
+/// the rows there are.
+fn asks_a_window(item: &str) -> bool {
+    without_queries(item).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word.eq_ignore_ascii_case("OVER"))
 }
 
 impl LaterCalls {
@@ -214,10 +249,11 @@ impl LaterCalls {
             for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
                 let (value, _) = crate::core::rql::lexer_query::split_alias(item.trim());
                 if to_be_run(database, state, value, table, false).await {
-                    let start = item.as_ptr() as usize - head.as_ptr() as usize;
+                    // (Its alias stays, which the query may be sorted by.)
+                    let start = value.as_ptr() as usize - head.as_ptr() as usize;
                     out.push_str(&head[copied..start]);
-                    out.push_str(" NULL ");
-                    copied = start + item.len();
+                    out.push_str("NULL");
+                    copied = start + value.len();
                     later.values.push(((tuple, at), value.to_string()));
                 }
             }
@@ -230,13 +266,33 @@ impl LaterCalls {
     pub(super) fn value(&self, place: (usize, usize)) -> Option<&str> {
         self.values.iter().find(|(at, _)| *at == place).map(|(_, text)| text.as_str())
     }
+
+    /// The query `source` of an `INSERT` with what was taken out of its list,
+    /// for one that is read as it is after all.
+    pub(super) fn put_back(&self, source: &str) -> Option<String> {
+        if self.values.is_empty() {
+            return None;
+        }
+        let (list, ..) = plain_query(source)?;
+        let (mut out, mut copied) = (String::new(), 0usize);
+        for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
+            let Some(value) = self.value((0, at)) else { continue };
+            let (null, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+            let start = null.as_ptr() as usize - source.as_ptr() as usize;
+            out.push_str(&source[copied..start]);
+            out.push_str(value);
+            copied = start + null.len();
+        }
+        out.push_str(&source[copied..]);
+        Some(out)
+    }
 }
 
 /// The rows of `source`, the query of an `INSERT`, as the values of tuples:
-/// those that call a function put into the statement, or taken out of it
-/// (`later`), as expressions still, over the row they are of. `piece` writes
-/// any other of its place, its value and its type. `None` for a query that is
-/// to be read as it is.
+/// those that call a function put into the statement (where `asked`, all the
+/// queries in its list), or taken out of it (`later`), as expressions still,
+/// over the row they are of. `piece` writes any other of its place, its value
+/// and its type. `None` for a query that is to be read as it is.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::pgwire) async fn rows_with_calls(
     database: &Arc<Database>,
@@ -244,22 +300,24 @@ pub(in crate::pgwire) async fn rows_with_calls(
     with: &str,
     source: &str,
     later: Option<&LaterCalls>,
+    asked: bool,
     as_caller: bool,
     piece: &(dyn Fn(usize, &Option<String>, u32) -> String + Send + Sync),
 ) -> io::Result<Result<Option<Vec<Vec<String>>>, Failure>> {
     let source = source.trim().trim_end_matches(';').trim_end();
     let Some((list, joined, rest)) = plain_query(source) else { return Ok(Ok(None)) };
-    let items: Vec<(&str, Option<String>)> =
-        split_top_level(list, b',').into_iter().map(|item| crate::core::rql::lexer_query::split_alias(item.trim())).collect();
+    let written: Vec<&str> = split_top_level(list, b',').into_iter().map(str::trim).collect();
+    let items: Vec<(&str, Option<String>)> = written.iter().map(|item| crate::core::rql::lexer_query::split_alias(item)).collect();
     let calls: Vec<Option<&str>> = items
         .iter()
         .enumerate()
-        .map(|(at, (item, _))| later.and_then(|l| l.value((0, at))).or_else(|| asks(item).then_some(*item)))
+        .map(|(at, (item, _))| later.and_then(|l| l.value((0, at))).or_else(|| (asked && asks(item)).then_some(*item)))
         .collect();
-    let of_all = |item: &str| item == "*" || item.ends_with(".*") || crate::core::sql_scan::contains_aggregate_call(item);
+    let stars: Vec<usize> = items.iter().enumerate().filter(|(_, (item, _))| *item == "*" || item.ends_with(".*")).map(|(at, _)| at).collect();
     if calls.iter().all(Option::is_none)
-        || items.iter().zip(&calls).any(|((item, _), call)| call.is_none() && of_all(item))
-        || merged_by(joined) != Merged::None
+        || stars.len() > 1
+        || calls.iter().flatten().any(|call| asks_a_window(call) || of_one_row(call))
+        || items.iter().any(|(item, _)| of_one_row(item))
     {
         return Ok(Ok(None));
     }
@@ -270,21 +328,29 @@ pub(in crate::pgwire) async fn rows_with_calls(
             let word = term.split_whitespace().next().unwrap_or("").trim_matches('"');
             let by = |at: usize| calls.get(at).is_some_and(Option::is_some);
             let named = items.iter().position(|(_, alias)| alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(word)));
-            if word.parse::<usize>().is_ok_and(|n| n > 0 && by(n - 1)) || named.is_some_and(by) {
+            let itself = asks(term) || calls.iter().flatten().any(|call| term.trim_start().starts_with(call));
+            // (Beside a `*` a number counts its columns too.)
+            if itself || word.parse::<usize>().is_ok_and(|n| !stars.is_empty() || n > 0 && by(n - 1)) || named.is_some_and(by) {
                 return Ok(Ok(None));
             }
         }
     }
-    let written = calls.iter().flatten().copied().collect::<Vec<_>>().join(", ");
-    let beside = match Box::pin(returned_beside(database, state, with, joined, joined, &written, "", &[])).await? {
+    let called = calls.iter().flatten().copied().collect::<Vec<_>>().join(", ");
+    let beside = match Box::pin(returned_beside(database, state, with, joined, joined, &called, "", &[])).await? {
         Ok(Some(beside)) => beside,
         Ok(None) => return Ok(Ok(None)),
         Err(e) => return Ok(Err(e)),
     };
+    // (A column a join has once is not one of either side.)
+    if !beside.is_empty() && merged_by(joined) != Merged::None {
+        return Ok(Ok(None));
+    }
+    // (With their aliases, which the query may be sorted by; what is read
+    // beside them has names of its own, so that it is not.)
     let mut read: Vec<String> =
-        items.iter().zip(&calls).map(|((item, _), call)| if call.is_some() { "NULL".to_string() } else { item.to_string() }).collect();
-    for (label, column) in beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c))) {
-        read.push(format!("{}.{}", quote_ident(label), quote_ident(column)));
+        written.iter().zip(&calls).map(|(item, call)| if call.is_some() { "NULL".to_string() } else { item.to_string() }).collect();
+    for (at, (label, column)) in beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c))).enumerate() {
+        read.push(format!("{}.{} AS beside_{at}_", quote_ident(label), quote_ident(column)));
     }
     let text = format!("{with}SELECT {} {rest}", read.join(", "));
     let found = match as_caller {
@@ -295,21 +361,25 @@ pub(in crate::pgwire) async fn rows_with_calls(
         Ok(found) => found,
         Err(e) => return Ok(Err(failure(e))),
     };
+    let beside_at = found.types.len().saturating_sub(beside.iter().map(|b| b.columns.len()).sum::<usize>());
+    // How many columns the `*` has.
+    let starred = (beside_at + 1).saturating_sub(items.len());
     let mut rows = Vec::with_capacity(found.rows.len());
     for row in found.rows {
-        let mut bytes = 0u64;
-        let tuple: Vec<String> = calls
-            .iter()
-            .enumerate()
-            .map(|(at, call)| {
+        let mut tuple: Vec<String> = Vec::with_capacity(beside_at);
+        let mut at = 0usize;
+        for (item, call) in calls.iter().enumerate() {
+            let width = if stars.contains(&item) { starred } else { 1 };
+            for at in at..at + width {
                 let text = match call {
-                    Some(call) => format!("(SELECT ({call}){})", beside_row(&beside, row.get(items.len()..).unwrap_or_default())),
-                    None => piece(at, row.get(at).unwrap_or(&None), found.types.get(at).copied().unwrap_or(0)),
+                    Some(call) => format!("(SELECT ({call}){})", beside_row(&beside, row.get(beside_at..).unwrap_or_default())),
+                    None => piece(tuple.len(), row.get(at).unwrap_or(&None), found.types.get(at).copied().unwrap_or(0)),
                 };
-                bytes += (std::mem::size_of::<String>() + text.len()) as u64;
-                text
-            })
-            .collect();
+                tuple.push(text);
+            }
+            at += width;
+        }
+        let bytes = tuple.iter().map(|text| (std::mem::size_of::<String>() + text.len()) as u64).sum();
         if let Err(e) = crate::core::cancel::charge(bytes) {
             return Ok(Err(failure(e.as_str().to_string())));
         }

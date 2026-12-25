@@ -3770,7 +3770,7 @@ async fn route_insert(
                     routed_literal(value, oid, cast)
                 };
                 let query = &stmt[span.clone()];
-                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, None, true, &piece)).await;
+                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, None, true, true, &piece)).await;
                 with_calls = match read {
                     Ok(Ok(rows)) => rows,
                     Ok(Err(e)) => {
