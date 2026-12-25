@@ -161,6 +161,29 @@ pub const DATABASE_PRIVILEGES: &[&str] = &["CREATE", "CONNECT", "TEMPORARY"];
 pub const NOCONNECT: &str = "NOCONNECT";
 pub const NOTEMP: &str = "NOTEMP";
 
+/// How the keys begin that the ACL keeps what is no relation under.
+const KEY_KINDS: [&str; 10] = [
+    "@schema:", "@role:", "@default:", "@function:", "@procedure:", "@type:", "@domain:", "@topic:", "@exchange:", "@upgrade:",
+];
+
+/// Which of the ACL's keys `name` is written as; `None` for a name a relation
+/// may have. A relation called so has no owner or grants of its own: the rows
+/// under the name are the key's.
+fn key_kind(name: &str) -> Option<&'static str> {
+    if !name.starts_with('@') {
+        return None;
+    }
+    [DATABASE_KEY, crate::auth::ROLE_ATTR_RELATION]
+        .into_iter()
+        .find(|key| name == *key)
+        .or_else(|| KEY_KINDS.into_iter().find(|kind| name.starts_with(kind)))
+}
+
+/// Whether `name` is one of the ACL's own keys, and so no relation's to have.
+pub fn is_key(name: &str) -> bool {
+    key_kind(name).is_some()
+}
+
 /// Whether `role` (not a superuser, who is not asked) may use `privilege`
 /// (CONNECT, TEMPORARY or CREATE) on the database: CONNECT and TEMPORARY
 /// are PUBLIC's unless their marker is there; then, as CREATE always, a
@@ -1256,6 +1279,15 @@ pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxI
     run(database, &format!("DELETE FROM {ACL_TABLE} WHERE {filter}"), tx).await.map(|_| ())
 }
 
+/// Deletes every row of the relation `name`, which is gone; none for a name
+/// that is a key ([`is_key`]).
+pub async fn forget_relation(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    if is_key(name) {
+        return Ok(());
+    }
+    delete_where(database, &format!("relation = {}", crate::auth::quote(name)), tx).await
+}
+
 /// Sets role attribute `attr` of `role` to `value`, or clears it for
 /// `None` (`auth::ROLE_ATTR_RELATION`).
 pub async fn set_role_attr(database: &Arc<Database>, role: &str, attr: &str, value: Option<String>, tx: Option<TxId>) -> Result<(), String> {
@@ -1326,6 +1358,11 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
     if !database.has_table(ACL_TABLE) {
         return Ok(());
+    }
+    // (A type's or a domain's is renamed under its key.)
+    match (key_kind(relation), key_kind(to)) {
+        (None, None) | (Some("@type:"), Some("@type:")) | (Some("@domain:"), Some("@domain:")) => {}
+        _ => return forget_relation(database, relation, tx).await,
     }
     let all = load(database, tx).await?;
     // One that was asked about is under a name with `__` too.
@@ -2097,6 +2134,42 @@ mod legacy_owner_tests {
             assert_eq!(owner_of(&rows, "__free"), Some("boss"));
             assert!(allows(&rows, "app", "__free", "SELECT") && !open_to_all(&rows, "__free"));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rows_of_a_key_are_no_relations() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let row = |relation: &str, privilege: &str| AclRow {
+            relation: relation.into(),
+            grantee: "o".into(),
+            privilege: privilege.into(),
+            grantor: "o".into(),
+            grantable: false,
+        };
+        let keys = [DATABASE_KEY, SCHEMA_KEY, crate::auth::ROLE_ATTR_RELATION, "@role:r", "@function:f"];
+        for key in keys {
+            assert!(is_key(key), "{key}");
+            put(&db, &row(key, "KEPT"), None).await.unwrap();
+        }
+        for name in ["@", "@t", "@attribute", "@databases", "a@role:x", "t"] {
+            assert!(!is_key(name), "{name}");
+        }
+        for key in keys {
+            put(&db, &row("t", "OWNER"), None).await.unwrap();
+            rename(&db, "t", key, None).await.unwrap();
+            rename(&db, key, "u", None).await.unwrap();
+            forget_relation(&db, key, None).await.unwrap();
+        }
+        let mut left: Vec<(String, String)> =
+            load(&db, None).await.unwrap().into_iter().filter(|r| r.grantee == "o").map(|r| (r.relation, r.privilege)).collect();
+        left.sort();
+        let mut kept = keys.map(|key| (key.to_string(), "KEPT".to_string()));
+        kept.sort();
+        assert_eq!(left, kept);
+        // A type keeps its owner under its new name.
+        put(&db, &row("@type:a", "OWNER"), None).await.unwrap();
+        rename(&db, "@type:a", "@type:b", None).await.unwrap();
+        assert_eq!(owner_of(&load(&db, None).await.unwrap(), "@type:b"), Some("o"));
     }
 
     #[test]

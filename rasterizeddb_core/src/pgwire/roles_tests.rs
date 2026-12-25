@@ -1499,6 +1499,75 @@ async fn a_new_relation_is_its_makers_alone() {
     }
 }
 
+/// What the catalogue keeps under a key of its own (the schema, the
+/// database, the roles' attributes) is no relation's: a statement on a
+/// relation called so leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_called_as_a_key_leaves_the_keys_rows() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    for sql in [
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+        "GRANT CREATE ON SCHEMA public TO alice",
+        "CREATE ROLE maker CREATEDB CREATEROLE",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (relation, privilege) in [(privileges::DATABASE_KEY, "NOCONNECT"), (crate::auth::ROLE_ATTR_RELATION, "kept")] {
+        let row = privileges::AclRow {
+            relation: relation.to_string(),
+            grantee: "public".to_string(),
+            privilege: privilege.to_string(),
+            grantor: "rasterized".to_string(),
+            grantable: false,
+        };
+        privileges::put(&db, &row, None).await.unwrap();
+    }
+    async fn kept(db: &Arc<Database>) -> Vec<String> {
+        let rows = privileges::load(db, None).await.unwrap();
+        let mut keys: Vec<String> = rows.iter().filter(|r| r.relation.starts_with('@')).map(|r| format!("{r:?}")).collect();
+        keys.sort();
+        keys
+    }
+    let before = kept(&db).await;
+    assert!(before.len() >= 4, "{before:?}");
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (a INT)").await;
+    ok(&db, &mut s, "CREATE VIEW v AS SELECT a FROM t").await;
+    for sql in [
+        "CREATE TABLE \"@database\" (a INT)",
+        "CREATE TABLE \"@attr\" (a INT)",
+        "CREATE TABLE IF NOT EXISTS \"@schema:public\" (a INT)",
+        "CREATE VIEW \"@attr\" AS SELECT a FROM t",
+        "CREATE SEQUENCE \"@role:maker\"",
+        "SELECT a INTO \"@attr\" FROM t",
+        "ALTER VIEW v RENAME TO \"@database\"",
+        "ALTER TABLE t RENAME TO \"@attr\"",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42939"), "{sql}: {e}");
+        assert_eq!(kept(&db).await, before, "{sql}");
+    }
+    let e = refused(&db, &mut s, "DO $$ BEGIN CREATE TABLE \"@attr\" (a INT); END $$").await;
+    assert!(e.contains("is reserved"), "{e}");
+    for key in ["@schema:public", "@attr", "@database"] {
+        ok(&db, &mut s, &format!("DROP TABLE IF EXISTS \"{key}\"")).await;
+        refused(&db, &mut s, &format!("DROP TABLE \"{key}\"")).await;
+        assert_eq!(kept(&db).await, before, "{key}");
+    }
+    ok(&db, &mut s, "SELECT a FROM v").await;
+    // A superuser is not refused by the name, and changes no key either.
+    act_as(&mut s, None);
+    for sql in ["CREATE TABLE \"@attr\" (a INT)", "ALTER TABLE \"@attr\" RENAME TO \"@database\"", "DROP TABLE IF EXISTS \"@database\""] {
+        if let Err(e) = send(&db, &mut s, sql).await {
+            assert!(!e.contains("42939"), "{sql}: {e}");
+        }
+        assert_eq!(kept(&db).await, before, "{sql}");
+    }
+}
+
 /// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
 /// start gives it to the database's owner and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -12331,8 +12331,7 @@ where
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
         for name in names {
-            let filter = format!("relation = {}", crate::auth::quote(name));
-            if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
+            if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(true);
             }
@@ -16105,7 +16104,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `reserved_name`: a table created under, or renamed to, the statement
     // temporaries' prefix (`cte::reserved_name_refusal`). Early: the message
     // quotes the name, and the name is the client's.
-    if has("is reserved for the temporary tables a statement materialises") {
+    if has("is reserved for the temporary tables a statement materialises")
+        // (`privilege_statements::key_name_refusal`.)
+        || has("is reserved for the privilege catalogue")
+    {
         return "42939";
     }
     // Collations (`core::rql::collation`), in PostgreSQL's words and codes.

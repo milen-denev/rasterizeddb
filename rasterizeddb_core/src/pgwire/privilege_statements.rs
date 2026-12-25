@@ -894,7 +894,7 @@ pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &Session
     if state.principal.may_administer() || state.view_internal {
         return None;
     }
-    if let Some(refusal) = unread_ddl(stmt) {
+    if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
         return Some(refusal);
     }
     if !(creates_schema_object(stmt) || creates_temp_object(stmt)) {
@@ -918,6 +918,43 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
         return Some(("42501", format!("permission denied to create temporary tables in database \"{}\"", database.name)));
     }
     None
+}
+
+/// The refusal of a statement that gives a relation a name the ACL keeps
+/// something else under ([`privileges::is_key`]).
+fn key_name_refusal(stmt: &str) -> Option<(&'static str, String)> {
+    // (Written with quotes, or it is no name.)
+    if !stmt.contains("\"@") || creates_temp_object(stmt) {
+        return None;
+    }
+    let name = new_relation_name(stmt).filter(|name| privileges::is_key(name))?;
+    Some(("42939", format!("relation name \"{name}\" is reserved for the privilege catalogue")))
+}
+
+/// The name a `CREATE` of a table, a view or a sequence gives it, or an
+/// `ALTER … RENAME TO` of one, without its schema.
+fn new_relation_name(stmt: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let words = ddl_words(stmt);
+    let object = words.iter().position(|w| matches!(w.as_str(), "TABLE" | "VIEW" | "SEQUENCE" | "VAULT"))?;
+    let (toks, _) = tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let mut at = object + 1;
+    match words[0].as_str() {
+        "CREATE" if kw(at, "IF") && kw(at + 1, "NOT") && kw(at + 2, "EXISTS") => at += 3,
+        "CREATE" => {}
+        "ALTER" => at = (at..toks.len()).find(|&i| kw(i, "RENAME") && kw(i + 1, "TO"))? + 2,
+        _ => return None,
+    }
+    let mut name = None;
+    while let Some(Tok::Word { text, quoted }) = toks.get(at) {
+        name = Some(column_key(text, *quoted));
+        if toks.get(at + 1) != Some(&Tok::Punct('.')) {
+            break;
+        }
+        at += 2;
+    }
+    name
 }
 
 /// Whether `stmt` begins as a `CREATE`, `ALTER` or `DROP` does, whatever
@@ -2833,6 +2870,10 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
 /// Whether the marker was written: [`not_made`] takes it back. An error is
 /// the statement's.
 pub(super) async fn before_create(database: &Arc<Database>, state: &SessionState, stmt: &str, name: &str) -> Result<bool, String> {
+    // The rows under a key are not this relation's.
+    if privileges::is_key(name) {
+        return Ok(false);
+    }
     let read_only = state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only);
     let mark = privileges::takes_mark(name);
     if read_only || !(mark || database.has_table(privileges::ACL_TABLE)) {
@@ -2914,7 +2955,7 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
 /// default privileges are granted on it.
 pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState, name: &str) {
     let tx = state.current_tx();
-    if !relation_exists(database, name, tx).await {
+    if privileges::is_key(name) || !relation_exists(database, name, tx).await {
         return;
     }
     let me = state.principal.name.clone();
@@ -3036,6 +3077,35 @@ mod tests {
             assert!(!found.whole, "{sql}");
         }
         assert_eq!(used(&cases[0].0).reads, ["v", "u"], "a client's own text reads them");
+    }
+
+    #[test]
+    fn a_relation_is_not_named_as_a_key_of_the_catalogue() {
+        for sql in [
+            "CREATE TABLE \"@attr\" (a int)",
+            "CREATE UNLOGGED TABLE IF NOT EXISTS public . \"@database\" (a int)",
+            "CREATE/**/TABLE\"@schema:public\"(a int)",
+            "CREATE OR REPLACE VIEW \"@role:x\" AS SELECT 1",
+            "CREATE MATERIALIZED VIEW \"@function:f\" AS SELECT 1",
+            "CREATE SEQUENCE \"@default:x\"",
+            "ALTER TABLE IF EXISTS ONLY t RENAME TO \"@attr\"",
+            "ALTER MATERIALIZED VIEW v RENAME TO \"@topic:x\"",
+            "ALTER SEQUENCE s RENAME /* a */ TO \"@attr\"",
+        ] {
+            assert_eq!(key_name_refusal(sql).map(|r| r.0), Some("42939"), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE \"@mine\" (\"@attr\" int)",
+            "CREATE TEMP TABLE \"@attr\" (a int)",
+            "ALTER TABLE t RENAME COLUMN a TO \"@attr\"",
+            "ALTER TABLE t ADD COLUMN \"@attr\" int",
+            "ALTER TABLE \"@attr\" RENAME TO t",
+            "DROP TABLE \"@attr\"",
+            "CREATE INDEX \"@attr\" ON t (a)",
+            "SELECT 1 AS \"@attr\"",
+        ] {
+            assert_eq!(key_name_refusal(sql), None, "{sql}");
+        }
     }
 
     #[test]

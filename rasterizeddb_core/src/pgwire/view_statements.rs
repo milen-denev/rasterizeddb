@@ -596,8 +596,7 @@ where
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
-        let filter = format!("relation = {}", crate::auth::quote(&view.name));
-        if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+        if let Err(e) = crate::core::rql::privileges::forget_relation(database, &view.name, tx).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
