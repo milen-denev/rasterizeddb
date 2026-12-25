@@ -1010,8 +1010,9 @@ fn read_body(body: &str, numbered: bool) -> Result<PlBlock, Refusal> {
     // off before it got here, but not those inside its dollar-quoted body.
     // Nor were its `E'…'` and `$$…$$` strings made plain ones, which is all
     // that its statements are searched for.
-    let plain = without_comments(body);
-    let body = crate::core::sql_scan::normalize_string_literals(&plain).map_err(|e| ("22025", e))?;
+    let settled = crate::core::sql_scan::settled_comments(body).map_err(|e| ("42601", e))?;
+    let plain = without_comments(&settled);
+    let body = crate::core::sql_scan::normalize_string_literals(&plain).map_err(crate::core::sql_scan::text_refusal)?;
     // (An `E'\n'` made plain is a line more.)
     let numbered = numbered && line_ends(plain.as_bytes()) == line_ends(body.as_bytes());
     let (options, conflict) = compile_options(&body)?;

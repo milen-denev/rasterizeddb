@@ -231,7 +231,7 @@ fn inline_params_where(
             b'"' => i = quoted_end(bytes, i, b'"'),
             // Line comment, up to (not including) the newline.
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |p| i + p);
+                i = crate::core::sql_scan::line_comment_end(bytes, i);
             }
             // Block comment, which Postgres allows to nest.
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(bytes, i),
@@ -3043,7 +3043,7 @@ mod inline_reference {
                 // Line comment.
                 b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                     let start = i;
-                    while i < bytes.len() && bytes[i] != b'\n' {
+                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                         i += 1;
                     }
                     out.push_str(&sql[start..i]);

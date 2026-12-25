@@ -211,7 +211,7 @@ impl SessionState {
     pub(super) fn keeps_local(&self, key: &str) -> bool {
         let fixed = matches!(
             key,
-            "log_timezone" | "datestyle" | "intervalstyle" | "client_encoding" | "standard_conforming_strings"
+            "log_timezone" | "datestyle" | "intervalstyle" | "client_encoding"
         );
         self.transaction.is_some() || (self.settings_scope && !fixed)
     }

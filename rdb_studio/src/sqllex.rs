@@ -91,8 +91,11 @@ pub fn lex_line(line: &str, carry: &Carry) -> (Vec<Token>, Carry) {
         }
 
         if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            push(&mut tokens, Kind::Comment, i, bytes.len());
-            return (tokens, Carry::None);
+            // A `\r` alone ends it too, as the server reads it.
+            let end = bytes[i..].iter().position(|b| *b == b'\r').map_or(bytes.len(), |at| i + at);
+            push(&mut tokens, Kind::Comment, i, end);
+            i = end;
+            continue;
         }
 
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {

@@ -559,18 +559,12 @@ pub fn strip_sql_comments(sql: &str) -> String {
             continue;
         }
         if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
             // The newline itself stays, so tokens either side do not merge.
+            i = crate::core::sql_scan::line_comment_end(bytes, i);
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            i = crate::core::sql_scan::block_comment_end(bytes, i);
             // A block comment separates tokens, exactly as whitespace would.
             out.push(b' ');
             continue;
@@ -990,6 +984,8 @@ mod strip_comment_tests {
             "SELECT 1 \nFROM t"
         );
         assert_eq!(strip_sql_comments("SELECT /* mid */ 1"), "SELECT   1");
+        assert_eq!(strip_sql_comments("SELECT /* a /* b */ c */ 1"), "SELECT   1");
+        assert_eq!(strip_sql_comments("SELECT 1 -- note\rFROM t"), "SELECT 1 \rFROM t");
         // A `--` inside a literal is data, not a comment.
         assert_eq!(
             strip_sql_comments("SELECT '-- not a comment'"),

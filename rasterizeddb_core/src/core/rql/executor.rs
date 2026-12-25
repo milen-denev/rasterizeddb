@@ -29641,7 +29641,7 @@ pub(crate) fn rename_column_references(expression: &str, table: &str, from: &str
             continue;
         }
         if c == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < len && chars[i] != '\n' {
+            while i < len && !matches!(chars[i], '\n' | '\r') {
                 out.push(chars[i]);
                 i += 1;
             }

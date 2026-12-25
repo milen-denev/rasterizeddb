@@ -2046,11 +2046,15 @@ impl NativeSession {
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
         let began = std::time::Instant::now();
+        let escapes = state.strings_escape();
         let read = reading(long_text_signal(state, query), || {
+            if let Some(refusal) = escapes.then(|| super::unread_escape(query)).flatten() {
+                return Err(refusal);
+            }
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
                 .map(|all| all.into_iter().map(|stmt| self.database.stored_names_in(&stmt).unwrap_or(stmt)).collect::<Vec<_>>())
-                .map_err(|e| ("22025", e))
+                .map_err(crate::core::sql_scan::text_refusal)
         });
         let read = read.unwrap_or_else(|e| {
             note_unrun(state, began, query, &e);

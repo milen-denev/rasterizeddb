@@ -139,6 +139,16 @@ where
                 state.raised_in.push(format!("SQL function \"{}\"", routine.name));
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
+            // A comment left open in the body, or a comma between nothing.
+            if routine.language != crate::core::js::LANGUAGE
+                && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
+                && let Some((code, message)) = crate::core::sql_scan::settled_comments(&routine.body)
+                    .err()
+                    .map(|e| ("42601", e))
+                    .or_else(|| crate::core::sql_scan::out_of_place(&routine.body))
+            {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
+            }
             // The internal call of a JavaScript function, written by hand in a
             // body that is run as SQL, would run a source with no EXECUTE
             // asked (`stored_calls::client_text`).

@@ -139,6 +139,8 @@ mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
 #[cfg(test)]
+mod text_refusal_tests;
+#[cfg(test)]
 mod cursors_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod join_subquery_tests;
@@ -3013,6 +3015,7 @@ where
         superuser: principal.may_administer(),
         session_authorization: principal.name.clone(),
         time_zone: zone.unwrap_or_default().name(),
+        strings_escape: false,
     }
     .send(stream, None)
     .await?;
@@ -3643,6 +3646,9 @@ struct Reported {
     superuser: bool,
     session_authorization: String,
     time_zone: String,
+    /// `standard_conforming_strings` is `off`: a driver told so writes a
+    /// backslash in `E'…'`, which is read as it means.
+    strings_escape: bool,
 }
 
 impl Reported {
@@ -3652,6 +3658,7 @@ impl Reported {
             superuser: state.principal.may_administer(),
             session_authorization: state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
             time_zone: show_parameter(state, "timezone").unwrap_or_default(),
+            strings_escape: state.strings_escape(),
         }
     }
 
@@ -3672,6 +3679,10 @@ impl Reported {
         }
         if before.is_none_or(|b| b.time_zone != self.time_zone) {
             send_parameter_status(stream, "TimeZone", &self.time_zone).await?;
+        }
+        // (`on` is told at login, by `send_startup_responses`.)
+        if before.is_some_and(|b| b.strings_escape != self.strings_escape) {
+            send_parameter_status(stream, "standard_conforming_strings", if self.strings_escape { "off" } else { "on" }).await?;
         }
         Ok(())
     }
@@ -5368,6 +5379,12 @@ impl SessionState {
         self.idle_session_timeout = login.idle_session.unwrap_or(self.limits.idle_session_timeout);
     }
 
+    /// Whether the client asked for backslashes to escape in every string.
+    /// The setting is kept for it to read back; see [`unread_escape`].
+    fn strings_escape(&self) -> bool {
+        self.settings.get("standard_conforming_strings").is_some_and(|v| v == "off")
+    }
+
     /// A setting or the role changed, or went back: `pg_stat_activity`
     /// shows the `application_name` there is now, and the client is told of
     /// the parameters PostgreSQL reports.
@@ -5902,6 +5919,17 @@ where
     }
 }
 
+/// The refusal of a text that `standard_conforming_strings = off` reads in
+/// another way than this server: `'a\' OR true'` is one string to the client
+/// and ends at the second quote here.
+fn unread_escape(sql: &str) -> Option<(&'static str, String)> {
+    crate::core::sql_scan::backslash_in_plain_string(sql).then(|| {
+        let message = "a backslash in a string without E is not read as an escape, though standard_conforming_strings is off: \
+                       write the string as E'...', or SET standard_conforming_strings = on";
+        ("0A000", message.to_string())
+    })
+}
+
 async fn handle_parse<S>(
     database: &Database,
     state: &mut SessionState,
@@ -5931,17 +5959,21 @@ where
     // read one kind of literal; see `sql_scan`.
     let signal = long_text_signal(state, &query);
     let began = std::time::Instant::now();
+    let escapes = state.strings_escape();
     let temps = &state.temp_tables;
     let read = reading(signal, || {
+        let unread = escapes.then(|| unread_escape(&query)).flatten();
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
             Ok(std::borrow::Cow::Owned(text)) => (text, None),
-            Err(e) => (query, Some(("22025", e))),
+            Err(e) => (query, Some(crate::core::sql_scan::text_refusal(e))),
         };
+        let failed = unread.or(failed);
         // Quoted names as they are stored, so that every reader of the
         // statement, the parameters' types among them, finds its columns.
         let query = database.stored_names_in(&query).unwrap_or(query);
         let failed = failed
+            .or_else(|| crate::core::sql_scan::out_of_place(&query))
             .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
             .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
         // An `INSERT … VALUES` whose tuples do not fit their columns is refused
@@ -8611,16 +8643,10 @@ fn value_free_shape(sql: &str) -> Option<ValueFreeShape> {
                 i += 1;
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = crate::core::sql_scan::line_comment_end(bytes, i);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
+                i = crate::core::sql_scan::block_comment_end(bytes, i);
             }
             // A dollar-quoted body is not read; nor is anything after one.
             b'$' if bytes.get(i + 1).is_some_and(|d| !d.is_ascii_digit()) => return None,
@@ -14644,9 +14670,16 @@ pub(crate) fn rewrite_statement_text<'a>(
     // every statement passes through, rather than in each parser that scans
     // for a keyword. `recognize_query_purpose` already stripped comments to
     // *classify* a statement, but the text it carried onward kept them.
+    //
+    // (One left open is refused where a client's text enters; a text an
+    // `EXECUTE` made, or a native request's, may be read here first.)
     let mut stmt: Cow<'a, str> = joined.map_or(Cow::Borrowed(stmt), Cow::Owned);
     if stmt.contains("--") || stmt.contains("/*") {
-        stmt = Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(&stmt));
+        let plain = {
+            let settled = crate::core::sql_scan::settled_comments(&stmt).map_err(|e| ("42601", e))?;
+            crate::core::rql::lexer_s1::strip_sql_comments(&settled)
+        };
+        stmt = Cow::Owned(plain);
     }
     // Line breaks and tabs outside quotes made spaces, once, here
     // (`sql_scan::flatten_whitespace`): parsers downstream test for a keyword
@@ -14655,6 +14688,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     // ran.
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
+    }
+    if crate::core::rql::cte::writes_below_the_top(&stmt) {
+        return Err(("0A000", crate::core::rql::cte::WITH_BELOW_THE_TOP.to_string()));
     }
     // `0x1F`, `1_000`, `U&'\0041'`, `','ORDER BY`: the spelling every reader
     // below knows (`rql::literal_spellings`).
@@ -16406,7 +16442,7 @@ where
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
         let outcome = match parsed {
-            Ok(body) => match crate::core::rql::stored_calls::body_refusal(&body) {
+            Ok(body) => match crate::core::sql_scan::out_of_place(&body).or_else(|| crate::core::rql::stored_calls::body_refusal(&body)) {
                 Some((code, message)) => Err((code.to_string(), message)),
                 None => trigger_exec::run_do(database, state, &body).await?,
             },
@@ -17194,6 +17230,9 @@ where
                 fail_statement(state, stream, "0A000", message).await
             }
             Ok(mut statement) => {
+                if let Some((code, message)) = copy::executed_refusal(state, &statement) {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
                     && let Err((code, message)) =
                         declared_partition_statements::copy_of_parent(database, state, &mut statement).await
@@ -20774,6 +20813,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if one_shard::is_refusal(message) {
         return "RDB02";
     }
+    // (`sql_scan::settled_comments`.)
+    if m.starts_with("unterminated /* comment") {
+        return "42601";
+    }
     // A sequence's options (`sequence_catalog`), its bounds among them.
     if m.starts_with("increment must not be zero")
         || m.starts_with("minvalue (")
@@ -21799,9 +21842,14 @@ where
     // splitter or anything after it reads the text; see `sql_scan`.
     type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
     let began = std::time::Instant::now();
+    let escapes = state.strings_escape();
     let read = reading(long_text_signal(state, query), || -> Result<Split<'_>, (&'static str, String)> {
-        let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
-        let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
+        if let Some(refusal) = escapes.then(|| unread_escape(query)).flatten() {
+            return Err(refusal);
+        }
+        let text = crate::core::sql_scan::normalize_string_literals(query).map_err(crate::core::sql_scan::text_refusal)?;
+        let refused = crate::core::sql_scan::out_of_place(&text)
+            .or_else(|| crate::core::stack_limit::refuse_nesting(text.as_bytes()))
             .or_else(|| crate::core::rql::privileges::hand_written_search(&text));
         match refused {
             Some(refused) => Err(refused),
@@ -21950,9 +21998,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                 i = crate::core::sql_scan::dollar_quote_end(bytes, i).unwrap_or(bytes.len());
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = crate::core::sql_scan::line_comment_end(bytes, i);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = crate::core::sql_scan::block_comment_end(bytes, i);
@@ -25404,6 +25450,17 @@ where
                     fail_statement(state, stream, code, &e).await?;
                     return Ok(true);
                 }
+            }
+            send_command_complete(stream, if s_lower.starts_with("reset ") { "RESET" } else { "SET" }).await?;
+            return Ok(true);
+        }
+        // Kept as `off` alone: `on` is how strings are read.
+        if set_config::change_of(s).is_some_and(|(_, k)| k == "standard_conforming_strings") {
+            let value = setting_values::values(s, "standard_conforming_strings").map(|v| v.join(", "));
+            if value.and_then(|v| parse_bool_setting(&v)) == Some(false) {
+                state.settings.insert("standard_conforming_strings".to_string(), "off".to_string());
+            } else {
+                state.settings.remove("standard_conforming_strings");
             }
             send_command_complete(stream, if s_lower.starts_with("reset ") { "RESET" } else { "SET" }).await?;
             return Ok(true);

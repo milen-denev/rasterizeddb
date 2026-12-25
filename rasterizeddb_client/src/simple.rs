@@ -78,10 +78,10 @@ pub(crate) fn changes_session(sql: &str, mut in_block: bool) -> bool {
 fn after_blanks(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
-        if let Some(comment) = sql.strip_prefix("--") {
-            sql = comment.split_once('\n').map_or("", |(_, after)| after);
-        } else if let Some(comment) = sql.strip_prefix("/*") {
-            sql = comment.split_once("*/").map_or("", |(_, after)| after);
+        if sql.starts_with("--") {
+            sql = &sql[crate::params::skip_line_comment(sql.as_bytes(), 0)..];
+        } else if sql.starts_with("/*") {
+            sql = &sql[crate::params::skip_block_comment(sql.as_bytes(), 0)..];
         } else {
             return sql;
         }

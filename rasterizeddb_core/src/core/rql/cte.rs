@@ -19,6 +19,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::lock_set::{Tok, is_kw, past_parens, tokens_spanned};
 use crate::core::rql::row_pieces::HeldRows;
 
 /// The columns of a relation that exists only while one statement is
@@ -151,6 +152,119 @@ fn refuse_other_statements(text: &str) -> Result<(), String> {
     }
     Err(format!("syntax error at or near \"{word}\""))
 }
+
+/// The bodies of the `WITH` at `toks[at]`, each by its first token, and the
+/// token after them all; `None` for a `WITH` that defines nothing
+/// (`WITH (fillfactor = 70)`).
+pub(crate) fn bodies_of(toks: &[Tok<'_>], at: usize) -> Option<(Vec<usize>, usize)> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let open = |i: usize| toks.get(i) == Some(&Tok::Punct('('));
+    let mut i = at + 1;
+    if kw(i, "RECURSIVE") && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && !kw(i + 1, "AS") {
+        i += 1;
+    }
+    let mut bodies = Vec::new();
+    loop {
+        if !matches!(toks.get(i), Some(Tok::Word { .. })) {
+            return None;
+        }
+        i += 1;
+        if open(i) {
+            i = past_parens(toks, i);
+        }
+        if !kw(i, "AS") {
+            return None;
+        }
+        i += 1;
+        i += usize::from(kw(i, "NOT"));
+        i += usize::from(kw(i, "MATERIALIZED"));
+        if !open(i) {
+            return None;
+        }
+        bodies.push(i + 1);
+        i = past_parens(toks, i);
+        // `SEARCH … SET a`, `CYCLE … USING b`: more definitions may follow.
+        for (clause, last) in [("SEARCH", "SET"), ("CYCLE", "USING")] {
+            if kw(i, clause) {
+                while i < toks.len() && !kw(i, last) {
+                    i += 1;
+                }
+                i = (i + 2).min(toks.len());
+            }
+        }
+        if toks.get(i) != Some(&Tok::Punct(',')) {
+            return Some((bodies, i));
+        }
+        i += 1;
+    }
+}
+
+/// Whether the statement at `toks[at]` changes rows, itself: past its
+/// parentheses and its own `WITH`.
+fn changes_rows(toks: &[Tok<'_>], mut at: usize) -> bool {
+    loop {
+        match toks.get(at) {
+            Some(Tok::Punct('(')) => at += 1,
+            Some(t) if is_kw(t, "WITH") => match bodies_of(toks, at) {
+                Some((_, rest)) => at = rest,
+                None => return false,
+            },
+            t => return t.is_some_and(|t| ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| is_kw(t, w))),
+        }
+    }
+}
+
+/// Whether a `WITH` of `sql` that `asked` for, given the token it stands at
+/// and whether a query is around it, has a definition that changes rows.
+fn finds_a_write(sql: &str, asked: impl Fn(&[Tok<'_>], usize, bool) -> bool) -> bool {
+    let toks = tokens_spanned(sql).0;
+    // For each open parenthesis, whether it stands in a query, and not only
+    // around one: `(WITH …)`, `COPY (WITH …)`, `CREATE TABLE t AS (WITH …)`.
+    let mut within: Vec<bool> = Vec::new();
+    let mut in_query = false;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Punct('(') => within.push(in_query),
+            Tok::Punct(')') => {
+                within.pop();
+            }
+            t if is_kw(t, "WITH") => {
+                if asked(&toks, i, within.last().copied().unwrap_or(false))
+                    && let Some((bodies, _)) = bodies_of(&toks, i)
+                {
+                    if bodies.into_iter().any(|body| changes_rows(&toks, body)) {
+                        return true;
+                    }
+                }
+                // (A storage option's `WITH (…)` is none.)
+                in_query |= toks.get(i + 1) != Some(&Tok::Punct('('));
+            }
+            t => {
+                const OF_A_QUERY: &[&str] =
+                    &["SELECT", "FROM", "VALUES", "UPDATE", "DELETE", "MERGE", "USING", "CHECK", "WHEN", "CALL", "EXECUTE", "SET", "DEFAULT"];
+                in_query |= OF_A_QUERY.iter().any(|w| is_kw(t, w));
+            }
+        }
+    }
+    false
+}
+
+/// Whether `sql` has a `WITH` that changes rows anywhere but at its top level,
+/// which PostgreSQL refuses: run where it stands, a derived table's changed
+/// them as the query was read.
+pub(crate) fn writes_below_the_top(sql: &str) -> bool {
+    let opens = |at: usize| crate::core::sql_scan::starts_with_keyword(sql[at + 1..].trim_start(), "WITH");
+    memchr::memchr_iter(b'(', sql.as_bytes()).any(opens)
+        && finds_a_write(sql, |toks, at, in_query| in_query && at > 0 && toks[at - 1] == Tok::Punct('('))
+}
+
+/// Whether `sql` has a `WITH` that changes rows at all.
+pub(crate) fn writes_in_a_with(sql: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") && finds_a_write(sql, |_, _, _| true)
+}
+
+/// PostgreSQL's words for [`writes_below_the_top`].
+pub(crate) const WITH_BELOW_THE_TOP: &str = "WITH clause containing a data-modifying statement must be at the top level";
 
 /// Splits `WITH a AS (…), b AS (…) <rest>` into its definitions and the rest.
 ///
@@ -5474,6 +5588,51 @@ mod tests {
             hoist_insert_with("INSERT INTO t WITH \"a-b\" AS (SELECT 1 AS n) SELECT n FROM \"a-b\"").as_deref(),
             Some("WITH \"a-b\" AS (SELECT 1 AS n) INSERT INTO t SELECT n FROM \"a-b\"")
         );
+    }
+
+    #[test]
+    fn a_with_that_writes_below_the_top_is_found() {
+        let d = "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d";
+        for sql in [
+            format!("SELECT * FROM ({d}) x"),
+            format!("SELECT ( {d})"),
+            format!("DELETE FROM t WHERE id IN ({d})"),
+            format!("CREATE VIEW v AS SELECT * FROM ({d}) x"),
+            format!("CREATE POLICY p ON t USING (id IN ({d}))"),
+            format!("EXPLAIN ANALYZE SELECT * FROM ({d}) x"),
+            format!("WITH a AS ({d}) SELECT * FROM a"),
+            "SELECT * FROM (WITH RECURSIVE a (x) AS (SELECT 1), \"B\" AS MATERIALIZED ((UPDATE t SET v = 1 RETURNING v)) SELECT 1) x".to_string(),
+            "SELECT * FROM (WITH a AS (WITH b AS (SELECT 1) INSERT INTO t SELECT * FROM b RETURNING *) SELECT 1) x".to_string(),
+            "SELECT * FROM (WITH\"d\" AS (DELETE FROM t RETURNING id) SELECT * FROM d) x".to_string(),
+            "SELECT * FROM (WITH RECURSIVE a (x) AS (SELECT 1) SEARCH DEPTH FIRST BY x SET o CYCLE x, y SET c TO 1 DEFAULT 0 USING p, \
+             d AS (DELETE FROM t RETURNING id) SELECT * FROM a) x"
+                .to_string(),
+        ] {
+            assert!(writes_below_the_top(&sql), "{sql}");
+            assert!(writes_in_a_with(&sql), "{sql}");
+        }
+        for sql in [
+            d.to_string(),
+            format!("({d})"),
+            format!("(({d})) LIMIT 1"),
+            format!("COPY ({d}) TO STDOUT"),
+            format!("EXPLAIN (COSTS OFF) ({d})"),
+            format!("CREATE TABLE n AS ({d})"),
+            format!("INSERT INTO t (id, v) ({d})"),
+            "WITH a AS (WITH b AS (SELECT 1) DELETE FROM t RETURNING *) SELECT * FROM a".to_string(),
+        ] {
+            assert!(!writes_below_the_top(&sql), "{sql}");
+            assert!(writes_in_a_with(&sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM (WITH d AS (SELECT 1) SELECT * FROM d) x",
+            "SELECT '(WITH d AS (DELETE FROM t) SELECT 1)'",
+            "SELECT * FROM (WITH deleted AS (SELECT * FROM delete_log) SELECT * FROM deleted) x",
+            "CREATE TABLE t (id int) WITH (fillfactor = 70)",
+            "SELECT * FROM generate_series(1, 2) WITH ORDINALITY AS g(a, b), (SELECT 1) x",
+        ] {
+            assert!(!writes_below_the_top(sql) && !writes_in_a_with(sql), "{sql}");
+        }
     }
 
     #[test]
