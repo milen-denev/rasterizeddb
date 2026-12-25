@@ -2696,6 +2696,32 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
     assert_eq!(code(&e).0, Some(1264), "{e}");
 }
 
+/// A number bound to a statement that ran with another kind of number before
+/// is read as itself: 2.5 after 5 was a bigint, 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_bound_number_keeps_its_fraction() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE bn (id INT PRIMARY KEY, n BIGINT, f DOUBLE)").await.unwrap();
+    c.execute("INSERT INTO bn VALUES (1, 5, 0), (2, 500000000000, 0)").await.unwrap();
+    for (v, doubled, halved, whole) in [(5f64, "10", 2.5, "2"), (2.5, "5", 1.25, "1"), (-5.0, "-10", -2.5, "-2")] {
+        let r: String = sqlx::query_scalar("SELECT CAST(CAST(? * 2 AS SIGNED) AS CHAR)").bind(v).fetch_one(&mut c).await.unwrap();
+        assert_eq!(r, doubled, "{v}");
+        let r: String = sqlx::query_scalar("SELECT CAST(? DIV 2 AS CHAR)").bind(v).fetch_one(&mut c).await.unwrap();
+        assert_eq!(r, whole, "{v}");
+        sqlx::query("UPDATE bn SET f = ? / 2 WHERE id = 1").bind(v).execute(&mut c).await.unwrap();
+        let f: f64 = sqlx::query_scalar("SELECT f FROM bn WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(f, halved, "{v}");
+    }
+    // A whole-number column beside it, and a product past an int.
+    for (v, found) in [(5f64, 1), (5.5, 0), (5.0, 1)] {
+        let r = sqlx::query("SELECT id FROM bn WHERE n = ?").bind(v).fetch_all(&mut c).await.unwrap();
+        assert_eq!(r.len(), found, "{v}");
+    }
+    let r: i32 = sqlx::query_scalar("SELECT id FROM bn WHERE n = ? * 100000").bind(5_000_000i64).fetch_one(&mut c).await.unwrap();
+    assert_eq!(r, 2);
+}
+
 /// `SELECT … INTO @v` outside a procedure made a table named as the
 /// variable's value, and left the variable NULL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -43,7 +43,9 @@ pub enum Param<'a> {
     /// As [`Param::F32`], for `f64`.
     F64(f64),
     /// An exact decimal, as text (`-12.50`, `1e-9`, `NaN`). Checked to be a
-    /// number before it is written: it is not quoted.
+    /// number before it is written: it is not quoted. A whole one reads as an
+    /// integer where it is not beside a `numeric` column: write
+    /// `$1::numeric / 2` for a quotient with a fraction.
     Numeric(&'a str),
     /// A UUID, as its canonical text.
     Uuid(Uuid),

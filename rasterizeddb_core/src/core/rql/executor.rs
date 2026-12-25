@@ -19607,6 +19607,9 @@ fn typed_literal_arithmetic(text: &str) -> bool {
         "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME", "TIMETZ", "INTERVAL", "WITH", "WITHOUT", "ZONE",
         "YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES",
         "SECOND", "SECONDS", "WEEK", "WEEKS", "TO",
+        // `f = '5'::float8 / 2`, a bound float: read as one quoted literal
+        // it was computed for every row, and used no index.
+        "FLOAT8", "REAL", "DOUBLE", "PRECISION",
     ];
     let b = text.as_bytes();
     let (mut i, mut typed, mut operator, mut operands) = (0, false, false, 0usize);
@@ -19683,6 +19686,7 @@ mod typed_literal_arithmetic_tests {
             "date('1995-01-01') + interval '1' year",
             "timestamp '2020-01-01 00:00:00' - interval '1 day'",
             "'1997-07-01'::date + interval '3 months'",
+            "'5'::float8 / 2",
         ] {
             assert!(typed_literal_arithmetic(yes), "{yes}");
         }
@@ -19694,6 +19698,8 @@ mod typed_literal_arithmetic_tests {
             "'a' || 'b'",
             "'1' :: int + 1",
             "'x'::text + interval '1 day'",
+            "'5'::float8",
+            "'5'::float8 / f",
         ] {
             assert!(!typed_literal_arithmetic(no), "{no}");
         }
@@ -19708,6 +19714,12 @@ mod typed_literal_arithmetic_tests {
         assert_eq!(c("'1997-07-01'::date + interval '3' month"), "'1997-07-01'::date + '3 month'::interval");
         // `YEAR TO MONTH` is left for the parser to refuse.
         assert_eq!(c("interval '1-2' year to month"), "'1-2'::interval year to month");
+    }
+
+    #[test]
+    fn arithmetic_over_a_typed_number_is_folded() {
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 / 2"), "f = '2.5'::float8");
+        assert_eq!(fold_constants_in_predicate("b = 5000000::bigint * 100000"), "b = 500000000000");
     }
 
     #[test]

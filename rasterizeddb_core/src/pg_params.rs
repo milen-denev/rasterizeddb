@@ -536,15 +536,26 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                         Some(cast) => select_item_cast(cast),
                         None => select_item_oid_type(params[n - 1].oid),
                     };
-                    if let Some(ty) = ty.filter(|t| !matches!(*t, "text" | "varchar" | "oid"))
-                        && places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty)
-                    {
-                        if ty == "boolean" && matches!(&out[value_at..], "1" | "0") {
-                            let word = if &out[value_at..] == "1" { "true" } else { "false" };
+                    if let Some(ty) = ty.filter(|t| !matches!(*t, "text" | "varchar" | "oid")) {
+                        if places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty) {
+                            if ty == "boolean" && matches!(&out[value_at..], "1" | "0") {
+                                let word = if &out[value_at..] == "1" { "true" } else { "false" };
+                                out.truncate(value_at);
+                                out.push_str(word);
+                            }
+                            push_cast(&mut out, value_at, ty);
+                        } else if consumed_cast.is_none()
+                            && crate::core::statement_clock::front_end()
+                            && let Some(number) = float_as_its_number(&out[value_at..])
+                        {
+                            // MySQL and SQL Server read a float beside a text
+                            // or a date column, and store every digit of one
+                            // in a decimal: PostgreSQL refuses the first and
+                            // keeps fifteen.
+                            let number = number.to_string();
                             out.truncate(value_at);
-                            out.push_str(word);
+                            out.push_str(&number);
                         }
-                        push_cast(&mut out, value_at, ty);
                     }
                 }
                 copied = i;
@@ -588,7 +599,7 @@ fn select_item(before: &str, after: &str) -> bool {
 /// Casts the literal at the end of `out`, from `value_at`, to `ty`, unless it
 /// has its type written already.
 fn push_cast(out: &mut String, value_at: usize, ty: &str) {
-    if out[value_at..].ends_with("::real") || out[value_at..].ends_with("::float8") || out[value_at..].ends_with("::numeric") {
+    if ["::real", "::float8", "::numeric", "::bigint"].iter().any(|t| out[value_at..].ends_with(t)) {
         return;
     }
     if ["'::text", "'::bytea", "'::timestamp", "'::timestamptz"].iter().any(|t| out[value_at..].ends_with(t)) {
@@ -602,6 +613,21 @@ fn push_cast(out: &mut String, value_at: usize, ty: &str) {
     out.push_str(ty);
 }
 
+/// The number of a float as [`push_param_literal`] writes one
+/// (`'2.5'::float8`), where the bare number is the same value to a column of
+/// any type. Not a fraction typed `real`, whose digits are another double's,
+/// nor one too long to be read as a decimal.
+pub(crate) fn float_as_its_number(literal: &str) -> Option<&str> {
+    let (quoted, real) = match literal.strip_suffix("::float8") {
+        Some(quoted) => (quoted, false),
+        None => (literal.strip_suffix("::real")?, true),
+    };
+    let number = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    let plain = digits.starts_with(|c: char| c.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    (plain && digits.len() <= 38 && !(real && digits.contains('.'))).then_some(number)
+}
+
 /// What the text before a bound value makes of it ([`Places::scan`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
@@ -612,9 +638,11 @@ enum Place {
     Sorted,
     /// In a row of a query's `VALUES`.
     Row,
-    /// In a condition, an assignment, a `LIMIT`, or a row an `INSERT` writes,
-    /// which the columns written type.
+    /// In a condition, an assignment, or a row an `INSERT` writes, which the
+    /// columns written type.
     Other,
+    /// In a `LIMIT` or an `OFFSET`, which take a plain constant.
+    Count,
 }
 
 /// Where the bound values of one statement stand, for
@@ -650,7 +678,10 @@ impl Places {
     ///
     /// Not one a comparison, an `IN` list, an assignment or an `INSERT`'s row
     /// takes: the column there supplies the type, and the bare literal is
-    /// what a key lookup reads.
+    /// what a key lookup reads. A number that arithmetic takes there keeps
+    /// its type all the same: bare, `b = $1 * 100000` over a bigint 5000000
+    /// overflowed as an integer. The constant is folded before a key is
+    /// looked up.
     fn keeps_type(&mut self, before: &str, after: &str, literal: &str, ty: &str) -> bool {
         let before = before.trim_end();
         let after = after.trim_start();
@@ -693,12 +724,18 @@ impl Places {
         let (place, called) = self.scan(before.as_bytes(), number);
         match place {
             Place::Listed => true,
-            // Alone there a number is a column's position.
-            Place::Sorted => !number || arithmetic || called,
+            // Alone there a number is a column's position, but for a float.
+            Place::Sorted => !number || arithmetic || called || matches!(ty, "real" | "float8"),
             Place::Row => true,
-            // A number is one with or without its type there; a boolean is
-            // written as one.
-            Place::Other => (!number && (arithmetic || called)) || (ty == "boolean" && called),
+            // A boolean is written as a number there.
+            Place::Other if !number || ty == "boolean" => called || (arithmetic && !number),
+            Place::Other => match ty {
+                "bigint" | "numeric" => (arithmetic || (called && within_arithmetic(before, after))) && !added_to_its_column(before, after),
+                // (A NULL's type is read by arithmetic alone.)
+                "real" | "float8" => arithmetic || (called && (literal != "NULL" || within_arithmetic(before, after))),
+                _ => false,
+            },
+            Place::Count => !number && (arithmetic || called),
         }
     }
 
@@ -771,7 +808,10 @@ impl Places {
                         self.row = Some((row.unwrap_or(i), place));
                         return (place, called);
                     }
-                    if ["IN", "ANY", "ALL", "SOME", "CAST", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "LIMIT", "OFFSET", "WHERE", "ON"]
+                    if is("LIMIT") || is("OFFSET") {
+                        return (Place::Count, called);
+                    }
+                    if ["IN", "ANY", "ALL", "SOME", "CAST", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "WHERE", "ON"]
                         .into_iter()
                         .any(is)
                     {
@@ -828,7 +868,9 @@ impl Places {
                             self.row = Some((r, place));
                         }
                         return (place, called);
-                    } else if ["WHEN", "WHERE", "ON", "SET", "LIMIT", "OFFSET", "INTO", "USING", "JOIN", "UPDATE", "DELETE"].into_iter().any(is) {
+                    } else if is("LIMIT") || is("OFFSET") {
+                        return (Place::Count, called);
+                    } else if ["WHEN", "WHERE", "ON", "SET", "INTO", "USING", "JOIN", "UPDATE", "DELETE"].into_iter().any(is) {
                         return (Place::Other, called);
                     }
                 }
@@ -837,6 +879,90 @@ impl Places {
         }
         (Place::Other, called)
     }
+}
+
+/// Whether a call, a `CASE` or parentheses around a value between `before` and
+/// `after` are an operand of arithmetic: `coalesce($1, 0) * 2`, `2 * abs($1)`.
+/// Only 8 kB to each side are read.
+fn within_arithmetic(before: &str, after: &str) -> bool {
+    const WINDOW: usize = 8 * 1024;
+    let bytes = after.as_bytes();
+    let (mut i, mut depth) = (0usize, 0usize);
+    while i < bytes.len().min(WINDOW) {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = quoted_end(bytes, i, bytes[i]).max(i + 1);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                let rest = bytes[i + 1..].trim_ascii_start();
+                if operator_run(rest.iter().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            b'e' | b'E' if depth == 0 && ends_with_word(&bytes[..bytes.len().min(i + 3)], "END") => {
+                let rest = &bytes[i + 3..];
+                if rest.first().is_none_or(|b| !is_identifier_byte(*b)) && operator_run(rest.trim_ascii_start().iter().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let bytes = before.as_bytes();
+    let floor = bytes.len().saturating_sub(WINDOW);
+    let (mut i, mut depth) = (bytes.len(), 0usize);
+    while i > floor {
+        i -= 1;
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                while i > floor {
+                    i -= 1;
+                    if bytes[i] == q {
+                        break;
+                    }
+                }
+            }
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let mut head = bytes[..i].trim_ascii_end();
+                while head.last().is_some_and(|b| is_identifier_byte(*b)) {
+                    head = &head[..head.len() - 1];
+                }
+                if operator_run(head.trim_ascii_end().iter().rev().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the value is all that is added to (or taken from, or multiplies)
+/// a column that the assignment writes, `SET n = n + $1`: the result is of
+/// the column's type whatever the number's, and the bare form is the one the
+/// write path knows.
+fn added_to_its_column(before: &str, after: &str) -> bool {
+    let after = after.trim_start();
+    let ends = after.is_empty()
+        || after.starts_with([',', ';'])
+        || ["WHERE", "FROM", "RETURNING"]
+            .into_iter()
+            .any(|w| after.len() >= w.len() && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes()) && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b)));
+    let Some(left) = before.trim_end().strip_suffix(['+', '-', '*']).filter(|_| ends) else { return false };
+    let name = |text: &str| text.len() - text.bytes().rev().take_while(|b| is_identifier_byte(*b) || *b == b'"').count();
+    let left = left.trim_end();
+    let (rest, read) = left.split_at(name(left));
+    let Some(rest) = rest.trim_end().strip_suffix('=').filter(|_| !read.is_empty()) else { return false };
+    let rest = rest.trim_end();
+    let (rest, written) = rest.split_at(name(rest));
+    let rest = rest.trim_end();
+    written.eq_ignore_ascii_case(read) && (rest.ends_with(',') || ends_with_word(rest.as_bytes(), "SET"))
 }
 
 /// Whether the rows of a `VALUES` written after `before` are an `INSERT`'s
@@ -2602,6 +2728,52 @@ mod tests {
         assert_eq!(one("SELECT $1::int/2", text(0, "7")), "SELECT 7/2");
         assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5::numeric/2");
         assert_eq!(one("INSERT INTO t VALUES ($1::float8)", null(0)), "INSERT INTO t VALUES (NULL)");
+    }
+
+    /// `b = $1 * 100000` over a bigint 5000000 was "integer out of range".
+    #[test]
+    fn a_number_arithmetic_takes_keeps_its_type_in_every_clause() {
+        for (sql, oid, v, want) in [
+            ("SELECT a FROM t WHERE b = $1 * 100000", OID_INT8, "5000000", "SELECT a FROM t WHERE b = 5000000::bigint * 100000"),
+            ("UPDATE t SET b = $1 * 100000", OID_INT8, "-5", "UPDATE t SET b = (-5)::bigint * 100000"),
+            ("UPDATE t SET b = a + $1", OID_INT8, "5", "UPDATE t SET b = a + 5::bigint"),
+            ("INSERT INTO t VALUES (1, 100000 * $1)", OID_NUMERIC, "5", "INSERT INTO t VALUES (1, 100000 * 5::numeric)"),
+            ("SELECT a FROM t WHERE b > coalesce($1, 0) * 9", OID_INT8, "5", "SELECT a FROM t WHERE b > coalesce(5::bigint, 0) * 9"),
+            ("SELECT a FROM t WHERE b > 9 * (abs($1))", OID_INT8, "5", "SELECT a FROM t WHERE b > 9 * (abs(5::bigint))"),
+            (
+                "UPDATE t SET b = CASE WHEN a = 1 THEN $1 END * 9",
+                OID_INT8,
+                "5",
+                "UPDATE t SET b = CASE WHEN a = 1 THEN 5::bigint END * 9",
+            ),
+            // The column gives the type, or a plain constant is wanted.
+            ("UPDATE t SET a = 1, n = n + $1 WHERE id = 1", OID_INT8, "5", "UPDATE t SET a = 1, n = n + 5 WHERE id = 1"),
+            ("SELECT a FROM t WHERE b = coalesce($1, 0)", OID_INT8, "5", "SELECT a FROM t WHERE b = coalesce(5, 0)"),
+            ("SELECT a FROM t LIMIT 9 OFFSET ($1 - 1) * 9", OID_INT8, "5", "SELECT a FROM t LIMIT 9 OFFSET (5 - 1) * 9"),
+            ("SELECT a FROM t WHERE b = $1 + 1", OID_INT4, "5", "SELECT a FROM t WHERE b = 5 + 1"),
+            // A float has its type everywhere.
+            ("UPDATE t SET f = $1 / 2", OID_FLOAT8, "5", "UPDATE t SET f = '5'::float8 / 2"),
+            ("SELECT a FROM t WHERE f = $1", OID_FLOAT8, "5", "SELECT a FROM t WHERE f = '5'::float8"),
+        ] {
+            assert_eq!(inline_params(sql, &[text(oid, v)]).unwrap(), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_float_is_its_number_where_that_is_the_same_value() {
+        for (literal, want) in [
+            ("'2.5'::float8", Some("2.5")),
+            ("'-5'::float8", Some("-5")),
+            ("'5'::real", Some("5")),
+            ("'0.1'::real", None),
+            ("'1e300'::float8", None),
+            ("'NaN'::float8", None),
+            ("NULL", None),
+        ] {
+            assert_eq!(float_as_its_number(literal), want, "{literal}");
+        }
+        let long = format!("'1{}'::float8", "0".repeat(300));
+        assert_eq!(float_as_its_number(&long), None);
     }
 
     #[test]
