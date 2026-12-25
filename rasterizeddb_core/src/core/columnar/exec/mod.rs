@@ -489,7 +489,11 @@ async fn answer_taken(
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
             Ok(Some(r)) => r,
-            _ => return declined(only, sql, "a table is not found"),
+            Ok(None) => return declined(only, sql, "a table is not found"),
+            // Refused by the role's rights, or a wait for its lock that
+            // ended: the statement's own error, which no other executor
+            // answers otherwise.
+            Err(e) => return Some(Err(e)),
         };
         let crate::core::database::Relation::Plain(table) = relation else { return declined(only, sql, "partitioned table") };
         // Rows written one statement at a time wait in a column-only

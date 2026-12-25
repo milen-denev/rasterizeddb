@@ -2278,3 +2278,38 @@ async fn the_columns_view_counts_nulls_for_who_may_read_them() {
     let viewer = crate::core::cancel::Viewer { user: "rasterized".to_string(), superuser: true };
     assert_eq!(crate::core::cancel::VIEWER.scope(viewer, pg_rows(&db, &mut s, ask)).await, all);
 }
+
+/// A column-only table that cannot be opened is reported as that, not as a
+/// statement the engine does not run: a wait for its lock that ended, and a
+/// role without the right to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_that_cannot_be_opened_says_why() {
+    use super::roles_tests::{act_as, roles};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "cwr", 100, 3).await;
+    copy_of(&db, &mut s, "guard_cwo", "cwr", "column_only").await;
+    // Answered by the engine, and by a copy for the row executor.
+    let queries = ["SELECT count(*) FROM guard_cwo", "SELECT initcap(name) FROM guard_cwo WHERE id = 1"];
+    let mut holder = session(&db);
+    ok(&db, &mut holder, "BEGIN").await;
+    ok(&db, &mut holder, "LOCK TABLE guard_cwo IN ACCESS EXCLUSIVE MODE").await;
+    ok(&db, &mut s, "SET lock_timeout = 200").await;
+    for sql in queries {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("55P03"), "{sql}: {e}");
+    }
+    ok(&db, &mut holder, "COMMIT").await;
+    ok(&db, &mut s, "SET lock_timeout = 0").await;
+    for sql in queries {
+        ok(&db, &mut s, sql).await;
+    }
+    // The check of the text says nothing of the table: the open refuses it.
+    roles(&db, &mut s, &["stranger"]).await;
+    crate::core::rights::test_hooks::pass_over("guard_cwo");
+    act_as(&mut s, Some("stranger"));
+    for sql in queries {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("42501") && !e.contains("0A000"), "{sql}: {e}");
+    }
+}
