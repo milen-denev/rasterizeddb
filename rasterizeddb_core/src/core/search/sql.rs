@@ -694,6 +694,37 @@ fn wanted_rows(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) ->
     Some(wanted)
 }
 
+/// Whether the search that is the tokens `call` is the only condition of a
+/// statement over one table: its whole `WHERE`, with nothing beside the table
+/// in the `FROM` list (a derived table, `VALUES` and a function are named by no
+/// relation), no `HAVING` and no other query combined with it.
+fn is_only_condition(toks: &[Tok<'_>], call: &std::ops::Range<usize>) -> bool {
+    use lock_set::find_at_depth;
+    let one_of = |i: usize, words: &[&str]| words.iter().any(|w| lock_set::is_kw(&toks[i], w));
+    if find_at_depth(toks, 0..toks.len(), |i| one_of(i, &["UNION", "INTERSECT", "EXCEPT", "HAVING"])).is_some() {
+        return false;
+    }
+    let Some(condition) = find_at_depth(toks, 0..call.start, |i| one_of(i, &["WHERE"])) else { return false };
+    let from = find_at_depth(toks, 0..condition, |i| one_of(i, &["FROM"]) && !(i > 0 && one_of(i - 1, &["DISTINCT"])));
+    if let Some(from) = from {
+        // (An `UPDATE` with a `FROM` list reads its target beside it.)
+        let beside = |i: usize| toks[i] == Tok::Punct(',') || one_of(i, &["JOIN", "USING"]);
+        if toks.get(from + 1) == Some(&Tok::Punct('('))
+            || find_at_depth(toks, from + 1..condition, beside).is_some()
+            || find_at_depth(toks, 0..from, |i| one_of(i, &["UPDATE"])).is_some()
+        {
+            return false;
+        }
+    }
+    const ENDS: [&str; 8] = ["GROUP", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"];
+    let end = find_at_depth(toks, condition + 1..toks.len(), |i| toks[i] == Tok::Punct(';') || one_of(i, &ENDS)).unwrap_or(toks.len());
+    let mut range = condition + 1..end;
+    while range.len() > 1 && toks[range.start] == Tok::Punct('(') && lock_set::past_parens(toks, range.start) == range.end {
+        range = range.start + 1..range.end - 1;
+    }
+    range == *call
+}
+
 fn read_call(
     database: &Database,
     sql: &str,
@@ -701,7 +732,7 @@ fn read_call(
     spans: &[std::ops::Range<usize>],
     relations: &[String],
     labels: &[(String, String)],
-    several: bool,
+    alone: bool,
     args: &[std::ops::Range<usize>],
 ) -> Result<Call, String> {
     let mut positional: Vec<&std::ops::Range<usize>> = Vec::new();
@@ -783,15 +814,14 @@ fn read_call(
         Some(mode) => mode,
         None => Mode::Hybrid,
     };
-    // In a statement that reads another relation, or in a query inside
-    // another, conditions this call's own `WHERE` does not show choose among
-    // the rows it finds (a join, an outer `WHERE`): every row near enough is
-    // asked for, where the nearest hundred could all be ones they drop.
-    let nested = args.first().is_some_and(|a| lock_set::query_around(toks, a.start) != (0..toks.len()));
-    let neighbours = if several || nested {
-        0
-    } else {
+    // Beside anything else that chooses among the rows it finds (a join, an
+    // outer `WHERE`), whether the read of the table is told of it or not,
+    // every row near enough is asked for: the nearest hundred could all be
+    // ones that are dropped.
+    let neighbours = if alone {
         wanted_rows(sql, toks, spans).map_or(DEFAULT_NEIGHBOURS, |n| n.saturating_mul(4).clamp(DEFAULT_NEIGHBOURS, MAX_NEIGHBOURS))
+    } else {
+        0
     };
     let options = Options {
         mode,
@@ -862,6 +892,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
         .map(|(r, name)| (lock_set::label_of(&toks, spans.partition_point(|s| s.start < r.span.end), name), name.clone()))
         .collect();
     let several = relations.len() > 1;
+    let alone = |at: usize, past: usize| !several && is_only_condition(&toks, &(at..past));
     relations.dedup();
     // A statement that names no table with a search column is not this
     // module's: `search` is then whatever else defines it.
@@ -877,7 +908,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     let searches: Vec<&(usize, usize, Vec<std::ops::Range<usize>>, usize)> = calls.iter().filter(|c| c.0 == 0).collect();
     // The call the argument-less functions speak of: the statement's one.
     let the_call: Result<Call, String> = match searches.as_slice() {
-        [one] => read_call(database, sql, &toks, &spans, &relations, &labels, several, &one.2),
+        [one] => read_call(database, sql, &toks, &spans, &relations, &labels, alone(one.1, one.3), &one.2),
         [] => Err("there is no search(...) in the statement for this function to speak of".to_string()),
         _ => Err("a statement with more than one search(...) cannot use search_score(), search_highlight() or search_snippet()".to_string()),
     };
@@ -888,7 +919,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
         let replacement = match function {
             0 => {
                 let call = if searches.len() == 1 { the_call.as_ref().map(|c| c.row_arguments()).map_err(Clone::clone) } else {
-                    read_call(database, sql, &toks, &spans, &relations, &labels, several, args).map(|c| c.row_arguments())
+                    read_call(database, sql, &toks, &spans, &relations, &labels, alone(*at, *past), args).map(|c| c.row_arguments())
                 };
                 match call {
                     Ok(arguments) => format!("({}({arguments}) = TRUE)", super::MATCH_FUNCTION),
@@ -1967,6 +1998,48 @@ mod tests {
             "id = E'a'",
         ] {
             assert!(!plain(clause), "{clause}");
+        }
+    }
+
+    /// Mutation: the `FROM` list, the set operations or the rest of the
+    /// `WHERE` not looked at.
+    #[test]
+    fn a_search_is_alone_only_over_one_table() {
+        let alone = |sql: &str| {
+            let (toks, _) = lock_set::tokens_spanned(sql);
+            let at = toks.iter().position(|t| lock_set::is_kw(t, "search")).unwrap();
+            is_only_condition(&toks, &(at..lock_set::past_parens(&toks, at + 1)))
+        };
+        for sql in [
+            "SELECT id, a IS DISTINCT FROM b, c FROM t WHERE search(body, 'x')",
+            "SELECT count(*) FROM t AS d WHERE ((search(d.body, 'x', mode => 'semantic')));",
+            "SELECT id FROM t WHERE search(body, 'x') ORDER BY search_score() DESC, id LIMIT 5 OFFSET 2",
+            "SELECT g, count(*) FROM t WHERE (search(body, 'x')) GROUP BY g",
+            "SELECT id FROM t WHERE search(body, 'x') FOR UPDATE",
+            "UPDATE t SET a = 1, b = 2 WHERE search(body, 'x') RETURNING id",
+            "DELETE FROM t WHERE search(body, 'x')",
+        ] {
+            assert!(alone(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t JOIN (SELECT 2 AS n) x ON x.n = t.n WHERE search(body, 'x')",
+            "SELECT id FROM (SELECT 2 AS n) x JOIN t ON x.n = t.n AND search(body, 'x')",
+            "SELECT id FROM t NATURAL JOIN (VALUES (2)) x(n) WHERE search(body, 'x')",
+            "SELECT id FROM t, generate_series(2, 2) g WHERE search(body, 'x')",
+            "SELECT id FROM (SELECT * FROM t) q WHERE search(body, 'x')",
+            "SELECT id FROM t WHERE search(body, 'x') AND n = 2",
+            "SELECT id FROM t WHERE n = 2 OR search(body, 'x')",
+            "SELECT id FROM t WHERE NOT search(body, 'x')",
+            "SELECT id FROM t WHERE search(body, 'x') INTERSECT SELECT 2",
+            "SELECT n FROM t WHERE search(body, 'x') GROUP BY n HAVING n = 2",
+            "SELECT q.id FROM (SELECT * FROM t WHERE search(body, 'x')) q WHERE q.n = 2",
+            "WITH q AS (SELECT * FROM t WHERE search(body, 'x')) SELECT id FROM q WHERE n = 2",
+            "SELECT 2 WHERE 2 IN (SELECT n FROM t WHERE search(body, 'x'))",
+            "UPDATE t SET a = 1 FROM (SELECT 2 AS n) x WHERE search(body, 'x')",
+            "DELETE FROM t USING (SELECT 2 AS n) x WHERE search(body, 'x')",
+            "SELECT search(body, 'x') FROM t",
+        ] {
+            assert!(!alone(sql), "{sql}");
         }
     }
 

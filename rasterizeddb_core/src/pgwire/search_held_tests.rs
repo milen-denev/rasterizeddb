@@ -534,6 +534,49 @@ async fn a_filtered_search_by_meaning_finds_every_row() {
     }
 }
 
+/// What chooses among the rows of a search is not always a condition of its
+/// own query, nor a table: every row near enough is asked for there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_by_meaning_beside_another_row_source_finds_every_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    let text = "zz beside it";
+    neighbours(&db, &mut s, text, 600).await;
+    all(&db, &mut s, &["CREATE VIEW seen AS SELECT * FROM near", "CREATE TABLE two (t int PRIMARY KEY)", "INSERT INTO two VALUES (2)"]).await;
+    let meaning = format!("search(n.body, '{text}', mode => 'semantic')");
+    for round in ["no index", "an index on the tenant"] {
+        for search in [meaning.clone(), format!("search(n.body, '{text}')")] {
+            for sql in [
+                format!("SELECT n.id FROM near n JOIN two x ON x.t = n.tenant_id WHERE {search}"),
+                format!("SELECT n.id FROM (SELECT 2 AS t) x JOIN near n ON x.t = n.tenant_id WHERE {search}"),
+                format!("SELECT n.id FROM (SELECT 2 AS t) x JOIN near n ON x.t = n.tenant_id AND {search}"),
+                format!("SELECT n.id FROM near n JOIN (VALUES (2)) x(t) ON x.t = n.tenant_id WHERE {search}"),
+                format!("SELECT n.id FROM near n JOIN generate_series(2, 2) g(v) ON g.v = n.tenant_id WHERE {search}"),
+                format!("SELECT n.id FROM near n, (SELECT 2 AS t) x WHERE x.t = n.tenant_id AND {search}"),
+                format!("SELECT n.id FROM near n JOIN (SELECT 2 AS t) x ON x.t = n.tenant_id WHERE {search} ORDER BY search_score() DESC LIMIT 5"),
+                format!("WITH x AS (SELECT 2 AS t) SELECT n.id FROM near n JOIN x ON x.t = n.tenant_id WHERE {search}"),
+                format!("WITH q AS (SELECT * FROM near n WHERE {search}) SELECT id FROM q WHERE tenant_id = 2"),
+                format!("SELECT n.id FROM near n WHERE {search} AND n.tenant_id IN (SELECT 2)"),
+                format!("SELECT n.id FROM near n WHERE {search} INTERSECT SELECT * FROM (VALUES (9001), (9002), (9005)) v(i)"),
+                format!("SELECT n.id FROM seen n JOIN (SELECT 2 AS t) x ON x.t = n.tenant_id WHERE {search}"),
+            ] {
+                assert_eq!(found(&db, &mut s, &sql).await, ["9001", "9002"], "{round}: {sql}");
+            }
+            let sql = format!("SELECT n.tenant_id FROM near n WHERE {search} GROUP BY n.tenant_id HAVING n.tenant_id = 2");
+            assert_eq!(found(&db, &mut s, &sql).await, ["2"], "{round}: {sql}");
+        }
+        // By its words alone a search has no number to stop at.
+        let words = "search(n.body, 'row', mode => 'keyword')";
+        for from in ["near n JOIN (SELECT 2 AS t) x ON x.t = n.tenant_id", "near n JOIN (VALUES (2)) x(t) ON x.t = n.tenant_id"] {
+            let sql = format!("SELECT n.id FROM {from} WHERE {words}");
+            assert_eq!(found(&db, &mut s, &sql).await, ["9001", "9002", "9003", "9004", "9005"], "{round}: {sql}");
+        }
+        if round == "no index" {
+            ok(&db, &mut s, "CREATE INDEX near_tenant ON near (tenant_id)").await;
+        }
+    }
+}
+
 /// A NULL test is a condition like another, a policy's or the statement's.
 ///
 /// Mutation: `has_other_conditions` passing over every NULL flag.
