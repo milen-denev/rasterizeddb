@@ -181,12 +181,43 @@ pub(crate) fn values_as_selects(sql: &str) -> Option<String> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"values") {
         return None;
     }
-    let mut text = branches_as_selects(sql);
+    let mut text = bare_values(sql).or_else(|| branches_as_selects(sql));
     // They nest: each round writes the outermost.
     while let Some(next) = inner_values_as_selects(text.as_deref().unwrap_or(sql)) {
         text = Some(next);
     }
     text
+}
+
+/// A statement that is a `VALUES` list in parentheses, without them.
+fn bare_values(sql: &str) -> Option<String> {
+    let whole = sql.trim().trim_end_matches(';').trim_end();
+    let bare = crate::core::sql_scan::without_outer_parentheses(whole);
+    (bare.len() < whole.len() && starts_with_keyword(bare, "VALUES")).then(|| bare.to_string())
+}
+
+/// `FROM ((VALUES …)) v` with one pair of parentheses less: the readers of a
+/// query in parentheses know a list by the `VALUES` after the first. A
+/// function's own pair (`f((VALUES (1)))`) is left.
+fn without_a_pair(text: &super::whole_rows::Text<'_>) -> Vec<(usize, usize, String)> {
+    const BEFORE: &[&str] = &[
+        "FROM", "JOIN", "IN", "ANY", "SOME", "ALL", "EXISTS", "LATERAL", "AS", "MATERIALIZED", "SELECT", "DISTINCT", "WHERE", "AND", "OR",
+        "NOT", "ON", "WHEN", "THEN", "ELSE", "HAVING", "BY", "RETURNING",
+    ];
+    let mut edits = Vec::new();
+    for i in 1..text.t.len() {
+        if !text.is(i + 1, "VALUES") || !text.paren(i) || !text.paren(i - 1) {
+            continue;
+        }
+        let close = text.t[i].mate;
+        let Some(last) = text.t.get(close).filter(|_| text.t[i - 1].mate == close + 1) else { continue };
+        // (After a comma the first pair may be a row's: `VALUES (1), ((VALUES (2)))`.)
+        if i == 1 || text.paren(i - 2) || text.is_any(i - 2, BEFORE) {
+            edits.push((text.t[i].start, text.t[i].end, String::new()));
+            edits.push((last.start, last.end, String::new()));
+        }
+    }
+    edits
 }
 
 fn inner_values_as_selects(sql: &str) -> Option<String> {
@@ -198,7 +229,10 @@ fn inner_values_as_selects(sql: &str) -> Option<String> {
         return None;
     }
     let text = Text::new(sql)?;
-    let mut edits = Vec::new();
+    let mut edits = without_a_pair(&text);
+    if !edits.is_empty() {
+        return Some(super::whole_rows::with_edits(sql, edits));
+    }
     for i in 1..text.t.len() {
         if !text.is(i, "VALUES") || !text.paren(i + 1) {
             continue;
@@ -541,10 +575,13 @@ mod tests {
                 "SELECT ARRAY(VALUES ((VALUES (1) LIMIT 1)) LIMIT 1)",
                 "SELECT ARRAY(SELECT (SELECT 1 AS column1 LIMIT 1) AS column1 LIMIT 1)",
             ),
+            ("((VALUES (1), (2)));", "VALUES (1), (2)"),
+            ("SELECT * FROM (((VALUES (1), (2)))) v", "SELECT * FROM (VALUES (1), (2)) v"),
+            ("WITH w AS ((VALUES (1))) SELECT 1 WHERE 1 IN ((VALUES (2)))", "WITH w AS (VALUES (1)) SELECT 1 WHERE 1 IN (VALUES (2))"),
         ] {
             assert_eq!(values_as_selects(sql).as_deref(), Some(selects), "{sql}");
         }
-        for same in ["SELECT * FROM (VALUES (1), (2)) v ORDER BY 1", "SELECT 1 WHERE 1 IN (VALUES (1), (2))", "INSERT INTO t VALUES (1)", "SELECT 'VALUES (1)' UNION SELECT 'b'", "INSERT INTO t VALUES (' union ')"] {
+        for same in ["SELECT f((VALUES (1)))", "VALUES (1), ((VALUES (2)))", "SELECT * FROM (VALUES (1), (2)) v ORDER BY 1", "SELECT 1 WHERE 1 IN (VALUES (1), (2))", "INSERT INTO t VALUES (1)", "SELECT 'VALUES (1)' UNION SELECT 'b'", "INSERT INTO t VALUES (' union ')"] {
             assert_eq!(values_as_selects(same), None, "{same}");
         }
     }

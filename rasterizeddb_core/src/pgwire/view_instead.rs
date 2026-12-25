@@ -332,7 +332,8 @@ pub(in crate::pgwire) async fn described(database: &Arc<Database>, stmt: &str, v
     let fields = fields_of(database, view).await.ok()??;
     let known_as = known_as(head, view);
     let row = ReturningRow { target: &known_as, event: view_writes::event_of(verb), old: None, new: None, beside: &[] };
-    Some(format!("{with}SELECT {} WHERE FALSE", project(list, &row, &fields).ok()?))
+    let read_in_list = ReadInReturning::of(database, &with, list, None).await;
+    Some(format!("{with}SELECT {} WHERE FALSE", project(&read_in_list, list, &row, &fields).ok()?))
 }
 
 /// `value` as a value of the column `f`.
@@ -459,11 +460,17 @@ where
     // statement for each row.
     let notices = crate::core::notice::hold();
     let mut out = HeldWire::new(database);
-    let fired = trigger_whole::StatementTriggers::of_statement();
+    let now = trigger_whole::returns_as_of_now(database, state, write.text).await;
+    let opened = if now { None } else { trigger_whole::open_returning_mark(database, state, write.text, None) };
+    let (mark, began) = opened.unzip();
+    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, now);
     // Its rights are asked: of what is read below, before it is.
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
     let mut ran = Box::pin(write_rows(database, state, &mut out, &write, &fired, result_formats, omit_description)).await;
     state.partition_internal = was_internal;
+    if let Some(mark) = mark {
+        trigger_whole::close_mark(database, state, mark, matches!(ran, Ok(Ok(_))));
+    }
     if matches!(ran, Ok(Ok(_))) {
         match Box::pin(fired.end(database, state)).await {
             Ok(Ok(())) => {}
@@ -631,6 +638,7 @@ async fn write_rows(
         }
     }
 
+    let read_in_list = ReadInReturning::of(database, &with, list.unwrap_or_default(), tx).await;
     let mut count = 0u64;
     let mut described = false;
     loop {
@@ -692,12 +700,13 @@ async fn write_rows(
         }
         let Some(list) = list else { continue };
         let row = ReturningRow { target: &known_as, event, old: old.as_ref(), new: made.as_ref(), beside: &beside };
-        let projected = match project(list, &row, &fields) {
+        let projected = match project(&read_in_list, list, &row, &fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
         let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
-        let rows = match Box::pin(query_resolved_as_caller(database, state, &text, result_formats)).await? {
+        let read = Box::pin(query_resolved_as_caller(database, state, &text, result_formats));
+        let rows = match crate::core::rql::statement_snapshot::under(fired.returns_under(), read).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -714,7 +723,7 @@ async fn write_rows(
         // No row: a list that names what is not there is refused all the
         // same, and any other described.
         let row = ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside };
-        let projected = match project(list, &row, &fields) {
+        let projected = match project(&read_in_list, list, &row, &fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };

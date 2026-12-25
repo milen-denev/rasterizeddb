@@ -375,7 +375,15 @@ pub fn clause_at(definition: &str) -> Option<(usize, usize, String)> {
     // clause ended inside the literal, and the check was stored cut and
     // never enforced.
     let close = crate::core::sql_scan::matching_close(tail, open)?;
-    Some((at, at + close + 1, tail[open + 1..close].trim().to_string()))
+    // `ENFORCED` behind it says what a check is: left with the column's
+    // definition, it was no word of one.
+    const MARK: &str = "ENFORCED";
+    let behind = tail[close + 1..].trim_start();
+    let end = match crate::core::sql_scan::starts_with_keyword(behind, MARK) {
+        true => definition.len() - behind.len() + MARK.len(),
+        false => at + close + 1,
+    };
+    Some((at, end, tail[open + 1..close].trim().to_string()))
 }
 
 /// Every `CHECK (…)` written on one column, in order, each with the name a
@@ -2141,6 +2149,8 @@ mod tests {
         assert_eq!(rest, "a INT");
         assert_eq!(found, vec![(Some("Low".to_string()), "a > 0".to_string()), (None, "a <> ')'".to_string())]);
         // None, and a column only named like the keyword.
+        let (rest, found) = split_column_clauses("a INT CHECK (a > 0) ENFORCED NOT NULL");
+        assert_eq!((rest.as_str(), found.len()), ("a INT NOT NULL", 1));
         assert_eq!(split_column_clauses("check_total INT DEFAULT 0"), ("check_total INT DEFAULT 0".to_string(), vec![]));
         // `split_clause` still takes the first one alone.
         assert_eq!(split_clause("CONSTRAINT c CHECK (a < b)"), ("CONSTRAINT c".to_string(), Some("a < b".to_string())));

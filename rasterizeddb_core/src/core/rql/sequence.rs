@@ -1294,7 +1294,14 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
                 }
                 return Err(changed_meanwhile(name));
             }
-            (None, None) if current(database, name) == Some(value) && changes() == before => break,
+            (None, None) if current(database, name) == Some(value) => {
+                if changes() == before {
+                    break;
+                }
+                // Some sequence was changed during the look, of any database:
+                // looked at again, as another value would leave a gap.
+                continue;
+            }
             // Or another session has taken the next one: a gap then.
             (None, None) => {}
         }

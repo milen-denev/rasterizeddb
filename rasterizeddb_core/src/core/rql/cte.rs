@@ -207,6 +207,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         // reader of a body takes a query; a bare `VALUES` was run as a
         // statement ("cannot parse 'values (…)'"). A recursive body starts
         // with its anchor and is not one (`recursive_split` reads that).
+        values_of_one_length(&body)?;
         let body = values_as_select(&body).unwrap_or(body);
         defs.push(CteDef { name, body, columns, recursive });
 
@@ -3368,6 +3369,27 @@ pub(crate) fn values_as_select(term: &str) -> Option<String> {
     Some(selects.join(" UNION ALL "))
 }
 
+/// Refuses `VALUES (a, b), (c)` as PostgreSQL does, before [`values_as_select`]
+/// makes branches of a `UNION` of its rows, which are told as such.
+fn values_of_one_length(term: &str) -> Result<(), String> {
+    let term = term.trim();
+    if !crate::core::sql_scan::starts_with_keyword(term, "VALUES") {
+        return Ok(());
+    }
+    let mut rest = term["VALUES".len()..].trim_start();
+    let mut first = None;
+    while rest.starts_with('(') {
+        let Some(close) = matching_paren(rest, 0) else { return Ok(()) };
+        let width = crate::core::rql::lexer_ct::split_definitions(&rest[1..close]).len();
+        if *first.get_or_insert(width) != width {
+            return Err(format!("42601: {}", crate::core::rql::lexer_ir::UNEQUAL_TUPLES));
+        }
+        rest = rest[close + 1..].trim_start();
+        rest = rest.strip_prefix(',').map_or(rest, str::trim_start);
+    }
+    Ok(())
+}
+
 /// `columns` renamed by `def`'s column list, for a description: the first
 /// ones take the list's names, as [`renamed`] does for the relation built.
 pub(crate) fn described_names<T>(def: &CteDef, columns: Vec<(String, T)>) -> Result<Vec<(String, T)>, String> {
@@ -4572,6 +4594,7 @@ pub(crate) async fn create_table_as(
     let query = table_form.as_deref().unwrap_or(&statement.query);
     // `AS VALUES (…), (…)`: the SELECT it means, its columns `column1`… as
     // PostgreSQL names them. It was "over anything but a SELECT or TABLE".
+    values_of_one_length(crate::core::sql_scan::without_outer_parentheses(query))?;
     let values_form = values_as_select(query);
     let query = values_form.as_deref().unwrap_or(query);
     // `AS SELECT t COLLATE rdb_ci`: the column has it.

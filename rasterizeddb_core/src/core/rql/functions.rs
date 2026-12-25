@@ -1012,6 +1012,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         let mut given = list.modes.iter().map(|mode| *mode != 'o');
         arg_types.retain(|_| given.next().unwrap_or(true));
     }
+    // (A PL/pgSQL body keeps its first line end: an error tells its line.)
+    let body = if language == "plpgsql" { body } else { body.trim().to_string() };
     let routine = Routine {
         name,
         kind,
@@ -1024,7 +1026,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         return_type,
         returns_set,
         language,
-        body: body.trim().to_string(),
+        body,
         strict,
         volatility,
         types: std::sync::Arc::default(),
@@ -1603,7 +1605,8 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
             Some(e) => format!("BEGIN RETURN {e}; END"),
             None => return,
         },
-        _ if qualified || shared => format!("#variable_conflict error\n{}", routine.body),
+        // (On the body's first line: an error tells the line it is on.)
+        _ if qualified || shared => format!("#variable_conflict error {}", routine.body),
         _ => return,
     };
 }
@@ -1704,7 +1707,8 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
 
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
-/// another relation (`t.f(…)` is no call here).
+/// another relation (`t.f(…)` is no call here), nor the name of a relation
+/// with its columns after it (`INSERT INTO f (a)`).
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
     crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
@@ -1765,7 +1769,10 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                 .collect();
             let span_start = qualified_by.map_or(start, |(q, _)| q);
             let (args, variadic) = without_variadic(args);
-            out.push(Call { span: span_start..close + 1, name: word, args, variadic });
+            let call = Call { span: span_start..close + 1, name: word, args, variadic };
+            if !is_a_relation(sql, &call) {
+                out.push(call);
+            }
             continue;
         }
         i += 1;
@@ -2932,7 +2939,7 @@ pub(crate) fn is_constant(expr: &str) -> bool {
 
 /// A plpgsql body of the one form inlined: `[DECLARE …] BEGIN RETURN
 /// <expression>; END` with nothing else. The expression, or `None`.
-pub(super) fn plpgsql_return_expression(body: &str) -> Option<String> {
+pub(crate) fn plpgsql_return_expression(body: &str) -> Option<String> {
     let trimmed = body.trim().trim_end_matches(';').trim_end();
     let upper = trimmed.to_ascii_uppercase();
     if !upper.starts_with("BEGIN") || !upper.ends_with("END") {
@@ -3034,7 +3041,12 @@ pub(super) fn body_of(routine: &Routine) -> Result<String, Refusal> {
                 ),
             ));
         }
-        "sql" => routine.body.trim().trim_end_matches(';').trim().to_string(),
+        "sql" => {
+            let body = routine.body.trim().trim_end_matches(';').trim();
+            // (`(VALUES …)` is put in with parentheses of its own.)
+            let bare = crate::core::sql_scan::without_outer_parentheses(body);
+            if crate::core::sql_scan::starts_with_keyword(bare, "VALUES") { bare } else { body }.to_string()
+        }
         // (An `OUT` parameter is a variable, which only running it has.)
         _ => match Some(routine).filter(|r| r.declared.is_empty()).and_then(|r| {
             plpgsql_return_expression(&r.body).or_else(|| crate::core::rql::plpgsql_inline::as_expression(&r.body, &r.return_type))
@@ -3840,10 +3852,31 @@ pub fn may_complete_calls(database: &Database, sql: &str) -> bool {
 /// Whether `call` of `sql` is a table's or a query's name with a list of
 /// columns after it.
 fn is_a_relation(sql: &str, call: &Call) -> bool {
-    let creates = || crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "CREATE");
-    super::row_calls::is_a_name(sql, call)
-        || ["REFERENCES", "VIEW", "EXISTS", "ANALYZE", "VACUUM", "COPY"].iter().any(|word| follows_word(sql, call.span.start, word))
-        || follows_word(sql, call.span.start, "ON") && creates()
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    const BEFORE: [&str; 11] = ["AS", "INTO", "TABLE", "UPDATE", "REFERENCES", "VIEW", "EXISTS", "ANALYZE", "VACUUM", "COPY", "ONLY"];
+    const QUERY: [&str; 8] = ["SELECT", "VALUES", "WITH", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE"];
+    let follows = |word: &str| follows_word(sql, call.span.start, word);
+    // (Of a `CREATE VIEW` an `ON` is a join's.)
+    let of_an_index = || {
+        let mut words = after_leading_comments(sql).split_whitespace();
+        words.next().is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) && words.take(2).any(|w| w.eq_ignore_ascii_case("INDEX"))
+    };
+    // `WITH f(a) AS (SELECT …)`, and not `FROM f(1) AS (a int)`.
+    let of_a_with = || {
+        let mut rest = sql[call.span.end..].trim_start();
+        for word in ["AS", "NOT", "MATERIALIZED"] {
+            match starts_with_keyword(rest, word) {
+                true => rest = rest[word.len()..].trim_start(),
+                false if word == "AS" => return false,
+                false => {}
+            }
+        }
+        rest.strip_prefix('(').is_some_and(|query| {
+            let query = query.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+            QUERY.iter().any(|word| starts_with_keyword(query, word))
+        })
+    };
+    BEFORE.iter().any(|word| follows(word)) || follows("ON") && of_an_index() || of_a_with()
 }
 
 /// `sql` with its calls of the database's functions written out in full:
@@ -3884,7 +3917,7 @@ async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every
                 .await
                 .map_err(|e| (crate::pgwire::sqlstate_for(&e), e))?;
             let Some(call) = calls_in(now, &known).into_iter().nth(left) else { break };
-            if is_a_relation(now, &call) || !every && !call.args.iter().any(|a| named_argument(a).is_some()) {
+            if !every && !call.args.iter().any(|a| named_argument(a).is_some()) {
                 continue;
             }
             if !found.contains_key(&call.name) {
@@ -4301,5 +4334,26 @@ mod tests {
         let calls = calls_in("SELECT f(1, (2)), 'f(3)', t.f(4), public.f(5), \"f\"(6) FROM x", &names);
         let found: Vec<(String, Vec<String>)> = calls.into_iter().map(|c| (c.name, c.args)).collect();
         assert_eq!(found, [("f".into(), vec!["1".into(), "(2)".into()]), ("f".into(), vec!["5".into()]), ("f".into(), vec!["6".into()])]);
+    }
+
+    #[test]
+    fn a_relation_with_its_columns_is_no_call() {
+        let names = |n: &str| n == "f";
+        let args = |sql: &str| calls_in(sql, &names).into_iter().map(|c| c.args.join(",")).collect::<Vec<_>>();
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS f(a int)",
+            "INSERT INTO f(a) VALUES (1)",
+            "CREATE UNIQUE INDEX i ON f (a)",
+            "CREATE TABLE t (a int REFERENCES f(a))",
+            "SELECT f.a FROM t AS f(a)",
+            "WITH x AS (SELECT 1), f(a) AS NOT MATERIALIZED (SELECT 1) SELECT a FROM f",
+            "COPY f(a) TO STDOUT",
+        ] {
+            assert_eq!(args(sql), Vec::<String>::new(), "{sql}");
+        }
+        assert_eq!(args("CREATE TABLE f(a int DEFAULT f(4))"), ["4"]);
+        assert_eq!(args("SELECT * FROM f(1) AS t(a int)"), ["1"]);
+        assert_eq!(args("SELECT * FROM f(1) AS (a int)"), ["1"]);
+        assert_eq!(args("CREATE VIEW v AS SELECT 1 FROM t JOIN u ON f(2) = 3"), ["2"]);
     }
 }

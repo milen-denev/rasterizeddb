@@ -1148,15 +1148,16 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
     None
 }
 
-/// The `#option` lines a body starts with: where they end, and what they say
+/// The `#option`s a body starts with: where they end, and what they say
 /// of a name that is a variable's and a column's.
 fn compile_options(body: &str) -> Result<(usize, Conflict), Refusal> {
     let mut conflict = Conflict::default();
     let mut at = body.len() - body.trim_start().len();
     while body[at..].starts_with('#') {
-        let end = body[at..].find('\n').map_or(body.len(), |n| at + n);
-        let mut words = body[at + 1..end].split_whitespace();
+        // (What follows the two words, on their line or not, is the body.)
+        let mut words = body[at + 1..].split_whitespace();
         let (name, value) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let end = if value.is_empty() { body.len() } else { value.as_ptr() as usize - body.as_ptr() as usize + value.len() };
         conflict = match (name.to_ascii_lowercase().as_str(), value.to_ascii_lowercase().as_str()) {
             ("variable_conflict", "error") => Conflict::Error,
             ("variable_conflict", "use_variable") => Conflict::Variable,

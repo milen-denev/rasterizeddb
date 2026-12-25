@@ -27,6 +27,75 @@ async fn a_trigger_that_fires_itself_is_refused() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM again").await, "0");
 }
 
+/// A query in `RETURNING` reads the tables as the statement found them,
+/// though each row is written by itself; a `VOLATILE` function as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_returning_reads_as_the_statement_began() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE tg (a int PRIMARY KEY, n bigint)",
+        "CREATE TABLE o (x int)",
+        "INSERT INTO o VALUES (1)",
+        "CREATE FUNCTION tgs() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM tg'",
+        "CREATE FUNCTION tgv() RETURNS bigint LANGUAGE sql VOLATILE AS 'SELECT count(*) FROM tg'",
+        "CREATE FUNCTION tgf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF tg_op = ''DELETE'' THEN RETURN old; END IF; INSERT INTO o VALUES (new.a); RETURN new; END'",
+        "CREATE TRIGGER x BEFORE INSERT OR UPDATE OR DELETE ON tg FOR EACH ROW EXECUTE FUNCTION tgf()",
+        "CREATE TABLE held (a int, n int)",
+        "CREATE VIEW seen AS SELECT a, n FROM held",
+        "CREATE FUNCTION put() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO held VALUES (new.a, new.n); RETURN new; END'",
+        "CREATE TRIGGER y INSTEAD OF INSERT ON seen FOR EACH ROW EXECUTE FUNCTION put()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, expected) in [
+        ("INSERT INTO tg (a) VALUES (1), (2), (3) RETURNING (SELECT count(*) FROM tg), tgs()", &["0|0", "0|0", "0|0"][..]),
+        ("INSERT INTO tg (a) VALUES (4), (5) RETURNING tgv()", &["4", "5"]),
+        ("INSERT INTO tg (a) SELECT g FROM generate_series(6, 7) g RETURNING a, (SELECT count(*) FROM tg), (SELECT count(*) FROM o)", &["6|5|6", "7|5|6"]),
+        // (A name in the query is its own relation's first.)
+        ("UPDATE tg SET n = 1 WHERE a < 3 RETURNING (SELECT count(*) FROM tg WHERE n = 1), a", &["0|1", "0|2"]),
+        ("DELETE FROM tg WHERE a < 3 RETURNING (SELECT count(*) FROM tg), tgs()", &["7|7", "7|7"]),
+        ("INSERT INTO seen VALUES (1, 1), (2, 2) RETURNING (SELECT count(*) FROM held)", &["0", "0"]),
+        ("INSERT INTO seen VALUES (3, 3) RETURNING a, (SELECT count(*) FROM seen)", &["3|2"]),
+        ("SELECT count(*), (SELECT count(*) FROM held) FROM tg", &["5|3"]),
+    ] {
+        let rows = pg_rows(&db, &mut s, sql).await;
+        let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|")).collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+/// A name in a query of `RETURNING` is a column of what the query reads, a
+/// view, a query, a function or an item of a `WITH`, and else the row's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_in_a_query_of_returning_is_the_querys_first() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE tg (a int PRIMARY KEY, n bigint)",
+        "CREATE TABLE o (x int, k int)",
+        "INSERT INTO o VALUES (1, 10), (2, 20)",
+        "CREATE VIEW vo AS SELECT x, k FROM o",
+        "CREATE VIEW va AS SELECT x AS a, k FROM o",
+        "CREATE FUNCTION tgf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+        "CREATE TRIGGER x BEFORE INSERT OR UPDATE ON tg FOR EACH ROW EXECUTE FUNCTION tgf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, expected) in [
+        ("INSERT INTO tg VALUES (1, 2) RETURNING (SELECT k FROM vo WHERE x = a), (SELECT k FROM vo WHERE vo.x = tg.n)", "10|20"),
+        ("INSERT INTO tg VALUES (2, 7) RETURNING (SELECT max(k) FROM va WHERE a = 1), (SELECT sum(g) FROM generate_series(1, n) g)", "10|28"),
+        ("INSERT INTO tg VALUES (3, 1) RETURNING (SELECT z.k FROM (SELECT k, x FROM o) z WHERE z.x = n), (SELECT n FROM (SELECT 5 AS n) q)", "10|5"),
+        ("INSERT INTO tg VALUES (4, 9) RETURNING (WITH w AS (SELECT x, k FROM o) SELECT k FROM w WHERE x = a - 2)", "20"),
+        ("INSERT INTO tg VALUES (5, 9) RETURNING (SELECT a FROM o a LIMIT 1), (SELECT k AS n FROM o ORDER BY n DESC LIMIT 1)", "5|20"),
+        ("WITH w AS (SELECT x, k FROM o) INSERT INTO tg VALUES (6, 2) RETURNING (SELECT k FROM w WHERE x = n)", "20"),
+    ] {
+        let rows = pg_rows(&db, &mut s, sql).await;
+        let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|")).collect();
+        assert_eq!(rows, [expected], "{sql}");
+    }
+}
+
 /// A cascade that does end runs to its end, the rows of every level kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_cascade_runs_to_its_end() {

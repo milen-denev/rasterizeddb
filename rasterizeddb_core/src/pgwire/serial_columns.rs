@@ -329,7 +329,7 @@ async fn run(
                 // The client's own: held to what an `ALTER TABLE` of it alone
                 // is, the views that read a dropped column among it.
                 if let Err(e) = run_ddl_as_caller(database, state, &format!("{} {text}", added.head)).await? {
-                    return Ok(Err(engine(e)));
+                    return Ok(Err(super::trigger_exec::failed(state, e)));
                 }
                 continue;
             }

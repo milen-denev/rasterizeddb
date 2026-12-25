@@ -6,6 +6,7 @@
 
 use crate::core::database::Database;
 use crate::core::mvcc::transaction::TxId;
+use crate::core::rql::call_scope::output_width;
 use crate::core::rql::functions::{self, Routine, RoutineKind};
 use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
 use rclite::Arc;
@@ -59,10 +60,22 @@ pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
         return None;
     }
     if let Some(last) = statements(&routine.body).last().filter(|last| gives_rows(last)) {
+        let head = after_leading_comments(last).trim_start();
+        let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(head, w));
+        let given = match crate::core::rql::join::find_keyword(head, "RETURNING", 0).filter(|_| writes) {
+            Some(at) => output_width(&format!("SELECT {}", &head[at + "RETURNING".len()..])),
+            None => output_width(last),
+        }?;
+        let (outputs, returns) = match routine.table_columns().ok().flatten() {
+            // (Of a composite type it may be given as its fields.)
+            Some(columns) if columns.len() == 1 && crate::core::rql::expr::cast_target(&columns[0].1).is_none() => return None,
+            Some(columns) if columns.len() == 1 => (1, columns[0].1.clone()),
+            Some(columns) => (columns.len(), "record".to_string()),
+            None if crate::core::rql::expr::cast_target(&routine.return_type).is_some() => (1, routine.returns().to_string()),
+            None => return None,
+        };
         // One value may be the whole row.
-        let given = crate::core::rql::call_scope::output_columns(last, &|_: &str| None).map(|own| own.len()).filter(|given| *given != 1)?;
-        let outputs = routine.out_columns().len();
-        return (outputs > 1 && given != outputs).then(|| ("42P13", "return type mismatch in function declared to return record".to_string()));
+        return (given != outputs && given != 1).then(|| ("42P13", format!("return type mismatch in function declared to return {returns}")));
     }
     Some((
         "42P13",

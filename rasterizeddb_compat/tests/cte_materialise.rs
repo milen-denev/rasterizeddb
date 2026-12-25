@@ -485,13 +485,11 @@ async fn an_insert_takes_its_rows_from_a_with_query() {
 /// The relation was created with both names and the fill listed both, and the
 /// INSERT mapped each listed name to the first field called that: the second
 /// `id` was never written, `SELECT ja.id, jb.id` came back as one NULL per
-/// row, and a nullable pair failed to create. PostgreSQL answers these
-/// (`1|x|10|1`), but a relation here is a table and cannot hold two columns of
-/// one name, so they are refused with the fix named, as `*` over a join was
-/// before it could be named at all. The aliased forms give PostgreSQL's
-/// answers.
+/// row, and a nullable pair failed to create. Refused through 1.2.9; now both
+/// columns are answered, and only a use of the shared name is an error, as in
+/// PostgreSQL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_with_a_shared_column_name_is_refused_not_misread() {
+async fn a_join_with_a_shared_column_name_answers_both() {
     let server = TestServer::start().await.expect("start");
     let pool = server.connect_sqlx().await.expect("connect");
     for sql in [
@@ -502,27 +500,28 @@ async fn a_join_with_a_shared_column_name_is_refused_not_misread() {
     ] {
         run(&pool, sql).await;
     }
-    let mut answered = Vec::new();
-    for sql in [
-        "WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY v",
-        "SELECT * FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY v",
-        "WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT v, aid FROM x ORDER BY v",
-        "WITH x AS (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY 1",
-        "SELECT * FROM (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY 1",
-        "WITH w AS (SELECT 1 AS a, 2 AS a) SELECT * FROM w",
-        // Unquoted, `ID` is `id` (folded, as PostgreSQL folds it): the
-        // shared name again.
-        "WITH x AS (SELECT ja.id, jb.id AS ID FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY 1",
+    for (sql, name) in [
+        ("WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT id FROM x", "id"),
+        ("SELECT id FROM (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) s", "id"),
+        ("WITH w AS (SELECT 1 AS a, 2 AS a) SELECT a FROM w", "a"),
     ] {
-        let got = rows(&pool, sql).await;
-        if !matches!(&got, Err(e) if e.contains("twice; alias one of them with AS")) {
-            answered.push(format!("{sql}\n    answered {got:?}"));
-        }
+        let refused = rows(&pool, sql).await.expect_err(sql);
+        assert!(refused.contains(&format!("column reference \"{name}\" is ambiguous")), "{sql}: {refused}");
     }
-    assert!(answered.is_empty(), "{} not refused:\n{}", answered.len(), answered.join("\n"));
 
+    let both = &["1|x|10|1", "2|y|20|2"][..];
+    let ids = &["1|10", "2|20"][..];
     let mut wrong = Wrong::default();
     for (sql, want) in [
+        ("WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY v", both),
+        ("SELECT * FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY v", both),
+        ("WITH x AS (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) SELECT v, aid FROM x ORDER BY v", &["x|1", "y|2"]),
+        ("WITH x AS (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY 1", ids),
+        ("SELECT * FROM (SELECT ja.id, jb.id FROM ja JOIN jb ON jb.aid = ja.id) s ORDER BY 1", ids),
+        ("WITH w AS (SELECT 1 AS a, 2 AS a) SELECT * FROM w", &["1|2"]),
+        // Unquoted, `ID` is `id` (folded, as PostgreSQL folds it): the
+        // shared name again.
+        ("WITH x AS (SELECT ja.id, jb.id AS ID FROM ja JOIN jb ON jb.aid = ja.id) SELECT * FROM x ORDER BY 1", ids),
         // Counted, its columns never read: PostgreSQL answers it too (the
         // shared name is an error only where something names it).
         ("SELECT count(*) FROM (SELECT * FROM ja JOIN jb ON jb.aid = ja.id) s", &["2"][..]),
