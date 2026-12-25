@@ -17836,7 +17836,9 @@ where
             crate::core::rql::returning_rows::asked(stmt, &|table: &str| columns_of(database, &ViewColumns::new(), table))
         };
         // (Or calls a function that is to see the rows before each.)
-        let of_calls = as_it_goes.by_row.then(|| crate::core::rql::returning_rows::written(stmt)).flatten();
+        // (Or gives back what its rows without a key were joined to.)
+        let by_row = as_it_goes.by_row || trigger_exec::gives_a_joined_column(database, stmt);
+        let of_calls = by_row.then(|| crate::core::rql::returning_rows::written(stmt)).flatten();
         for (part, table) in of_rows.into_iter().chain(of_calls) {
             if !rls_checks.iter().any(|check| check.part == part) {
                 rls_checks.push(crate::core::rql::policies::RowChecks {

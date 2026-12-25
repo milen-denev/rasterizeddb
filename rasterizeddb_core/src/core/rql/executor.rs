@@ -17563,7 +17563,7 @@ async fn lock_selected_rows(
             }
         }
         let cells: Vec<&crate::core::row::row::Column> = cells.iter().collect();
-        let row_key = key.row_key(&cells)?;
+        let row_key = key.lock_key(&cells);
         let held = database.row_locks.holds(table_name, &row_key, tx);
 
         let outcome = acquire_row_lock(
@@ -17629,7 +17629,10 @@ async fn changed_since_pinned(
     let Some(relation) = database.relation_for(table_name, owner(), TableMode::RowExclusive).await? else {
         return Ok(false);
     };
-    let named = key.predicate(cells)?;
+    // A row whose key holds a NULL is one of all that do: any changed counts.
+    let nulls = IdentifyingKey { fields: key.fields.clone(), scales: key.scales.clone(), whole_row: true, spelled: Vec::new() };
+    let null = !key.whole_row && cells.iter().any(|c| c.column_type == crate::core::db_type::DbType::NULL);
+    let named = if null { nulls.predicate(cells)? } else { key.predicate(cells)? };
     let fields: Vec<crate::core::row::schema::SchemaField> = relation.schema().fields.to_vec();
     let calc = crate::core::row::schema::SchemaCalculator::default();
     let fetch = crate::core::row::row::RowFetch {
@@ -17663,7 +17666,7 @@ async fn changed_since_pinned(
     };
     let seen = read(pinned.clone()).await.map_err(|e| e.to_string())?;
     let latest = read(now).await.map_err(|e| e.to_string())?;
-    Ok(seen.first().map(|r| r.position) != latest.first().map(|r| r.position))
+    Ok(!seen.iter().map(|r| r.position).eq(latest.iter().map(|r| r.position)))
 }
 
 /// Asks for `strength` on the row `key` ([`IdentifyingKey::row_key`]) of
@@ -18742,8 +18745,9 @@ async fn refuse_write_to_locked_rows(
         if cells.len() < key.fields.len() {
             continue;
         }
-        // A row whose key holds a NULL cannot have been locked: `FOR UPDATE`
-        // refuses to name it.
+        // Rows whose key holds a NULL are locked together
+        // (`IdentifyingKey::lock_key`): a writer of one takes no lock from
+        // those of the others, and asks as it stamps the row (`RowMarker`).
         let Ok(row_key) = key.row_key(&cells[..key.fields.len()]) else {
             continue;
         };
@@ -35470,8 +35474,8 @@ impl IdentifyingKey {
     }
 }
 
-/// Marks the rows an `UPDATE` or `DELETE` stamps, by their row-lock key,
-/// before each is stamped (`RowLocks::mark_row_writes`). Built once per
+/// Marks the rows an `UPDATE` or `DELETE` stamps, by their row-lock key
+/// (`IdentifyingKey::lock_key`), before each is stamped (`RowLocks::mark_row_writes`). Built once per
 /// statement by the table's write loops; `None` for a table with no key a row
 /// lock can name, which no locker can lock row by row either.
 pub(crate) struct RowMarker {
@@ -35553,26 +35557,22 @@ impl RowMarker {
     }
 
     /// Marks `row` (its key columns fetched as stored) as being written by
-    /// `tx`, or refuses with the transaction holding its row lock. A row
-    /// whose key is NULL names no lockable row and is not marked.
+    /// `tx`, or refuses with the transaction holding its row lock.
     pub(crate) fn mark(&self, row: &crate::core::row::row::Row, tx: TxId) -> Result<(), (String, TxId)> {
         if !self.needed() {
             return Ok(());
         }
         let cell = |wo: u64| row.columns.iter().find(|c| c.schema_id as u64 == wo);
         let mut cells = Vec::with_capacity(self.key.fields.len());
+        let mut null = false;
         for (field, flag) in self.key.fields.iter().zip(&self.flags) {
-            if flag.and_then(cell).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0) {
-                return Ok(());
-            }
+            null |= flag.and_then(cell).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0);
             match cell(field.write_order) {
                 Some(c) => cells.push(c),
                 None => return Ok(()),
             }
         }
-        let Ok(key) = self.key.row_key(&cells) else {
-            return Ok(());
-        };
+        let key = if null { IdentifyingKey::NULLS.to_vec() } else { self.key.lock_key(&cells) };
         // By outcome alone, unlike a locker's checks (`acquire_row_lock`): a
         // holder whose commit is recorded and not yet retired may be passed
         // here. If it wrote this row, the version this writer is stamping

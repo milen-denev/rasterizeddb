@@ -5324,6 +5324,42 @@ fn returns_another_relation(list: &str, target: &str, joined: &str) -> bool {
         })
 }
 
+/// Whether `stmt` is an `UPDATE … FROM` of a table without a key whose
+/// `RETURNING` reads what the rows were joined to. The engine writes rows that
+/// are to have the values of one another by one statement, which has no word
+/// for the row each was joined to.
+pub(super) fn gives_a_joined_column(database: &Database, stmt: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "UPDATE") {
+        return false;
+    }
+    let Some((head, list)) = crate::core::rql::lexer_ir::returning_split(stmt) else { return false };
+    let Some(target) = crate::core::rql::policies::write_target(head) else { return false };
+    let Some(joined) = target.joined else { return false };
+    let table = crate::core::sql_scan::bare_name(target.text.split_whitespace().next().unwrap_or(""));
+    let Some(view) = database.schema_view(&table) else { return false };
+    if key_columns(view.schema()).is_some() || merged_by(joined) != Merged::None {
+        return false;
+    }
+    let known_as = crate::core::sql_scan::bare_name(&target.qualifier);
+    let Some(labels) = joined_labels(joined) else { return false };
+    if labels.iter().any(|l| l.eq_ignore_ascii_case(&known_as) || l == "old" || l == "new") {
+        return false;
+    }
+    let toks = tokens_spanned(list).0;
+    let another = |i: usize| match &toks[i] {
+        Tok::Word { text, quoted } => {
+            let name = column_key(text, *quoted);
+            let alone = toks.get(i + 1) != Some(&Tok::Punct('('))
+                && !is_kw(&toks[i], "AS")
+                && (i == 0 || toks[i - 1] != Tok::Punct('.') && !is_kw(&toks[i - 1], "AS"));
+            alone && !view.schema().fields.iter().any(|f| !f.is_deleted && f.name == name)
+        }
+        _ => false,
+    };
+    returns_another_relation(list, &known_as, joined) || (0..toks.len()).any(another)
+}
+
 /// A relation a write's target is joined to, as its `RETURNING` reads it.
 struct Beside {
     /// The name its columns go by.
