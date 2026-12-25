@@ -914,7 +914,7 @@ async fn list_imported_files(database: &Arc<Database>, state: &SessionState, dm:
         options: Vec::new(),
         acl: Vec::new(),
         rls: (false, false),
-        replica: ("d", Vec::new()),
+        replica: ("d", Vec::new(), String::new()),
         search: Vec::new(),
         columnar: false,
         column_only: false,

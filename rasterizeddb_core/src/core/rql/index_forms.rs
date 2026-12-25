@@ -104,7 +104,7 @@ pub(crate) fn may_give(sql: &str) -> bool {
 pub(crate) async fn given(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<Given> {
     let mut given = given_by(sql)?;
     let calls = |text: &str| {
-        !crate::core::rql::functions::outermost_or_nested_calls(text, &|n: &str| database.functions.names.contains_key(n)).is_empty()
+        !crate::core::rql::functions::outermost_or_nested_calls(text, &|n: &str| database.functions.may_hold(n)).is_empty()
     };
     for form in &mut given.forms {
         form.predicate = form.predicate.take().filter(|p| calls(p));
