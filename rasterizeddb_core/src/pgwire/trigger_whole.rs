@@ -71,6 +71,8 @@ struct Parts {
     done: parking_lot::Mutex<Done>,
     /// [`parts_as_they_go`].
     goes: Vec<(String, AsItGoes)>,
+    /// What was taken out of their texts.
+    later: PartsLater,
 }
 
 /// What the parts that have run wrote.
@@ -419,6 +421,11 @@ impl StatementTriggers {
             return None;
         }
         self.parts.as_ref().map(|p| p.began.clone()).or_else(|| self.returns.clone())
+    }
+
+    /// Whether its `RETURNING` sees the rows written before each.
+    pub(super) fn returns_as_it_goes(&self) -> bool {
+        self.returns_now
     }
 
     /// Those of a statement with several parts that write.
@@ -1095,6 +1102,7 @@ where
         *capture = learned_write::Capture::Spoiled;
     }
     let goes = std::mem::take(&mut state.parts_go);
+    let later = std::mem::take(&mut state.parts_later);
     let mut shapes = shapes_of(defs, rest);
     if let Err(e) = with_partitions(database, state.current_tx(), &mut shapes).await {
         return answer(database, state, stream, own_block, &[], Err(failure(e))).await;
@@ -1116,6 +1124,7 @@ where
         shared: shared_tables(&shapes),
         done: parking_lot::Mutex::new(Done { any_table: whole_began.is_some(), ..Done::default() }),
         goes,
+        later,
         began: whole_began.unwrap_or(began),
     });
     let mut ran = Box::pin(with_parts(
@@ -1181,8 +1190,9 @@ pub(in crate::pgwire) struct AsItGoes {
     pub by_row: bool,
 }
 
-/// [`AsItGoes`] of `stmt`, before any function is put into it.
-pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &SessionState, stmt: &str) -> AsItGoes {
+/// [`AsItGoes`] of `stmt`, before any function is put into it. `part`: it is
+/// one of a `WITH`, beside others that may write.
+pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &SessionState, stmt: &str, part: bool) -> AsItGoes {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
     let mut goes = AsItGoes::default();
     if !["INSERT", "UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt, verb))
@@ -1216,11 +1226,11 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
         goes.values = reads;
         goes.by_row |= reaches;
     }
-    // (The only row of a write sees none before it.)
+    // (The only row of a write sees none before it, but for another part's.)
     let several = crate::core::rql::join::find_keyword(head, "VALUES", 0).is_some_and(|at| {
         let tuples = head[at + "VALUES".len()..].trim_start();
         tuples.starts_with('(')
-            && crate::core::sql_scan::matching_close(tuples, 0).is_some_and(|close| tuples[close + 1..].trim_start().starts_with(','))
+            && (part || crate::core::sql_scan::matching_close(tuples, 0).is_some_and(|close| tuples[close + 1..].trim_start().starts_with(',')))
     });
     if several && crate::core::sql_scan::starts_with_keyword(stmt, "INSERT") && !asks(head) {
         let (reads, reaches) = calls_a_reader(database, state, head, written.as_deref()).await;
@@ -1237,7 +1247,7 @@ pub(in crate::pgwire) async fn parts_as_they_go(database: &Arc<Database>, state:
     let Some((defs, rest)) = written_with(stmt) else { return all };
     for at in 0..=defs.len() {
         let (name, body) = defs.get(at).map_or(("", rest.as_str()), |d| (d.name.as_str(), d.body.as_str()));
-        let goes = as_it_goes(database, state, body).await;
+        let goes = as_it_goes(database, state, body, true).await;
         if goes.returning || goes.values || goes.set {
             all.push((name.to_string(), goes));
         }
@@ -1668,11 +1678,15 @@ fn with_parts<'a>(
         let formats = if def.is_none() { result_formats } else { &[] };
         let undescribed = def.is_none() && omit_description;
         let mut reply = Vec::<u8>::new();
+        let name = def.map_or("", |def| def.name.as_str());
+        let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
+        let later = parts.later.iter().find(|(of, _)| of == name).map(|(_, later)| later.clone());
+        if later.is_some() && by_row.is_none() {
+            return Ok(Err(("XX000".into(), "a part of a WITH whose calls wait for its rows was not made a row at a time".into())));
+        }
         if let Some((event, table, all)) = by_row {
             let with = clause(&known, body);
-            let name = def.map_or("", |def| def.name.as_str());
-            let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
-            let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes);
+            let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes).with_later(later);
             let ran = fresh(Box::pin(fire_in_block(
                 database, state, &mut reply, body, event, &table, &all, formats, undescribed, check, &with, &mine, source,
             )));
@@ -1689,6 +1703,9 @@ fn with_parts<'a>(
                 Some(def) if returns && !a_parent(part) => alone(&known, def),
                 _ => with_before(&clause(&known, body), body),
             };
+            // (Its functions are put in by now, which the statements of the
+            // partitions cannot tell.)
+            state.goes_next = (a_parent(part) && (goes.returning || goes.values || goes.set)).then_some(goes);
             let run = Box::pin(run_whole(database, state, &text, formats, undescribed));
             let ran = match &shape.target {
                 Some((table, _)) => {
@@ -1699,6 +1716,7 @@ fn with_parts<'a>(
                 }
                 None => Box::pin(fresh(under(source, run))).await?,
             };
+            state.goes_next = None;
             match ran {
                 Ok(all) => reply = all,
                 Err(e) => return Ok(Err(e)),

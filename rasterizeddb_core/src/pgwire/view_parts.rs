@@ -235,6 +235,7 @@ where
         // Any of its triggers may write any table.
         done: parking_lot::Mutex::new(Done { any_table: true, ..Done::default() }),
         goes: Vec::new(),
+        later: Vec::new(),
     });
     // Its privileges were asked as it was written (`fire_in_block`).
     let held = Held::internal(state);

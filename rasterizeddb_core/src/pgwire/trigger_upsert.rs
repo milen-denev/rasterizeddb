@@ -114,12 +114,36 @@ pub(super) fn stored(f: &SchemaField, value: &Option<String>) -> String {
     numeric.map_or_else(|| literal(value, read_cast_of(f)), |n| format!("({n})"))
 }
 
+/// `text` with the qualifier `excluded` written as `row`, in its queries too,
+/// but for one that reads a relation of that name.
+fn with_row_named(text: &str, row: &str) -> String {
+    let text = crate::core::sql_scan::respell_qualifier(text, "excluded", row);
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    for query in super::super::declared_partition_statements::queries_within(&text) {
+        // (One inside another is read with that.)
+        if query.start < copied {
+            continue;
+        }
+        let inner = &text[query.clone()];
+        out.push_str(&text[copied..query.start]);
+        copied = query.end;
+        let own = crate::core::rql::join_write::own_relations(inner).iter().any(|name| name.eq_ignore_ascii_case("excluded"));
+        match own || !crate::core::sql_scan::contains_ignore_ascii_case(inner, b"excluded") {
+            true => out.push_str(inner),
+            false => out.push_str(&with_row_named(inner, row)),
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// `text` with each `excluded.<column>` as the value `of` gives it. `written`
 /// counts the bytes of those, up to `most`: a long value may be named often.
 fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>, most: usize, written: &mut usize) -> Result<String, Failure> {
     // One spelling, which no statement has.
     const ROW: &str = "\u{1}excluded";
-    let text = crate::core::sql_scan::respell_qualifier(text, "excluded", ROW);
+    let text = with_row_named(text, ROW);
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(at) = rest.find(ROW) {
@@ -387,6 +411,13 @@ mod tests {
         assert_eq!(read("\"excluded\".\"v\"").unwrap(), "'x'");
         assert_eq!(read("'excluded.v' || v").unwrap(), "'excluded.v' || v");
         assert_eq!(read("excluded.nosuch").unwrap_err().0, "42703");
+        // In a query of the clause too, and in one of that.
+        assert_eq!(read("(SELECT c FROM u WHERE u.k = excluded.v)").unwrap(), "(SELECT c FROM u WHERE u.k = 'x')");
+        assert_eq!(
+            read("1 + (SELECT c FROM u WHERE k IN (SELECT excluded.v || a.k FROM a)) + excluded.\"My C\"").unwrap(),
+            "1 + (SELECT c FROM u WHERE k IN (SELECT 'x' || a.k FROM a)) + (-1)"
+        );
+        assert_eq!(read("(SELECT excluded.c FROM u excluded)").unwrap(), "(SELECT excluded.c FROM u excluded)");
     }
 
     #[test]

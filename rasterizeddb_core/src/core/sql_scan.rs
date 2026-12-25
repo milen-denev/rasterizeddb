@@ -2046,6 +2046,38 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("{} {} {}", sql[..list_start].trim_end(), out_items.join(", "), sql[list_end..].trim_start())))
 }
 
+/// [`row_assignments`] of a statement and of each definition of its `WITH`.
+pub fn row_assignments_in(sql: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::cte::{has_with_clause, split_with};
+    if !has_with_clause(sql) {
+        return row_assignments(sql);
+    }
+    if !contains_ignore_ascii_case(sql, b"update") {
+        return Ok(None);
+    }
+    // (One that cannot be read is refused by who runs it.)
+    let Ok(Some((defs, rest))) = split_with(sql) else { return Ok(None) };
+    let (mut out, mut at, mut changed) = (String::with_capacity(sql.len()), 0usize, false);
+    for (nth, part) in defs.iter().map(|def| def.body.as_str()).chain(std::iter::once(rest.as_str())).enumerate() {
+        // (Another may be read otherwise than it is written.)
+        if !starts_with_keyword(part.trim_start(), "UPDATE") {
+            continue;
+        }
+        let Some(found) = sql[at..].find(part) else { return Ok(None) };
+        out.push_str(&sql[at..at + found]);
+        at += found + part.len();
+        // (Two parts whose queries read alike run each its own.)
+        let made = row_assignments(part)?.map(|text| match nth {
+            0 => text,
+            _ => text.replace(" AS __row_values", &format!(" AS __row_values_p{nth}_")),
+        });
+        changed |= made.is_some();
+        out.push_str(made.as_deref().unwrap_or(part));
+    }
+    out.push_str(&sql[at..]);
+    Ok(changed.then_some(out))
+}
+
 /// Whether a row query (`inner`, its text from the `FROM` on `tail`) has to
 /// be run once for all the columns it sets: it may answer otherwise a second
 /// time, or which of its rows it gives is not fixed by its text, or one item
@@ -11660,6 +11692,28 @@ mod row_assignment_tests {
         );
         assert_eq!(row_assignments("UPDATE d SET a = (1 + 2) WHERE b = 1").unwrap(), None);
         assert_eq!(row_assignments("SELECT (a, b) = (1, 2) FROM d").unwrap(), None);
+        // Behind a WITH, and in one: each part's query is its own.
+        assert_eq!(row_assignments_in("UPDATE d SET (a, b) = (1, 2)").unwrap().as_deref(), Some("UPDATE d SET a = 1, b = 2 "));
+        assert_eq!(
+            row_assignments_in("WITH x AS (UPDATE d SET (a, b) = (1, 2) RETURNING a) UPDATE e SET (p, q) = (SELECT a, 1 FROM x WHERE a > e.p)")
+                .unwrap()
+                .as_deref(),
+            Some(
+                "WITH x AS (UPDATE d SET a = 1, b = 2 RETURNING a) \
+                 UPDATE e SET p = (SELECT a FROM x WHERE a > e.p), q = (SELECT 1 FROM x WHERE a > e.p) "
+            )
+        );
+        let same = "UPDATE d SET (a, b) = (SELECT random(), 1 FROM e)";
+        let text = row_assignments_in(&format!("WITH x AS ({same}) {same}")).unwrap().unwrap();
+        assert_eq!((text.matches(" AS __row_values)").count(), text.matches(" AS __row_values_p1_)").count()), (2, 2), "{text}");
+        assert_eq!(
+            row_assignments_in("WITH x AS (VALUES (1)) UPDATE d SET (a, b) = (1, 2) WHERE c = 1").unwrap().as_deref(),
+            Some("WITH x AS (VALUES (1)) UPDATE d SET a = 1, b = 2 WHERE c = 1")
+        );
+        assert_eq!(row_assignments_in("WITH x AS (SELECT 1) UPDATE d SET a = 1 WHERE (a, b) = (1, 2)").unwrap(), None);
+        assert_eq!(row_assignments_in("WITH x AS (SELECT 1) UPDATE d SET (a, b) = (1)"), Err(
+            "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression".to_string()
+        ));
     }
 }
 

@@ -269,15 +269,19 @@ fn names_rows(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Clau
     rows.iter().any(|row| !there.contains(row))
 }
 
+/// Whether the list of `clause` holds a query at all.
+fn holds_a_query(toks: &[Tok<'_>], clause: &Clause) -> bool {
+    clause.list.clone().any(|i| {
+        toks[i] == Tok::Punct('(') && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is_kw(t, kw)))
+    })
+}
+
 /// Whether the list of `clause` holds a query that the write of the rows does
 /// not answer: any, but of an `INSERT` of new rows, whose queries are answered
 /// before it is run, only one that reads the row. `columns` gives those of a
 /// table.
 fn asks_a_query(sql: &str, toks: &[Tok<'_>], spans: &[Range<usize>], clause: &Clause, columns: Columns<'_>) -> bool {
-    let query = |i: usize| {
-        toks[i] == Tok::Punct('(') && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is_kw(t, kw)))
-    };
-    if !clause.list.clone().any(query) {
+    if !holds_a_query(toks, clause) {
         return false;
     }
     let updates = |i: usize| is_kw(&toks[i], "DO") && is_kw(&toks[i + 1], "UPDATE");
@@ -352,9 +356,10 @@ pub(crate) fn written(sql: &str) -> Option<(Option<usize>, String)> {
     crate::core::rql::policies::write_at(sql, spans[start].start)
 }
 
-/// `sql` for one who asks what it answers with: each write [`asked`] finds as
-/// a query of its table, whose columns have their types. `None` when it has
-/// none.
+/// `sql` for one who asks what it answers with: each write [`asked`] finds,
+/// and each `INSERT` whose list holds a query, which is answered before that
+/// is run, as a query of its table, whose columns have their types. `None`
+/// when it has none.
 pub(crate) fn described(sql: &str, columns: Columns<'_>) -> Option<String> {
     if !may_name_rows(sql) {
         return None;
@@ -364,7 +369,8 @@ pub(crate) fn described(sql: &str, columns: Columns<'_>) -> Option<String> {
     let mut changed = false;
     // From the last on, so that what is before one stays where it is.
     for clause in clauses(&toks).iter().rev() {
-        if !by_row(sql, &toks, &spans, clause, columns) {
+        let of_new_rows = is_kw(&toks[clause.verb], "INSERT") && holds_a_query(&toks, clause);
+        if !of_new_rows && !by_row(sql, &toks, &spans, clause, columns) {
             continue;
         }
         let (label, table) = target(&toks, clause.verb)?;
@@ -495,6 +501,11 @@ mod tests {
         assert_eq!(
             described("UPDATE t SET a = 1 RETURNING a, (SELECT c FROM u WHERE k = a) AS c", &columns).as_deref(),
             Some("SELECT a, (SELECT c FROM u WHERE k = a) AS c FROM t")
+        );
+        // An INSERT's too, whose queries are answered before it is run.
+        assert_eq!(
+            described("INSERT INTO t VALUES (1, 2) RETURNING a, (SELECT count(*) FROM u)", &columns).as_deref(),
+            Some("SELECT a, (SELECT count(*) FROM u) FROM \"t\" AS \"t\"")
         );
     }
 

@@ -284,10 +284,10 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
 
 /// Whether `stmt` is an `UPDATE` or `DELETE` of a partitioned table that
 /// reads a relation besides the rows it writes (a subquery's, a `FROM` or
-/// `USING` table, the parent again), or a `WITH` with such a write beside
+/// `USING` table, the parent again, a function's), or a `WITH` with such a write beside
 /// its others: run a partition at a time, all of it
 /// has to read as of one moment, before any partition was written.
-pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
+pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     let written = &stmt[after_with(stmt)..];
     let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(written.trim_start(), word);
     let with = crate::core::rql::cte::has_with_clause(stmt);
@@ -301,7 +301,22 @@ pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &s
         return true;
     }
     let refs = lock_set::relation_references(stmt);
-    (starts("UPDATE") || starts("DELETE")) && refs.len() > 1 && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
+    (starts("UPDATE") || starts("DELETE"))
+        && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
+        && (refs.len() > 1 || calls_one_that_reads(database, stmt, tx).await)
+}
+
+/// Whether `stmt` calls a function that reads a table as of the statement's
+/// start: one that is not `VOLATILE`.
+async fn calls_one_that_reads(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
+    use crate::core::rql::functions;
+    for name in functions::called_routines(database, stmt) {
+        let loaded = Box::pin(functions::load(database, Some(&name), tx)).await.unwrap_or_default();
+        if loaded.iter().any(|r| r.volatility != 'v' && crate::core::sql_scan::contains_ignore_ascii_case(&r.body, b"from")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Takes `mode` on `name`, a parent, for the statement, as every statement
@@ -2456,6 +2471,8 @@ pub(super) struct Statements {
     pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
     /// What of the statement sees the rows written so far.
     pub(super) goes: super::trigger_exec::AsItGoes,
+    /// What was taken out of the text of each ([`super::trigger_exec::LaterCalls`]).
+    pub(super) later: Option<super::trigger_exec::LaterCalls>,
     /// The memory the texts were given.
     _room: crate::core::large_memory::Growth,
 }
@@ -3740,11 +3757,20 @@ async fn route_insert(
 ) -> io::Result<Result<Rewrite, Failure>> {
     // A function its values call reads the rows written before: each is worked
     // out, and written, by a statement of its own.
-    let in_turn = std::mem::take(&mut state.as_it_goes).values;
+    let goes = std::mem::take(&mut state.as_it_goes);
+    let later = state.later_calls.take();
     let parent = &loaded.parent;
     let Some(shape) = insert_shape(stmt, target) else {
         return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
     };
+    let of_values = goes.values || later.as_ref().is_some_and(|later| !later.values.is_empty());
+    // So is one its RETURNING calls, but beside a query in `VALUES`, which
+    // reads as of the statement's start.
+    let returns_each = goes.returning || later.as_ref().is_some_and(|later| later.returning.is_some());
+    let in_turn = of_values
+        || returns_each
+            && (matches!(shape.source, InsertSource::Query(_))
+                || !crate::core::sql_scan::contains_ignore_ascii_case(&stmt[..shape.tail], b"select"));
     // Each key column's default.
     let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     let defaults: Vec<Option<String>> = parent
@@ -3781,6 +3807,12 @@ async fn route_insert(
                 }
                 rows.push(pieces);
             }
+            for ((tuple, at), value) in later.iter().flat_map(|later| &later.values) {
+                match rows.get_mut(*tuple).and_then(|row| row.get_mut(*at)) {
+                    Some(piece) => piece.clone_from(value),
+                    None => return Ok(Err(engine("a value taken out of an INSERT was not put back".to_string()))),
+                }
+            }
         }
         InsertSource::Defaults { .. } => {
             width = 0;
@@ -3793,13 +3825,14 @@ async fn route_insert(
             // of the tables under a view were the role's to hold.
             let was = std::mem::replace(&mut state.partition_internal, true);
             let mut with_calls = None;
-            if in_turn {
+            let taken = later.as_ref().filter(|later| !later.values.is_empty());
+            if of_values {
                 let piece = |at: usize, value: &Option<String>, oid: u32| {
                     let cast = named.get(at).and_then(|column| field(&loaded.fields, column)).and_then(cast_of);
                     routed_literal(value, oid, cast)
                 };
                 let query = &stmt[span.clone()];
-                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, None, true, true, &piece)).await;
+                let read = Box::pin(super::trigger_exec::rows_with_calls(database, state, "", query, taken, goes.values, true, &piece)).await;
                 with_calls = match read {
                     Ok(Ok(rows)) => rows,
                     Ok(Err(e)) => {
@@ -3820,7 +3853,18 @@ async fn route_insert(
                 }
                 rows = found;
             } else {
-                let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
+                let query = &stmt[span.clone()];
+                let whole = match taken {
+                    Some(later) => match later.put_back(query) {
+                        Some(whole) => std::borrow::Cow::Owned(whole),
+                        None => {
+                            state.partition_internal = was;
+                            return Ok(Err(engine("a value taken out of an INSERT was not put back".to_string())));
+                        }
+                    },
+                    None => std::borrow::Cow::Borrowed(query),
+                };
+                let ran = wire_resolved_as_caller(database, state, &whole, &[]).await;
                 state.partition_internal = was;
                 let found = match ran? {
                     Ok(found) => found,
@@ -4144,8 +4188,14 @@ async fn route_insert(
     if let Some((gone, _)) = wanted.iter().find(|(name, _)| !database.has_table(name)) {
         return Ok(Err(refuse("40001", format!("the partition \"{gone}\" was dropped while a row was written to it; run it again"))));
     }
+    // (Each is run with its calls still in it, or its RETURNING list apart.)
+    let apart = later.is_some();
+    statements.later = later.and_then(|later| later.returning).map(|list| super::trigger_exec::LaterCalls {
+        returning: Some(list),
+        ..Default::default()
+    });
     Ok(Ok(match statements.texts.len() {
-        1 => Rewrite::Text(statements.texts.remove(0)),
+        1 if !apart => Rewrite::Text(statements.texts.remove(0)),
         counted => Rewrite::Many { statements, verb: "INSERT", counted },
     }))
 }
@@ -4524,24 +4574,64 @@ async fn work_out_once(
     };
     let with = with.as_str();
     let queries = queries_within(write);
-    // With the row's columns that a query names bare told from its own.
-    let qualified = crate::core::rql::outer_columns::qualify_in(database, write);
-    let read = qualified.as_deref().unwrap_or(write);
+    // With the row's columns that a query names bare told from its own, which
+    // may be those of an item of the `WITH`.
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, &first);
+    let read = match &qualified {
+        Some(text) if start == 0 || after_with(text) > 0 => &text[after_with(text)..],
+        _ => write,
+    };
     let read_queries = queries_within(read);
     if read_queries.len() != queries.len() {
         return Ok(Ok(()));
     }
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // The rows that `SET (a, b) = (SELECT …)` takes its columns from, each by
+    // its query, which every column has whole.
+    let mut given: Vec<(String, super::trigger_exec::Rows)> = Vec::new();
+    // Where the last query ends that reads the row.
+    let mut for_each_row = 0usize;
     for (query, as_read) in queries.iter().zip(&read_queries) {
         if edits.last().is_some_and(|(done, _)| query.start < done.end) {
             continue;
         }
         let body = &write[query.clone()];
-        if !answers_anew(database, body) || crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+        if !answers_anew(database, body) {
             continue;
         }
-        let sql = if with.is_empty() { body.trim().to_string() } else { format!("{with} SELECT * FROM ({body}) AS __q") };
-        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+        if crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+            for_each_row = for_each_row.max(query.end);
+            continue;
+        }
+        // What a query that is run for each row reads its rows from is run
+        // each time too.
+        let before = write[..query.start - 1].trim_end();
+        let word = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        if query.start < for_each_row && ["FROM", "JOIN", "LATERAL"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        let alone = |body: &str| match with.is_empty() {
+            true => body.trim().to_string(),
+            false => format!("{with} SELECT * FROM ({body}) AS __q"),
+        };
+        if let Some((column, row)) = crate::core::sql_scan::row_value_at(body) {
+            let at = match given.iter().position(|(asked, _)| *asked == row) {
+                Some(at) => at,
+                None => match Box::pin(rows_of(database, state, &alone(&row))).await? {
+                    Ok(rows) => {
+                        given.push((row, rows));
+                        given.len() - 1
+                    }
+                    Err(e) => return Ok(Err(e)),
+                },
+            };
+            match kept_query(database, state.current_tx(), &column_of(&given[at].1, column - 1), temps).await {
+                Ok(kept) => edits.push((query.clone(), kept)),
+                Err(e) => return Ok(Err(e)),
+            }
+            continue;
+        }
+        match Box::pin(rows_once(database, state, &alone(body), temps)).await? {
             Ok(kept) => edits.push((query.clone(), kept)),
             Err(e) => return Ok(Err(e)),
         }
@@ -4574,11 +4664,34 @@ async fn rows_once(
     sql: &str,
     temps: &mut Vec<String>,
 ) -> io::Result<Result<String, Failure>> {
+    Ok(match rows_of(database, state, sql).await? {
+        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Err(e) => Err(e),
+    })
+}
+
+/// The column of `rows` at the place `at`.
+fn column_of(rows: &super::trigger_exec::Rows, at: usize) -> super::trigger_exec::Rows {
+    super::trigger_exec::Rows {
+        names: rows.names.get(at).cloned().into_iter().collect(),
+        types: rows.types.get(at).copied().into_iter().collect(),
+        rows: rows.rows.iter().map(|row| row.get(at).cloned().into_iter().collect()).collect(),
+        description: None,
+        data: Vec::new(),
+    }
+}
+
+/// The rows of `sql`, a part of a fanned-out write.
+async fn rows_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+) -> io::Result<Result<super::trigger_exec::Rows, Failure>> {
     let was = std::mem::replace(&mut state.partition_internal, true);
     let ran = query_as_caller(database, state, sql, &[]).await;
     state.partition_internal = was;
     Ok(match ran? {
-        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Ok(rows) => Ok(rows),
         Err(message) => Err(match state.statement_sqlstate.clone() {
             Some(code) if code != "XX000" && state.statement_failed => (code, message),
             _ => engine(message),
@@ -4866,6 +4979,7 @@ async fn run_each_of(
         let kept_result = state.native_result.take();
         state.names_resolved = true;
         state.goes_next = own_count.then_some(statements.goes);
+        state.later_next = statements.later.clone().filter(|_| own_count);
         // Nor is it held to the views the client wrote through, and their
         // owner's policies: the UPDATE of each partition was. Held to them,
         // the copy was refused, or the row left where it was as well.
@@ -4896,6 +5010,7 @@ async fn run_each_of(
         };
         state.names_resolved = false;
         state.goes_next = None;
+        state.later_next = None;
         state.through = None;
         state.triggers_suppressed.truncate(fired_before);
         state.native_capture = was_capturing;
