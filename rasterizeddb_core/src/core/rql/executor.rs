@@ -36726,6 +36726,9 @@ fn is_retryable_conflict(response: &[u8]) -> bool {
 /// same world and conflicts again; the bounded attempts then surface the
 /// error, which is what that level is supposed to do.
 pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
+    if database.replication.is_applying(tx) && is_of_a_peers_temporary(&database, &query) {
+        return ddl_ok(0);
+    }
     // Under the scope already in place (a statement's sub-execution joins its
     // owner); otherwise under the transaction's root, which is a block's owner
     // and is released by whoever ends the block.
@@ -36737,6 +36740,35 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
         execute_in_txn_inner(query, database, tx),
     )
     .await
+}
+
+/// Whether `query`, a statement of a peer's, writes only temporary tables of a
+/// session there that are not here any more: they are in memory, and this node
+/// has been started since they were made. Nobody reads them here but that
+/// session's later writes, which are refused for the want of them.
+fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
+    use crate::core::rql::cte::SESSION_TABLE_PREFIX;
+    let gone = |name: &str| name.starts_with(SESSION_TABLE_PREFIX) && !database.has_table(name);
+    let sql = match query {
+        QueryPurpose::InsertRow(data) => return gone(&data.table_name),
+        QueryPurpose::UpdateRow(sql)
+        | QueryPurpose::DeleteRow(sql)
+        | QueryPurpose::Truncate(sql)
+        | QueryPurpose::DropTable(sql)
+        | QueryPurpose::CreateIndex(sql)
+        | QueryPurpose::AddColumn(sql)
+        | QueryPurpose::DropColumn(sql)
+        | QueryPurpose::RenameColumn(sql) => sql,
+        _ => return false,
+    };
+    if !sql.contains(SESSION_TABLE_PREFIX) {
+        return false;
+    }
+    let mut written = crate::core::rql::lock_set::statement_lock_set(sql)
+        .into_iter()
+        .filter(|(_, mode)| *mode != TableMode::AccessShare)
+        .peekable();
+    written.peek().is_some() && written.all(|(name, _)| gone(&name))
 }
 
 /// A statement run again with its subqueries replaced. One inside another

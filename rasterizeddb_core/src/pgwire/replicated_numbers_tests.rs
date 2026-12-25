@@ -1,5 +1,6 @@
-//! What one of two replicating nodes writes under numbers of sequences, and
-//! under foreign keys that are checked late, is what the other has.
+//! What one of two replicating nodes writes under numbers of sequences, under
+//! foreign keys that are checked late and beside temporary tables is what the
+//! other has.
 
 use super::feature_round_tests::{ok, q};
 use super::owner_tests::session;
@@ -175,5 +176,36 @@ async fn a_read_may_call_a_function_that_writes() {
     )
     .await;
     assert_eq!(here, "10,20,0");
+    assert_eq!(there, here);
+}
+
+/// Breaks when what a session writes to its temporary table is asked of a
+/// peer that was started again since the table was made, and has it no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_goes_on_without_a_sessions_temporary_table() {
+    let nodes = pair().await;
+    let mut s = session(&nodes[0]);
+    ok(&nodes[0], &mut s, "CREATE TABLE r (id INT)").await;
+    ok(&nodes[0], &mut s, "CREATE TEMP TABLE tt (id INT)").await;
+    ok(&nodes[0], &mut s, "INSERT INTO tt VALUES (1), (2)").await;
+    let [_, there] = after(&nodes, "m1", &[], "SELECT 1").await;
+    assert_eq!(there, "1");
+    let copies: Vec<String> =
+        nodes[1].table_names().into_iter().filter(|name| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(nodes[1].drop_table(&copies[0]).await.expect("the copy goes"));
+    for sql in [
+        "INSERT INTO tt VALUES (3)",
+        "UPDATE tt SET id = id + 10 WHERE id > 1",
+        "DELETE FROM tt WHERE id = 12",
+        "INSERT INTO r SELECT id FROM tt",
+        "ALTER TABLE tt ADD COLUMN a INT",
+        "TRUNCATE tt",
+        "DROP TABLE tt",
+    ] {
+        ok(&nodes[0], &mut s, sql).await;
+    }
+    let [here, there] = after(&nodes, "m2", &[], "SELECT string_agg(id::text, ',' ORDER BY id) FROM r").await;
+    assert_eq!(here, "1,13");
     assert_eq!(there, here);
 }
