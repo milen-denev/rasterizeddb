@@ -2644,3 +2644,19 @@ async fn a_query_in_a_declaration_is_refused_over_native() {
     }
     ok(&c, "CREATE TABLE qt (v INT DEFAULT 1 CHECK (v > 0))").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_that_belong_to_nothing_are_refused_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    ok(&c, "CREATE TABLE dw (id BIGINT PRIMARY KEY, v BIGINT)").await;
+    ok(&c, "INSERT INTO dw (id, v) VALUES (1, 1), (2, 2)").await;
+    for sql in ["ALTER TABLE dw DROP COLUMN v garbage", "TRUNCATE dw,", "DROP TABLE dw garbage", "ALTER TABLE dw RENAME TO dx garbage"] {
+        let said = refused(&c, sql).await;
+        assert!(said.contains("syntax error at or near") && said.contains("42601"), "{sql}: {said}");
+        assert_eq!(rows(&c, "SELECT v FROM dw").await.len(), 2, "after {sql}");
+    }
+    ok(&c, "ALTER TABLE dw DROP COLUMN v CASCADE").await;
+    ok(&c, "TRUNCATE TABLE dw").await;
+    ok(&c, "DROP TABLE dw").await;
+}

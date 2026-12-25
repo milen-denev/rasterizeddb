@@ -37,7 +37,7 @@ pub fn run_as<O: Reply>(spec: &Spec, handle: &KvCacheHandle, db: usize, args: &[
         FlushAll => {
             match args.get(1) {
                 None => {}
-                Some(m) if eq(m, b"ASYNC") || eq(m, b"SYNC") => {}
+                Some(m) if args.len() == 2 && (eq(m, b"ASYNC") || eq(m, b"SYNC")) => {}
                 Some(_) => return out.error(commands::SYNTAX),
             }
             for d in 0..DATABASES {

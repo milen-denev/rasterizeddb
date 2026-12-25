@@ -701,7 +701,7 @@ pub fn run_server_write<O: Observed>(
         Cmd::FlushAll => {
             match args.get(1) {
                 None => {}
-                Some(m) if eq(m, b"ASYNC") || eq(m, b"SYNC") => {}
+                Some(m) if args.len() == 2 && (eq(m, b"ASYNC") || eq(m, b"SYNC")) => {}
                 Some(_) => return out.error(commands::SYNTAX),
             }
             // Database by database, each emptied and recorded under all of
