@@ -2308,6 +2308,16 @@ async fn an_update_from_computes_with_the_sources_array() {
     );
     ok(&db, &mut s, "UPDATE ua_t SET n = array_length(x.a, 1) FROM ua_s x WHERE x.id = ua_t.id AND x.id = 2").await;
     assert_eq!(one(&db, &mut s, "SELECT n FROM ua_t WHERE id = 2").await, vec![r(&[None])]);
+    // A NULL array beside `||` gives the other side, and is NULL elsewhere.
+    ok(&db, &mut s, "UPDATE ua_t SET a = '{9}', w = '{z}' WHERE id = 2").await;
+    for (list, want) in [
+        ("a = x.a || 3, w = x.w || 'q'::text", ["{3}", "{q}"]),
+        ("a = 4 || x.a, w = ua_t.w || x.w", ["{4}", "{q}"]),
+        ("a = COALESCE(x.a, '{7}'), w = CASE WHEN x.w IS NULL THEN '{n}' ELSE x.w END", ["{7}", "{n}"]),
+    ] {
+        ok(&db, &mut s, &format!("UPDATE ua_t SET {list} FROM ua_s x WHERE x.id = ua_t.id AND x.id = 2")).await;
+        assert_eq!(one(&db, &mut s, "SELECT a, w FROM ua_t WHERE id = 2").await, vec![r(&[Some(want[0]), Some(want[1])])], "{list}");
+    }
 }
 
 /// A `numeric` of the joined source is one when it is NULL, and when it is a
