@@ -331,6 +331,8 @@ mod j3_routine_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
+mod older_peer_tests;
+#[cfg(test)]
 mod exclusion_tests;
 mod fixed_rows;
 mod native_session;

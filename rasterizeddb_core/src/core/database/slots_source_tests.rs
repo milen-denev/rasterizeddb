@@ -37,8 +37,11 @@ const EXEC: &str = "core/rql/executor.rs";
 /// "<items>" for outside any fn, count)`.
 const MAP_FIELDS: &[(&str, &str, &str, usize)] = &[
     ("table_slots", MOD, "<items>", 1),
+    // A dropped database, with no session left.
+    ("table_slots", MOD, "let_go_of_tables", 1),
     ("table_slots", MOD, "try_new_named", 6),
     ("partitioned_tables", MOD, "<items>", 1),
+    ("partitioned_tables", MOD, "let_go_of_tables", 1),
     ("partitioned_tables", MOD, "try_new_named", 1),
 ];
 

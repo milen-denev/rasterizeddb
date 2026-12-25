@@ -1226,8 +1226,15 @@ async fn a_change_that_a_peer_of_1_2_9_does_not_know_is_refused() {
     assert!(one.replication.no_peer_is_older().expect_err("it has answered").contains("\"two\""));
 
     const CHANGE: &str = "ALTER TABLE t ALTER COLUMN id DROP IDENTITY";
-    // The last two 1.2.9 passes over, and answers that it did them.
-    for change in [CHANGE, "ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (v * 3)", "ALTER TABLE t ALTER COLUMN id SET INCREMENT BY 2"] {
+    // All but the first two 1.2.9 passes over, and answers that it did them.
+    for change in [
+        CHANGE,
+        "ALTER TABLE t ALTER COLUMN v DROP IDENTITY IF EXISTS",
+        "ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (v * 3)",
+        "ALTER TABLE t ALTER COLUMN id SET INCREMENT BY 2",
+        "ALTER TABLE t DROP COLUMN v CASCADE",
+        "ALTER TABLE t ADD CONSTRAINT x EXCLUDE (v WITH =)",
+    ] {
         let answer = String::from_utf8_lossy(&run(&one, change).await).into_owned();
         assert!(answer.contains("0A000") && answer.contains("\"two\""), "{change}: {answer}");
     }

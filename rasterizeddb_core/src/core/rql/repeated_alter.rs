@@ -199,15 +199,6 @@ pub(super) fn members_know(database: &Database, table: &str, what: &str, tx: TxI
     peers_know(database, table, what, tx)
 }
 
-/// [`members_know`] of the change that has a partition number its rows from
-/// its parent's sequence. Making a partition does that by itself, which a peer
-/// that is only away does not stop: one that has said it is older does.
-pub(super) fn members_share_a_sequence(database: &Database, table: &str, tx: TxId) -> Result<(), String> {
-    const WHAT: &str = "an identity column numbered by another table's sequence";
-    group_knows(database, table, WHAT, tx)?;
-    unless(database, table, WHAT, tx, crate::replication::Replication::no_peer_is_older)
-}
-
 fn group_knows(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
     #[cfg(feature = "sharding_raft")]
     if is_logged(database, table, tx)
@@ -222,21 +213,50 @@ fn group_knows(database: &Database, table: &str, what: &str, tx: TxId) -> Result
 /// [`members_know`] of the peers alone that run this node's statements again.
 /// One of 1.2.9 stops at a change it refuses, and one that it passes over
 /// ([`is_passed_over_by_older`]) leaves its rows other than they are here.
+///
+/// What the server writes by itself ([`by_the_server`]) only a peer that has
+/// said it is older stops, not one that is away.
 pub(super) fn peers_know(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
-    unless(database, table, what, tx, crate::replication::Replication::peers_know_1_2_10)
+    if is_logged(database, table, tx) || !repeats(database, table, tx) {
+        return Ok(());
+    }
+    let known = match BY_THE_SERVER.try_with(|_| ()).is_ok() {
+        true => database.replication.no_peer_is_older(),
+        false => database.replication.peers_know_1_2_10(),
+    };
+    known.map_err(|why| format!("0A000: {what} on \"{table}\" is not supported yet: {why}"))
 }
 
-fn unless(
+/// [`peers_know`] of a unique key of a kind that 1.2.9 refuses, or says it
+/// made and keeps nothing of. (A Raft group is asked by
+/// `Database::may_exclude` and its like.)
+pub(super) fn peers_have_the_key(
     database: &Database,
     table: &str,
-    what: &str,
+    key: &crate::core::rql::unique_key::UniqueKey,
     tx: TxId,
-    holds: impl Fn(&crate::replication::Replication) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !is_logged(database, table, tx) && repeats(database, table, tx) {
-        holds(&database.replication).map_err(|why| format!("0A000: {what} on \"{table}\" is not supported yet: {why}"))?;
+    if key.exclusion.is_some() {
+        peers_know(database, table, "an EXCLUDE constraint", tx)?;
+    }
+    if key.nulls_equal {
+        peers_know(database, table, "UNIQUE NULLS NOT DISTINCT", tx)?;
+    }
+    if key.deferral.deferrable() {
+        peers_know(database, table, "a DEFERRABLE key", tx)?;
     }
     Ok(())
+}
+
+tokio::task_local! {
+    static BY_THE_SERVER: ();
+}
+
+/// Runs `statements`, which the server writes to do what it was asked: it
+/// makes a partition as its parent is, or takes one out. What they say the
+/// table has already, or loses, whoever is away.
+pub(crate) fn by_the_server<F: std::future::Future>(statements: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    BY_THE_SERVER.scope((), statements)
 }
 
 /// Refuses on the leader a `CHECK`, a generated column or a `DEFAULT` of

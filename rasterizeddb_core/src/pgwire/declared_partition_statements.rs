@@ -23,6 +23,7 @@ use crate::core::rql::declared_partitions::{
     self as dp, Bound, Edge, KeyConstraint, Kind, Parent, ParentDdl, Partition, Scalar, Statement, Strategy, WrittenBound,
 };
 use crate::core::rql::exclusion;
+use crate::core::rql::executor::by_the_server;
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
@@ -710,7 +711,7 @@ async fn share_counters(
                 None => continue,
             };
             let sql = format!("ALTER TABLE {} ALTER COLUMN {} {change}", quote_ident(partition), quote_ident(&default.column));
-            if let Err(e) = run_plain(database, state, &sql, true).await? {
+            if let Err(e) = by_the_server(run_plain(database, state, &sql, true)).await? {
                 return Ok(Err(e));
             }
         }
@@ -939,7 +940,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 let own = dp::retarget(&dp::without_identity_options(statement), &loaded.parent.name, &name);
                 // A JSON column is kept as the parent keeps it.
                 let whole = !loaded.schema.json_columns.iter().any(|c| !c.is_deleted);
-                let made = run_plain(database, state, &own, true);
+                let made = by_the_server(run_plain(database, state, &own, true));
                 step!(crate::core::rql::json_map::storing_whole(whole, made).await?);
             }
             // The parent's sequences number every partition's rows: a
@@ -1039,17 +1040,17 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &[]).await?);
             // The parent's keys: each partition holds its own rows to them.
             for statement in attached::keys_to_add(database, &loaded, &name) {
-                step!(run_plain(database, state, &statement, true).await?);
+                step!(by_the_server(run_plain(database, state, &statement, true)).await?);
             }
             // And its other indexes.
             for statement in step!(attached::indexes_to_add(database, state, &loaded, &name).await?) {
-                step!(run_plain(database, state, &statement, true).await?);
+                step!(by_the_server(run_plain(database, state, &statement, true)).await?);
             }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
             // The parent's foreign keys, which its rows are held to from now
             // on: last, for one may reference another of its own rows.
             for statement in foreign_keys_to_add(database, &loaded, &name) {
-                step!(run_plain(database, state, &statement, true).await?);
+                step!(by_the_server(run_plain(database, state, &statement, true)).await?);
             }
             // The files it took are in the parent now.
             #[cfg(feature = "columnar")]
@@ -1077,7 +1078,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // is no longer part of it (PostgreSQL's rule).
             for column in identities_from(database, &name, &loaded.schema) {
                 let sql = format!("ALTER TABLE {} ALTER COLUMN {} DROP IDENTITY", quote_ident(&name), quote_ident(&column));
-                step!(run_plain(database, state, &sql, true).await?);
+                step!(by_the_server(run_plain(database, state, &sql, true)).await?);
             }
             step!(dp::detach(database, &name, state.current_tx()).await.map_err(engine));
             Ok(Ok(()))
@@ -2335,7 +2336,7 @@ async fn move_counter(
         statements.push(alter(first, &default));
     }
     for sql in &statements {
-        if let Err(e) = run_plain(database, state, sql, true).await? {
+        if let Err(e) = by_the_server(run_plain(database, state, sql, true)).await? {
             return Ok(Err(e));
         }
     }

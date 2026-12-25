@@ -21551,6 +21551,9 @@ async fn declare_calls(
             known_functions(database, &columns, expression)?;
         }
         let table = &create_table.table_name;
+        for key in &create_table.unique_keys {
+            repeated::peers_have_the_key(database, table, key, tx)?;
+        }
         let calls = create_table.checks.iter().map(|c| &c.written).chain(create_table.generated.iter().map(|g| &g.written));
         for written in calls {
             repeated::members_call(database, table, written.as_deref(), tx)?;
@@ -27600,6 +27603,12 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             if !*cascade && let Some(user) = over.iter().find(|g| !crate::core::rql::expression_key::is_column(g)) {
                 return ddl_error(&column_is_read(&plan.table_name, name, user));
             }
+            // 1.2.9 drops the column alone, and says it did it all.
+            if over.iter().any(|g| !crate::core::rql::expression_key::is_column(g))
+                && let Err(e) = repeated::peers_know(database, &plan.table_name, "DROP COLUMN … CASCADE over a generated column", tx)
+            {
+                return ddl_error(&e);
+            }
             for g in &over {
                 // `IF EXISTS`: an index that reads one of these too went with it.
                 let drop = format!(
@@ -31661,6 +31670,9 @@ async fn alter_table_action(
                     {
                         return ddl_error(&e.to_string());
                     }
+                    if let Err(e) = repeated::peers_have_the_key(database, &plan.table_name, &key, tx) {
+                        return ddl_error(&e);
+                    }
                     if key.exclusion.is_some()
                         && let Err(e) = database.may_exclude(&plan.table_name)
                     {
@@ -32282,6 +32294,10 @@ async fn alter_table_action(
                     if rest.is_empty() {
                         return ddl_error(&format!("55000: {message}"));
                     }
+                    // Sent all the same, and 1.2.9 refuses the words.
+                    if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … DROP IDENTITY", tx) {
+                        return ddl_error(&e);
+                    }
                     crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
                     return ddl_ok(0);
                 }
@@ -32312,11 +32328,7 @@ async fn alter_table_action(
             // `PARTITION BY` table is given (`share_counters`), the column is
             // an identity one numbered from `n`, whatever it was.
             if upper.starts_with("SET GENERATED") {
-                let known = match upper.contains(" SEQUENCE NAME ") {
-                    true => repeated::members_share_a_sequence(database, &plan.table_name, tx),
-                    false => repeated::members_know(database, &plan.table_name, "ALTER COLUMN … SET GENERATED", tx),
-                };
-                if let Err(e) = known {
+                if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … SET GENERATED", tx) {
                     return ddl_error(&e);
                 }
                 return match set_generated(&plan.table_name, &schema, &field, detail["SET GENERATED".len()..].trim()) {

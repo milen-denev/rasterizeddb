@@ -917,6 +917,16 @@ impl Replication {
         }
     }
 
+    /// The links of a database that was just made: what their nodes said on
+    /// the links of `default`, the node's default database, holds here.
+    pub fn know_peers_of(&self, default: &Replication) {
+        for peer in self.peers() {
+            if let Some(there) = default.peer(&peer.name) {
+                peer.as_known(&there);
+            }
+        }
+    }
+
     /// Whether no peer has answered this node since it started without saying
     /// that it runs 1.2.10; else which one has.
     pub fn no_peer_is_older(&self) -> Result<(), String> {

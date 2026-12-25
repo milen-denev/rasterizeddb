@@ -821,6 +821,7 @@ impl DatabaseCatalog {
             if let Err(e) = Database::start_routed_replication(database.clone(), op.name(), &config) {
                 log::error!("Database \"{}\" was created but does not replicate: {}", op.name(), e);
             }
+            database.replication.know_peers_of(&default.replication);
         }
         let tx = default.transactions.begin();
         // Not marked with the client's zone or front end: a peer reads its

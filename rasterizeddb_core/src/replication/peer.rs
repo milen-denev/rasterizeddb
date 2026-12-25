@@ -193,6 +193,13 @@ impl PeerHandle {
         self.kick.notify_waiters();
     }
 
+    /// Takes over what the same node has said to another database of this
+    /// one: a database that was just made has not greeted it yet.
+    pub(super) fn as_known(&self, there: &PeerHandle) {
+        // (Its own answer may be there by now.)
+        let _ = self.knows.compare_exchange(0, there.knows.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// Whether it has said that it knows the statements of 1.2.10.
     pub fn knows_1_2_10(&self) -> bool {
         self.knows.load(Ordering::Relaxed) & u64::from(super::protocol::KNOWS_1_2_10) != 0
