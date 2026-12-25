@@ -386,6 +386,12 @@ impl Database {
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
+        // Its ledger rows are chained now, not at the COMMIT PREPARED: what to
+        // chain is in memory alone, and after a restart in between the rows
+        // were committed with no entry, which VERIFY LEDGER takes for a write
+        // past the guard. Until the commit, or after a rollback, the entry
+        // counts for nothing (`Database::chained_tx_aborted`).
+        self.ledger_prepare(tx).map_err(|e| e.to_string())?;
         // What only memory holds of it, before the line that will say it is
         // there. All its statements have ended.
         let dir = self.prepared_dir()?;

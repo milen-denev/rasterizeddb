@@ -132,8 +132,8 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             if items.peek().is_none() {
                 continue;
             }
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
+            // An entry whose transaction aborted after it was written, or is
+            // still prepared: its rows have not committed.
             match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
                 Ok(true) => continue,
                 Ok(false) => {}

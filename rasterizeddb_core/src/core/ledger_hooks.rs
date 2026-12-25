@@ -289,7 +289,7 @@ pub struct LedgerRequest<'a> {
     /// verifier): what a vault's change is audited at the commit of, and
     /// forgotten at the abort of (`LedgerHooks::prepare_commit`, `discard`).
     pub tx: TxId,
-    /// Whether a transaction the chain names aborted
+    /// Whether a transaction the chain names aborted, or has not ended
     /// (`Database::chained_tx_aborted`), or why that cannot be read; `None`
     /// where no outcome log is at hand. A chain entry is written before its
     /// commit, which can still fail (the replication record, a crash before

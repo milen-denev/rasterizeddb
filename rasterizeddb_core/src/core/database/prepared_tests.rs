@@ -158,6 +158,94 @@ fn in_a_child(child: &str) {
     assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
 }
 
+#[test]
+fn ledger_rows_are_chained_as_a_transaction_is_prepared() {
+    if std::env::var(CHILD_ENV).is_err() {
+        in_a_child("ledger_child");
+    }
+}
+
+/// The child half of the test above. Mutation: `prepare_transaction` leaves
+/// the chain to the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_child() {
+    use crate::core::ledger_hooks::{self, LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
+    use crate::core::row::schema::{SpecialTable, TableSchema};
+    use std::sync::Mutex;
+    /// Which transactions have rows to chain, and those it chained.
+    #[derive(Default)]
+    struct Ledger {
+        pending: Mutex<Vec<TxId>>,
+        chained: Mutex<Vec<TxId>>,
+    }
+    impl LedgerHooks for Ledger {
+        fn check_open(&self, _: &TableSchema) -> Result<(), String> {
+            Ok(())
+        }
+        fn admit(&self, _: &TableSchema, _: WriteKind<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn admit_row_delete(&self, _: &TableSchema, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_policy(&self, _: SpecialTable, _: &str) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn now_micros(&self) -> i64 {
+            0
+        }
+        fn on_insert(&self, _: &TableSchema, _: TxId, _: i64, _: &[(u32, &[u8])]) {}
+        fn on_delete(&self, _: &TableSchema, _: TxId, _: i64) {}
+        fn admit_row_update(&self, _: &TableSchema, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_update(&self, _: &TableSchema, _: TxId, _: i64, _: &[(u32, &[u8])]) {}
+        fn keeps_versions(&self, _: &TableSchema) -> bool {
+            false
+        }
+        fn prepare_commit(&self, _: &str, members: &[(TxId, bool)]) -> Result<(), String> {
+            let mut pending = self.pending.lock().unwrap();
+            self.chained.lock().unwrap().extend(pending.iter().filter(|tx| members.contains(&(**tx, true))));
+            pending.retain(|tx| !members.iter().any(|(id, _)| id == tx));
+            Ok(())
+        }
+        fn discard(&self, tx: TxId) {
+            self.pending.lock().unwrap().retain(|t| *t != tx);
+        }
+        fn has_pending(&self, ids: &[TxId]) -> bool {
+            self.pending.lock().unwrap().iter().any(|tx| ids.contains(tx))
+        }
+        fn statement(&self, _: &str, _: LedgerRequest<'_>) -> Result<LedgerReply, String> {
+            Err("0A000: no ledger statement here".to_string())
+        }
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let ledger: &'static Ledger = Box::leak(Box::new(Ledger::default()));
+    ledger_hooks::install(Box::new(ledger), &[]).unwrap();
+    for commit in [true, false] {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).await;
+            let tx = db.transactions.begin();
+            db.transactions.mark_wrote(tx);
+            ledger.pending.lock().unwrap().push(tx);
+            db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
+            assert_eq!(std::mem::take(&mut *ledger.chained.lock().unwrap()), [tx]);
+            if restart {
+                db = reopened(db, dir.path()).await;
+            }
+            assert_eq!(db.chained_tx_aborted(tx), Ok(true), "its rows do not count yet");
+            db.finish_prepared("g", None, commit, || {}).unwrap();
+            assert_eq!(db.chained_tx_aborted(tx), Ok(!commit), "restart {restart}");
+            assert!(ledger.chained.lock().unwrap().is_empty(), "chained once");
+            drop(db);
+            crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        }
+    }
+}
+
 /// What the group has of a transaction ends it before ROLLBACK PREPARED does;
 /// one the group never got is rolled back.
 #[cfg(feature = "sharding_raft")]
