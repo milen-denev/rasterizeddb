@@ -1374,6 +1374,41 @@ async fn a_table_made_after_anothers_needs_its_rights() {
     refused(&db, &mut s, "CREATE TEMP TABLE IF NOT EXISTS alike (LIKE kk)").await;
 }
 
+/// Written with capitals and no quotes, a table is its maker's under the name
+/// it is kept by, in a block and a routine's body too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_named_with_capitals_is_its_makers() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE Own (Id INT PRIMARY KEY)",
+        "INSERT INTO Own VALUES (1)",
+        "ALTER TABLE Own ADD COLUMN b INT",
+        "CREATE VIEW Seen AS SELECT Id FROM Own",
+        "SELECT * FROM Seen",
+        "CREATE MATERIALIZED VIEW Kept AS SELECT Id FROM Own",
+        "REFRESH MATERIALIZED VIEW Kept",
+        "DO $$ BEGIN CREATE TABLE Made (Id INT REFERENCES Own (Id)); ALTER TABLE Own ADD COLUMN c INT; END $$",
+        "INSERT INTO made VALUES (1)",
+        "BEGIN",
+        "CREATE VIEW In_Block AS SELECT Id FROM Own",
+        "ALTER TABLE Made ADD COLUMN d INT",
+        "DROP TABLE Made",
+        "COMMIT",
+        "SELECT * FROM in_block",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    for sql in ["ALTER TABLE Own ADD COLUMN e INT", "DO $$ BEGIN DROP TABLE Own; END $$", "CREATE VIEW Mine AS SELECT Id FROM Own", "DROP VIEW Seen"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+}
+
 /// The sequence an `ADD COLUMN … SERIAL` made through 1.2.9 has no owner: it
 /// is its table's owner's to call, and is given that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

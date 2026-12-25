@@ -270,6 +270,13 @@ async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>)
         || views::lookup(database, name, tx).await.ok().flatten().is_some()
 }
 
+/// `name` as the table of that name is registered, if there is one.
+fn as_kept(database: &Database, name: &mut String) {
+    if let Some(key) = database.resolve_key(name) {
+        *name = key;
+    }
+}
+
 /// The view statements: `CREATE [OR REPLACE] [MATERIALIZED] VIEW`, `DROP
 /// [MATERIALIZED] VIEW`, `REFRESH MATERIALIZED VIEW`, `ALTER … VIEW …
 /// RENAME TO`.
@@ -295,10 +302,22 @@ async fn run_view_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let statement = match parsed {
+    let mut statement = match parsed {
         Ok(statement) => statement,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // A materialized view is found as its table is, whatever its capitals:
+    // `CREATE MATERIALIZED VIEW Mv` kept them through 1.2.9, and a script's
+    // `REFRESH MATERIALIZED VIEW Mv` is to go on working.
+    match &mut statement {
+        ViewStatement::Drop { names, kind: ViewKind::Materialized, .. } => {
+            for name in names {
+                as_kept(database, name);
+            }
+        }
+        ViewStatement::Refresh { name, .. } | ViewStatement::Rename { from: name, kind: ViewKind::Materialized, .. } => as_kept(database, name),
+        _ => {}
+    }
     let verb = match &statement {
         ViewStatement::Create { kind: ViewKind::View, .. } => "CREATE VIEW",
         ViewStatement::Create { .. } => "CREATE MATERIALIZED VIEW",
@@ -644,7 +663,9 @@ where
     // The creator must hold SELECT on what the view reads, as PostgreSQL
     // asks: the view's readers read it with its owner's rights, so a view
     // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
+    // (Asked with its names folded, as a query of its own is.)
+    let asked = crate::core::sql_scan::fold_unquoted_identifiers(&query);
+    if let Some((code, message)) = privilege_statements::check(database, state, &asked).await {
         return fail_statement(state, stream, code, &message).await;
     }
 

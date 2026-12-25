@@ -261,7 +261,10 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// One identifier: `"quoted"` (its `""` read as `"`) or a bare word.
+    /// One identifier: `"quoted"` (its `""` read as `"`) or a bare word,
+    /// folded as [`crate::core::sql_scan::fold_unquoted_identifiers`] folds
+    /// it: `CREATE VIEW Mv` made a view no query found, and a table's DDL was
+    /// asked about under a name the table is not kept by.
     fn identifier(&mut self) -> Option<String> {
         let bytes = self.rest().as_bytes();
         if bytes.first() == Some(&b'"') {
@@ -280,7 +283,7 @@ impl<'a> Cursor<'a> {
         if len == 0 || bytes[0].is_ascii_digit() {
             return None;
         }
-        let name = self.rest()[..len].to_string();
+        let name = self.rest()[..len].to_ascii_lowercase();
         self.at += len;
         Some(name)
     }
@@ -2235,6 +2238,19 @@ mod tests {
         assert_eq!(table_ddl("ALTER TABLE t RENAME TO u"), Some(TableDdl::Alter { name: "t".into(), rename_to: Some("u".into()) }));
         assert_eq!(table_ddl("ALTER TABLE t RENAME COLUMN a TO b"), Some(TableDdl::Alter { name: "t".into(), rename_to: None }));
         assert_eq!(table_ddl("CREATE INDEX i ON t (a)"), None);
+    }
+
+    /// A name without quotes is folded, one in quotes is kept.
+    #[test]
+    fn unquoted_names_are_folded() {
+        assert_eq!(table_ddl("CREATE TABLE Public.Orders (Id INT)"), Some(TableDdl::Create { name: "orders".into(), if_not_exists: false }));
+        assert_eq!(
+            table_ddl("ALTER TABLE \"Orders\" RENAME TO Orders2"),
+            Some(TableDdl::Alter { name: "Orders".into(), rename_to: Some("orders2".into()) })
+        );
+        let ViewStatement::Create { name, columns, .. } = create("CREATE VIEW Mv (Aa, \"Bb\") AS SELECT 1, 2") else { panic!() };
+        assert_eq!((name.as_str(), columns), ("mv", Some(vec!["aa".to_string(), "Bb".to_string()])));
+        assert_eq!(create("DROP VIEW Mv, \"Mv\""), create("DROP VIEW mv, \"Mv\""));
     }
 
     #[test]

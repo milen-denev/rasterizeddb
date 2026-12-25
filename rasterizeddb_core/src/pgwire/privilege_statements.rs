@@ -1325,6 +1325,16 @@ async fn check_reading(
     if let Some(refusal) = create_refusal(database, &rows, me, stmt) {
         return Some(refusal);
     }
+    // DDL in a routine's body, and a view's anywhere, comes as it was written:
+    // a name without quotes is asked about as it is kept. (The engine's own
+    // text has names as they are stored.)
+    let folded = match engines {
+        false if ["CREATE", "ALTER", "DROP"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb)) => {
+            crate::core::sql_scan::fold_unquoted_identifiers(stmt)
+        }
+        _ => std::borrow::Cow::Borrowed(stmt),
+    };
+    let stmt: &str = &folded;
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
     if let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
