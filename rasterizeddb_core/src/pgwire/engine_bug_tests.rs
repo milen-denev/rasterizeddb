@@ -2253,3 +2253,35 @@ async fn a_compact_date_is_a_timestamps_day() {
     assert_eq!(one(&db, &mut s, "SELECT ts FROM cd_t WHERE id = 1").await, vec![r(&[Some("2024-01-31 00:00:00")])]);
     assert_eq!(one(&db, &mut s, "SELECT id FROM cd_t WHERE ts >= '20240201'").await, vec![r(&[Some("2")])]);
 }
+
+/// A value kept in a layout of its own is its text beside `||`, in `concat`
+/// and `format` and in a document, read from a table or from the joined
+/// source of an UPDATE whose own columns have the same names.
+#[tokio::test]
+async fn an_address_and_a_time_are_their_text_in_a_text_and_a_document() {
+    let db = db().await;
+    let mut s = session(&db);
+    let columns = "ip INET, net CIDR, ti TIME, iv INTERVAL, r INT4RANGE";
+    ok(&db, &mut s, &format!("CREATE TABLE lt_t (id INT PRIMARY KEY, t TEXT, f TEXT, u TEXT, j JSONB, {columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE lt_s (id INT PRIMARY KEY, {columns})")).await;
+    ok(&db, &mut s, "INSERT INTO lt_t (id) VALUES (1)").await;
+    ok(&db, &mut s, "INSERT INTO lt_s VALUES (1, '10.0.0.1', '10.1.0.0/16', '10:00', '1 day 02:00', '[1,5)')").await;
+    let items = |s: &str| {
+        [
+            format!("concat({s}ti, ' ', {s}ip, ' ', {s}net, ' ', {s}r)"),
+            format!("format('%s|%s', {s}ti, {s}ip)"),
+            format!("'x' || {s}ti || ' ' || {s}iv || ' ' || {s}r"),
+            format!("jsonb_build_object('ip', {s}ip, 'net', {s}net, 'at', {s}ti)"),
+        ]
+    };
+    let want = vec![r(&[
+        Some("10:00:00 10.0.0.1 10.1.0.0/16 [1,5)"),
+        Some("10:00:00|10.0.0.1"),
+        Some("x10:00:00 1 day 02:00:00 [1,5)"),
+        Some("{\"at\": \"10:00:00\", \"ip\": \"10.0.0.1\", \"net\": \"10.1.0.0/16\"}"),
+    ])];
+    assert_eq!(one(&db, &mut s, &format!("SELECT {} FROM lt_s", items("").join(", "))).await, want);
+    let [t, f, u, j] = items("x.");
+    ok(&db, &mut s, &format!("UPDATE lt_t SET t = {t}, f = {f}, u = {u}, j = {j} FROM lt_s x WHERE x.id = lt_t.id")).await;
+    assert_eq!(one(&db, &mut s, "SELECT t, f, u, j FROM lt_t").await, want);
+}

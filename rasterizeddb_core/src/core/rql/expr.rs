@@ -2742,7 +2742,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     // An untyped string constant is a numeric one, as
                     // PostgreSQL resolves `round('1.25', 1)`.
-                    if matches!(&args[0], Expr::Literal { db_type: DbType::STRING, .. }) {
+                    // An untyped NULL too, which a value written into a
+                    // statement is.
+                    if matches!(&args[0], Expr::Literal { db_type: DbType::STRING, .. } | Expr::Null) {
                         let literal = args.remove(0);
                         args.insert(0, Expr::Cast(Box::new(literal), DbType::DECIMAL));
                     }
@@ -5286,10 +5288,46 @@ pub(crate) fn as_text(value: &Value) -> String {
                 }
             }
             DbType::UUID => crate::core::value_codec::format_uuid(bytes),
+            DbType::CIDR => crate::core::value_codec::format_cidr(bytes)
+                .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string()),
             // A number with a fraction has no integer reading, and its raw
             // bytes are not text: `'r' || 1.5` concatenated the float's eight
-            // bytes.
-            DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::DATE | DbType::DATETIME => {
+            // bytes. So with every type kept in a layout of its own:
+            // `concat(ip)` was the address's bytes.
+            DbType::DECIMAL
+            | DbType::F32
+            | DbType::F64
+            | DbType::DATE
+            | DbType::DATETIME
+            | DbType::TIMESTAMP
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::I128
+            | DbType::U64
+            | DbType::U128
+            | DbType::INET
+            | DbType::MACADDR
+            | DbType::MACADDR8
+            | DbType::BIT
+            | DbType::VARBIT
+            | DbType::POINT
+            | DbType::LINE
+            | DbType::LSEG
+            | DbType::BOX
+            | DbType::PATH
+            | DbType::POLYGON
+            | DbType::CIRCLE
+            | DbType::VECTOR
+            | DbType::HALFVEC
+            | DbType::SPARSEVEC
+            | DbType::INT4RANGE
+            | DbType::INT8RANGE
+            | DbType::NUMRANGE
+            | DbType::TSRANGE
+            | DbType::TSTZRANGE
+            | DbType::DATERANGE
+            | DbType::ARRAY => {
                 crate::core::rql::subquery::value_to_literal(db_type, bytes)
                     .map(|text| crate::core::value_codec::unquote_sql(&text).to_string())
                     .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string())
