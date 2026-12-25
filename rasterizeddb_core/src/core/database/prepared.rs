@@ -393,7 +393,7 @@ impl Database {
         let written = if kept.is_empty() { Ok(()) } else { kept.write(&dir, tx) };
         let named = written
             .map_err(|e| format!("58030: the transaction could not be kept for its outcome: {e}"))
-            .and_then(|()| self.name_prepared(tx, gid, in_use, keep));
+            .and_then(|()| self.name_prepared(tx, gid, by, in_use, keep));
         if named.is_err() {
             Kept::remove(&dir, tx);
         }
@@ -405,6 +405,7 @@ impl Database {
         &self,
         tx: TxId,
         gid: &str,
+        by: &str,
         in_use: impl Fn() -> String,
         keep: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {

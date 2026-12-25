@@ -2644,7 +2644,7 @@ async fn mysql_a_set_list_reads_what_it_assigned() {
         ("a = 9, v = VALUES(a)", (9, 5)),
     ] {
         let sql = format!("INSERT INTO lw (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE {list}");
-        c.execute(sql.as_str()).await.unwrap();
+        c.execute(sqlx::AssertSqlSafe(sql.clone())).await.unwrap();
         let got: (i32, i32) = sqlx::query_as("SELECT a, v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
         assert_eq!(got, row, "{sql}");
     }

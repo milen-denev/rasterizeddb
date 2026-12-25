@@ -2154,7 +2154,7 @@ async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
 #[tokio::test]
 async fn a_place_in_order_by_over_a_join_is_the_item_there() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE pl_a (id INT PRIMARY KEY)").await;
     ok(&db, &mut s, "CREATE TABLE pl_b (id INT PRIMARY KEY, aid INT)").await;
     ok(&db, &mut s, "INSERT INTO pl_a VALUES (1), (2), (3)").await;
@@ -2178,7 +2178,7 @@ async fn a_place_in_order_by_over_a_join_is_the_item_there() {
 #[tokio::test]
 async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE gz_a (id INT PRIMARY KEY, ts TIMESTAMP)").await;
     ok(&db, &mut s, "CREATE TABLE gz_b (id INT PRIMARY KEY, aid INT)").await;
     ok(&db, &mut s, "INSERT INTO gz_a VALUES (1, '2026-03-04 05:06:07')").await;
@@ -2198,7 +2198,7 @@ async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
 #[tokio::test]
 async fn a_quoted_literal_on_the_left_takes_the_others_type() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE ql_t (id INT PRIMARY KEY, d DATE, n INT, s TEXT)").await;
     ok(&db, &mut s, "INSERT INTO ql_t VALUES (1, '2026-02-01', 10, 'a')").await;
     let sql = "SELECT CASE WHEN '2026-02-01' = d THEN 'y' ELSE 'n' END, \
@@ -2213,7 +2213,7 @@ async fn a_quoted_literal_on_the_left_takes_the_others_type() {
 #[tokio::test]
 async fn an_interval_column_is_added_in_a_where() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE iv_t (id INT PRIMARY KEY, ts TIMESTAMP, iv INTERVAL)").await;
     ok(&db, &mut s, "INSERT INTO iv_t VALUES (1, '2026-01-01 00:00:00', '1 day'), (2, '2026-01-01 00:00:00', '3 days')").await;
     for (sql, want) in [
@@ -2231,7 +2231,7 @@ async fn an_interval_column_is_added_in_a_where() {
 #[tokio::test]
 async fn an_update_from_computes_with_the_sources_date() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE ud_t (id INT PRIMARY KEY, d DATE)").await;
     ok(&db, &mut s, "CREATE TABLE ud_s (id INT PRIMARY KEY, d DATE)").await;
     ok(&db, &mut s, "INSERT INTO ud_t VALUES (1, NULL), (2, NULL)").await;
@@ -2247,7 +2247,7 @@ async fn an_update_from_computes_with_the_sources_date() {
 #[tokio::test]
 async fn a_compact_date_is_a_timestamps_day() {
     let db = db().await;
-    let mut s = session(&db, "postgres", true);
+    let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE cd_t (id INT PRIMARY KEY, ts TIMESTAMP)").await;
     ok(&db, &mut s, "INSERT INTO cd_t VALUES (1, '20240131'), (2, '2024-02-01 10:00:00')").await;
     assert_eq!(one(&db, &mut s, "SELECT ts FROM cd_t WHERE id = 1").await, vec![r(&[Some("2024-01-31 00:00:00")])]);
