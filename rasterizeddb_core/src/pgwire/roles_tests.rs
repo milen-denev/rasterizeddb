@@ -2450,3 +2450,35 @@ async fn a_block_drops_what_its_dropped_table_had() {
     }
     refused(&db, &mut s, "SELECT id FROM t").await;
 }
+
+/// A column in an array's elements is a column, whatever relation has its
+/// name: another's table, a view or a temporary table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_in_an_array_is_no_relation() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO app",
+        "CREATE TABLE status (id INT PRIMARY KEY)",
+        "CREATE TABLE kind_t (id INT PRIMARY KEY)",
+        "CREATE VIEW kind AS SELECT id FROM kind_t",
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, status INT, kind INT, held INT, bb INT, tags INT[])",
+        "INSERT INTO t (id, a, status, kind, held, bb, tags) VALUES (1, 1, 2, 2, 2, 2, ARRAY[1, 2]), (2, 3, 4, 4, 4, 4, ARRAY[3, 4])",
+        "GRANT ALL ON t TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "CREATE TEMP TABLE held (id INT)").await;
+    for column in ["status", "kind", "held", "bb"] {
+        let sql = format!("SELECT id FROM t WHERE tags = ARRAY[a, {column}]");
+        assert_eq!(ok(&db, &mut s, &sql).await, 2, "{sql}");
+        ok(&db, &mut s, &format!("CREATE VIEW v_{column} AS {sql}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM v_{column}")).await, 2, "{column}");
+    }
+    let windows = "SELECT rank() OVER w, rank() OVER status FROM t WINDOW w AS (ORDER BY id), status AS (ORDER BY a)";
+    assert_eq!(ok(&db, &mut s, windows).await, 2);
+    ok(&db, &mut s, "DELETE FROM t WHERE tags = ARRAY[a, status]").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM t WHERE id > 0").await, 0);
+}

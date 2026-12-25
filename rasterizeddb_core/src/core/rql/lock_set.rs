@@ -967,8 +967,9 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
 /// after it a comma there is no longer a list separator (`ORDER BY a, b`,
 /// `UPDATE SET a = 1, b = 2`, `RETURNING a, b`). `writes`: the statement at
 /// this depth is a write, which alone has the last of these. Nothing else
-/// ends one: a comma after `WHERE` is no SQL, and what is read there as a
-/// name costs nothing.
+/// ends one: a comma after `WHERE` or `LIMIT` is no SQL, those inside `[ ]`
+/// are at a depth of their own, and those between the windows of a `WINDOW`
+/// clause are told by [`named_windows_end`].
 fn ends_list(toks: &[Tok<'_>], i: usize, writes: bool) -> bool {
     if is_any(toks, i, &["GROUP", "ORDER", "UNION", "INTERSECT", "EXCEPT", "FOR"]) {
         return begins_clause(toks, i);
@@ -985,7 +986,44 @@ fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
     t.is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH") || is_kw(t, "VALUES") || is_kw(t, "TABLE"))
 }
 
-/// One level of parentheses in [`statement_lock_set`]'s scan (the
+/// Past the windows of the statement's own `WINDOW` clause at `at`, when each
+/// is `name AS (…)` and an `OVER` uses one: such a clause is written into the
+/// calls and dropped (`sql_scan::named_windows`), so its commas separate no
+/// relations.
+fn named_windows_end(toks: &[Tok<'_>], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for t in &toks[..at] {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            // An earlier one is the clause.
+            _ if depth == 0 && is_kw(t, "WINDOW") => return None,
+            _ => {}
+        }
+    }
+    if depth != 0 || !toks[..at].windows(2).any(|w| w[0] == Tok::Punct(')') && is_kw(&w[1], "OVER")) {
+        return None;
+    }
+    let mut i = at + 1;
+    loop {
+        let defines = matches!(toks.get(i), Some(Tok::Word { quoted: false, .. }))
+            && is_any(toks, i + 1, &["AS"])
+            && toks.get(i + 2) == Some(&Tok::Punct('('));
+        if !defines {
+            return None;
+        }
+        i = past_parens(toks, i + 2);
+        if toks.get(i) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        i += 1;
+    }
+    let ends = matches!(toks.get(i), None | Some(Tok::Punct(';')))
+        || is_any(toks, i, &["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"]);
+    ends.then_some(i)
+}
+
+/// One level of parentheses or brackets in [`statement_lock_set`]'s scan (the
 /// statement's top level is the first).
 struct Depth {
     /// A function call's arguments: `FROM` here is `EXTRACT(year FROM ts)`'s.
@@ -1000,11 +1038,14 @@ struct Depth {
     labels: bool,
     /// An `INSERT`, `UPDATE`, `DELETE` or `MERGE` is written at this depth.
     writes: bool,
+    /// Inside `[ ]`, an array's elements or a subscript: a comma here
+    /// separates values.
+    bracket: bool,
 }
 
 impl Depth {
     fn opened(call: bool) -> Depth {
-        Depth { call, list: None, labels: false, writes: false }
+        Depth { call, list: None, labels: false, writes: false, bracket: false }
     }
 }
 
@@ -1474,6 +1515,8 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
     let mut locking = false;
     // A `MERGE INTO` was read: its `USING` may open with a parenthesis.
     let mut merges = false;
+    // Past the statement's named windows, once its `WINDOW` is read.
+    let mut windows_end = 0;
     let mut i = 0;
     while i < toks.len() {
         let t = &toks[i];
@@ -1504,13 +1547,31 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
                 continue;
             }
             Tok::Punct(')') => {
-                depths.pop();
+                // (With any bracket left open in it.)
+                while depths.pop().is_some_and(|d| d.bracket) {}
+                i += 1;
+                continue;
+            }
+            Tok::Punct('[') => {
+                let labels = depth!().labels;
+                depths.push(Depth { labels, bracket: true, ..Depth::opened(false) });
+                i += 1;
+                continue;
+            }
+            Tok::Punct(']') => {
+                if let Some(inner) = depths.pop_if(|d| d.bracket)
+                    && inner.list.is_some()
+                {
+                    // A list opened in it goes on past it.
+                    depth!().list = inner.list;
+                }
                 i += 1;
                 continue;
             }
             Tok::Punct(',') => {
+                let own_windows = i < windows_end && depths.is_empty();
                 let depth = depth!();
-                if let (false, Some(mode)) = (depth.call, depth.list) {
+                if let (false, false, Some(mode)) = (depth.call, own_windows, depth.list) {
                     i = list_from(toks, i + 1, mode, &mut out, &mut item_paren);
                     continue;
                 }
@@ -1524,6 +1585,9 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
             }
         }
         let in_call = depth!().call;
+        if is_kw(t, "WINDOW") && depths.is_empty() && windows_end == 0 {
+            windows_end = named_windows_end(toks, i).unwrap_or(0);
+        }
         if depth!().list.is_some() && ends_list(toks, i, depth!().writes) {
             depth!().list = None;
         }
@@ -1563,7 +1627,7 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
                 i = list_from(toks, i + 1, mode, &mut out, &mut item_paren);
                 continue;
             }
-            if (depth!().labels || depth!().list.is_some()) && !prev.is_some_and(|p| is_kw(p, "DISTINCT")) {
+            if (depth!().labels || depth!().list.is_some() || depth!().bracket) && !prev.is_some_and(|p| is_kw(p, "DISTINCT")) {
                 labels.push(i);
             }
         }
@@ -2245,6 +2309,17 @@ mod tests {
             ("SELECT * FROM t WINDOW w AS (PARTITION BY a)", &[("t", AS)]),
             ("SELECT EXTRACT(year FROM ts), SUBSTRING(s FROM 2 FOR 3) FROM t", &[("t", AS)]),
             // Commas that are not a list's: no entry for what follows them.
+            ("SELECT * FROM t WHERE tags = ARRAY[a, u] AND b IN (SELECT w[1, 2] FROM v)", &[("t", AS), ("v", AS)]),
+            ("SELECT * FROM t WHERE ARRAY[ARRAY[a, u], f(b, u)] = x[1], v", &[("t", AS), ("v", AS)]),
+            ("SELECT * FROM t JOIN v ON t.tags = ARRAY[v.id, u] JOIN w ON true", &[("t", AS), ("v", AS), ("w", AS)]),
+            ("SELECT * FROM t WHERE a = ANY (ARRAY[(SELECT max(b) FROM v), u])", &[("t", AS), ("v", AS)]),
+            ("DELETE FROM t WHERE tags = ARRAY[a, u] RETURNING a, b", &[("t", RX)]),
+            ("UPDATE t SET tags = ARRAY[a, u], b = 1 FROM v WHERE t.tags = ARRAY[a, u]", &[("t", RX), ("v", AS)]),
+            (
+                "SELECT rank() OVER w, rank() OVER u FROM t WINDOW w AS (ORDER BY a), u AS (PARTITION BY a, b) ORDER BY a, b",
+                &[("t", AS)],
+            ),
+            ("SELECT * FROM t WINDOW w AS (ORDER BY a), u AS (ORDER BY b)", &[("t", AS), ("u", AS)]),
             ("SELECT * FROM t1 JOIN t2 USING (id, t3)", &[("t1", AS), ("t2", AS)]),
             ("SELECT a, b FROM t ORDER BY a, b", &[("t", AS)]),
             ("SELECT a FROM t GROUP BY a, b HAVING count(*) > 1", &[("t", AS)]),
