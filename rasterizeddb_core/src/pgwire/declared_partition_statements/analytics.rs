@@ -938,6 +938,19 @@ pub(crate) async fn rows_of(
             }
         }
     }
+    // What a job failed with may name a value of a row: the table's owner's
+    // to read, and a superuser's.
+    if let Some(at) = columns_of(view).and_then(|columns| columns.iter().position(|(name, _)| *name == "last_error"))
+        && out.iter().any(|row| !matches!(row[at], V::N))
+        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+    {
+        let rights = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| e.to_string())?;
+        for row in &mut out {
+            if !matches!(&row[0], V::T(table) if crate::core::rql::privileges::owns(&rights, &who.user, table)) {
+                row[at] = V::N;
+            }
+        }
+    }
     Ok(out)
 }
 
