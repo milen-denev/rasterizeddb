@@ -967,9 +967,25 @@ pub fn note_owner(id: crate::core::mvcc::TxId) {
 
 /// The current statement's `lock_timeout`; no bound outside a statement.
 pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
-    STATEMENT_CANCEL
-        .try_with(|c| c.lock_timeout())
-        .unwrap_or(crate::core::mvcc::table_locks::LockTimeout::Unbounded)
+    use crate::core::mvcc::table_locks::LockTimeout;
+    let own = STATEMENT_CANCEL.try_with(|c| c.lock_timeout()).unwrap_or(LockTimeout::Unbounded);
+    match (LOCKS_AT_MOST.try_with(|most| *most), own) {
+        (Ok(most), LockTimeout::After(own)) => LockTimeout::After(own.min(most)),
+        (Ok(most), LockTimeout::Unbounded) => LockTimeout::After(most),
+        (Err(_), own) => own,
+    }
+}
+
+tokio::task_local! {
+    /// The longest a lock is waited for by a step of the statement
+    /// ([`locks_at_most`]).
+    static LOCKS_AT_MOST: std::time::Duration;
+}
+
+/// Runs `fut`, whose waits for a lock end after `most` as they do at
+/// `lock_timeout`, or at that when it is shorter.
+pub(crate) async fn locks_at_most<F: std::future::Future>(most: std::time::Duration, fut: F) -> F::Output {
+    LOCKS_AT_MOST.scope(most, fut).await
 }
 
 // ------------------------------------------------------------ CancelRequest

@@ -395,6 +395,30 @@ async fn assert_nothing_queued(db: &Arc<Database>, table: &str) {
     ok(db, &mut probe, "COMMIT").await;
 }
 
+/// A `VACUUM FULL` of every table beside a block that writes in a database
+/// with a trigger: the block holds the triggers' catalogue and its next write
+/// reads it again under another owner, behind the VACUUM. The VACUUM leaves
+/// the catalogue out after a moment, and both end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_vacuum_full_does_not_hold_up_a_block() {
+    let db = db().await;
+    let mut a = seeded(&db).await;
+    ok(&db, &mut a, "CREATE FUNCTION t_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(&db, &mut a, "CREATE TRIGGER t_t AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION t_f()").await;
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "UPDATE t SET v = 'x' WHERE id = 1").await;
+    // The names of the tables with triggers are read again after 2 s.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let vacuum = spawn(&db, session(&db), "VACUUM FULL");
+    tokio::time::sleep(SETTLE).await;
+    let (mut a, out, _) = finish("the block's second write", spawn(&db, a, "UPDATE t SET v = 'y' WHERE id = 1")).await;
+    out.unwrap();
+    ok(&db, &mut a, "COMMIT").await;
+    let (_, out, _) = finish("VACUUM FULL", vacuum).await;
+    out.unwrap();
+    assert_nothing_queued(&db, "t").await;
+}
+
 /// `lock_timeout` from the StartupMessage, both spellings, as
 /// `statement_timeout` is read.
 #[test]
