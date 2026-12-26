@@ -966,6 +966,37 @@ async fn a_settling_lends_a_triggers_function_nothing() {
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM carts").await, ["1"], "nothing was moved");
 }
 
+/// A table whose `xmin` was read is copied as one whose was not: for a role
+/// its policies hold, through a view, a derived table and a join on computed
+/// values; also once its rows have versions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_whose_xmin_was_read_is_still_copied() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE VIEW shown AS SELECT * FROM docs",
+        "GRANT SELECT ON shown TO ra",
+        "CREATE TABLE names (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO names VALUES (7, 'RA'), (8, 'RB')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for written in [false, true] {
+        assert_eq!(ok(&db, &mut s, "SELECT xmin, id FROM docs").await, 3);
+        if written {
+            ok(&db, &mut s, "UPDATE docs SET body = body").await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT id FROM (SELECT * FROM docs) d ORDER BY id").await, ["1", "2", "3"]);
+        let joined = "SELECT n.id FROM docs d JOIN names n ON upper(d.owner_name) = upper(n.owner_name) ORDER BY n.id";
+        assert_eq!(column(&db, &mut s, joined).await, ["7", "7", "8"]);
+        act_as(&mut s, Some("ra"));
+        assert_eq!(column(&db, &mut s, "SELECT * FROM docs ORDER BY id").await, ["1", "3"]);
+        assert_eq!(column(&db, &mut s, "SELECT sum(id) FROM docs").await, ["4"]);
+        assert_eq!(column(&db, &mut s, "SELECT body FROM docs WHERE id = 3").await, ["z"]);
+        assert!(ok(&db, &mut s, "SELECT id FROM shown").await > 0);
+        act_as(&mut s, None);
+    }
+}
+
 /// Where a job fills a view, its statement may name the view's store as the
 /// table it inserts into, and no catalogue anywhere else.
 #[test]

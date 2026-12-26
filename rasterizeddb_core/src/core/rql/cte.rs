@@ -1444,7 +1444,11 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
     if !(star == "*" || qualifier.is_some_and(|q| q == alias)) {
         return None;
     }
-    let hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    let mut hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    // Not a row's version: the copy cannot be declared with a column of that
+    // name, so once one statement had read the table's `xmin`, every other
+    // one that copied its rows failed.
+    hidden.retain(|c| c != crate::core::rql::row_version::COLUMN);
     if hidden.is_empty() {
         return None;
     }
