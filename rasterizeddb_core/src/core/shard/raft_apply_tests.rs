@@ -876,7 +876,8 @@ fn a_commit_among_other_members_entries_is_whole_everywhere() {
 /// decides. The last case halts the replica.
 ///
 /// Mutations: `waiting` in `doom_conflicting` also takes those `outrun`; or
-/// `claim` does not ask `is_doomed`.
+/// `claim` does not ask `is_doomed`; or `sequence_catalog::flush` leaves it at
+/// the write that failed, or `sequence_catalog::run` drops the mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn certified_order_child() {
     use super::super::raft_group::{Group, Options, Transport};
@@ -939,8 +940,7 @@ async fn certified_order_child() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    // A sequence's reservation goes to the others under a leader, and stays
-    // here where every member has its own values.
+    // A sequence's reservation goes to the others, in both modes.
     let reserved = async || {
         for _ in 0..2 * sequence::RESERVE_AHEAD {
             sequence::next_checked(db.id, "s").unwrap();
@@ -953,7 +953,7 @@ async fn certified_order_child() {
     };
     assert_eq!(reserved().await, 1);
     certified::activate(1, 0);
-    assert_eq!(reserved().await, 0);
+    assert_eq!(reserved().await, 1);
 
     let foreign = |op: Op| {
         let ops = vec![op];
@@ -977,6 +977,25 @@ async fn certified_order_child() {
     };
     // (The first one makes the table of what is applied.)
     group.propose_any(insert(10)).await.unwrap();
+
+    // Another member's write of the same sequence fails it: it is written here
+    // all the same, and not sent again.
+    let taken = {
+        let table = sequence_catalog::SEQUENCE_TABLE.to_string();
+        let relation = db.relation(&table).unwrap();
+        let name = relation.schema().fields.iter().find(|f| f.name == "name").unwrap();
+        let old: Image = vec![(name.write_order as u32, name.db_type.to_byte(), b"s".to_vec())];
+        let keys = certify::write_set(DATABASE, &[Op::Delete { table, old }], |t| certified::table_keys(&db, t)).unwrap();
+        let ops = vec![Op::Insert { table: "t".to_string(), row: row(&db, 14, 20) }];
+        let cert = Some(certify::Cert { snapshot: certified::applied(), keys });
+        capture::encode(&Command { origin_node: 2, origin_tx: 901, database: DATABASE.to_string(), ops, cert })
+    };
+    let failed = certified::FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    *first.lock().unwrap() = Some(taken);
+    assert_eq!((reserved().await, value(&db, 14).await), (1, Some(20)));
+    assert_eq!(certified::FAILED.load(std::sync::atomic::Ordering::Relaxed), failed + 1, "nothing failed it");
+    let kept = sequence_catalog::load(&db, None, None).await.unwrap()[0].last_value;
+    assert_eq!(kept, sequence::explicit(db.id, "s").unwrap().reserved.load(std::sync::atomic::Ordering::SeqCst));
 
     // A schema change after another member's row: its entry passes, and its
     // rows are here.

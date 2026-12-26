@@ -413,10 +413,9 @@ fn run(
     let database = database.clone();
     let sql = sql.to_string();
     Box::pin(async move {
-        // Not inherited by the task spawned below, and taken along: a
-        // reservation under certified replication is this node's own
-        // (`flush`). Asked in here: the scope is around this future, and not
-        // around the call that made it.
+        // Not inherited by the task spawned below, and taken along (`flush`).
+        // Asked in here: the scope is around this future, and not around the
+        // call that made it.
         #[cfg(feature = "sharding_raft")]
         let uncaptured = crate::core::shard::certified::is_uncaptured();
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
@@ -593,17 +592,19 @@ pub async fn flush(database: &Arc<Database>) {
             "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
             crate::auth::quote(&name)
         );
-        // Each node's own reservation under certified replication: not
-        // replicated (a sequence's row would be every writer's hot spot).
-        // Not under a leader: the next one goes on from the reservation.
-        #[cfg(feature = "sharding_raft")]
-        let written = if crate::core::shard::certified::enabled() {
-            crate::core::shard::certified::uncaptured(run(database, &sql, None)).await
-        } else {
-            run(database, &sql, None).await
-        };
-        #[cfg(not(feature = "sharding_raft"))]
         let written = run(database, &sql, None).await;
+        // It goes to the other members, who have it when this one's data is
+        // lost, and a `setval` with it. Under certified replication another
+        // member's of the same sequence may fail it: this member's own row
+        // takes it all the same, or a restart hands its values out again.
+        #[cfg(feature = "sharding_raft")]
+        let written = match written {
+            Err(e) if crate::core::shard::certified::enabled() => {
+                log::debug!("sequence \"{name}\": its reservation is written here alone: {e}");
+                crate::core::shard::certified::uncaptured(run(database, &sql, None)).await
+            }
+            written => written,
+        };
         match written {
             Ok(_) => {
                 if let Some(s) = sequence::explicit(database.id, &name) {
