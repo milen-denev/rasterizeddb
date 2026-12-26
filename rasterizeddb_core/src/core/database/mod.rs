@@ -3201,8 +3201,12 @@ impl Database {
         if crate::core::shard::raft_apply::stays_committed(self, tx) {
             return;
         }
+        // With what was written under its savepoints: left, it stayed in memory
+        // and stood for a transaction still open.
         #[cfg(feature = "sharding_raft")]
-        crate::core::shard::capture::discard(self.id, tx);
+        for id in self.transactions.family_of(tx) {
+            crate::core::shard::capture::discard(self.id, id);
+        }
         // Read before the abort: nothing prunes the parent map today, but
         // relying on that would make this quietly wrong the day something does.
         let family = self.family_of(tx);
