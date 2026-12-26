@@ -1750,3 +1750,46 @@ async fn a_correlated_in_over_a_null_stays_null() {
         ok(&db, &mut s, "ROLLBACK").await;
     }
 }
+
+/// A row that an outer join adds has a count of its own: the subquery's over
+/// NULLs. The count was NULL there, so `NOT EXISTS` with a comparison other
+/// than `=` lost the row (a customer without orders, from "the latest order
+/// of each customer"). Every answer here is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correlated_count_over_a_row_an_outer_join_adds() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE oj_c (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO oj_c VALUES (1), (2)").await;
+    ok(&db, &mut s, "CREATE TABLE oj_o (id INT PRIMARY KEY, c INT, d INT)").await;
+    let latest = "NOT EXISTS (SELECT 1 FROM oj_o z WHERE z.c = o.c AND z.d > o.d)";
+    let count = "(SELECT count(*) FROM oj_o z WHERE z.d > o.d)";
+    // No order, one (a single value to run the subquery for), and two.
+    for (row, rows) in [
+        ("", [vec!["1|N|0", "2|N|0"], vec!["1|N", "2|N"], vec![]]),
+        ("(1, 1, 1)", [vec!["1|1|0", "2|N|0"], vec!["1|1", "2|N"], vec!["1|1"]]),
+        ("(2, 1, 5)", [vec!["1|1|1", "1|2|0", "2|N|0"], vec!["1|2", "2|N"], vec!["1|2"]]),
+    ] {
+        if !row.is_empty() {
+            ok(&db, &mut s, &format!("INSERT INTO oj_o VALUES {row}")).await;
+        }
+        let [counts, left, inner] = rows;
+        for (sql, want) in [
+            (format!("SELECT c.id, o.id, {count} FROM oj_c c LEFT JOIN oj_o o ON o.c = c.id ORDER BY c.id, o.id"), &counts),
+            (format!("SELECT c.id, o.id FROM oj_c c LEFT JOIN oj_o o ON o.c = c.id WHERE {latest} ORDER BY c.id, o.id"), &left),
+            (format!("SELECT c.id, o.id FROM oj_o o RIGHT JOIN oj_c c ON o.c = c.id WHERE {latest} ORDER BY c.id, o.id"), &left),
+            (format!("SELECT c.id, o.id FROM oj_c c FULL JOIN oj_o o ON o.c = c.id WHERE {latest} ORDER BY c.id, o.id"), &left),
+            (format!("SELECT c.id, o.id FROM oj_c c JOIN oj_o o ON o.c = c.id WHERE {latest} ORDER BY c.id, o.id"), &inner),
+        ] {
+            let got: Vec<String> = pg_rows(&db, &mut s, &sql)
+                .await
+                .into_iter()
+                .map(|row| row.into_iter().map(|c| c.unwrap_or_else(|| "N".to_string())).collect::<Vec<_>>().join("|"))
+                .collect();
+            assert_eq!(&got, want, "{sql}");
+        }
+    }
+    // Over NULLs a count need not be 0.
+    let sql = "SELECT (SELECT count(*) FROM oj_o z WHERE z.d IS DISTINCT FROM o.d) FROM oj_c c LEFT JOIN oj_o o ON o.c = c.id ORDER BY c.id, o.id";
+    assert_eq!(first_cells(&db, &mut s, sql).await, "1,1,2");
+}
