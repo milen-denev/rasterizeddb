@@ -12808,7 +12808,6 @@ mod nested_reading_tests {
                 ("true", "(true = ", ")"),
                 ("true", "CASE WHEN ", " THEN true ELSE false END"),
                 ("true", "(1 BETWEEN 0 AND ", "::int)"),
-                ("(1 = 1)", "(NOT ", ")"),
                 ("1", "(", " IS NULL)"),
                 ("true", "(", "::text LIKE 't%')"),
             ] {

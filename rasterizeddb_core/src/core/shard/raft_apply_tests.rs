@@ -1259,10 +1259,12 @@ async fn dropped_in_blocks_child() {
     let entries = seen.lock().unwrap().clone();
     let mut again = 0;
     for (_, command) in &entries {
-        let ops = capture::decode(command).unwrap().ops;
-        if ops.iter().all(|op| matches!(op, Op::Ddl { sql } if sql.starts_with("DROP TABLE"))) {
+        let mut command = capture::decode(command).unwrap();
+        // (Their owners' rows went with the transaction, and are written anew.)
+        command.ops.retain(|op| !matches!(op, Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } if table.starts_with("__rdb_")));
+        if !command.ops.is_empty() && command.ops.iter().all(|op| matches!(op, Op::Ddl { sql } if sql.starts_with("DROP TABLE"))) {
             again += 1;
-            member.apply(through + again, command).unwrap();
+            member.apply(through + again, &capture::encode(&command)).unwrap();
         }
     }
     assert_eq!(again, 3);
