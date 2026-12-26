@@ -1164,12 +1164,30 @@ impl TcpServer {
     /// [`TcpServer::run_with_session`], with the session also handed the
     /// connection's [`ConnectionCloser`]: what a session that must end its
     /// own connection (a gateway whose client's account moved, say) keeps.
+    pub async fn run_with_closable_session<A, S, O, F, Fut>(
+        &self,
+        context: A,
+        open: O,
+        handler: F,
+    ) -> Result<(), RastcpError>
+    where
+        A: Clone + Send + Sync + 'static,
+        S: Send + Sync + 'static,
+        O: Fn(&A, &Arc<Principal>, &ConnectionInfo, ConnectionCloser) -> S + Send + Sync + Clone + 'static,
+        F: Fn(A, Arc<Principal>, Arc<S>, Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
+        Fut: Future<Output = Vec<u8>> + Send + 'static,
+    {
+        self.run_with_answers(context, open, handler).await
+    }
+
+    /// [`TcpServer::run_with_closable_session`], for answers of any type that
+    /// gives its bytes.
     ///
-    /// An answer may be any type that gives its bytes. It is dropped once it
+    /// An answer is dropped once it
     /// has been written (one of 16 KiB or less: once it is copied to be),
     /// or when the connection ends before that. So one that counts its memory
     /// in its `Drop` counts it for as long as the client does not read it.
-    pub async fn run_with_closable_session<A, S, O, F, Fut, R>(
+    pub async fn run_with_answers<A, S, O, F, Fut, R>(
         &self,
         context: A,
         open: O,

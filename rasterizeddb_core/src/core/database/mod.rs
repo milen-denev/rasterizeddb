@@ -6056,7 +6056,7 @@ impl NativeServer {
             tokio::spawn(async move {
                 info!("Also listening on {}", socket_server.local_endpoint());
                 if let Err(e) = socket_server
-                    .run_with_closable_session(context, open_seated(native_seats(&socket_server)), serve_native_request)
+                    .run_with_answers(context, open_seated(native_seats(&socket_server)), serve_native_request)
                     .await
                 {
                     error!("The unix socket listener stopped with an error: {}", e);
@@ -6068,7 +6068,7 @@ impl NativeServer {
             let fut = async move {
                 info!("Database started, listening on {}", listen);
                 if let Err(e) = server
-                    .run_with_closable_session(context, open_seated(native_seats(&server)), serve_native_request)
+                    .run_with_answers(context, open_seated(native_seats(&server)), serve_native_request)
                     .await
                 {
                     error!("Server stopped with an error: {}", e);
