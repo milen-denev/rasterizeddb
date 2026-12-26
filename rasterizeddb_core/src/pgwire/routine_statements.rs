@@ -203,7 +203,7 @@ where
                 return fail_statement(state, stream, code, &message).await;
             }
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
-            // is its creator's, and the client is told what it is using.
+            // is its creator's.
             if routine.language == crate::core::js::LANGUAGE {
                 if let Some((code, message)) = crate::core::js::refusal() {
                     return fail_statement(state, stream, code, &message).await;
@@ -216,10 +216,16 @@ where
                 if let Err(e) = checked {
                     return fail_statement(state, stream, "42601", &e).await;
                 }
-                crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
             }
             match Box::pin(write_routine(database, state, &routine, existing.is_some(), security_definer)).await? {
-                Ok(()) => send_command_complete(stream, verb).await,
+                Ok(()) => {
+                    // Said after the write: the write is a transaction of its
+                    // own, whose completion takes what was said before it.
+                    if routine.language == crate::core::js::LANGUAGE {
+                        crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
+                    }
+                    send_command_complete(stream, verb).await
+                }
                 Err(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
             }
         }
