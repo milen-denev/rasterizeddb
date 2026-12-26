@@ -440,8 +440,25 @@ Tests:
   `TRUNCATE`: the nodes can then hold different rows, with no message.
 - Schema changes on two nodes at the same moment can halt one of them, or
   leave a table, a column or an index on one node only: the same name on
-  both, two changes of one table, or the first view, sequence, function,
-  type, trigger, policy or partitioned table of a database. Run migrations
-  on one node, and those of the other application servers after it.
+  both, or two changes of one table. Run migrations on one node, and those
+  of the other application servers after it. (Since 1.2.10, the first view
+  of a database made on two nodes at once no longer halts one, nor the first
+  sequence, function, type, trigger or partitioned table: two of the same
+  kind. One of them can get `40001`.)
+- The internal table that each of those kinds is kept in is made by a
+  statement of its own. If that gets `40001`, because another node made an
+  object of another kind or changed a table at the same moment, or finds no
+  leader, or the node ends inside it, the table can be on that node alone.
+  The next such object made there, the same statement run again too, then
+  halts the others.
+- A schema change inside a `DO` block or a function that runs outside a
+  transaction commits by itself: one that fails, or is cut short by a crash,
+  can stay on that node alone. So can `CREATE UNLOGGED TABLE` and `SELECT
+  ... INTO` a new table: use `CREATE TABLE` and `CREATE TABLE ... AS`. In
+  leader mode too, and there also `CREATE ANALYTICS TABLE`, and `ALTER
+  TABLE` with `PARTITION BY`, `SET TABLESPACE` or `SET ACCESS METHOD`. Run
+  other schema changes as statements of their own.
+- `CREATE ROLE` and `CREATE USER`, `COMMENT ON` and `CREATE POLICY` are not
+  available in a certified group.
 - `setval` and `ALTER SEQUENCE ... RESTART` move the sequence only on the
   node they are run on. Run them on every node.

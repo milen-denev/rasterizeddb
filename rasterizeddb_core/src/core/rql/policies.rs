@@ -33,7 +33,7 @@ use rclite::Arc;
 
 pub const POLICY_TABLE: &str = "__rdb_policy";
 
-const POLICY_TABLE_DDL: &str = "CREATE TABLE __rdb_policy (\
+const POLICY_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_policy (\
      id TEXT NOT NULL, \
      tbl TEXT NOT NULL, \
      name TEXT NOT NULL, \

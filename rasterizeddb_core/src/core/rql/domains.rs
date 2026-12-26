@@ -36,7 +36,7 @@ use crate::core::rql::user_types::{fold, refusal, Refusal};
 use crate::core::sql_scan::{is_identifier_byte, matching_close, quoted_end, skip_comment, skip_quoted};
 
 pub const DOMAIN_TABLE: &str = "__rdb_domains";
-const DOMAIN_TABLE_DDL: &str = "CREATE TABLE __rdb_domains (name TEXT PRIMARY KEY, definition TEXT NOT NULL)";
+const DOMAIN_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_domains (name TEXT PRIMARY KEY, definition TEXT NOT NULL)";
 
 /// The prefix of a domain column's constraints.
 pub const CONSTRAINT_PREFIX: &str = "__domain_";

@@ -99,7 +99,7 @@ mod temp_relation_tests;
 #[cfg(test)]
 mod block_error_tests;
 #[cfg(test)]
-mod feature_round_tests;
+pub(crate) mod feature_round_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -3487,17 +3487,17 @@ where
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
                         // A multi-action ALTER TABLE is one statement: all of
-                        // its actions or none, even alone. Certified DDL runs
-                        // in a block even alone.
+                        // its actions or none, even alone. A Raft group's DDL
+                        // runs in a block even alone.
                         // Never one a block refuses (a partition restructure's
                         // `FOR (…), FOR (…)` is commas, not actions).
                         // A lone statement of a session whose default
                         // is SERIALIZABLE is a serializable transaction
                         // too, and only a block is recorded (`mvcc::ssi`).
-                        opens_an_implicit_block(&sql)
+                        opens_a_block(&sql)
                             && (batch
                                 || state.default_isolation == IsolationLevel::Serializable
-                                || certified_ddl(&sql)
+                                || certified_ddl(database, &sql)
                                 || crate::core::sql_scan::is_multi_action_alter(&sql))
                     })
                 {
@@ -10284,7 +10284,7 @@ where
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
     let written = stmt;
-    let plain = uncommented_ddl(stmt);
+    let plain = uncommented_ddl(stmt).or_else(|| members_ddl(stmt));
     let stmt = plain.as_deref().unwrap_or(stmt);
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
@@ -17528,9 +17528,9 @@ where
     // is commas, not actions.
     if (statements.len() > 1
         || (state.default_isolation == IsolationLevel::Serializable && !statements.is_empty())
-        || statements.first().is_some_and(|stmt| certified_ddl(stmt))
+        || statements.first().is_some_and(|stmt| certified_ddl(database, stmt))
         || (statements.len() == 1 && crate::core::sql_scan::is_multi_action_alter(&statements[0])))
-        && statements.iter().all(|stmt| opens_an_implicit_block(stmt))
+        && statements.iter().all(|stmt| opens_a_block(stmt))
         && state.transaction.is_none()
     {
         open_implicit_block(database, state);
@@ -17747,17 +17747,112 @@ fn open_block(
 }
 
 /// Whether `sql` is a schema change that runs in an implicit block of its
-/// own under certified replication: its commit can fail certification (or
+/// own on a member of a Raft group: its commit can fail certification (or
 /// find no leader), and only a block undoes a schema change that does not
-/// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
-pub(crate) fn certified_ddl(sql: &str) -> bool {
+/// commit (`block_ddl`). Autocommitted, it stayed on this node alone. In
+/// leader mode too: a crash between its files and the outcome of its
+/// transaction left the files, and the replay of its entry met them.
+pub(crate) fn certified_ddl(database: &Database, sql: &str) -> bool {
     #[cfg(feature = "sharding_raft")]
     {
-        crate::core::shard::certified::enabled() && crate::core::shard::capture::is_ddl(sql)
+        use crate::core::shard::{capture, certified};
+        if !in_a_group() {
+            return false;
+        }
+        let read = as_a_member_reads(sql);
+        if !capture::is_ddl(&read) {
+            return false;
+        }
+        if certified::enabled() {
+            // (Behind a comment, a partition restructure was not taken for a
+            // schema change, and ran: a block refuses it.)
+            let commented = sql.contains("--") || sql.contains("/*");
+            return !(commented && crate::core::partition::reshape::restructure_verb(&read).is_some());
+        }
+        undone_with_a_block(database, &read)
     }
     #[cfg(not(feature = "sharding_raft"))]
     {
-        let _ = sql;
+        let _ = (database, sql);
+        false
+    }
+}
+
+/// Whether this server is a member of a Raft group.
+#[cfg(feature = "sharding_raft")]
+fn in_a_group() -> bool {
+    crate::core::shard::certified::enabled() || crate::core::shard::capture::active()
+}
+
+/// `sql` as a member of a Raft group reads it to tell whether it needs a
+/// block, and what the block takes back: from its first word on, and a
+/// table's or an index's DDL with no comment at all. A comment hid the
+/// statement from the block's undo (`block_ddl`), and its words were read as
+/// the statement's. On any other server `sql` as it is.
+fn as_a_member_reads(sql: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(feature = "sharding_raft")]
+    if in_a_group() {
+        use crate::core::sql_scan::{after_leading_comments, normalize_string_literals, starts_with_keyword};
+        let head = after_leading_comments(sql);
+        if ["CREATE", "ALTER", "DROP"].iter().any(|verb| starts_with_keyword(head, verb))
+            && (head.contains("--") || head.contains("/*"))
+            // Strings first, as in `uncommented_ddl`.
+            && let Ok(standard) = normalize_string_literals(head)
+        {
+            let plain = crate::core::rql::lexer_s1::strip_sql_comments(&standard);
+            let of_an_index =
+                plain.split_whitespace().nth(1).is_some_and(|w| ["INDEX", "UNIQUE"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+            if of_an_index || crate::core::rql::views::table_ddl(&plain).is_some() {
+                return std::borrow::Cow::Owned(plain);
+            }
+        }
+        return std::borrow::Cow::Borrowed(head);
+    }
+    std::borrow::Cow::Borrowed(sql)
+}
+
+/// A schema change with a comment before or in it, as it runs on a member of
+/// a Raft group ([`as_a_member_reads`]); `None` for any other statement, and
+/// on any other server.
+fn members_ddl(stmt: &str) -> Option<String> {
+    let read = as_a_member_reads(stmt);
+    let ddl = ["CREATE", "ALTER", "DROP"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(&read, verb));
+    (ddl && *read != *stmt.trim_start()).then(|| read.into_owned())
+}
+
+/// [`opens_an_implicit_block`], of `sql` as this server reads it.
+pub(crate) fn opens_a_block(sql: &str) -> bool {
+    opens_an_implicit_block(&as_a_member_reads(sql))
+}
+
+/// Whether a block takes `sql`, a schema change, and takes all of it back:
+/// what a block refuses, or applies at once with a warning, goes on
+/// committing by itself. Nor does an `ALTER TABLE` that is accepted and not
+/// acted on need the copy of the table a block makes for it, or a continuous
+/// view a block, in which it is not filled.
+#[cfg(feature = "sharding_raft")]
+fn undone_with_a_block(database: &Database, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_index_rename, parse_alter_table_actions};
+    use crate::core::rql::views::{ViewKind, ViewStatement, parse_view_statement};
+    if !opens_an_implicit_block(sql) {
+        return false;
+    }
+    if database.block_ddl_covers(sql) {
+        return !parse_alter_table_actions(sql)
+            .is_ok_and(|all| !all.is_empty() && all.iter().all(|a| matches!(a.action, AlterAction::NoOp { .. })));
+    }
+    // Written as statements a block takes back.
+    parse_alter_index_rename(sql).is_some()
+        || matches!(parse_view_statement(sql), Some(Ok(ViewStatement::Create { kind: ViewKind::Materialized, .. })))
+}
+
+/// Whether block `root` changed the schema on a member of a Raft group.
+fn group_schema_change(database: &Database, root: TxId) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    return crate::core::shard::capture::active() && database.block_ddl_len(root) > 0;
+    #[cfg(not(feature = "sharding_raft"))]
+    {
+        let _ = (database, root);
         false
     }
 }
@@ -18011,7 +18106,11 @@ async fn commit_block_inner(
     // Unless this session set `synchronous_commit = off`, in which case the
     // promise was never made: the records are in the log and the log writer
     // syncs them within `wal_writer_delay_ms`.
-    if state.committing_sync {
+    //
+    // Not for the schema changes of a Raft group's member: they are on disk
+    // already, and what undoes them after a crash goes below. Without the
+    // outcome, the replay of their entry would run them again.
+    if state.committing_sync || group_schema_change(database, t.id) {
         if let Err(e) = database.sync_own_location() {
             log::error!("Could not make the block's rows durable: {}", e);
             database.block_ddl_abort(t.id).await;
@@ -24228,6 +24327,15 @@ mod time_setting_tests {
 #[cfg(test)]
 mod sqlstate_tests {
     use super::{sqlstate_for, sqlstate_in};
+
+    /// A write of the rights refused by the group's certification, as its
+    /// statement of its own words it: a client retries on the code.
+    #[test]
+    fn a_failed_certification_is_40001_inside_a_failed_commit() {
+        let message = "could not commit: the rows written could not be made durable (40001: could not serialize access: a \
+                       concurrent transaction committed on another node (replication entry 5) wrote the same rows; retry)";
+        assert_eq!(sqlstate_for(message), "40001");
+    }
 
     /// A code leading the message is the code, letters and all, also
     /// through `sqlstate_in`, which lowercases the message first: a code

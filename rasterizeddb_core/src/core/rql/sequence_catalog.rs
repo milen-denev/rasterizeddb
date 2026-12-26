@@ -21,7 +21,7 @@ use crate::core::rql::sequence::{self, ExplicitSequence};
 /// The system table sequences are kept in.
 pub const SEQUENCE_TABLE: &str = "__rdb_sequences";
 
-const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
+const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
      increment BIGINT NOT NULL, minvalue BIGINT NOT NULL, maxvalue BIGINT NOT NULL, start_value BIGINT NOT NULL, \
      cache_size BIGINT NOT NULL, cycle BOOLEAN NOT NULL, last_value BIGINT NOT NULL, is_called BOOLEAN NOT NULL, \
      owned_by TEXT NOT NULL)";

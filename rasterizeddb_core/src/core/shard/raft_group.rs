@@ -230,7 +230,14 @@ impl Group {
                         Err(e) => Event::ApplyFailed(e),
                     };
                     let failed = matches!(event, Event::ApplyFailed(_));
-                    if events.send(event).await.is_err() || failed {
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
+                    if failed {
+                        // Nothing after it is applied. Taken all the same: the
+                        // group may hand over more before it reads the reason,
+                        // and halted with "the apply task stopped" instead.
+                        while apply_rx.recv().await.is_some() {}
                         return;
                     }
                 }

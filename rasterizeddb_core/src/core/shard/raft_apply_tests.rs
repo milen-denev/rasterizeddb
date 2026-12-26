@@ -1438,3 +1438,193 @@ async fn dropped_database_child() {
     assert!(known.earlier >= first && known.earlier < second && known.dropped >= second, "{known:?}");
     assert_eq!(group.halted(), None);
 }
+
+/// A server that ends inside a schema change of its own, before the outcome:
+/// the next start takes it back, and the entry, which the group has, makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_cut_short_is_taken_back_and_its_entry_applied() {
+    use crate::core::mvcc::owner::{OwnerKind, under};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for sql in ["CREATE TABLE fresh (id INT PRIMARY KEY)", "ALTER TABLE t ADD COLUMN fresh INT", "CREATE INDEX fresh ON t (n)"] {
+        let made = |db: &Arc<Database>| {
+            db.has_table("fresh")
+                || db.index_owner("fresh").is_some()
+                || db.relation("t").unwrap().schema().fields.iter().any(|f| !f.is_deleted && f.name == "fresh")
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, n) VALUES (1, 1)", None).await.unwrap();
+        let tx = db.transactions.begin();
+        under(&db.transactions, tx, OwnerKind::Block, async {
+            assert!(db.block_ddl_prepare(tx, sql).await.unwrap(), "{sql}");
+            exec(&db, sql, Some(tx)).await.unwrap();
+        })
+        .await;
+        assert!(made(&db), "{sql}");
+        db.sync_durable().unwrap();
+        let location = db.location.clone().unwrap();
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        assert!(!made(&db), "{sql}: kept");
+        ShardMachine::new(catalog.clone(), 7, 0).unwrap().apply(1, &entry_of(7, tx, Op::Ddl { sql: sql.to_string() })).unwrap();
+        assert!(made(&db), "{sql}: not applied");
+        assert_eq!(value(&db, 1).await, Some(1), "{sql}");
+    }
+}
+
+#[test]
+fn a_lone_schema_change_ends_with_its_transaction() {
+    in_a_child("lone_schema_change_child");
+}
+
+/// The child half of the test above, on a group's leader: which statements get
+/// a block of their own, that all of them are taken and reach another member,
+/// whatever hidden tables that one has made itself, and that one the group
+/// does not take leaves nothing.
+///
+/// Mutations: `certified_ddl` asks for the certified mode alone; a
+/// catalogue's text is without `IF NOT EXISTS`; or `execute_recorded` leaves
+/// out `members_ddl`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lone_schema_change_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    use crate::pgwire::{certified_ddl, opens_a_block};
+    use crate::pgwire::feature_round_tests::q;
+    use crate::pgwire::owner_tests::session;
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    // The first of each kind, which makes the table its kind is kept in.
+    let firsts = |n: u32| {
+        [
+            format!("CREATE VIEW v{n} AS SELECT 1 AS x"),
+            format!("CREATE SEQUENCE s{n}"),
+            format!("CREATE DOMAIN d{n} AS INT"),
+            format!("CREATE TYPE y{n} AS ENUM ('a')"),
+            format!("CREATE TABLE p{n} (id INT, n INT) PARTITION BY RANGE (id)"),
+            format!("CREATE TABLE b{n} (id INT PRIMARY KEY)"),
+            format!("CREATE FUNCTION f{n}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"),
+            format!("CREATE TRIGGER g{n} BEFORE INSERT ON b{n} FOR EACH ROW EXECUTE FUNCTION f{n}()"),
+        ]
+    };
+    // The other member has made its own before.
+    let other = tempfile::tempdir().unwrap();
+    let other_catalog = DatabaseCatalog::open(Some(&other.path().to_string_lossy()), DATABASE).await.unwrap();
+    let other_guard = other_catalog.connect(DATABASE).unwrap();
+    let other_db = other_guard.database().clone();
+    let mut s = session(&other_db);
+    for sql in firsts(2) {
+        q(&other_db, &mut s, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    assert!(!certified_ddl(&db, "CREATE TABLE t (id INT)"), "no group runs");
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let seen = Seen::default();
+    let machine = Box::new(Keeps { machine: ShardMachine::new(catalog.clone(), 1, 0).unwrap(), seen: seen.clone() });
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut s = session(&db);
+    let lone = [
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "/* a note */ ALTER TABLE t ADD COLUMN more INT DEFAULT 4",
+        "CREATE INDEX CONCURRENTLY i ON t (n)",
+        "ALTER INDEX i RENAME TO j",
+        "CREATE UNIQUE INDEX u ON t (more)",
+        "/* copy of u */ DROP INDEX u",
+        "CREATE MATERIALIZED VIEW m AS SELECT id FROM t",
+        "-- Create database tables\nCREATE TABLE gone (id INT PRIMARY KEY)",
+        "DROP TABLE gone",
+        "VACUUM t",
+    ];
+    for sql in lone.map(str::to_string).into_iter().chain(firsts(1)) {
+        q(&db, &mut s, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, block) in [
+        ("CREATE TABLE a (id INT)", true),
+        ("-- a note\nALTER TABLE t DROP COLUMN more", true),
+        ("-- Create database tables\nCREATE TABLE a (id INT)", true),
+        ("/* import */ CREATE /* a note */ INDEX a ON t (n)", true),
+        ("-- start\nDROP INDEX j", true),
+        ("ALTER TABLE t RENAME TO a", true),
+        ("CREATE INDEX CONCURRENTLY a ON t (n)", true),
+        ("ALTER INDEX j RENAME TO a", true),
+        ("DROP INDEX j", true),
+        ("DROP TABLE t", true),
+        ("CREATE MATERIALIZED VIEW a AS SELECT 1 AS x", true),
+        ("CREATE VIEW a AS SELECT 1 AS x", false),
+        ("CREATE DATABASE a", false),
+        ("ALTER TABLE t OWNER TO a", false),
+        ("ALTER TABLE t SET TABLESPACE a", false),
+        ("ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", false),
+        ("-- a note\nALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", false),
+        ("TRUNCATE t", false),
+        ("VACUUM t", false),
+        ("INSERT INTO t (id, n) VALUES (2, 2)", false),
+    ] {
+        assert_eq!(certified_ddl(&db, sql), block, "{sql}");
+        assert!(!block || opens_a_block(sql), "{sql}");
+    }
+    assert!(!opens_a_block("-- a note\nALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2"));
+    // A block takes back what stands behind a comment too.
+    for sql in [
+        "BEGIN",
+        "-- a note\nCREATE TABLE noted (id INT PRIMARY KEY)",
+        "/* a note */ CREATE INDEX noted ON t (n)",
+        "-- a note\nDROP INDEX j",
+        "ROLLBACK",
+    ] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert!(!db.has_table("noted") && db.index_owner("noted").is_none());
+    assert_eq!(db.index_owner("j").as_deref(), Some("t"));
+
+    let mut member = ShardMachine::new(other_catalog.clone(), 2, 0).unwrap();
+    for (index, command) in seen.lock().unwrap().iter() {
+        member.apply(*index, command).unwrap();
+    }
+    let layout = |db: &Arc<Database>, table: &str| -> Vec<(String, u64, u8)> {
+        let relation = db.relation(table).unwrap_or_else(|| panic!("{table} is missing"));
+        relation.schema().fields.iter().map(|f| (f.name.clone(), f.write_order, f.db_type.to_byte())).collect()
+    };
+    for table in ["__rdb_views", "__rdb_sequences", "__rdb_domains", "__rdb_types", "__rdb_partitions", "__rdb_functions", "__rdb_triggers", "t"] {
+        assert_eq!(layout(&db, table), layout(&other_db, table), "{table}");
+    }
+    for db in [&db, &other_db] {
+        assert_eq!(value(db, 1).await, Some(1));
+        assert_eq!(db.index_owner("j").as_deref(), Some("t"));
+        assert!(!db.has_table("gone"));
+    }
+
+    // Refused by a halted group's member before it runs: nothing of it is here.
+    group.halt("stopped by the test".to_string());
+    for sql in ["CREATE TABLE late (id INT PRIMARY KEY)", "ALTER TABLE t ADD COLUMN late INT", "CREATE INDEX late ON t (n)"] {
+        let refused = q(&db, &mut s, sql).await.unwrap_err();
+        assert!(refused.contains("halted"), "{sql}: {refused}");
+    }
+    assert!(!db.has_table("late") && db.index_owner("late").is_none());
+    assert!(!layout(&db, "t").iter().any(|(name, ..)| name == "late"));
+}

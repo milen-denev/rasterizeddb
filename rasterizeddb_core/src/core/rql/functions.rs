@@ -56,7 +56,7 @@ use crate::core::rql::views::{ViewDef, ViewKind};
 /// The system table routines are kept in.
 pub const FUNCTION_TABLE: &str = "__rdb_functions";
 
-const FUNCTION_TABLE_DDL: &str = "CREATE TABLE __rdb_functions (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+const FUNCTION_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_functions (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
      kind TEXT NOT NULL, arg_names TEXT NOT NULL, arg_types TEXT NOT NULL, return_type TEXT NOT NULL, \
      returns_set BOOLEAN NOT NULL, language TEXT NOT NULL, body TEXT NOT NULL)";
 
