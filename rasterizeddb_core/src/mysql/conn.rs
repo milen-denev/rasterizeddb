@@ -5835,6 +5835,8 @@ fn rename_held(tokens: Vec<Token>, held: &HashMap<String, String>, database: &st
                 });
                 continue;
             }
+            // `ON DUPLICATE KEY UPDATE v = 1`: columns follow, not a table.
+            (_, Some("UPDATE")) if k > 0 && kw(&tokens, k - 1, "KEY") => in_tables = false,
             (
                 _,
                 Some(
@@ -6440,6 +6442,7 @@ mod temporary_name_tests {
         for sql in [
             "INSERT INTO o (acct) VALUES (1)",
             "INSERT INTO o SET acct = 1",
+            "INSERT INTO o (acct) VALUES (1) ON DUPLICATE KEY UPDATE acct = 2",
             "INSERT INTO other.acct (id) VALUES (1)",
             "SELECT acct(1), REPLACE(acct, 'a', 'b') FROM o WHERE acct = 1",
             "SELECT o.acct FROM o",
