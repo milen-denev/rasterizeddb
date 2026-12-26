@@ -5789,6 +5789,76 @@ struct TempBound {
     noop: bool,
 }
 
+/// Each of `held`'s names, where a table's name stands in the statement, as
+/// the table it is held in. `database.name` is the same table, as in MySQL:
+/// left as it was, a write went to the stored table of that name.
+fn rename_held(tokens: Vec<Token>, held: &HashMap<String, String>, database: &str) -> Vec<Token> {
+    use crate::sqlcompat::kw;
+    // Their target stands without a word before it: `INSERT t`, `REPLACE t`,
+    // `TRUNCATE t`, `DELETE t FROM t JOIN u`. As the first word alone:
+    // `REPLACE(a, b, c)` and `INSERT(…)` are functions too.
+    let mut in_tables = ["INSERT", "REPLACE", "TRUNCATE", "DELETE"].iter().any(|w| kw(&tokens, 0, w));
+    let mut out = Vec::with_capacity(tokens.len());
+    for k in 0..tokens.len() {
+        let t = &tokens[k];
+        let word = match &t.tok {
+            Tok::Word(w) => Some(w.to_ascii_uppercase()),
+            _ => None,
+        };
+        let table = t.ident().and_then(|n| held.get(&n.to_lowercase()));
+        let prev_dot = k > 0 && tokens[k - 1].is_op(".");
+        let next_dot = tokens.get(k + 1).is_some_and(|n| n.is_op("."));
+        let next_call = tokens.get(k + 1).is_some_and(|n| n.is_op("("));
+        // Named by this database: `db.t`, not the `t` of `x.db.t`.
+        let qualified = prev_dot
+            && k >= 2
+            && tokens[k - 2].ident().is_some_and(|d| d.eq_ignore_ascii_case(database))
+            && !(k >= 3 && tokens[k - 3].is_op("."));
+        let start = if qualified { k - 2 } else { k };
+        let before = |words: &[&str]| start > 0 && words.iter().any(|w| kw(&tokens, start - 1, w));
+        // `INSERT INTO t (a, b)`: the parenthesis opens the columns, and is
+        // no call's.
+        let columns = next_call
+            && before(&["INTO", "INSERT", "REPLACE", "IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY"]);
+        // `CREATE TABLE t LIKE u`: a stored table, made beside the temporary
+        // one.
+        let made = kw(&tokens, 0, "CREATE") && before(&["TABLE", "EXISTS"]);
+        match (table, word.as_deref()) {
+            (Some(table), _)
+                if (!prev_dot || qualified) && (!next_call || columns) && !made && (in_tables || next_dot) =>
+            {
+                out.push(Token {
+                    tok: Tok::Quoted(table.clone()),
+                    space: t.space,
+                    span: t.span,
+                    national: false,
+                });
+                continue;
+            }
+            (
+                _,
+                Some(
+                    "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TABLES" | "DESCRIBE"
+                    | "DESC" | "EXPLAIN",
+                ),
+            ) => in_tables = true,
+            (
+                _,
+                Some(
+                    "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "LIMIT" | "USING" | "VALUES"
+                    | "VALUE" | "SELECT" | "HAVING" | "UNION" | "LIKE" | "WITH",
+                ),
+            ) => in_tables = false,
+            _ => {}
+        }
+        if t.is_op("(") {
+            in_tables = false;
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
 /// TEMPORARY tables, which the engine does not have: a table per
 /// connection, under a name of its own, dropped when the connection ends
 /// or is reset. A temporary table hides a table of its name, as in MySQL.
@@ -5912,52 +5982,7 @@ impl Session {
         if self.temp_tables.is_empty() {
             return tokens;
         }
-        let mut in_tables = false;
-        let mut out = Vec::with_capacity(tokens.len());
-        for k in 0..tokens.len() {
-            let t = &tokens[k];
-            let word = match &t.tok {
-                Tok::Word(w) => Some(w.to_ascii_uppercase()),
-                _ => None,
-            };
-            let table = t
-                .ident()
-                .and_then(|n| self.temp_tables.get(&n.to_lowercase()));
-            let prev_dot = k > 0 && tokens[k - 1].is_op(".");
-            let next_dot = tokens.get(k + 1).is_some_and(|n| n.is_op("."));
-            let next_call = tokens.get(k + 1).is_some_and(|n| n.is_op("("));
-            match (table, word.as_deref()) {
-                (Some(table), _) if !prev_dot && !next_call && (in_tables || next_dot) => {
-                    out.push(Token {
-                        tok: Tok::Quoted(table.clone()),
-                        space: t.space,
-                        span: t.span,
-                        national: false,
-                    });
-                    continue;
-                }
-                (
-                    _,
-                    Some(
-                        "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TABLES" | "DESCRIBE"
-                        | "DESC" | "EXPLAIN",
-                    ),
-                ) => in_tables = true,
-                (
-                    _,
-                    Some(
-                        "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "LIMIT" | "USING" | "VALUES"
-                        | "VALUE" | "SELECT" | "HAVING" | "UNION" | "LIKE" | "WITH",
-                    ),
-                ) => in_tables = false,
-                _ => {}
-            }
-            if t.is_op("(") {
-                in_tables = false;
-            }
-            out.push(t.clone());
-        }
-        out
+        rename_held(tokens, &self.temp_tables, self.database_name())
     }
 
     async fn drop_temp_tables(&mut self) {
@@ -6367,5 +6392,62 @@ mod columns_scope_tests {
             scope("SELECT column_name FROM information_schema.columns WHERE table_name = 'a' UNION SELECT column_name FROM information_schema.columns"),
             all
         );
+    }
+}
+
+#[cfg(test)]
+mod temporary_name_tests {
+    use super::*;
+
+    fn toks(tokens: Vec<Token>) -> Vec<Tok> {
+        tokens.into_iter().map(|t| t.tok).collect()
+    }
+
+    /// `sql` is read as `expected`, where `acct` is held as `tmp_acct`.
+    fn reads(sql: &str, expected: &str) {
+        let held = HashMap::from([("acct".to_string(), "tmp_acct".to_string())]);
+        let lexed = |sql: &str| lex::lex(sql.as_bytes(), Mode::default()).unwrap();
+        assert_eq!(toks(rename_held(lexed(sql), &held, "shop")), toks(lexed(expected)), "{sql}");
+    }
+
+    #[test]
+    fn a_write_names_the_temporary_table() {
+        for (sql, expected) in [
+            ("INSERT INTO acct (id, v) VALUES (1, 'a')", "INSERT INTO `tmp_acct` (id, v) VALUES (1, 'a')"),
+            ("INSERT INTO `acct`(`v`) SELECT v FROM o", "INSERT INTO `tmp_acct`(`v`) SELECT v FROM o"),
+            ("INSERT acct (v) VALUES (1)", "INSERT `tmp_acct` (v) VALUES (1)"),
+            ("INSERT IGNORE Acct VALUES (1)", "INSERT IGNORE `tmp_acct` VALUES (1)"),
+            ("INSERT INTO acct SET v = 1", "INSERT INTO `tmp_acct` SET v = 1"),
+            ("REPLACE INTO acct (id) VALUES (1)", "REPLACE INTO `tmp_acct` (id) VALUES (1)"),
+            ("REPLACE LOW_PRIORITY acct(id) VALUES (1)", "REPLACE LOW_PRIORITY `tmp_acct`(id) VALUES (1)"),
+            (
+                "INSERT INTO acct (id) VALUES (1) ON DUPLICATE KEY UPDATE v = acct.v + 1",
+                "INSERT INTO `tmp_acct` (id) VALUES (1) ON DUPLICATE KEY UPDATE v = `tmp_acct`.v + 1",
+            ),
+            ("INSERT INTO shop.acct (id) VALUES (1)", "INSERT INTO shop.`tmp_acct` (id) VALUES (1)"),
+            ("UPDATE `shop`.`acct` SET v = 1", "UPDATE `shop`.`tmp_acct` SET v = 1"),
+            ("DELETE FROM shop.acct", "DELETE FROM shop.`tmp_acct`"),
+            ("DELETE acct FROM acct JOIN o ON o.id = acct.id", "DELETE `tmp_acct` FROM `tmp_acct` JOIN o ON o.id = `tmp_acct`.id"),
+            ("TRUNCATE acct", "TRUNCATE `tmp_acct`"),
+            ("DROP TABLE shop.acct", "DROP TABLE shop.`tmp_acct`"),
+        ] {
+            reads(sql, expected);
+        }
+    }
+
+    #[test]
+    fn what_is_no_temporary_table_keeps_its_name() {
+        for sql in [
+            "INSERT INTO o (acct) VALUES (1)",
+            "INSERT INTO o SET acct = 1",
+            "INSERT INTO other.acct (id) VALUES (1)",
+            "SELECT acct(1), REPLACE(acct, 'a', 'b') FROM o WHERE acct = 1",
+            "SELECT o.acct FROM o",
+            "DELETE FROM o WHERE acct = 1",
+            "CREATE TABLE acct (id INT)",
+            "CREATE TABLE IF NOT EXISTS shop.acct LIKE o",
+        ] {
+            reads(sql, sql);
+        }
     }
 }
