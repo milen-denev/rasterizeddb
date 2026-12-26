@@ -70,7 +70,7 @@ On a server with a tenancy policy:
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
 - **A row lock no longer waits for a transaction that a crash cut off.**
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.
-- **A sequence that an open transaction block drops, alters or renames repeats no value.** Other sessions were given its values from 1 again while the block had dropped it, and after a `ROLLBACK` too.
+- **A sequence that an open transaction block drops or renames goes on for the others.** Other sessions were given its values from 1 again while the block had dropped it, and after a `ROLLBACK` too.
 - **A sequence that was made in a transaction block does not start over after a restart.** Its first values could be given a second time.
 - **On ARM servers a reader no longer sees a row while it is being written in place.**
 - **The repair of a damaged row from a peer** cannot write over a row that a compaction moved there meanwhile.
@@ -87,6 +87,9 @@ On a server with a tenancy policy:
 - **A branch made in a certified group belongs to its member.** It can be read there, and takes no writes.
 - **In a certified group a `COMMIT` with a schema change keeps its rows on its own member** while another member writes to other tables. Tables made with `PARTITION BY` could be left there without partitions.
 - **A certified member keeps its reservation of a sequence** when another member's write of the same sequence comes first. Values could repeat after a crash.
+- **`DROP TABLE` reaches every member of a group**, also in a certified group and inside `BEGIN … COMMIT`. The others kept the table, and a later `CREATE TABLE` of the same name halted them.
+- **Two members of a certified group that change schemas at the same moment do not wait for each other for ever.** One of them can get 40001: run it again.
+- **A server that is the only member of its group starts again after `DROP DATABASE`.** It halted at the entries of the dropped database in its log.
 
 **Queries and writes with a wrong result**
 
