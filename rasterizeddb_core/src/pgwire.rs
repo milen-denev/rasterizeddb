@@ -9463,6 +9463,11 @@ where
         Ok(statement) => statement,
         Err(e) => return fail_statement(state, stream, "42601", &e).await,
     };
+    if !statement.options.dry_run
+        && let Err(e) = state.catalog.admits_new(&statement.target, "IMPORT DATABASE")
+    {
+        return fail_statement(state, stream, "0A000", &e).await;
+    }
 
     let report = crate::core::migrate::run::import(
         &state.catalog,
@@ -9735,6 +9740,9 @@ where
             {
                 owned_by = None;
             }
+            if let Err(e) = state.catalog.admits_new(&name, "CREATE DATABASE") {
+                return fail_statement(state, stream, "0A000", &e).await;
+            }
             match state.catalog.create_with_options(&name, roles, encryption.as_deref()).await {
                 Ok(database) => {
                     if let Some(role) = &owned_by
@@ -9926,6 +9934,9 @@ where
                 return send_command_complete(stream, "DROP DATABASE").await;
             }
             let current = state.database_name.clone();
+            if let Err(e) = state.catalog.admits_drop(&name, &current) {
+                return fail_statement(state, stream, "0A000", &e).await;
+            }
             match state.catalog.drop_database(&name, &current).await {
                 Ok(()) => send_command_complete(stream, "DROP DATABASE").await,
                 Err(e) => fail_statement(state, stream, "55006", &e).await,
@@ -9959,8 +9970,23 @@ where
         } => {
             let tag = if template { "CREATE DATABASE" } else { "CREATE BRANCH" };
             let source = from.unwrap_or_else(|| current.clone());
+            // Its accounts are written at once under a leader; a branch where
+            // every member takes writes is read here and not written.
+            let read_here = !template && certified_mode();
+            if !read_here && let Err(e) = state.catalog.admits_new(&name, tag) {
+                return fail_statement(state, stream, "0A000", &e).await;
+            }
             match state.catalog.create_branch(&name, &source, &options).await {
                 Ok((database, meta)) => {
+                    #[cfg(feature = "sharding_raft")]
+                    if read_here && crate::core::shard::raft_apply::others_hold_data() {
+                        crate::core::shard::raft_apply::keep_to_member(&database);
+                        crate::core::notice::push(
+                            "WARNING",
+                            "01000",
+                            format!("not replicated: branch \"{name}\" is this member's alone, and takes no writes in its Raft group"),
+                        );
+                    }
                     if state.catalog.all().iter().any(|d| d.replication.is_active()) {
                         crate::core::notice::push(
                             "WARNING",
@@ -10012,6 +10038,9 @@ where
                 return send_command_complete(stream, "DROP BRANCH").await;
             }
             let meta = state.catalog.branch_meta(&name);
+            if meta.is_some() && let Err(e) = state.catalog.admits_drop(&name, &current) {
+                return fail_statement(state, stream, "0A000", &e).await;
+            }
             match state.catalog.drop_branch(&name, &current).await {
                 Ok(()) => {
                     if let Some(meta) = meta
@@ -10024,23 +10053,42 @@ where
                 Err(e) => fail_statement(state, stream, not_branch_code(&e), &e).await,
             }
         }
-        DatabaseStatement::ResetBranch { name } => match state.catalog.reset_branch(&name, &current).await {
-            Ok(_) => send_command_complete(stream, "RESET BRANCH").await,
-            Err(e) => fail_statement(state, stream, not_branch_code(&e), &e).await,
-        },
-        DatabaseStatement::PromoteBranch { name } => match state.catalog.promote_branch(&name, &current).await {
-            Ok(parent) => {
-                crate::core::notice::push(
-                    "NOTICE",
-                    "00000",
-                    format!(
-                        "\"{name}\" is now \"{parent}\"; the previous \"{parent}\" is kept as branch \"{name}\""
-                    ),
-                );
-                send_command_complete(stream, "PROMOTE BRANCH").await
+        DatabaseStatement::ResetBranch { name } => {
+            #[cfg(feature = "sharding_raft")]
+            let member_only = state.catalog.get(&name).is_some_and(|db| crate::core::shard::raft_apply::is_member_only(db.id));
+            match state.catalog.reset_branch(&name, &current).await {
+                Ok(_) => {
+                    #[cfg(feature = "sharding_raft")]
+                    if member_only && let Some(database) = state.catalog.get(&name) {
+                        crate::core::shard::raft_apply::keep_to_member(&database);
+                    }
+                    send_command_complete(stream, "RESET BRANCH").await
+                }
+                Err(e) => fail_statement(state, stream, not_branch_code(&e), &e).await,
             }
-            Err(e) => fail_statement(state, stream, not_branch_code(&e), &e).await,
-        },
+        }
+        DatabaseStatement::PromoteBranch { name } => {
+            // The other members keep the parent as it is.
+            #[cfg(feature = "sharding_raft")]
+            if state.catalog.branch_meta(&name).is_some()
+                && let Err(e) = crate::core::shard::raft_apply::admits_database_change("PROMOTE BRANCH")
+            {
+                return fail_statement(state, stream, "0A000", &e).await;
+            }
+            match state.catalog.promote_branch(&name, &current).await {
+                Ok(parent) => {
+                    crate::core::notice::push(
+                        "NOTICE",
+                        "00000",
+                        format!(
+                            "\"{name}\" is now \"{parent}\"; the previous \"{parent}\" is kept as branch \"{name}\""
+                        ),
+                    );
+                    send_command_complete(stream, "PROMOTE BRANCH").await
+                }
+                Err(e) => fail_statement(state, stream, not_branch_code(&e), &e).await,
+            }
+        }
         DatabaseStatement::ListBranches => {
             let fields: Vec<(String, DbType)> = branch_merge::BRANCH_COLUMNS
                 .iter()
@@ -17581,6 +17629,16 @@ pub(crate) fn certified_ddl(sql: &str) -> bool {
         let _ = sql;
         false
     }
+}
+
+/// Whether this server is a member of a certified group, where every member
+/// takes writes.
+#[cfg(feature = "db_branching")]
+fn certified_mode() -> bool {
+    #[cfg(feature = "sharding_raft")]
+    return crate::core::shard::certified::enabled();
+    #[cfg(not(feature = "sharding_raft"))]
+    false
 }
 
 /// Opens the implicit block a batch's statements share (see

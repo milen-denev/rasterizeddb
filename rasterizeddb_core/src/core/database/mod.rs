@@ -2662,7 +2662,16 @@ impl Database {
         let mut family = self.family_of(tx);
         #[allow(unused_variables)]
         let (streamed, own_entry) = match self.before_commit(tx, &mut family) {
-            Ok(ready) => ready,
+            Ok(Some(ready)) => ready,
+            Ok(None) => {
+                // Aborted already; what is left of it here is let go.
+                if family.record.take().is_some() {
+                    self.replication.on_abort_family(&family.ids());
+                }
+                self.abort_transaction(tx);
+                family.logged = true;
+                return Ok(family);
+            }
             Err(e) => {
                 // Dropped with it, the family's record would go to the peers
                 // as a commit's.
@@ -2725,12 +2734,13 @@ impl Database {
 
     /// Everything of a commit that may refuse it, and then what the other
     /// members of a Raft group say: its place in the change streams, and this
-    /// node's entry if the group has accepted one.
+    /// node's entry if the group has accepted one. `None`: the group has it,
+    /// and what it wrote is committed here already, under another transaction.
     fn before_commit(
         &self,
         tx: crate::core::mvcc::TxId,
         family: &mut TransactionFamily,
-    ) -> std::io::Result<(Streamed, Option<OwnEntry>)> {
+    ) -> std::io::Result<Option<(Streamed, Option<OwnEntry>)>> {
         // A ledger table's chain entry, ahead of the commit and of the
         // replication record: on failure nothing has been committed.
         self.ledger_prepare(tx)?;
@@ -2775,7 +2785,13 @@ impl Database {
         // by every node; a pass commits here, a failure is 40001. Nothing
         // after it may fail: every other node applies a passed entry.
         #[cfg(feature = "sharding_raft")]
-        let certified = self.certify_commit(tx)?;
+        let certified = match self.certify_commit(tx)? {
+            crate::core::shard::certified::Passed::Nothing => None,
+            crate::core::shard::certified::Passed::Here(index) => Some(index),
+            // Its place in the streams goes with it: the apply's transaction
+            // has one.
+            crate::core::shard::certified::Passed::Written(_) => return Ok(None),
+        };
         // Left by an error or a panic before the commit, the entry is one this
         // node's data does not have.
         #[cfg(feature = "sharding_raft")]
@@ -2783,10 +2799,10 @@ impl Database {
         #[cfg(not(feature = "sharding_raft"))]
         let own_entry = None;
         if let Some(streamed) = before {
-            return Ok((streamed, own_entry));
+            return Ok(Some((streamed, own_entry)));
         }
         match self.prepare_streams(tx, family, true) {
-            Ok(streamed) => Ok((streamed, own_entry)),
+            Ok(streamed) => Ok(Some((streamed, own_entry))),
             Err(e) => {
                 #[cfg(feature = "sharding_raft")]
                 if let Some(own_entry) = own_entry {
@@ -2916,16 +2932,16 @@ impl Database {
         Ok(true)
     }
 
-    /// Certified replication's half of the commit: `Some(index)` when an
+    /// Certified replication's half of the commit: `Here(index)` when an
     /// entry passed and this commit must settle it.
     #[cfg(feature = "sharding_raft")]
-    fn certify_commit(&self, tx: crate::core::mvcc::TxId) -> std::io::Result<Option<u64>> {
+    fn certify_commit(&self, tx: crate::core::mvcc::TxId) -> std::io::Result<crate::core::shard::certified::Passed> {
         use crate::core::shard::{certified, raft_apply};
         if !certified::enabled() {
-            return Ok(None);
+            return Ok(certified::Passed::Nothing);
         }
         let Some((group, node)) = raft_apply::group() else {
-            return Ok(None);
+            return Ok(certified::Passed::Nothing);
         };
         let members: Vec<(crate::core::mvcc::TxId, bool)> = self
             .transactions
@@ -2937,11 +2953,9 @@ impl Database {
         // commit in progress waited on that commit for ever. A restart tells
         // this node's own entries apart by their transaction's outcome
         // (`ShardMachine::apply_command`).
-        let index = certified::propose_commit(self, group, node, &members, tx)?;
-        if let Some(index) = index {
-            log::debug!("certified: tx {tx} passed as entry {index}; committing");
-        }
-        Ok(index)
+        let passed = certified::propose_commit(self, group, node, &members, tx)?;
+        log::debug!("certified: tx {tx}: {passed:?}; committing");
+        Ok(passed)
     }
 
     /// Where this database's ledger lives, as the ledger hooks key it: its

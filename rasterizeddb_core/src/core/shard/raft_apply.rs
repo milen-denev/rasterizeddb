@@ -49,6 +49,11 @@ static RAFT: std::sync::OnceLock<(super::raft_group::Group, u64, Arc<DatabaseCat
 
 /// Installs the running group; once, at start.
 pub fn install(group: super::raft_group::Group, node: u64, catalog: Arc<DatabaseCatalog>) {
+    for db in catalog.all() {
+        if db.location.as_deref().is_some_and(|dir| std::path::Path::new(dir).join(MEMBER_ONLY_FILE).exists()) {
+            MEMBER_ONLY.insert(db.id);
+        }
+    }
     let _ = RAFT.set((group, node, catalog));
     capture::activate();
 }
@@ -282,9 +287,68 @@ pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
 
 /// Whether another member of the group holds data: a voter that is no witness,
 /// or a learner. As of the last turn of the group's loop.
-#[cfg(feature = "sharding_2pc")]
 pub fn others_hold_data() -> bool {
     RAFT.get().is_some_and(|(group, _, _)| group.status().others_hold_data)
+}
+
+/// Before `what` gives this member a database the others have not, or puts
+/// another one in the place of one they have. The log carries the changes of
+/// databases, not which there are: the first entry of one it has not halts a
+/// member, and again after each restart.
+pub fn admits_database_change(what: &str) -> Result<(), String> {
+    if !others_hold_data() {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} is not supported in a Raft group with other data members: the group does not replicate which databases there are, \
+         and a member halts at a change of one it has not"
+    ))
+}
+
+/// The newest entry of each database this member has met since it started:
+/// the log it has is read again at a start.
+static NEWEST: std::sync::LazyLock<dashmap::DashMap<String, Index>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn note_entry(database: &str, index: Index) {
+    if let Some(mut newest) = NEWEST.get_mut(database) {
+        *newest = index;
+        return;
+    }
+    NEWEST.insert(database.to_string(), index);
+}
+
+/// Before `database` is dropped here. While the log has entries of it, this
+/// member would halt at them when it starts again.
+pub fn admits_drop(database: &str) -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    let s = group.status();
+    if !s.others_hold_data || NEWEST.get(database).is_none_or(|newest| *newest <= s.snapshot_index) {
+        return Ok(());
+    }
+    Err(format!(
+        "database \"{database}\" cannot be dropped in a Raft group with other data members while the group's log has changes of it: \
+         this member would halt at them when it is started again"
+    ))
+}
+
+/// Beside a database made in a certified group as this member's alone, a
+/// branch: it is read here, and not written.
+const MEMBER_ONLY_FILE: &str = "rdb_member_only";
+static MEMBER_ONLY: std::sync::LazyLock<DashSet<u64>> = std::sync::LazyLock::new(DashSet::new);
+
+/// `db`, just made here, is of this member alone while others hold data.
+pub fn keep_to_member(db: &Database) {
+    MEMBER_ONLY.insert(db.id);
+    if let Some(location) = db.location.as_deref()
+        && let Err(e) = std::fs::File::create(std::path::Path::new(location).join(MEMBER_ONLY_FILE)).and_then(|file| file.sync_all())
+    {
+        log::warn!("\"{}\" is this member's alone, which could not be written beside it: after a restart it takes writes ({e})", db.name);
+    }
+}
+
+/// Whether [`keep_to_member`] was called for database `db`.
+pub fn is_member_only(db: u64) -> bool {
+    !MEMBER_ONLY.is_empty() && MEMBER_ONLY.contains(&db)
 }
 
 /// `Ok` once this node leads its group and has applied everything earlier
@@ -936,6 +1000,7 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
 
 impl ShardMachine {
     async fn apply_command(&mut self, index: Index, c: Command) -> Result<(), String> {
+        note_entry(&c.database, index);
         // Certified: the verdict first, on every node, for every entry
         // (replayed ones too, so the window is the one every node holds).
         let mut foreign_keys: Option<Vec<super::certify::Key>> = None;

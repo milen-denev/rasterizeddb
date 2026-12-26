@@ -515,7 +515,7 @@ async fn a_decided_commit_does_not_wait_for_its_answer() {
     let tx = db.transactions.begin();
     capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
     let started = std::time::Instant::now();
-    let index = certified::propose_commit(&db, &group, 1, &[(tx, true)], tx).unwrap().unwrap();
+    let certified::Passed::Here(index) = certified::propose_commit(&db, &group, 1, &[(tx, true)], tx).unwrap() else { panic!() };
     let took = started.elapsed();
     certified::own_settled(index);
     db.transactions.abort(tx);
@@ -825,6 +825,7 @@ async fn own_commit_child() {
         let kept = format!("rdb_prepared_kept.{old}");
         std::fs::remove_file(std::path::Path::new(db.location.as_deref().unwrap()).join(kept)).unwrap();
         assert!(!others_hold_data());
+        admits_database_change("CREATE DATABASE").unwrap();
         db.finish_prepared("old", None, true, || {}).unwrap();
         assert_eq!(db.transactions.outcome(old), TxOutcome::Committed);
     }
@@ -863,4 +864,248 @@ async fn own_commit_child() {
     })
     .await
     .expect("its status says so");
+}
+
+#[test]
+fn a_commit_among_other_members_entries_is_whole_everywhere() {
+    in_a_child("certified_order_child");
+}
+
+/// The child half of the test above: what an entry of another member does to
+/// a transaction here whose own entry comes right after it, which no timing
+/// decides. The last case halts the replica.
+///
+/// Mutations: `waiting` in `doom_conflicting` also takes those `outrun`; or
+/// `claim` does not ask `is_doomed`; or `sequence_catalog::flush` leaves it at
+/// the write that failed, or `sequence_catalog::run` drops the mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certified_order_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    use super::super::{certified, certify};
+    use crate::core::mvcc::owner::OwnerRelease;
+    use crate::core::rql::{sequence, sequence_catalog};
+    type First = std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Puts the entry `first` holds into the log before the next one.
+    struct After {
+        machine: ShardMachine,
+        first: First,
+        put: u64,
+    }
+    impl StateMachine for After {
+        fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+            let first = self.first.lock().unwrap().take();
+            if let Some(first) = first {
+                self.machine.apply(index + self.put, &first)?;
+                self.put += 1;
+            }
+            self.machine.apply(index + self.put, command)
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            self.machine.point()
+        }
+        fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+        fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "CREATE TABLE side (id INT PRIMARY KEY)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+    let options = sequence_catalog::SequenceOptions::default();
+    let def = sequence_catalog::definition_of("s", &options).unwrap();
+    sequence_catalog::store(&db, &def, None, None).await.unwrap();
+    sequence_catalog::register(&db, &def);
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let first = First::default();
+    let machine = Box::new(After { machine: ShardMachine::new(catalog.clone(), 1, 0).unwrap(), first: first.clone(), put: 0 });
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // A sequence's reservation goes to the others, in both modes.
+    let reserved = async || {
+        for _ in 0..2 * sequence::RESERVE_AHEAD {
+            sequence::next_checked(db.id, "s").unwrap();
+        }
+        assert!(!sequence::explicit_needing_reserve(db.id).is_empty(), "nothing is shown");
+        let before = group.status().last_index;
+        sequence_catalog::flush(&db).await;
+        assert!(sequence::explicit_needing_reserve(db.id).is_empty(), "it was not written");
+        group.status().last_index - before
+    };
+    assert_eq!(reserved().await, 1);
+    certified::activate(1, 0);
+    assert_eq!(reserved().await, 1);
+
+    let foreign = |op: Op| {
+        let ops = vec![op];
+        let keys = certify::write_set(DATABASE, &ops, |t| certified::table_keys(&db, t)).unwrap();
+        let cert = Some(certify::Cert { snapshot: certified::applied(), keys });
+        capture::encode(&Command { origin_node: 2, origin_tx: 900, database: DATABASE.to_string(), ops, cert })
+    };
+    let insert = |id: i32| foreign(Op::Insert { table: "t".to_string(), row: row(&db, id, 20) });
+    let update = |id: i32| foreign(Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, 20) });
+    let side = async || {
+        let out = exec(&db, "SELECT id FROM side ORDER BY id", None).await.unwrap();
+        let rows = crate::core::row::row::vec_into_rows(&out[1..]).unwrap();
+        rows.iter().map(|r| i32::from_le_bytes(r.columns[0].data.into_slice().try_into().unwrap())).collect::<Vec<_>>()
+    };
+    let block = async |statements: &[&str]| {
+        let tx = db.transactions.begin();
+        for sql in statements {
+            exec(&db, sql, Some(tx)).await.unwrap();
+        }
+        (tx, OwnerRelease::for_root(&db.row_locks, tx))
+    };
+    // (The first one makes the table of what is applied.)
+    group.propose_any(insert(10)).await.unwrap();
+
+    // Another member's write of the same sequence fails it: it is written here
+    // all the same, and not sent again.
+    let taken = {
+        let table = sequence_catalog::SEQUENCE_TABLE.to_string();
+        let relation = db.relation(&table).unwrap();
+        let name = relation.schema().fields.iter().find(|f| f.name == "name").unwrap();
+        let old: Image = vec![(name.write_order as u32, name.db_type.to_byte(), b"s".to_vec())];
+        let keys = certify::write_set(DATABASE, &[Op::Delete { table, old }], |t| certified::table_keys(&db, t)).unwrap();
+        let ops = vec![Op::Insert { table: "t".to_string(), row: row(&db, 14, 20) }];
+        let cert = Some(certify::Cert { snapshot: certified::applied(), keys });
+        capture::encode(&Command { origin_node: 2, origin_tx: 901, database: DATABASE.to_string(), ops, cert })
+    };
+    let failed = certified::FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    *first.lock().unwrap() = Some(taken);
+    assert_eq!((reserved().await, value(&db, 14).await), (1, Some(20)));
+    assert_eq!(certified::FAILED.load(std::sync::atomic::Ordering::Relaxed), failed + 1, "nothing failed it");
+    let kept = sequence_catalog::load(&db, None, None).await.unwrap()[0].last_value;
+    assert_eq!(kept, sequence::explicit(db.id, "s").unwrap().reserved.load(std::sync::atomic::Ordering::SeqCst));
+
+    // A schema change after another member's row: its entry passes, and its
+    // rows are here.
+    let (tx, owner) = block(&["CREATE TABLE made (id INT PRIMARY KEY)", "INSERT INTO side (id) VALUES (1)"]).await;
+    *first.lock().unwrap() = Some(insert(11));
+    db.commit_written_transaction(tx).unwrap();
+    owner.release();
+    assert!(first.lock().unwrap().is_none(), "nothing came before it");
+    assert_eq!(db.transactions.outcome(tx), TxOutcome::Committed);
+    assert_eq!((side().await, value(&db, 11).await), (vec![1], Some(20)));
+
+    // Another member's row in a table of an open one with a schema change: it
+    // ends, and nothing of it is proposed.
+    let (tx, owner) = block(&["CREATE TABLE ended (id INT PRIMARY KEY)", "INSERT INTO t (id, n) VALUES (12, 0)"]).await;
+    group.propose_any(insert(13)).await.unwrap();
+    let before = group.status().last_index;
+    let refused = db.commit_written_transaction(tx).unwrap_err().to_string();
+    owner.release();
+    assert!(refused.starts_with("40001"), "{refused}");
+    assert_eq!((group.status().last_index, value(&db, 12).await), (before, None));
+
+    // A row this one only locked, written by the entry before its own: it is
+    // aborted, its entry passes, and its rows are written from that.
+    let (tx, owner) = block(&["SELECT id FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO side (id) VALUES (2)"]).await;
+    *first.lock().unwrap() = Some(update(1));
+    db.commit_written_transaction(tx).unwrap();
+    owner.release();
+    assert_eq!(db.transactions.outcome(tx), TxOutcome::Aborted, "nothing met it, so nothing is shown");
+    assert_eq!((side().await, value(&db, 1).await), (vec![1, 2], Some(20)));
+    assert!(settled_through(Index::MAX - 1), "an entry waits for it");
+    assert_eq!(group.halted(), None);
+
+    // A database that is this member's alone proposes nothing.
+    MEMBER_ONLY.insert(db.id);
+    let (tx, owner) = block(&["INSERT INTO side (id) VALUES (3)"]).await;
+    let before = group.status().last_index;
+    let refused = db.commit_written_transaction(tx).unwrap_err().to_string();
+    db.abort_transaction(tx);
+    owner.release();
+    MEMBER_ONLY.remove(&db.id);
+    assert!(refused.starts_with("0A000"), "{refused}");
+    assert_eq!((group.status().last_index, side().await), (before, vec![1, 2]));
+
+    // The same with a schema change, which is the block's until it is undone:
+    // not answered as committed, and not left out.
+    let (tx, owner) = block(&[
+        "CREATE TABLE late (id INT PRIMARY KEY)",
+        "SELECT id FROM t WHERE id = 2 FOR UPDATE",
+        "INSERT INTO side (id) VALUES (4)",
+    ])
+    .await;
+    *first.lock().unwrap() = Some(update(2));
+    let refused = db.commit_written_transaction(tx).unwrap_err().to_string();
+    owner.release();
+    assert!(refused.starts_with("08007"), "{refused}");
+    assert!(group.halted().is_some_and(|why| why.contains("restart this node")), "{:?}", group.halted());
+}
+
+#[test]
+fn the_databases_of_a_group_stay_the_same() {
+    in_a_child("databases_child");
+}
+
+/// The child half of the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn databases_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let other = catalog.create("other").await.unwrap();
+    // Without a group, as ever.
+    catalog.admits_new("more", "CREATE DATABASE").unwrap();
+    catalog.admits_drop("other", DATABASE).unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(ShardMachine::new(catalog.clone(), 1, 0).unwrap());
+    let two = rasterizeddb_raft::Config::new([1, 2]);
+    let group = Group::start(1, store, restored, two, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !others_hold_data() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the other member is known");
+
+    assert!(catalog.admits_new("more", "CREATE DATABASE").unwrap_err().starts_with("CREATE DATABASE is not supported"));
+    // Told as ever: a name that is taken, and one that is none.
+    catalog.admits_new("other", "CREATE DATABASE").unwrap();
+    catalog.admits_new("../more", "CREATE DATABASE").unwrap();
+    // The log has nothing of it, and then it has.
+    catalog.admits_drop("other", DATABASE).unwrap();
+    note_entry("other", 1);
+    assert!(catalog.admits_drop("other", DATABASE).unwrap_err().contains("\"other\""));
+    for told_as_ever in [DATABASE, "missing"] {
+        catalog.admits_drop(told_as_ever, "other").unwrap();
+    }
+
+    assert!(!is_member_only(other.id));
+    keep_to_member(&other);
+    assert!(is_member_only(other.id));
+    let beside = std::path::Path::new(other.location.as_deref().unwrap()).join(MEMBER_ONLY_FILE);
+    assert!(beside.is_file(), "a restart forgets it");
 }

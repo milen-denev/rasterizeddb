@@ -1002,6 +1002,32 @@ impl DatabaseCatalog {
         Ok(())
     }
 
+    /// Before `what` makes database `name` here: `Err` in a Raft group whose
+    /// other members would not have it. A name that is taken, or is none, is
+    /// told as ever.
+    pub(crate) fn admits_new(&self, name: &str, what: &str) -> Result<(), String> {
+        #[cfg(feature = "sharding_raft")]
+        if validate_name(name).is_ok() && self.get(name).is_none() {
+            crate::core::shard::raft_apply::admits_database_change(what)?;
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = (name, what);
+        Ok(())
+    }
+
+    /// Before database `name` is dropped by a session of `current`: `Err`
+    /// where a Raft group's log still has entries of it. One that cannot be
+    /// dropped at all is told as ever.
+    pub(crate) fn admits_drop(&self, name: &str, current: &str) -> Result<(), String> {
+        #[cfg(feature = "sharding_raft")]
+        if name != self.default_name && name != current && self.get(name).is_some() {
+            crate::core::shard::raft_apply::admits_drop(name)?;
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = (name, current);
+        Ok(())
+    }
+
     /// [`DatabaseCatalog::drop_database`] without recording it for the
     /// peers: what applying a peer's `DROP DATABASE` record does.
     pub(crate) async fn drop_unrecorded(&self, name: &str, current: &str) -> Result<(), String> {
