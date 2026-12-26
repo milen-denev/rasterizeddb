@@ -68,9 +68,12 @@ On a server with a tenancy policy:
 - **What was committed or rolled back stays so after a crash and after old transactions are forgotten.** A checkpoint, a commit with savepoints, a table that could not be opened, or a schema change that was undone could each leave a rolled-back change visible or a committed one missing. A table that is not open now holds back the forgetting; `SHOW DATABASE STATS` names it under `forgetting_held_by`. See [docs/introspection.md](docs/introspection.md).
 - **`UPDATE … FROM` and `DELETE … USING` outside a transaction block are kept or lost as one** in a crash. They write in groups of rows, and the first group could count for the whole.
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
+- **A server starts while a prepared transaction has made or renamed a relation.** The start waited for that transaction without end. The relation now has its owner once the transaction is committed.
+- **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. The sequence goes on past every value given meanwhile, whichever way the transaction ends.
 - **A row lock no longer waits for a transaction that a crash cut off.**
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.
 - **A sequence that an open transaction block drops or renames goes on for the others.** Other sessions were given its values from 1 again while the block had dropped it, and after a `ROLLBACK` too.
+- **`ALTER SEQUENCE … RENAME TO` changes the column defaults that read the sequence.** They kept the old name and counted from 1 again.
 - **A sequence that was made in a transaction block does not start over after a restart.** Its first values could be given a second time.
 - **`COMMENT ON FUNCTION f()` no longer runs the function.** A PL/pgSQL function without arguments was run by it, and by `ALTER FUNCTION f() …`, `SECURITY LABEL ON FUNCTION f()`, `CREATE CAST … WITH FUNCTION f()` and `CREATE EVENT TRIGGER … EXECUTE FUNCTION f()`, which answer 42601, and what it wrote stayed. A comment on a trigger function or on one with arguments is accepted now; as before, comments on functions are not stored.
 - **On ARM servers a reader no longer sees a row while it is being written in place.**
@@ -187,6 +190,7 @@ On a server with a tenancy policy:
 | Code | What is refused | What to write |
 |---|---|---|
 | 0A000 | An `EXCLUDE` constraint. It was accepted and not kept | Leave it out, and check in a trigger |
+| 2BP01 | `ALTER SEQUENCE … RENAME TO` of a sequence that a column default reads, where the table is another role's, partitioned, a ledger table or another session's temporary table. The column would have counted from 1 again | Drop that default, rename, and set it again |
 | 0A000 | `PREPARE TRANSACTION` of a transaction that dropped a column, or changed its type so that values are not kept. The rows could be lost. Through a gateway with `two_phase` on, this is also a transaction that changes several shards | Run that step outside a transaction block |
 | 42601 | An empty name for a function, procedure, type, domain or sequence, and a function called `row` or `date` without quotes or a schema | A name; `public.date(x)` |
 | 42601 | `PREPARE` of a `PREPARE`, `EXECUTE`, `DEALLOCATE`, `EXPLAIN`, `COPY` or `DECLARE` | The statement itself |

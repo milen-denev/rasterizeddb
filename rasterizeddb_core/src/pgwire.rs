@@ -78,6 +78,8 @@ mod quiet_login_tests;
 pub(crate) mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(all(test, feature = "sharding_2pc"))]
+mod prepared_restart_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod relation_guard_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]

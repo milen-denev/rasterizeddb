@@ -796,6 +796,22 @@ pub async fn ensure_role_catalogue(
     bootstrap_password: Option<&str>,
     method: AuthMethod,
 ) -> Result<(), String> {
+    let work = Box::pin(make_role_catalogue(database, bootstrap_user, bootstrap_password, method));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// The longest a write of a database's start waits for a lock. It runs before
+/// a client can connect, and what holds the lock may be a prepared
+/// transaction, which only a client ends.
+const START_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`ensure_role_catalogue`], whatever its waits.
+async fn make_role_catalogue(
+    database: &rclite::Arc<crate::core::database::Database>,
+    bootstrap_user: &str,
+    bootstrap_password: Option<&str>,
+    method: AuthMethod,
+) -> Result<(), String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
 
     async fn run(
@@ -1048,6 +1064,12 @@ pub async fn prepare_owners(database: &rclite::Arc<crate::core::database::Databa
         }))
         .await;
     }
+    let work = Box::pin(give_owners(database, bootstrap_user));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// [`prepare_owners`], whatever its waits.
+async fn give_owners(database: &rclite::Arc<crate::core::database::Database>, bootstrap_user: &str) {
     let owner = database_owner(database, bootstrap_user).await;
     if let Err(e) = crate::core::rql::privileges::assign_owners(database, &owner).await {
         log::warn!(
