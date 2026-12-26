@@ -18,7 +18,7 @@ use crate::core::mvcc::transaction::TxId;
 
 pub const DECL_TABLE: &str = "__rdb_index_decl";
 
-const DECL_TABLE_DDL: &str = "CREATE TABLE __rdb_index_decl (\
+const DECL_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_index_decl (\
      name TEXT NOT NULL, \
      tbl TEXT NOT NULL, \
      items TEXT NOT NULL, \

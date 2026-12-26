@@ -18,7 +18,7 @@ use crate::core::mvcc::transaction::TxId;
 
 pub const COMMENT_TABLE: &str = "__rdb_comment";
 
-const COMMENT_TABLE_DDL: &str = "CREATE TABLE __rdb_comment (\
+const COMMENT_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_comment (\
      id TEXT NOT NULL, \
      tbl TEXT NOT NULL, \
      col TEXT, \

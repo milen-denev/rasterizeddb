@@ -41,7 +41,7 @@ use crate::core::rql::lock_set::RelationRef;
 /// catalogue relations a client lists (`catalog_views::is_internal`).
 pub const VIEW_TABLE: &str = "__rdb_views";
 
-const VIEW_TABLE_DDL: &str = "CREATE TABLE __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
+const VIEW_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
      definition TEXT NOT NULL, columns TEXT NOT NULL, deps TEXT NOT NULL)";
 
 /// How deep views may be nested in one another before expansion stops: a

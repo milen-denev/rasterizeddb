@@ -17,7 +17,7 @@ use crate::core::rql::declared_partitions::{rows, run};
 use crate::core::rql::lock_set::{Tok, tokens_spanned};
 
 pub const PUB_TABLE: &str = "__rdb_publications";
-const PUB_TABLE_DDL: &str = "CREATE TABLE __rdb_publications (name TEXT PRIMARY KEY, all_tables BOOL, tables TEXT)";
+const PUB_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_publications (name TEXT PRIMARY KEY, all_tables BOOL, tables TEXT)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {

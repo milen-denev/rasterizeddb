@@ -30,7 +30,7 @@ use super::*;
 /// The settling tables of a database: each one's name, its rule, and the
 /// names of the table its settled rows are in and of the view of both.
 pub(crate) const TABLE: &str = "__rdb_settling";
-const TABLE_DDL: &str = "CREATE TABLE __rdb_settling (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
+const TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_settling (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
 
 const USAGE: &str = "CREATE SETTLING TABLE name (columns) SETTLE WHEN (condition); ALTER SETTLING TABLE name SETTLE WHEN (condition); \
                      SETTLE TABLE name; DROP SETTLING TABLE [IF EXISTS] name";

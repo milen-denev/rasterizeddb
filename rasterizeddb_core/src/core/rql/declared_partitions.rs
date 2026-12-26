@@ -55,7 +55,7 @@ use crate::core::rql::lock_set::{self, Tok};
 /// The per-database system table of parents and partitions.
 pub const PART_TABLE: &str = "__rdb_partitions";
 
-const PART_TABLE_DDL: &str = "CREATE TABLE __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
+const PART_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
      strategy TEXT NOT NULL, key_column TEXT NOT NULL, bound TEXT NOT NULL, recipe TEXT NOT NULL)";
 
 /// How long the names read from the catalogue table are trusted; as

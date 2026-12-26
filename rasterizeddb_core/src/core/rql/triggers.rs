@@ -26,7 +26,7 @@ use crate::core::mvcc::TxId;
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
 
-const TRIGGER_TABLE_DDL: &str = "CREATE TABLE __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+const TRIGGER_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
      tbl TEXT NOT NULL, timing TEXT NOT NULL, events TEXT NOT NULL, update_columns TEXT NOT NULL, \
      row_level BOOLEAN NOT NULL, when_condition TEXT NOT NULL, function TEXT NOT NULL, args TEXT NOT NULL)";
 

@@ -52,7 +52,7 @@ const PIECES_AT_ONCE: i64 = 8;
 
 /// `(table, file id)` of every file an `IMPORT … ONCE` took.
 pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
-const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
+const FILES_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
                                row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
 
 pub(crate) type Own = Arc<Table<DbStorageProvider>>;

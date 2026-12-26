@@ -45,7 +45,7 @@ use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, sk
 /// The system table types are kept in.
 pub const TYPE_TABLE: &str = "__rdb_types";
 
-const TYPE_TABLE_DDL: &str = "CREATE TABLE __rdb_types (name TEXT PRIMARY KEY, labels TEXT NOT NULL)";
+const TYPE_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_types (name TEXT PRIMARY KEY, labels TEXT NOT NULL)";
 
 /// The prefix of the constraint that keeps an enum column to its labels.
 pub const CONSTRAINT_PREFIX: &str = "__enum_";
