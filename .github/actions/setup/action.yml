@@ -7,9 +7,31 @@ inputs:
   cache-key:
     description: Set apart from the other jobs' build caches for the target; empty for the usual one
     default: ""
+  swap-gb:
+    description: Swap space to add on Linux ARM64, in GB; empty for none
+    default: ""
 runs:
   using: composite
   steps:
+    # The ARM64 runner has 16 GB and no swap. Two compilers on the engine's
+    # test executables at once pass that, and the runner is ended with "The
+    # runner has received a shutdown signal" and no error from the compiler
+    # (run 51975905785, twice at the same place).
+    - name: Swap space (Linux ARM64)
+      if: runner.os == 'Linux' && runner.arch == 'ARM64' && inputs.swap-gb != ''
+      shell: bash
+      run: |
+        free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+        if [ "$free_gb" -gt $(( ${{ inputs.swap-gb }} + 40 )) ]; then
+          sudo fallocate -l "${{ inputs.swap-gb }}G" /ci-build.swap
+          sudo chmod 600 /ci-build.swap
+          sudo mkswap /ci-build.swap >/dev/null
+          sudo swapon /ci-build.swap
+        else
+          echo "::warning::only ${free_gb} GB of disk free: no swap space added"
+        fi
+        free -g
+
     # The engine's tests create, sync and delete thousands of small files.
     # On the Windows runners Defender scans each one: file-heavy tests ran
     # 8-23x slower than on Linux while CPU- and network-bound tests ran at
