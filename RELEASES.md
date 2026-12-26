@@ -96,6 +96,7 @@ On a server with a tenancy policy:
 
 - **`ORDER BY` a position in a grouped join** sorts by the item at that position. Where two items had one name, it could sort by the other.
 - **`UPDATE … FROM (SELECT …)`** writes its rows when a subquery in its `WHERE` compares by something other than `=`. It wrote none and gave no error. An array, a `numeric`, a date, a time or an address of the source keeps its type in the assigned expression.
+- **A correlated `EXISTS` is false where the outer column is NULL.** It was NULL, so `NOT (EXISTS (…))` left such rows out in `SELECT`, `UPDATE` and `DELETE`, and a select list showed NULL. `NOT EXISTS (…)` was right. A correlated `x IN (SELECT …)` followed by `IS [NOT] UNKNOWN` keeps its NULL.
 - **`MERGE … WHEN MATCHED AND t.k = s.vc`** compares a `CHAR(n)` without its padding, so the right clause runs.
 - **`$1::float8 / 2` divides as a float**, also when the value is a whole number: 7 gave 3.
 - **`'20240131'` written for a `timestamp` column is that day.** It was read as microseconds after 1970. The number `20240131` without quotes still is.

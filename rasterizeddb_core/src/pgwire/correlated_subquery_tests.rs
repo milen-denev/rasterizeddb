@@ -1640,3 +1640,113 @@ fn which_items_are_null_over_no_rows() {
         assert!(!nulls(body), "{body}");
     }
 }
+
+/// `ne_a`: the compared column is NULL in row 2.
+async fn fill_nullable(db: &Arc<Database>, s: &mut Session) {
+    ok(db, s, "CREATE TABLE ne_a (id INT PRIMARY KEY, f BOOLEAN, a INT)").await;
+    ok(db, s, "INSERT INTO ne_a VALUES (1, true, 1), (2, NULL, NULL), (3, false, 3)").await;
+}
+
+/// The first cell of each row, joined by a comma, NULL as `NULL`.
+async fn first_cells(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    pg_rows(db, s, sql)
+        .await
+        .into_iter()
+        .map(|row| row.into_iter().next().flatten().unwrap_or_else(|| "NULL".to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `EXISTS` is true or false. Answered as an `IN`, or as equalities, it was
+/// NULL where the outer column is NULL, so a `NOT` around it left the row
+/// out and a select list showed NULL. Every answer here is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exists_over_a_null_outer_column_is_false() {
+    let db = db().await;
+    let mut s = session(&db);
+    fill_nullable(&db, &mut s).await;
+    const ONE: &str = "EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a)";
+    const TWO: &str = "EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a AND y.id = x.id)";
+    const NONE: &str = "EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a AND y.id > 100)";
+    const NONE_OF_TWO: &str = "EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a AND y.id = x.id AND y.id > 100)";
+    for e in [ONE, TWO] {
+        for (condition, want) in [
+            (format!("{e}"), "1,3"),
+            (format!("NOT {e}"), "2"),
+            (format!("NOT ({e})"), "2"),
+            (format!("NOT ({e} AND id > 0)"), "2"),
+            (format!("NOT (id > 5 OR {e})"), "2"),
+            (format!("({e}) IS NOT UNKNOWN"), "1,2,3"),
+            (format!("({e}) IS UNKNOWN"), ""),
+            (format!("({e}) IS NOT TRUE"), "2"),
+            (format!("{e} = false"), "2"),
+            (format!("coalesce({e}, true)"), "1,3"),
+            (format!("CASE WHEN {e} THEN false ELSE true END"), "2"),
+            (format!("id = 2 OR {e}"), "1,2,3"),
+        ] {
+            let sql = format!("SELECT id FROM ne_a x WHERE {condition} ORDER BY id");
+            assert_eq!(first_cells(&db, &mut s, &sql).await, want, "{sql}");
+        }
+        let sql = format!("SELECT {e} FROM ne_a x ORDER BY id");
+        assert_eq!(first_cells(&db, &mut s, &sql).await, "t,f,t", "{sql}");
+        let sql = format!("SELECT NOT ({e}) FROM ne_a x ORDER BY id");
+        assert_eq!(first_cells(&db, &mut s, &sql).await, "f,t,f", "{sql}");
+    }
+    for e in [NONE, NONE_OF_TWO] {
+        let sql = format!("SELECT {e} FROM ne_a x ORDER BY id");
+        assert_eq!(first_cells(&db, &mut s, &sql).await, "f,f,f", "{sql}");
+        let sql = format!("SELECT id FROM ne_a x WHERE NOT ({e}) ORDER BY id");
+        assert_eq!(first_cells(&db, &mut s, &sql).await, "1,2,3", "{sql}");
+        let sql = format!("SELECT id FROM ne_a x WHERE ({e}) = false ORDER BY id");
+        assert_eq!(first_cells(&db, &mut s, &sql).await, "1,2,3", "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_under_a_negated_exists_reaches_the_rows_postgresql_does() {
+    let db = db().await;
+    let mut s = session(&db);
+    fill_nullable(&db, &mut s).await;
+    for e in ["EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a)", "EXISTS (SELECT 1 FROM ne_a y WHERE y.a = x.a AND y.id = x.id)"] {
+        let sql = format!("UPDATE ne_a x SET f = {e}");
+        ok(&db, &mut s, &sql).await;
+        assert_eq!(first_cells(&db, &mut s, "SELECT f FROM ne_a ORDER BY id").await, "t,f,t", "{sql}");
+        for (condition, want) in [(format!("NOT ({e})"), "2"), (format!("({e}) IS UNKNOWN"), ""), (format!("NOT ({e} OR id = 2)"), "")] {
+            let sql = format!("UPDATE ne_a x SET f = NULL WHERE {condition} RETURNING id");
+            assert_eq!(first_cells(&db, &mut s, &sql).await, want, "{sql}");
+            ok(&db, &mut s, "BEGIN").await;
+            let sql = format!("DELETE FROM ne_a x WHERE {condition} RETURNING id");
+            assert_eq!(first_cells(&db, &mut s, &sql).await, want, "{sql}");
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
+
+/// A correlated `IN` is written as an `EXISTS`, and is NULL where the
+/// `EXISTS` is false: for a NULL on its left and a subquery with rows. Its
+/// NULL has to stay one wherever it is read, or a DELETE takes rows that
+/// PostgreSQL keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correlated_in_over_a_null_stays_null() {
+    let db = db().await;
+    let mut s = session(&db);
+    fill_nullable(&db, &mut s).await;
+    let same = "x.a IN (SELECT y.id FROM ne_a y WHERE y.id = x.id)";
+    let later = "x.a IN (SELECT y.id FROM ne_a y WHERE y.id >= x.id)";
+    for e in [same, later] {
+        for (condition, want) in [
+            (format!("NOT ({e})"), ""),
+            (format!("({e}) IS NOT UNKNOWN"), "1,3"),
+            (format!("({e}) IS UNKNOWN"), "2"),
+            (format!("({e}) = false"), ""),
+        ] {
+            let sql = format!("SELECT id FROM ne_a x WHERE {condition} ORDER BY id");
+            assert_eq!(first_cells(&db, &mut s, &sql).await, want, "{sql}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        let sql = format!("DELETE FROM ne_a x WHERE ({e}) IS NOT UNKNOWN");
+        ok(&db, &mut s, &sql).await;
+        assert_eq!(first_cells(&db, &mut s, "SELECT id FROM ne_a").await, "2", "{sql}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}
