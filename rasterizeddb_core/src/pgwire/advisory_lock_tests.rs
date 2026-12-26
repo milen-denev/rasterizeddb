@@ -453,6 +453,7 @@ async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
     for sqls in [
         &["ALTER TABLE d DROP COLUMN a"][..],
         &["ALTER TABLE d DROP a"],
+        &["alter  table\n d drop column a"],
         &["ALTER TABLE d DROP COLUMN IF EXISTS a"],
         &["ALTER TABLE d ADD COLUMN z INT, DROP COLUMN a"],
         &["ALTER TABLE d ALTER COLUMN a TYPE INT USING length(a)"],

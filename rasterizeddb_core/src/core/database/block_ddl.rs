@@ -705,8 +705,10 @@ impl Database {
     /// table the block itself made.
     fn alter_loses_values(&self, root: TxId, sql: &str) -> bool {
         use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+        // `ALTER  TABLE` is run as `ALTER TABLE` is.
+        let spaced = crate::core::rql::lexer_s1::opening_keywords_spaced(sql.trim_start());
         // Not an ALTER TABLE, or one the statement itself refuses.
-        let Ok(actions) = parse_alter_table_actions(sql) else { return false };
+        let Ok(actions) = parse_alter_table_actions(spaced.as_deref().unwrap_or(sql)) else { return false };
         let Some(table) = actions.first().map(|a| a.table_name.clone()) else { return false };
         if self.made_by_block(root, &table) {
             return false;

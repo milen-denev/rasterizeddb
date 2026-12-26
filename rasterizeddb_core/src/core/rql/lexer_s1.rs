@@ -659,7 +659,7 @@ fn recognize_surface_statement(query_trimmed: &str) -> Option<QueryPurpose> {
 /// SQL's own statements, by their opening keywords.
 /// `query` with the whitespace between its first three words (letters only)
 /// made one space; `None` when it already is.
-fn opening_keywords_spaced(query: &str) -> Option<String> {
+pub(crate) fn opening_keywords_spaced(query: &str) -> Option<String> {
     let bytes = query.as_bytes();
     let mut i = 0usize;
     let mut words = 0;
