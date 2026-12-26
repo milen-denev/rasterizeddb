@@ -12820,14 +12820,25 @@ where
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(true);
     }
+    let _alias = view_statements::own_for_statement(database, state);
+    let batch_error = state.error_in_batch;
     let mut refused = Box::pin(object_guards(database, state, stream, stmt, ddl)).await?;
     if !refused && let Some(e) = crate::core::rql::executor::drop_refusal(stmt, database) {
         fail_statement(state, stream, sqlstate_in(&e, stmt), &e).await?;
         refused = true;
     }
-    if let Err(e) = view_statements::end_own(database, state, !refused).await? {
-        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
-        refused = true;
+    match view_statements::end_own(database, state, !refused).await? {
+        Ok(()) => {}
+        // It committed here: a DROP that stopped at this would leave its
+        // table without what is gone. It goes on, and reports its own.
+        Err(e) if view_statements::missed_by_a_peer(&e) => {
+            state.error_in_batch = batch_error;
+            log::warn!("{e}");
+        }
+        Err(e) => {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            refused = true;
+        }
     }
     Ok(refused)
 }

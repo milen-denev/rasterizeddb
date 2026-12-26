@@ -69,26 +69,39 @@ pub(super) async fn begin_own(database: &Arc<Database>, state: &mut SessionState
     Ok(run_internal(database, state, "BEGIN ISOLATION LEVEL READ COMMITTED").await?.map(drop))
 }
 
+/// Makes the transaction [`begin_own`] opened act for the statement's lock
+/// owner until the guard drops, which is after [`end_own`]. The statement
+/// holds the table locks and the transaction waits for the catalogue rows:
+/// as two owners, a session that had changed such a row and then waited for
+/// one of the tables closed a cycle no deadlock check could see, and both
+/// waited without end.
+pub(super) fn own_for_statement<'a>(
+    database: &'a Arc<Database>,
+    state: &SessionState,
+) -> Option<crate::core::mvcc::row_locks::AliasGuard<'a>> {
+    let root = state.transaction.as_ref()?.id;
+    crate::core::mvcc::owner::ensure().map(|o| database.row_locks.owner_alias(root, o.owner))
+}
+
 /// Ends the transaction [`begin_own`] opened: kept, or taken back after a
-/// failure, which was reported already and stays the statement's.
+/// failure, which was reported already and stays the statement's. `Err` when
+/// it was to be kept and its commit failed, or its peers missed it
+/// ([`missed_by_a_peer`]).
 pub(super) async fn end_own(database: &Arc<Database>, state: &mut SessionState, keep: bool) -> io::Result<Result<(), String>> {
     let _said = crate::core::notice::hold();
-    let refused_before = state.error_in_batch;
     let ended = run_internal(database, state, if keep { "COMMIT" } else { "ROLLBACK" }).await?;
     // No block goes on that could keep its DDL's locks.
     state.kept_ddl_locks = false;
     Ok(match ended {
-        // Committed here, and missed by a peer (`replication::manager`): a
-        // DROP that stopped at this would leave its table without what is
-        // gone. It goes on.
-        Err(e) if keep && e.contains("committed on this node") => {
-            state.error_in_batch = refused_before;
-            log::warn!("{e}");
-            Ok(())
-        }
         Err(e) if keep => Err(e),
         _ => Ok(()),
     })
+}
+
+/// Whether a commit's failure `e` is that peers did not acknowledge it in
+/// time under strict replication: it committed here (08007).
+pub(super) fn missed_by_a_peer(e: &str) -> bool {
+    sqlstate_for(e) == "08007"
 }
 
 /// [`run_internal`] for text a client wrote: held to the session's role, as
@@ -736,6 +749,7 @@ where
     if own_block && let Err(e) = begin_own(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    let _alias = if own_block { own_for_statement(database, state) } else { None };
     let dropped = drop_in_order(database, state, stream, &order).await?.is_ok();
     if own_block && let Err(e) = end_own(database, state, dropped).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;

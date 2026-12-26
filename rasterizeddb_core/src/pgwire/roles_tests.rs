@@ -5411,3 +5411,39 @@ async fn a_partitioned_table_that_is_not_dropped_stays_partitioned() {
     let e = refused(&db, &mut s, "SELECT * FROM pt1").await;
     assert!(e.contains("42P01"), "{e}");
 }
+
+/// The drop waits for a grant another session is taking back, and that
+/// session then for the table: a deadlock, which ends as one (40P01) for
+/// either of them.
+///
+/// Mutation: `guarded_drop` without `own_for_statement`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_table_and_a_revoke_that_wait_for_each_other_end() {
+    use crate::core::rql::conflict_wait::Site;
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    roles(&db, &mut a, &["bob"]).await;
+    ok(&db, &mut a, "CREATE TABLE dl (id INT PRIMARY KEY)").await;
+    ok(&db, &mut a, "GRANT SELECT ON dl TO bob").await;
+    ok(&db, &mut b, "BEGIN").await;
+    ok(&db, &mut b, "REVOKE SELECT ON dl FROM bob").await;
+    let waits = || db.row_locks.conflict_waits.at(Site::Block as usize).0;
+    let before = waits();
+    let reads = async {
+        while waits() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let read = send(&db, &mut b, "SELECT id FROM dl").await;
+        ok(&db, &mut b, "ROLLBACK").await;
+        read
+    };
+    let both = async { tokio::join!(send(&db, &mut a, "DROP TABLE dl"), reads) };
+    let (dropped, read) = tokio::time::timeout(std::time::Duration::from_secs(30), both).await.expect("neither ended");
+    assert!(dropped.is_ok() != read.is_ok(), "{dropped:?} {read:?}");
+    let e = dropped.as_ref().err().or(read.as_ref().err()).cloned().unwrap_or_default();
+    assert!(e.contains("40P01"), "{e}");
+    // Dropped, its grants are gone; not dropped, it has them still.
+    let grants = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert_eq!(grants.iter().any(|r| r.relation == "dl" && r.grantee == "bob"), dropped.is_err());
+    assert_eq!(db.has_table("dl"), dropped.is_err());
+}
