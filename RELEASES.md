@@ -210,9 +210,12 @@ On a server with a tenancy policy:
 **Limits**
 
 - **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). A statement may nest 6,000 levels and 700 subqueries; with a tenancy policy 1,000 levels and 100 subqueries. A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected in practice. PL/pgSQL statements may stand 256 deep in one another.
+- **A short statement with conditions nested a few dozen deep no longer holds up the server.** Most are read once at each level. One that would still be read millions of times, such as `BETWEEN` in `BETWEEN` some 20 levels deep, is refused with 54001.
+- **`VACUUM FULL` without a table name does not wait for ever for an open transaction block.** After one second it leaves out a catalogue of the engine's that a block uses, with a warning.
+- **A cancelled statement answers 57014 where it answered XX000**, and one that met its lock timeout 55P03. A statement of many kilobytes that is stopped while its text is still being read may lose its connection too (FATAL 57014): reconnect, and send it in smaller parts.
 - **Triggers that fire each other end with 54001** after some 350 levels, one inside the other. A chain that needs more has to be written as a loop.
 - **A result that is too large is an error.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets, collecting aggregates (`array_agg`, `string_agg`) and long statements ask for their memory before they take it, and fail with 53200 when there is none: run them again, or in smaller parts.
-- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. Outside a transaction block a loop is asked after its first 100 turns, and a body that has written is not stopped between two statements.
 - **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
 

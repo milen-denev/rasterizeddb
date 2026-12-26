@@ -1786,7 +1786,7 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     crate::core::stack_limit::check()?;
-    crate::core::cancel::expression_read()?;
+    let _reading = crate::core::cancel::expression_read(text.len())?;
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
     // ended stops here. What takes this for no expression is stopped before
@@ -3232,7 +3232,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 /// parentheses for grouping. `OR` binds loosest, so it is split first.
 pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     crate::core::stack_limit::check()?;
-    crate::core::cancel::expression_read()?;
+    let _reading = crate::core::cancel::expression_read(text.len())?;
     let text = text.trim();
     // `s ~ 'x'`, `!~`, `~*`, `!~*`: the `regexp_like` calls they mean, as a
     // WHERE lowers them; the condition grammar reads no `~`.
@@ -12836,6 +12836,25 @@ mod nested_reading_tests {
                 assert_eq!(ended, Some("canceling statement due to statement timeout"), "{after}");
                 assert!(read_late("1 + 1").0.is_ok(), "{after}");
             }
+        });
+    }
+
+    /// Nobody asks a statement without a time limit to stop: what is read
+    /// over and over for its length alone is refused, before it fills the
+    /// memory, and a long expression that is read once is not.
+    #[test]
+    fn a_reading_out_of_proportion_is_refused() {
+        on_a_stack(|| {
+            let signal = Arc::new(StatementCancel::new(None));
+            STATEMENT_CANCEL.sync_scope(signal, || {
+                assert!(parse(&vec!["1"; 20_000].join(" + "), &[]).is_ok());
+                assert_eq!(cancel::out_of_memory(), None);
+                assert!(parse(&nested("true", "(", " IN (true, false))", 40), &[]).is_err());
+                let ended = cancel::out_of_memory().expect("not refused");
+                assert!(ended.starts_with(crate::core::stack_limit::MESSAGE), "{ended}");
+                assert!(parse("1 + 1", &[]).is_err());
+            });
+            assert!(parse("1 + 1", &[]).is_ok());
         });
     }
 

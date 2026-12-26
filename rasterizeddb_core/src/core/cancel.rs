@@ -138,6 +138,8 @@ pub struct StatementCancel {
     /// ([`expression_read`]), and whether they were told to stop.
     expressions_read: AtomicU64,
     ended_reading: std::sync::atomic::AtomicBool,
+    /// One of them was read out of all proportion to its text ([`TOO_FAR`]).
+    read_too_far: std::sync::atomic::AtomicBool,
     /// Bodies and turns of loops its PL/pgSQL ran ([`turn`]).
     turns: AtomicU64,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
@@ -263,6 +265,7 @@ impl StatementCancel {
             text_read: AtomicU64::new(0),
             expressions_read: AtomicU64::new(0),
             ended_reading: std::sync::atomic::AtomicBool::new(false),
+            read_too_far: std::sync::atomic::AtomicBool::new(false),
             turns: AtomicU64::new(0),
             unbroken: std::sync::atomic::AtomicU32::new(0),
             temporaries: parking_lot::Mutex::new(Vec::new()),
@@ -324,8 +327,12 @@ impl StatementCancel {
     /// for it was asked to stop ([`expression_read`]). `None` within an
     /// [`unbroken`] step, whose expressions are read whole.
     pub(crate) fn ended_reading(&self) -> Option<&'static str> {
-        if !self.ended_reading.load(Ordering::Relaxed) || self.unbroken.load(Ordering::Relaxed) != 0 {
+        let too_far = self.read_too_far.load(Ordering::Relaxed);
+        if !(too_far || self.ended_reading.load(Ordering::Relaxed)) || self.unbroken.load(Ordering::Relaxed) != 0 {
             return None;
+        }
+        if too_far {
+            return Some(TOO_FAR);
         }
         self.tripped().map(|reason| reason.eval_error().as_str())
     }
@@ -897,7 +904,7 @@ const EXPRESSIONS_FREELY: u64 = 64 * EXPRESSION_STEP as u64;
 /// long list of values, which does not, hardly notices one in a while.
 const READING_ASIDE_AGAIN: u64 = 100;
 /// What one of them is taken to leave in memory ([`StatementCancel::holding`]).
-const EXPRESSION_BYTES: u64 = 64;
+const EXPRESSION_BYTES: u64 = 300;
 
 /// A reader of expressions was called (`rql::expr::parse`, `parse_cond`). It
 /// calls itself for each part, and for some shapes more than once for the
@@ -908,19 +915,82 @@ const EXPRESSION_BYTES: u64 = 64;
 /// for some callers take an error for "not this shape" and try the next.
 /// What they make of it is not the statement's error: that is
 /// [`ended_reading`].
+///
+/// `bytes` is the length of the text to read, and the answer is held for as
+/// long as it is read. An expression that takes more calls than one of its
+/// length has parts for is refused ([`TOO_FAR`]): nobody asks a statement
+/// without a time limit to stop, and its trees would fill the memory.
 #[inline]
-pub(crate) fn expression_read() -> Result<(), String> {
+pub(crate) fn expression_read(bytes: usize) -> Result<Reading, String> {
+    let far = READING.with(|r| {
+        let (depth, calls, most) = r.get();
+        let (calls, most) = if depth == 0 { (0, CALLS_FREELY + CALLS_A_BYTE * bytes as u64) } else { (calls, most) };
+        r.set((depth + 1, calls + 1, most));
+        calls >= most
+    });
+    let reading = Reading(());
+    if far {
+        read_too_far()?;
+    }
     let calls = EXPRESSION_CALLS.with(|calls| {
         let n = calls.get() + 1;
         calls.set(n);
         n
     });
-    if calls < EXPRESSION_STEP { Ok(()) } else { count_expressions() }
+    if calls >= EXPRESSION_STEP {
+        count_expressions()?;
+    }
+    Ok(reading)
+}
+
+/// The error of an expression read out of all proportion: 54001, as
+/// PostgreSQL's `statement_too_complex`.
+const TOO_FAR: &str = "stack depth limit exceeded: an expression of the statement is too complex";
+/// The calls of the readers that one expression may take: these, and so many
+/// for each byte of it. One read once at every level takes less than one a
+/// byte.
+const CALLS_FREELY: u64 = 1 << 20;
+const CALLS_A_BYTE: u64 = 64;
+
+/// One expression, or a part of one, is being read ([`expression_read`]).
+#[must_use]
+pub(crate) struct Reading(());
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.with(|r| {
+            let (depth, calls, most) = r.get();
+            r.set((depth.saturating_sub(1), calls, most));
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_too_far() -> Result<(), String> {
+    let whole = STATEMENT_CANCEL
+        .try_with(|c| {
+            let whole = c.unbroken.load(Ordering::Relaxed) != 0;
+            if !whole {
+                c.read_too_far.store(true, Ordering::Relaxed);
+            }
+            whole
+        })
+        .unwrap_or(false);
+    if whole {
+        return Ok(());
+    }
+    // Every later call of the statement looks, and fails.
+    EXPRESSION_CALLS.with(|calls| calls.set(EXPRESSION_STEP - 1));
+    Err(TOO_FAR.to_string())
 }
 
 thread_local! {
     /// Calls of [`expression_read`] here not counted to a statement yet.
     static EXPRESSION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How deep the readers are in the expression this thread reads, their
+    /// calls for it so far, and the most it may take.
+    static READING: std::cell::Cell<(u32, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 #[cold]
@@ -929,7 +999,13 @@ fn count_expressions() -> Result<(), String> {
     let ended = STATEMENT_CANCEL
         .try_with(|c| {
             let read = c.expressions_read.fetch_add(u64::from(EXPRESSION_STEP), Ordering::Relaxed);
-            if read < EXPRESSIONS_FREELY || c.unbroken.load(Ordering::Relaxed) != 0 {
+            if c.unbroken.load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            if c.read_too_far.load(Ordering::Relaxed) {
+                return Some(TOO_FAR.to_string());
+            }
+            if read < EXPRESSIONS_FREELY {
                 return None;
             }
             let aside = c.aside_at.load(Ordering::Relaxed);
@@ -938,16 +1014,13 @@ fn count_expressions() -> Result<(), String> {
             }
             let reason = c.tripped()?;
             c.ended_reading.store(true, Ordering::Relaxed);
-            Some(reason)
+            Some(reason.eval_error().as_str().to_string())
         })
         .ok()
         .flatten();
     // Left one short of the next look when it is to stop: every call looks.
     EXPRESSION_CALLS.with(|calls| calls.set(if ended.is_some() { EXPRESSION_STEP - 1 } else { 0 }));
-    match ended {
-        Some(reason) => Err(reason.eval_error().as_str().to_string()),
-        None => Ok(()),
-    }
+    ended.map_or(Ok(()), Err)
 }
 
 /// [`StatementCancel::ended_reading`] of the current statement.
