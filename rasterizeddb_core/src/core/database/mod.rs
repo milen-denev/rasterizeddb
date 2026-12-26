@@ -2926,6 +2926,8 @@ impl Database {
         for id in self.transactions.family_of(tx) {
             crate::core::shard::capture::discard(self.id, id);
         }
+        // (As `Database::finish_prepared` does.)
+        crate::core::rql::privileges::note_catalogue_write(self.id, tx);
         let _family = self.commit_family(tx, family);
         self.transactions.flush_deferred().map_err(|e| e.to_string())?;
         if let Some(unsent) = unsent {

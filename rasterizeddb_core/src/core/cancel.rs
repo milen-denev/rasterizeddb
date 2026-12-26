@@ -1219,6 +1219,12 @@ pub(crate) async fn locks_at_most<F: std::future::Future>(most: std::time::Durat
     LOCKS_AT_MOST.scope(most, fut).await
 }
 
+/// The limit of the [`locks_at_most`] this runs under: for a step on a task
+/// of its own, which does not inherit it.
+pub(crate) fn locks_most() -> Option<std::time::Duration> {
+    LOCKS_AT_MOST.try_with(|most| *most).ok()
+}
+
 // ------------------------------------------------------------ CancelRequest
 
 /// One connection's cancellation target: the secret key it was handed in

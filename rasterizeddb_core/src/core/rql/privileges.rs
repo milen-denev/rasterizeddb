@@ -1173,6 +1173,8 @@ fn run(
     let local_only = crate::replication::Replication::is_local_only();
     #[cfg(feature = "sharding_raft")]
     let uncaptured = crate::core::shard::certified::is_uncaptured();
+    // (And how long it may wait for a lock.)
+    let most = crate::core::cancel::locks_most();
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
@@ -1189,6 +1191,10 @@ fn run(
                     Box::pin(crate::replication::Replication::local_only(work))
                 } else {
                     Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = match most {
+                    Some(most) => Box::pin(crate::core::cancel::locks_at_most(most, work)),
+                    None => work,
                 };
                 tokio::spawn(work).await.map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
             }
@@ -1800,9 +1806,17 @@ pub async fn mark_current(database: &Arc<Database>, owner: &str) -> Result<(), S
 /// load. After the marker a relation found without an owner gets the owner
 /// alone, closed to the other roles until granted.
 ///
+/// One that a transaction prepared before the start gives an owner is left to
+/// it ([`given_by_prepared`]).
+///
 /// Returns how many relations it gave an owner. Run where a database's roles
 /// are prepared (`auth::ensure_role_catalogue`, pgwire's `seed_roles`).
 pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usize, String> {
+    #[cfg(feature = "sharding_2pc")]
+    let given = given_by_prepared(database).await?;
+    #[cfg(not(feature = "sharding_2pc"))]
+    let given: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // (After those: one committed meanwhile has its rows here.)
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
@@ -1826,7 +1840,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
         );
     }
     for name in names {
-        if owner_of(&rows, &name).is_some() {
+        if owner_of(&rows, &name).is_some() || given.contains(&name) {
             continue;
         }
         let row = AclRow {
@@ -1867,6 +1881,29 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
         log::info!("Database \"{}\": {} relation{} without an owner now belong to \"{}\"", database.name, assigned, if assigned == 1 { "" } else { "s" }, owner);
     }
     Ok(assigned)
+}
+
+/// The relations a prepared transaction gives an owner: those it made or
+/// renamed, whose DDL stands from the PREPARE on. Their rows are its own until
+/// it ends. Another OWNER row written for one waited for it, and at a start
+/// nothing could end it; where it did not wait, the relation had two owners
+/// after the COMMIT PREPARED. After a ROLLBACK PREPARED the next start gives
+/// them one.
+#[cfg(feature = "sharding_2pc")]
+async fn given_by_prepared(database: &Arc<Database>) -> Result<std::collections::HashSet<String>, String> {
+    use crate::core::mvcc::owner::{OwnerKind, statement};
+    let mut given = std::collections::HashSet::new();
+    if database.location.is_none() {
+        return Ok(given);
+    }
+    let prepared: Vec<TxId> = database.prepared()?.into_values().collect();
+    for tx in prepared {
+        // An owner of this read alone: it would leave the transaction with a
+        // table lock more, kept to its end.
+        let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, Some(tx)));
+        given.extend(read.await?.into_iter().filter(|r| r.privilege == "OWNER").map(|r| r.relation));
+    }
+    Ok(given)
 }
 
 // ---------------------------------------------------------------------------

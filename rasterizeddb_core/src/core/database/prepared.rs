@@ -696,6 +696,9 @@ impl Database {
             }
             stands => stands,
         };
+        // (The grants it wrote are not known to be another's after a restart: the
+        // cached ones are read again from here on.)
+        crate::core::rql::privileges::note_catalogue_write(self.id, tx);
         let family = match (stands, commit) {
             (TxOutcome::InProgress, true) => Some(self.commit_prepared(gid, tx)?),
             (TxOutcome::InProgress, false) => {

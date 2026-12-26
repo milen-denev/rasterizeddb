@@ -173,6 +173,19 @@ where
             if let Err((code, message)) = sequence_catalog::apply(&mut def, &options, false) {
                 return fail_statement(state, stream, code, &message).await;
             }
+            if rename_to.is_some() {
+                match Box::pin(defaults_reading(database, state, &name, &def.name)).await {
+                    Ok(defaults) if defaults.is_empty() => {}
+                    Ok(defaults) => {
+                        let renamed = Box::pin(rename_with_defaults(database, state, &name, &def, &defaults)).await?;
+                        return match renamed {
+                            Ok(()) => send_command_complete(stream, verb).await,
+                            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+                        };
+                    }
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                }
+            }
             sequence_catalog::mark(database, &name, tx).await;
             if rename_to.is_some() {
                 sequence_catalog::mark(database, &def.name, tx).await;
@@ -266,6 +279,216 @@ where
             send_command_complete(stream, verb).await
         }
     }
+}
+
+/// A column's default that reads a sequence to be renamed.
+struct DefaultReading {
+    table: String,
+    column: String,
+    /// It with the new name; `None` for one that is not rewritten
+    /// (`sequence_catalog::default_renamed`).
+    renamed: Option<String>,
+    /// A ledger table's or a vault's.
+    special: bool,
+}
+
+/// The defaults that read the sequence `from`, for its rename to `to`. They
+/// keep its name as text, and one left with the old name counted from 1 again
+/// on a sequence of its own. A default that this statement cannot change
+/// refuses the rename (2BP01).
+async fn defaults_reading(
+    database: &Arc<Database>,
+    state: &SessionState,
+    from: &str,
+    to: &str,
+) -> Result<Vec<DefaultReading>, (&'static str, String)> {
+    use crate::core::rql::{cte, declared_partitions, privileges};
+    let tx = state.current_tx();
+    let defaults = defaults_now(database, from, to, &dropped_in_block(database, tx));
+    if defaults.is_empty() {
+        return Ok(defaults);
+    }
+    let failed = |e: String| (sqlstate_for(&e), e);
+    let own = |table: &str| state.own_tables.iter().any(|t| t == table) || state.temp_tables.iter().any(|t| t.real == table);
+    let asked = state.role_rights() && !state.principal.may_administer();
+    let rows = if asked { Some(privileges::load_shared(database, tx).await.map_err(failed)?) } else { None };
+    let parents = if database.has_table(declared_partitions::PART_TABLE) {
+        declared_partitions::parent_names(database, tx).await.map_err(failed)?
+    } else {
+        Vec::new()
+    };
+    for d in &defaults {
+        let table = d.table.as_str();
+        let why = if d.renamed.is_none() {
+            "is not written as nextval('<sequence>')"
+        } else if d.special {
+            "is a ledger table's"
+        } else if database.is_partitioned(table)
+            || parents.iter().any(|p| p.eq_ignore_ascii_case(table))
+            || declared_partitions::parent_of(database, table, tx).await.map_err(failed)?.is_some()
+        {
+            "is a partitioned table's"
+        } else if cte::temporary_session(table).is_some() && !own(table) {
+            "is another session's temporary table's"
+        } else if rows.as_ref().is_some_and(|rows| !own(table) && !privileges::owns(rows, &state.principal.name, table)) {
+            "is another role's table's"
+        } else {
+            continue;
+        };
+        return Err((
+            "2BP01",
+            format!(
+                "cannot rename sequence {from} because other objects depend on it: default value for column {} of table \
+                 {table} depends on sequence {from} and {why}; drop that default first, and set it again after the rename",
+                d.column
+            ),
+        ));
+    }
+    Ok(defaults)
+}
+
+/// [`defaults_reading`] off the tables as they are, but for those `gone`.
+fn defaults_now(database: &Database, from: &str, to: &str, gone: &[String]) -> Vec<DefaultReading> {
+    let mut out = Vec::new();
+    for table in database.relation_names() {
+        if table.starts_with("__rdb_") || gone.iter().any(|g| g.eq_ignore_ascii_case(&table)) {
+            continue;
+        }
+        let Some(view) = database.schema_view(&table) else {
+            continue;
+        };
+        let schema = view.schema();
+        for d in schema.defaults.iter().filter(|d| !d.is_deleted) {
+            if !schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&d.column)) {
+                continue;
+            }
+            if let Some(renamed) = sequence_catalog::default_renamed(&d.expression, from, to) {
+                out.push(DefaultReading {
+                    table: table.clone(),
+                    column: d.column.clone(),
+                    renamed,
+                    special: schema.special.is_special(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Renames the sequence `name`, which `defaults` read, to what `def` calls
+/// it. All of it or none: outside a block it runs in one of its own, as a
+/// type's change does (`type_statements::change`).
+async fn rename_with_defaults(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    def: &SequenceDef,
+    defaults: &[DefaultReading],
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let own_block = state.transaction.is_none();
+    if own_block {
+        open_implicit_block(database, state);
+    }
+    let outcome = rename_in_block(database, state, name, def, defaults).await?;
+    if own_block && let Some(t) = state.transaction.take() {
+        state.end_block_settings(&t);
+        if outcome.is_err() || t.failed {
+            database.block_ddl_abort(t.id).await;
+            t.abort_unless_aborted(database);
+            t.owner.release();
+            state.advisory.end_block();
+        } else if let Err(refusal) = commit_block(database, state, t).await {
+            return Ok(Err(refusal));
+        }
+    }
+    Ok(outcome)
+}
+
+/// [`rename_with_defaults`] in the block there is.
+async fn rename_in_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    def: &SequenceDef,
+    defaults: &[DefaultReading],
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let tx = state.current_tx();
+    if let Err(e) = rename_row(database, name, def, tx).await {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
+    // The defaults last: by then the new name is a sequence, and with the
+    // rights the old one had.
+    for d in defaults {
+        let sql = format!(
+            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+            crate::core::rql::views::quote_ident(&d.table),
+            crate::core::rql::views::quote_ident(&d.column),
+            d.renamed.as_deref().unwrap_or_default()
+        );
+        if let Err(e) = super::view_statements::run_resolved_ddl(database, state, &sql).await? {
+            // (A wait that ended, or a conflict, is itself: a client retries.)
+            let code = sqlstate_for(&e);
+            if matches!(code, "40001" | "40P01" | "55P03") || code.starts_with("57") {
+                return Ok(Err((code, e)));
+            }
+            return Ok(Err((
+                "2BP01",
+                format!(
+                    "cannot rename sequence {name} because other objects depend on it: default value for column {} of \
+                     table {} depends on sequence {name} and could not be changed: {e}",
+                    d.column, d.table
+                ),
+            )));
+        }
+    }
+    if let Some(tx) = tx {
+        database.block_moved_default(database.transactions.top_level(tx));
+    }
+    // One made meanwhile, or not changed after all.
+    if let Some(d) = defaults_now(database, name, &def.name, &dropped_in_block(database, tx)).first() {
+        return Ok(Err((
+            "2BP01",
+            format!(
+                "cannot rename sequence {name} because other objects depend on it: default value for column {} of table \
+                 {} depends on sequence {name}",
+                d.column, d.table
+            ),
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// The row, the counter and the rights of the sequence `name` under the name
+/// `def` has, in `tx`.
+async fn rename_row(database: &Arc<Database>, name: &str, def: &SequenceDef, tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::privileges::{self, AclRow};
+    // One that `ADD COLUMN ... SERIAL` made is its table's owner's by its name
+    // ([`table_of_serial`]), which it loses here.
+    let rows = privileges::load_shared(database, tx).await?;
+    let owner = match table_of_serial(database, &rows, name, tx).await {
+        Some(table) => privileges::owner_of(&rows, &table).map(str::to_string),
+        None => None,
+    };
+    sequence_catalog::mark(database, name, tx).await;
+    sequence_catalog::mark(database, &def.name, tx).await;
+    sequence_catalog::store(database, def, Some(name), tx).await?;
+    sequence_catalog::changing(database, &def.name, tx);
+    sequence_catalog::rename(database, name, def, tx);
+    privileges::rename(database, name, &def.name, tx).await?;
+    if let Some(owner) = owner
+        && privileges::owner_of(&rows, name) != Some(owner.as_str())
+    {
+        privileges::forget_owner(database, &def.name, tx).await?;
+        let row = AclRow {
+            relation: def.name.clone(),
+            grantee: owner.clone(),
+            privilege: "OWNER".to_string(),
+            grantor: owner,
+            grantable: false,
+        };
+        privileges::put(database, &row, tx).await?;
+    }
+    Ok(())
 }
 
 /// Before a statement runs: sequences read into memory, every sequence its

@@ -229,7 +229,8 @@ pub(crate) struct Step {
     /// its table being on no peer.
     local: bool,
     /// The statement dropped a column, or gave one a type that does not keep
-    /// its values ([`Database::block_loses_values`]).
+    /// its values ([`Database::block_loses_values`]), or a default followed a
+    /// renamed sequence.
     loses: bool,
 }
 
@@ -469,7 +470,13 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 i += 1;
             }
             let name = name_at(i)?;
-            let mut existing = vec![(name, FileSet::Whole)];
+            // A default is a schema file's alone. The rows are not copied for
+            // one: a sequence's rename changes those of every table that
+            // reads it.
+            use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+            let defaults_only = parse_alter_table_actions(sql)
+                .is_ok_and(|all| !all.is_empty() && all.iter().all(|a| matches!(a.action, AlterAction::SetDefault { .. })));
+            let mut existing = vec![(name, if defaults_only { FileSet::Schema } else { FileSet::Whole })];
             // `RENAME TO` changes the name the undo would restore under.
             let up = sql.to_ascii_uppercase();
             if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
@@ -740,8 +747,21 @@ impl Database {
         false
     }
 
+    /// The change of a default that block `root` has just made follows the
+    /// rename of a sequence: the default would keep the new name after a
+    /// ROLLBACK PREPARED, which gives the sequence its old one, and the column
+    /// would count from 1. Such a block is not prepared either.
+    pub(crate) fn block_moved_default(&self, root: TxId) {
+        if let Some(mut steps) = self.block_ddl.get_mut(&root)
+            && let Some(step) = steps.last_mut()
+        {
+            step.loses = true;
+        }
+    }
+
     /// Whether the DDL of block `root` that stands dropped a column or
-    /// changed a type so that values are lost. A block's ROLLBACK puts them
+    /// changed a type so that values are lost, or moved a default
+    /// ([`Database::block_moved_default`]). A block's ROLLBACK puts them
     /// back from the copies it holds aside; a prepared transaction has none
     /// (`Database::block_ddl_commit` runs at its PREPARE).
     #[cfg_attr(not(feature = "sharding_2pc"), allow(dead_code))]

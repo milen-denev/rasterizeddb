@@ -78,6 +78,8 @@ mod quiet_login_tests;
 pub(crate) mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(all(test, feature = "sharding_2pc"))]
+mod prepared_restart_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod relation_guard_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -18430,7 +18432,8 @@ where
                 state,
                 stream,
                 "0A000",
-                "cannot PREPARE a transaction that has dropped a column or changed a column to a type that does not keep its values",
+                "cannot PREPARE a transaction that has dropped a column, changed a column to a type that does not keep its values, or \
+                 renamed a sequence that a column's default reads",
             )
             .await?;
             return Ok(Some(true));

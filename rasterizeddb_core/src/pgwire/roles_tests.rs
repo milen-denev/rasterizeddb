@@ -28,7 +28,7 @@ pub(super) async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> S
 }
 
 /// The text of the first cell of the first row `sql` returns.
-async fn first_cell(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
+pub(super) async fn first_cell(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     let mut cell = None;
@@ -2640,6 +2640,76 @@ async fn the_sequence_of_an_added_serial_column_is_its_tables() {
     privileges::delete_where(&db, "relation = 't_s_seq'", None).await.unwrap();
     privileges::put(&db, &given, None).await.unwrap();
     refused(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 1").await;
+}
+
+/// A default follows its sequence's new name, and the sequence its table's
+/// owner: a column went on reading the old name, which counted from 1 again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_follows_its_renamed_sequence() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE SEQUENCE q").await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY DEFAULT nextval('q'), v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE u (id INT PRIMARY KEY, w INT DEFAULT nextval('q') + 100)").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    ok(&db, &mut s, "ALTER SEQUENCE q RENAME TO r").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    ok(&db, &mut s, "INSERT INTO u (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT w FROM u").await.as_deref(), Some("103"));
+    // The old name is free, and nothing of the table's.
+    ok(&db, &mut s, "CREATE SEQUENCE q START 500").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("4"));
+    ok(&db, &mut s, "DROP SEQUENCE q").await;
+
+    // Rolled back with its block, defaults and all.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER SEQUENCE r RENAME TO \"Mixed\"").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("5"));
+    ok(&db, &mut s, "ROLLBACK").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("6"));
+
+    // Its table's rows are not copied for that.
+    let (held, _) = crate::core::database::block_ddl::targets(&db, "ALTER TABLE t ALTER COLUMN id SET DEFAULT 1").unwrap();
+    assert_eq!(format!("{held:?}"), "[(\"t\", Schema)]");
+
+    // The one of an added SERIAL column is the table's owner's still.
+    ok(&db, &mut s, "CREATE TABLE a (id INT)").await;
+    ok(&db, &mut s, "ALTER TABLE a ADD COLUMN s SERIAL").await;
+    ok(&db, &mut s, "INSERT INTO a (id) VALUES (1)").await;
+    ok(&db, &mut s, "ALTER SEQUENCE a_s_seq RENAME TO numbers").await;
+    ok(&db, &mut s, "INSERT INTO a (id) VALUES (2)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT s FROM a WHERE id = 2").await.as_deref(), Some("2"));
+    ok(&db, &mut s, "ALTER SEQUENCE numbers RESTART WITH 50").await;
+    act_as(&mut s, Some("bob"));
+    assert!(refused(&db, &mut s, "ALTER SEQUENCE numbers RESTART WITH 1").await.contains("42501"));
+
+    // One that another role's column reads keeps its name, and the numbers.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE r TO bob").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE TABLE b (id INT PRIMARY KEY DEFAULT nextval('r'), v INT)").await;
+    ok(&db, &mut s, "INSERT INTO b (v) VALUES (0)").await;
+    act_as(&mut s, Some("alice"));
+    let e = refused(&db, &mut s, "ALTER SEQUENCE r RENAME TO z").await;
+    assert!(e.contains("2BP01"), "{e}");
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("8"));
+    // A superuser's rename changes every table's.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER SEQUENCE r RENAME TO z").await;
+    ok(&db, &mut s, "INSERT INTO b (v) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM b").await.as_deref(), Some("9"));
+    // A partitioned table's is not changed here.
+    ok(&db, &mut s, "CREATE TABLE p (id INT DEFAULT nextval('z'), k INT) PARTITION BY RANGE (k)").await;
+    let e = refused(&db, &mut s, "ALTER SEQUENCE z RENAME TO y").await;
+    assert!(e.contains("2BP01"), "{e}");
 }
 
 /// A relation is asked for wherever it stands in a statement, beside a label
