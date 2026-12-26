@@ -304,12 +304,14 @@ one to rebuild, `Y` the third.
    were moved aside when a backup has been made.
 
 **When the log does not go back to the beginning of the data.** A group that was
-made over servers with data in them has a log that begins after that data. An
-empty member cannot be filled from such a log, and halts. It needs the snapshot,
+made over servers with data in them, or with a database besides the first one,
+even an empty one, has a log that begins after that. An empty member cannot be
+filled from such a log, and halts. It needs the snapshot,
 which is taken only once the log was cut. Look at `rdb_raft_snapshot_index` of
 `G` before step 1. If it is 0 and the group was made that way, start `G` and `Y`
 with a small `--raft-log-keep` (20, say) and wait until it is above 0 on `G`:
-the log is cut once it holds more than twice that many entries. Then go on with
+the log is cut once it holds more than twice that many entries. If it stays 0,
+the log is shorter than that: take 2. Then go on with
 step 1, and take the option out again at the end.
 
 Three things to keep to:

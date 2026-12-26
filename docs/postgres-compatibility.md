@@ -1384,7 +1384,8 @@ the native protocol, and the MySQL and SQL Server front ends.
   - Every table, view, sequence, function, procedure, type, domain, index and
     trigger has an owner, who alone alters or drops it.
   - `ALTER … OWNER TO`, `REASSIGN OWNED BY`, and `DROP OWNED BY` are supported.
-    There is no `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE … OWNER TO` yet:
+    There is no `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE … OWNER TO` yet
+    (the name in it is taken for a table's, so do not run one):
     drop the function and create it again as the role that should own it
     (`SET ROLE name`), or move all that a role owns with `REASSIGN OWNED BY`.
     `CREATE OR REPLACE` keeps the owner. `pg_proc.proowner` does not show the
@@ -1410,8 +1411,10 @@ the native protocol, and the MySQL and SQL Server front ends.
     in PostgreSQL. What a materialized view has stored does not.
   - Sequence calls are checked as in PostgreSQL. A SERIAL column's
     sequence follows its table's privileges.
-  - A column default that calls `nextval` is not checked, which is laxer
-    than PostgreSQL.
+  - A column default that calls `nextval` is checked when it is declared:
+    whoever declares it needs USAGE on another role's sequence. Whoever
+    writes the row does not, which is laxer than PostgreSQL, unless the
+    default computes the sequence's name for each row.
 - **Row-level security:**
   - `CREATE/ALTER/DROP POLICY` and `ALTER TABLE … ENABLE|DISABLE|FORCE|NO
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.
