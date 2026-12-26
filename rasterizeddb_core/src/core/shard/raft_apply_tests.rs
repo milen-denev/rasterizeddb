@@ -875,8 +875,8 @@ fn a_commit_among_other_members_entries_is_whole_everywhere() {
 /// a transaction here whose own entry comes right after it, which no timing
 /// decides. The last case halts the replica.
 ///
-/// Mutations: `waiting` in `doom_conflicting` also takes those `outrun`; or
-/// `claim` does not ask `is_doomed`; or `sequence_catalog::flush` leaves it at
+/// Mutations: `waiting` in `doom_conflicting` also takes those `outrun`; or it
+/// does not tell those that wait; or `claim` does not ask `is_doomed`; or `sequence_catalog::flush` leaves it at
 /// the write that failed, or `sequence_catalog::run` drops the mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn certified_order_child() {
@@ -884,6 +884,7 @@ async fn certified_order_child() {
     use super::super::{certified, certify};
     use crate::core::mvcc::owner::OwnerRelease;
     use crate::core::rql::{sequence, sequence_catalog};
+    use crate::pgwire::owner_tests::{ok, send, session};
     type First = std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>;
     struct Nobody;
     impl Transport for Nobody {
@@ -925,6 +926,7 @@ async fn certified_order_child() {
     let db = guard.database().clone();
     exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
     exec(&db, "CREATE TABLE side (id INT PRIMARY KEY)", None).await.unwrap();
+    exec(&db, "CREATE TABLE held (id INT PRIMARY KEY)", None).await.unwrap();
     exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
     let options = sequence_catalog::SequenceOptions::default();
     let def = sequence_catalog::definition_of("s", &options).unwrap();
@@ -1028,6 +1030,31 @@ async fn certified_order_child() {
     assert!(settled_through(Index::MAX - 1), "an entry waits for it");
     assert_eq!(group.halted(), None);
 
+    // Another member's schema change just before a block's own entry, of a table
+    // whose lock the block has until its commit is decided: each would wait for
+    // the other.
+    let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = answered.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        if !seen.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("the block and the entry wait for each other");
+            std::process::exit(1);
+        }
+    });
+    let mut s = session(&db);
+    for sql in ["BEGIN", "INSERT INTO side (id) VALUES (5)", "DROP TABLE held"] {
+        ok(&db, &mut s, sql).await;
+    }
+    *first.lock().unwrap() = Some(foreign(Op::Ddl { sql: "ALTER TABLE held ADD COLUMN n INT".to_string() }));
+    let refused = send(&db, &mut s, "COMMIT").await.unwrap_err();
+    assert!(refused.contains("40001"), "{refused}");
+    group.propose_any(insert(15)).await.unwrap();
+    answered.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fields = db.relation("held").expect("its drop was undone").schema().fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert!(fields.contains(&"n".to_string()), "{fields:?}");
+    assert_eq!((side().await, value(&db, 15).await, group.halted()), (vec![1, 2], Some(20), None));
+
     // A database that is this member's alone proposes nothing.
     MEMBER_ONLY.insert(db.id);
     let (tx, owner) = block(&["INSERT INTO side (id) VALUES (3)"]).await;
@@ -1052,6 +1079,176 @@ async fn certified_order_child() {
     owner.release();
     assert!(refused.starts_with("08007"), "{refused}");
     assert!(group.halted().is_some_and(|why| why.contains("restart this node")), "{:?}", group.halted());
+}
+
+/// The rows of a dropped table are left out only where no other statement
+/// comes between, which may read them or keep them.
+#[test]
+fn the_rows_of_a_dropped_table_are_left_out() {
+    let insert = |table: &str| Op::Insert { table: table.to_string(), row: vec![(0, 0, vec![1])] };
+    let ddl = |sql: &str| Op::Ddl { sql: sql.to_string() };
+    let drop = |table: &str| ddl(&format!("DROP TABLE IF EXISTS {table}"));
+    let ops = vec![
+        insert("a"),
+        ddl("ALTER TABLE a RENAME TO b"),
+        insert("a"),
+        insert("c"),
+        insert("d"),
+        drop("c"),
+        insert("a"),
+        drop("a"),
+        insert("a"),
+    ];
+    let kept = vec![insert("a"), ddl("ALTER TABLE a RENAME TO b"), insert("d"), drop("c"), drop("a"), insert("a")];
+    assert_eq!(capture::without_dropped_rows(ops), kept);
+}
+
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(Index, Vec<u8>)>>>;
+
+/// Keeps the entries it is handed.
+struct Keeps {
+    machine: ShardMachine,
+    seen: Seen,
+}
+impl StateMachine for Keeps {
+    fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+        self.seen.lock().unwrap().push((index, command.to_vec()));
+        self.machine.apply(index, command)
+    }
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        self.machine.point()
+    }
+    fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+        None
+    }
+    fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_blocks_drop_table_is_in_its_entry() {
+    in_a_child("dropped_in_blocks_child");
+}
+
+/// The child half of the test above: what sessions here drop in blocks,
+/// another member drops too, in its place among the block's changes.
+///
+/// Mutations: `block_drop_defer` does not record the drop; or records it for
+/// the block and not the savepoint; or `run_deferred_drops` is not under
+/// `deferred_drop`; or `propose_commit` leaves the dropped tables' rows in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_in_blocks_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    use crate::pgwire::owner_tests::{ok, session};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let seen = Seen::default();
+    let machine = Box::new(Keeps { machine: ShardMachine::new(catalog.clone(), 1, 0).unwrap(), seen: seen.clone() });
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE gone (id INT PRIMARY KEY)",
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)",
+        "CREATE TABLE parent (id INT PRIMARY KEY)",
+        "CREATE TABLE child (id INT PRIMARY KEY, p INT REFERENCES parent (id))",
+        "CREATE TABLE x (id INT PRIMARY KEY)",
+        "CREATE TABLE y (id INT PRIMARY KEY)",
+        "CREATE TABLE parts (id INT PRIMARY KEY, n INT) PARTITION BY HASH (id) PARTITIONS 2",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "INSERT INTO parts (id, n) VALUES (1, 1), (2, 2)",
+        // With rows of its own.
+        "BEGIN",
+        "INSERT INTO gone (id) VALUES (1)",
+        "DROP TABLE gone",
+        "COMMIT",
+        // Taken back.
+        "BEGIN",
+        "SAVEPOINT a",
+        "DROP TABLE x",
+        "ROLLBACK TO SAVEPOINT a",
+        "INSERT INTO y (id) VALUES (1)",
+        "COMMIT",
+        "BEGIN",
+        "DROP TABLE y",
+        "ROLLBACK",
+        // And made again, with other columns.
+        "BEGIN",
+        "DELETE FROM t WHERE id = 1",
+        "DROP TABLE t",
+        "CREATE TABLE t (id INT PRIMARY KEY, other TEXT, n INT NOT NULL)",
+        "INSERT INTO t (id, other, n) VALUES (1, 'new', 7)",
+        "COMMIT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let other = tempfile::tempdir().unwrap();
+    let other_catalog = DatabaseCatalog::open(Some(&other.path().to_string_lossy()), DATABASE).await.unwrap();
+    let other_guard = other_catalog.connect(DATABASE).unwrap();
+    let other_db = other_guard.database().clone();
+    let mut member = ShardMachine::new(other_catalog.clone(), 2, 0).unwrap();
+    let mut through = 0;
+    let mut reach = || {
+        for (index, command) in seen.lock().unwrap().iter().filter(|(index, _)| *index > through) {
+            member.apply(*index, command).unwrap();
+        }
+        through = seen.lock().unwrap().last().unwrap().0;
+    };
+    let there = |db: &Arc<Database>| {
+        ["gone", "t", "parent", "child", "x", "y", "parts"].map(|name| db.has_table(name) || db.is_partitioned(name))
+    };
+    reach();
+    for db in [&db, &other_db] {
+        assert_eq!(there(db), [false, true, true, true, true, true, true]);
+        assert_eq!(value(db, 1).await, Some(7));
+    }
+    for sql in [
+        "BEGIN",
+        "DROP TABLE parent CASCADE",
+        "COMMIT",
+        "BEGIN",
+        "DROP TABLE x, parts",
+        "COMMIT",
+        "CREATE TABLE gone (id INT PRIMARY KEY)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    reach();
+    for db in [&db, &other_db] {
+        assert_eq!(there(db), [true, true, false, true, false, true, false]);
+    }
+    assert!(capture::open_transactions(db.id).is_empty(), "the later run left something");
+    assert_eq!(group.halted(), None);
+
+    // Handed again to a member that crashed inside it: its tables went with the
+    // statement, and what it applied through was not written.
+    let entries = seen.lock().unwrap().clone();
+    let mut again = 0;
+    for (_, command) in &entries {
+        let ops = capture::decode(command).unwrap().ops;
+        if ops.iter().all(|op| matches!(op, Op::Ddl { sql } if sql.starts_with("DROP TABLE"))) {
+            again += 1;
+            member.apply(through + again, command).unwrap();
+        }
+    }
+    assert_eq!(again, 3);
 }
 
 #[test]

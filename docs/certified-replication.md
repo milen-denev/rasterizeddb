@@ -159,6 +159,13 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   itself; MySQL and SQL Server run through pgwire sessions; the native
   protocol's autocommit path wraps one in `BEGIN … COMMIT`
   (`NativeSession::run_alone`).
+- **`DROP TABLE` in a block is in the block's entry.** The node that runs it
+  drops the table after its commit; the entry has the statement in its place
+  among the block's changes, and the other members drop the table there. (It
+  was missing from the entry, in leader mode too, and a later `CREATE TABLE`
+  of the name halted them.) A commit that waits for its verdict while another
+  member's schema change is applied fails at once with 40001: it comes after
+  that change, which needs the block's table locks.
 - **Group commit.** The group's loop takes in every queued event before it
   drives the node, so concurrent proposals share one append, fsync and
   round trip. The hard state is rewritten only when the term or the vote

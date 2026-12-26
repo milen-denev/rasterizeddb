@@ -480,6 +480,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     if ops.is_empty() {
         return Ok(None);
     }
+    let ops = capture::without_dropped_rows(ops);
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
     register_origin(*node, &database.name, tx);
     if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
@@ -1132,7 +1133,7 @@ impl ShardMachine {
                 .collect();
             log::debug!("certified: entry {index} applies here after {waited} ms of waiting for own commits");
             let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
-            super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
+            super::certified::doom_conflicting(&db, index, keys, if schema_change { None } else { Some(&tables) });
         }
         // A certified entry passed on every node, so it must apply: a write
         // conflict with a local transaction (one dooming did not find, or
@@ -1157,7 +1158,7 @@ impl ShardMachine {
             APPLYING.insert((db.id, tx));
             // With whom its writes conflicted: not every message names it (a
             // key being written, a row locked only).
-            let (result, met) = crate::core::rql::conflict_wait::capture(async {
+            let mut writes = std::pin::pin!(crate::core::rql::conflict_wait::capture(async {
                 for op in &c.ops {
                     match op {
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
@@ -1219,8 +1220,23 @@ impl ShardMachine {
                     db.sync_own_location().map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
-            })
-            .await;
+            }));
+            // A schema change waits for its table's lock. A transaction that
+            // took it since the look above, and is proposed, waits for this
+            // entry in turn: looked for again.
+            const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+            let waits_for = foreign_keys.as_ref().filter(|_| c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })));
+            let (result, met) = loop {
+                tokio::select! {
+                    biased;
+                    done = writes.as_mut() => break done,
+                    _ = tokio::time::sleep(LOOK_AGAIN), if waits_for.is_some() => {
+                        if let Some(keys) = waits_for {
+                            super::certified::doom_conflicting(&db, index, keys, None);
+                        }
+                    }
+                }
+            };
             let Err(e) = result else {
                 APPLYING.remove(&(db.id, tx));
                 break (tx, owner);
@@ -1264,7 +1280,7 @@ impl ShardMachine {
                     })
                     .collect();
                 let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
-                super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
+                super::certified::doom_conflicting(&db, index, keys, if schema_change { None } else { Some(&tables) });
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
