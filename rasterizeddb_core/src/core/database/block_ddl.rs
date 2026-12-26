@@ -938,7 +938,10 @@ impl Database {
     /// ([`Database::block_drops_take`]). A `ROLLBACK` (to a savepoint before
     /// it too) then leaves the table as it was; dropped at once, a rolled-back
     /// drop destroyed the table and its rows.
-    pub(crate) async fn block_drop_defer(&self, root: TxId, drops: Vec<(String, String)>) -> Result<(), String> {
+    ///
+    /// `tx`: the block, or the savepoint the statement runs under. A Raft
+    /// group's entry of the block has the drop from here.
+    pub(crate) async fn block_drop_defer(&self, root: TxId, tx: TxId, drops: Vec<(String, String)>) -> Result<(), String> {
         for (table, _) in &drops {
             self.relation_for(
                 table,
@@ -962,6 +965,12 @@ impl Database {
         for (table, sql) in drops {
             let incarnation = self.incarnation_of(&table);
             let lasting = self.survives_a_crash(&table);
+            #[cfg(feature = "sharding_raft")]
+            if crate::core::shard::capture::active() {
+                crate::core::shard::capture::record_deferred_drop(self.id, tx, &sql);
+            }
+            #[cfg(not(feature = "sharding_raft"))]
+            let _ = tx;
             self.register(root, Undo::DropAtCommit { table, sql, incarnation }, lasting)?;
         }
         Ok(())

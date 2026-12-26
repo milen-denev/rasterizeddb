@@ -24737,13 +24737,10 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 /// Whether an index of this name exists anywhere in the database. Index
 /// names are database-wide, as in PostgreSQL.
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
-    // The drop is sent to the other members after the block it ends: they
+    // The drop is sent to the replication peers after the block it ends: they
     // still have the table, and the name, when the new index reaches them.
-    #[cfg(feature = "sharding_raft")]
-    let in_a_group = crate::core::shard::capture::active();
-    #[cfg(not(feature = "sharding_raft"))]
-    let in_a_group = false;
-    let gone = match database.replication.is_active() || in_a_group {
+    // (The members of a Raft group run it in its place.)
+    let gone = match database.replication.is_active() {
         true => Vec::new(),
         false => database.dropped_by_this_block(),
     };

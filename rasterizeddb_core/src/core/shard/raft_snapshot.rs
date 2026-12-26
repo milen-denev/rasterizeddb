@@ -199,7 +199,7 @@ fn safe_relative(p: &str) -> bool {
         && !p.contains(':')
 }
 
-fn raft_dir(root: &Path) -> PathBuf {
+pub(super) fn raft_dir(root: &Path) -> PathBuf {
     root.join("raft")
 }
 
@@ -250,7 +250,7 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// Writes `dir/name` durably, replacing it whole.
-fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(io_err(dir))?;
     let tmp = dir.join(format!("{name}.tmp"));
     let path = dir.join(name);

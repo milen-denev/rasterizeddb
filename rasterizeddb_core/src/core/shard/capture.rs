@@ -86,9 +86,54 @@ fn is_truncating() -> bool {
     TRUNCATING.try_with(|_| ()).is_ok()
 }
 
+tokio::task_local! {
+    /// Set over a committed block's `DROP TABLE` ([`deferred_drop`]).
+    static DEFERRED_DROP: ();
+}
+
+/// Runs `work`, a `DROP TABLE` a block deferred to its commit: the entry of
+/// the block has it already ([`record_deferred_drop`]).
+pub async fn deferred_drop<F: std::future::Future>(work: F) -> F::Output {
+    DEFERRED_DROP.scope((), work).await
+}
+
+/// Records `sql`, a `DROP TABLE` of one table that a block defers to its
+/// commit, where it stands among what the block does: run after the commit,
+/// it came too late for the entry, and the other members kept the table.
+/// `IF EXISTS`: a member that crashed inside the entry has dropped it already.
+pub fn record_deferred_drop(database: u64, tx: TxId, sql: &str) {
+    record(database, tx, Op::Ddl { sql: sql.replacen("DROP TABLE ", "DROP TABLE IF EXISTS ", 1) });
+}
+
+/// `ops` without the rows of a table that is dropped further on: they are of
+/// no use to a member, and one that crashed inside the entry has the table no
+/// more. Only where nothing but a `DROP TABLE` is between the two, as any other
+/// statement may read the rows, or keep them under another name.
+pub fn without_dropped_rows(ops: Vec<Op>) -> Vec<Op> {
+    let mut gone: Vec<String> = Vec::new();
+    let mut kept: Vec<Op> = Vec::with_capacity(ops.len());
+    for op in ops.into_iter().rev() {
+        match &op {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => {
+                if gone.contains(table) {
+                    continue;
+                }
+            }
+            Op::Ddl { sql } => match crate::core::rql::lexer_alter::parse_drop_table(sql) {
+                Ok((table, _)) => gone.push(table),
+                Err(_) => gone.clear(),
+            },
+        }
+        kept.push(op);
+    }
+    kept.reverse();
+    kept
+}
+
 /// Records `op`, stamped by transaction `tx` of database `database`.
 pub fn record(database: u64, tx: TxId, op: Op) {
     if is_temp(&op)
+        || DEFERRED_DROP.try_with(|_| ()).is_ok()
         || (is_truncating() && !matches!(op, Op::Ddl { .. }))
         || super::raft_apply::is_applying(database, tx)
         || super::certified::is_uncaptured()

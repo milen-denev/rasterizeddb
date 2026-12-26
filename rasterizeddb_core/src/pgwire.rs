@@ -75,7 +75,7 @@ mod startup_tests;
 #[cfg(test)]
 mod quiet_login_tests;
 #[cfg(test)]
-mod owner_tests;
+pub(crate) mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -18002,7 +18002,8 @@ where
         }
     };
     let names = drops.iter().map(|(table, _)| table.clone()).collect();
-    let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, drops)).await;
+    let tx = state.current_tx().unwrap_or(root);
+    let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, tx, drops)).await;
     if let Err(e) = deferred {
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(Deferral::Answered);
@@ -18024,6 +18025,9 @@ async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::T
     for drop in database.block_drops_take(root, None) {
         any = true;
         let run = crate::core::rql::executor::execute_in_txn(QueryPurpose::DropTable(drop.sql.clone()), database.clone(), root);
+        // (The other members of a Raft group have it from the block's entry.)
+        #[cfg(feature = "sharding_raft")]
+        let run = crate::core::shard::capture::deferred_drop(run);
         let resp = match drop.local {
             true => crate::replication::Replication::local_only(run).await,
             false => run.await,

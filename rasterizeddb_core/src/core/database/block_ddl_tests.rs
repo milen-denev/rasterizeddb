@@ -586,7 +586,7 @@ async fn a_rewrite_undo_that_fails_at_startup_refuses_the_table_and_retries() {
 async fn block_drop(db: &Arc<Database>, root: crate::core::mvcc::TxId, table: &str, sql: &str) {
     let (db2, table, sql) = (db.clone(), table.to_string(), sql.to_string());
     crate::core::mvcc::owner::under(&db.transactions, root, crate::core::mvcc::owner::OwnerKind::Block, async move {
-        db2.block_drop_defer(root, vec![(table, sql)]).await.expect("defer");
+        db2.block_drop_defer(root, root, vec![(table, sql)]).await.expect("defer");
     })
     .await;
 }

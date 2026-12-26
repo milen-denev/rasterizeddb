@@ -598,6 +598,11 @@ impl DatabaseCatalog {
         if !staged.join(DATABASE_MARKER_FILE).is_file() {
             return Err(format!("{} does not hold a database", staged.display()));
         }
+        #[cfg(feature = "sharding_raft")]
+        if let Some(root) = &self.root {
+            crate::core::shard::raft_apply::note_made(std::path::Path::new(root), name)
+                .map_err(|e| format!("could not create database \"{name}\": {e}"))?;
+        }
         // No record of this name's log wrote these files: its open starts a
         // `Replaced` generation, so no replay of the name's earlier log is
         // ever taken for theirs.
@@ -855,6 +860,12 @@ impl DatabaseCatalog {
                          and a database is never made over one here"
                     ));
                 }
+                // (Not of one adopted: the entries so far may be its own.)
+                #[cfg(feature = "sharding_raft")]
+                if !path.join(DATABASE_MARKER_FILE).is_file() {
+                    crate::core::shard::raft_apply::note_made(std::path::Path::new(root), name)
+                        .map_err(|e| format!("could not create database \"{name}\": {e}"))?;
+                }
                 tokio::fs::create_dir_all(&path)
                     .await
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
@@ -1069,6 +1080,12 @@ impl DatabaseCatalog {
                 "database \"{}\" is being accessed by {} other session(s)",
                 name, attached
             ));
+        }
+        // What the log of its Raft group has of it is passed over from here.
+        #[cfg(feature = "sharding_raft")]
+        if let Some(root) = &self.root {
+            crate::core::shard::raft_apply::note_dropped(std::path::Path::new(root), name)
+                .map_err(|e| format!("could not drop database \"{name}\": {e}"))?;
         }
         // Its replication slots go with it: one left behind would keep
         // the change stream on for a database that is gone. Only once the
@@ -1287,6 +1304,13 @@ fn keep_stream_marks(
     }
     std::fs::rename(&temp, &at)?;
     crate::core::wal::sync_parent_dir(&at)
+}
+
+/// Whether the last database `name` under `root` was dropped here, and none was
+/// created since ([`keep_stream_marks`]).
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn was_dropped(root: &std::path::Path, name: &str) -> bool {
+    root.join(STREAM_MARKS_DIR).join(name).is_file()
 }
 
 /// Seeds the log marks of a database being created as `name` in `dir` from

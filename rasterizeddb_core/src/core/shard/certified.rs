@@ -292,10 +292,12 @@ pub fn table_keys(db: &Database, table: &str) -> Result<TableKeys, String> {
 /// passes there is written by every other member. An open one with a schema
 /// change ends for any row of its tables all the same, and proposes nothing.
 ///
-/// `tables`: the tables the entry writes; `None` for a schema change, which
-/// dooms every open writer of the database (each would fail certification
-/// against it, and its table locks would hold the change up).
-pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
+/// `tables`: the tables the entry, `index`, writes; `None` for a schema change,
+/// which dooms every open writer of the database (each would fail certification
+/// against it, and its table locks would hold the change up). One that waits for
+/// its verdict is told that one now: it comes after `index`, and keeps the
+/// table locks the change needs until it knows.
+pub fn doom_conflicting(db: &Database, index: u64, keys: &[Key], tables: Option<&[&str]>) {
     let clashes = |theirs: &[Key]| {
         theirs.iter().any(|k| keys.iter().any(|f| f.hash == k.hash && certify::conflicts_with(k.kind).contains(&f.kind)))
     };
@@ -354,6 +356,14 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
         if doom_block(db, root, || ORIGINS.contains_key(&(db.name.clone(), root))) {
             DOOMS.fetch_add(1, Ordering::Relaxed);
             log::info!("certified replication: transaction {root} of {} changes the schema under a committed foreign write; aborted", db.name);
+        }
+    }
+    if tables.is_none() {
+        for mut origin in ORIGINS.iter_mut().filter(|o| o.db == db.id && o.decided.is_none()) {
+            origin.decided = Some((index, Verdict::Fail { with: index }));
+            if let Some(told) = origin.told.take() {
+                let _ = told.send(index);
+            }
         }
     }
 }
@@ -530,6 +540,7 @@ pub fn propose_commit(
         )));
     }
     let mut keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
+    let ops = super::capture::without_dropped_rows(ops);
     let (ops, stated) = as_every_member_applies(database, ops);
     if stated {
         // Every member takes an entry with a statement for a schema change,

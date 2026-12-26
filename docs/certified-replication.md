@@ -159,11 +159,24 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   itself; MySQL and SQL Server run through pgwire sessions; the native
   protocol's autocommit path wraps one in `BEGIN … COMMIT`
   (`NativeSession::run_alone`).
+- **`DROP TABLE` in a block is in the block's entry.** The node that runs it
+  drops the table after its commit; the entry has the statement in its place
+  among the block's changes, and the other members drop the table there. (It
+  was missing from the entry, in leader mode too, and a later `CREATE TABLE`
+  of the name halted them.) A commit that waits for its verdict while another
+  member's schema change is applied fails at once with 40001: it comes after
+  that change, which needs the block's table locks.
 - **Group commit.** The group's loop takes in every queued event before it
   drives the node, so concurrent proposals share one append, fsync and
   round trip. The hard state is rewritten only when the term or the vote
   changes. The commit index is relearned from the leader after a restart.
   An apply adds no sync of its own, because the Raft log is durable.
+- **Databases dropped by the only member** (leader mode too). The log keeps
+  the entries of a database that is dropped, and a restart reads them again.
+  A member that alone holds data notes in `raft/earlier_databases` through
+  which entry a name was a database it dropped, or one before the database of
+  that name it has now, and passes over those. An entry of a database that is
+  not there for another reason halts the member, as before.
 - **First-start rows.** Each node's own catalogues (its roles, its owner
   rows) are not captured, as under statement replication. A member may
   therefore hold such a row when another does not. The deletion of an owner's
