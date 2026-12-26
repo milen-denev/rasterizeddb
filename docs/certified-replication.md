@@ -263,6 +263,72 @@ has applied it. In certified mode it orders an entry of its own for that,
 which changes nothing on any member, so it needs a leader; without one it is
 refused and can be repeated.
 
+## 7d. Comparing the members of a group, and rebuilding one
+
+These apply to both modes (`leader` and `certified`), with every member on
+1.2.10 or later for the rebuilding. Stop the writes to the group first, and
+leave them stopped until the members agree.
+
+**Comparing.** `rdb_raft_applied_index` says how far a member has read the
+log, not that it holds every row. So compare the rows, table by table, on each
+member's own SQL port, in every database and as a superuser:
+
+```
+psql -h MEMBER -d DATABASE -c "COPY (SELECT * FROM orders) TO STDOUT" \
+  | LC_ALL=C sort | sha256sum
+```
+
+One table must give the same sum on every member. Counting its rows is not
+enough: a member can lack an `UPDATE`, or a `DELETE` and an `INSERT`. Where the
+sums differ, keep the sorted output of each member and `diff` the files.
+
+**Which member is right.** Where all but one agree, that one is wrong. Where
+all differ, the files show which rows. Rebuild from the member that is the most
+complete, keep the files, and write what it lacks by hand at the end. A row
+that one member alone has may be one that was deleted: look before you add it.
+
+**Rebuilding, in a group of three.** `G` is the member that is right, `X` the
+one to rebuild, `Y` the third.
+
+1. Stop all three.
+2. Move the data directory of `X` aside; do not delete it yet. Make an empty
+   one in its place, with the old one's `rasterizeddb.conf` if there is one,
+   and any key or certificate file that was kept there.
+3. Start `G` and `X`. Leave `Y` stopped. `G` is elected, because `X` has an
+   empty log, and `X` gets everything from it: the log, or a snapshot of `G`'s
+   data where the log was cut.
+4. Wait until both show the same applied index, and compare them.
+5. If `Y` is right, start it. If it is not, do step 2 for it now, and then start
+   it.
+6. Compare all three. Then let the writes begin. Remove the directories that
+   were moved aside when a backup has been made.
+
+**When the log does not go back to the beginning of the data.** A group that was
+made over servers with data in them has a log that begins after that data. An
+empty member cannot be filled from such a log, and halts. It needs the snapshot,
+which is taken only once the log was cut. Look at `rdb_raft_snapshot_index` of
+`G` before step 1. If it is 0 and the group was made that way, start `G` and `Y`
+with a small `--raft-log-keep` (20, say) and wait until it is above 0 on `G`:
+the log is cut once it holds more than twice that many entries. Then go on with
+step 1, and take the option out again at the end.
+
+Three things to keep to:
+
+- **Never have two empty members at once.** In a group of three they are a
+  majority, and could elect one another.
+- **Do not empty a member while the others run on.** The leader takes it for
+  up to date until another leader is elected, and it stays empty. A snapshot is
+  also a copy of whichever member leads, so a wrong one that leads makes
+  another wrong one.
+- **Not for a database under a customer-controlled key.** A snapshot does not
+  carry it; that replica is relocated from a backup.
+
+In a group with a witness, start `G` and the witness first, and `X` when `G`
+leads (`rdb_raft_leader 1`): the witness votes and holds no rows. In a larger
+group, give every member `--raft-preferred-leader` with the id of `G` while you
+rebuild, stop all, start `G` and as many of the others as a majority needs, none
+of them empty, and start the empty member when `G` leads.
+
 ## 8. Configuration
 
 ```

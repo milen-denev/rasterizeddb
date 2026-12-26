@@ -77,6 +77,7 @@ Upgrade one node at a time. Before each restart, take the node out of the load b
 
 - In a majority cluster, restart nodes one at a time so that a majority always stands.
 - In a certified cluster, restart the Raft leader last; the others elect a new leader when it stops.
+- **Stop the writes first where members of a Raft group run 1.2.9 or earlier**, in both Raft modes. A member that such a release stops while rows are written can come back without some of them. The steps are in the [release notes of 1.2.10](../RELEASES.md#the-update).
 - Nodes of two adjacent releases replicate with each other for the length of an upgrade. Read the release's [upgrade notes](../RELEASES.md) first.
 
 ## One server
