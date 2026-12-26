@@ -18176,6 +18176,18 @@ where
             fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has dropped tables").await?;
             return Ok(Some(true));
         }
+        // Its ROLLBACK PREPARED, perhaps after a restart, has no copy to put
+        // the values back from; the block's own ROLLBACK has.
+        if !tx.failed && database.block_loses_values(tx.id) {
+            fail_statement(
+                state,
+                stream,
+                "0A000",
+                "cannot PREPARE a transaction that has dropped a column or changed a column to a type that does not keep its values",
+            )
+            .await?;
+            return Ok(Some(true));
+        }
         let _unbroken = crate::core::cancel::unbroken();
         let mut t = state.transaction.take().expect("checked above");
         state.end_block_settings(&t);

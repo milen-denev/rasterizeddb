@@ -228,6 +228,47 @@ pub(crate) struct Step {
     /// (`Replication::local_only`): a deferred drop then runs as one too,
     /// its table being on no peer.
     local: bool,
+    /// The statement dropped a column, or gave one a type that does not keep
+    /// its values ([`Database::block_loses_values`]).
+    loses: bool,
+}
+
+/// Whether a column of `field`'s type keeps every value it holds when it
+/// becomes `written`, the `TYPE` clause after its keyword: what the new type
+/// cannot hold is an error there, not a shorter value.
+fn keeps_values(field: &crate::core::row::schema::SchemaField, written: &str) -> bool {
+    use crate::core::db_type::DbType;
+    let integer = |t: &DbType| {
+        matches!(
+            t,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 | DbType::U128
+        )
+    };
+    let words: Vec<&str> = written.split_whitespace().collect();
+    if words.iter().any(|w| w.eq_ignore_ascii_case("USING")) {
+        return false;
+    }
+    let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words) else { return false };
+    match &to {
+        // `character(n)` alone cuts trailing spaces.
+        DbType::STRING => ["TEXT", "VARCHAR", "CHARACTER VARYING"]
+            .iter()
+            .any(|t| written.trim_start().get(..t.len()).is_some_and(|w| w.eq_ignore_ascii_case(t))),
+        to if integer(to) => integer(&field.db_type),
+        DbType::DECIMAL => match crate::core::rql::type_modifier::parse_numeric_modifier(written) {
+            Some(Ok((_, scale))) => {
+                integer(&field.db_type)
+                    || (field.db_type == DbType::DECIMAL && field.scale.is_some_and(|held| u32::from(scale) >= held))
+            }
+            Some(Err(_)) => false,
+            None => {
+                integer(&field.db_type)
+                    || (field.db_type == DbType::DECIMAL
+                        && field.scale.unwrap_or_default() <= crate::core::value_codec::DECIMAL_SCALE)
+            }
+        },
+        _ => false,
+    }
 }
 
 pub(super) fn intent_path(root: &str, tx: TxId, seq: u32) -> PathBuf {
@@ -641,13 +682,69 @@ impl Database {
         // row: recovery reads an intent's transaction as uncommitted, and
         // undoes its DDL, unless the commit is recorded.
         self.transactions.mark_wrote(root);
-        for (table, set) in &existing {
+        let loses = self.alter_loses_values(root, sql);
+        for (at, (table, set)) in existing.iter().enumerate() {
             self.hold_aside(root, table, *set).await?;
+            // The first is the altered table; the others, tables its keys name.
+            if at == 0
+                && loses
+                && let Some(mut steps) = self.block_ddl.get_mut(&root)
+                && let Some(step) = steps.last_mut()
+            {
+                step.loses = true;
+            }
         }
         for table in created {
             self.register(root, Undo::Drop { table }, true)?;
         }
         Ok(true)
+    }
+
+    /// Whether `sql`, an `ALTER TABLE` of block `root` about to run, drops a
+    /// column or gives one a type that does not keep its values. Not for a
+    /// table the block itself made.
+    fn alter_loses_values(&self, root: TxId, sql: &str) -> bool {
+        use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+        // Not an ALTER TABLE, or one the statement itself refuses.
+        let Ok(actions) = parse_alter_table_actions(sql) else { return false };
+        let Some(table) = actions.first().map(|a| a.table_name.clone()) else { return false };
+        if self.made_by_block(root, &table) {
+            return false;
+        }
+        let Some(view) = self.schema_view(&table) else { return true };
+        let field = |name: &str| view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+        actions.iter().any(|a| match &a.action {
+            // `IF EXISTS` of a column that is not there drops nothing.
+            AlterAction::DropColumn { name, if_exists } => !*if_exists || field(name).is_some(),
+            AlterAction::AlterColumn { name, detail } => match detail.trim_start().split_at_checked(4) {
+                Some((word, written)) if word.eq_ignore_ascii_case("TYPE") => !field(name).is_some_and(|f| keeps_values(f, written)),
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+
+    /// Whether block `root` created `table`, whatever it was called then.
+    fn made_by_block(&self, root: TxId, table: &str) -> bool {
+        let Some(steps) = self.block_ddl.get(&root) else { return false };
+        let mut name = table.to_string();
+        for step in steps.iter().rev() {
+            match &step.undo {
+                Undo::Renamed { from, to } if *to == name => name = from.clone(),
+                Undo::Drop { table } if *table == name => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the DDL of block `root` that stands dropped a column or
+    /// changed a type so that values are lost. A block's ROLLBACK puts them
+    /// back from the copies it holds aside; a prepared transaction has none
+    /// (`Database::block_ddl_commit` runs at its PREPARE).
+    #[cfg_attr(not(feature = "sharding_2pc"), allow(dead_code))]
+    pub(crate) fn block_loses_values(&self, root: TxId) -> bool {
+        self.block_ddl.get(&root).is_some_and(|steps| steps.iter().any(|s| s.loses))
     }
 
     /// Before block `root` renames `from` to `to` (2026-11-12): its schema
@@ -734,6 +831,7 @@ impl Database {
             hold,
             _pause: pause.map(std::sync::Arc::new),
             local: crate::replication::Replication::is_local_only(),
+            loses: false,
         });
         Ok(seq)
     }
@@ -1578,7 +1676,7 @@ pub(super) async fn recover_files(
                 later.push(Recovered::Undo(tx, Vec::new()));
             }
             // Newest first here; reversed below, as `undo_steps` takes them.
-            group.push(Step { undo, intent: Some(path), seq: 0, hold: None, _pause: None, local: false });
+            group.push(Step { undo, intent: Some(path), seq: 0, hold: None, _pause: None, local: false, loses: false });
             continue;
         }
         let done = match (&undo, committed(tx)) {
