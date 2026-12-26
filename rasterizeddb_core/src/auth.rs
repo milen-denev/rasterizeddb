@@ -1836,19 +1836,18 @@ impl Drop for RoleSlot {
     }
 }
 
-/// Admits a session that authenticated as `role` (roles plan R2): refused
-/// past its `VALID UNTIL` when a password was proven (28P01, as
-/// PostgreSQL's), or beyond its `CONNECTION LIMIT` (53300). A superuser is
-/// held to neither limit, as in PostgreSQL. A role with no limit counts
-/// nothing, so the common case takes no lock.
-pub async fn admit_role_login(
+/// Whether `role`, which authenticated, may open a session in `database`:
+/// refused without CONNECT on it (42501), and past its `VALID UNTIL` when a
+/// password was proven (28P01, as PostgreSQL's). A superuser is held to
+/// neither, as in PostgreSQL. Returned is its `CONNECTION LIMIT`.
+pub async fn role_may_connect(
     database: &rclite::Arc<crate::core::database::Database>,
     role: &str,
     superuser: bool,
     by_password: bool,
-) -> Result<RoleSlot, (&'static str, String)> {
+) -> Result<Option<u64>, (&'static str, String)> {
     if superuser {
-        return Ok(RoleSlot(None));
+        return Ok(None);
     }
     // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
     // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
@@ -1870,7 +1869,19 @@ pub async fn admit_role_login(
     {
         return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
     }
-    let Some(limit) = attrs.conn_limit else {
+    Ok(attrs.conn_limit)
+}
+
+/// Admits a session that authenticated as `role` (roles plan R2): refused
+/// as [`role_may_connect`] says, or beyond its `CONNECTION LIMIT` (53300). A
+/// role with no limit counts nothing, so the common case takes no lock.
+pub async fn admit_role_login(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    superuser: bool,
+    by_password: bool,
+) -> Result<RoleSlot, (&'static str, String)> {
+    let Some(limit) = role_may_connect(database, role, superuser, by_password).await? else {
         return Ok(RoleSlot(None));
     };
     let key = (database.name.clone(), role.to_string());
