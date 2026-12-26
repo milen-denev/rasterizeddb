@@ -2653,7 +2653,7 @@ async fn a_default_follows_its_renamed_sequence() {
     act_as(&mut s, Some("alice"));
     ok(&db, &mut s, "CREATE SEQUENCE q").await;
     ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY DEFAULT nextval('q'), v INT)").await;
-    ok(&db, &mut s, "CREATE TABLE u (id INT PRIMARY KEY, w INT DEFAULT nextval('q') + 100)").await;
+    ok(&db, &mut s, "CREATE TABLE u (id INT PRIMARY KEY, w INT DEFAULT 100 + nextval('q'))").await;
     ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
     ok(&db, &mut s, "ALTER SEQUENCE q RENAME TO r").await;
     ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;

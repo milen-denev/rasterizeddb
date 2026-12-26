@@ -638,8 +638,11 @@ fn prepared_before_start(database: &Database) -> Vec<TxId> {
 async fn seen_by_prepared(database: &Arc<Database>, tx: TxId) -> Result<Vec<SequenceDef>, String> {
     use crate::core::mvcc::owner::{OwnerKind, statement};
     // An owner of this read alone: it would leave the transaction with a
-    // table lock more, kept to its end.
-    statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx))).await
+    // table lock more, kept to its end. And snapshots of its own: this runs
+    // inside the first statement that names a sequence, whose reads, and those
+    // of the next prepared transaction, would share the one taken here.
+    let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx)));
+    crate::core::rql::statement_snapshot::apart(read).await
 }
 
 /// The sequences whose rows `tx`, prepared before this start, has written

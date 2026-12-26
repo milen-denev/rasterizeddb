@@ -1899,8 +1899,9 @@ async fn given_by_prepared(database: &Arc<Database>) -> Result<std::collections:
     let prepared: Vec<TxId> = database.prepared()?.into_values().collect();
     for tx in prepared {
         // An owner of this read alone: it would leave the transaction with a
-        // table lock more, kept to its end.
+        // table lock more, kept to its end. And a snapshot of its own.
         let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, Some(tx)));
+        let read = crate::core::rql::statement_snapshot::apart(read);
         given.extend(read.await?.into_iter().filter(|r| r.privilege == "OWNER").map(|r| r.relation));
     }
     Ok(given)

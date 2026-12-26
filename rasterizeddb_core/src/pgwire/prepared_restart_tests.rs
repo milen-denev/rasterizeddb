@@ -110,7 +110,8 @@ async fn statements_do_not_wait_for_a_prepared_transactions_sequences() {
         ok(&db, &mut s, &format!("CREATE SEQUENCE {name}")).await;
         assert_eq!(next(&db, &mut s, name).await, 1);
     }
-    prepare(&db, &mut s, "altered", &["ALTER SEQUENCE altered INCREMENT BY 10"]).await;
+    ok(&db, &mut s, "CREATE TABLE unseen (id INT PRIMARY KEY)").await;
+    prepare(&db, &mut s, "altered", &["ALTER SEQUENCE altered INCREMENT BY 10", "INSERT INTO unseen VALUES (1)"]).await;
     prepare(&db, &mut s, "kept", &["ALTER SEQUENCE kept INCREMENT BY 10"]).await;
     prepare(&db, &mut s, "dropped", &["DROP SEQUENCE dropped"]).await;
     prepare(&db, &mut s, "named", &["ALTER SEQUENCE named RENAME TO called"]).await;
@@ -121,6 +122,10 @@ async fn statements_do_not_wait_for_a_prepared_transactions_sequences() {
     let db = open(&path).await;
     let mut s = session(&db);
     let work = async {
+        // The first statement reads the sequences of all of them, and sees no
+        // row of theirs.
+        let first = "SELECT (SELECT count(*) FROM unseen) FROM (SELECT nextval('plain')) p";
+        assert_eq!(first_cell(&db, &mut s, first).await.as_deref(), Some("0"));
         assert!(next(&db, &mut s, "plain").await > 1);
         // Past what its row has ahead, too.
         let mut dropped = 1;
