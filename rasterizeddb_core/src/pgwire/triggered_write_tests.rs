@@ -155,6 +155,54 @@ async fn a_body_that_runs_on_is_asked() {
     assert_eq!(turns, 100);
 }
 
+/// An expression whose reading doubles at every level ends with its
+/// statement as an ordinary error, and writes nothing.
+#[test]
+fn an_expression_without_an_end_ends_with_its_statement() {
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = crate::replication::test_support::in_memory_database().await;
+            let mut s = session(&db);
+            ok(&db, &mut s, "CREATE TABLE deep (id int PRIMARY KEY, b boolean)").await;
+            ok(&db, &mut s, "SET statement_timeout = 300").await;
+            let e = format!("{}true{}", "(".repeat(40), "::int BETWEEN 0 AND 1)".repeat(40));
+            for sql in [
+                format!("SELECT {e}"),
+                format!("SELECT id FROM deep WHERE {e}"),
+                format!("INSERT INTO deep VALUES (1, {e})"),
+                format!("CREATE TABLE deeper (id int, CHECK ({e}))"),
+            ] {
+                let began = std::time::Instant::now();
+                let said = send(&db, &mut s, &sql).await.unwrap_err();
+                assert!(said.contains("57014") && said.contains("statement timeout"), "{}: {said}", &sql[..30]);
+                assert!(began.elapsed() < std::time::Duration::from_secs(20), "{}", &sql[..30]);
+            }
+            assert_eq!(one(&db, &mut s, "SELECT count(*) FROM deep").await, "0");
+        });
+    };
+    // (Polled on this thread, whose stack it is.)
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// A cancel that a lookup of the engine's met is reported as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_without_a_code_is_57014() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    for (given, message, code) in [
+        ("XX000", "canceling statement due to user request", "C57014"),
+        ("XX000", "canceling statement due to lock timeout", "C55P03"),
+        ("XX000", "something else", "CXX000"),
+        ("42601", "canceling statement due to user request", "C42601"),
+    ] {
+        let mut s = session(&db);
+        let mut sent = std::io::Cursor::new(Vec::<u8>::new());
+        super::fail_statement(&mut s.state, &mut sent, given, message).await.unwrap();
+        let sent = String::from_utf8_lossy(sent.get_ref()).into_owned();
+        assert!(sent.contains(code), "{given} {message}: {sent}");
+    }
+}
+
 /// What a client nests past any written statement is one error: of its text,
 /// by the look every front end takes at it first, and of a text it computes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
