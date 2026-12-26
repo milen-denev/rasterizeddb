@@ -1236,7 +1236,8 @@ async fn dropped_in_blocks_child() {
     for db in [&db, &other_db] {
         assert_eq!(there(db), [true, true, false, true, false, true, false]);
     }
-    assert!(capture::open_transactions(db.id).is_empty(), "the later run left something");
+    let left = capture::open_transactions(db.id);
+    assert!(left.is_empty(), "the later run left {left:?}");
     // What would find the dropped table here alone.
     for sql in [
         "CREATE INDEX i ON gone (id)",
