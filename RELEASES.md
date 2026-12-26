@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.10 (not released yet)
+## 1.2.10 (2026-12-26)
 
 A release of corrections. It repairs faults that could lose or change stored data, checks the rights of roles in more places, and keeps the customers of a shared server further apart.
 
