@@ -191,7 +191,7 @@ On a server with a tenancy policy:
 | 42601 | An empty name for a function, procedure, type, domain or sequence, and a function called `row` or `date` without quotes or a schema | A name; `public.date(x)` |
 | 42601 | `PREPARE` of a `PREPARE`, `EXECUTE`, `DEALLOCATE`, `EXPLAIN`, `COPY` or `DECLARE` | The statement itself |
 | 42601, 42883 | A table's name that is not written as one (`a..t`), and a table called like a function (`FROM t()`) | `FROM t` |
-| 1235 (MySQL), an error of the statement (SQL Server) | A write that names a table of another database of the server. It was run on this database's table of that name | `USE` that database first |
+| 1235 (MySQL), an error of the statement (SQL Server) | A write that names a table of another database that the login can see. It was run on this database's table of that name | `USE` that database first |
 | 0A000 | Reading, writing or altering a table or a view whose name has a tab or a line break in it, for a role that is not a superuser | Rename it as a superuser |
 | 54001 | A statement nested too deep, see below | A flatter statement |
 
@@ -207,7 +207,7 @@ On a server with a tenancy policy:
 - **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
 - **A native connection stays with the database it logged in to.** One that has run nothing yet when that database is dropped, and another is made under the name, is closed with 57P01: log in again.
 - **An empty statement in the extended protocol** is answered with EmptyQueryResponse. It was an error (26000).
-- **A query ends when its client disconnects**, also when the client closes at once or closes its sending side while it waits. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, within its `statement_timeout`.
+- **A query ends when its client disconnects**, also when the client closes at once or closes its sending side while it waits. So do `DO`, `CALL` and functions called in a query, until they have written something outside a transaction block. A statement that writes goes on to its end, within its `statement_timeout`.
 
 **Limits**
 
@@ -217,7 +217,7 @@ On a server with a tenancy policy:
 - **A cancelled statement answers 57014 where it answered XX000**, and one that met its lock timeout 55P03. A statement of many kilobytes that is stopped while its text is still being read may lose its connection too (FATAL 57014): reconnect, and send it in smaller parts.
 - **Triggers that fire each other end with 54001** after some 350 levels, one inside the other. A chain that needs more has to be written as a loop.
 - **A result that is too large is an error.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets, collecting aggregates (`array_agg`, `string_agg`) and long statements ask for their memory before they take it, and fail with 53200 when there is none: run them again, or in smaller parts.
-- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. Outside a transaction block a loop is asked after its first 100 turns, and a body that has written is not stopped between two statements.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. Outside a transaction block a loop is asked after its first 100 turns. One that has written there goes on after `statement_timeout` and after its client has left, since what it wrote stays: only a cancel stops it then. Where customers share the server, it also stops at its timeout once it has turned 100 times without writing. Put such a job in `BEGIN … COMMIT` to have it stopped and undone as one.
 - **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
 

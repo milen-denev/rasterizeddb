@@ -142,6 +142,8 @@ pub struct StatementCancel {
     read_too_far: std::sync::atomic::AtomicBool,
     /// Bodies and turns of loops its PL/pgSQL ran ([`turn`]).
     turns: AtomicU64,
+    /// How many of them there were when a body last wrote ([`has_written`]).
+    wrote_at: AtomicU64,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
     unbroken: std::sync::atomic::AtomicU32,
     /// Relations made for this statement alone and not dropped yet
@@ -267,6 +269,7 @@ impl StatementCancel {
             ended_reading: std::sync::atomic::AtomicBool::new(false),
             read_too_far: std::sync::atomic::AtomicBool::new(false),
             turns: AtomicU64::new(0),
+            wrote_at: AtomicU64::new(0),
             unbroken: std::sync::atomic::AtomicU32::new(0),
             temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
@@ -791,16 +794,39 @@ const TURNS_FREELY: u64 = 100;
 /// [`step`] for the body of a function, or a turn of a loop in one or in a
 /// `DO` block, outside a transaction block. What the body wrote is committed
 /// as it goes, so one that has all but ended is not failed for the time its
-/// last write took: only one that runs on, turn after turn, is.
+/// last write took: only one that runs on, turn after turn, is. And one that
+/// has written is ended by who asks for it (a cancel), not by its time or a
+/// client that left: that would leave half of what it does, and done again
+/// it is there twice. Where customers share the server it still is once it
+/// runs on without writing.
 pub async fn turn() -> Result<(), EvalError> {
+    turn_where(crate::core::policy_hooks::installed()).await
+}
+
+pub(crate) async fn turn_where(shared: bool) -> Result<(), EvalError> {
     let asks = STATEMENT_CANCEL
-        .try_with(|c| c.turns.fetch_add(1, Ordering::Relaxed) >= TURNS_FREELY)
+        .try_with(|c| {
+            let turns = c.turns.fetch_add(1, Ordering::Relaxed);
+            let wrote_at = c.wrote_at.load(Ordering::Relaxed);
+            let told = || !matches!(c.asked(), None | Some(CancelReason::Timeout | CancelReason::ClientWentAway));
+            turns >= TURNS_FREELY && (wrote_at == 0 || told() || (shared && turns.saturating_sub(wrote_at) >= TURNS_FREELY))
+        })
         .unwrap_or(false);
     if asks {
         return step().await;
     }
     give_turn().await;
     Ok(())
+}
+
+/// A body outside a transaction block has run `sql`: what that wrote stays,
+/// whatever becomes of the body ([`turn`]).
+pub(crate) fn has_written(sql: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if writes(sql) {
+            c.wrote_at.store(c.turns.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+        }
+    });
 }
 
 /// The same from inside one long computation of a value (a power of a

@@ -160,6 +160,65 @@ async fn a_body_that_runs_on_is_asked() {
     assert_eq!(turns, 100);
 }
 
+/// A loop that writes outside a transaction block runs to its end when its
+/// time is up: half of what it writes stayed, and written again it was there
+/// twice. Inside one it is stopped, and nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_that_has_written_is_not_ended_by_its_time() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE w (k int, v int)").await;
+    ok(&db, &mut s, "CREATE FUNCTION fill(b int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE i int := 0; BEGIN WHILE i < 300 LOOP i := i + 1; INSERT INTO w VALUES (b, i); END LOOP; RETURN i; END $$").await;
+    for (k, sql) in [
+        "DO $$ BEGIN FOR i IN 1..300 LOOP INSERT INTO w VALUES (0, i); END LOOP; END $$",
+        "SELECT fill(1)",
+        "DO $$ BEGIN FOR i IN 1..300 LOOP EXECUTE 'INSERT INTO w VALUES (2, 1)'; END LOOP; END $$",
+        "DO $$ BEGIN FOR i IN 1..299 LOOP INSERT INTO w VALUES (3, i); END LOOP; FOR i IN 1..300 LOOP NULL; END LOOP; INSERT INTO w VALUES (3, 0); END $$",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, "SET statement_timeout = 5").await;
+        let ran = send(&db, &mut s, sql).await;
+        ok(&db, &mut s, "SET statement_timeout = 0").await;
+        assert!(ran.is_ok(), "{sql}: {ran:?}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM w WHERE k = {k}")).await, "300", "{sql}");
+    }
+}
+
+/// What ends the turns of a body that has written: who asks for it, and
+/// where customers share the server also that it writes no more.
+#[tokio::test]
+async fn a_body_that_has_written_is_asked_for_less() {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, has_written, turn_where};
+    let turns = |shared: bool, writes_until: u64, told_at: Option<u64>| {
+        let late = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+        STATEMENT_CANCEL.scope(late.clone(), async move {
+            let mut turns = 0;
+            while turns < 1000 {
+                if told_at == Some(turns) {
+                    late.flag(CancelReason::UserRequest);
+                }
+                if turn_where(shared).await.is_err() {
+                    break;
+                }
+                turns += 1;
+                if turns <= writes_until {
+                    has_written("INSERT INTO w VALUES (1)");
+                } else {
+                    has_written("SELECT 1");
+                }
+            }
+            turns
+        })
+    };
+    assert_eq!(turns(false, 0, None).await, 100);
+    assert_eq!(turns(false, 1, None).await, 1000);
+    assert_eq!(turns(false, 1, Some(400)).await, 400);
+    assert_eq!(turns(true, 1000, None).await, 1000);
+    assert_eq!(turns(true, 300, None).await, 400);
+}
+
 /// An expression whose reading doubles at every level ends with its
 /// statement as an ordinary error, and writes nothing.
 #[test]

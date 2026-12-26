@@ -1040,6 +1040,9 @@ async fn run_statements(
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failed(state, e))),
                 };
+                if !undone {
+                    crate::core::cancel::has_written(&text);
+                }
                 let first = found.rows.into_iter().next();
                 if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, first) {
                     return Ok(Err(e));
@@ -1076,6 +1079,9 @@ async fn run_statements(
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failed(state, e))),
                 };
+                if !undone {
+                    crate::core::cancel::has_written(&dynamic);
+                }
                 let first = found.rows.into_iter().next();
                 if let Err(e) = assign_row(database, vars, &targets, &found.names, &found.types, first) {
                     return Ok(Err(e));
@@ -1116,6 +1122,9 @@ async fn run_statements(
                 }
                 if let Err(e) = Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
                     return Ok(Err(failed(state, e)));
+                }
+                if !undone {
+                    crate::core::cancel::has_written(&text);
                 }
                 // A `DO` block's schema changes, for a branch's DDL log
                 // (`branch_ddl`); a trigger's are its statement's business.
