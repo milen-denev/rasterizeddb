@@ -6575,7 +6575,10 @@ fn rewrite_definition(
         unique_keys: table_schema
             .unique_keys
             .iter()
-            .filter(|k| match k.condition(schema) {
+            .filter(|k| match {
+                let _whole = crate::core::cancel::unbroken();
+                k.condition(schema)
+            } {
                 Ok(_) => true,
                 Err(e) => {
                     info!("unique index {} not carried across the rewrite: {}", k.describe(), e);
@@ -8835,6 +8838,7 @@ fn checks_stay_enforced(
     retyped: &crate::core::row::schema::SchemaField,
     declared: &str,
 ) -> Result<(), String> {
+    let _whole = crate::core::cancel::unbroken();
     let after: Vec<crate::core::row::schema::SchemaField> = schema
         .fields
         .iter()
@@ -19164,6 +19168,24 @@ impl Drop for ModeRelease {
     }
 }
 
+/// How long a `VACUUM FULL` of every table waits for one of the engine's
+/// catalogues ([`waited_for_briefly`]) before it leaves it out.
+const CATALOGUE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a `VACUUM FULL` that names no table waits for `name` only a
+/// moment: a catalogue of the engine's. A block holds it from its first
+/// statement that read it, and what a later statement of the block reads
+/// again under an owner of its own (`triggers::may_have_triggers`) queues
+/// behind the VACUUM, which waits for the block: nobody would go on, and no
+/// cycle of one owner's locks shows it.
+fn waited_for_briefly(name: &str) -> bool {
+    name.starts_with("__rdb_") || name == crate::auth::ROLE_TABLE
+}
+
+fn is_lock_timeout(message: &str) -> bool {
+    message.contains("canceling statement due to lock timeout")
+}
+
 /// One table's own lock owner for a bare autocommit `VACUUM` (finding L6):
 /// begun for the table and ended, its lock released, when the table is done,
 /// as PostgreSQL vacuums each table in a transaction of its own.
@@ -19758,6 +19780,9 @@ fn compile_check_cached(
     }) {
         return Ok(hit);
     }
+    // Read whole: the write goes on without a check that cannot be read, and
+    // what is made of it here is kept.
+    let _whole = crate::core::cancel::unbroken();
     let compiled = std::sync::Arc::new(compile_check(expression, fields)?);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -19835,6 +19860,11 @@ pub(crate) fn compile_check(
                 }
             }
         }
+    }
+    // One whose reading ended with its statement is not a check that cannot
+    // be read, which is kept unenforced below.
+    if let Some(ended) = crate::core::cancel::ended_reading() {
+        return Err(ended.to_string());
     }
     match compiled {
         // What none of the readers takes, around a regular expression, is
@@ -20255,6 +20285,8 @@ impl UpdateRowChecks {
             return out;
         }
 
+        // Read whole, as in `compile_check_cached`.
+        let _whole = crate::core::cancel::unbroken();
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
             let Ok(compiled) = compile_check(&constraint.expression, &schema.fields) else {
                 continue;
@@ -29833,8 +29865,19 @@ async fn execute_with_need_inner(
                         return ddl_error(&format!("cannot parse {sql}"));
                     };
                     let rewrite = Box::pin(execute(purpose, database.clone()));
-                    let response = crate::core::rights::engine_step(crate::core::rights::Step::Vacuum, rewrite).await;
+                    let rewrite = crate::core::rights::engine_step(crate::core::rights::Step::Vacuum, rewrite);
+                    let brief = request.table_name.is_none() && waited_for_briefly(&name);
+                    let response = if brief {
+                        crate::core::cancel::locks_at_most(CATALOGUE_LOCK_WAIT, rewrite).await
+                    } else {
+                        rewrite.await
+                    };
                     if response.first() == Some(&3u8) {
+                        let message = String::from_utf8_lossy(&response[1..]).into_owned();
+                        if brief && is_lock_timeout(&message) {
+                            crate::core::notice::push("WARNING", "01000", format!("VACUUM skipped table \"{name}\": {message}"));
+                            continue;
+                        }
                         return response;
                     }
                 }
@@ -29852,15 +29895,24 @@ async fn execute_with_need_inner(
                 // VACUUM takes each table under an owner of its own and gives
                 // it back when it moves on, so it never holds every table at
                 // once.
-                let relation = match Box::pin(vacuum_lock(
+                let locking = Box::pin(vacuum_lock(
                     &database,
                     &name,
                     request.full,
                     request.table_name.is_none(),
-                ))
-                .await
-                {
+                ));
+                let brief = request.full && request.table_name.is_none() && waited_for_briefly(&name);
+                let locked = if brief {
+                    crate::core::cancel::locks_at_most(CATALOGUE_LOCK_WAIT, locking).await
+                } else {
+                    locking.await
+                };
+                let relation = match locked {
                     Ok(relation) => relation,
+                    Err(e) if brief && is_lock_timeout(&e) => {
+                        crate::core::notice::push("WARNING", "01000", format!("VACUUM FULL skipped table \"{name}\": {e}"));
+                        continue;
+                    }
                     Err(e) => {
                         let mut result = vec![3u8];
                         result.extend_from_slice(e.as_bytes());
@@ -30190,6 +30242,9 @@ async fn execute_with_need_inner(
                 }
             };
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            if let Some(e) = crate::core::cancel::out_of_memory() {
+                return ddl_error(e);
+            }
 
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
@@ -30863,6 +30918,9 @@ async fn execute_partitioned_delete(
         }
     }
     let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    if let Some(e) = crate::core::cancel::out_of_memory() {
+        return ddl_error(e);
+    }
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,

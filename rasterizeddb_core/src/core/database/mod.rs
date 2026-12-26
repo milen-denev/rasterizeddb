@@ -8784,6 +8784,13 @@ fn timed_out_answer(
     mut response: Vec<u8>,
     signal: &crate::core::cancel::StatementCancel,
 ) -> Vec<u8> {
+    // What a reader made of an expression it was not let finish is not the
+    // statement's error.
+    if response.first() == Some(&3)
+        && let Some(ended) = signal.ended_reading()
+    {
+        response = error_response(ended);
+    }
     let said: &[u8] = match signal.tripped() {
         Some(crate::core::cancel::CancelReason::Timeout) => b"statement timeout",
         Some(crate::core::cancel::CancelReason::UserRequest) => b"user request",
@@ -9360,6 +9367,9 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
         return match crate::core::rql::no_from::parse(query) {
             Some(Ok(select)) => match select.wait().await.and_then(|()| select.rows()) {
                 Ok(rows) => {
+                    if let Some(ended) = crate::core::cancel::ended_reading() {
+                        return error_response(ended);
+                    }
                     let mut response = vec![2u8];
                     for row in &rows {
                         row.extend_serialized(&mut response);
@@ -9380,6 +9390,9 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     // A named owner for the native protocol's statements (§7 Owner;
     // finding L3): never `FROZEN_TX`, and one per statement.
     let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
+    if read && let Some(ended) = crate::core::cancel::ended_reading() {
+        return error_response(ended);
+    }
     // The rows typed by their columns (`pgwire::native_retag`), from the
     // statement's description, read only when a cell may need it. A write's
     // `RETURNING` rows too: they are read from storage as a SELECT's are, and

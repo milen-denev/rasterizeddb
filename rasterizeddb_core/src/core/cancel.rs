@@ -134,6 +134,12 @@ pub struct StatementCancel {
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     /// What its passes read of long texts ([`text_read`]).
     text_read: AtomicU64,
+    /// Expressions and conditions its readers were called for
+    /// ([`expression_read`]), and whether they were told to stop.
+    expressions_read: AtomicU64,
+    ended_reading: std::sync::atomic::AtomicBool,
+    /// Bodies and turns of loops its PL/pgSQL ran ([`turn`]).
+    turns: AtomicU64,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
     unbroken: std::sync::atomic::AtomicU32,
     /// Relations made for this statement alone and not dropped yet
@@ -255,6 +261,9 @@ impl StatementCancel {
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
             text_read: AtomicU64::new(0),
+            expressions_read: AtomicU64::new(0),
+            ended_reading: std::sync::atomic::AtomicBool::new(false),
+            turns: AtomicU64::new(0),
             unbroken: std::sync::atomic::AtomicU32::new(0),
             temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
@@ -302,10 +311,23 @@ impl StatementCancel {
         self
     }
 
-    /// What the statement is taken to hold: what it charged, and what it was
-    /// given for its text.
+    /// What the statement is taken to hold: what it charged, what it was
+    /// given for its text, and the trees its readers made of expressions.
     pub fn holding(&self) -> u64 {
-        self.charged().saturating_add(self.reserved)
+        // (Counted only past what any statement reads: the guard ends the
+        // oldest of those that hold nothing counted.)
+        let trees = self.expressions_read.load(Ordering::Relaxed).saturating_sub(EXPRESSIONS_FREELY).saturating_mul(EXPRESSION_BYTES);
+        self.charged().saturating_add(self.reserved).saturating_add(trees)
+    }
+
+    /// The error of a statement whose expressions were not read to the end,
+    /// for it was asked to stop ([`expression_read`]). `None` within an
+    /// [`unbroken`] step, whose expressions are read whole.
+    pub(crate) fn ended_reading(&self) -> Option<&'static str> {
+        if !self.ended_reading.load(Ordering::Relaxed) || self.unbroken.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        self.tripped().map(|reason| reason.eval_error().as_str())
     }
 
     /// Bytes this statement has charged so far.
@@ -739,7 +761,38 @@ pub async fn step() -> Result<(), EvalError> {
     if let Some(reason) = tripped() {
         return Err(reason.eval_error());
     }
+    give_turn().await;
+    Ok(())
+}
+
+/// The half of [`step`] that asks nothing: other tasks get their turn.
+pub(crate) async fn give_turn() {
+    read_afresh();
     tokio::task::consume_budget().await;
+}
+
+/// What a statement read of expressions before this is done with: only one
+/// reading that goes on is asked ([`expression_read`]).
+fn read_afresh() {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.expressions_read.store(0, Ordering::Relaxed));
+}
+
+/// What a statement's PL/pgSQL may run of bodies and turns of loops before
+/// they ask.
+const TURNS_FREELY: u64 = 100;
+
+/// [`step`] for the body of a function, or a turn of a loop in one or in a
+/// `DO` block, outside a transaction block. What the body wrote is committed
+/// as it goes, so one that has all but ended is not failed for the time its
+/// last write took: only one that runs on, turn after turn, is.
+pub async fn turn() -> Result<(), EvalError> {
+    let asks = STATEMENT_CANCEL
+        .try_with(|c| c.turns.fetch_add(1, Ordering::Relaxed) >= TURNS_FREELY)
+        .unwrap_or(false);
+    if asks {
+        return step().await;
+    }
+    give_turn().await;
     Ok(())
 }
 
@@ -833,13 +886,86 @@ fn count_text(bytes: usize) {
     }
 }
 
-/// While it lives, [`text_read`] does not end the statement: one that is to
-/// stop does so at its next ordinary check, as an error.
+/// Calls of the expression readers on one thread between two looks at the
+/// statement.
+const EXPRESSION_STEP: u32 = 1024;
+/// What a statement may read of expressions, from one [`step`] to the next,
+/// before it is asked whether it may go on: more than any written one has.
+const EXPRESSIONS_FREELY: u64 = 64 * EXPRESSION_STEP as u64;
+/// How long one hand-over of the worker does for such a reading, in
+/// milliseconds: it most often goes on in the same turn of its task, and a
+/// long list of values, which does not, hardly notices one in a while.
+const READING_ASIDE_AGAIN: u64 = 100;
+/// What one of them is taken to leave in memory ([`StatementCancel::holding`]).
+const EXPRESSION_BYTES: u64 = 64;
+
+/// A reader of expressions was called (`rql::expr::parse`, `parse_cond`). It
+/// calls itself for each part, and for some shapes more than once for the
+/// same part, so that a short text nested a few dozen deep is work without an
+/// end, of texts too short for [`text_read`] to count. Past
+/// [`EXPRESSIONS_FREELY`] the statement gives its worker to the others and is
+/// asked now and then; once it is to stop, every later call fails at once,
+/// for some callers take an error for "not this shape" and try the next.
+/// What they make of it is not the statement's error: that is
+/// [`ended_reading`].
+#[inline]
+pub(crate) fn expression_read() -> Result<(), String> {
+    let calls = EXPRESSION_CALLS.with(|calls| {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n
+    });
+    if calls < EXPRESSION_STEP { Ok(()) } else { count_expressions() }
+}
+
+thread_local! {
+    /// Calls of [`expression_read`] here not counted to a statement yet.
+    static EXPRESSION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cold]
+#[inline(never)]
+fn count_expressions() -> Result<(), String> {
+    let ended = STATEMENT_CANCEL
+        .try_with(|c| {
+            let read = c.expressions_read.fetch_add(u64::from(EXPRESSION_STEP), Ordering::Relaxed);
+            if read < EXPRESSIONS_FREELY || c.unbroken.load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            let aside = c.aside_at.load(Ordering::Relaxed);
+            if aside == 0 || c.ran_ms() >= aside + READING_ASIDE_AGAIN {
+                c.step_aside.store(true, Ordering::Release);
+            }
+            let reason = c.tripped()?;
+            c.ended_reading.store(true, Ordering::Relaxed);
+            Some(reason)
+        })
+        .ok()
+        .flatten();
+    // Left one short of the next look when it is to stop: every call looks.
+    EXPRESSION_CALLS.with(|calls| calls.set(if ended.is_some() { EXPRESSION_STEP - 1 } else { 0 }));
+    match ended {
+        Some(reason) => Err(reason.eval_error().as_str().to_string()),
+        None => Ok(()),
+    }
+}
+
+/// [`StatementCancel::ended_reading`] of the current statement.
+#[inline]
+pub(crate) fn ended_reading() -> Option<&'static str> {
+    STATEMENT_CANCEL.try_with(|c| c.ended_reading()).ok().flatten()
+}
+
+/// While it lives, neither [`text_read`] nor [`expression_read`] ends the
+/// statement: one that is to stop does so at its next ordinary check, as an
+/// error.
 #[must_use]
 pub(crate) struct Unbroken(Option<Arc<StatementCancel>>);
 
 /// Held over a step that is finished or undone by hand (a table's files
-/// replaced, a commit): an unwind out of it skipped the undoing.
+/// replaced, a commit): an unwind out of it skipped the undoing. And over the
+/// reading of a stored CHECK for a write, which goes on without one that
+/// cannot be read.
 pub(crate) fn unbroken() -> Unbroken {
     let statement = current();
     if let Some(s) = &statement {
@@ -909,14 +1035,20 @@ pub(crate) mod unwind_tests {
     }
 }
 
-/// The error of a statement the memory guard ended, if this one was. Asked
-/// between the steps of reading a large text, and before a write: a step that
-/// failed for it may have been taken for a text that is no expression.
+/// The error of a statement the memory guard ended, if this one was, or of
+/// one whose reading was ended ([`expression_read`]). Asked between the steps
+/// of reading a large text, and before a write: a step that failed for it may
+/// have been taken for a text that is no expression.
 pub fn out_of_memory() -> Option<&'static str> {
     STATEMENT_CANCEL
-        .try_with(|c| c.flagged.load(Ordering::Acquire) == 5)
-        .unwrap_or(false)
-        .then_some(crate::core::memory_guard::CANCELLED)
+        .try_with(|c| {
+            if c.flagged.load(Ordering::Acquire) == 5 {
+                return Some(crate::core::memory_guard::CANCELLED);
+            }
+            c.ended_reading()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Waits `span` without holding a runtime worker (`pg_sleep`), and stops
@@ -967,9 +1099,25 @@ pub fn note_owner(id: crate::core::mvcc::TxId) {
 
 /// The current statement's `lock_timeout`; no bound outside a statement.
 pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
-    STATEMENT_CANCEL
-        .try_with(|c| c.lock_timeout())
-        .unwrap_or(crate::core::mvcc::table_locks::LockTimeout::Unbounded)
+    use crate::core::mvcc::table_locks::LockTimeout;
+    let own = STATEMENT_CANCEL.try_with(|c| c.lock_timeout()).unwrap_or(LockTimeout::Unbounded);
+    match (LOCKS_AT_MOST.try_with(|most| *most), own) {
+        (Ok(most), LockTimeout::After(own)) => LockTimeout::After(own.min(most)),
+        (Ok(most), LockTimeout::Unbounded) => LockTimeout::After(most),
+        (Err(_), own) => own,
+    }
+}
+
+tokio::task_local! {
+    /// The longest a lock is waited for by a step of the statement
+    /// ([`locks_at_most`]).
+    static LOCKS_AT_MOST: std::time::Duration;
+}
+
+/// Runs `fut`, whose waits for a lock end after `most` as they do at
+/// `lock_timeout`, or at that when it is shorter.
+pub(crate) async fn locks_at_most<F: std::future::Future>(most: std::time::Duration, fut: F) -> F::Output {
+    LOCKS_AT_MOST.scope(most, fut).await
 }
 
 // ------------------------------------------------------------ CancelRequest

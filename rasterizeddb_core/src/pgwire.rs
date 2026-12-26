@@ -9188,6 +9188,15 @@ async fn fail_statement<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // One whose reading was ended fails for that, whatever a reader made of
+    // the expression it could not finish (`cancel::expression_read`).
+    let (sqlstate, message) = match crate::core::cancel::ended_reading() {
+        Some(ended) => (sqlstate_for(ended), ended),
+        // A cancel or a time limit met on the way to a message that has no
+        // code of its own: a function's lookup, a grant's.
+        None if sqlstate == "XX000" && message.starts_with("canceling statement") => (sqlstate_for(message), message),
+        None => (sqlstate, message),
+    };
     let message = crate::core::rql::sequence_rights::unmarked(message);
     let message = &*message;
     // A value no label of its enum type, which the column's constraint
@@ -15229,7 +15238,10 @@ where
             match crate::core::rql::no_from::parse(stmt) {
                 Some(Ok(select)) => {
                     let rows = match select.wait().await.and_then(|()| select.rows()) {
-                        Ok(rows) => rows,
+                        Ok(rows) => match crate::core::cancel::ended_reading() {
+                            None => rows,
+                            Some(e) => return fail_statement(state, stream, sqlstate_for(e), e).await,
+                        },
                         Err(e) => {
                             let code = sqlstate_for(&e);
                             fail_statement(state, stream, code, &e).await?;
@@ -15416,6 +15428,13 @@ where
             crate::core::rights::held(runs, run).await
         }
     };
+    // A query whose reading was ended may have been taken for another that
+    // read no batch of rows, where it would have been asked.
+    if purpose_kind == PurposeKind::QueryRows
+        && let Some(e) = crate::core::cancel::ended_reading()
+    {
+        return fail_statement(state, stream, sqlstate_for(e), e).await;
+    }
     // The result is built and the statement holds its locks: a table that
     // changed shape since the description was computed is described again,
     // from the instance the rows came from, so the rows and the description
