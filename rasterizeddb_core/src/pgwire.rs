@@ -12745,6 +12745,11 @@ where
         }
         return Ok(true);
     }
+    // Nor one whose numbers come from the sequence of another role's table.
+    if let Some((code, message)) = Box::pin(sequence_statements::numbers_of_another(database, state, stmt, &ddl)).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     // Nor may it be a view's or a sequence's, which has an owner and grants
     // of its own under the name.
     if let crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } = &ddl

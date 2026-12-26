@@ -5120,3 +5120,47 @@ async fn an_object_without_a_name_is_not_made_and_can_be_dropped() {
     }
     assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"));
 }
+
+/// `fj.k_no` and `fj_k.no` have one sequence: a role that made the second
+/// table over another's first could use up its numbers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_sequence_is_not_shared_with_another_roles_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["vic", "app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO vic, app").await;
+    act_as(&mut s, Some("vic"));
+    ok(&db, &mut s, "CREATE TABLE fj (k_no SERIAL PRIMARY KEY, v INT)").await;
+    // Its own tables may, as before.
+    ok(&db, &mut s, "CREATE TABLE a_b (c SERIAL, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE a (b_c SERIAL, v INT)").await;
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE TABLE fj_k (no SERIAL, v INT)",
+        "CREATE TABLE IF NOT EXISTS fj_k (v INT, no BIGINT GENERATED ALWAYS AS IDENTITY)",
+        "CREATE TABLE fj_k (no SERIAL, d INT) PARTITION BY RANGE (d)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42P07"), "{sql}: {e}");
+    }
+    for sql in [
+        "CREATE TABLE fj_k (id SERIAL, v INT)",
+        "CREATE TABLE IF NOT EXISTS fj_k (id SERIAL, v INT, no INT)",
+        "CREATE TABLE other (no SERIAL, v INT)",
+        "INSERT INTO fj_k (v) VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "ALTER TABLE fj_k ADD COLUMN no SERIAL").await;
+    assert!(e.contains("42P07"), "{e}");
+    ok(&db, &mut s, "DROP TABLE fj_k").await;
+    let e = refused(&db, &mut s, "ALTER TABLE other RENAME TO fj_k").await;
+    assert!(e.contains("42P07"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE other RENAME TO another").await;
+    // The name is free with the table that had it.
+    act_as(&mut s, Some("vic"));
+    ok(&db, &mut s, "DROP TABLE fj").await;
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "CREATE TABLE fj_k (no SERIAL, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO fj_k (v) VALUES (1)").await;
+}
