@@ -413,11 +413,13 @@ pub fn default_threads(threads: Option<usize>) -> usize {
 /// Why a login failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginError {
-    /// No such role, it may not log in, or the password is wrong. One answer
-    /// for all three, so a client cannot tell which.
+    /// No such role, it may not log in, or the password is wrong or past its
+    /// `VALID UNTIL`. One answer for all of these, so a client cannot tell
+    /// which.
     Denied,
-    /// The role is fine, but the tenancy policy keeps it off this protocol,
-    /// or its database has all the connections it may.
+    /// The role is fine, but has no CONNECT on the database, the tenancy
+    /// policy keeps it off this protocol, or its database has all the
+    /// connections it may.
     NotAdmitted(String),
 }
 
@@ -561,6 +563,16 @@ pub async fn login(
         Some(role) if proven && role.can_login => role.is_superuser,
         _ => return Err(LoginError::Denied),
     };
+    // Its CONNECT on the database and its VALID UNTIL, as the PostgreSQL port
+    // asks them; the catalogue is read on `main`, as the role was. (Its
+    // CONNECTION LIMIT counts no connection of these ports.)
+    let (db, name) = (database.clone(), role_name.clone());
+    let may = main.spawn(async move { crate::auth::role_may_connect(&db, &name, superuser, true).await }).await;
+    match may {
+        Ok(Ok(_)) => {}
+        Ok(Err((code, message))) if code != "28P01" => return Err(LoginError::NotAdmitted(message)),
+        _ => return Err(LoginError::Denied),
+    }
     let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
     // Admitted, as one of the database's connections, as the PostgreSQL port
     // admits it. What these ports run has no statement timeout to bound.
@@ -715,5 +727,46 @@ mod tests {
         }
         assert!(login(&served, &main, "clerk@acme", "clerkpw", "test", None).await.is_ok());
         assert!(login(&served, &main, "root", "rootpw", "test", Some("acme")).await.is_ok());
+    }
+
+    /// A role past its `VALID UNTIL`, and one without CONNECT, log in to
+    /// these ports as little as to the PostgreSQL port; a superuser is held
+    /// to neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_role_and_one_without_connect_are_refused() {
+        use crate::core::rql::privileges::{AclRow, DATABASE_KEY, NOCONNECT, put, set_role_attr};
+        let served = test_served().await;
+        let main = tokio::runtime::Handle::current();
+        let acme = served.catalog.as_ref().unwrap().get("acme").expect("acme");
+        let row = |grantee: &str, privilege: &str| AclRow {
+            relation: DATABASE_KEY.to_string(),
+            grantee: grantee.to_string(),
+            privilege: privilege.to_string(),
+            grantor: "root".to_string(),
+            grantable: false,
+        };
+        let get_in = |user: &'static str, password: &'static str| {
+            let (served, main) = (served.clone(), main.clone());
+            async move { login(&served, &main, user, password, "test", None).await.err() }
+        };
+
+        // As `VALID UNTIL` keeps it: in microseconds.
+        for (until, refused) in [("4102444800000000", None), ("1577836800000000", Some(LoginError::Denied))] {
+            for role in ["clerk", "root"] {
+                set_role_attr(&acme, role, "VALID UNTIL", Some(until.to_string()), None).await.unwrap();
+            }
+            assert_eq!(get_in("clerk@acme", "clerkpw").await, refused, "{until}");
+            assert_eq!(get_in("root@acme", "rootpw").await, None, "{until}");
+        }
+        set_role_attr(&acme, "clerk", "VALID UNTIL", None, None).await.unwrap();
+        assert_eq!(get_in("clerk@acme", "clerkpw").await, None);
+
+        put(&acme, &row("public", NOCONNECT), None).await.unwrap();
+        let e = get_in("clerk@acme", "clerkpw").await;
+        assert!(matches!(&e, Some(LoginError::NotAdmitted(m)) if m.contains("does not have CONNECT privilege")), "{e:?}");
+        assert_eq!(get_in("clerk@acme", "wrong").await, Some(LoginError::Denied));
+        assert_eq!(get_in("root@acme", "rootpw").await, None);
+        put(&acme, &row("clerk", "CONNECT"), None).await.unwrap();
+        assert_eq!(get_in("clerk@acme", "clerkpw").await, None);
     }
 }

@@ -184,9 +184,11 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
             let columns = known[i].1.as_ref()?;
             // A hidden column the copy carries (a time column's 100 ns
             // digit, `cte::carried_hidden_columns`) is not a select item by
-            // its name: read as a value, and named as it was.
+            // its name: read as a value, and named as it was. (Not a row's
+            // version: `cte::whole_rows_with_hidden`.)
             let mut items: Vec<String> = columns
                 .iter()
+                .filter(|c| *c != crate::core::rql::row_version::COLUMN)
                 .map(|c| {
                     if crate::core::rql::nullable::is_hidden(c) {
                         format!("CAST({}.{} AS smallint) AS {}", relations[i].label, quote(c), quote(c))

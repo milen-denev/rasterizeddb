@@ -13298,7 +13298,15 @@ where
     }
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
-    let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
+    let mut versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &[]);
+    // (A partitioned parent's rows are its partitions'.)
+    if versioned_writes.is_some()
+        && !state.partition_internal
+        && Box::pin(crate::core::rql::declared_partitions::may_name_a_parent(database, stmt)).await
+        && let Ok(parents) = Box::pin(crate::core::rql::declared_partitions::parent_names(database, state.current_tx())).await
+    {
+        versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &parents);
+    }
     let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     // A row lock inside an `EXISTS` read as an aggregate
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.

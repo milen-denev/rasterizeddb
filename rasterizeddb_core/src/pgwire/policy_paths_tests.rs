@@ -966,6 +966,81 @@ async fn a_settling_lends_a_triggers_function_nothing() {
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM carts").await, ["1"], "nothing was moved");
 }
 
+/// A table whose `xmin` was read is copied as one whose was not: for a role
+/// its policies hold, through a view, a derived table and a join on computed
+/// values; also once its rows have versions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_whose_xmin_was_read_is_still_copied() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE VIEW shown AS SELECT * FROM docs",
+        "GRANT SELECT ON shown TO ra",
+        "CREATE TABLE names (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO names VALUES (7, 'RA'), (8, 'RB')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for written in [false, true] {
+        assert_eq!(ok(&db, &mut s, "SELECT xmin, id FROM docs").await, 3);
+        if written {
+            ok(&db, &mut s, "UPDATE docs SET body = body").await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT id FROM (SELECT * FROM docs) d ORDER BY id").await, ["1", "2", "3"]);
+        let joined = "SELECT n.id FROM docs d JOIN names n ON upper(d.owner_name) = upper(n.owner_name) ORDER BY n.id";
+        assert_eq!(column(&db, &mut s, joined).await, ["7", "7", "8"]);
+        act_as(&mut s, Some("ra"));
+        assert_eq!(column(&db, &mut s, "SELECT * FROM docs ORDER BY id").await, ["1", "3"]);
+        assert_eq!(column(&db, &mut s, "SELECT sum(id) FROM docs").await, ["4"]);
+        assert_eq!(column(&db, &mut s, "SELECT body FROM docs WHERE id = 3").await, ["z"]);
+        assert!(ok(&db, &mut s, "SELECT id FROM shown").await > 0);
+        act_as(&mut s, None);
+    }
+}
+
+/// A partitioned table takes writes after a role that may only read it asked
+/// for its `xmin`; also one an earlier release gave the column for it. A
+/// partition has an `xmin` of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_table_whose_xmin_was_asked_for_is_still_written() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE parts (id INT, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+        "CREATE TABLE parts_a PARTITION OF parts FOR VALUES FROM (0) TO (50)",
+        "CREATE TABLE parts_b PARTITION OF parts FOR VALUES FROM (50) TO (100)",
+        "INSERT INTO parts VALUES (1, 'a'), (51, 'b')",
+        "GRANT SELECT ON parts TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let versioned = |name: &str| db.schema_view(name).unwrap().schema().fields.iter().any(|f| f.name == "__row_version");
+    for given in [false, true] {
+        if given {
+            // As earlier releases did.
+            let ddl = "ALTER TABLE parts ADD COLUMN __row_version bigint NOT NULL DEFAULT 0";
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(ddl).unwrap();
+            let answer = crate::core::rql::executor::execute(purpose, db.clone()).await;
+            assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer[1..]));
+        }
+        act_as(&mut s, Some("ra"));
+        // (Not answered yet: the column does not exist.)
+        let _ = send(&db, &mut s, "SELECT xmin FROM parts").await;
+        act_as(&mut s, None);
+        assert_eq!(versioned("parts"), given);
+        for sql in [
+            "UPDATE parts SET note = 'n'",
+            "UPDATE parts SET note = 'm' WHERE id = 1",
+            "INSERT INTO parts VALUES (51, 'x') ON CONFLICT (id) DO UPDATE SET note = excluded.note",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT note FROM parts ORDER BY id").await, ["m", "x"], "{given}");
+    }
+    let xmin = "SELECT xmin FROM parts_a";
+    let before = column(&db, &mut s, xmin).await;
+    ok(&db, &mut s, "UPDATE parts_a SET note = note").await;
+    assert_ne!(column(&db, &mut s, xmin).await, before);
+}
+
 /// Where a job fills a view, its statement may name the view's store as the
 /// table it inserts into, and no catalogue anywhere else.
 #[test]

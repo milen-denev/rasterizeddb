@@ -194,12 +194,18 @@ pub(crate) fn readable(database: &Database, sql: &str) -> bool {
 
 /// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
 /// (every row it has reads 0), but those in `except`, which the role that
-/// runs `sql` may not read.
+/// runs `sql` may not read, and a partitioned parent (`declared_partitions`):
+/// its rows are its partitions', which would not have the column its
+/// `UPDATE` then set.
 pub async fn ensure(database: &Arc<Database>, sql: &str, except: &[String]) -> Result<(), String> {
-    for table in unversioned(database, sql) {
-        if except.contains(&table) {
-            continue;
-        }
+    use crate::core::rql::declared_partitions::{PART_TABLE, parent_names};
+    let mut missing = unversioned(database, sql);
+    missing.retain(|table| !except.contains(table));
+    if !missing.is_empty() && database.has_table(PART_TABLE) {
+        let parents = Box::pin(parent_names(database, None)).await?;
+        missing.retain(|table| !parents.contains(table));
+    }
+    for table in missing {
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
             crate::core::rql::ctas::quote_ident(&table)
@@ -251,8 +257,10 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
 /// CONFLICT … DO UPDATE` of one) also setting it to [`next_value`]; `None`
 /// when there is none. With it, each text put in: no role is asked for a
-/// right to what the engine sets ([`without_added`]).
-pub fn rewrite_updates(database: &Database, sql: &str) -> Option<(String, Vec<String>)> {
+/// right to what the engine sets ([`without_added`]). Not one of `parents`,
+/// the partitioned parents: one has the column when an earlier release gave
+/// it one, its partitions do not.
+pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -298,6 +306,7 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<(String, Vec<St
             };
             if let Some(table) = table
                 && versioned(database, &table) == Some(true)
+                && !database.schema_view(&table).is_some_and(|v| parents.contains(&v.schema().name))
             {
                 // The `SET` that follows.
                 let mut j = i + 6;

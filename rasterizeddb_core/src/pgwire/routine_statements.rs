@@ -78,6 +78,27 @@ async fn front_end_answer(
             };
             privileges::put(database, &owner, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e))
         }
+        // Its statements run one by one as the session, not as its owner: a
+        // superuser held to a customer's database runs a superuser's alone.
+        FrontEnd::Run => {
+            if !policy_paths::held_login(state, database) {
+                return Ok(ANSWERED);
+            }
+            let rows = privileges::load_settled(database, tx)
+                .await
+                .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+            let name = key.splitn(3, ':').last().unwrap_or(key);
+            let Some(owner) = privileges::owner_of(&rows, key) else {
+                return Err(("42501", format!("permission denied for procedure {name}: it has no recorded owner; drop it and create it again")));
+            };
+            match crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
+                true => Ok(ANSWERED),
+                false => Err((
+                    "42501",
+                    format!("permission denied for procedure {name}: it would run with a superuser's rights; log in as its owner to call it"),
+                )),
+            }
+        }
         FrontEnd::Forget => privileges::delete_where(database, &rows_of_it, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e)),
     }
 }
