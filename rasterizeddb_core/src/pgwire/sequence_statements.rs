@@ -130,12 +130,23 @@ where
             if let Err(e) = sequence_catalog::store(database, &def, Some(&name), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
-            sequence_catalog::changing(database, &name, tx);
             if rename_to.is_some() {
                 sequence_catalog::changing(database, &def.name, tx);
+                sequence_catalog::rename(database, &name, &def, tx);
+            } else {
+                sequence_catalog::changing(database, &name, tx);
+                // (Values drawn while the row was written, or waited for.)
+                if options.restart.is_none()
+                    && let Some(live) = sequence::explicit(database.id, &name)
+                {
+                    def.last_value = live.last.load(std::sync::atomic::Ordering::SeqCst);
+                    def.is_called = live.called.load(std::sync::atomic::Ordering::SeqCst);
+                }
+                sequence_catalog::register(database, &def);
+                if options.restart.is_none() {
+                    sequence_catalog::went_on(database, &name, tx);
+                }
             }
-            sequence::forget_explicit(database.id, &name);
-            sequence_catalog::register(database, &def);
             // Its owner and grants follow it.
             if rename_to.is_some()
                 && let Err(e) = crate::core::rql::privileges::rename(database, &name, &def.name, tx).await
@@ -197,8 +208,7 @@ where
                 if let Err(e) = sequence_catalog::remove(database, name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
-                sequence_catalog::changing(database, name, tx);
-                sequence::forget_explicit(database.id, name);
+                sequence_catalog::dropped(database, name, tx);
                 if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }

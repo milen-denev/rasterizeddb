@@ -322,6 +322,7 @@ pub fn forget_database(database: u64) {
     let prefix = key(database, "");
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
+    super::sequence_catalog::forget_blocks(database);
 }
 
 /// The sequences a table owns, which go when it does.

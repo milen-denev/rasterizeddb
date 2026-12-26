@@ -585,8 +585,12 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
 enum Undo {
     /// Not known yet ([`mark`], before [`changing`]), or nothing.
     Nothing,
-    /// The counter the name had: none for a sequence the block made.
-    Counter(Option<std::sync::Arc<ExplicitSequence>>),
+    /// The counter the name had (none for a sequence the block made), and the
+    /// one that goes on from it ([`went_on`]).
+    Counter(Option<std::sync::Arc<ExplicitSequence>>, Option<std::sync::Arc<ExplicitSequence>>),
+    /// Nothing: the name is the block's to give up, and its counter goes when
+    /// the block commits ([`dropped`]).
+    Dropped(Option<std::sync::Arc<ExplicitSequence>>),
     /// A reservation written in the block is not there any more.
     Reservation,
 }
@@ -607,8 +611,17 @@ static IN_BLOCKS: parking_lot::Mutex<Vec<InBlock>> = parking_lot::Mutex::new(Vec
 static IN_BLOCKS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Held (shared) while a reservation is written by itself, so that a block
-/// which marks a sequence can wait for the one under way.
-static RESERVING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// which marks a sequence can wait for the one under way. By the sequence
+/// ([`reserving`]): one that waits, as for a transaction prepared before a
+/// restart, keeps no others waiting.
+static RESERVING: [tokio::sync::RwLock<()>; 64] = [const { tokio::sync::RwLock::const_new(()) }; 64];
+
+fn reserving(database: u64, name: &str) -> &'static tokio::sync::RwLock<()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (database, name).hash(&mut hasher);
+    &RESERVING[hasher.finish() as usize % RESERVING.len()]
+}
 
 /// The most steps a reservation written in a block reaches ahead: each is
 /// another version of the row until the block ends, so a long block writes
@@ -628,20 +641,87 @@ pub async fn mark(database: &Database, name: &str, tx: Option<TxId>) {
         all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Nothing });
         IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
     }
-    drop(RESERVING.write().await);
+    drop(reserving(database.id, name).write().await);
 }
 
 /// Once `tx` has written that row and before the counter is changed: the
 /// counter as it is, which a rollback gives back.
 pub fn changing(database: &Database, name: &str, tx: Option<TxId>) {
+    // (The block that had the row until now may have been rolled back.)
+    settle(database);
+    note(database, name, tx, |was| Undo::Counter(was, None));
+}
+
+/// Once a counter that goes on from the one there was, as after any `ALTER`
+/// but a `RESTART`, is in its place: other sessions draw from it before the
+/// block ends, and after a rollback the old one goes on past their values.
+pub fn went_on(database: &Database, name: &str, tx: Option<TxId>) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let now = sequence::explicit(database.id, name);
+    let mut all = IN_BLOCKS.lock();
+    if let Some(mark) = all.iter_mut().rev().find(|m| m.database == database.id && m.tx == tx && m.name == name)
+        && let Undo::Counter(_, on) = &mut mark.undo
+    {
+        *on = now;
+    }
+}
+
+/// Once `tx` has dropped or renamed the sequence `name`: its counter goes,
+/// for a block when it commits. Other sessions see the sequence until then,
+/// and without its counter they were given its values from 1 again.
+pub fn dropped(database: &Database, name: &str, tx: Option<TxId>) {
+    settle(database);
+    if tx.is_none() {
+        sequence::forget_explicit(database.id, name);
+    }
+    note(database, name, tx, Undo::Dropped);
+}
+
+/// The counter of `name` under its new name, `def`'s, whose [`changing`] has
+/// been called. It is one counter, whichever of the two a session draws by.
+pub fn rename(database: &Database, name: &str, def: &SequenceDef, tx: Option<TxId>) {
+    let live = sequence::explicit(database.id, name);
+    let there = sequence::explicit(database.id, &def.name);
+    match live {
+        // (Not back to a name the block has given up, whose counter goes.)
+        Some(live) if !there.as_ref().is_some_and(|there| std::sync::Arc::ptr_eq(there, &live)) => {
+            sequence::put_explicit(database.id, &def.name, live.clone());
+            // The row was written with the last value alone.
+            let last = def.last_value.saturating_sub(if def.is_called { 0 } else { def.increment });
+            live.reserved.store(last, Ordering::SeqCst);
+        }
+        live => {
+            let mut def = def.clone();
+            if let Some(live) = live {
+                def.last_value = live.last.load(Ordering::SeqCst);
+                def.is_called = live.called.load(Ordering::SeqCst);
+            }
+            register(database, &def);
+            went_on(database, &def.name, tx);
+        }
+    }
+    dropped(database, name, tx);
+}
+
+/// `undo`, of the counter there is, for the last [`mark`] of `tx` on `name`.
+fn note(database: &Database, name: &str, tx: Option<TxId>, undo: impl FnOnce(Option<std::sync::Arc<ExplicitSequence>>) -> Undo) {
     let Some(tx) = tx else {
         return;
     };
     let was = sequence::explicit(database.id, name);
     let mut all = IN_BLOCKS.lock();
     if let Some(mark) = all.iter_mut().rev().find(|m| m.database == database.id && m.tx == tx && m.name == name) {
-        mark.undo = Undo::Counter(was);
+        mark.undo = undo(was);
     }
+}
+
+/// Forgets the open blocks of a database that is gone.
+pub fn forget_blocks(database: u64) {
+    let mut all = IN_BLOCKS.lock();
+    all.retain(|m| m.database != database);
+    IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
 }
 
 /// Lets go of the sequences whose block, or savepoint, has ended, and gives
@@ -651,22 +731,38 @@ pub fn settle(database: &Database) {
         return;
     }
     let mut all = IN_BLOCKS.lock();
-    // The last change first: each undoes what came after what it kept.
-    for i in (0..all.len()).rev() {
-        if all[i].database != database.id || database.transactions.unfinished(all[i].tx) {
+    // Asked about in their order, as a block may end meanwhile: a change is
+    // never undone before one that came after it.
+    let mut ended: Vec<(usize, bool)> = Vec::new();
+    for (i, m) in all.iter().enumerate() {
+        if m.database != database.id || database.transactions.unfinished(m.tx) {
             continue;
         }
-        let Ok(outcome) = database.transactions.recorded_outcome(all[i].tx) else {
-            continue;
-        };
+        if let Ok(outcome) = database.transactions.recorded_outcome(m.tx) {
+            ended.push((i, outcome == crate::core::mvcc::transaction::TxOutcome::Aborted));
+        }
+    }
+    // The last change first: each undoes what came after what it kept.
+    for (i, aborted) in ended.into_iter().rev() {
         let ended = all.remove(i);
-        if outcome != crate::core::mvcc::transaction::TxOutcome::Aborted {
+        if !aborted {
+            // (Another may have been made under the name since.)
+            if let Undo::Dropped(Some(was)) = &ended.undo
+                && sequence::explicit(database.id, &ended.name).is_some_and(|now| std::sync::Arc::ptr_eq(&now, was))
+            {
+                sequence::forget_explicit(database.id, &ended.name);
+            }
             continue;
         }
         match ended.undo {
-            Undo::Nothing => {}
-            Undo::Counter(Some(was)) => sequence::put_explicit(database.id, &ended.name, was),
-            Undo::Counter(None) => sequence::forget_explicit(database.id, &ended.name),
+            Undo::Nothing | Undo::Dropped(_) => {}
+            Undo::Counter(Some(was), now) => {
+                if let Some(now) = now {
+                    go_on_from(&was, &now);
+                }
+                sequence::put_explicit(database.id, &ended.name, was)
+            }
+            Undo::Counter(None, _) => sequence::forget_explicit(database.id, &ended.name),
             Undo::Reservation => {
                 if let Some(s) = sequence::explicit(database.id, &ended.name) {
                     s.reserved.store(s.last.load(Ordering::SeqCst).saturating_sub(s.increment), Ordering::SeqCst);
@@ -677,17 +773,31 @@ pub fn settle(database: &Database) {
     IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
 }
 
+/// The counter `was`, put back, past the values `now` has handed out since,
+/// so far as its bounds go.
+fn go_on_from(was: &ExplicitSequence, now: &ExplicitSequence) {
+    let last = now.last.load(Ordering::SeqCst);
+    let before = was.last.load(Ordering::SeqCst);
+    let past = if was.increment > 0 { last >= before } else { last <= before };
+    if past && now.called.load(Ordering::SeqCst) && last >= was.min && last <= was.max {
+        was.last.store(last, Ordering::SeqCst);
+        was.called.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Whose the row of `name` is: `None` when no open block has written it,
-/// else whether that is the block `tx` belongs to.
+/// else whether that is the block `tx` belongs to, and the row still there.
+/// One whose statement failed while it waited for the row has not written it.
 fn held_by(database: &Database, name: &str, tx: Option<TxId>) -> Option<bool> {
     if IN_BLOCKS_LEN.load(Ordering::SeqCst) == 0 {
         return None;
     }
     let all = IN_BLOCKS.lock();
-    let mut held = all.iter().filter(|m| m.database == database.id && m.name == name).peekable();
+    let mut held = all.iter().rev().filter(|m| m.database == database.id && m.name == name).peekable();
     held.peek()?;
     let own = tx.map(|tx| database.transactions.top_level(tx));
-    Some(held.any(|m| Some(database.transactions.top_level(m.tx)) == own))
+    let written = held.find(|m| !matches!(m.undo, Undo::Nothing));
+    Some(written.is_some_and(|m| !matches!(m.undo, Undo::Dropped(_)) && Some(database.transactions.top_level(m.tx)) == own))
 }
 
 /// Writes ahead, in the block `tx` that changed it, the reservation of the
@@ -704,7 +814,9 @@ async fn reserve_in_block(database: &Arc<Database>, name: &str, tx: TxId) {
             all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Reservation });
             IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
         }
-        sequence::reserve_target_by(&s, last, if again { RESERVE_IN_BLOCK } else { sequence::RESERVE_AHEAD })
+        // (Not as far as a bound: after a restart the sequence was used up.)
+        let far = sequence::reserve_target_by(&s, last, RESERVE_IN_BLOCK);
+        if again && far != s.min && far != s.max { far } else { sequence::reserve_target(&s, last) }
     };
     let sql = format!(
         "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
@@ -728,7 +840,7 @@ pub async fn flush(database: &Arc<Database>, tx: Option<TxId>) {
     if !database.has_table(SEQUENCE_TABLE) {
         return;
     }
-    for (name, target) in sequence::explicit_needing_reserve(database.id) {
+    for (name, _) in sequence::explicit_needing_reserve(database.id) {
         match (held_by(database, &name, tx), tx) {
             (Some(true), Some(tx)) => {
                 reserve_in_block(database, &name, tx).await;
@@ -737,11 +849,16 @@ pub async fn flush(database: &Arc<Database>, tx: Option<TxId>) {
             (Some(_), _) => continue,
             (None, _) => {}
         }
-        let _reserving = RESERVING.read().await;
+        let _reserving = reserving(database.id, &name).read().await;
         // (Marked since.)
         if held_by(database, &name, tx).is_some() {
             continue;
         }
+        // (Or changed, by a block that has ended.)
+        let Some(s) = sequence::explicit(database.id, &name) else {
+            continue;
+        };
+        let target = sequence::reserve_target(&s, s.last.load(Ordering::SeqCst));
         let sql = format!(
             "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
             crate::auth::quote(&name)
