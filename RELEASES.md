@@ -87,7 +87,7 @@ On a server with a tenancy policy:
 - **A branch made in a certified group belongs to its member.** It can be read there, and takes no writes.
 - **In a certified group a `COMMIT` with a schema change keeps its rows on its own member** while another member writes to other tables. Tables made with `PARTITION BY` could be left there without partitions.
 - **A certified member keeps its reservation of a sequence** when another member's write of the same sequence comes first. Values could repeat after a crash.
-- **`DROP TABLE` reaches every member of a group**, also in a certified group and inside `BEGIN … COMMIT`. The others kept the table, and a later `CREATE TABLE` of the same name halted them.
+- **`DROP TABLE` reaches every member of a group**, also in a certified group and inside `BEGIN … COMMIT`. The others kept the table, and a later `CREATE TABLE` of the same name halted them. In a block, `CREATE INDEX`, `TRUNCATE`, a foreign key or `LIKE` on a table that the block has dropped is refused there (42P01).
 - **Two members of a certified group that change schemas at the same moment do not wait for each other for ever.** One of them can get 40001: run it again.
 - **A server that is the only member of its group starts again after `DROP DATABASE`.** It halted at the entries of the dropped database in its log.
 
