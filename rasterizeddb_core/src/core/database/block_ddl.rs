@@ -470,7 +470,13 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 i += 1;
             }
             let name = name_at(i)?;
-            let mut existing = vec![(name, FileSet::Whole)];
+            // A default is a schema file's alone. The rows are not copied for
+            // one: a sequence's rename changes those of every table that
+            // reads it.
+            use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+            let defaults_only = parse_alter_table_actions(sql)
+                .is_ok_and(|all| !all.is_empty() && all.iter().all(|a| matches!(a.action, AlterAction::SetDefault { .. })));
+            let mut existing = vec![(name, if defaults_only { FileSet::Schema } else { FileSet::Whole })];
             // `RENAME TO` changes the name the undo would restore under.
             let up = sql.to_ascii_uppercase();
             if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {

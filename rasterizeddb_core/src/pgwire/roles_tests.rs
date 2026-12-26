@@ -2675,6 +2675,10 @@ async fn a_default_follows_its_renamed_sequence() {
     ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("6"));
 
+    // Its table's rows are not copied for that.
+    let (held, _) = crate::core::database::block_ddl::targets(&db, "ALTER TABLE t ALTER COLUMN id SET DEFAULT 1").unwrap();
+    assert_eq!(format!("{held:?}"), "[(\"t\", Schema)]");
+
     // The one of an added SERIAL column is the table's owner's still.
     ok(&db, &mut s, "CREATE TABLE a (id INT)").await;
     ok(&db, &mut s, "ALTER TABLE a ADD COLUMN s SERIAL").await;
