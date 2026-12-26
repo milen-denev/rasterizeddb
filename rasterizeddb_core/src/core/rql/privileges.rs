@@ -1594,6 +1594,23 @@ pub fn left_by(table: &str) -> String {
     format!("@table:{table}")
 }
 
+/// The marker row of a sequence that was there, with an owner, before a column
+/// of another's table came to read it by the name such a column's has: it is
+/// none that `ADD COLUMN … SERIAL` made for that table, whoever is given it.
+/// The declaration writes it, as nothing tells the two apart afterwards. It
+/// goes with the sequence. Earlier releases pass over it.
+pub const APART: &str = "APART";
+
+/// Whether sequence `name` has the [`APART`] marker.
+pub fn is_apart(rows: &[AclRow], name: &str) -> bool {
+    rows.iter().any(|r| r.privilege == APART && r.relation == name)
+}
+
+/// Writes the [`APART`] marker of `sequence`.
+pub async fn set_apart(database: &Arc<Database>, sequence: &str, tx: Option<TxId>) -> Result<(), String> {
+    put(database, &AclRow { privilege: APART.to_string(), ..asked_row(sequence, "public") }, tx).await
+}
+
 /// Before relation `name` is given an owner: who had it, as its owner or as
 /// one it was left to.
 pub async fn forget_owner(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {

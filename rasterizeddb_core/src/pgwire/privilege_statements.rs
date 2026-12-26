@@ -4260,6 +4260,40 @@ async fn by_themselves(database: &Arc<Database>, names: &[String], tx: Option<Tx
     Ok(found)
 }
 
+/// The sequences the columns of `table` read by the names their own have.
+pub(super) fn numbered_by(database: &Database, table: &str) -> Vec<String> {
+    use crate::core::rql::{sequence, sequence_catalog};
+    if !database.has_table(sequence_catalog::SEQUENCE_TABLE) {
+        return Vec::new();
+    }
+    let mut read = sequence_catalog::implicit_sequences(database);
+    read.retain(|(s, t, c)| t == table && sequence::sequence_name(t, c) == *s);
+    read.into_iter().map(|(s, _, _)| s).collect()
+}
+
+/// A role that is no superuser gave `table` columns that read sequences by the
+/// names their own have, but for those of `before`: one of them that was there
+/// as another's stays that one's alone ([`privileges::APART`]). One without an
+/// owner, or left to the table's, `ADD COLUMN … SERIAL` made.
+pub(super) async fn tell_apart(database: &Arc<Database>, before: &[String], table: &str, tx: Option<TxId>) -> Result<(), String> {
+    let mut read = numbered_by(database, table);
+    read.retain(|s| !before.contains(s));
+    let there = crate::core::rql::sequence_catalog::load(database, Some(&read), tx).await?;
+    if there.is_empty() {
+        return Ok(());
+    }
+    let rows = privileges::load_shared(database, tx).await?;
+    let owner = privileges::owner_of(&rows, table);
+    for def in there {
+        let its = privileges::owner_of(&rows, &def.name);
+        let left = owner.is_some_and(|owner| privileges::left_to(&rows, owner, &def.name));
+        if its.is_some() && its != owner && !left && !privileges::is_apart(&rows, &def.name) {
+            privileges::set_apart(database, &def.name, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// What was granted on the sequence of a SERIAL column of a table called
 /// `name` that is gone is not granted on the new one's: a column's sequence
 /// went with its table, and its rows stayed. Of one that another's table reads
@@ -4426,6 +4460,11 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     let rows = privileges::load(database, tx).await.unwrap_or_default();
     if let Err(e) = Box::pin(forget_earlier_sequences(database, name, &rows, tx)).await {
         log::warn!("what was granted on earlier sequences of \"{name}\" was not forgotten: {e}");
+    }
+    if !state.principal.may_administer()
+        && let Err(e) = Box::pin(tell_apart(database, &[], name, tx)).await
+    {
+        log::error!("the sequences of others that \"{name}\" reads were not told apart: {e}");
     }
     // A sequence takes its own kind's defaults; a table, a view or a
     // materialized view the tables' (R2).

@@ -327,8 +327,8 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
 /// the column reads it, and it has the name such a one is given. It is a
 /// sequence of its own in the catalogue, with no owner, and at the next start
 /// the database's owner is given it as any relation without one
-/// (`privileges::assign_owners`). `None` for one that is another role's, or
-/// that the tables of two roles have the name of.
+/// (`privileges::assign_owners`). `None` for one that is another role's
+/// (`privileges::APART`), or that the tables of two roles have the name of.
 pub(super) async fn table_of_serial(
     database: &Arc<Database>,
     rows: &[crate::core::rql::privileges::AclRow],
@@ -358,10 +358,11 @@ async fn made_with(
     table: &str,
     tx: Option<TxId>,
 ) -> bool {
-    use crate::core::rql::privileges::owner_of;
+    use crate::core::rql::privileges::{is_apart, owner_of};
     match owner_of(rows, name) {
         None => true,
         Some(owner) if owner_of(rows, table) == Some(owner) => true,
+        Some(_) if is_apart(rows, name) => false,
         Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
     }
 }

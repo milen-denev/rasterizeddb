@@ -12808,6 +12808,12 @@ where
         Some(crate::core::rql::views::TableDdl::Alter { .. }) => privilege_statements::sequences_before(database, stmt),
         _ => None,
     };
+    let numbered = match &ddl {
+        Some(crate::core::rql::views::TableDdl::Alter { name, .. }) if !state.principal.may_administer() => {
+            Some(privilege_statements::numbered_by(database, name))
+        }
+        _ => None,
+    };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
@@ -12866,6 +12872,13 @@ where
             }
         }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        // (Once the table's owner is under its new name.)
+        if let (Some(before), crate::core::rql::views::TableDdl::Alter { name, rename_to }) = (&numbered, &ddl) {
+            let now = rename_to.as_ref().unwrap_or(name);
+            if let Err(e) = Box::pin(privilege_statements::tell_apart(database, before, now, state.current_tx())).await {
+                log::error!("the sequences of others that \"{now}\" reads were not told apart: {e}");
+            }
+        }
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // (Before the grants on a renamed column take its new name.)
         if let Some((table, grants)) = &ungranted
