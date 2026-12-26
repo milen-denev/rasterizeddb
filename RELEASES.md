@@ -275,10 +275,16 @@ More, in 1.2.9 too:
 - **A table or a column that is dropped inside a `DO` block or a function is not brought back by `ROLLBACK`.** Run such a statement by itself in the transaction.
 - **A function that fails outside a transaction block keeps what it wrote before the error.** Call it between `BEGIN` and `COMMIT` where that matters.
 
-Two of Raft groups, in 1.2.9 too:
+Of Raft groups, in 1.2.9 too:
 
-- **In a certified group, change a table's schema only while no other member writes to that table.** Otherwise the member that runs the `ALTER TABLE` can lose the rows written meanwhile, be unable to read the table, or halt. [Compare the tables](docs/certified-replication.md#7d-comparing-the-members-of-a-group-and-rebuilding-one) afterwards.
-- **`nextval` can give a number a second time**: with `--raft-mode leader` after another member has become the leader, and in a certified group after a member that ended without a clean stop. In leader mode, `SERIAL` and identity columns are not affected: they go on above the rows that the table has. If your programs call `nextval` themselves, put a unique constraint on the column that takes the number, and after such a change set the sequence above the highest number in use, before the programs go on: `SELECT setval('s', 5000)`.
+- **In a certified group, run schema changes and `TRUNCATE` on one member at a time, and only while no other member writes to that table.** Migrations that each application server runs at its start count too: let one server run them, and start the others when it has finished.
+  - A member can lose the rows written meanwhile, be unable to read the table, or halt.
+  - After a `TRUNCATE` on one member and an `INSERT` on another at the same moment, both succeed and the members can hold different rows, with no message.
+  - The same `CREATE TABLE IF NOT EXISTS` on two members at the same moment can leave the table on one of them only. The first view, sequence, function, type, trigger, policy or partitioned table of a database, made on two members at once, halts one, also under different names.
+  - [Compare the tables](docs/certified-replication.md#7d-comparing-the-members-of-a-group-and-rebuilding-one) if this has happened.
+- **With `--raft-mode leader`, a server that is killed during a `CREATE TABLE`, `ALTER TABLE` or `CREATE INDEX` can halt at each start after it** ("already exists"), a group of one member too, or keep a table that the other members do not have. Stop servers cleanly, and take a backup before you change the schema. A statement in a block that also writes a row was not affected in our tests.
+- **Drop a database that was made before the group on every member**, and only when nothing writes to it. Dropped on one member, it stays on the others, and the next write to it there halts the member that dropped it.
+- **`nextval` can give a number a second time**: with `--raft-mode leader` after another member has become the leader, and in a certified group after a member that ended without a clean stop. In leader mode, `SERIAL` and identity columns are not affected: they go on above the rows that the table has. If your programs call `nextval` themselves, put a unique constraint on the column that takes the number, and after such a change set the sequence above the highest number in use, before the programs go on: `SELECT setval('s', 5000)`. In a certified group, run it on every member: it acts only on the member it is run on. In leader mode, call `nextval` and `setval` on the leader only: a follower answers too, with numbers that the leader gives again.
 
 ### Going back to 1.2.9
 

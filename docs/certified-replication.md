@@ -436,4 +436,12 @@ Tests:
   restart then loads that node's reservation.
 - A schema change of a table while another node writes to that table can
   lose those rows, or leave the table unreadable, on the node that runs it,
-  or halt that node. Stop the writes to the table first.
+  or halt that node. Stop the writes to the table first. The same holds for
+  `TRUNCATE`: the nodes can then hold different rows, with no message.
+- Schema changes on two nodes at the same moment can halt one of them, or
+  leave a table, a column or an index on one node only: the same name on
+  both, two changes of one table, or the first view, sequence, function,
+  type, trigger, policy or partitioned table of a database. Run migrations
+  on one node, and those of the other application servers after it.
+- `setval` and `ALTER SEQUENCE ... RESTART` move the sequence only on the
+  node they are run on. Run them on every node.
