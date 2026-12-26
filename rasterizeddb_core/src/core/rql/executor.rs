@@ -2768,7 +2768,9 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         };
         let equal = probe(format!("({all_equal})"));
         let maybe = probe(format!("({maybe_equal})"));
-        let exists = if decides_the_where(&current, lhs_start) {
+        // What follows may read the value too (`(x IN (…)) IS NOT UNKNOWN`):
+        // NULL there for a NULL `x`, which the two-valued form is not.
+        let exists = if decides_the_where(&current, lhs_start) && only_truth_read_after(&current, sub.end) {
             // Only its truth matters: the cheaper two-valued forms. NOT IN
             // is true only when every row is definitely unequal.
             if negated { format!("NOT {maybe}") } else { equal }
@@ -2973,6 +2975,189 @@ fn decides_the_where(sql: &str, at: usize) -> bool {
             })
     };
     open.iter().all(|&pos| opens_a_group(pos)) && opens_a_group(between.len())
+}
+
+/// Whether nothing after the condition ending at `end` reads more of it than
+/// its truth: it, and every group it stands in, is followed by `AND`, `OR`,
+/// the next clause or the end, and not by `IS UNKNOWN`, `= false` or a cast.
+fn only_truth_read_after(sql: &str, end: usize) -> bool {
+    const GOES_ON: [&str; 23] = [
+        "AND", "OR", "WHERE", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "GROUP", "HAVING",
+        "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING", "UNION", "INTERSECT", "EXCEPT",
+    ];
+    let ends_at = |at: usize| {
+        let rest = sql[at..].trim_start();
+        rest.is_empty()
+            || rest.starts_with([')', ';'])
+            || GOES_ON.iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w))
+    };
+    if !ends_at(end) {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    let (mut depth, mut i) = (0usize, end);
+    while i < bytes.len() {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            // A group the condition stands in closes here.
+            b')' if !ends_at(i + 1) => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether only the truth of the `EXISTS` at `start..end` is read: it is a
+/// term of the statement's `WHERE`, `HAVING` or `ON`, reached through `AND`,
+/// `OR` and grouping parentheses alone. NULL and false leave a row out alike
+/// there, so the `IN` it becomes may be NULL where the `EXISTS` is false,
+/// and is written as the scan, the indexes and the pins read it best.
+/// Anywhere else (under a `NOT`, a select item, a `CASE`, `IS UNKNOWN`, a
+/// comparison) its value is read, and must be the two-valued one. When in
+/// doubt the answer is no, which is right for every place.
+///
+/// [`decides_the_where`] asks the same of an `IN`, and answers no for any
+/// `NOT` or `IS` before it; this one steps over the terms beside it, so that
+/// `a IS NOT NULL AND EXISTS (…)` keeps its plan.
+fn only_truth_of_exists_read(sql: &str, start: usize, end: usize) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let mut clause_at: Option<usize> = None;
+    for word in ["WHERE", "HAVING", "ON"] {
+        let mut from = 0;
+        while let Some(found) = find_keyword(sql, word, from).filter(|found| *found < start) {
+            from = found + word.len();
+            // `SELECT DISTINCT ON (…)` opens no condition.
+            if word != "ON" || !sql[..found].trim_end().to_ascii_uppercase().ends_with("DISTINCT") {
+                clause_at = clause_at.max(Some(from));
+            }
+        }
+    }
+    let Some(clause_at) = clause_at else { return false };
+    // The text before the EXISTS at each level: from the clause's word, or
+    // the parenthesis that opens the level, to the next one or the EXISTS.
+    let bytes = sql.as_bytes();
+    let mut levels: Vec<usize> = vec![clause_at];
+    let mut i = clause_at;
+    while i < start {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => levels.push(i + 1),
+            b')' => {
+                levels.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if levels.is_empty() {
+        return false;
+    }
+    let count = |text: &str, word: &str| {
+        let (mut n, mut from) = (0usize, 0usize);
+        while let Some(found) = find_keyword(text, word, from) {
+            n += 1;
+            from = found + word.len();
+        }
+        n
+    };
+    let opens_a_term = |text: &str| {
+        let text = text.trim_end();
+        if text.is_empty() {
+            return true;
+        }
+        let word_at = text.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |at| {
+            at + text[at..].chars().next().map_or(1, char::len_utf8)
+        });
+        let word = &text[word_at..];
+        if !(word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("OR")) {
+            return false;
+        }
+        // Past the clause, or inside a CASE still open.
+        if ["SELECT", "BY", "RETURNING"].iter().any(|w| find_keyword(text, w, 0).is_some())
+            || count(text, "CASE") != count(text, "END")
+        {
+            return false;
+        }
+        // `x BETWEEN a AND`: the AND is the BETWEEN's.
+        let mut between = None;
+        while let Some(found) = find_keyword(text, "BETWEEN", between.unwrap_or(0)) {
+            between = Some(found + "BETWEEN".len());
+        }
+        between.is_none_or(|b| find_keyword(text, "AND", b) != Some(word_at))
+    };
+    levels.iter().enumerate().all(|(n, &from)| {
+        let to = levels.get(n + 1).map_or(start, |next| next - 1);
+        opens_a_term(&sql[from..to])
+    }) && only_truth_read_after(sql, end)
+}
+
+#[cfg(test)]
+mod exists_value_tests {
+    use super::{only_truth_of_exists_read, top_level_exists};
+
+    const E: &str = "EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.v = 'a) IS')";
+
+    fn truth_only(sql: &str) -> bool {
+        let sql = sql.replace("#", E);
+        let clause = top_level_exists(&sql).expect("an EXISTS");
+        only_truth_of_exists_read(&sql, clause.start, clause.end)
+    }
+
+    /// These keep the plain `IN`, and with it their plan.
+    #[test]
+    fn a_condition_of_a_where_is_read_for_its_truth() {
+        for sql in [
+            "SELECT id FROM t WHERE #",
+            "SELECT id FROM t WHERE # AND a IS NULL ORDER BY id LIMIT 3",
+            "SELECT id FROM t WHERE a IS NOT NULL AND NOT b AND # AND c = 1;",
+            "SELECT id FROM t WHERE a = 1 OR (b = 2 AND (c = 3 OR #)) GROUP BY id",
+            "SELECT id FROM t WHERE a BETWEEN 1 AND 5 AND #",
+            "SELECT id FROM t WHERE CASE WHEN a THEN b END = 1 AND #",
+            "SELECT id FROM t WHERE k IN (SELECT k FROM w WHERE NOT x) AND #",
+            "SELECT t.id FROM t JOIN w ON w.k = t.k AND # LEFT JOIN z ON z.k = t.k",
+            "SELECT id FROM t GROUP BY id HAVING count(*) > 1 AND #",
+            "UPDATE t SET a = 1 WHERE a > 0 AND # RETURNING id",
+            "DELETE FROM t WHERE (#)",
+        ] {
+            assert!(truth_only(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_read_is_told() {
+        for sql in [
+            "SELECT id, # FROM t",
+            "SELECT id, a AND # FROM t WHERE a",
+            "SELECT id FROM t WHERE NOT (#)",
+            "SELECT id FROM t WHERE NOT (a = 1 AND #)",
+            "SELECT id FROM t WHERE NOT (a = 1 AND (b = 2 OR #))",
+            "SELECT id FROM t WHERE # IS UNKNOWN",
+            "SELECT id FROM t WHERE (#) IS NOT UNKNOWN",
+            "SELECT id FROM t WHERE (a = 1 AND (#) AND b = 2) IS NULL",
+            "SELECT id FROM t WHERE # = false",
+            "SELECT id FROM t WHERE false = #",
+            "SELECT id FROM t WHERE coalesce(#, true)",
+            "SELECT id FROM t WHERE CASE WHEN a AND # THEN b ELSE c END",
+            "SELECT id FROM t WHERE a BETWEEN false AND #",
+            "SELECT id FROM t WHERE a = 1 ORDER BY a OR #",
+            "SELECT id FROM t WHERE a = 1 UNION SELECT a AND # FROM t",
+            "SELECT DISTINCT ON (a) b OR # FROM t",
+            "UPDATE t SET f = #",
+            "UPDATE t SET a = 1 WHERE NOT (#)",
+            "DELETE FROM t WHERE id > 0 AND NOT (#)",
+        ] {
+            assert!(!truth_only(sql), "{sql}");
+        }
+    }
 }
 
 /// The one relation a statement reads, by the name its columns are
@@ -3523,6 +3708,11 @@ pub async fn substitute_in_subqueries(
             );
         }
 
+        // An EXISTS is true or false, and the `IN` or the equalities it is
+        // answered as are NULL for a NULL outer column: written so that they
+        // are false there, wherever that can be told apart. `NOT (EXISTS
+        // (…))` left such a row out.
+        let value_read = !only_truth_of_exists_read(&current, clause.start, clause.end);
         if let Some(spec) = subquery::multi_correlated_exists(&clause, &outer) {
             let spec = spec?;
             let rows = run_subquery(&spec.inner_sql, database, tx).await?;
@@ -3530,7 +3720,7 @@ pub async fn substitute_in_subqueries(
                 .into_iter()
                 .map(|padded| !padded)
                 .collect();
-            let predicate = subquery::multi_exists_predicate(&spec, &rows, &exact)?;
+            let predicate = subquery::multi_exists_predicate(&spec, &rows, &exact, value_read)?;
             current = format!(
                 "{}{}{}",
                 &current[..clause.start],
@@ -3572,7 +3762,7 @@ pub async fn substitute_in_subqueries(
                 literal
             })
         };
-        let replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
+        let replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin, value_read)?;
         current = format!(
             "{}{}{}",
             &current[..clause.start],

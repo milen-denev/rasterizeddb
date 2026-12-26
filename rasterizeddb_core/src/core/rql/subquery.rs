@@ -826,7 +826,7 @@ fn unwrap_parens(text: &str) -> &str {
 }
 
 pub fn exists_to_in(clause: &ExistsClause, outer_relations: &[String]) -> Result<String, String> {
-    exists_to_in_pinned(clause, outer_relations, &|_, _, _| None)
+    exists_to_in_pinned(clause, outer_relations, &|_, _, _| None, false)
 }
 
 /// The literal a statement pins `outer_ref` to beside the `EXISTS` at
@@ -893,10 +893,16 @@ pub fn pinned_outer_literal(sql: &str, clause: &ExistsClause, outer_ref: &str) -
 /// (SELECT bench_id FROM orders WHERE bench_id IS NOT NULL AND bench_id = 7
 /// LIMIT 1)`. Unpinned, it listed every value of the inner column, the whole
 /// table's, to test one row against.
+///
+/// `value_read`: more than the truth of the `EXISTS` is read (it stands
+/// under a `NOT`, in a select list, before `IS UNKNOWN`). The `IN` is then
+/// written with the test for a NULL outer column beside it: `EXISTS` is
+/// false there, where the `IN` alone is NULL.
 pub fn exists_to_in_pinned(
     clause: &ExistsClause,
     outer_relations: &[String],
     pin: &dyn Fn(&str, &str, &str) -> Option<String>,
+    value_read: bool,
 ) -> Result<String, String> {
     const SELECT_LEN: usize = "SELECT".len();
     let inner = clause.inner_sql.trim();
@@ -1005,7 +1011,8 @@ pub fn exists_to_in_pinned(
     if !crate::core::rql::lexer_query::find_aggregate_calls(select_list).is_empty()
         && crate::core::rql::join::find_keyword(select_list, "OVER", 0).is_none()
     {
-        return Ok(uncorrelated_exists_predicate(clause.negated, true).to_string());
+        let holds = uncorrelated_exists_predicate(clause.negated, true);
+        return Ok(if value_read { format!("({holds})") } else { holds.to_string() });
     }
 
     // An outer column anywhere but an equality — `e2.v > ev.v` — would be
@@ -1075,6 +1082,11 @@ pub fn exists_to_in_pinned(
         // while `NULL NOT IN (…)` is unknown and drops the row.
         Ok(format!(
             "({} IS NULL OR {} NOT IN ({}))",
+            outer_ref, outer_ref, subquery
+        ))
+    } else if value_read {
+        Ok(format!(
+            "({} IS NOT NULL AND {} IN ({}))",
             outer_ref, outer_ref, subquery
         ))
     } else {
@@ -1360,10 +1372,14 @@ fn exists_parts(
 ///
 /// The inner query runs **once**, like the `IN` path, rather than once per outer
 /// row.
+///
+/// `value_read` as for [`exists_to_in_pinned`]: a tuple match over a NULL
+/// outer column is NULL, and the `EXISTS` is false.
 pub fn multi_exists_predicate(
     spec: &MultiCorrelatedExists,
     rows: &[Row],
     exact_text: &[bool],
+    value_read: bool,
 ) -> Result<String, String> {
     let mut groups: Vec<String> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1407,7 +1423,8 @@ pub fn multi_exists_predicate(
 
     if groups.is_empty() {
         // Nothing to match: `EXISTS` is false for every row, `NOT EXISTS` true.
-        return Ok(if spec.negated { "1 = 1" } else { "1 = 0" }.to_string());
+        let holds = if spec.negated { "1 = 1" } else { "1 = 0" };
+        return Ok(if value_read { format!("({holds})") } else { holds.to_string() });
     }
 
     let joiner = if spec.negated { " AND " } else { " OR " };
@@ -1425,6 +1442,14 @@ pub fn multi_exists_predicate(
             nulls.join(" OR "),
             groups.join(joiner)
         ));
+    }
+    if value_read {
+        let known: Vec<String> = spec
+            .outer_refs
+            .iter()
+            .map(|outer| format!("{} IS NOT NULL", outer))
+            .collect();
+        return Ok(format!("({} AND ({}))", known.join(" AND "), groups.join(joiner)));
     }
     Ok(format!("({})", groups.join(joiner)))
 }
@@ -2676,7 +2701,7 @@ mod tests {
             outer_refs: vec!["a.x".to_string(), "a.y".to_string()],
             negated: true,
         };
-        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[]).unwrap();
+        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[], false).unwrap();
         // De Morgan: "differs in at least one column", per inner row.
         assert_eq!(
             predicate,
@@ -2685,7 +2710,7 @@ mod tests {
 
         // The pair (1,1) must be excluded as a *pair*. A per-column rewrite
         // would also exclude (1,2) and (2,1), which is the bug this replaces.
-        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[]).unwrap();
+        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[], false).unwrap();
         assert_eq!(
             two,
             "(a.x IS NULL OR a.y IS NULL OR ((a.x != 1 OR a.y != 1) AND (a.x != 2 OR a.y != 2)))"
@@ -2696,12 +2721,17 @@ mod tests {
             ..spec
         };
         assert_eq!(
-            multi_exists_predicate(&positive, &[row(1, 1)], &[]).unwrap(),
+            multi_exists_predicate(&positive, &[row(1, 1)], &[], false).unwrap(),
             "((a.x = 1 AND a.y = 1))"
         );
 
         // No inner rows: NOT EXISTS holds for everything, EXISTS for nothing.
-        assert_eq!(multi_exists_predicate(&positive, &[], &[]).unwrap(), "1 = 0");
+        assert_eq!(multi_exists_predicate(&positive, &[], &[], false).unwrap(), "1 = 0");
+        // Its value read, it is false for a NULL outer column, not NULL.
+        let read = multi_exists_predicate(&positive, &[row(1, 1)], &[], true).unwrap();
+        let known: Vec<String> = positive.outer_refs.iter().map(|o| format!("{o} IS NOT NULL")).collect();
+        assert!(read.starts_with(&format!("({} AND (", known.join(" AND "))), "{read}");
+        assert_eq!(multi_exists_predicate(&positive, &[], &[], true).unwrap(), "(1 = 0)");
     }
 
     #[test]
@@ -2901,13 +2931,18 @@ mod pinned_exists_tests {
         let pinned = exists_to_in_pinned(&clause, &outer, &|outer_ref, relation, column| {
             assert_eq!((outer_ref, relation, column), ("b.id", "orders o", "bench_id"));
             Some("7".to_string())
-        })
+        }, false)
         .unwrap();
         assert_eq!(pinned, "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND bench_id = 7 AND (o.amount > 3) LIMIT 1)");
         // Unpinned, as it was.
         assert_eq!(
             exists_to_in(&clause, &outer).unwrap(),
             "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3))"
+        );
+        // Its value read, two-valued.
+        assert_eq!(
+            exists_to_in_pinned(&clause, &outer, &|_, _, _| None, true).unwrap(),
+            "(b.id IS NOT NULL AND b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3)))"
         );
     }
 }
