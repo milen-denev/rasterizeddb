@@ -4785,3 +4785,66 @@ async fn a_function_is_made_with_its_owner() {
     ok(&db, &mut s, "ROLLBACK").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT reverse('ab')").await.as_deref(), Some("ba"));
 }
+
+/// A name is one relation's: none is renamed to, or made under, that of
+/// another role's view or sequence, whose owner and grants are kept by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_of_a_view_or_a_sequence_is_taken() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["na", "nm"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO na, nm").await;
+    act_as(&mut s, Some("na"));
+    for sql in ["CREATE VIEW nv AS SELECT 1 AS x", "CREATE SEQUENCE ns", "CREATE TABLE nt (id SERIAL PRIMARY KEY, v INT)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("nm"));
+    for sql in [
+        "CREATE TABLE mt (id INT)",
+        "CREATE VIEW mv AS SELECT 2 AS x",
+        "CREATE MATERIALIZED VIEW mm AS SELECT 3 AS x",
+        "CREATE SEQUENCE ms",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for to in ["nv", "ns", "nt_id_seq"] {
+        for sql in [
+            format!("ALTER TABLE mt RENAME TO {to}"),
+            format!("ALTER TABLE mv RENAME TO {to}"),
+            format!("ALTER VIEW mv RENAME TO {to}"),
+            format!("ALTER MATERIALIZED VIEW mm RENAME TO {to}"),
+            format!("ALTER SEQUENCE ms RENAME TO {to}"),
+            format!("CREATE VIEW {to} AS SELECT 4 AS x"),
+            format!("CREATE MATERIALIZED VIEW {to} AS SELECT 4 AS x"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42P07"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {to} AS SELECT 4 AS x")).await;
+    }
+    // A superuser's rename is no other.
+    act_as(&mut s, None);
+    let e = refused(&db, &mut s, "ALTER TABLE mt RENAME TO nv").await;
+    assert!(e.contains("42P07"), "{e}");
+    act_as(&mut s, Some("na"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM nv").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('ns')").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "INSERT INTO nt (v) VALUES (1) RETURNING id").await.as_deref(), Some("1"));
+    // One the block has dropped is free, and so is a new name.
+    for sql in [
+        "CREATE TABLE nn (x INT)",
+        "BEGIN",
+        "DROP VIEW nv",
+        "ALTER TABLE nn RENAME TO nv",
+        "COMMIT",
+        "INSERT INTO nv VALUES (7)",
+        "DROP SEQUENCE ns",
+        "CREATE VIEW ns AS SELECT x FROM nv",
+        "ALTER VIEW ns RENAME TO nw",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM nw").await.as_deref(), Some("7"));
+    act_as(&mut s, Some("nm"));
+    refused(&db, &mut s, "SELECT x FROM nv").await;
+}

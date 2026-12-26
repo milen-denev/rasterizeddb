@@ -12668,6 +12668,21 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    // Nor may it be a view's or a sequence's, which has an owner and grants
+    // of its own under the name.
+    if let crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } = &ddl
+        && database.has_table(name)
+    {
+        let taken = match Box::pin(sequence_statements::view_or_sequence(database, to, state.current_tx())).await {
+            Ok(false) => None,
+            Ok(true) => Some(("42P07", format!("relation \"{to}\" already exists"))),
+            Err(e) => Some(("XX000", e)),
+        };
+        if let Some((code, message)) = taken {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+    }
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
         && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
     {

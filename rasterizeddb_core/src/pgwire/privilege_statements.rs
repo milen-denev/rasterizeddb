@@ -3321,6 +3321,15 @@ pub(super) async fn sequence_refusal(
             return Some(("42501", format!("must be owner of sequence {name}")));
         }
     }
+    // The name of a column's sequence of another's table is taken. (Its own
+    // table's it may take: renamed, that reads one of its new name.)
+    if let SequenceStatement::Alter { rename_to: Some(to), .. } = statement
+        && sequence_catalog::implicit_sequences(database)
+            .iter()
+            .any(|(s, t, _)| s == to && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)) && !privileges::owns(&rows, me, t))
+    {
+        return Some(("42P07", format!("relation \"{to}\" already exists")));
+    }
     match owned_by.and_then(|column| column.rsplit_once('.')) {
         Some((table, _)) => table_owner_refusal(database, &rows, me, table, tx).await,
         None => None,

@@ -18,6 +18,24 @@ async fn relation_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) 
         || matches!(sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
 }
 
+/// Whether `name` is a sequence's: one of the catalogue, or a column's of a
+/// table this block has not dropped.
+pub(super) async fn is_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    if !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty() {
+        return Ok(true);
+    }
+    let gone = dropped_in_block(database, tx);
+    Ok(sequence_catalog::implicit_sequences(database)
+        .iter()
+        .any(|(s, table, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(table))))
+}
+
+/// Whether `name`, which a table is to be renamed to, is a view's or a
+/// sequence's.
+pub(super) async fn view_or_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some() || is_sequence(database, name, tx).await?)
+}
+
 pub(super) async fn handle_sequence_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
