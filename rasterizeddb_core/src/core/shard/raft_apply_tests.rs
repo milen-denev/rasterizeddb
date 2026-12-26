@@ -515,7 +515,7 @@ async fn a_decided_commit_does_not_wait_for_its_answer() {
     let tx = db.transactions.begin();
     capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
     let started = std::time::Instant::now();
-    let index = certified::propose_commit(&db, &group, 1, &[(tx, true)], tx).unwrap().unwrap();
+    let certified::Passed::Here(index) = certified::propose_commit(&db, &group, 1, &[(tx, true)], tx).unwrap() else { panic!() };
     let took = started.elapsed();
     certified::own_settled(index);
     db.transactions.abort(tx);
