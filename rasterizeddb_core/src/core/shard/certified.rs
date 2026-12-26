@@ -456,6 +456,12 @@ pub fn propose_commit(
     if ops.is_empty() {
         return Ok(None);
     }
+    if super::raft_apply::is_member_only(database.id) {
+        return Err(std::io::Error::other(format!(
+            "0A000: \"{}\" is this member's alone, and a write to it cannot be in the Raft group's log",
+            database.name
+        )));
+    }
     let mut keys = certify::write_set(&database.name, &ops, |t| table_keys(database, t)).map_err(std::io::Error::other)?;
     let (ops, stated) = as_every_member_applies(database, ops);
     if stated {
