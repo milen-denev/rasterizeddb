@@ -37,6 +37,19 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER"
 /// The rewritten statement, or `None` when `sql` has no join operand to
 /// compute or cannot be rewritten faithfully.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    rewrite(sql, columns_of, false)
+}
+
+/// [`rewrite_statement`] of a client's whole statement: a derived table has
+/// the columns of its relation that the statement names, and all of them only
+/// where it reads whole rows ([`named_of`]). What the statement reads is
+/// asked of its role by this text: with every column listed, a role granted
+/// some of them was refused for one it never named.
+pub(crate) fn rewrite_client_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    rewrite(sql, columns_of, true)
+}
+
+fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>, named_only: bool) -> Option<String> {
     if !sql.to_ascii_uppercase().contains("JOIN") {
         return None;
     }
@@ -44,7 +57,42 @@ pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<V
     if crate::core::rql::cte::has_with_clause(trimmed) {
         return None;
     }
-    rewrite_select(trimmed, columns_of)
+    rewrite_select(trimmed, columns_of, named_only)
+}
+
+/// Those of `columns`, the relation's that `sql` calls `label`, that `sql`
+/// may read: every one that a word of it spells, whatever that word stands
+/// for. All of them where it has a `*` (`count(*)` aside) or may read a whole
+/// row (`row_to_json(b)`): where the label stands without a `.` behind it
+/// anywhere but where it is given.
+fn named_of(sql: &str, label: &str, columns: &[String]) -> Vec<String> {
+    use crate::core::rql::lock_set::{Tok, named_words, tokens_spanned, word_text};
+    use crate::core::rql::nullable::TICK_DIGIT_PREFIX;
+    let (toks, _) = tokens_spanned(sql);
+    let labels = toks
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            matches!(t, Tok::Word { text, quoted } if word_text(text, *quoted).eq_ignore_ascii_case(label))
+                && toks.get(i + 1) != Some(&Tok::Punct('.'))
+        })
+        .count();
+    if labels != 1 || crate::pgwire::privilege_statements::star_outside_count(sql) {
+        return columns.to_vec();
+    }
+    let plain = |name: &str| name.replace(crate::core::sql_scan::SPACE_IN_NAME, " ");
+    let words: Vec<String> = named_words(sql).into_iter().filter(|w| !w.alias).map(|w| plain(&w.name)).collect();
+    let named = |column: &str| words.iter().any(|w| w.eq_ignore_ascii_case(&plain(column)));
+    columns
+        .iter()
+        .filter(|c| {
+            named(c)
+                // A time column's 100 ns digit goes with it.
+                || crate::core::rql::nullable::is_tick_digit(c) && named(&c[TICK_DIGIT_PREFIX.len()..])
+                || c.as_str() == crate::core::rql::row_version::COLUMN && named("xmin")
+        })
+        .cloned()
+        .collect()
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -53,7 +101,7 @@ fn starts_with_word(text: &str, word: &str) -> bool {
         && !t[word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>, named_only: bool) -> Option<String> {
     crate::core::stack_limit::must();
     if !starts_with_word(sql, "SELECT") {
         return None;
@@ -78,7 +126,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let open = source.len() - t.len();
         let close = matching_paren(source, open)?;
-        let inner = rewrite_select(&source[open + 1..close], columns_of)?;
+        let inner = rewrite_select(&source[open + 1..close], columns_of, named_only)?;
         return Some(format!(
             "{}{}{}{}",
             &sql[..source_at],
@@ -104,7 +152,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let crossed = pieces.iter().map(|p| p.trim()).collect::<Vec<_>>().join(" CROSS JOIN ");
         let respelled = format!("{} {} {}", &sql[..source_at], crossed, &sql[source_end..]);
-        return rewrite_select(&respelled, columns_of);
+        return rewrite_select(&respelled, columns_of, named_only);
     }
 
     // The relations, in order, and where each one's text and `ON` are.
@@ -181,7 +229,10 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
     let mut copied = 0usize;
     for (i, segment) in segments.iter().enumerate() {
         if !computed[i].is_empty() {
-            let columns = known[i].1.as_ref()?;
+            let mut columns = known[i].1.clone()?;
+            if named_only {
+                columns = named_of(sql, &relations[i].label, &columns);
+            }
             // A hidden column the copy carries (a time column's 100 ns
             // digit, `cte::carried_hidden_columns`) is not a select item by
             // its name: read as a value, and named as it was.
@@ -426,6 +477,39 @@ mod tests {
         ] {
             assert_eq!(rewrite_statement(sql, &columns), None, "{sql}");
         }
+    }
+
+    /// A client's statement: the columns it names, and every one where it
+    /// reads whole rows.
+    #[test]
+    fn a_clients_derived_table_has_the_columns_it_names() {
+        let derived = |sql: &str| {
+            let text = rewrite_client_statement(sql, &columns).unwrap_or_else(|| panic!("{sql}"));
+            let from = text.find("(SELECT ").unwrap() + "(SELECT ".len();
+            text[from..from + text[from..].find(" AS __j0").unwrap()].to_string()
+        };
+        for (sql, expected) in [
+            ("SELECT x.id FROM t x JOIN w ON w.k = x.n + 1 ORDER BY 1", "\"id\", \"n\", x.n + 1"),
+            ("SELECT count(*) FROM t x JOIN w ON w.k = x.n + 1", "\"n\", x.n + 1"),
+            ("SELECT x.id AS g FROM t x JOIN w ON w.k = x.n + 1", "\"id\", \"n\", x.n + 1"),
+            ("SELECT id FROM t JOIN w ON w.k = t.n + 1 WHERE \"g\" = 'a'", "\"id\", \"g\", \"n\", t.n + 1"),
+            ("SELECT 1 FROM t x JOIN w ON w.k = x.n + 1 WHERE EXISTS (SELECT 1 FROM u WHERE v = G)", "\"g\", \"n\", x.n + 1"),
+        ] {
+            assert_eq!(derived(sql), expected, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t x JOIN w ON w.k = x.n + 1",
+            "SELECT x.* FROM t x JOIN w ON w.k = x.n + 1",
+            "SELECT count(x.*) FROM t x JOIN w ON w.k = x.n + 1",
+            "SELECT row_to_json(x) FROM t x JOIN w ON w.k = x.n + 1",
+            "SELECT 1 FROM t x JOIN w ON w.k = x.n + 1 WHERE x IS NOT NULL",
+        ] {
+            assert_eq!(derived(sql), "\"id\", \"g\", \"n\", x.n + 1", "{sql}");
+        }
+        // What it hides goes with the column it belongs to.
+        let hidden = |_: &str| Some(vec!["k".to_string(), "at".into(), "o".into(), "__t7_at".into(), "__row_version".into()]);
+        let text = rewrite_client_statement("SELECT x.at FROM q x JOIN r y ON y.k = x.k + 1", &hidden).unwrap();
+        assert!(text.contains("__t7_at") && !text.contains("__row_version") && !text.contains("\"o\""), "{text}");
     }
 
     #[test]

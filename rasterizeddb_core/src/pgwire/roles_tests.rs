@@ -274,6 +274,49 @@ async fn r2r3_column_privileges_allow_only_the_granted_columns() {
     assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM ct").await, 1);
 }
 
+/// A join whose condition computes with a column reads the columns it names,
+/// and is asked for those alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computed_join_asks_for_the_columns_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cu"]).await;
+    for sql in [
+        "CREATE TABLE lists (id INT PRIMARY KEY, title TEXT)",
+        "CREATE TABLE entries (id INT PRIMARY KEY, a INT, secret INT)",
+        "INSERT INTO lists VALUES (1, 'one'), (2, 'two')",
+        "INSERT INTO entries VALUES (1, 1, 7), (2, 5, 8)",
+        "GRANT SELECT ON lists TO cu",
+        "GRANT SELECT (id, a) ON entries TO cu",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in [Some("cu"), None] {
+        act_as(&mut s, role);
+        for (sql, rows) in [
+            ("SELECT x.a FROM entries x JOIN lists l ON l.id = x.a + 1 ORDER BY 1", 1),
+            ("SELECT x.id, l.title FROM entries x LEFT JOIN lists l ON l.id = abs(x.a)", 2),
+            ("SELECT x.id FROM entries x JOIN lists l ON l.id = x.a + 1 WHERE x.a < 5 GROUP BY x.id", 1),
+        ] {
+            assert_eq!(ok(&db, &mut s, sql).await, rows, "{role:?}: {sql}");
+        }
+    }
+    let whole = [
+        "SELECT x.* FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT * FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT x.secret FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT x.a FROM entries x JOIN lists l ON l.id = x.a + 1 ORDER BY x.secret",
+    ];
+    for sql in whole {
+        assert_eq!(ok(&db, &mut s, sql).await, 1, "{sql}");
+    }
+    act_as(&mut s, Some("cu"));
+    for sql in whole {
+        refused(&db, &mut s, sql).await;
+    }
+    refused(&db, &mut s, "SELECT row_to_json(x) FROM entries x JOIN lists l ON l.id = x.a + 1").await;
+}
+
 /// A REVOKE of a privilege on the table takes the role's grants of it on the
 /// columns, as in PostgreSQL; one of the grant option takes that alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

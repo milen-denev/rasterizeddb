@@ -7885,7 +7885,7 @@ pub(crate) async fn describe_query(
     let stmt = window_join.as_deref().unwrap_or(stmt);
     let nested_join = crate::core::rql::nested_join::rewrite_statement(stmt, &|name| relation_column_names(database, name));
     let stmt = nested_join.as_deref().unwrap_or(stmt);
-    let join_on = crate::core::rql::join_on::rewrite_statement(stmt, &|name| relation_column_names_carried(database, name));
+    let join_on = crate::core::rql::join_on::rewrite_client_statement(stmt, &|name| relation_column_names_carried(database, name));
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(stmt);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
@@ -12612,7 +12612,7 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
     // ON …`, NPoco's): the group as a derived table (`core::rql::nested_join`).
     let nested_join = crate::core::rql::nested_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
     take(&mut stmt, nested_join);
-    let join_on = crate::core::rql::join_on::rewrite_statement(&stmt, &|name| relation_column_names_carried(database, name));
+    let join_on = crate::core::rql::join_on::rewrite_client_statement(&stmt, &|name| relation_column_names_carried(database, name));
     take(&mut stmt, join_on);
     // `DISTINCT ON` over a join or with an aggregate or a window: the same
     // statement over a derived table, before anything reads its table set
