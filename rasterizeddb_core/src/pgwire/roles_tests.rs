@@ -5144,7 +5144,8 @@ async fn a_columns_sequence_is_not_shared_with_another_roles_table() {
         assert!(e.contains("42P07"), "{sql}: {e}");
     }
     for sql in [
-        "CREATE TABLE fj_k (id SERIAL, v INT)",
+        "CREATE TABLE fj_k (id SERIAL, no INT, v INT)",
+        "ALTER TABLE fj_k DROP COLUMN no",
         "CREATE TABLE IF NOT EXISTS fj_k (id SERIAL, v INT, no INT)",
         "CREATE TABLE other (no SERIAL, v INT)",
         "INSERT INTO fj_k (v) VALUES (1)",

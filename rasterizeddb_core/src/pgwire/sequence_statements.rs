@@ -85,12 +85,15 @@ pub(super) async fn numbers_of_another(
                 .filter_map(|(s, _, _)| Some(sequence::sequence_name(to, sequence::serial_column_of(table, s)?))),
         );
     } else {
-        // A column the statement names, of whichever the name is made.
+        // A column the statement gives numbers, of whichever the name is made.
         let words = stmt.to_ascii_lowercase();
         let named = |c: &str| {
             words.match_indices(c).any(|(at, _)| {
                 let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-                !part(words.as_bytes().get(at.wrapping_sub(1))) && !part(words.as_bytes().get(at + c.len()))
+                let its = words[at + c.len()..].split(',').next().unwrap_or("");
+                !part(words.as_bytes().get(at.wrapping_sub(1)))
+                    && !part(words.as_bytes().get(at + c.len()))
+                    && (has(its, b"SERIAL") || has(its, b"IDENTITY"))
             })
         };
         made.extend(read.iter().filter(|(_, t, _)| t != table).filter_map(|(s, _, _)| {
