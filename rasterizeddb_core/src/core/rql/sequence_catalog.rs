@@ -412,13 +412,24 @@ fn run(
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let database = database.clone();
     let sql = sql.to_string();
+    // Not inherited by the task spawned below, and taken along: a reservation
+    // under certified replication is this node's own (`flush`).
+    #[cfg(feature = "sharding_raft")]
+    let uncaptured = crate::core::shard::certified::is_uncaptured();
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                #[cfg(feature = "sharding_raft")]
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
+                    Box::pin(crate::core::shard::certified::uncaptured(work))
+                } else {
+                    Box::pin(work)
+                };
+                tokio::spawn(work).await.map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -582,8 +593,13 @@ pub async fn flush(database: &Arc<Database>) {
         );
         // Each node's own reservation under certified replication: not
         // replicated (a sequence's row would be every writer's hot spot).
+        // Not under a leader: the next one goes on from the reservation.
         #[cfg(feature = "sharding_raft")]
-        let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
+        let written = if crate::core::shard::certified::enabled() {
+            crate::core::shard::certified::uncaptured(run(database, &sql, None)).await
+        } else {
+            run(database, &sql, None).await
+        };
         #[cfg(not(feature = "sharding_raft"))]
         let written = run(database, &sql, None).await;
         match written {
