@@ -574,7 +574,7 @@ enum Undo {
     /// Not known yet ([`mark`], before [`changing`]), or nothing.
     Nothing,
     /// The counter the name had: none for a sequence the block made.
-    Counter(Option<Arc<ExplicitSequence>>),
+    Counter(Option<std::sync::Arc<ExplicitSequence>>),
     /// A reservation written in the block is not there any more.
     Reservation,
 }
