@@ -1739,10 +1739,10 @@ mod tests {
     #[test]
     fn placeholders_in_strings_identifiers_and_comments_are_left_alone() {
         let sql =
-            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$ -- $1\n /* $1 /* $1 */ $1 */ $1";
+            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$, -- $1\n /* $1 /* $1 */ $1 */ $1";
         assert_eq!(
             r(sql, &[Param::I64(9)]),
-            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$ -- $1\n /* $1 /* $1 */ $1 */ 9::bigint"
+            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$, -- $1\n /* $1 /* $1 */ $1 */ 9::bigint"
         );
     }
 
