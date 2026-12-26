@@ -743,6 +743,11 @@ async fn export(
     drop(view);
     // (Sent on, a drain is the `DELETE` the other nodes are sent.)
     let direct = !parent && schema.special.is_column_only() && !(drain && sent_on(database));
+    if !state.own_tables.iter().any(|t| t == pieces)
+        && tri!(sequence_statements::taken_for_a_table(database, state, pieces).await.map_err(engine))
+    {
+        return Ok(Err(refuse("42P07", format!("relation \"{pieces}\" already exists"))));
+    }
     let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces));
     tri!(run_own(database, state, pieces, &create, true).await?);
     if !state.own_tables.iter().any(|t| t == pieces) {

@@ -4785,3 +4785,245 @@ async fn a_function_is_made_with_its_owner() {
     ok(&db, &mut s, "ROLLBACK").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT reverse('ab')").await.as_deref(), Some("ba"));
 }
+
+/// A name is one relation's: none is renamed to, or made under, that of
+/// another role's view or sequence, whose owner and grants are kept by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_of_a_view_or_a_sequence_is_taken() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["na", "nm"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO na, nm").await;
+    act_as(&mut s, Some("na"));
+    for sql in ["CREATE VIEW nv AS SELECT 1 AS x", "CREATE SEQUENCE ns", "CREATE TABLE nt (id SERIAL PRIMARY KEY, v INT)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("nm"));
+    for sql in [
+        "CREATE TABLE mt (id INT)",
+        "CREATE VIEW mv AS SELECT 2 AS x",
+        "CREATE MATERIALIZED VIEW mm AS SELECT 3 AS x",
+        "CREATE SEQUENCE ms",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for to in ["nv", "ns", "nt_id_seq"] {
+        for sql in [
+            format!("ALTER TABLE mt RENAME TO {to}"),
+            format!("ALTER TABLE mv RENAME TO {to}"),
+            format!("ALTER VIEW mv RENAME TO {to}"),
+            format!("ALTER MATERIALIZED VIEW mm RENAME TO {to}"),
+            format!("ALTER SEQUENCE ms RENAME TO {to}"),
+            format!("CREATE VIEW {to} AS SELECT 4 AS x"),
+            format!("CREATE MATERIALIZED VIEW {to} AS SELECT 4 AS x"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42P07"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {to} AS SELECT 4 AS x")).await;
+    }
+    // Nor by a table of any kind, or in a body.
+    ok(&db, &mut s, "CREATE TABLE mp (id INT, v INT) PARTITION BY RANGE (id)").await;
+    for to in ["nv", "ns", "nt_id_seq"] {
+        for sql in [
+            format!("CREATE TABLE {to} (x INT)"),
+            format!("CREATE TABLE {} AS SELECT 1 AS x", to.to_uppercase()),
+            format!("CREATE TABLE {to} (id INT, v INT) PARTITION BY RANGE (id)"),
+            format!("CREATE TABLE {to} PARTITION OF mp FOR VALUES FROM (1) TO (5)"),
+            format!("CREATE LEDGER TABLE {to} (id INT PRIMARY KEY, x INT) NO DELETE UNTIL 1 DAY AFTER INSERT"),
+            format!("ALTER TABLE mp RENAME TO {to}"),
+            format!("DO $$ BEGIN CREATE TABLE {} (x INT); END $$", to.to_uppercase()),
+            format!("DO $$ BEGIN CREATE TABLE {to} (id INT, v INT) PARTITION BY RANGE (id); END $$"),
+            format!("DO $$ BEGIN ALTER TABLE mt RENAME TO {to}; END $$"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42P07"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("CREATE TABLE IF NOT EXISTS {to} (x INT)")).await;
+        ok(&db, &mut s, &format!("DO $$ BEGIN CREATE TABLE IF NOT EXISTS {to} (x INT); END $$")).await;
+        assert!(!db.has_table(to), "{to}");
+        // (A temporary one hides it.)
+        for sql in [format!("CREATE TEMP TABLE {to} (x INT)"), format!("DROP TABLE {to}")] {
+            ok(&db, &mut s, &sql).await;
+        }
+        ok(&db, &mut s, &format!("DO $$ BEGIN CREATE TEMP TABLE {to} (x INT); DROP TABLE {to}; END $$")).await;
+    }
+    #[cfg(feature = "columnar")]
+    {
+        ok(&db, &mut s, "INSERT INTO mt VALUES (1)").await;
+        for to in ["nv", "ns", "nt_id_seq"] {
+            for sql in [
+                format!("CREATE ANALYTICS TABLE {to} (ts TIMESTAMPTZ, v INT)"),
+                format!("CREATE SETTLING TABLE {to} (x INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (x > 1)"),
+                format!("EXPORT CRDB FROM mt INTO {to}"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42P07"), "{sql}: {e}");
+            }
+        }
+    }
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.grantee == "nm" && ["nv", "ns", "nt_id_seq"].contains(&r.relation.as_str())), "{rows:?}");
+    // A superuser's rename is no other.
+    act_as(&mut s, None);
+    let e = refused(&db, &mut s, "ALTER TABLE mt RENAME TO nv").await;
+    assert!(e.contains("42P07"), "{e}");
+    act_as(&mut s, Some("na"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM nv").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('ns')").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "INSERT INTO nt (v) VALUES (1) RETURNING id").await.as_deref(), Some("1"));
+    // One the block has dropped is free, and so is a new name.
+    for sql in [
+        "CREATE TABLE nn (x INT)",
+        "BEGIN",
+        "DROP VIEW nv",
+        "ALTER TABLE nn RENAME TO nv",
+        "COMMIT",
+        "INSERT INTO nv VALUES (7)",
+        "DROP SEQUENCE ns",
+        "CREATE VIEW ns AS SELECT x FROM nv",
+        "ALTER VIEW ns RENAME TO nw",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM nw").await.as_deref(), Some("7"));
+    act_as(&mut s, Some("nm"));
+    refused(&db, &mut s, "SELECT x FROM nv").await;
+}
+
+/// A SERIAL or an identity column whose sequence has the name of another's
+/// table or view leaves that one its owner and grants, and takes none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_sequence_leaves_a_table_of_its_name_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["oa", "om", "or1"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO oa, om").await;
+    let kinds = ["CREATE TABLE {} AS SELECT 42 AS x", "CREATE VIEW {} AS SELECT 42 AS x", "CREATE MATERIALIZED VIEW {} AS SELECT 42 AS x"];
+    let made: [&[&str]; 3] = [
+        &["CREATE TABLE {} (item SERIAL, v INT)"],
+        &["CREATE TABLE {} (item INT NOT NULL, v INT)", "ALTER TABLE {} ALTER COLUMN item ADD GENERATED ALWAYS AS IDENTITY"],
+        &["CREATE TABLE {}_was (item SERIAL, v INT)", "ALTER TABLE {}_was RENAME TO {}"],
+    ];
+    for (k, kind) in kinds.iter().enumerate() {
+        for (n, made) in made.iter().enumerate() {
+            let table = format!("ord{k}{n}");
+            let named = format!("{table}_item_seq");
+            act_as(&mut s, Some("oa"));
+            ok(&db, &mut s, &kind.replace("{}", &named)).await;
+            ok(&db, &mut s, &format!("GRANT SELECT ON {named} TO or1")).await;
+            act_as(&mut s, Some("om"));
+            for sql in made.iter() {
+                ok(&db, &mut s, &sql.replace("{}", &table)).await;
+            }
+            // (Given to itself, its table brings it no more than it had.)
+            ok(&db, &mut s, &format!("ALTER TABLE {table} OWNER TO om")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {table} (v) VALUES (1)")).await;
+            let read = format!("SELECT x FROM {named}");
+            let e = refused(&db, &mut s, &read).await;
+            assert!(e.contains("42501"), "{kind}: {made:?}: {e}");
+            for role in ["oa", "or1"] {
+                act_as(&mut s, Some(role));
+                assert_eq!(first_cell(&db, &mut s, &read).await.as_deref(), Some("42"), "{kind}: {made:?}: {role}");
+            }
+            act_as(&mut s, Some("oa"));
+            for sql in [format!("SELECT setval('{named}', 1)"), format!("SELECT setval(lower('{named}'), 1)")] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("permission denied for sequence"), "{sql}: {e}");
+            }
+        }
+    }
+}
+
+/// A sequence that was there, another's, is not the table's whose SERIAL
+/// column comes to its name: its values are taken, and it is not set, changed
+/// or dropped. One that `ADD COLUMN … SERIAL` made, or its own role, is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_of_a_serial_columns_name_stays_its_owners() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["fm"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO fm").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    let made: [&[&str]; 5] = [
+        &["CREATE TABLE {} (no SERIAL, v INT)"],
+        &["CREATE TABLE {} (v INT)", "ALTER TABLE {} ADD COLUMN no SERIAL"],
+        &["CREATE TABLE {} (no INT NOT NULL, v INT)", "ALTER TABLE {} ALTER COLUMN no ADD GENERATED BY DEFAULT AS IDENTITY"],
+        &["CREATE TABLE {}_was (no SERIAL, v INT)", "ALTER TABLE {}_was RENAME TO {}"],
+        &["CREATE TABLE {} (x INT DEFAULT nextval('{}_no_seq'), v INT)", "ALTER TABLE {} RENAME COLUMN x TO no"],
+    ];
+    for (n, made) in made.iter().enumerate() {
+        let (table, seq) = (format!("fin{n}"), format!("fin{n}_no_seq"));
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE SEQUENCE {seq}")).await;
+        if n == 4 {
+            ok(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO fm")).await;
+        }
+        act_as(&mut s, Some("fm"));
+        for sql in made.iter() {
+            ok(&db, &mut s, &sql.replace("{}", &table)).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {table} (v) VALUES (1)")).await;
+        for left in [false, true] {
+            if left {
+                ok(&db, &mut s, &format!("DROP TABLE {table}")).await;
+            }
+            for sql in [
+                format!("SELECT setval('{seq}', 50)"),
+                format!("SELECT setval(lower('{seq}'), 50)"),
+                format!("SELECT last_value FROM {seq}"),
+                format!("ALTER SEQUENCE {seq} RESTART WITH 1"),
+                format!("DROP SEQUENCE {seq} CASCADE"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("permission denied for sequence") || e.contains("must be owner of sequence"), "{made:?}: {sql}: {e}");
+            }
+        }
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("SELECT setval('{seq}', 50)")).await;
+        ok(&db, &mut s, &format!("DROP SEQUENCE {seq}")).await;
+    }
+    // Made again over what it left, before a start and after one.
+    act_as(&mut s, Some("fm"));
+    for _ in 0..3 {
+        for sql in [
+            "CREATE TABLE again (v INT)",
+            "ALTER TABLE again ADD COLUMN s SERIAL",
+            "INSERT INTO again (v) VALUES (1)",
+            "ALTER SEQUENCE again_s_seq RESTART WITH 100",
+            "DROP TABLE again",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        privileges::assign_owners(&db, "rasterized").await.unwrap();
+    }
+    // Its own, made first; and as a dump is restored.
+    for sql in [
+        "CREATE SEQUENCE app_id_seq",
+        "CREATE TABLE app (id SERIAL, v INT)",
+        "SELECT setval('app_id_seq', 5)",
+        "ALTER SEQUENCE app_id_seq RESTART WITH 9",
+        "CREATE TABLE d (id integer NOT NULL, v INT)",
+        "CREATE SEQUENCE d_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1",
+        "ALTER SEQUENCE d_id_seq OWNED BY d.id",
+        "ALTER TABLE ONLY d ALTER COLUMN id SET DEFAULT nextval('d_id_seq'::regclass)",
+        "SELECT setval('d_id_seq', 5, true)",
+        "ALTER SEQUENCE d_id_seq RESTART WITH 9",
+        "INSERT INTO d (v) VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    // What a superuser declares for a table it gives away stays the table's.
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE g (id integer NOT NULL, v INT)",
+        "ALTER TABLE g OWNER TO fm",
+        "CREATE SEQUENCE g_id_seq",
+        "ALTER TABLE ONLY g ALTER COLUMN id SET DEFAULT nextval('g_id_seq'::regclass)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("fm"));
+    ok(&db, &mut s, "ALTER SEQUENCE g_id_seq RESTART WITH 9").await;
+}

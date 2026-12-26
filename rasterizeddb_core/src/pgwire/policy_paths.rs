@@ -201,6 +201,13 @@ pub(super) async fn run_client_statement(
     {
         return Ok(Err(message));
     }
+    // The guards ask no `CREATE TABLE` of a body (`body_table_ddl`): one under
+    // a view's or a sequence's name was made, with that one's owner and grants.
+    if held_role(state)
+        && let Some(answer) = Box::pin(privilege_statements::made_over(database, state, sql)).await
+    {
+        return Ok(answer.map(|()| "CREATE TABLE".to_string()).map_err(|(_, message)| message));
+    }
     // (A superuser's too: a table without an owner is closed to every role it
     // is granted to, or open to all, by its name.)
     let mut creating = match state.role_rights() {

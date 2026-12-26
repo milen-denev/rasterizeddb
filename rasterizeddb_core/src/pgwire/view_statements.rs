@@ -334,7 +334,12 @@ where
     if existing.is_none() && or_replace && database.has_table(&name) {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
-    let taken = existing.is_some() || database.has_table(&name);
+    let taken = existing.is_some()
+        || database.has_table(&name)
+        || match Box::pin(sequence_statements::is_sequence(database, &name, tx)).await {
+            Ok(taken) => taken,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        };
     if taken && (kind != ViewKind::View || !or_replace || existing.is_none()) {
         if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
@@ -836,6 +841,10 @@ where
     }
     if database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))
+        || match Box::pin(sequence_statements::is_sequence(database, to, tx)).await {
+            Ok(taken) => taken,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        }
     {
         return fail_statement(state, stream, "42P07", &format!("relation \"{to}\" already exists")).await;
     }

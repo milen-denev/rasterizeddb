@@ -837,18 +837,21 @@ where
                             .any(|t| !of_table(t) && privileges::owner_of(&rows, t) != Some(row.grantee.as_str()))
                     };
                     let givers = |s: &str| giver.is_some() && privileges::owner_of(&rows, s) == giver;
-                    sequences.extend(
-                        columns
-                            .iter()
-                            .filter(|(s, t, _)| {
-                                of_table(t)
-                                    && s.starts_with(&prefix)
-                                    && s.ends_with("_seq")
-                                    && !explicit.iter().any(|d| d.name == *s)
-                                    && (givers(s) || !anothers(s))
-                            })
-                            .map(|(s, _, _)| s.clone()),
-                    );
+                    let mut serials: Vec<String> = columns
+                        .iter()
+                        .filter(|(s, t, _)| {
+                            of_table(t)
+                                && s.starts_with(&prefix)
+                                && s.ends_with("_seq")
+                                && !explicit.iter().any(|d| d.name == *s)
+                                && (givers(s) || !anothers(s))
+                        })
+                        .map(|(s, _, _)| s.clone())
+                        .collect();
+                    // (Nor is a table or a view of the name.)
+                    let others = Box::pin(by_themselves(database, &serials, tx)).await.map_err(|e| fail("XX000", e))?;
+                    serials.retain(|s| !others.contains(s));
+                    sequences.extend(serials);
                     sequences.sort();
                     sequences.dedup();
                     // (By the name each has: `"T_ID_SEQ"` is not `t_id_seq`.)
@@ -3321,6 +3324,15 @@ pub(super) async fn sequence_refusal(
             return Some(("42501", format!("must be owner of sequence {name}")));
         }
     }
+    // The name of a column's sequence of another's table is taken. (Its own
+    // table's it may take: renamed, that reads one of its new name.)
+    if let SequenceStatement::Alter { rename_to: Some(to), .. } = statement
+        && sequence_catalog::implicit_sequences(database)
+            .iter()
+            .any(|(s, t, _)| s == to && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)) && !privileges::owns(&rows, me, t))
+    {
+        return Some(("42P07", format!("relation \"{to}\" already exists")));
+    }
     match owned_by.and_then(|column| column.rsplit_once('.')) {
         Some((table, _)) => table_owner_refusal(database, &rows, me, table, tx).await,
         None => None,
@@ -4035,6 +4047,39 @@ pub(super) fn select_into(stmt: &str) -> Option<String> {
     starts_with_keyword(&text, "CREATE").then(|| text.into_owned())
 }
 
+/// The answer to `stmt` when it makes a table, a ledger table or a vault too,
+/// under a name that is a view's or a sequence's
+/// (`sequence_statements::taken_for_a_table`): the refusal, or `Ok` where `IF
+/// NOT EXISTS` leaves it at a notice. `None` for any other statement, and for
+/// a temporary table's, which hides what has its name.
+pub(super) async fn made_over(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Result<(), (&'static str, String)>> {
+    use crate::core::rql::views::{TableDdl, table_ddl};
+    let into = select_into(stmt);
+    let stmt = crate::core::sql_scan::after_leading_comments(into.as_deref().unwrap_or(stmt)).trim_start();
+    if !stmt.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) || creates_temp_object(stmt) {
+        return None;
+    }
+    let special = match crate::core::rql::ledger_ddl::split(stmt) {
+        Some(special) => Some(special.ok()?.create_sql),
+        None => None,
+    };
+    // The name as it is kept (a body's text comes as it was written).
+    let folded = crate::core::sql_scan::fold_core_statement(special.as_deref().unwrap_or(stmt));
+    let spaced = crate::core::sql_scan::spaced_identifiers(&folded);
+    let TableDdl::Create { name, if_not_exists } = table_ddl(spaced.as_deref().unwrap_or(&folded))? else {
+        return None;
+    };
+    match Box::pin(sequence_statements::taken_for_a_table(database, state, &name)).await {
+        Ok(false) => None,
+        Ok(true) if if_not_exists => {
+            crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+            Some(Ok(()))
+        }
+        Ok(true) => Some(Err(("42P07", format!("relation \"{name}\" already exists")))),
+        Err(e) => Some(Err(("XX000", e))),
+    }
+}
+
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
@@ -4237,6 +4282,51 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
     }
 }
 
+/// Those of `names`, the names of columns' sequences, that are there by
+/// themselves: a sequence of the catalogue, a table or a view. What is written
+/// of the owner and the grants under such a name is that one's.
+async fn by_themselves(database: &Arc<Database>, names: &[String], tx: Option<TxId>) -> Result<Vec<String>, String> {
+    use crate::core::rql::{sequence_catalog, views};
+    let mut found: Vec<String> = sequence_catalog::load(database, Some(names), tx).await?.into_iter().map(|d| d.name).collect();
+    found.extend(views::views_among(database, names, tx).await?.into_iter().map(|v| v.name));
+    found.extend(names.iter().filter(|n| database.resolve_key(n).as_ref() == Some(*n)).cloned());
+    Ok(found)
+}
+
+/// The sequences the columns of `table` read by the names their own have.
+pub(super) fn numbered_by(database: &Database, table: &str) -> Vec<String> {
+    use crate::core::rql::{sequence, sequence_catalog};
+    if !database.has_table(sequence_catalog::SEQUENCE_TABLE) {
+        return Vec::new();
+    }
+    let mut read = sequence_catalog::implicit_sequences(database);
+    read.retain(|(s, t, c)| t == table && sequence::sequence_name(t, c) == *s);
+    read.into_iter().map(|(s, _, _)| s).collect()
+}
+
+/// A role that is no superuser gave `table` columns that read sequences by the
+/// names their own have, but for those of `before`: one of them that was there
+/// as another's stays that one's alone ([`privileges::APART`]). One without an
+/// owner, or left to the table's, `ADD COLUMN … SERIAL` made.
+pub(super) async fn tell_apart(database: &Arc<Database>, before: &[String], table: &str, tx: Option<TxId>) -> Result<(), String> {
+    let mut read = numbered_by(database, table);
+    read.retain(|s| !before.contains(s));
+    let there = crate::core::rql::sequence_catalog::load(database, Some(&read), tx).await?;
+    if there.is_empty() {
+        return Ok(());
+    }
+    let rows = privileges::load_shared(database, tx).await?;
+    let owner = privileges::owner_of(&rows, table);
+    for def in there {
+        let its = privileges::owner_of(&rows, &def.name);
+        let left = owner.is_some_and(|owner| privileges::left_to(&rows, owner, &def.name));
+        if its.is_some() && its != owner && !left && !privileges::is_apart(&rows, &def.name) {
+            privileges::set_apart(database, &def.name, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// What was granted on the sequence of a SERIAL column of a table called
 /// `name` that is gone is not granted on the new one's: a column's sequence
 /// went with its table, and its rows stayed. Of one that another's table reads
@@ -4265,8 +4355,8 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     Box::pin(forget_one_sided(database, name, numbered, rows, tx)).await?;
     columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     named.retain(|n| columns.iter().any(|(s, _, _)| s == n) && columns.iter().all(|(s, t, _)| s != n || own(t)));
-    let kept = sequence_catalog::load(database, Some(&named), tx).await?;
-    for sequence in named.iter().filter(|s| !kept.iter().any(|d| d.name == **s)) {
+    let kept = by_themselves(database, &named, tx).await?;
+    for sequence in named.iter().filter(|s| !kept.contains(s)) {
         privileges::forget_relation(database, sequence, tx).await?;
     }
     Ok(())
@@ -4276,7 +4366,7 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
 /// that a table of another owner reads too, the owner and the grants from
 /// before go. They were given for that one's rows alone, and the right to both
 /// is asked for from here on (`sequence_rights::tables_of`). What a superuser
-/// granted stays, and a sequence that is in the catalogue what it is.
+/// granted stays, and what is there by itself ([`by_themselves`]) what it is.
 async fn forget_one_sided(
     database: &Arc<Database>,
     name: &str,
@@ -4297,8 +4387,8 @@ async fn forget_one_sided(
     if sequences.is_empty() {
         return Ok(());
     }
-    let kept = sequence_catalog::load(database, Some(&sequences), tx).await?;
-    sequences.retain(|s| !kept.iter().any(|d| d.name == *s));
+    let kept = by_themselves(database, &sequences, tx).await?;
+    sequences.retain(|s| !kept.contains(s));
     for row in rows.iter().filter(|r| sequences.contains(&r.relation)) {
         let stays = match row.privilege.as_str() {
             "OWNER" => false,
@@ -4367,10 +4457,10 @@ pub(super) async fn settle_sequences(
     }
     made.sort();
     made.dedup();
-    // (One in the catalogue is there by itself, and stays what it is.)
+    // (One that is there by itself stays what it is.)
     let names: Vec<String> = made.iter().flat_map(|(s, from)| std::iter::once(s).chain(from)).cloned().collect();
-    let kept = sequence_catalog::load(database, Some(&names), tx).await?;
-    let stays = |name: &String| kept.iter().any(|d| d.name == *name);
+    let kept = by_themselves(database, &names, tx).await?;
+    let stays = |name: &String| kept.contains(name);
     for (sequence, from) in made.iter().filter(|(s, _)| !stays(s)) {
         privileges::forget_relation(database, sequence, tx).await?;
         if let Some(from) = from.as_ref().filter(|from| !stays(from)) {
@@ -4403,6 +4493,11 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     let rows = privileges::load(database, tx).await.unwrap_or_default();
     if let Err(e) = Box::pin(forget_earlier_sequences(database, name, &rows, tx)).await {
         log::warn!("what was granted on earlier sequences of \"{name}\" was not forgotten: {e}");
+    }
+    if !state.principal.may_administer()
+        && let Err(e) = Box::pin(tell_apart(database, &[], name, tx)).await
+    {
+        log::error!("the sequences of others that \"{name}\" reads were not told apart: {e}");
     }
     // A sequence takes its own kind's defaults; a table, a view or a
     // materialized view the tables' (R2).

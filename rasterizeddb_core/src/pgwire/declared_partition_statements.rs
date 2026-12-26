@@ -535,6 +535,21 @@ where
         crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
         return send_command_complete(stream, tag).await;
     }
+    // Its table is made by a step of its own, past the guards that keep a
+    // table from a view's or a sequence's name (`catalog_guards`).
+    if let Statement::CreateParent { name, if_not_exists, .. } | Statement::CreatePartition { name, if_not_exists, .. } = &statement
+        && state.role_rights()
+    {
+        match Box::pin(sequence_statements::taken_for_a_table(database, state, name)).await {
+            Ok(false) => {}
+            Ok(true) if *if_not_exists => {
+                crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+                return send_command_complete(stream, tag).await;
+            }
+            Ok(true) => return fail_statement(state, stream, "42P07", &format!("relation \"{name}\" already exists")).await,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        }
+    }
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,

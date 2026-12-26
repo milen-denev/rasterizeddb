@@ -54,6 +54,17 @@ pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table
         || of_tables(rows, role, func, &tables())
 }
 
+/// The rows of `rows` that sequence `name` is judged by. A table or a view may
+/// have the name of a column's sequence, and its owner and grants are none of
+/// the sequence's.
+pub(crate) fn rows_of<'a>(database: &Database, rows: &'a [AclRow], name: &str) -> std::borrow::Cow<'a, [AclRow]> {
+    let anothers = || database.resolve_key(name).as_deref() == Some(name) || database.views.contains(name);
+    if sequence::explicit(database.id, name).is_some() || !anothers() {
+        return rows.into();
+    }
+    rows.iter().filter(|r| r.relation != name).cloned().collect::<Vec<_>>().into()
+}
+
 /// The tables whose column's sequence `name` is, of `columns`
 /// (`sequence_catalog::implicit_sequences`): by its name, or when it has no
 /// such name, every one that reads it. Two may share one
@@ -261,7 +272,7 @@ impl Asked {
         };
         let tables = || tables_of(&sequence_catalog::implicit_sequences(&self.database), name);
         let its_own = |tables: Vec<String>| !tables.is_empty() && tables.iter().all(|table| self.own.contains(table));
-        let may = allowed(&rows, &role, func, name, tables)
+        let may = allowed(&rows_of(&self.database, &rows, name), &role, func, name, tables)
             || held.serials.get(name).is_some_and(|tables| of_tables(&rows, &role, func, tables))
             || !self.own.is_empty() && privileges::owner_of(&rows, name).is_none() && its_own(tables());
         held.answers.insert(asked, may);

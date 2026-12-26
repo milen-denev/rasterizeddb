@@ -18,6 +18,36 @@ async fn relation_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) 
         || matches!(sequence_catalog::load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
 }
 
+/// Whether `name` is a sequence's: one of the catalogue, or a column's of a
+/// table this block has not dropped.
+pub(super) async fn is_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    if !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty() {
+        return Ok(true);
+    }
+    let gone = dropped_in_block(database, tx);
+    Ok(sequence_catalog::implicit_sequences(database)
+        .iter()
+        .any(|(s, table, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(table))))
+}
+
+/// Whether `name`, which a table is to be renamed to, is a view's or a
+/// sequence's.
+pub(super) async fn view_or_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some() || is_sequence(database, name, tx).await?)
+}
+
+/// Whether `name`, which a table is to be made under, is a view's or a
+/// sequence's. A column's sequence takes the name from a role alone: a table
+/// made there had no owner, and was a superuser's to use only.
+pub(super) async fn taken_for_a_table(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<bool, String> {
+    let tx = state.current_tx();
+    if !state.principal.may_administer() {
+        return view_or_sequence(database, name, tx).await;
+    }
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some()
+        || !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty())
+}
+
 pub(super) async fn handle_sequence_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -298,7 +328,7 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
             let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
             sequence_rights::tables_of(all, &name)
         };
-        if !sequence_rights::allowed(&rows, role, func, &name, tables) {
+        if !sequence_rights::allowed(&sequence_rights::rows_of(database, &rows, &name), role, func, &name, tables) {
             return Some(("42501", format!("permission denied for sequence {name}")));
         }
     }
@@ -309,8 +339,8 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
 /// the column reads it, and it has the name such a one is given. It is a
 /// sequence of its own in the catalogue, with no owner, and at the next start
 /// the database's owner is given it as any relation without one
-/// (`privileges::assign_owners`). `None` for one that is another role's, or
-/// that the tables of two roles have the name of.
+/// (`privileges::assign_owners`). `None` for one that is another role's
+/// (`privileges::APART`), or that the tables of two roles have the name of.
 pub(super) async fn table_of_serial(
     database: &Arc<Database>,
     rows: &[crate::core::rql::privileges::AclRow],
@@ -340,10 +370,11 @@ async fn made_with(
     table: &str,
     tx: Option<TxId>,
 ) -> bool {
-    use crate::core::rql::privileges::owner_of;
+    use crate::core::rql::privileges::{is_apart, owner_of};
     match owner_of(rows, name) {
         None => true,
         Some(owner) if owner_of(rows, table) == Some(owner) => true,
+        Some(_) if is_apart(rows, name) => false,
         Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
     }
 }
