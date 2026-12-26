@@ -1971,10 +1971,11 @@ pub fn missing_from_entry(qualifier: &str) -> String {
 /// Whether `needle` occurs anywhere in `text`, ignoring ASCII case, quotes
 /// and comments included: a scanner's cheap precondition, so one that can
 /// only match where these bytes are can skip a statement that has none.
-/// `needle` must not be empty.
+/// An empty `needle` is in no text: it is asked for the names of objects, and
+/// one kept without a name is named by no statement.
 pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     let b = text.as_bytes();
-    if b.len() < needle.len() {
+    if needle.is_empty() || b.len() < needle.len() {
         return false;
     }
     // Searched for by its least common byte, not its first: a statement's
@@ -6279,6 +6280,8 @@ mod tests {
             ("partattrs", "partattrs", true),
             ("xxpartattr", "partattrs", false),
             ("é_indkeyé", "INDKEY", true),
+            ("x", "", false),
+            ("", "", false),
         ] {
             assert_eq!(contains_ignore_ascii_case(text, needle.as_bytes()), found, "{needle} in {text}");
         }

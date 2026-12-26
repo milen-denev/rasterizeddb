@@ -4785,3 +4785,53 @@ async fn a_function_is_made_with_its_owner() {
     ok(&db, &mut s, "ROLLBACK").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT reverse('ab')").await.as_deref(), Some("ba"));
 }
+
+/// Nothing is made or renamed to have no name, and a database that holds
+/// such an object from before goes on working and can drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_without_a_name_is_not_made_and_can_be_dropped() {
+    use crate::core::rql::{domains, functions, sequence_catalog, user_types};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ann"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ann").await;
+    act_as(&mut s, Some("ann"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    ok(&db, &mut s, "CREATE SEQUENCE counted").await;
+    for sql in [
+        "CREATE FUNCTION \"\"(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE \"\"() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION row(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION date(a text) RETURNS date LANGUAGE sql AS 'SELECT a::date'",
+        "CREATE TYPE \"\" AS ENUM ('a')",
+        "CREATE DOMAIN \"\" AS int",
+        "CREATE SEQUENCE \"\"",
+        "ALTER TYPE mood RENAME TO \"\"",
+        "ALTER DOMAIN small RENAME TO \"\"",
+        "ALTER SEQUENCE counted RENAME TO \"\"",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42601"), "{sql}: {e}");
+        assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"), "after {sql}");
+    }
+    // As a server from before 1.2.10 kept them.
+    act_as(&mut s, None);
+    let sql = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+    let Some(Ok(functions::RoutineStatement::Create { mut routine, .. })) = functions::parse_routine_statement(sql) else {
+        panic!("{sql}")
+    };
+    routine.name = String::new();
+    functions::store(&db, &routine, false, None).await.unwrap();
+    functions::add_names(&db, None).await.unwrap();
+    user_types::store(&db, &user_types::EnumType { name: String::new(), labels: vec!["a".to_string()] }, None, None).await.unwrap();
+    domains::store(&db, &domains::parse_definition("", "int").unwrap(), None).await.unwrap();
+    let def = sequence_catalog::definition_of("", &Default::default()).unwrap();
+    sequence_catalog::store(&db, &def, None, None).await.unwrap();
+    sequence_catalog::register(&db, &def);
+    for sql in ["DROP FUNCTION \"\"(int)", "DROP TYPE \"\"", "DROP DOMAIN \"\"", "DROP SEQUENCE \"\""] {
+        assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"), "before {sql}");
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"));
+}

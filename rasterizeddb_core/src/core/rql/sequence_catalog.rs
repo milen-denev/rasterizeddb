@@ -196,7 +196,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return Some(Err(("0A000", "CREATE TEMPORARY SEQUENCE is not supported yet".to_string())));
         }
         let if_not_exists = w.eat_all(&["IF", "NOT", "EXISTS"]);
-        let Some(name) = w.name() else {
+        let Some(name) = w.name().filter(|n| !n.is_empty()) else {
             return Some(Err(("42601", "syntax error in CREATE SEQUENCE: expected a name".to_string())));
         };
         return Some(options(&mut w, false).map(|options| SequenceStatement::Create { name, if_not_exists, options }));
@@ -210,7 +210,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected a name".to_string())));
         };
         if w.eat_all(&["RENAME", "TO"]) {
-            let Some(to) = w.name() else {
+            let Some(to) = w.name().filter(|n| !n.is_empty()) else {
                 return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected the new name".to_string())));
             };
             return Some(Ok(SequenceStatement::Alter { name, if_exists, options: SequenceOptions::default(), rename_to: Some(to) }));

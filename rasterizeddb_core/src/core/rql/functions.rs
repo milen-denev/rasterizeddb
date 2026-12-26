@@ -325,6 +325,9 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let rest = &text[at..];
     let open = rest.find('(').ok_or_else(|| syntax("expected a parameter list"))?;
     let name = routine_name(&rest[..open]);
+    if name.is_empty() {
+        return Err(syntax("expected a name"));
+    }
     let close = crate::core::sql_scan::matching_close(rest, open).ok_or_else(|| syntax("unbalanced parameter list"))?;
     let (arg_names, arg_types) = parameters(&rest[open + 1..close])?;
     let mut tail = rest[close + 1..].trim();
@@ -2283,6 +2286,18 @@ mod tests {
         );
         assert!(parse_routine_statement("CREATE FUNCTION f() RETURNS int AS 'x' LANGUAGE c").unwrap().is_err());
         assert!(parse_routine_statement("CREATE TABLE f (a INT)").is_none());
+        // Without a name none is made; one that is kept so can be dropped.
+        for sql in [
+            "CREATE FUNCTION \"\"(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION (a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE OR REPLACE PROCEDURE \"\"() LANGUAGE sql AS 'SELECT 1'",
+        ] {
+            assert_eq!(parse_routine_statement(sql).unwrap().unwrap_err().0, "42601", "{sql}");
+        }
+        assert_eq!(
+            parse_routine_statement("DROP FUNCTION \"\"(int)").unwrap().unwrap(),
+            RoutineStatement::Drop { kind: RoutineKind::Function, targets: vec![(String::new(), Some(1))], if_exists: false }
+        );
     }
 
     #[test]

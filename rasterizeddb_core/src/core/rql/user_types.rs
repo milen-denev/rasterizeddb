@@ -202,6 +202,9 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
     let mut at = 2;
     if kw(w.first(), "CREATE") {
         let name = type_name(w, &mut at).ok_or_else(|| syntax("TYPE"))?;
+        if name.is_empty() {
+            return Err(syntax("\"\""));
+        }
         if !kw(w.get(at), "AS") {
             return Err(refusal("0A000", "CREATE TYPE is supported for enums only (CREATE TYPE name AS ENUM (…))"));
         }
@@ -289,7 +292,11 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
         return Ok(TypeStatement::AddValue { name, label, if_not_exists, place });
     }
     if kw(w.get(at), "RENAME") && kw(w.get(at + 1), "TO") && w.len() == at + 3 {
-        return Ok(TypeStatement::Rename { name, to: fold(&w[at + 2]) });
+        let to = fold(&w[at + 2]);
+        if to.is_empty() {
+            return Err(syntax("\"\""));
+        }
+        return Ok(TypeStatement::Rename { name, to });
     }
     if kw(w.get(at), "RENAME") && kw(w.get(at + 1), "VALUE") && kw(w.get(at + 3), "TO") && w.len() == at + 5 {
         let from = literal(&w[at + 2]).ok_or_else(|| syntax(&w[at + 2]))?;
