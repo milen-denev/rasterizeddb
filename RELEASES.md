@@ -49,6 +49,7 @@ On every server:
 - **Give renamed sequences an owner.** A sequence that 1.2.9 renamed has none under its new name, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. At the start the log names an owner whose relation is no longer there.
 - **Give an owner to a table whose creator is refused.** A table with a space in its name, or with a column called `temp`, had none: run `ALTER TABLE … OWNER TO …` as a superuser. New ones belong to whoever creates them.
 - **Look at tables whose name begins with two underscores**, such as `__EFMigrationsHistory`. One made on an earlier release keeps the rights it was made with. To have it follow the rule for other tables, run `REVOKE ALL ON "__EFMigrationsHistory" FROM PUBLIC` and grant what is needed. One made from now on is its owner's, as any table is.
+- **Look in `pg_class` for two relations of one name**, for example a view and a sequence, and rename or drop one of the two. Such a pair from an earlier release stays as it is.
 - **Set defaults again on columns whose name has anything but ASCII letters, digits and underscores**, a space for example. 1.2.9 recorded such a default, or the expression of a generated column, under a shortened name. A `DEFAULT` can be set again with `ALTER TABLE`; a generated column has to be made again.
 
 On a server with a tenancy policy:
@@ -68,6 +69,8 @@ On a server with a tenancy policy:
 - **`UPDATE … FROM` and `DELETE … USING` outside a transaction block are kept or lost as one** in a crash. They write in groups of rows, and the first group could count for the whole.
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
 - **A row lock no longer waits for a transaction that a crash cut off.**
+- **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.
+- **A sequence that was made in a transaction block does not start over after a restart.** Its first values could be given a second time.
 - **On ARM servers a reader no longer sees a row while it is being written in place.**
 - **The repair of a damaged row from a peer** cannot write over a row that a compaction moved there meanwhile.
 
@@ -91,6 +94,9 @@ On a server with a tenancy policy:
 - **Ranges of `numeric` and of timestamps** compare and sort by whether each bound is included, as in PostgreSQL.
 - **An interval column in arithmetic in a `WHERE`** is computed as an interval, and a grouped timestamp keeps its type in a `UNION`.
 - **A search ordered by `search_score()`** no longer changes the answer of a later count with the same condition.
+- **A table whose `xmin` was read once can be read as before.** Queries over a view, a derived table, a join on computed values or a table with row-level security failed on it from then on (0A000 or 22003), also after a restart.
+- **A partitioned table takes updates after a statement asked for its `xmin`.** Every later `UPDATE` of it failed (42703). Tables that were left so work again.
+- **A bare `VALUES` list** is answered over the native protocol.
 
 **MySQL and SQL Server ports**
 
@@ -98,6 +104,7 @@ On a server with a tenancy policy:
 - **A MySQL versioned comment for a later server is a comment**: the text of `/*!99999 … */` was run as part of the statement.
 - **`UPDATE` and `DELETE` over joined tables** write the table and the rows the statement names, over both ports. Forms without a sure meaning are refused and not run in part: an `UPDATE` of a column of a second table (MySQL), an `UPDATE` over an outer join (SQL Server).
 - **An `UPDATE` or `DELETE` with `ORDER BY … LIMIT` and an alias over MySQL** takes the rows it orders first.
+- **A temporary table over MySQL hides the stored one of its name from every write**: an `INSERT` or `REPLACE` with a column list, a `TRUNCATE` without `TABLE`, and a name written with its database reached the stored table.
 
 **Backups and clients**
 
@@ -135,6 +142,7 @@ On a server with a tenancy policy:
 
 - **A line `relation guard: …` in the server's log** says that the check made when a table is opened has refused a statement. If the statement is a rightful one, please report it. As a way out until then, `RDB_RELATION_GUARD=log` in the server's environment lets such statements run and logs them. It switches a protection off for every role, so take it out again.
 - **A sequence's privilege is asked for wherever the call is written**: in a function's body, in a view's query, or with a computed name (`nextval(n)`). Grant it to the roles that call such a function or read such a view, or make the function `SECURITY DEFINER`: its calls are then its owner's.
+- **A `SERIAL` or identity column no longer changes the owner and the grants of a table or view** that has the name of its sequence. A sequence that another role made earlier under that name stays that role's.
 - **A default on another role's sequence** is refused when it is declared, also through a function it calls, a domain or a partitioned table. Grant the role that declares it USAGE on the sequence. Whoever writes the row still needs only the right to write it, unless the default computes the sequence's name for each row: then that role needs the grant.
 - **A superuser's grant on a `SERIAL` or identity column's sequence counts.** It was accepted and did nothing.
 - **`pg_sequences.last_value` is NULL for a role that may not read the sequence**, as in PostgreSQL. It takes USAGE or SELECT on it, or SELECT on the table for a `SERIAL` or identity column's. `pg_dump` needs the same.
@@ -144,12 +152,13 @@ On a server with a tenancy policy:
 - **The `DEFAULT`s and `CHECK`s of a partition that an analytics table makes** run with the rights of the table's owner.
 - **Naming a vault's key provider or a ledger's anchor needs a superuser** (42501), also without a tenancy policy: in `CREATE VAULT`, `CREATE LEDGER TABLE … ANCHOR TO`, `ALTER LEDGER TABLE … ADD ANCHOR` and `VAULT … ROTATE KEY TO`. Existing vaults and ledgers go on, and their owners may do the rest as before. For another role, make the vault as a superuser and give it to the role with `ALTER TABLE … OWNER TO`.
 - **`VACUUM` of another role's table warns and passes over it**, as in PostgreSQL. Run it as the owner or a superuser, or grant `MAINTAIN`.
+- **Redis, Kafka, AMQP, MQTT and the broker's own port hold a login to `CONNECT` and `VALID UNTIL`**, as the PostgreSQL port does. A role's `CONNECTION LIMIT` does not count connections on these ports.
 
 **Functions and procedures**
 
 - **`CREATE FUNCTION` and the function's owner are written together**: there is no moment at which a function has no owner, and one whose `CREATE` failed leaves none behind.
 - **Each overload of a function has its own owner, `EXECUTE` grants and `SECURITY DEFINER`**, as in PostgreSQL. They were kept for the name. `GRANT` and `REVOKE` that name argument types are for that overload, and fail with 42883 where there is none that takes as many; without a list of types they are for all of the name. What 1.2.9 recorded holds for every overload until one is changed.
-- **Procedures made over MySQL and SQL Server have an owner**, the login that creates them. Only it and a superuser may alter, replace or drop one (error 1142 or 229), and creating one needs CREATE on the schema. One made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed.
+- **Procedures made over MySQL and SQL Server have an owner**, the login that creates them. Only it and a superuser may alter, replace or drop one (error 1142 or 229), and creating one needs CREATE on the schema. One made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed, except on a server with a tenancy policy (see below).
 - **A function with the name of one of the engine's is called by its owner alone**, unless a superuser owns it. For every other role the bare name is the engine's function. The engine's additions count too, such as `first`, `last`, `arg_max` and `count_if`. If roles share such a function, write its schema, `public.first(x)`, which is the role's function for everyone, or let a superuser own it: drop it as a superuser and create it again. `CREATE OR REPLACE` keeps the owner it has, and there is no `ALTER FUNCTION … OWNER TO` yet. A new function starts without the grants of the old one. Functions the engine does not have are called as before. The name alone decides, not the arguments: where only the role's function takes them, the call now fails, or the engine's function answers it with another value (`length(int)`, `age(int)`, `date_trunc(text, int)`). Look for functions of your own with such names before you update. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is.
 - **A function named like a word of the grammar** is not called by its bare name where the grammar has a meaning for the word. Where the word can only be a call, it follows the rule above. Write `public.name(…)`, or give the function another name.
 - **The body of a function cannot use a column of the statement that calls it**, as in PostgreSQL, where the function is `SECURITY DEFINER` or is called in a view or a policy. `AS 'SELECT price * 2'` with no `FROM` is an error there (42703): give the function the column as an argument. A call of another function directly in a statement works as before.
@@ -161,12 +170,15 @@ On a server with a tenancy policy:
 - **A domain has one type and one default.** `CREATE DOMAIN` and `ALTER DOMAIN … SET DEFAULT` with a comma or a further clause after the expression are syntax errors (42601), as in PostgreSQL. Two constants beside each other (`DEFAULT 'a' 'b'`) are still taken, as on 1.2.9: write one. A domain that 1.2.9 took this way is refused where it is used: correct its default with `ALTER DOMAIN … SET DEFAULT`, or, where the type itself is refused, drop the domain and create it again.
 - **`ALTER TYPE … RENAME VALUE` fires no triggers** of the tables that use the type, as in PostgreSQL. If a trigger has to see the change, update the rows yourself.
 - **A domain, an enum, a view or a sequence with the name of the engine's own type or catalogue relation is written `public.name`**, as in PostgreSQL. The bare name is the engine's.
+- **A name belongs to one relation.** Making or renaming a table, a view, a materialized view or a sequence is refused with 42P07 where a view or a sequence has the name, a `SERIAL` or identity column's sequence included. A superuser's `CREATE TABLE` under a column's sequence is still accepted.
 
 **Statements that 1.2.9 accepted and this release refuses**
 
 | Code | What is refused | What to write |
 |---|---|---|
 | 0A000 | An `EXCLUDE` constraint. It was accepted and not kept | Leave it out, and check in a trigger |
+| 0A000 | `PREPARE TRANSACTION` of a transaction that dropped a column, or changed its type so that values are not kept. The rows could be lost. Through a gateway with `two_phase` on, this is also a transaction that changes several shards | Run that step outside a transaction block |
+| 42601 | An empty name for a function, procedure, type, domain or sequence, and a function called `row` or `date` without quotes or a schema | A name; `public.date(x)` |
 | 42601 | `PREPARE` of a `PREPARE`, `EXECUTE`, `DEALLOCATE`, `EXPLAIN`, `COPY` or `DECLARE` | The statement itself |
 | 42601, 42883 | A table's name that is not written as one (`a..t`), and a table called like a function (`FROM t()`) | `FROM t` |
 | 1235 (MySQL), an error of the statement (SQL Server) | A write that names a table of another database of the server. It was run on this database's table of that name | `USE` that database first |
@@ -202,7 +214,7 @@ On a server with a tenancy policy:
 
 - **Who is a superuser is decided from the operator's database.** In a customer's database no statement makes a superuser, grants a membership in a superuser's role or gives a role the operator's name (42501), whoever runs it. `REVOKE` works.
 - **A superuser in a customer's database sees that database's sessions, locks, statements and size alone**, and one in the operator's database all of them.
-- **A procedure, a trigger, or a PL/pgSQL function of more than one statement that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501): drop it, and create it again as the role that should own it (`SET ROLE name`, then `CREATE FUNCTION …`). A function of a single query has the rights of whoever calls it, the operator's too, unless it is `SECURITY DEFINER`. So call a customer's function as the operator only when you know what is in it. Over the MySQL and SQL Server ports, log in as the owner of a customer's procedure to call it, not as the operator.
+- **A procedure, a trigger, or a PL/pgSQL function of more than one statement that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501): drop it, and create it again as the role that should own it (`SET ROLE name`, then `CREATE FUNCTION …`). A function of a single query has the rights of whoever calls it, the operator's too, unless it is `SECURITY DEFINER`. So call a customer's function as the operator only when you know what is in it. Over the MySQL and SQL Server ports, the operator's call of a customer's procedure, or of one with no recorded owner, is refused (error 1142 or 229): log in as its owner to call it. Procedures that a superuser owns run as before.
 - **The operator's deny list and the features turned off for a database** hold for every statement, wherever it is written.
 - **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. The members of a replicated or Raft group each have their own: a snapshot of one is refused on another. See [docs/s3-backup.md](docs/s3-backup.md).
 - **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one: name a time or a snapshot. `SHOW TENANTS` has a new column, `created_at`.
@@ -236,7 +248,11 @@ On a server with a tenancy policy:
 
 Two of the faults listed under 1.2.9 are corrected: `UPDATE … FROM (SELECT …)` that writes no row, and the `CHAR(n)` comparison of `MERGE`. The others, and those of [analytics tables](docs/columnar-tables.md), are still there and are to be corrected in 1.3.0; the ways around them are described there.
 
-One more, in 1.2.9 too: **a `CHECK` that calls an SQL function which reads a table** can be accepted and hold nothing. The query is run once, when the constraint is made, and its answer is kept: `pg_get_constraintdef` then shows `1 = 1`. Use a foreign key or a trigger.
+More, in 1.2.9 too:
+
+- **A `CHECK` that calls an SQL function which reads a table** can be accepted and hold nothing. The query is run once, when the constraint is made, and its answer is kept: `pg_get_constraintdef` then shows `1 = 1`. Use a foreign key or a trigger.
+- **A table or a column that is dropped inside a `DO` block or a function is not brought back by `ROLLBACK`.** Run such a statement by itself in the transaction.
+- **A function that fails outside a transaction block keeps what it wrote before the error.** Call it between `BEGIN` and `COMMIT` where that matters.
 
 Two of Raft groups, in 1.2.9 too:
 
