@@ -327,7 +327,7 @@ async fn set_companion(
 ) -> Result<(), (&'static str, String)> {
     if on {
         let row = AclRow { relation: relation.into(), grantee: member.into(), privilege: companion.into(), grantor: me.into(), grantable: false };
-        privileges::put(database, &row, tx).await.map_err(|e| ("XX000", e))
+        privileges::put(database, &row, tx).await.map_err(|e| (sqlstate_for(&e), e))
     } else {
         let filter = format!(
             "relation = {} AND grantee = {} AND privilege = {}",
@@ -335,7 +335,7 @@ async fn set_companion(
             crate::auth::quote(member),
             crate::auth::quote(companion)
         );
-        privileges::delete_where(database, &filter, tx).await.map_err(|e| ("XX000", e))
+        privileges::delete_where(database, &filter, tx).await.map_err(|e| (sqlstate_for(&e), e))
     }
 }
 
@@ -518,7 +518,7 @@ where
                                 }
                                 for grantee in &grantees {
                                     let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: privileges::column_key(base, column), grantor: me.clone(), grantable };
-                                    privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                                    privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                                 }
                             }
                             continue;
@@ -547,7 +547,7 @@ where
                                 continue;
                             }
                             let row = AclRow { relation: table.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: me.clone(), grantable };
-                            privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                            privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                         }
                     }
                 }
@@ -592,7 +592,7 @@ where
                                         crate::auth::quote(grantee),
                                         crate::auth::quote(&privileges::column_key(base, column))
                                     );
-                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                                 }
                             }
                             continue;
@@ -647,7 +647,7 @@ where
                                     gone.push(grantee.clone());
                                 } else if row.grantable {
                                     let row = AclRow { grantable: false, ..row.clone() };
-                                    privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                                    privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                                 }
                                 for role in &gone {
                                     let filter = format!(
@@ -656,7 +656,7 @@ where
                                         crate::auth::quote(role),
                                         crate::auth::quote(&row.privilege)
                                     );
-                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                                 }
                             }
                         }
@@ -669,7 +669,7 @@ where
                         && privs.iter().any(|p| matches!(p.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE"))
                         && privileges::open_to_all(&rows, table)
                     {
-                        privileges::close_to_public(database, table, &privs, &me, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::close_to_public(database, table, &privs, &me, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     }
                 }
                 Ok("REVOKE")
@@ -691,7 +691,7 @@ where
                         // ADMIN option it had, as in PostgreSQL.
                         let had_admin = rows.iter().any(|r| r.privilege == "MEMBER" && r.relation == relation && r.grantee == *member && r.grantable);
                         let row = AclRow { relation: relation.clone(), grantee: member.clone(), privilege: "MEMBER".into(), grantor: me.clone(), grantable: with_admin || had_admin };
-                        privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                         for (option, companion) in [(inherit, privileges::NOINHERIT), (set, privileges::NOSET)] {
                             if let Some(on) = option {
                                 set_companion(database, &relation, member, companion, !on, &me, tx).await?;
@@ -715,12 +715,12 @@ where
                                     crate::auth::quote(privileges::NOINHERIT),
                                     crate::auth::quote(privileges::NOSET),
                                 );
-                                privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                                privileges::delete_where(database, &filter, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                             }
                             Some(privileges::MembershipOption::Admin) => {
                                 if let Some(r) = rows.iter().find(|r| r.privilege == "MEMBER" && r.relation == relation && r.grantee == *member) {
                                     let row = AclRow { grantable: false, ..r.clone() };
-                                    privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                                    privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                                 }
                             }
                             Some(privileges::MembershipOption::Inherit) => {
@@ -753,7 +753,7 @@ where
                         }
                         if grant {
                             let row = AclRow { relation: relation.clone(), grantee: grantee.clone(), privilege: p.clone(), grantor: role.clone(), grantable: false };
-                            privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                            privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                         } else {
                             let filter = format!(
                                 "relation = {} AND grantee = {} AND privilege = {}",
@@ -761,7 +761,7 @@ where
                                 crate::auth::quote(grantee),
                                 crate::auth::quote(p)
                             );
-                            privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                            privileges::delete_where(database, &filter, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                         }
                     }
                 }
@@ -807,10 +807,10 @@ where
                         return Err(fail("42501", format!("must be able to SET ROLE \"{owner}\"")));
                     }
                 }
-                privileges::forget_owner(database, &relation, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::forget_owner(database, &relation, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                 let moved = row.relation.clone();
-                privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                 // A table's owned sequences go with it, as in PostgreSQL: a
                 // serial column's, and any `OWNED BY` one of its columns.
                 if broker_object.is_none() && !schema && tag == "ALTER TABLE" {
@@ -856,7 +856,7 @@ where
                     sequences.dedup();
                     // (By the name each has: `"T_ID_SEQ"` is not `t_id_seq`.)
                     for sequence in sequences {
-                        privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                         let row = AclRow {
                             relation: sequence,
                             grantee: row.grantee.clone(),
@@ -864,13 +864,13 @@ where
                             grantor: me.clone(),
                             grantable: false,
                         };
-                        privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     }
                     // What it left behind and its owner kept, too.
                     if let Some(giver) = privileges::owner_of(&rows, &moved) {
                         let by = privileges::left_by(&moved);
                         let left = privileges::left_rows(&rows, &row.grantee, |r| r.grantor == by && r.grantee == giver);
-                        privileges::hand_over_left(database, left, &row.grantee, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::hand_over_left(database, left, &row.grantee, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     }
                 }
                 Ok(match broker_object {
@@ -908,11 +908,11 @@ where
                 let left = privileges::left_rows(&rows, &to, |r| {
                     from.contains(&r.grantee) && !owned.iter().any(|o| o.relation == r.relation)
                 });
-                privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                 for r in owned {
-                    privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
-                    privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::put(database, &row, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                 }
                 Ok("REASSIGN OWNED")
             }
@@ -946,13 +946,13 @@ where
                         crate::auth::quote(r),
                         crate::auth::quote(crate::auth::ROLE_ATTR_RELATION)
                     );
-                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     for relation in privileges::default_relations(r) {
                         let defaults = format!("relation = {}", crate::auth::quote(&relation));
-                        privileges::delete_where(database, &defaults, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::delete_where(database, &defaults, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                     }
                     // Out of the policies that name it, as PostgreSQL does.
-                    crate::core::rql::policies::forget_role(database, r, tx).await.map_err(|e| fail("XX000", e))?;
+                    crate::core::rql::policies::forget_role(database, r, tx).await.map_err(|e| fail(sqlstate_for(&e), e))?;
                 }
                 Ok("DROP OWNED")
             }
@@ -963,7 +963,7 @@ where
         if let Err(e) = Box::pin(crate::core::rql::routine_rights::settle(database, kind, &name, tx)).await
             && result.is_ok()
         {
-            result = Err(("XX000", e));
+            result = Err((sqlstate_for(&e), e));
         }
     }
     drop(held);
