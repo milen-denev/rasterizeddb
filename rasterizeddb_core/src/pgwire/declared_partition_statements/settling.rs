@@ -407,7 +407,9 @@ async fn create(
 ) -> io::Result<Result<String, Failure>> {
     let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to make the table in".to_string()))) };
     let (settled, whole) = (format!("{name}_settled"), format!("{name}_all"));
-    if database.has_table(name) {
+    // (Nor under a view's or a sequence's name: the owner written below would
+    // be that one's.)
+    if database.has_table(name) || tri!(sequence_statements::taken_for_a_table(database, state, name).await.map_err(engine)) {
         return Ok(if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
             Ok("CREATE TABLE".to_string())
@@ -416,7 +418,10 @@ async fn create(
         });
     }
     for beside in [&settled, &whole] {
-        if database.has_table(beside) || database.schema_view(beside).is_some() {
+        if database.has_table(beside)
+            || database.schema_view(beside).is_some()
+            || tri!(sequence_statements::taken_for_a_table(database, state, beside).await.map_err(engine))
+        {
             return Ok(Err(refuse("42P07", format!("relation \"{beside}\" already exists: a settling table \"{name}\" makes one of that name"))));
         }
     }

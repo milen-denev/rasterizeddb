@@ -4047,6 +4047,39 @@ pub(super) fn select_into(stmt: &str) -> Option<String> {
     starts_with_keyword(&text, "CREATE").then(|| text.into_owned())
 }
 
+/// The answer to `stmt` when it makes a table, a ledger table or a vault too,
+/// under a name that is a view's or a sequence's
+/// (`sequence_statements::taken_for_a_table`): the refusal, or `Ok` where `IF
+/// NOT EXISTS` leaves it at a notice. `None` for any other statement, and for
+/// a temporary table's, which hides what has its name.
+pub(super) async fn made_over(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Result<(), (&'static str, String)>> {
+    use crate::core::rql::views::{TableDdl, table_ddl};
+    let into = select_into(stmt);
+    let stmt = crate::core::sql_scan::after_leading_comments(into.as_deref().unwrap_or(stmt)).trim_start();
+    if !stmt.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) || creates_temp_object(stmt) {
+        return None;
+    }
+    let special = match crate::core::rql::ledger_ddl::split(stmt) {
+        Some(special) => Some(special.ok()?.create_sql),
+        None => None,
+    };
+    // The name as it is kept (a body's text comes as it was written).
+    let folded = crate::core::sql_scan::fold_core_statement(special.as_deref().unwrap_or(stmt));
+    let spaced = crate::core::sql_scan::spaced_identifiers(&folded);
+    let TableDdl::Create { name, if_not_exists } = table_ddl(spaced.as_deref().unwrap_or(&folded))? else {
+        return None;
+    };
+    match Box::pin(sequence_statements::taken_for_a_table(database, state, &name)).await {
+        Ok(false) => None,
+        Ok(true) if if_not_exists => {
+            crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+            Some(Ok(()))
+        }
+        Ok(true) => Some(Err(("42P07", format!("relation \"{name}\" already exists")))),
+        Err(e) => Some(Err(("XX000", e))),
+    }
+}
+
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {

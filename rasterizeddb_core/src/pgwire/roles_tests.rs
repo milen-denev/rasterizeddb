@@ -4822,6 +4822,48 @@ async fn a_name_of_a_view_or_a_sequence_is_taken() {
         }
         ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {to} AS SELECT 4 AS x")).await;
     }
+    // Nor by a table of any kind, or in a body.
+    ok(&db, &mut s, "CREATE TABLE mp (id INT, v INT) PARTITION BY RANGE (id)").await;
+    for to in ["nv", "ns", "nt_id_seq"] {
+        for sql in [
+            format!("CREATE TABLE {to} (x INT)"),
+            format!("CREATE TABLE {} AS SELECT 1 AS x", to.to_uppercase()),
+            format!("CREATE TABLE {to} (id INT, v INT) PARTITION BY RANGE (id)"),
+            format!("CREATE TABLE {to} PARTITION OF mp FOR VALUES FROM (1) TO (5)"),
+            format!("CREATE LEDGER TABLE {to} (id INT PRIMARY KEY, x INT) NO DELETE UNTIL 1 DAY AFTER INSERT"),
+            format!("ALTER TABLE mp RENAME TO {to}"),
+            format!("DO $$ BEGIN CREATE TABLE {} (x INT); END $$", to.to_uppercase()),
+            format!("DO $$ BEGIN CREATE TABLE {to} (id INT, v INT) PARTITION BY RANGE (id); END $$"),
+            format!("DO $$ BEGIN ALTER TABLE mt RENAME TO {to}; END $$"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42P07"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("CREATE TABLE IF NOT EXISTS {to} (x INT)")).await;
+        ok(&db, &mut s, &format!("DO $$ BEGIN CREATE TABLE IF NOT EXISTS {to} (x INT); END $$")).await;
+        assert!(!db.has_table(to), "{to}");
+        // (A temporary one hides it.)
+        for sql in [format!("CREATE TEMP TABLE {to} (x INT)"), format!("DROP TABLE {to}")] {
+            ok(&db, &mut s, &sql).await;
+        }
+        ok(&db, &mut s, &format!("DO $$ BEGIN CREATE TEMP TABLE {to} (x INT); DROP TABLE {to}; END $$")).await;
+    }
+    #[cfg(feature = "columnar")]
+    {
+        ok(&db, &mut s, "INSERT INTO mt VALUES (1)").await;
+        for to in ["nv", "ns", "nt_id_seq"] {
+            for sql in [
+                format!("CREATE ANALYTICS TABLE {to} (ts TIMESTAMPTZ, v INT)"),
+                format!("CREATE SETTLING TABLE {to} (x INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (x > 1)"),
+                format!("EXPORT CRDB FROM mt INTO {to}"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42P07"), "{sql}: {e}");
+            }
+        }
+    }
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.grantee == "nm" && ["nv", "ns", "nt_id_seq"].contains(&r.relation.as_str())), "{rows:?}");
     // A superuser's rename is no other.
     act_as(&mut s, None);
     let e = refused(&db, &mut s, "ALTER TABLE mt RENAME TO nv").await;

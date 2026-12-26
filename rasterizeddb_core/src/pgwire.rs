@@ -12651,7 +12651,15 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Some(ddl) = crate::core::rql::views::table_ddl(stmt) else {
-        return Ok(false);
+        // (A ledger table and a vault are tables too.)
+        if crate::core::rql::ledger_ddl::split(stmt).is_none() {
+            return Ok(false);
+        }
+        return match Box::pin(privilege_statements::made_over(database, state, stmt)).await {
+            None => Ok(false),
+            Some(Ok(())) => send_command_complete(stream, "CREATE TABLE").await.map(|()| true),
+            Some(Err((code, message))) => fail_statement(state, stream, code, &message).await.map(|()| true),
+        };
     };
     // Its rows in the catalogues below are under the names it is kept by.
     let ddl = under_kept_names(database, ddl);
@@ -12666,6 +12674,18 @@ where
     // A rename locks its new name too, whoever's table has it.
     if let Some((code, message)) = Box::pin(privilege_statements::taken_name_refusal(database, state, &ddl)).await {
         fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    // Nor does a role make a table under the name of a column's sequence.
+    // (Those of views and of other sequences are asked about below.)
+    if matches!(ddl, crate::core::rql::views::TableDdl::Create { .. })
+        && !state.principal.may_administer()
+        && let Some(answer) = Box::pin(privilege_statements::made_over(database, state, stmt)).await
+    {
+        match answer {
+            Ok(()) => send_command_complete(stream, "CREATE TABLE").await?,
+            Err((code, message)) => fail_statement(state, stream, code, &message).await?,
+        }
         return Ok(true);
     }
     // Nor may it be a view's or a sequence's, which has an owner and grants

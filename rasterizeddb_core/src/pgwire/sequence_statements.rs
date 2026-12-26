@@ -36,6 +36,18 @@ pub(super) async fn view_or_sequence(database: &Arc<Database>, name: &str, tx: O
     Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some() || is_sequence(database, name, tx).await?)
 }
 
+/// Whether `name`, which a table is to be made under, is a view's or a
+/// sequence's. A column's sequence takes the name from a role alone: a table
+/// made there had no owner, and was a superuser's to use only.
+pub(super) async fn taken_for_a_table(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<bool, String> {
+    let tx = state.current_tx();
+    if !state.principal.may_administer() {
+        return view_or_sequence(database, name, tx).await;
+    }
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some()
+        || !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty())
+}
+
 pub(super) async fn handle_sequence_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
