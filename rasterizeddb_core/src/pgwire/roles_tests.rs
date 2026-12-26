@@ -5248,3 +5248,166 @@ async fn a_function_is_not_run_by_a_statement_about_it() {
     ok(&db, &mut s, "SELECT purge()").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("0"));
 }
+
+/// What goes with table `so` below, by what each does: its owner and grant,
+/// row security with its policy (bob reads none of the rows), its trigger,
+/// the sequence it owns, and the views over it.
+async fn so_is_whole(db: &Arc<Database>, s: &mut Session, after: &str) {
+    act_as(s, None);
+    let whole = [
+        ("SELECT tableowner FROM pg_tables WHERE tablename = 'so'", "alice"),
+        ("SELECT relrowsecurity::text FROM pg_class WHERE relname = 'so'", "true"),
+        ("SELECT count(*) FROM pg_sequences WHERE sequencename = 'so_s'", "1"),
+        ("SELECT count(*) FROM pg_matviews WHERE matviewname = 'sm'", "1"),
+        ("SELECT count(*) FROM pg_views WHERE viewname = 'sv'", "1"),
+    ];
+    for (sql, expected) in whole {
+        assert_eq!(first_cell(db, s, sql).await.as_deref(), Some(expected), "{after}: {sql}");
+    }
+    act_as(s, Some("bob"));
+    assert_eq!(first_cell(db, s, "SELECT count(*) FROM so").await.as_deref(), Some("0"), "{after}: bob");
+    act_as(s, Some("alice"));
+    ok(db, s, "DELETE FROM so").await;
+    ok(db, s, "INSERT INTO so VALUES (1, 'x')").await;
+    assert_eq!(first_cell(db, s, "SELECT who FROM so").await.as_deref(), Some("trigger"), "{after}: the trigger");
+}
+
+/// A `DROP TABLE` that is refused, or gives up waiting for its lock, leaves
+/// the table with all that goes with it, as in PostgreSQL: outside a block
+/// each part was gone for good before the drop was asked for. One that runs
+/// still takes them along.
+///
+/// Mutation: `catalog_guards` calls `object_guards` for a DROP outside a
+/// block too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_table_that_does_not_run_takes_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE so (id INT PRIMARY KEY, who TEXT)",
+        "CREATE FUNCTION noted() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.who := 'trigger'; RETURN NEW; END $$",
+        "CREATE TRIGGER so_t BEFORE INSERT ON so FOR EACH ROW EXECUTE FUNCTION noted()",
+        "ALTER TABLE so ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY so_p ON so USING (who = current_user)",
+        "GRANT SELECT ON so TO bob",
+        "CREATE SEQUENCE so_s OWNED BY so.id",
+        "CREATE MATERIALIZED VIEW sm AS SELECT id FROM so",
+        "CREATE VIEW sv AS SELECT id FROM so",
+        "CREATE TABLE free (id INT)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    so_is_whole(&db, &mut s, "made").await;
+
+    // Views read it; a name is no table's; the session only reads.
+    let e = refused(&db, &mut s, "DROP TABLE so").await;
+    assert!(e.contains("2BP01"), "{e}");
+    so_is_whole(&db, &mut s, "views").await;
+    let e = refused(&db, &mut s, "DROP TABLE free, so, nope CASCADE").await;
+    assert!(e.contains("42P01") && e.contains("nope"), "{e}");
+    so_is_whole(&db, &mut s, "a missing name").await;
+    ok(&db, &mut s, "SET default_transaction_read_only = on").await;
+    let e = refused(&db, &mut s, "DROP TABLE so CASCADE").await;
+    assert!(e.contains("25006"), "{e}");
+    ok(&db, &mut s, "SET default_transaction_read_only = off").await;
+    so_is_whole(&db, &mut s, "read only").await;
+
+    // Another session reads the table, or a materialized view that would go
+    // with it: the wait ends at `lock_timeout`.
+    ok(&db, &mut s, "SET lock_timeout = 200").await;
+    for (held, sql) in [
+        ("so", "DROP TABLE so CASCADE"),
+        ("so", "DROP TABLE IF EXISTS free, so CASCADE"),
+        ("so", "DO $$ BEGIN DROP TABLE so CASCADE; END $$"),
+        ("sm", "DROP TABLE so CASCADE"),
+        ("sm", "DROP MATERIALIZED VIEW sm"),
+    ] {
+        let mut reader = session(&db);
+        ok(&db, &mut reader, "BEGIN").await;
+        ok(&db, &mut reader, &format!("SELECT * FROM {held}")).await;
+        act_as(&mut s, Some("alice"));
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("55P03"), "{sql}: {e}");
+        assert!(s.state.transaction.is_none(), "{sql}: a transaction was left open");
+        ok(&db, &mut reader, "ROLLBACK").await;
+        so_is_whole(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "SET lock_timeout = 0").await;
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT tableowner FROM pg_tables WHERE tablename = 'free'").await.as_deref(), Some("alice"));
+
+    // Nor by another table's key, whoever sends it.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW sm").await;
+    ok(&db, &mut s, "DROP VIEW sv").await;
+    ok(&db, &mut s, "CREATE TABLE soc (id INT REFERENCES so)").await;
+    for who in [Some("alice"), None] {
+        for sql in [
+            "DROP TABLE so",
+            "DROP TABLE IF EXISTS so",
+            "DROP TABLE free, so",
+            "DO $$ BEGIN DROP TABLE so; END $$",
+        ] {
+            act_as(&mut s, who);
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("2BP01"), "{sql}: {e}");
+            act_as(&mut s, None);
+            for table in ["so", "free"] {
+                let owner = format!("SELECT tableowner FROM pg_tables WHERE tablename = '{table}'");
+                assert_eq!(first_cell(&db, &mut s, &owner).await.as_deref(), Some("alice"), "{sql}: {table}");
+            }
+            let owned = "SELECT count(*) FROM pg_sequences WHERE sequencename = 'so_s'";
+            assert_eq!(first_cell(&db, &mut s, owned).await.as_deref(), Some("1"), "{sql}");
+        }
+    }
+
+    // One that runs takes them along: a table made under the name later has
+    // none of them.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "DROP TABLE so, free CASCADE").await;
+    ok(&db, &mut s, "INSERT INTO soc VALUES (7)").await;
+    ok(&db, &mut s, "CREATE TABLE so (id INT PRIMARY KEY, who TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO so VALUES (1, 'x')").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT who FROM so").await.as_deref(), Some("x"));
+    act_as(&mut s, Some("bob"));
+    let e = refused(&db, &mut s, "SELECT * FROM so").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    for sql in [
+        "SELECT count(*) FROM pg_sequences WHERE sequencename = 'so_s'",
+        "SELECT count(*) FROM pg_class WHERE relname IN ('sm', 'sv', 'free')",
+    ] {
+        assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some("0"), "{sql}");
+    }
+}
+
+/// So for a partitioned table, which is dropped with its partitions: one that
+/// was not is still partitioned. And the notice of a view that goes with a
+/// table is the client's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_table_that_is_not_dropped_stays_partitioned() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE pt (id INT) PARTITION BY LIST (id)").await;
+    ok(&db, &mut s, "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)").await;
+    ok(&db, &mut s, "SET lock_timeout = 200").await;
+    let mut reader = session(&db);
+    ok(&db, &mut reader, "BEGIN").await;
+    ok(&db, &mut reader, "SELECT * FROM pt1").await;
+    let e = refused(&db, &mut s, "DROP TABLE pt").await;
+    assert!(e.contains("55P03"), "{e}");
+    ok(&db, &mut reader, "ROLLBACK").await;
+    ok(&db, &mut s, "INSERT INTO pt VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM pt1").await.as_deref(), Some("1"));
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW pm AS SELECT id FROM pt").await;
+    let said = notices(&db, &mut s, "DROP TABLE pt CASCADE").await;
+    assert!(said.iter().any(|n| n.contains("drop cascades to view pm")), "{said:?}");
+    let e = refused(&db, &mut s, "SELECT * FROM pt1").await;
+    assert!(e.contains("42P01"), "{e}");
+}

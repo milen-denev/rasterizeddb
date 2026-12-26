@@ -60,6 +60,37 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     run_held(database, state, sql, false).await
 }
 
+/// Opens a transaction for the steps of a statement outside a block that are
+/// kept or lost together, whatever the session's own blocks begin as: each
+/// step sees what others have committed by then. For [`end_own`] to end.
+pub(super) async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), String>> {
+    // (The notices so far are the statement's, not the `BEGIN`'s.)
+    let _said = crate::core::notice::hold();
+    Ok(run_internal(database, state, "BEGIN ISOLATION LEVEL READ COMMITTED").await?.map(drop))
+}
+
+/// Ends the transaction [`begin_own`] opened: kept, or taken back after a
+/// failure, which was reported already and stays the statement's.
+pub(super) async fn end_own(database: &Arc<Database>, state: &mut SessionState, keep: bool) -> io::Result<Result<(), String>> {
+    let _said = crate::core::notice::hold();
+    let refused_before = state.error_in_batch;
+    let ended = run_internal(database, state, if keep { "COMMIT" } else { "ROLLBACK" }).await?;
+    // No block goes on that could keep its DDL's locks.
+    state.kept_ddl_locks = false;
+    Ok(match ended {
+        // Committed here, and missed by a peer (`replication::manager`): a
+        // DROP that stopped at this would leave its table without what is
+        // gone. It goes on.
+        Err(e) if keep && e.contains("committed on this node") => {
+            state.error_in_batch = refused_before;
+            log::warn!("{e}");
+            Ok(())
+        }
+        Err(e) if keep => Err(e),
+        _ => Ok(()),
+    })
+}
+
 /// [`run_internal`] for text a client wrote: held to the session's role, as
 /// the statement it is run for is.
 pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
@@ -660,7 +691,8 @@ where
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
-            let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
+            // (One whose table is gone already is dropped all the same.)
+            let sql = format!("DROP TABLE IF EXISTS {}", views::quote_ident(&view.name));
             if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
@@ -698,7 +730,17 @@ where
         Ok(order) => order,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
-    if drop_in_order(database, state, stream, &order).await?.is_err() {
+    // All of it or none: a materialized view whose table was not dropped (its
+    // lock was waited for in vain) had lost its query, owner and grants.
+    let own_block = tx.is_none() && !order.is_empty();
+    if own_block && let Err(e) = begin_own(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let dropped = drop_in_order(database, state, stream, &order).await?.is_ok();
+    if own_block && let Err(e) = end_own(database, state, dropped).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    if !dropped {
         return Ok(());
     }
     send_command_complete(stream, verb).await

@@ -780,6 +780,8 @@ const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
     // The locks of a statement that runs in parts, taken ahead of them.
     ("lock_statement_set", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    // A DROP TABLE's, taken before what goes with the tables does.
+    ("lock_statement_set", "pgwire.rs", "guarded_drop", 1),
     // The rows of a COPY, or of an INSERT … SELECT into a columnar table
     // (`load` holds it).
     ("relation_for", "pgwire/copy/bulk.rs", "write", 1),

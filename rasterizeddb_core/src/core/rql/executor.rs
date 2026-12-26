@@ -19311,39 +19311,12 @@ async fn sequences_owned_by_dropped(sql: &str, database: &Arc<Database>) -> Resu
 /// It was refused ("dropping several tables in one statement is not
 /// supported yet"); a migration's `DROP TABLE IF EXISTS a, b` failed.
 async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database>, tx: TxId, depth: usize) -> Vec<u8> {
-    use crate::core::rql::lexer_alter::parse_drop_table;
-    let cascade = drop_table_cascades(sql);
-    let mut names: Vec<(String, bool)> = Vec::with_capacity(each.len());
-    for one in each {
-        match parse_drop_table(one) {
-            Ok(parsed) => names.push(parsed),
-            Err(e) => return ddl_error(&e),
-        }
-    }
-    let exists = |name: &str| database.has_table(name) || database.is_partitioned(name);
-    let mut present: Vec<String> = Vec::new();
-    for (name, if_exists) in &names {
-        if exists(name) {
-            if !present.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-                present.push(name.clone());
-            }
-        } else if !if_exists {
-            return ddl_error(&format!("table \"{name}\" does not exist"));
-        } else {
-            no_table_notice(name);
-        }
-    }
-    if !cascade {
-        for table in &present {
-            for child in database.fk_children(table) {
-                if !child.eq_ignore_ascii_case(table) && !present.iter().any(|p| p.eq_ignore_ascii_case(&child)) {
-                    return ddl_error(&format!(
-                        "cannot drop desired object(s) because other objects depend on them: a foreign key on table \
-                         {child} references {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
-                    ));
-                }
-            }
-        }
+    let (present, missing) = match several_to_drop(sql, each, database) {
+        Ok(found) => found,
+        Err(e) => return ddl_error(&e),
+    };
+    for name in &missing {
+        no_table_notice(name);
     }
     for table in &present {
         let one = format!("DROP TABLE {} CASCADE", crate::core::rql::ctas::quote_ident(table));
@@ -19360,6 +19333,94 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
         note_write(database, tx, depth, &one, None);
     }
     ddl_ok(0)
+}
+
+/// The tables a `DROP TABLE` of several takes, each once, and the names `IF
+/// EXISTS` lets it pass over; or why it is refused whole.
+fn several_to_drop(sql: &str, each: &[String], database: &Database) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut present, mut missing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut names: Vec<(String, bool)> = Vec::with_capacity(each.len());
+    for one in each {
+        names.push(crate::core::rql::lexer_alter::parse_drop_table(one)?);
+    }
+    for (name, if_exists) in names {
+        if database.has_table(&name) || database.is_partitioned(&name) {
+            if !present.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                present.push(name);
+            }
+        } else if !if_exists {
+            return Err(format!("table \"{name}\" does not exist"));
+        } else {
+            missing.push(name);
+        }
+    }
+    if !drop_table_cascades(sql) {
+        for table in &present {
+            for child in database.fk_children(table) {
+                if !child.eq_ignore_ascii_case(table) && !present.iter().any(|p| p.eq_ignore_ascii_case(&child)) {
+                    return Err(format!(
+                        "cannot drop desired object(s) because other objects depend on them: a foreign key on table \
+                         {child} references {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok((present, missing))
+}
+
+/// Why the `DROP TABLE` `sql` would be refused as it runs, in the same words;
+/// `None` when it would not. For a caller that holds its locks and takes the
+/// tables' owner, grants, policies and triggers away before it
+/// (`pgwire::guarded_drop`): those are gone for good once the drop is sent. A
+/// table that is not there loses none, and is the drop's own to report.
+pub(crate) fn drop_refusal(sql: &str, database: &Database) -> Option<String> {
+    let present = match crate::core::rql::lexer_alter::expand_multi_drop(sql) {
+        Some(each) => match several_to_drop(sql, &each, database) {
+            Ok((present, _)) => present,
+            Err(e) => return Some(e),
+        },
+        None => {
+            let name = match crate::core::rql::lexer_alter::parse_drop_table(sql) {
+                Ok((name, _)) => name,
+                Err(e) => return Some(e),
+            };
+            if !drop_table_cascades(sql)
+                && let Some((child, key)) = keys_on_dropped(database, &name).first()
+            {
+                return Some(kept_by_key(&name, child, key));
+            }
+            vec![name]
+        }
+    };
+    // A ledger table or a vault that its policy keeps.
+    present.iter().find_map(|table| {
+        let view = database.schema_view(table)?;
+        crate::core::ledger_hooks::admit(view.schema(), crate::core::ledger_hooks::WriteKind::Drop).err()
+    })
+}
+
+/// The live foreign keys of other tables that name `table_name`, each as its
+/// table and its name. None for a name no table has (`IF EXISTS`): nothing
+/// depends on it, whatever keys a plain table declared on it before it existed.
+fn keys_on_dropped(database: &Database, table_name: &str) -> Vec<(String, String)> {
+    if !database.has_table(table_name) && !database.is_partitioned(table_name) {
+        return Vec::new();
+    }
+    database
+        .referencing_keys(table_name)
+        .into_iter()
+        .filter(|(child, fk)| !fk.is_deleted && !child.eq_ignore_ascii_case(table_name))
+        .map(|(child, fk)| (child, fk.name))
+        .collect()
+}
+
+/// The refusal of a `DROP TABLE` without `CASCADE` for key `name` of `child`.
+fn kept_by_key(table_name: &str, child: &str, name: &str) -> String {
+    format!(
+        "cannot drop table {table_name} because other objects depend on it: constraint {name} on table {child} \
+         depends on table {table_name} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
+    )
 }
 
 async fn execute_drop_table(sql: &str, database: &Arc<Database>) -> Vec<u8> {
@@ -19443,26 +19504,13 @@ fn drop_table_cascades(sql: &str) -> bool {
 /// `table_name`, so no key naming it can be added meanwhile (an ADD or a
 /// CREATE takes SHARE on its parent).
 async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str, sql: &str) -> Result<(), String> {
-    // A name no table has (`IF EXISTS`) has nothing depending on it, whatever
-    // keys a plain table declared on it before it existed.
-    if !database.has_table(table_name) && !database.is_partitioned(table_name) {
-        return Ok(());
-    }
-    let mut dependents: Vec<(String, String)> = database
-        .referencing_keys(table_name)
-        .into_iter()
-        .filter(|(child, fk)| !fk.is_deleted && !child.eq_ignore_ascii_case(table_name))
-        .map(|(child, fk)| (child, fk.name))
-        .collect();
+    let mut dependents = keys_on_dropped(database, table_name);
     if dependents.is_empty() {
         return Ok(());
     }
     if !drop_table_cascades(sql) {
         let (child, name) = &dependents[0];
-        return Err(format!(
-            "cannot drop table {table_name} because other objects depend on it: constraint {name} on table {child} \
-             depends on table {table_name} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
-        ));
+        return Err(kept_by_key(table_name, child, name));
     }
     dependents.sort();
     let mut children: Vec<String> = dependents.into_iter().map(|(child, _)| child).collect();
@@ -26606,19 +26654,19 @@ fn ddl_lock_extras(sql: &str, database: &Database) -> Option<Vec<(String, TableM
     if first.eq_ignore_ascii_case("DROP") {
         // `DROP TABLE p CASCADE` changes every table whose foreign keys name
         // `p` (phase 3 P4): each one, ACCESS EXCLUSIVE, in the one name order.
-        if drop_table_cascades(sql) {
-            if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(sql) {
-                return Some(
-                    database
-                        .fk_children(&name)
-                        .into_iter()
-                        .filter(|child| !child.eq_ignore_ascii_case(&name))
-                        .map(|child| (child, TableMode::AccessExclusive))
-                        .collect(),
-                );
+        // Of several tables, those of each.
+        if !drop_table_cascades(sql) {
+            return Some(Vec::new());
+        }
+        let each = crate::core::rql::lexer_alter::expand_multi_drop(sql).unwrap_or_else(|| vec![sql.to_string()]);
+        let mut children = Vec::new();
+        for one in &each {
+            if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(one) {
+                let of_it = database.fk_children(&name).into_iter().filter(|child| !child.eq_ignore_ascii_case(&name));
+                children.extend(of_it.map(|child| (child, TableMode::AccessExclusive)));
             }
         }
-        return Some(Vec::new());
+        return Some(children);
     }
     if !first.eq_ignore_ascii_case("ALTER") {
         return None;
