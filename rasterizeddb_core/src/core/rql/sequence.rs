@@ -647,6 +647,11 @@ pub fn register_explicit(database: u64, name: &str, sequence: ExplicitSequence) 
     ANY_EXPLICIT.store(true, Ordering::Release);
 }
 
+/// [`register_explicit`], of a counter there was before.
+pub fn put_explicit(database: u64, name: &str, sequence: std::sync::Arc<ExplicitSequence>) {
+    EXPLICIT.insert(key(database, name), sequence);
+}
+
 /// Forgets `database`'s explicit sequence `name`.
 pub fn forget_explicit(database: u64, name: &str) {
     EXPLICIT.remove(&key(database, name));
@@ -699,7 +704,12 @@ pub fn explicit_needing_reserve(database: u64) -> Vec<(String, i64)> {
 /// Where a reservation from `last` reaches: `RESERVE_AHEAD` steps on,
 /// clamped to the sequence's bounds.
 pub fn reserve_target(sequence: &ExplicitSequence, last: i64) -> i64 {
-    last.saturating_add(sequence.increment.saturating_mul(RESERVE_AHEAD)).clamp(sequence.min.min(sequence.max), sequence.max.max(sequence.min))
+    reserve_target_by(sequence, last, RESERVE_AHEAD)
+}
+
+/// [`reserve_target`], `steps` on.
+pub fn reserve_target_by(sequence: &ExplicitSequence, last: i64, steps: i64) -> i64 {
+    last.saturating_add(sequence.increment.saturating_mul(steps)).clamp(sequence.min.min(sequence.max), sequence.max.max(sequence.min))
 }
 
 /// The next value of an explicit sequence, as PostgreSQL's `nextval`:

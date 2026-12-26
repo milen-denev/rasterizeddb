@@ -76,6 +76,7 @@ where
         return fail_statement(state, stream, "XX000", &e).await;
     }
     let tx = state.current_tx();
+    sequence_catalog::settle(database);
     match statement {
         SequenceStatement::Create { name, if_not_exists, options } => {
             if relation_taken(database, &name, tx).await
@@ -91,9 +92,11 @@ where
                 Ok(def) => def,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
+            sequence_catalog::mark(database, &name, tx).await;
             if let Err(e) = sequence_catalog::store(database, &def, None, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
+            sequence_catalog::changing(database, &name, tx);
             sequence_catalog::register(database, &def);
             send_command_complete(stream, verb).await
         }
@@ -120,8 +123,16 @@ where
             if let Err((code, message)) = sequence_catalog::apply(&mut def, &options, false) {
                 return fail_statement(state, stream, code, &message).await;
             }
+            sequence_catalog::mark(database, &name, tx).await;
+            if rename_to.is_some() {
+                sequence_catalog::mark(database, &def.name, tx).await;
+            }
             if let Err(e) = sequence_catalog::store(database, &def, Some(&name), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            sequence_catalog::changing(database, &name, tx);
+            if rename_to.is_some() {
+                sequence_catalog::changing(database, &def.name, tx);
             }
             sequence::forget_explicit(database.id, &name);
             sequence_catalog::register(database, &def);
@@ -182,9 +193,11 @@ where
                         }
                     }
                 }
+                sequence_catalog::mark(database, name, tx).await;
                 if let Err(e) = sequence_catalog::remove(database, name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
+                sequence_catalog::changing(database, name, tx);
                 sequence::forget_explicit(database.id, name);
                 if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
@@ -207,6 +220,7 @@ pub(super) async fn prepare_statement(
 ) -> Result<Option<String>, (&'static str, String)> {
     if database.has_table(sequence_catalog::SEQUENCE_TABLE) {
         sequence_catalog::ensure_loaded(database).await.map_err(|e| ("XX000", e))?;
+        sequence_catalog::settle(database);
     }
     // A sequence read as a relation (`SELECT last_value FROM s`), as its row.
     match sequence_catalog::relations_as_rows(database, stmt)? {
@@ -708,6 +722,7 @@ where
             for def in all.iter().filter(|d| {
                 d.owned_by.split('.').next().is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)))
             }) {
+                sequence_catalog::mark(database, &def.name, tx).await;
                 if let Err(e) = sequence_catalog::remove(database, &def.name, tx).await {
                     fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);

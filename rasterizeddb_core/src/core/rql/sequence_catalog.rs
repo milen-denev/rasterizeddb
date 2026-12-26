@@ -568,14 +568,168 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
     Ok(())
 }
 
+/// What the end of a block undoes of a sequence it changed, when it is
+/// rolled back.
+enum Undo {
+    /// Not known yet ([`mark`], before [`changing`]), or nothing.
+    Nothing,
+    /// The counter the name had: none for a sequence the block made.
+    Counter(Option<Arc<ExplicitSequence>>),
+    /// A reservation written in the block is not there any more.
+    Reservation,
+}
+
+/// A sequence whose row a transaction still open has written: no statement
+/// of another may write it, its own reservation least of all.
+struct InBlock {
+    database: u64,
+    name: String,
+    tx: TxId,
+    undo: Undo,
+}
+
+/// The sequences of open blocks, in the order they were changed.
+static IN_BLOCKS: parking_lot::Mutex<Vec<InBlock>> = parking_lot::Mutex::new(Vec::new());
+
+/// How many there are: nearly always none, and then nothing is locked.
+static IN_BLOCKS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held (shared) while a reservation is written by itself, so that a block
+/// which marks a sequence can wait for the one under way.
+static RESERVING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// The most steps a reservation written in a block reaches ahead: each is
+/// another version of the row until the block ends, so a long block writes
+/// fewer.
+const RESERVE_IN_BLOCK: i64 = 32 * sequence::RESERVE_AHEAD;
+
+/// Before the block `tx` writes the row of the sequence `name`: from here to
+/// the block's end no other transaction writes its reservation. Without it
+/// `ALTER SEQUENCE` in a block never answered: the reservation after it
+/// waited for the block it was itself a statement of.
+pub async fn mark(database: &Database, name: &str, tx: Option<TxId>) {
+    let Some(tx) = tx else {
+        return;
+    };
+    {
+        let mut all = IN_BLOCKS.lock();
+        all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Nothing });
+        IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+    }
+    drop(RESERVING.write().await);
+}
+
+/// Once `tx` has written that row and before the counter is changed: the
+/// counter as it is, which a rollback gives back.
+pub fn changing(database: &Database, name: &str, tx: Option<TxId>) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let was = sequence::explicit(database.id, name);
+    let mut all = IN_BLOCKS.lock();
+    if let Some(mark) = all.iter_mut().rev().find(|m| m.database == database.id && m.tx == tx && m.name == name) {
+        mark.undo = Undo::Counter(was);
+    }
+}
+
+/// Lets go of the sequences whose block, or savepoint, has ended, and gives
+/// those of one rolled back the counter they had.
+pub fn settle(database: &Database) {
+    if IN_BLOCKS_LEN.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut all = IN_BLOCKS.lock();
+    // The last change first: each undoes what came after what it kept.
+    for i in (0..all.len()).rev() {
+        if all[i].database != database.id || database.transactions.unfinished(all[i].tx) {
+            continue;
+        }
+        let Ok(outcome) = database.transactions.recorded_outcome(all[i].tx) else {
+            continue;
+        };
+        let ended = all.remove(i);
+        if outcome != crate::core::mvcc::transaction::TxOutcome::Aborted {
+            continue;
+        }
+        match ended.undo {
+            Undo::Nothing => {}
+            Undo::Counter(Some(was)) => sequence::put_explicit(database.id, &ended.name, was),
+            Undo::Counter(None) => sequence::forget_explicit(database.id, &ended.name),
+            Undo::Reservation => {
+                if let Some(s) = sequence::explicit(database.id, &ended.name) {
+                    s.reserved.store(s.last.load(Ordering::SeqCst).saturating_sub(s.increment), Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+}
+
+/// Whose the row of `name` is: `None` when no open block has written it,
+/// else whether that is the block `tx` belongs to.
+fn held_by(database: &Database, name: &str, tx: Option<TxId>) -> Option<bool> {
+    if IN_BLOCKS_LEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let all = IN_BLOCKS.lock();
+    let mut held = all.iter().filter(|m| m.database == database.id && m.name == name).peekable();
+    held.peek()?;
+    let own = tx.map(|tx| database.transactions.top_level(tx));
+    Some(held.any(|m| Some(database.transactions.top_level(m.tx)) == own))
+}
+
+/// Writes ahead, in the block `tx` that changed it, the reservation of the
+/// sequence `name`: its row is the block's until it ends.
+async fn reserve_in_block(database: &Arc<Database>, name: &str, tx: TxId) {
+    let Some(s) = sequence::explicit(database.id, name) else {
+        return;
+    };
+    let last = s.last.load(Ordering::SeqCst);
+    let target = {
+        let mut all = IN_BLOCKS.lock();
+        let again = all.iter().any(|m| m.database == database.id && m.name == name && m.tx == tx && matches!(m.undo, Undo::Reservation));
+        if !again {
+            all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Reservation });
+            IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+        }
+        sequence::reserve_target_by(&s, last, if again { RESERVE_IN_BLOCK } else { sequence::RESERVE_AHEAD })
+    };
+    let sql = format!(
+        "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
+        crate::auth::quote(name)
+    );
+    match run(database, &sql, Some(tx)).await {
+        Ok(_) => s.reserved.store(target, Ordering::SeqCst),
+        Err(e) => log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}"),
+    }
+}
+
 /// Writes ahead every sequence of `database` whose values have reached past
 /// its reservation: its row's `last_value` set [`sequence::RESERVE_AHEAD`]
 /// steps on, on a statement of its own (a value is not transactional).
-pub async fn flush(database: &Arc<Database>) {
+///
+/// A sequence that an open block has made or changed is written in that
+/// block, after its own statements (`tx`), and by nobody else: another
+/// session's statement would wait for the block, or not see the row.
+pub async fn flush(database: &Arc<Database>, tx: Option<TxId>) {
+    settle(database);
     if !database.has_table(SEQUENCE_TABLE) {
         return;
     }
     for (name, target) in sequence::explicit_needing_reserve(database.id) {
+        match (held_by(database, &name, tx), tx) {
+            (Some(true), Some(tx)) => {
+                reserve_in_block(database, &name, tx).await;
+                continue;
+            }
+            (Some(_), _) => continue,
+            (None, _) => {}
+        }
+        let _reserving = RESERVING.read().await;
+        // (Marked since.)
+        if held_by(database, &name, tx).is_some() {
+            continue;
+        }
         let sql = format!(
             "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
             crate::auth::quote(&name)

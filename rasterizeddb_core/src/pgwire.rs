@@ -12862,7 +12862,7 @@ where
     )
     .await;
     state.rights = around;
-    crate::core::rql::sequence_catalog::flush(database).await;
+    crate::core::rql::sequence_catalog::flush(database, state.current_tx()).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }

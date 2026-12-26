@@ -2347,3 +2347,74 @@ async fn an_update_from_computes_with_the_sources_numeric() {
     ok(&db, &mut s, "UPDATE un_t SET d = trunc(q.d) FROM (SELECT id, d FROM un_s WHERE id = 2) q WHERE q.id = un_t.id").await;
     assert_eq!(one(&db, &mut s, "SELECT d FROM un_t WHERE id = 2").await, vec![r(&[None])]);
 }
+
+/// `ALTER SEQUENCE` in a block waited for its own block for ever, and a
+/// sequence made in one had no reservation written, so that its first values
+/// were handed out again after a restart. What the row says is what a restart
+/// goes on from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_made_and_altered_in_a_block() {
+    use crate::core::rql::sequence_catalog;
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    let next = |n: i64| vec![vec![Some(n.to_string())]];
+    let kept = async |name: &str| {
+        let def = sequence_catalog::load(&db, Some(&[name.to_string()]), None).await.unwrap();
+        (def[0].last_value, def[0].is_called)
+    };
+    let work = async {
+        for sql in ["CREATE SEQUENCE a", "CREATE SEQUENCE b", "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(1));
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 100").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(100));
+        // Another session goes on meanwhile, with a sequence of its own too.
+        assert_eq!(rows(&db, &mut other, "SELECT 1").await.unwrap(), next(1));
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('b')").await.unwrap(), next(1));
+        ok(&db, &mut s, "ALTER SEQUENCE a INCREMENT BY 5").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(105));
+        for n in 1..=60 {
+            assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(105 + 5 * n));
+        }
+        ok(&db, &mut s, "COMMIT").await;
+        let (last, called) = kept("a").await;
+        assert!(called && last >= 405, "{last} {called}");
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('a')").await.unwrap(), next(410));
+
+        // Rolled back, as a whole and to a savepoint, it counts as before.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 7 INCREMENT BY 1").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(7));
+        ok(&db, &mut s, "SAVEPOINT p").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 50").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(50));
+        ok(&db, &mut s, "ROLLBACK TO SAVEPOINT p").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(8));
+        ok(&db, &mut s, "DROP SEQUENCE a").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(415));
+
+        // One made in a block has its reservation in its row.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "CREATE SEQUENCE c").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(1));
+        let (last, called) = kept("c").await;
+        assert!(called && last > 1, "{last} {called}");
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE c RENAME TO d").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('d')").await.unwrap(), next(2));
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(2));
+        assert!(rows(&db, &mut s, "SELECT nextval('d')").await.is_err());
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "CREATE SEQUENCE e").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, "CREATE SEQUENCE e START 9").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('e')").await.unwrap(), next(9));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
+}
