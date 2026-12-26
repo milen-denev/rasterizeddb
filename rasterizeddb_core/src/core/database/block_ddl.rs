@@ -943,12 +943,24 @@ impl Database {
     /// group's entry of the block has the drop from here.
     pub(crate) async fn block_drop_defer(&self, root: TxId, tx: TxId, drops: Vec<(String, String)>) -> Result<(), String> {
         for (table, _) in &drops {
-            self.relation_for(
-                table,
-                crate::core::mvcc::owner::current(),
-                crate::core::mvcc::table_locks::TableMode::AccessExclusive,
-            )
-            .await?;
+            let relation = self
+                .relation_for(
+                    table,
+                    crate::core::mvcc::owner::current(),
+                    crate::core::mvcc::table_locks::TableMode::AccessExclusive,
+                )
+                .await?;
+            // A ledger table that its policy keeps: the drop at the commit
+            // fails and leaves it here, and the other members of a Raft group,
+            // which have the drop in the block's entry, would halt at it.
+            #[cfg(feature = "sharding_raft")]
+            if crate::core::shard::capture::active()
+                && let Some(relation) = &relation
+            {
+                crate::core::ledger_hooks::admit(relation.schema(), crate::core::ledger_hooks::WriteKind::Drop)?;
+            }
+            #[cfg(not(feature = "sharding_raft"))]
+            let _ = relation;
             // The block's own row locks on it would outlive the table, keyed
             // by a name the next table could take: refused now, as the drop
             // itself refuses it (55006), not at the commit.
