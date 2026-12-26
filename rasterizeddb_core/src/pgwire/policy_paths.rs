@@ -315,6 +315,17 @@ fn held_superuser(state: &SessionState, database: &Database) -> bool {
     state.principal.superuser && crate::core::policy_hooks::held_to_its_database(&state.policy_context(&database.name))
 }
 
+/// [`held_superuser`], of who logged in too: a text that runs as the session
+/// may end its `SET ROLE`.
+pub(super) fn held_login(state: &SessionState, database: &Database) -> bool {
+    use crate::core::policy_hooks::{SessionContext, held_to_its_database};
+    held_superuser(state, database)
+        || state.session_user.as_ref().is_some_and(|login| {
+            let ctx = SessionContext { role: &login.name, database: &database.name, protocol: "pgwire", superuser: login.superuser };
+            login.superuser && held_to_its_database(&ctx)
+        })
+}
+
 /// Makes the session the owner of `relation` (a materialized view being
 /// refreshed), as [`enter_definer`] does a routine's; `None` when none is
 /// recorded.

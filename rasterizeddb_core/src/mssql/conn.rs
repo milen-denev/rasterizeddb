@@ -4971,6 +4971,10 @@ impl Session {
         let definition = self.load_procedure(name).await?.ok_or_else(|| {
             TsqlError::new(2812, format!("Could not find stored procedure '{name}'."))
         })?;
+        // Its body runs with the session's rights.
+        if crate::core::policy_hooks::installed() {
+            self.procedure_rights(FrontEnd::Run, name).await?;
+        }
         let tokens = lex::lex(&definition).map_err(|e| TsqlError::syntax(e.0))?;
         let def = routines::parse_create(&tokens)
             .ok_or_else(|| TsqlError::syntax("a stored definition is not a procedure"))??;

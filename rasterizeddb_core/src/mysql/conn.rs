@@ -4812,6 +4812,27 @@ impl Session {
             .map_err(|e| results::error_from_engine(&e))
     }
 
+    /// Whether the session may run the body of procedure `name`, with its own
+    /// rights: asked only where a tenancy policy is installed. A refusal
+    /// leaves the client's transaction open, as an error does in MySQL.
+    async fn may_run_procedure(&mut self, name: &str) -> Result<(), MyError> {
+        if !crate::core::policy_hooks::installed() {
+            return Ok(());
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            self.silent("SAVEPOINT rdb_mysql_call").await.map_err(|e| results::error_from_engine(&e))?;
+        }
+        let may = self.procedure_rights(crate::core::rql::routine_rights::FrontEnd::Run, name).await;
+        if guard {
+            if may.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_call").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_call").await;
+        }
+        may
+    }
+
     async fn define_procedure(
         &mut self,
         sql: &[u8],
@@ -5128,6 +5149,7 @@ impl Session {
                         format!("PROCEDURE {db}.{name} does not exist"),
                     )
                 })?;
+                self.may_run_procedure(&name).await?;
                 let mode = self.mode();
                 let (def, body) = self.reading(text.len(), || {
                     let toks = lex::lex(text.as_bytes(), mode).map_err(|e| MyError::syntax(e.0))?;

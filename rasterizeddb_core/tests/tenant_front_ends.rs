@@ -16,6 +16,7 @@ use std::time::Duration;
 use rasterizeddb_core::auth::{AuthMethod, Role, build_scram_verifier, ensure_role_catalogue};
 use rasterizeddb_core::core::database::catalog::DatabaseCatalog;
 use rasterizeddb_core::core::policy_hooks::{ProcessSurface, SessionContext, TenancyPolicy, TenantLimits, install_tenancy};
+use rasterizeddb_core::core::rql::privileges::{self, AclRow, SCHEMA_KEY};
 use rasterizeddb_core::core::rql::{executor, lexer_s1::recognize_query_purpose};
 use rasterizeddb_core::{mssql, mysql, pgwire::ConnectionLimits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -413,6 +414,50 @@ async fn scenario(dir: &Path) {
     let got = chief.refusal("GRANT chief TO 'clerk'").await;
     assert_eq!(got.0, 1142, "{got:?}");
     assert!(chief.query("GRANT open TO 'clerk'").await.is_ok());
+
+    // The operator's rights are no customer's procedure's, called by itself,
+    // in a procedure of the operator's or in a T-SQL batch; its own runs.
+    let acme = catalog.get("acme").unwrap();
+    let may_create = AclRow {
+        relation: SCHEMA_KEY.to_string(),
+        grantee: "clerk".to_string(),
+        privilege: "CREATE".to_string(),
+        grantor: "root".to_string(),
+        grantable: false,
+    };
+    privileges::put(&acme, &may_create, None).await.unwrap();
+    let mut there = MySql::login(&my, "root", "rootpw", "acme").await.ok().expect("the operator in acme");
+    there.query("CREATE TABLE priv (id INT PRIMARY KEY, v VARCHAR(10))").await.unwrap();
+    clerk.query("CREATE PROCEDURE theirs(IN n INT) INSERT INTO priv VALUES (n, 'theirs')").await.unwrap();
+    there.query("CREATE PROCEDURE ours(IN n INT) INSERT INTO priv VALUES (n, 'ours')").await.unwrap();
+    there.query("CREATE PROCEDURE around(IN n INT) CALL theirs(n)").await.unwrap();
+    assert_eq!(clerk.refusal("CALL theirs(1)").await.0, 1142);
+    there.query("BEGIN").await.unwrap();
+    there.query("CALL ours(2)").await.unwrap();
+    for sql in ["CALL theirs(3)", "CALL around(4)"] {
+        let got = there.refusal(sql).await;
+        assert_eq!(got.0, 1142, "{sql}: {got:?}");
+    }
+    there.query("COMMIT").await.unwrap();
+    let (mut ours, _) = Tds::login(&ms, "root", "rootpw", "acme").await;
+    let (mut theirs, _) = Tds::login(&ms, "clerk", "pw", "acme").await;
+    for (operator, sql, refused) in [
+        (false, "CREATE PROCEDURE ms_theirs @n int AS INSERT INTO priv VALUES (@n, 'theirs')", false),
+        (true, "CREATE PROCEDURE ms_ours @n int AS INSERT INTO priv VALUES (@n, 'ours')", false),
+        (false, "EXEC ms_theirs 5", true),
+        (true, "EXEC ms_theirs 6", true),
+        (true, "EXEC ms_ours 7", false),
+    ] {
+        let tds = if operator { &mut ours } else { &mut theirs };
+        tds.send_batch(sql).await;
+        let answer = tokio::time::timeout(wait, tds.message()).await.expect(sql);
+        assert_eq!(has_error(&answer, 229), refused, "{sql}: {answer:?}");
+    }
+    let kept = there.query("SELECT id FROM priv ORDER BY id").await.unwrap();
+    assert_eq!(kept, [[Some("2".to_string())], [Some("7".to_string())]]);
+    // One made before owners were recorded is nobody's to answer for.
+    privileges::delete_where(&acme, "relation = '@routine:mysql:ours'", None).await.unwrap();
+    assert_eq!(there.refusal("CALL ours(8)").await.0, 1142);
 
     // A customer's connection limit holds on these ports.
     let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");

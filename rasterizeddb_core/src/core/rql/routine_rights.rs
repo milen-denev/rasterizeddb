@@ -334,6 +334,9 @@ pub(crate) enum FrontEnd {
     Own,
     /// This one is gone.
     Forget,
+    /// May the session run this one's body, which runs with its rights? Asked
+    /// where a tenancy policy is installed; without one, any may.
+    Run,
     /// Is the table of this name the role's? The answer's tag is
     /// [`NO_TABLE`] when there is none.
     Table,
@@ -362,7 +365,7 @@ pub(crate) fn front_end(asked: FrontEnd, dialect: &str, name: &str) -> String {
 pub(crate) fn read_front_end(statement: &str) -> Option<(FrontEnd, String)> {
     let mut words = statement.strip_prefix(FRONT_END)?.split(' ');
     let (asked, dialect, name) = (words.next()?, words.next()?, words.next()?);
-    let asked = [FrontEnd::Make, FrontEnd::Change, FrontEnd::Own, FrontEnd::Forget, FrontEnd::Table]
+    let asked = [FrontEnd::Make, FrontEnd::Change, FrontEnd::Own, FrontEnd::Forget, FrontEnd::Run, FrontEnd::Table]
         .into_iter()
         .find(|a| format!("{a:?}") == asked)?;
     let bytes: Option<Vec<u8>> =
@@ -391,6 +394,7 @@ mod tests {
             Some((FrontEnd::Change, "@routine:mysql:o'd d;".to_string()))
         );
         assert_eq!(read_front_end(&front_end(FrontEnd::Table, "tsql", "t")), Some((FrontEnd::Table, "t".to_string())));
+        assert_eq!(read_front_end(&front_end(FrontEnd::Run, "tsql", "p")), Some((FrontEnd::Run, "@routine:tsql:p".to_string())));
         assert_eq!(read_front_end("SELECT 1"), None);
         let owner = |relation: &str, grantee: &str| AclRow {
             relation: relation.into(),
