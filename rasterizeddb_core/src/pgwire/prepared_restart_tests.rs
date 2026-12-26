@@ -74,6 +74,9 @@ async fn a_start_leaves_a_prepared_transactions_relations_their_owner() {
     assert!(e.contains("lock timeout"), "{e}");
 
     let mut s = session(&db);
+    // (Read, and kept in memory, before the transactions end.)
+    let rows = privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.relation == "made"), "not committed yet");
     for gid in ["made", "renamed", "mine"] {
         ok(&db, &mut s, &format!("COMMIT PREPARED '{gid}'")).await;
     }
@@ -147,6 +150,38 @@ async fn statements_do_not_wait_for_a_prepared_transactions_sequences() {
         }
     };
     tokio::time::timeout(ANSWERS, work).await.expect("a statement waits for a prepared transaction");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}
+
+/// A ROLLBACK PREPARED does not put a default back, so a rename that a default
+/// followed is not prepared: the column would count from 1 again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_that_a_default_followed_is_not_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().into_owned();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SEQUENCE q",
+        "CREATE TABLE t (id INT PRIMARY KEY DEFAULT nextval('q'), v INT)",
+        "INSERT INTO t (v) VALUES (0)",
+        "BEGIN",
+        "ALTER SEQUENCE q RENAME TO r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "PREPARE TRANSACTION 'g'").await;
+    assert!(e.contains("0A000"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    ok(&db, &mut s, "INSERT INTO t (v) VALUES (0)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("2"));
+    // Undone by a savepoint, it is no reason.
+    let work = ["SAVEPOINT p", "ALTER SEQUENCE q RENAME TO r", "ROLLBACK TO SAVEPOINT p", "INSERT INTO t (v) VALUES (0)"];
+    prepare(&db, &mut s, "g", &work).await;
+    ok(&db, &mut s, "COMMIT PREPARED 'g'").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM t").await.as_deref(), Some("3"));
     drop(s);
     drop(db);
     crate::core::wal::remove_for(&path);

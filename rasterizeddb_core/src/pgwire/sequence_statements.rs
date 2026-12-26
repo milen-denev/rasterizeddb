@@ -441,6 +441,9 @@ async fn rename_in_block(
             )));
         }
     }
+    if let Some(tx) = tx {
+        database.block_moved_default(database.transactions.top_level(tx));
+    }
     // One made meanwhile, or not changed after all.
     if let Some(d) = defaults_now(database, name, &def.name, &dropped_in_block(database, tx)).first() {
         return Ok(Err((

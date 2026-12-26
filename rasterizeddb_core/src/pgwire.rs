@@ -18342,7 +18342,8 @@ where
                 state,
                 stream,
                 "0A000",
-                "cannot PREPARE a transaction that has dropped a column or changed a column to a type that does not keep its values",
+                "cannot PREPARE a transaction that has dropped a column, changed a column to a type that does not keep its values, or \
+                 renamed a sequence that a column's default reads",
             )
             .await?;
             return Ok(Some(true));

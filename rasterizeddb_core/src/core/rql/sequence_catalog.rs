@@ -590,16 +590,28 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
     #[cfg(feature = "sharding_2pc")]
     let prepared = prepared_before_start(database);
     let committed = load(database, None, None).await?;
+    // Read before a counter is registered: from then on the end of any
+    // statement may write a reservation, which would look like a change of the
+    // prepared transaction's.
+    #[cfg(feature = "sharding_2pc")]
+    let mut changed: Vec<(TxId, Vec<SequenceDef>)> = Vec::new();
+    #[cfg(feature = "sharding_2pc")]
+    for tx in prepared {
+        match seen_by_prepared(database, tx).await {
+            Ok(seen) => changed.push((tx, seen)),
+            Err(e) => {
+                log::warn!("Database \"{}\": the sequences that prepared transaction {tx} changed could not be read: {e}", database.name)
+            }
+        }
+    }
     for def in &committed {
         if sequence::explicit(database.id, &def.name).is_none() {
             register(database, def);
         }
     }
     #[cfg(feature = "sharding_2pc")]
-    for tx in prepared {
-        if let Err(e) = take_up_prepared(database, &committed, tx).await {
-            log::warn!("Database \"{}\": the sequences that prepared transaction {tx} changed could not be read: {e}", database.name);
-        }
+    for (tx, seen) in &changed {
+        take_up_prepared(database, &committed, seen, *tx);
     }
     LOADED.insert(database.id, ());
     Ok(())
@@ -621,22 +633,26 @@ fn prepared_before_start(database: &Database) -> Vec<TxId> {
     }
 }
 
-/// The sequences whose rows `tx`, prepared before this start, has written, as
-/// this process would know them had it run `tx` itself: they are `tx`'s
-/// until it ends ([`held_by`]), so no statement waits for it to write a
-/// reservation, and [`settle`] gives each the counter its outcome leaves,
-/// past every value drawn meanwhile.
+/// The sequences as `tx`, prepared before this start, sees them.
 #[cfg(feature = "sharding_2pc")]
-async fn take_up_prepared(database: &Arc<Database>, committed: &[SequenceDef], tx: TxId) -> Result<(), String> {
+async fn seen_by_prepared(database: &Arc<Database>, tx: TxId) -> Result<Vec<SequenceDef>, String> {
     use crate::core::mvcc::owner::{OwnerKind, statement};
     // An owner of this read alone: it would leave the transaction with a
     // table lock more, kept to its end.
-    let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx)));
-    let seen = read.await?;
+    statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx))).await
+}
+
+/// The sequences whose rows `tx`, prepared before this start, has written
+/// (`seen` against `committed`), as this process would know them had it run
+/// `tx` itself: they are `tx`'s until it ends ([`held_by`]), so no statement
+/// waits for it to write a reservation, and [`settle`] gives each the counter
+/// its outcome leaves, past every value drawn meanwhile.
+#[cfg(feature = "sharding_2pc")]
+fn take_up_prepared(database: &Database, committed: &[SequenceDef], seen: &[SequenceDef], tx: TxId) {
     let gone: Vec<&SequenceDef> = committed.iter().filter(|c| !seen.iter().any(|s| s.name == c.name)).collect();
     let mut renamed: Vec<&str> = Vec::new();
     let mut marks: Vec<(String, Undo)> = Vec::new();
-    for def in &seen {
+    for def in seen {
         let undo = match committed.iter().find(|c| c.name == def.name) {
             Some(before) if before == def => continue,
             Some(_) => {
@@ -677,7 +693,6 @@ async fn take_up_prepared(database: &Arc<Database>, committed: &[SequenceDef], t
     let mut all = IN_BLOCKS.lock();
     all.extend(marks.into_iter().map(|(name, undo)| InBlock { database: database.id, name, tx, undo }));
     IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
-    Ok(())
 }
 
 /// What the end of a block undoes of a sequence it changed, when it is

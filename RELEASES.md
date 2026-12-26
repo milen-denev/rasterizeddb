@@ -70,6 +70,7 @@ On a server with a tenancy policy:
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
 - **A server starts while a prepared transaction has made or renamed a relation.** The start waited for that transaction without end. The relation now has its owner once the transaction is committed.
 - **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. The sequence goes on past every value given meanwhile, whichever way the transaction ends.
+- **Privileges that a prepared transaction granted count as soon as it is committed after a restart.** They were read again only after another change of privileges.
 - **A row lock no longer waits for a transaction that a crash cut off.**
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.
 - **A sequence that an open transaction block drops or renames goes on for the others.** Other sessions were given its values from 1 again while the block had dropped it, and after a `ROLLBACK` too.
@@ -191,7 +192,7 @@ On a server with a tenancy policy:
 |---|---|---|
 | 0A000 | An `EXCLUDE` constraint. It was accepted and not kept | Leave it out, and check in a trigger |
 | 2BP01 | `ALTER SEQUENCE … RENAME TO` of a sequence that a column default reads, where the table is another role's, partitioned, a ledger table or another session's temporary table. The column would have counted from 1 again | Drop that default, rename, and set it again |
-| 0A000 | `PREPARE TRANSACTION` of a transaction that dropped a column, or changed its type so that values are not kept. The rows could be lost. Through a gateway with `two_phase` on, this is also a transaction that changes several shards | Run that step outside a transaction block |
+| 0A000 | `PREPARE TRANSACTION` of a transaction that dropped a column, changed its type so that values are not kept, or renamed a sequence that a column default reads. The rows or the numbers could be lost. Through a gateway with `two_phase` on, this is also a transaction that changes several shards | Run that step outside a transaction block |
 | 42601 | An empty name for a function, procedure, type, domain or sequence, and a function called `row` or `date` without quotes or a schema | A name; `public.date(x)` |
 | 42601 | `PREPARE` of a `PREPARE`, `EXECUTE`, `DEALLOCATE`, `EXPLAIN`, `COPY` or `DECLARE` | The statement itself |
 | 42601, 42883 | A table's name that is not written as one (`a..t`), and a table called like a function (`FROM t()`) | `FROM t` |

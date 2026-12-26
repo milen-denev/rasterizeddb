@@ -229,7 +229,8 @@ pub(crate) struct Step {
     /// its table being on no peer.
     local: bool,
     /// The statement dropped a column, or gave one a type that does not keep
-    /// its values ([`Database::block_loses_values`]).
+    /// its values ([`Database::block_loses_values`]), or a default followed a
+    /// renamed sequence.
     loses: bool,
 }
 
@@ -740,8 +741,21 @@ impl Database {
         false
     }
 
+    /// The change of a default that block `root` has just made follows the
+    /// rename of a sequence: the default would keep the new name after a
+    /// ROLLBACK PREPARED, which gives the sequence its old one, and the column
+    /// would count from 1. Such a block is not prepared either.
+    pub(crate) fn block_moved_default(&self, root: TxId) {
+        if let Some(mut steps) = self.block_ddl.get_mut(&root)
+            && let Some(step) = steps.last_mut()
+        {
+            step.loses = true;
+        }
+    }
+
     /// Whether the DDL of block `root` that stands dropped a column or
-    /// changed a type so that values are lost. A block's ROLLBACK puts them
+    /// changed a type so that values are lost, or moved a default
+    /// ([`Database::block_moved_default`]). A block's ROLLBACK puts them
     /// back from the copies it holds aside; a prepared transaction has none
     /// (`Database::block_ddl_commit` runs at its PREPARE).
     #[cfg_attr(not(feature = "sharding_2pc"), allow(dead_code))]
