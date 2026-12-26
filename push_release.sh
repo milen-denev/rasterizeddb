@@ -65,6 +65,9 @@ REMOTE="origin"
 CLIENT_CRATES=(rasterizeddb_client rasterizeddb_client_derive rasterizeddb_client_enterprise)
 SERVER_CRATES=(rasterizeddb_core rasterizeddb_embedded)
 SHARED_CRATE="rastcp"
+# The other published crates the client and the server are built on. They keep
+# versions of their own, so nothing but the check below moves them.
+HELPER_CRATES=(rasterizeddb_asm rasterizeddb_mq rasterizeddb_router rasterizeddb_raft)
 
 # ---------------------------------------------------------------- output
 
@@ -281,6 +284,20 @@ if [ "$CHANNEL" != binaries ]; then
     *) rastcp_new="$(next_version "$rastcp_now" "$RASTCP_BUMP")" ;;
   esac
   if [ -n "$rastcp_new" ]; then OLD[$SHARED_CRATE]="$rastcp_now"; NEW[$SHARED_CRATE]="$rastcp_new"; fi
+
+  # The same for the helper crates (1.2.9's server crates did not build from
+  # crates.io without it). The step is always an incompatible one: servers that
+  # are published match every request of rasterizeddb_router, so a new one in a
+  # version they accept would stop them from building.
+  last="$(git tag --list 'client-v*' 'server-v*' --sort=-creatordate | head -n1)"
+  for c in "${HELPER_CRATES[@]}"; do
+    now="$(version_at "$SRC" "$c")"
+    on_crates_io "$c" "$now" || continue
+    if [ -n "$last" ] && git diff --quiet "$last" "$SRC" -- "$c"; then continue; fi
+    case "$now" in 0.*) step_up=minor ;; *) step_up=major ;; esac
+    OLD[$c]="$now"; NEW[$c]="$(next_version "$now" "$step_up")"
+    note "$c changed since ${last:-its first release}: $now -> ${NEW[$c]}"
+  done
 fi
 
 for tag in "${TAGS[@]}"; do
