@@ -4848,3 +4848,47 @@ async fn a_name_of_a_view_or_a_sequence_is_taken() {
     act_as(&mut s, Some("nm"));
     refused(&db, &mut s, "SELECT x FROM nv").await;
 }
+
+/// A SERIAL or an identity column whose sequence has the name of another's
+/// table or view leaves that one its owner and grants, and takes none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_sequence_leaves_a_table_of_its_name_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["oa", "om", "or1"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO oa, om").await;
+    let kinds = ["CREATE TABLE {} AS SELECT 42 AS x", "CREATE VIEW {} AS SELECT 42 AS x", "CREATE MATERIALIZED VIEW {} AS SELECT 42 AS x"];
+    let made: [&[&str]; 3] = [
+        &["CREATE TABLE {} (item SERIAL, v INT)"],
+        &["CREATE TABLE {} (item INT NOT NULL, v INT)", "ALTER TABLE {} ALTER COLUMN item ADD GENERATED ALWAYS AS IDENTITY"],
+        &["CREATE TABLE {}_was (item SERIAL, v INT)", "ALTER TABLE {}_was RENAME TO {}"],
+    ];
+    for (k, kind) in kinds.iter().enumerate() {
+        for (n, made) in made.iter().enumerate() {
+            let table = format!("ord{k}{n}");
+            let named = format!("{table}_item_seq");
+            act_as(&mut s, Some("oa"));
+            ok(&db, &mut s, &kind.replace("{}", &named)).await;
+            ok(&db, &mut s, &format!("GRANT SELECT ON {named} TO or1")).await;
+            act_as(&mut s, Some("om"));
+            for sql in made.iter() {
+                ok(&db, &mut s, &sql.replace("{}", &table)).await;
+            }
+            // (Given to itself, its table brings it no more than it had.)
+            ok(&db, &mut s, &format!("ALTER TABLE {table} OWNER TO om")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {table} (v) VALUES (1)")).await;
+            let read = format!("SELECT x FROM {named}");
+            let e = refused(&db, &mut s, &read).await;
+            assert!(e.contains("42501"), "{kind}: {made:?}: {e}");
+            for role in ["oa", "or1"] {
+                act_as(&mut s, Some(role));
+                assert_eq!(first_cell(&db, &mut s, &read).await.as_deref(), Some("42"), "{kind}: {made:?}: {role}");
+            }
+            act_as(&mut s, Some("oa"));
+            for sql in [format!("SELECT setval('{named}', 1)"), format!("SELECT setval(lower('{named}'), 1)")] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("permission denied for sequence"), "{sql}: {e}");
+            }
+        }
+    }
+}

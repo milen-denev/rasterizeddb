@@ -316,7 +316,7 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
             let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
             sequence_rights::tables_of(all, &name)
         };
-        if !sequence_rights::allowed(&rows, role, func, &name, tables) {
+        if !sequence_rights::allowed(&sequence_rights::rows_of(database, &rows, &name), role, func, &name, tables) {
             return Some(("42501", format!("permission denied for sequence {name}")));
         }
     }
