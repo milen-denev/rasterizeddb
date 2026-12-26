@@ -2647,7 +2647,7 @@ fn joined_naturally(
 
 /// Whether `stmt` has a `*` outside quotes and comments that is not
 /// `count(*)`'s.
-fn star_outside_count(stmt: &str) -> bool {
+pub(crate) fn star_outside_count(stmt: &str) -> bool {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     let b = stmt.as_bytes();
     let mut i = 0;

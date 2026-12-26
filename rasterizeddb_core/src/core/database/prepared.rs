@@ -7,8 +7,10 @@
 //! `<data>/rdb_prepared`, replaced atomically. The transaction stays
 //! running and invisible, across restarts too, until a `COMMIT PREPARED` or
 //! `ROLLBACK PREPARED` names it, from this session or any other. A block
-//! that changed the schema is not prepared: its DDL copies and deferred
-//! drops are a commit-time step this does not carry.
+//! that dropped a table, dropped a column or changed one to a type that does
+//! not keep its values is not prepared (0A000): its DDL copies and deferred
+//! drops are a commit-time step this does not carry. Its other DDL stands
+//! from the PREPARE on, and a `ROLLBACK PREPARED` does not undo it.
 //!
 //! The role that prepared it ends it, or a superuser, as in PostgreSQL. The
 //! role is kept beside, in `<data>/rdb_prepared_by`, which 1.2.9 neither

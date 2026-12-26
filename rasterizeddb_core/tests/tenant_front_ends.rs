@@ -459,6 +459,36 @@ async fn scenario(dir: &Path) {
     privileges::delete_where(&acme, "relation = '@routine:mysql:ours'", None).await.unwrap();
     assert_eq!(there.refusal("CALL ours(8)").await.0, 1142);
 
+    // A temporary table hides the stored one of its name from every write,
+    // however the write spells it, and is written where there is none.
+    let row = |id: &str, v: &str| vec![Some(id.to_string()), Some(v.to_string())];
+    for stored in [true, false] {
+        if stored {
+            root.query("CREATE TABLE shelf (id INT PRIMARY KEY, v VARCHAR(20))").await.unwrap();
+            root.query("INSERT INTO shelf VALUES (1, 'kept')").await.unwrap();
+        }
+        root.query("CREATE TEMPORARY TABLE shelf (id INT PRIMARY KEY, v VARCHAR(20))").await.unwrap();
+        for (sql, v) in [
+            ("INSERT INTO shelf (id, v) VALUES (1, 'a')", "a"),
+            ("REPLACE INTO `shelf`(`id`, `v`) VALUES (1, 'b')", "b"),
+            ("INSERT INTO shelf (id, v) VALUES (1, 'c') ON DUPLICATE KEY UPDATE v = 'c'", "c"),
+            ("REPLACE shelf SET id = 1, v = 'd'", "d"),
+            ("UPDATE postgres.shelf SET v = 'e'", "e"),
+        ] {
+            root.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(root.query("SELECT id, v FROM shelf").await.unwrap(), [row("1", v)], "{sql}");
+        }
+        root.query("TRUNCATE shelf").await.unwrap();
+        assert!(root.query("SELECT id, v FROM shelf").await.unwrap().is_empty());
+        root.query("DROP TEMPORARY TABLE shelf").await.unwrap();
+        if stored {
+            assert_eq!(root.query("SELECT id, v FROM shelf").await.unwrap(), [row("1", "kept")]);
+            root.query("DROP TABLE shelf").await.unwrap();
+        } else {
+            assert!(root.query("SELECT id, v FROM shelf").await.is_err());
+        }
+    }
+
     // A customer's connection limit holds on these ports.
     let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");
     assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));

@@ -331,6 +331,9 @@ fn parse_alter(rest: &str) -> Result<DomainAlter, Refusal> {
         }
         if starts_word(after, "TO") {
             let (to, r) = name_then(after_word(after, "TO"))?;
+            if to.is_empty() {
+                return Err(syntax(after_word(after, "TO")));
+            }
             return end(r, DomainAlter::RenameTo(to));
         }
         return Err(syntax(after));
@@ -376,6 +379,9 @@ fn parse_drop(rest: &str) -> Result<DomainStatement, Refusal> {
 
 fn parse_create(rest: &str) -> Result<DomainStatement, Refusal> {
     let Some((name, mut rest)) = name_at(rest) else { return Err(refusal("42601", "syntax error in CREATE DOMAIN")) };
+    if name.is_empty() {
+        return Err(refusal("42601", "syntax error in CREATE DOMAIN: expected a name"));
+    }
     if starts_word(rest, "AS") {
         rest = after_word(rest, "AS");
     }

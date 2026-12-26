@@ -436,6 +436,70 @@ async fn a_prepared_transaction_is_ended_by_its_own_role() {
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
 
+/// A block that dropped a column, or changed a type so that values are lost,
+/// is not prepared: a ROLLBACK PREPARED has nothing to put them back from.
+/// Other DDL is, as is what a savepoint undid or a table the block made.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "ddl2pc").await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE d (id INT PRIMARY KEY, a TEXT, b NUMERIC(10,3), n INT DEFAULT 1, CONSTRAINT pos CHECK (id > 0))").await;
+    ok(&db, &mut s, "INSERT INTO d VALUES (1, 'kept', 7.125, 5)").await;
+    let row = "SELECT a || '|' || b || '|' || n FROM d WHERE id = 1";
+    for sqls in [
+        &["ALTER TABLE d DROP COLUMN a"][..],
+        &["ALTER TABLE d DROP a"],
+        &["alter  table\n d drop column a"],
+        &["ALTER TABLE d DROP COLUMN IF EXISTS a"],
+        &["ALTER TABLE d ADD COLUMN z INT, DROP COLUMN a"],
+        &["ALTER TABLE d ALTER COLUMN a TYPE INT USING length(a)"],
+        &["ALTER TABLE d ALTER COLUMN b SET DATA TYPE INT"],
+        &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(10,1)"],
+        // What follows does not hide it.
+        &["ALTER TABLE d DROP COLUMN a", "ALTER TABLE d RENAME TO e", "SAVEPOINT p", "ALTER TABLE e ADD COLUMN y INT", "ROLLBACK TO p"],
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        let e = send(&db, &mut s, "PREPARE TRANSACTION 'g'").await.expect_err(sqls[0]);
+        assert!(e.contains("0A000"), "{}: {e}", sqls[0]);
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(cell(&db, &mut s, row).await, "kept|7.125|5", "{}", sqls[0]);
+    }
+    for sqls in [
+        &["ALTER TABLE d ADD COLUMN x INT"][..],
+        &["ALTER TABLE d DROP COLUMN IF EXISTS nosuch"],
+        &["ALTER TABLE d ALTER COLUMN n DROP DEFAULT"],
+        &["ALTER TABLE d DROP CONSTRAINT pos"],
+        &["ALTER TABLE d ALTER COLUMN n TYPE BIGINT"],
+        &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(12,3)"],
+        &["ALTER TABLE d ALTER COLUMN a TYPE VARCHAR(40)"],
+        &["SAVEPOINT p", "ALTER TABLE d DROP COLUMN a", "ROLLBACK TO p"],
+        &["CREATE TABLE made (id INT PRIMARY KEY, a TEXT)", "ALTER TABLE made DROP COLUMN a"],
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "UPDATE d SET a = 'undone' WHERE id = 1").await;
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        ok(&db, &mut s, "PREPARE TRANSACTION 'g'").await;
+        ok(&db, &mut s, "ROLLBACK PREPARED 'g'").await;
+        assert_eq!(cell(&db, &mut s, row).await, "kept|7.125|5", "{}", sqls[0]);
+    }
+    // The change itself runs in a block that is committed.
+    for sql in ["BEGIN", "ALTER TABLE d DROP COLUMN a", "COMMIT"] {
+        ok(&db, &mut s, sql).await;
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
 /// The role of a prepared transaction follows `ALTER ROLE … RENAME` and
 /// `DROP ROLE`, in a block once it commits.
 #[cfg(feature = "sharding_2pc")]

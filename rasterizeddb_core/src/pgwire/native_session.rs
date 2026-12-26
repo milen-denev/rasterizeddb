@@ -1145,6 +1145,10 @@ impl NativeSession {
         let parenthesised = stmt.contains('(');
         if (parenthesised && crate::core::rql::correlated::rewrite_select(stmt).is_some())
             || crate::core::rql::cte::has_with_clause(stmt)
+            // `VALUES (1), (2)`: the session path writes it out as a SELECT
+            // over the list, whose rows it makes a relation of; the engine
+            // knows neither text.
+            || crate::core::sql_scan::starts_with_keyword(stmt, "VALUES")
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
             || (!begins_with_data_verb(stmt) && schema_object())
             // `current_database()`, `current_user`, `current_setting(…)`:
@@ -2404,6 +2408,30 @@ mod tests {
             ("SELECT id FROM w", false),
         ] {
             assert_eq!(native.needs_session_path(sql).await, session, "{sql}");
+        }
+    }
+
+    /// A bare VALUES list is answered by the session path, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_of_values_is_answered_over_the_native_protocol() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let root = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        let made = Box::pin(root.run_alone("CREATE ROLE clerk LOGIN PASSWORD 'pw'")).await;
+        assert_ne!(made.first(), Some(&3), "{}", String::from_utf8_lossy(&made));
+        let clerk = NativeSession::new(db, "clerk", false, true, false);
+        for native in [&root, &clerk] {
+            for (sql, rows) in [
+                ("VALUES (1), (2)", 2),
+                ("VALUES (1)", 1),
+                ("values(1) ORDER BY 1", 1),
+                ("/* a note */ VALUES (3)", 1),
+                ("VALUES (2) UNION ALL SELECT 1", 2),
+            ] {
+                assert!(native.needs_session_path(sql).await, "{sql}");
+                let answer = Box::pin(native.run_alone(sql)).await;
+                assert_eq!(answer.first(), Some(&2), "{sql}: {}", String::from_utf8_lossy(&answer));
+                assert_eq!(crate::core::row::row::vec_into_rows(&answer[1..]).unwrap().len(), rows, "{sql}");
+            }
         }
     }
 

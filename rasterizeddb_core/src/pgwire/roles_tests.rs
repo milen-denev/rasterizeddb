@@ -274,6 +274,49 @@ async fn r2r3_column_privileges_allow_only_the_granted_columns() {
     assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM ct").await, 1);
 }
 
+/// A join whose condition computes with a column reads the columns it names,
+/// and is asked for those alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computed_join_asks_for_the_columns_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cu"]).await;
+    for sql in [
+        "CREATE TABLE lists (id INT PRIMARY KEY, title TEXT)",
+        "CREATE TABLE entries (id INT PRIMARY KEY, a INT, secret INT)",
+        "INSERT INTO lists VALUES (1, 'one'), (2, 'two')",
+        "INSERT INTO entries VALUES (1, 1, 7), (2, 5, 8)",
+        "GRANT SELECT ON lists TO cu",
+        "GRANT SELECT (id, a) ON entries TO cu",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in [Some("cu"), None] {
+        act_as(&mut s, role);
+        for (sql, rows) in [
+            ("SELECT x.a FROM entries x JOIN lists l ON l.id = x.a + 1 ORDER BY 1", 1),
+            ("SELECT x.id, l.title FROM entries x LEFT JOIN lists l ON l.id = abs(x.a)", 2),
+            ("SELECT x.id FROM entries x JOIN lists l ON l.id = x.a + 1 WHERE x.a < 5 GROUP BY x.id", 1),
+        ] {
+            assert_eq!(ok(&db, &mut s, sql).await, rows, "{role:?}: {sql}");
+        }
+    }
+    let whole = [
+        "SELECT x.* FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT * FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT x.secret FROM entries x JOIN lists l ON l.id = x.a + 1",
+        "SELECT x.a FROM entries x JOIN lists l ON l.id = x.a + 1 ORDER BY x.secret",
+    ];
+    for sql in whole {
+        assert_eq!(ok(&db, &mut s, sql).await, 1, "{sql}");
+    }
+    act_as(&mut s, Some("cu"));
+    for sql in whole {
+        refused(&db, &mut s, sql).await;
+    }
+    refused(&db, &mut s, "SELECT row_to_json(x) FROM entries x JOIN lists l ON l.id = x.a + 1").await;
+}
+
 /// A REVOKE of a privilege on the table takes the role's grants of it on the
 /// columns, as in PostgreSQL; one of the grant option takes that alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5026,4 +5069,54 @@ async fn a_sequence_of_a_serial_columns_name_stays_its_owners() {
     }
     act_as(&mut s, Some("fm"));
     ok(&db, &mut s, "ALTER SEQUENCE g_id_seq RESTART WITH 9").await;
+}
+
+/// Nothing is made or renamed to have no name, and a database that holds
+/// such an object from before goes on working and can drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_without_a_name_is_not_made_and_can_be_dropped() {
+    use crate::core::rql::{domains, functions, sequence_catalog, user_types};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ann"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ann").await;
+    act_as(&mut s, Some("ann"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    ok(&db, &mut s, "CREATE SEQUENCE counted").await;
+    for sql in [
+        "CREATE FUNCTION \"\"(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE \"\"() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION row(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION date(a text) RETURNS date LANGUAGE sql AS 'SELECT a::date'",
+        "CREATE TYPE \"\" AS ENUM ('a')",
+        "CREATE DOMAIN \"\" AS int",
+        "CREATE SEQUENCE \"\"",
+        "ALTER TYPE mood RENAME TO \"\"",
+        "ALTER DOMAIN small RENAME TO \"\"",
+        "ALTER SEQUENCE counted RENAME TO \"\"",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42601"), "{sql}: {e}");
+        assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"), "after {sql}");
+    }
+    // As a server from before 1.2.10 kept them.
+    act_as(&mut s, None);
+    let sql = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'";
+    let Some(Ok(functions::RoutineStatement::Create { mut routine, .. })) = functions::parse_routine_statement(sql) else {
+        panic!("{sql}")
+    };
+    routine.name = String::new();
+    functions::store(&db, &routine, false, None).await.unwrap();
+    functions::add_names(&db, None).await.unwrap();
+    user_types::store(&db, &user_types::EnumType { name: String::new(), labels: vec!["a".to_string()] }, None, None).await.unwrap();
+    domains::store(&db, &domains::parse_definition("", "int").unwrap(), None).await.unwrap();
+    let def = sequence_catalog::definition_of("", &Default::default()).unwrap();
+    sequence_catalog::store(&db, &def, None, None).await.unwrap();
+    sequence_catalog::register(&db, &def);
+    for sql in ["DROP FUNCTION \"\"(int)", "DROP TYPE \"\"", "DROP DOMAIN \"\"", "DROP SEQUENCE \"\""] {
+        assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"), "before {sql}");
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT 1").await.as_deref(), Some("1"));
 }
