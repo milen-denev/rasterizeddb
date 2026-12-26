@@ -440,8 +440,18 @@ Tests:
   `TRUNCATE`: the nodes can then hold different rows, with no message.
 - Schema changes on two nodes at the same moment can halt one of them, or
   leave a table, a column or an index on one node only: the same name on
-  both, two changes of one table, or the first view, sequence, function,
-  type, trigger, policy or partitioned table of a database. Run migrations
-  on one node, and those of the other application servers after it.
+  both, or two changes of one table. Run migrations on one node, and those
+  of the other application servers after it. (The first view, sequence,
+  function, type, trigger or partitioned table of a database no longer
+  halts a node, since 1.2.10: one of two at once can get `40001`.)
+- The table those are kept in is made by a statement of its own. If its
+  commit finds no leader, or the node ends inside it, the table can be on
+  that node alone, and its next such object halts the others.
+- A schema change inside a `DO` block or a function that runs outside a
+  transaction commits by itself: one that fails, or is cut short by a crash,
+  can stay on that node alone. In leader mode too, and there also `ALTER
+  TABLE ... PARTITION BY`. Run them as statements of their own.
+- `CREATE ROLE` and `CREATE USER`, `COMMENT ON` and `CREATE POLICY` are not
+  available in a certified group.
 - `setval` and `ALTER SEQUENCE ... RESTART` move the sequence only on the
   node they are run on. Run them on every node.
