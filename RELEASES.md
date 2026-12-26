@@ -14,7 +14,8 @@ On every server:
 
 - **Finish prepared transactions.** Run `SHOW PREPARED TRANSACTIONS` in each database, and end each one with `COMMIT PREPARED` or `ROLLBACK PREPARED` on 1.2.9, before you stop it. 1.2.9 keeps too little of them on disk: after a restart, the rows of an `UPDATE` or `DELETE` of several rows, or of a savepoint, can be missing from the commit. One that 1.2.9 prepared can be ended only by a superuser afterwards.
 - **Give a password to every role that logs in over the MySQL or SQL Server port, or over the PostgreSQL port with `--pg-auth password` or `md5`.** A role without one is refused there. `trust`, `peer` and `cert` logins need none, as before.
-- **Plan one update for servers that replicate to each other.** Each evaluates a statement by its own release's rules, so bring them to 1.2.10 soon after one another. Until all are there, write dates as `'2024-01-31'` and not as `'20240131'` for a `timestamp` column. A Raft group ships rows and is not affected. See [docs/replication.md](docs/replication.md).
+- **Plan one update for servers that replicate to each other.** Each evaluates a statement by its own release's rules, so bring them to 1.2.10 soon after one another. Until all are there, write dates as `'2024-01-31'` and not as `'20240131'` for a `timestamp` column. See [docs/replication.md](docs/replication.md). A Raft group ships rows and is not affected by this.
+- **Plan a pause of the writes for a Raft group** (servers with `--raft-id`). A member that 1.2.9 stops while rows are written can come back without some of them, and it does not say so. This was seen with `--raft-mode leader`, the default; do the same for a certified group. See [the update](#the-update).
 
 On a server with a tenancy policy:
 
@@ -27,6 +28,14 @@ On a server with a tenancy policy:
 ### The update
 
 - **Update the shards first and the gateways last**, one at a time. This is the reverse of the usual order: a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway passes on. Gateways and shards of the two releases otherwise work together, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+- **Update a Raft group with its writes stopped**, from before the first member is stopped until the last one runs 1.2.10:
+  1. Stop everything that writes to the group: the applications, and the jobs that connect to it. Reads can go on.
+  2. Wait until the members agree. In `/metrics` of each member (`--ops-listen`), `rdb_raft_commit_index` and `rdb_raft_applied_index` have to be one number, the same on all of them, and not move for ten seconds; `rdb_raft_halted` has to be 0. If the number still rises, something still writes.
+  3. Compare the tables on every member, as in [Comparing the members of a group](docs/certified-replication.md#7d-comparing-the-members-of-a-group-and-rebuilding-one). The numbers of step 2 cannot show a row that a member lost at an earlier restart; this does. Keep the results.
+  4. Stop one member with `SIGTERM`, start it as 1.2.10, and wait for step 2 again before you go on to the next. Take the leader (`rdb_raft_leader 1`) last.
+  5. Compare the tables again, and only then let the writes begin.
+
+  If a member differs, in step 3 or 5, finish the update with the writes still stopped, and then rebuild that member as described there. Do not leave it for later: it can be elected leader, and the group then answers from its rows. Between members that all run 1.2.10, a restart does not need the pause. Programs that call `nextval` themselves have to look at one of the known faults below, as on 1.2.9.
 - **The data directory needs no conversion.** 1.2.10 opens that of 1.2.9 as it is.
 
 ### After the update
@@ -64,7 +73,7 @@ On a server with a tenancy policy:
 
 **Raft groups and replication**
 
-- **A member of a Raft group applies every entry.** It could take an entry for applied after a restart or a snapshot, and lack its rows from then on.
+- **A member of a Raft group applies every entry.** It could take an entry for applied after a restart or a snapshot, and lack its rows from then on. The update does not bring those rows back: compare the members, and rebuild one that differs. See [the update](#the-update).
 - **A commit that the group has accepted is not undone on one member.** A member that cannot finish it halts (57P03) and another one leads; a restart applies the entry. The client is told 08007 where the outcome was in question: every member gets the write, so do not run it again.
 - **A transaction block left open on a leader that is replaced is rolled back**, and its `COMMIT` answers 40001: run it again. It halted the member.
 - **A new leader waits until it has applied its log** before it commits, and refuses only after 60 seconds without progress.
@@ -141,15 +150,15 @@ On a server with a tenancy policy:
 - **`CREATE FUNCTION` and the function's owner are written together**: there is no moment at which a function has no owner, and one whose `CREATE` failed leaves none behind.
 - **Each overload of a function has its own owner, `EXECUTE` grants and `SECURITY DEFINER`**, as in PostgreSQL. They were kept for the name. `GRANT` and `REVOKE` that name argument types are for that overload, and fail with 42883 where there is none that takes as many; without a list of types they are for all of the name. What 1.2.9 recorded holds for every overload until one is changed.
 - **Procedures made over MySQL and SQL Server have an owner**, the login that creates them. Only it and a superuser may alter, replace or drop one (error 1142 or 229), and creating one needs CREATE on the schema. One made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed.
-- **A function with the name of one of the engine's is called by its owner alone**, unless a superuser owns it. For every other role the bare name is the engine's function. The engine's additions count too, such as `first`, `last`, `arg_max` and `count_if`. If roles share such a function, write its schema, `public.first(x)`, which is the role's function for everyone, or let a superuser own it: `ALTER FUNCTION … OWNER TO`. Functions the engine does not have are called as before. The name alone decides, not the arguments: where only the role's function takes them, the call now fails, or the engine's function answers it with another value (`length(int)`, `age(int)`, `date_trunc(text, int)`). Look for functions of your own with such names before you update. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is.
+- **A function with the name of one of the engine's is called by its owner alone**, unless a superuser owns it. For every other role the bare name is the engine's function. The engine's additions count too, such as `first`, `last`, `arg_max` and `count_if`. If roles share such a function, write its schema, `public.first(x)`, which is the role's function for everyone, or let a superuser own it: drop it as a superuser and create it again. `CREATE OR REPLACE` keeps the owner it has, and there is no `ALTER FUNCTION … OWNER TO` yet. A new function starts without the grants of the old one. Functions the engine does not have are called as before. The name alone decides, not the arguments: where only the role's function takes them, the call now fails, or the engine's function answers it with another value (`length(int)`, `age(int)`, `date_trunc(text, int)`). Look for functions of your own with such names before you update. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is.
 - **A function named like a word of the grammar** is not called by its bare name where the grammar has a meaning for the word. Where the word can only be a call, it follows the rule above. Write `public.name(…)`, or give the function another name.
 - **The body of a function cannot use a column of the statement that calls it**, as in PostgreSQL, where the function is `SECURITY DEFINER` or is called in a view or a policy. `AS 'SELECT price * 2'` with no `FROM` is an error there (42703): give the function the column as an argument. A call of another function directly in a statement works as before.
-- **A name in an argument of a `SECURITY DEFINER` function must be a column of the calling query** (42703, or 42P01 for a name with a dot). Where it cannot be told which table it is of, the call is refused (0A000): write the column with its table, `t.col`. For the same reason such a function that reads tables may be refused in a `CHECK` or an index (0A000): use a trigger, or a foreign key. A superuser and the function's owner are not asked.
+- **A name in an argument of a `SECURITY DEFINER` function must be a column of the calling query** (42703, or 42P01 for a name with a dot). Where it cannot be told which table it is of, the call is refused (0A000): write the column with its table, `t.col`. For the same reason such a function that reads tables may be refused in a `CHECK` or an index (0A000): use a trigger, or a foreign key. A superuser and the function's owner are not asked. `SELECT *` with a call in the `WHERE` of such a function that reads a table is refused (0A000): write `t.*`, or name the columns.
 - **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or a function keeps its error code.
 
 **Types, domains and names**
 
-- **A domain has one type and one default.** `CREATE DOMAIN` and `ALTER DOMAIN … SET DEFAULT` with more than one expression are syntax errors (42601), as in PostgreSQL. A domain that 1.2.9 took this way is refused where it is used: correct its default with `ALTER DOMAIN … SET DEFAULT`, or, where the type itself is refused, drop the domain and create it again.
+- **A domain has one type and one default.** `CREATE DOMAIN` and `ALTER DOMAIN … SET DEFAULT` with a comma or a further clause after the expression are syntax errors (42601), as in PostgreSQL. Two constants beside each other (`DEFAULT 'a' 'b'`) are still taken, as on 1.2.9: write one. A domain that 1.2.9 took this way is refused where it is used: correct its default with `ALTER DOMAIN … SET DEFAULT`, or, where the type itself is refused, drop the domain and create it again.
 - **`ALTER TYPE … RENAME VALUE` fires no triggers** of the tables that use the type, as in PostgreSQL. If a trigger has to see the change, update the rows yourself.
 - **A domain, an enum, a view or a sequence with the name of the engine's own type or catalogue relation is written `public.name`**, as in PostgreSQL. The bare name is the engine's.
 
@@ -158,10 +167,10 @@ On a server with a tenancy policy:
 | Code | What is refused | What to write |
 |---|---|---|
 | 0A000 | An `EXCLUDE` constraint. It was accepted and not kept | Leave it out, and check in a trigger |
-| 42601 | `PREPARE` of something other than a query or a write | The statement itself |
+| 42601 | `PREPARE` of a `PREPARE`, `EXECUTE`, `DEALLOCATE`, `EXPLAIN`, `COPY` or `DECLARE` | The statement itself |
 | 42601, 42883 | A table's name that is not written as one (`a..t`), and a table called like a function (`FROM t()`) | `FROM t` |
 | 1235 (MySQL), an error of the statement (SQL Server) | A write that names a table of another database of the server. It was run on this database's table of that name | `USE` that database first |
-| 0A000 | A tab or a line break in the name of a table, a view or a function, for a role that is not a superuser | Rename it as a superuser |
+| 0A000 | Reading, writing or altering a table or a view whose name has a tab or a line break in it, for a role that is not a superuser | Rename it as a superuser |
 | 54001 | A statement nested too deep, see below | A flatter statement |
 
 **Numbers over SQL Server**
@@ -193,7 +202,7 @@ On a server with a tenancy policy:
 
 - **Who is a superuser is decided from the operator's database.** In a customer's database no statement makes a superuser, grants a membership in a superuser's role or gives a role the operator's name (42501), whoever runs it. `REVOKE` works.
 - **A superuser in a customer's database sees that database's sessions, locks, statements and size alone**, and one in the operator's database all of them.
-- **A function, procedure or trigger that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501): give it one with `ALTER FUNCTION … OWNER TO`.
+- **A procedure, a trigger, or a PL/pgSQL function of more than one statement that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501): drop it, and create it again as the role that should own it (`SET ROLE name`, then `CREATE FUNCTION …`). A function of a single query has the rights of whoever calls it, the operator's too, unless it is `SECURITY DEFINER`. So call a customer's function as the operator only when you know what is in it. Over the MySQL and SQL Server ports, log in as the owner of a customer's procedure to call it, not as the operator.
 - **The operator's deny list and the features turned off for a database** hold for every statement, wherever it is written.
 - **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. The members of a replicated or Raft group each have their own: a snapshot of one is refused on another. See [docs/s3-backup.md](docs/s3-backup.md).
 - **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one: name a time or a snapshot. `SHOW TENANTS` has a new column, `created_at`.
@@ -229,13 +238,19 @@ Two of the faults listed under 1.2.9 are corrected: `UPDATE … FROM (SELECT …
 
 One more, in 1.2.9 too: **a `CHECK` that calls an SQL function which reads a table** can be accepted and hold nothing. The query is run once, when the constraint is made, and its answer is kept: `pg_get_constraintdef` then shows `1 = 1`. Use a foreign key or a trigger.
 
+Two of Raft groups, in 1.2.9 too:
+
+- **`CREATE DATABASE` stops a group.** The other members do not make the database: they halt, and a restart does not bring the group back. Make the databases before the servers become a group.
+- **`nextval` can give a number a second time**: with `--raft-mode leader` after another member has become the leader, and in a certified group after a member that ended without a clean stop. In leader mode, `SERIAL` and identity columns are not affected: they go on above the rows that the table has. If your programs call `nextval` themselves, put a unique constraint on the column that takes the number, and after such a change set the sequence above the highest number in use, before the programs go on: `SELECT setval('s', 5000)`.
+
 ### Going back to 1.2.9
 
 1.2.9 opens the data directory of 1.2.10. The faults above are then back, and rights are checked in fewer places again. Before you go back:
 
 - **Finish prepared transactions on 1.2.10**, as before the update. 1.2.9 does not read what 1.2.10 keeps of them and would commit them in part after a restart.
+- **Stop the writes of a Raft group** as for [the update](#the-update), and again whenever you stop a member that runs 1.2.9.
 - **Update in the reverse order: the gateways first, then the shards.** A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings (`/v1/settings`) first.
-- **Put the pool file back** in a database whose storage locations were never confirmed, on a server with a tenancy policy: stop the server and copy `db_storage.cfg.as_read` over `db_storage.cfg`, with the lines of tables placed since added to it. See [docs/storage-pools.md](docs/storage-pools.md#locations-the-operator-has-confirmed).
+- **Put the pool file back** where a database's directory has a file `db_storage.cfg.as_read`: stop the server and copy that file over `db_storage.cfg`, with the lines of tables placed since added to it. Only a server with a tenancy policy writes one, for a database with a location it does not follow until the operator confirms it. Where there is none, there is nothing to put back. See [docs/storage-pools.md](docs/storage-pools.md#locations-the-operator-has-confirmed).
 
 **The rights of overloaded functions.** 1.2.9 keeps the rights of a function by its name. While it runs, an `OWNER` or a `SECURITY DEFINER` that the overloads do not share is not seen, and what it changes is for every overload when you update again. Two changes it makes to a function with overloads that have different rights are not seen by 1.2.10, on a 1.2.9 node of a mixed group too. Repeat them on 1.2.10:
 

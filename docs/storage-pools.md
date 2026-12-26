@@ -361,10 +361,13 @@ tables it has there until you move them (`STORAGE MOVE TABLE`).
 That other one cannot be branched meanwhile: a branch copies whole directories.
 
 Nothing recorded in the pool file is given up: what is not followed stays in it
-as `unconfirmed`. The file as it was before is kept once, as
-`db_storage.cfg.as_read`. Versions before 1.2.10 do not read `unconfirmed` lines,
-so to go back to one, stop the server and put that file back as
-`db_storage.cfg` first, with the lines of tables placed since added to it.
+as `unconfirmed`. When the start leaves a line out in this way, the file as it
+was before is kept once, as `db_storage.cfg.as_read`. A location that is followed
+because the database has tables there keeps its line, and then there may be no
+such file. Versions before 1.2.10 do not read `unconfirmed` lines. So to go back
+to one, look for `db_storage.cfg.as_read` in the database's directory: where it
+is, stop the server and put it back as `db_storage.cfg` first, with the lines of
+tables placed since added to it. Where there is none, there is nothing to do.
 
 A former mirror inside the data directory, beside the databases, counts as a
 database and cannot be confirmed. Before the upgrade, move its tables to another
