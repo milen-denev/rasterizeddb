@@ -39,6 +39,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::core::stack_limit::answered;
 
 /// What a request starts with to be answered in the simple-query form
 /// ([`NativeSession::run_simple`]); the statement text follows it.
@@ -350,10 +351,12 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
 }
 
 /// Answers a request starting with [`MARK`]: a simple query (with or without
-/// a header), or a cancel. `user` is who the connection authenticated as;
-/// `session` is the connection's, which a simple query needs.
+/// a header), or a cancel. `user` is who the connection authenticated as, in
+/// the database whose id is `database`; `session` is the connection's, which a
+/// simple query needs.
 pub(crate) async fn answer_marked(
     session: Option<&NativeSession>,
+    database: u64,
     user: &str,
     request: &[u8],
 ) -> Vec<u8> {
@@ -375,7 +378,7 @@ pub(crate) async fn answer_marked(
                 b'I',
             );
         }
-        let stopped = crate::core::cancel::cancel_token(user, &token);
+        let stopped = crate::core::cancel::cancel_token(database, user, &token);
         log::debug!("native CANCEL for a query of {user}: {stopped}");
         return simple_complete(if stopped { "CANCEL 1" } else { "CANCEL 0" });
     }
@@ -554,6 +557,10 @@ pub(crate) struct NativeSession {
     /// ([`Self::with_statement_timeout`]). A block's `SET statement_timeout`
     /// replaces it until the block ends.
     statement_timeout_ms: Option<u64>,
+    /// What the database's tenant allows a statement, in milliseconds,
+    /// whatever the listener, the role or a `SET` says
+    /// ([`super::tenant_timeout_cap`]).
+    tenant_timeout_ms: Option<u64>,
 }
 
 /// What [`NativeSession::text_step`] decided for an autocommit statement.
@@ -611,6 +618,7 @@ impl NativeSession {
         authenticated: bool,
         multiplexed: bool,
     ) -> Self {
+        let tenant_timeout_ms = super::tenant_timeout_cap(&database.name, superuser);
         Self {
             database,
             user: user.to_string(),
@@ -630,6 +638,7 @@ impl NativeSession {
             temp_session: fastrand::u64(..),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
+            tenant_timeout_ms,
         }
     }
 
@@ -819,15 +828,25 @@ impl NativeSession {
         !self.in_block.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
     }
 
-    /// [`Self::needs_session_path`] for a `SELECT` that runs from its learned
+    /// [`Self::needs_session_path_noting`] for a `SELECT` that runs from its learned
     /// parse ([`Self::text_ready`]): the parts of it that depend on something
     /// besides the statement's words, each of which can change between two
     /// executions of one template. An encrypted column on its table, a
     /// temporary table of this session under a name it reads, a view or a
     /// routine it may name, and a role that is checked for privileges.
-    pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
+    ///
+    /// What its check allows the role is left in `allowed` (`core::rights`):
+    /// the request's, as a multiplexed connection runs many at once.
+    pub(crate) async fn learned_needs_session_path(
+        &self,
+        query: &str,
+        allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
+    ) -> bool {
         let database = &self.database;
         let stmt = query.trim();
+        // Names as they are kept, as in `needs_session_path`.
+        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+        let stmt = spaced.as_deref().unwrap_or(stmt);
         #[cfg(feature = "columnar")]
         if crate::core::columnar::exec::wants(database, stmt) {
             return true;
@@ -848,7 +867,7 @@ impl NativeSession {
         {
             return true;
         }
-        !self.resolve_admin().await && !self.checked_on_native_path(stmt).await
+        !self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await
     }
 
     /// Whether a statement of this connection's role, which does not
@@ -866,9 +885,17 @@ impl NativeSession {
     /// parses make the same two checks and nothing more
     /// (`watch_step`). Off with `RDB_NATIVE_ROLE_FAST_PATH=0`
     /// ([`set_native_role_fast_path`]).
-    pub(crate) async fn checked_on_native_path(&self, stmt: &str) -> bool {
+    ///
+    /// Both checks read the text the native path runs, which is not the
+    /// client's (`rewrite_statement_text`), as pgwire's path makes them after
+    /// that same step. `query` is the request's whole text, cut and rewritten
+    /// here as `run_native_query` does it.
+    ///
+    /// When it may, `allowed` is what the check allowed, by relation.
+    async fn checked_on_native_path(&self, query: &str, allowed: &mut Option<StdArc<crate::core::rights::Rights>>) -> bool {
         use crate::core::rql::lexer_s1::QueryPurpose;
-        if !native_role_fast_path_on() || !begins_with_data_verb(stmt) {
+        let stmt = query;
+        if !native_role_fast_path_on() || !begins_with_data_verb(crate::core::sql_scan::after_leading_comments(stmt)) {
             return false;
         }
         // The functions pgwire's path answers itself, some of them a
@@ -880,21 +907,40 @@ impl NativeSession {
         {
             return false;
         }
+        // A string pgwire's path writes out before it splits a text (`E'…'`,
+        // `$$…$$`), which this one leaves as it is, and a comment, a string
+        // or a parenthesis left open: not two readings to choose between.
+        if !matches!(crate::core::sql_scan::normalize_string_literals(stmt), Ok(std::borrow::Cow::Borrowed(_)))
+            || crate::core::rql::lock_set::unclosed(stmt, false).is_some()
+        {
+            return false;
+        }
+        let mut alone = if stmt.contains(';') { super::split_statements(stmt) } else { Vec::new() };
+        if alone.len() > 1 {
+            return false;
+        }
+        let alone = alone.pop();
+        let Ok(rewritten) = super::rewrite_statement_text(&self.database, alone.as_deref().unwrap_or(stmt)) else {
+            return false;
+        };
+        let stmt = rewritten.as_ref();
         if !matches!(
             crate::core::rql::lexer_s1::recognize_query_purpose(stmt),
             Some(QueryPurpose::QueryRows(_) | QueryPurpose::InsertRow(_) | QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))
         ) {
             return false;
         }
-        if super::privilege_statements::check_role(&self.database, &self.user, None, stmt).await.is_some() {
+        let rights = crate::core::rights::Rights::of(&self.user, self.temp_session);
+        if super::privilege_statements::check_role_noted(&self.database, &self.user, None, stmt, Some(&rights)).await.is_some() {
             return false;
         }
         let unpoliced = matches!(
-            crate::core::rql::policies::context(
+            crate::core::rql::policies::context_noted(
                 &self.database,
                 stmt,
                 &crate::core::rql::policies::Actor { role: &self.user, superuser: false },
                 None,
+                Some(&rights),
             )
             .await,
             Ok(None)
@@ -902,8 +948,26 @@ impl NativeSession {
         if unpoliced {
             NATIVE_ROLE_FAST_PATH_TAKEN.fetch_add(1, Ordering::Relaxed);
             self.fast_path_taken.fetch_add(1, Ordering::Relaxed);
+            *allowed = Some(rights);
         }
         unpoliced
+    }
+
+    /// What a statement run on the native path is held to as its relations
+    /// are opened (`core::rights`): `allowed`, which its check left, and
+    /// nothing at all when none did.
+    pub(crate) async fn opens(
+        &self,
+        database: &Arc<Database>,
+        allowed: Option<StdArc<crate::core::rights::Rights>>,
+        query: &str,
+    ) -> crate::core::rights::Runs {
+        use crate::core::rights::{Opens, Rights, Runs, Step, shadowing};
+        if self.resolve_admin().await && !shadowing() {
+            return Runs::Unasked(Step::Administrator);
+        }
+        let rights = allowed.unwrap_or_else(|| Rights::of(&self.user, self.temp_session));
+        Runs::Asked(Opens::new(rights, database, None, false, true, query))
     }
 
     /// What a watched statement's plain run teaches its template. The
@@ -989,6 +1053,12 @@ impl NativeSession {
         self
     }
 
+    /// [`Self::needs_session_path_noting`], for its answer alone.
+    #[cfg(test)]
+    pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+        self.needs_session_path_noting(query, &mut None).await
+    }
+
     /// Whether `query` needs pgwire's statement path, not the native
     /// autocommit one: a CTE or derived table, a view, a statement of the
     /// objects kept above the engine (views, sequences, routines, triggers,
@@ -996,14 +1066,25 @@ impl NativeSession {
     /// sequence function, a write to a table with triggers, a temporary
     /// table, or a correlated subquery. Such a statement runs through
     /// [`Self::run_alone`].
-    pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+    ///
+    /// What its check allows the role is left in `allowed`, as
+    /// [`Self::learned_needs_session_path`] leaves it.
+    pub(crate) async fn needs_session_path_noting(
+        &self,
+        query: &str,
+        allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
+    ) -> bool {
         let database = &self.database;
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
         let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
-        // Certified replication: a schema change runs in a block of its own
-        // (`run_alone`), so a certification it fails is undone.
-        if super::certified_ddl(stmt) {
+        // A quoted name with a space, as it is kept (`rewrite_statement_text`):
+        // looked for as written, none of what is asked below was found.
+        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+        let stmt = spaced.as_deref().unwrap_or(stmt);
+        // A Raft group's member: a schema change runs in a block of its own
+        // (`run_alone`), so one that does not commit is undone.
+        if super::certified_ddl(database, stmt) {
             return true;
         }
         // A query over columnar tables: the session path hands it to the
@@ -1014,8 +1095,17 @@ impl NativeSession {
         }
         // Ledger and vault statements: the session path says who runs them
         // (`ledger_hooks::with_session`), which their privileges and a
-        // vault's audit need.
-        if crate::core::ledger_hooks::is_ledger_statement(stmt) {
+        // vault's audit need. Making a ledger table or a vault is one of them:
+        // who asks decides whether it may name a key or an anchor of the
+        // server's own. Read without comments, as the parser reads it.
+        let special = |stmt: &str| {
+            crate::core::ledger_hooks::is_ledger_statement(stmt) || crate::core::rql::ledger_ddl::split(stmt).is_some()
+        };
+        if special(stmt)
+            || (!begins_with_data_verb(stmt)
+                && (stmt.contains("/*") || stmt.contains("--"))
+                && special(&crate::core::rql::lexer_s1::strip_sql_comments(stmt)))
+        {
             return true;
         }
         // A table with an encrypted column: the session path guards the
@@ -1055,6 +1145,10 @@ impl NativeSession {
         let parenthesised = stmt.contains('(');
         if (parenthesised && crate::core::rql::correlated::rewrite_select(stmt).is_some())
             || crate::core::rql::cte::has_with_clause(stmt)
+            // `VALUES (1), (2)`: the session path writes it out as a SELECT
+            // over the list, whose rows it makes a relation of; the engine
+            // knows neither text.
+            || crate::core::sql_scan::starts_with_keyword(stmt, "VALUES")
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
             || (!begins_with_data_verb(stmt) && schema_object())
             // `current_database()`, `current_user`, `current_setting(…)`:
@@ -1082,10 +1176,16 @@ impl NativeSession {
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
         // follow its columns' names (`policies::rename_column`).
-        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
-            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        // So are its owner and grants, and its columns' (`rql::privileges`).
+        if (upper_head.starts_with("ALTER") || upper_head.starts_with("DROP"))
+            && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
+                || database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
-            return true;
+            let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+            let mut words = plain.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+            if words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("TABLE")) {
+                return true;
+            }
         }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
@@ -1139,8 +1239,9 @@ impl NativeSession {
         // (`privilege_statements::check` fails closed), which the native
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
-        if (!self.resolve_admin().await && !self.checked_on_native_path(stmt).await)
-            || (upper_head.starts_with("CREATE") && database.has_table(crate::core::rql::privileges::ACL_TABLE))
+        if (!self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await)
+            || ((upper_head.starts_with("CREATE") || super::privilege_statements::select_into(stmt).is_some())
+                && database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
             return true;
         }
@@ -1229,7 +1330,7 @@ impl NativeSession {
         };
 
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_in(state, query).await;
+        let answer = self.run_in(state, query, false).await;
         self.keep_temp_tables(state);
 
         let open = state.transaction.is_some();
@@ -1251,18 +1352,18 @@ impl NativeSession {
     pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
         let mut state = self.new_state();
-        // Certified replication: a schema change in a block of its own, as
+        // A Raft group's member: a schema change in a block of its own, as
         // pgwire runs one (`open_implicit_block`). Its commit is certified;
         // one that fails (40001, or no leader) undoes the change, which an
         // autocommitted one left on this node alone.
-        let block = super::certified_ddl(query.trim());
+        let block = super::certified_ddl(&self.database, query.trim());
         if block {
-            let _ = Box::pin(self.run_in(&mut state, "BEGIN")).await;
+            let _ = Box::pin(self.run_in(&mut state, "BEGIN", true)).await;
         }
-        let mut answer = Box::pin(self.run_in(&mut state, query)).await;
+        let mut answer = Box::pin(self.run_in(&mut state, query, true)).await;
         if block && state.transaction.is_some() {
             let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
-            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" })).await;
+            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" }, true)).await;
             if !failed && end.first() == Some(&3) {
                 answer = end;
             }
@@ -1303,7 +1404,43 @@ impl NativeSession {
         } else {
             b'I'
         };
-        match describe_for_wire(&self.database, query).await {
+        if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes()) {
+            return simple_error(code, &message, status);
+        }
+        // Without the `lock_timeout`, as pgwire's (`text_signal`).
+        let signal = std::sync::Arc::new(self.statement_cancel(None).with_lock_timeout(0));
+        let described = until_stopped(Some(signal), Box::pin(async {
+            // The open block's, which sees what it made itself.
+            let (block, tx, own) = match self.in_block().then(|| self.state.try_lock()) {
+                Some(Ok(slot)) => slot.as_ref().map_or((None, None, Vec::new()), |s| {
+                    (s.transaction.as_ref().map(|t| t.id), s.current_tx(), s.own_tables.clone())
+                }),
+                _ => (None, None, Vec::new()),
+            };
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
+            use super::privilege_statements::{described_as, unread_versions_of};
+            let (unread, runs) = match self.resolve_admin().await {
+                true => (Vec::new(), crate::core::rights::Runs::Unasked(crate::core::rights::Step::Administrator)),
+                false => (
+                    unread_versions_of(&self.database, &self.user, tx, &own, self.temp_session, query).await,
+                    Box::pin(described_as(&self.database, &self.user, tx, &own, self.temp_session, query)).await,
+                ),
+            };
+            super::describe_versioned(&self.database, query, &unread, block, runs).await
+        }));
+        let described = {
+            use futures::FutureExt;
+            match std::panic::AssertUnwindSafe(described).catch_unwind().await {
+                Ok(Ok(Ok(described))) => Ok(described),
+                Ok(Ok(Err(reason))) => Err(reason.eval_error().as_str().to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
+                    Some(message) => Err(message),
+                    None => std::panic::resume_unwind(payload),
+                },
+            }
+        };
+        match described {
             // A statement that is no SELECT and still answers with rows (a write with RETURNING)
             // is described by the columns it names, where it names any.
             Ok(Some((fields, _))) if !fields.is_empty() => {
@@ -1324,10 +1461,7 @@ impl NativeSession {
                 }
                 answer
             }
-            Err(e) => {
-                let message = e.to_string();
-                simple_error(sqlstate_for(&message), &message, status)
-            }
+            Err(message) => simple_error(sqlstate_for(&message), &message, status),
         }
     }
 
@@ -1361,7 +1495,7 @@ impl NativeSession {
         // Held to the end of the query, so a CANCEL finds it for exactly that
         // long.
         let registration = match &options.cancel {
-            Some(token) => match crate::core::cancel::register_token(&self.user, token) {
+            Some(token) => match crate::core::cancel::register_token(self.database.id, &self.user, token) {
                 Some(registration) => Some(registration),
                 None => {
                     return simple_error(
@@ -1377,6 +1511,7 @@ impl NativeSession {
         let run = SimpleRun {
             cancel: registration.as_ref().map(|r| r.session()),
             rows: options.rows,
+            alone: self.multiplexed,
         };
         if self.multiplexed {
             let mut state = self.new_state();
@@ -1427,19 +1562,36 @@ impl NativeSession {
         state.native_capture = false;
         state.native_result = None;
         let mut sink = NativeSink::simple(run.rows);
+        // Room to read a long text, as the message loop asks for it.
+        state.text_room = 0;
+        let _for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+            0 => None,
+            need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+                Ok(room) => {
+                    state.text_room = room.bytes();
+                    Some(room)
+                }
+                Err(e) => {
+                    let _ = fail_statement(state, &mut sink, "53200", e).await;
+                    state.error_in_batch = false;
+                    state.statement_failed = false;
+                    let status = state.ready_status();
+                    let _ = send_ready_for_query(&mut sink, status).await;
+                    return sink.out;
+                }
+            },
+        };
         let ran = match &run.cancel {
             // Each statement publishes itself in the slot as it starts
             // (`execute_recorded`), as a pgwire session's statements do.
             Some(cancel) => {
                 super::SESSION_CANCEL
-                    .scope(
-                        cancel.clone(),
-                        handle_simple_query(&self.database, state, &mut sink, query),
-                    )
+                    .scope(cancel.clone(), answered(handle_simple_query(&self.database, state, &mut sink, query)))
                     .await
             }
-            None => handle_simple_query(&self.database, state, &mut sink, query).await,
+            None => answered(handle_simple_query(&self.database, state, &mut sink, query)).await,
         };
+        state.native_result = None;
         state.error_in_batch = false;
         state.statement_failed = false;
         match ran {
@@ -1448,44 +1600,73 @@ impl NativeSession {
                 // What ends a pgwire session (see `run_in`) poisons this
                 // connection, with the messages so far kept and the failure
                 // after them.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native simple query failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
-                }
+                self.end_failed(state, &e, run.alone).await;
+                let message = e.to_string();
                 sink.out
-                    .extend_from_slice(&simple_error("XX000", &e.to_string(), b'I')[1..]);
+                    .extend_from_slice(&simple_error(sqlstate_for(&message), &message, b'I')[1..]);
                 sink.out
             }
         }
     }
 
-    async fn run_in(&self, state: &mut SessionState, query: &str) -> Vec<u8> {
+    /// A statement ended with `e`, or unwound, in a way that leaves the
+    /// block it ran in unknown: the block is rolled back. The connection is
+    /// poisoned with it, unless the statement ran in a session of its own
+    /// (`alone`), which nothing after it uses.
+    async fn end_failed(&self, state: &mut SessionState, e: &io::Error, alone: bool) {
+        let Some(t) = state.transaction.take() else { return };
+        log::warn!("a native statement failed internally ({e}); rolling back transaction {}", t.id);
+        state.end_block_settings(&t);
+        self.database.block_ddl_abort(t.id).await;
+        t.abort_unless_aborted(&self.database);
+        t.owner.release();
+        state.advisory.end_block();
+        if !alone {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+
+    /// `alone`: `state` was made for this statement, not the connection's.
+    async fn run_in(&self, state: &mut SessionState, query: &str, alone: bool) -> Vec<u8> {
         state.message_us = crate::core::statement_clock::wall_us();
         state.error_in_batch = false;
         state.native_capture = true;
         state.native_result = None;
         let mut sink = NativeSink::default();
 
+        // Room to read a long text, as a simple query asks for it.
+        state.text_room = 0;
+        let _for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+            0 => None,
+            need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+                Ok(room) => {
+                    state.text_room = room.bytes();
+                    Some(room)
+                }
+                Err(e) => {
+                    let _ = fail_statement(state, &mut sink, "53200", e).await;
+                    state.statement_failed = false;
+                    return native_error("53200", e);
+                }
+            },
+        };
+
         // As a simple query reads its text (`handle_simple_query`): escape
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
-        let normalized = match crate::core::sql_scan::normalize_string_literals(query) {
-            Ok(text) => text,
-            Err(e) => {
-                let _ = fail_statement(state, &mut sink, "22025", &e).await;
+        let read = reading(long_text_signal(state, query), || {
+            crate::core::sql_scan::normalize_string_literals(query)
+                .map(|text| split_statements(&text))
+                .map_err(|e| ("22025", e))
+        });
+        let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {
+            Ok(statements) => statements,
+            Err((code, e)) => {
+                let _ = fail_statement(state, &mut sink, code, &e).await;
                 state.statement_failed = false;
-                return native_error("22025", &e);
+                return native_error(code, &e);
             }
         };
-        let statements = split_statements(&normalized);
         let stmt = match statements.as_slice() {
             [one] => one.as_str(),
             [] => return native_error("42601", "an empty statement"),
@@ -1497,7 +1678,7 @@ impl NativeSession {
             }
         };
 
-        let ran = execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None).await;
+        let ran = answered(execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None)).await;
         let engine = state.native_result.take();
         state.statement_failed = false;
 
@@ -1506,23 +1687,13 @@ impl NativeSession {
             Err(e) => {
                 // pgwire ends the session on such an error (a commit whose
                 // durability failed outside a block, a write to the client
-                // that failed): the block goes with it. Here the connection
-                // stays, so it is poisoned instead: a client still inside
-                // what it thinks is its block must not have its next
-                // statement autocommit.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native transaction's statement failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
-                }
-                native_error("XX000", &e.to_string())
+                // that failed) and on an unwind: the block goes with it. Here
+                // the connection stays, so it is poisoned instead: a client
+                // still inside what it thinks is its block must not have its
+                // next statement autocommit.
+                self.end_failed(state, &e, alone).await;
+                let message = e.to_string();
+                native_error(sqlstate_for(&message), &message)
             }
         }
     }
@@ -1552,6 +1723,12 @@ impl NativeSession {
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => super::native_statement_limit(listener),
         };
+        let timeout = match self.tenant_timeout_ms {
+            None => timeout,
+            cap => super::bounded_timeout(timeout.map(|t| (t.as_millis() as u64).max(1)), cap)
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+        };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
             .with_lock_timeout(lock_timeout.unwrap_or(0));
         // A client that has gone stops its statement, as a pgwire one does.
@@ -1580,6 +1757,8 @@ impl NativeSession {
             },
             ConnectionLimits::default(),
         );
+        // Its tenant's bound, which no SET lifts.
+        state.tenant_timeout_ms = self.tenant_timeout_ms;
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
@@ -1612,10 +1791,13 @@ impl NativeSession {
     /// The connection's sequence values, for a statement on the native
     /// autocommit path.
     pub(crate) fn sequence_scope(&self) -> crate::core::rql::sequence::session::Scope {
-        crate::core::rql::sequence::session::Scope {
-            database: self.database.id,
-            values: self.sequence_values.clone(),
-        }
+        // (A statement that calls a sequence's function is not run on this
+        // path, but a column's default may compute the name of one.)
+        let asked = (!self.effective_superuser()).then(|| {
+            let temporary = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| t.real.clone()).collect();
+            crate::core::rql::sequence_rights::Asked::of(&self.database, &self.user, temporary)
+        });
+        crate::core::rql::sequence::session::Scope { database: self.database.id, values: self.sequence_values.clone(), asked }
     }
 
     /// Takes back the temporary tables a statement's session made or dropped.
@@ -1704,6 +1886,8 @@ pub(super) struct NativeSink {
 struct SimpleRun {
     cancel: Option<std::sync::Arc<crate::core::cancel::SessionCancel>>,
     rows: Option<u64>,
+    /// In a session made for it, as [`NativeSession::run_in`]'s `alone`.
+    alone: bool,
 }
 
 impl NativeSink {
@@ -2162,6 +2346,226 @@ mod tests {
         // Anything not plainly a verb is looked at in full.
         for sql in ["/* note */ CREATE VIEW v AS SELECT 1", "(SELECT 1)", "", "SELECTED"] {
             assert!(!begins_with_data_verb(sql), "{sql}");
+        }
+    }
+
+    /// Making a vault or a ledger table takes the path that knows who asks,
+    /// with a comment inside the statement too.
+    #[tokio::test]
+    async fn making_a_vault_takes_the_session_path() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        for sql in [
+            "CREATE VAULT v (id INT PRIMARY KEY, secret TEXT)",
+            "CREATE /* a note */ VAULT v (id INT PRIMARY KEY, secret TEXT)",
+            "CREATE LEDGER TABLE l (id INT PRIMARY KEY)",
+            "CREATE -- a note\n LEDGER TABLE l (id INT PRIMARY KEY)",
+        ] {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+        }
+    }
+
+    /// A table's owner and grants follow what a superuser does to it over
+    /// the native protocol, in a database with grants and no policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grants_follow_a_table_over_the_native_protocol() {
+        use crate::core::rql::privileges;
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        let run = async |sql: &str| {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+            let answer = Box::pin(native.run_alone(sql)).await;
+            assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+        };
+        for sql in ["CREATE ROLE alice LOGIN PASSWORD 'pw'", "CREATE TABLE t (id INT, a INT, b INT)", "CREATE TABLE u (id INT)"] {
+            assert_ne!(Box::pin(native.run_alone(sql)).await.first(), Some(&3), "{sql}");
+        }
+        for sql in [
+            "GRANT SELECT (a, b) ON t TO alice",
+            "GRANT SELECT ON u TO alice",
+            "ALTER TABLE t DROP COLUMN b",
+            "ALTER TABLE t RENAME COLUMN a TO c",
+            "ALTER TABLE t RENAME TO w",
+            "DROP TABLE u",
+            "SELECT 1 AS a INTO made",
+        ] {
+            run(sql).await;
+        }
+        assert!(!db.has_table(crate::core::rql::policies::POLICY_TABLE));
+        let rows = privileges::load(&db, None).await.unwrap();
+        let of = |relation: &str| {
+            let mut found: Vec<String> =
+                rows.iter().filter(|r| r.relation == relation).map(|r| format!("{} {}", r.grantee, r.privilege)).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(of("w"), ["alice SELECT:c", "rasterized OWNER"]);
+        assert_eq!(of("made"), ["rasterized OWNER"]);
+        assert!(of("t").is_empty() && of("u").is_empty());
+        for (sql, session) in [
+            ("ALTER  TABLE w ADD COLUMN d INT", true),
+            ("DROP /* a note */ TABLE w", true),
+            ("SELECT id FROM w", false),
+        ] {
+            assert_eq!(native.needs_session_path(sql).await, session, "{sql}");
+        }
+    }
+
+    /// A bare VALUES list is answered by the session path, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_of_values_is_answered_over_the_native_protocol() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let root = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        let made = Box::pin(root.run_alone("CREATE ROLE clerk LOGIN PASSWORD 'pw'")).await;
+        assert_ne!(made.first(), Some(&3), "{}", String::from_utf8_lossy(&made));
+        let clerk = NativeSession::new(db, "clerk", false, true, false);
+        for native in [&root, &clerk] {
+            for (sql, rows) in [
+                ("VALUES (1), (2)", 2),
+                ("VALUES (1)", 1),
+                ("values(1) ORDER BY 1", 1),
+                ("/* a note */ VALUES (3)", 1),
+                ("VALUES (2) UNION ALL SELECT 1", 2),
+            ] {
+                assert!(native.needs_session_path(sql).await, "{sql}");
+                let answer = Box::pin(native.run_alone(sql)).await;
+                assert_eq!(answer.first(), Some(&2), "{sql}: {}", String::from_utf8_lossy(&answer));
+                assert_eq!(crate::core::row::row::vec_into_rows(&answer[1..]).unwrap().len(), rows, "{sql}");
+            }
+        }
+    }
+
+    /// A native session's statement is stopped at its tenant's limit, with
+    /// no limit of the listener's or the role's.
+    #[tokio::test]
+    async fn a_tenants_limit_holds_for_a_native_statement() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut native = NativeSession::new(db, "rasterized", true, true, false);
+        native.tenant_timeout_ms = Some(1);
+        let statement = native.statement_cancel(None);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(statement.tripped(), Some(crate::core::cancel::CancelReason::Timeout));
+    }
+
+    /// A statement that unwinds ends its block: the client is told why,
+    /// nothing of the block commits, and its keys and locks are free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_unwinds_ends_its_block() {
+        use crate::core::cancel::unwind_tests::ending_at;
+        let db = crate::replication::test_support::in_memory_database().await;
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let free = async |key: i32| {
+            let other = NativeSession::new(db.clone(), "rasterized", true, true, false);
+            let sql = format!("INSERT INTO u VALUES ({key})");
+            let run = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(other.run_alone(&sql)));
+            let answer = run.await.expect("the ended block's locks are held");
+            assert!(!failed(&answer), "{key}: {}", String::from_utf8_lossy(&answer));
+        };
+        let setup = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        assert!(!failed(&Box::pin(setup.run_alone("CREATE TABLE u (id INT PRIMARY KEY)")).await));
+        let long = format!("SELECT count(*) FROM u a JOIN u b ON a.id = b.id WHERE '{}' <> ''", "x".repeat(600));
+        let (mut blocks, mut requests) = (0, 0);
+        for at in 1..=4 {
+            let own = NativeSession::new(db.clone(), "rasterized", true, true, false);
+            assert!(!failed(&Box::pin(own.run("BEGIN")).await));
+            assert!(!failed(&Box::pin(own.run("INSERT INTO u VALUES (1)")).await));
+            let (answer, _) = ending_at(at, Box::pin(own.run(&long))).await;
+            if failed(&answer) {
+                blocks += 1;
+                assert!(String::from_utf8_lossy(&answer).contains("57014"), "{}", String::from_utf8_lossy(&answer));
+                assert!(failed(&Box::pin(own.run("COMMIT")).await), "an ended block committed");
+                free(1).await;
+            } else {
+                Box::pin(own.run("ROLLBACK")).await;
+            }
+
+            // A connection many callers share goes on.
+            let shared = NativeSession::new(db.clone(), "rasterized", true, true, true);
+            let options = SimpleOptions::default();
+            let both = format!("INSERT INTO u VALUES (2); {long}");
+            let (answer, _) = ending_at(at, Box::pin(shared.run_simple(&both, &options))).await;
+            if String::from_utf8_lossy(&answer).contains("57014") {
+                requests += 1;
+                free(2).await;
+            }
+            let next = Box::pin(shared.run_simple("SELECT 1", &options)).await;
+            assert!(!String::from_utf8_lossy(&next).contains("08006"), "a shared connection was closed to its callers");
+            assert!(!failed(&Box::pin(setup.run_alone("DELETE FROM u")).await));
+        }
+        assert!(blocks > 0 && requests > 0, "no statement was ended: {blocks} {requests}");
+    }
+
+    /// A block dropped with nothing decided about it is rolled back; one
+    /// whose commit or PREPARE has begun is not touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_block_is_rolled_back_unless_it_was_settled() {
+        use crate::core::mvcc::TxOutcome;
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        for settled in [false, true] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, "INSERT INTO u VALUES (1)").await;
+            let t = s.state.transaction.take().expect("a block");
+            let id = t.id;
+            if settled {
+                t.owner.settle();
+            }
+            drop(t);
+            let outcome = db.transactions.outcome(id);
+            assert_eq!(outcome, if settled { TxOutcome::InProgress } else { TxOutcome::Aborted });
+            if settled {
+                db.abort_transaction(id);
+            }
+            s = session(&db);
+        }
+        let insert = ok(&db, &mut s, "INSERT INTO u VALUES (1)");
+        tokio::time::timeout(std::time::Duration::from_secs(5), insert).await.expect("its key is free");
+    }
+
+    /// Every DESCRIBE that is refused says the block it was sent in is still
+    /// open: one nested too deep, and one whose time ran out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_describe_that_is_refused_keeps_the_blocks_status() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut native = NativeSession::new(db, "rasterized", true, true, false);
+        native.tenant_timeout_ms = Some(1);
+        native.in_block.store(true, Ordering::Release);
+        let deep = format!("SELECT {}1{}", "(".repeat(7000), ")".repeat(7000));
+        // Passes enough over it that a millisecond has gone in any build.
+        let long = format!("SELECT 1 AS a WHERE 1 IN ({}1)", "1, ".repeat(4000));
+        for (sql, code) in [(deep, "C54001"), (long, "C57014")] {
+            let mut request = DESCRIBE_PREFIX.to_vec();
+            request.extend_from_slice(sql.as_bytes());
+            let answer = answer_marked(Some(&native), 0, "rasterized", &request).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert!(said.contains(code), "{code}: {said:?}");
+            assert_eq!(answer.last(), Some(&b'T'), "{code}: {said:?}");
+        }
+    }
+
+    /// A read of `xmin` is described in the block that made its table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_describe_in_a_block_sees_the_table_the_block_made() {
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE ROLE maker LOGIN PASSWORD 'pw'").await;
+        ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+        for (user, superuser) in [("maker", false), ("rasterized", true)] {
+            let native = NativeSession::new(db.clone(), user, superuser, true, false);
+            for sql in ["BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)"] {
+                let answer = Box::pin(native.run(sql)).await;
+                assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+            }
+            let described = Box::pin(native.describe("SELECT xmin, id FROM n"));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), described).await.expect("it waits for its own block");
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(answer.get(1), Some(&b'T'), "{user}: {said:?}");
+            assert!(said.contains("id"), "{user}: {said:?}");
+            let answer = Box::pin(native.run("ROLLBACK")).await;
+            assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
         }
     }
 

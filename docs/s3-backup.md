@@ -515,6 +515,23 @@ both unrestorable. Each database writes a `backup_instance.id` into its
 directory, and a server whose id does not match the one in the manifest refuses
 to start.
 
+### 10.8a Whose backup it is
+
+A database's name can be used again after a `DROP DATABASE`, and the backups
+under it are then of two databases. Each directory has a file `db_identity`
+with 16 random bytes, made by `CREATE DATABASE`, or, for a database from before
+1.2.10, at the first start with a tenancy policy. It is part of every snapshot.
+
+- Under a tenancy policy a restore refuses a snapshot whose identity is not the
+  database's own, for the operator too.
+- A snapshot without one is from before the update. Only the operator can
+  restore it, and has to check that the point is not from before the database
+  was made.
+- A branch has the identity of the database it was made from.
+- The members of a replicated or Raft group each make their own: a snapshot
+  taken by one member is refused on another.
+- 1.2.9 leaves the file alone.
+
 ### 10.9 The schedule is measured from the catalogue, not from start-up
 
 Every background loop originally slept a whole interval before its first run,

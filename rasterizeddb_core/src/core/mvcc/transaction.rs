@@ -739,6 +739,12 @@ pub struct ForgetPause {
     registry: Arc<ForgetRegistry>,
 }
 
+impl std::fmt::Debug for ForgetPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ForgetPause")
+    }
+}
+
 impl Drop for ForgetPause {
     fn drop(&mut self) {
         self.registry.state.lock().paused -= 1;
@@ -840,6 +846,16 @@ struct Inner {
 impl TransactionManager {
     /// A manager whose outcomes are recorded in `status`.
     pub fn new(status: StatusLog) -> Self {
+        Self::with_prepared(status, &[])
+    }
+
+    /// [`Self::new`], putting the transactions prepared before this start
+    /// together again: `families`, each a transaction and those of its
+    /// savepoints that were not rolled back. The status log has the first id
+    /// alone as prepared; the savepoints' rows stand or fall with it, so
+    /// they must not be taken for what a crash left. A family whose first id
+    /// is not prepared any more is passed over.
+    pub fn with_prepared(status: StatusLog, families: &[(TxId, Vec<TxId>)]) -> Self {
         // Ids resume above anything the previous run assigned, so an id is never
         // reused with a different meaning.
         //
@@ -876,8 +892,29 @@ impl TransactionManager {
         // waited on it, and vacuum never took them. Prepared two-phase
         // transactions have a code of their own and are left alone.
         let from = status.settled_below().max(FIRST_TX);
+        // Their savepoints that have no outcome yet. One that has was ended by
+        // a server that did not know of it.
+        #[cfg(feature = "sharding_2pc")]
+        let prepared: Vec<(TxId, Vec<TxId>)> = families
+            .iter()
+            .filter(|(root, _)| status.prepared_at_open().contains(root))
+            .map(|(root, savepoints)| {
+                let undecided = |id: &TxId| {
+                    *id > *root
+                        && *id < next_id
+                        && (*id > status.highest_recorded() || status.outcome(*id) == TxOutcome::InProgress)
+                };
+                (*root, savepoints.iter().copied().filter(undecided).collect())
+            })
+            .collect();
+        #[cfg(not(feature = "sharding_2pc"))]
+        let _ = families;
         if reservation.is_durable() && next_id > from {
             status.record_unfinished_as_aborted(from, next_id);
+            #[cfg(feature = "sharding_2pc")]
+            for id in prepared.iter().flat_map(|(_, savepoints)| savepoints) {
+                status.record(*id, TxOutcome::InProgress);
+            }
             if let Err(e) = status.flush() {
                 // Liveness only, as above: the next flush writes them.
                 log::warn!(
@@ -911,7 +948,7 @@ impl TransactionManager {
         #[cfg(not(feature = "sharding_2pc"))]
         let wrote_prepared: BTreeSet<TxId> = BTreeSet::new();
 
-        TransactionManager {
+        let manager = TransactionManager {
             cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
             opened_at: next_id,
             lane_epoch: AtomicU64::new(0).into(),
@@ -955,7 +992,21 @@ impl TransactionManager {
             outliving_total: AtomicU64::new(0),
             family_tickets: crate::core::index_store::gate::FamilyTickets::new(),
             row_locks: std::sync::OnceLock::new(),
+        };
+        #[cfg(feature = "sharding_2pc")]
+        {
+            let mut inner = manager.inner_write();
+            for (root, savepoints) in prepared {
+                for id in &savepoints {
+                    inner.running.insert(*id);
+                    inner.wrote.insert(*id);
+                    inner.parent.insert(*id, root);
+                }
+                inner.children.insert(root, savepoints);
+            }
+            manager.publish_savepoints(&inner);
         }
+        manager
     }
 
     /// Ties the database's row locks to this manager, once.
@@ -1228,6 +1279,12 @@ impl TransactionManager {
     /// what the abort makes invisible.
     pub fn forbid_in_place(&self, tx: TxId) {
         self.inner_write().statement_scoped.remove(&tx);
+    }
+
+    /// Whether `tx`'s next write may be its last: an autocommit statement's
+    /// that nothing took out ([`Self::forbid_in_place`]).
+    pub fn is_statement_scoped(&self, tx: TxId) -> bool {
+        self.inner.read().statement_scoped.contains(&tx)
     }
 
     /// Starts a transaction that ends with the statement that opened it.
@@ -1726,13 +1783,30 @@ impl TransactionManager {
             self.signal_ended();
             return;
         }
-        self.status.record(tx, TxOutcome::Committed);
+        self.record_commit(tx);
         self.committed.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
         self.retire_family(tx);
         self.signal_ended();
         self.maybe_settle();
+    }
+
+    /// Records `tx` committed, and with it, as one record, the outcomes of
+    /// its savepoints: their rows carry their own ids, and what ties those to
+    /// `tx` is only in memory.
+    fn record_commit(&self, tx: TxId) {
+        let family: Option<(Vec<TxId>, Vec<TxId>)> = {
+            let inner = self.inner.read();
+            // The usual transaction opened none.
+            inner.children.get(&tx).is_some_and(|kids| !kids.is_empty()).then(|| {
+                Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
+            })
+        };
+        match family {
+            Some((live, rolled_back)) => self.status.record_committed_family(&live, &rolled_back),
+            None => self.status.record(tx, TxOutcome::Committed),
+        }
     }
 
     /// Ends `tx` without effect. Its versions stay on disk until vacuumed, but
@@ -1931,6 +2005,33 @@ impl TransactionManager {
                 }
             }
         }
+    }
+
+    /// How `tx` ended, whether or not that is forgotten
+    /// ([`StatusLog::recorded_outcome`]): what to ask of an id that did not
+    /// come from a row.
+    pub fn recorded_outcome(&self, tx: TxId) -> std::io::Result<TxOutcome> {
+        let answer = self.outcome(tx);
+        // The horizon only rises: with `tx` not below it now, it was not when
+        // the answer was given.
+        if tx == FROZEN_TX || tx >= self.status.forgotten_below() {
+            return Ok(answer);
+        }
+        self.status.recorded_outcome(tx)
+    }
+
+    /// Ends enough transactions for every id so far to be settled, and forgets
+    /// them, as the sweep of every table lets the log do. Only for a test in
+    /// which no row carries an id that did not commit.
+    #[cfg(test)]
+    pub(crate) fn forget_all_so_far(&self) {
+        let last = self.next_id();
+        while self.next_id() < last + 8192 {
+            self.abort(self.begin());
+        }
+        self.settle_now();
+        self.status.forget_below(TxId::MAX);
+        assert!(self.status.forgotten_below() > last, "ids up to {last} are not forgotten");
     }
 
     /// `inner`, to change: every writer takes it here, so that the epoch a
@@ -2974,6 +3075,89 @@ mod savepoint_durability {
         assert_eq!(m.outcome(dead), TxOutcome::Aborted);
     }
 
+    /// A transaction a crash cut off is still known not to have committed
+    /// once vacuum has let its outcome be forgotten: by who asks for what is
+    /// recorded, before the outcomes since the start are in the file, with
+    /// them there, and after another start.
+    #[test]
+    fn a_forgotten_outcome_is_still_on_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let (dead, done) = {
+            let m = TransactionManager::new(StatusLog::open_with(&path, true).expect("open"));
+            let (dead, done) = (m.begin(), m.begin());
+            m.commit(done);
+            m.flush().expect("flush");
+            (dead, done)
+        };
+        let m = TransactionManager::new(StatusLog::open_with(&path, true).expect("reopen"));
+        let (undone, kept) = (m.begin(), m.begin());
+        m.abort(undone);
+        m.commit(kept);
+        m.forget_all_so_far();
+        let check = |m: &TransactionManager, when: &str| {
+            for tx in [dead, undone] {
+                assert_eq!(m.outcome(tx), TxOutcome::Committed, "{when}: {tx} is not forgotten, so nothing is shown");
+                assert_eq!(m.recorded_outcome(tx).unwrap(), TxOutcome::Aborted, "{when}: {tx}");
+            }
+            for tx in [done, kept] {
+                assert_eq!(m.recorded_outcome(tx).unwrap(), TxOutcome::Committed, "{when}: {tx}");
+            }
+            assert_eq!(m.recorded_outcome(NO_TX).unwrap(), TxOutcome::InProgress);
+            assert_eq!(m.recorded_outcome(FROZEN_TX).unwrap(), TxOutcome::Committed);
+            let running = m.begin();
+            assert_eq!(m.recorded_outcome(running).unwrap(), TxOutcome::InProgress);
+            m.abort(running);
+        };
+        check(&m, "not written yet");
+        m.status().set_persist_step(1);
+        m.flush().expect("flush");
+        check(&m, "in the file");
+        assert!(m.status().persisted_below() > kept);
+        drop(m);
+        let m = TransactionManager::new(StatusLog::open_with(&path, true).expect("reopen again"));
+        check(&m, "after another start");
+    }
+
+    /// The same with a log, whose record comes before the file's.
+    #[test]
+    fn a_forgotten_outcome_is_on_record_while_the_log_has_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (wal, _) = crate::core::wal::open_and_recover(&dir.path().to_string_lossy()).unwrap();
+        let status = StatusLog::open_with(dir.path().join("db_transactions.status"), true).unwrap();
+        status.attach_wal(wal).unwrap();
+        let m = TransactionManager::new(status);
+        let ids: Vec<(TxId, TxOutcome)> = (0..64)
+            .map(|i| {
+                let tx = m.begin();
+                if i % 3 == 0 { m.abort(tx) } else { m.commit(tx) }
+                // Two staged ranges share a byte: the newer one tells.
+                m.flush_deferred().unwrap();
+                (tx, if i % 3 == 0 { TxOutcome::Aborted } else { TxOutcome::Committed })
+            })
+            .collect();
+        m.forget_all_so_far();
+        let check = |when: &str| {
+            for (tx, how) in &ids {
+                assert_eq!(m.recorded_outcome(*tx).unwrap(), *how, "{when}: {tx}");
+            }
+        };
+        check("staged");
+        m.flush().unwrap();
+        check("in the file");
+    }
+
+    /// With no file there is nothing to ask, and that is said.
+    #[test]
+    fn a_forgotten_outcome_no_file_has_is_an_error() {
+        let m = TransactionManager::new(StatusLog::in_memory_with(true));
+        let tx = m.begin();
+        m.commit(tx);
+        assert_eq!(m.recorded_outcome(tx).unwrap(), TxOutcome::Committed);
+        m.forget_all_so_far();
+        assert!(m.recorded_outcome(tx).is_err());
+    }
+
     /// An aborted transaction is never recorded as committed afterwards.
     #[test]
     fn an_aborted_transaction_does_not_commit() {
@@ -2982,6 +3166,34 @@ mod savepoint_durability {
         m.abort(tx);
         m.commit(tx);
         assert_eq!(m.outcome(tx), TxOutcome::Aborted);
+    }
+
+    /// Another session's flush may come right after a commit is recorded, and
+    /// the server may stop right after that flush: the savepoints' outcomes
+    /// are on disk with the commit, or their rows would be missing from it.
+    #[test]
+    fn a_flush_never_writes_a_commit_without_its_savepoints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let copy = dir.path().join("copy");
+        let m = std::sync::Arc::new(TransactionManager::new(StatusLog::open(&path).expect("open")));
+        let outer = m.begin();
+        let kept = m.begin_savepoint(outer);
+        let nested = m.begin_savepoint(kept);
+        let undone = m.begin_savepoint(outer);
+        m.rollback_savepoint(undone);
+        let (at, to, flusher) = (path.clone(), copy.clone(), std::sync::Arc::downgrade(&m));
+        super::commit_test_hooks::after_record(&m, outer, move || {
+            flusher.upgrade().expect("the manager").flush().expect("flush");
+            std::fs::copy(&at, &to).expect("copy");
+        });
+        m.commit(outer);
+
+        let after = StatusLog::open(&copy).expect("reopen");
+        assert_eq!(after.outcome(outer), TxOutcome::Committed);
+        assert_eq!(after.outcome(kept), TxOutcome::Committed);
+        assert_eq!(after.outcome(nested), TxOutcome::Committed);
+        assert_ne!(after.outcome(undone), TxOutcome::Committed);
     }
 
     #[test]

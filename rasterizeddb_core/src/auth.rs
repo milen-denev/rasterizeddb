@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 /// Iteration count for new verifiers. PostgreSQL's own default.
 pub const SCRAM_DEFAULT_ITERATIONS: u32 = 4096;
 
-const SCRAM_SALT_LEN: usize = 16;
+pub(crate) const SCRAM_SALT_LEN: usize = 16;
 const SCRAM_NONCE_LEN: usize = 18;
 
 /// How a connection is expected to authenticate.
@@ -270,6 +270,93 @@ pub fn verify_password(verifier: &Verifier, user: &str, password: &str) -> bool 
             candidate.ct_eq(stored_key).into()
         }
     }
+}
+
+/// The most PBKDF2 iterations a verifier may ask for where customers share
+/// the server: the server derives with it at every login that sends the
+/// password itself, and a role's owner chooses it.
+pub const SCRAM_MAX_ITERATIONS: u32 = 100_000;
+
+impl Verifier {
+    /// Whether this server derives with it: `false` past
+    /// [`SCRAM_MAX_ITERATIONS`] under a tenancy policy.
+    pub fn is_affordable(&self) -> bool {
+        self.within(SCRAM_MAX_ITERATIONS) || !crate::core::policy_hooks::installed()
+    }
+
+    fn within(&self, most: u32) -> bool {
+        !matches!(self, Verifier::Scram { iterations, .. } if *iterations > most)
+    }
+}
+
+/// Whether `password` is the one `verifier` was made from. A role that does
+/// not exist or has no password (`None`) matches nothing, the empty password
+/// included, and costs the same key derivation as one that has: how long a
+/// refusal takes must not say which roles and databases there are. So does
+/// one whose verifier is not [affordable](Verifier::is_affordable).
+pub(crate) fn password_matches(verifier: Option<&Verifier>, user: &str, password: &str) -> bool {
+    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
+    let verifier = verifier.filter(|v| v.is_affordable());
+    if !matches!(verifier, Some(Verifier::Scram { .. })) {
+        let stand_in = STAND_IN.get_or_init(|| build_scram_verifier("stand-in"));
+        std::hint::black_box(verify_password(stand_in, user, password));
+    }
+    verifier.is_some_and(|v| verify_password(v, user, password))
+}
+
+/// Passwords checked at a time for one database and address, and the fewest
+/// for all. The rest wait their turn, each no longer than its connection has
+/// to log in.
+const CHECKS_AT_ONCE: usize = 4;
+
+/// The turns of logins from `address` to the database called `database`, by
+/// the name they gave: one that does not exist has its own as one that does,
+/// so how long a login waits does not say which it is. By address too, so
+/// that nobody stands in line before another's logins.
+fn password_turns(database: &str, address: Option<std::net::IpAddr>) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static KEYS: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(Default::default);
+    let key = std::hash::BuildHasher::hash_one(&*KEYS, (database, address));
+    static TURNS: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::Arc<tokio::sync::Semaphore>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut all = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if all.len() > 256 {
+        all.retain(|_, turns| std::sync::Arc::strong_count(turns) > 1);
+    }
+    all.entry(key).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE))).clone()
+}
+
+/// The turns of all of them together: half the processors, so that logins to
+/// many made-up names leave the rest to the statements.
+fn all_password_turns() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static ALL: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+        let half = std::thread::available_parallelism().map_or(1, |n| n.get()) / 2;
+        std::sync::Arc::new(tokio::sync::Semaphore::new(half.max(CHECKS_AT_ONCE)))
+    });
+    ALL.clone()
+}
+
+/// [`password_matches`] on `runtime`'s blocking threads, [`CHECKS_AT_ONCE`]
+/// for the `database` the client named and its address at a time: deriving a
+/// key is milliseconds of a CPU, and anyone may ask for it. A check that
+/// began ends even if its client left, and holds its turn until then.
+pub(crate) async fn check_password(
+    runtime: &tokio::runtime::Handle,
+    database: &str,
+    verifier: Option<Verifier>,
+    user: &str,
+    password: &str,
+) -> bool {
+    let turns = password_turns(database, crate::core::arrivals::from());
+    let Ok(turn) = turns.acquire_owned().await else { return false };
+    let Ok(of_all) = all_password_turns().acquire_owned().await else { return false };
+    let (user, password) = (user.to_string(), password.to_string());
+    runtime
+        .spawn_blocking(move || {
+            let _turns = (turn, of_all);
+            password_matches(verifier.as_ref(), &user, &password)
+        })
+        .await
+        .unwrap_or(false)
 }
 
 /// What an exchange is tied to, so that it cannot be relayed elsewhere.
@@ -709,6 +796,22 @@ pub async fn ensure_role_catalogue(
     bootstrap_password: Option<&str>,
     method: AuthMethod,
 ) -> Result<(), String> {
+    let work = Box::pin(make_role_catalogue(database, bootstrap_user, bootstrap_password, method));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// The longest a write of a database's start waits for a lock. It runs before
+/// a client can connect, and what holds the lock may be a prepared
+/// transaction, which only a client ends.
+const START_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`ensure_role_catalogue`], whatever its waits.
+async fn make_role_catalogue(
+    database: &rclite::Arc<crate::core::database::Database>,
+    bootstrap_user: &str,
+    bootstrap_password: Option<&str>,
+    method: AuthMethod,
+) -> Result<(), String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
 
     async fn run(
@@ -961,6 +1064,12 @@ pub async fn prepare_owners(database: &rclite::Arc<crate::core::database::Databa
         }))
         .await;
     }
+    let work = Box::pin(give_owners(database, bootstrap_user));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// [`prepare_owners`], whatever its waits.
+async fn give_owners(database: &rclite::Arc<crate::core::database::Database>, bootstrap_user: &str) {
     let owner = database_owner(database, bootstrap_user).await;
     if let Err(e) = crate::core::rql::privileges::assign_owners(database, &owner).await {
         log::warn!(
@@ -1749,19 +1858,18 @@ impl Drop for RoleSlot {
     }
 }
 
-/// Admits a session that authenticated as `role` (roles plan R2): refused
-/// past its `VALID UNTIL` when a password was proven (28P01, as
-/// PostgreSQL's), or beyond its `CONNECTION LIMIT` (53300). A superuser is
-/// held to neither limit, as in PostgreSQL. A role with no limit counts
-/// nothing, so the common case takes no lock.
-pub async fn admit_role_login(
+/// Whether `role`, which authenticated, may open a session in `database`:
+/// refused without CONNECT on it (42501), and past its `VALID UNTIL` when a
+/// password was proven (28P01, as PostgreSQL's). A superuser is held to
+/// neither, as in PostgreSQL. Returned is its `CONNECTION LIMIT`.
+pub async fn role_may_connect(
     database: &rclite::Arc<crate::core::database::Database>,
     role: &str,
     superuser: bool,
     by_password: bool,
-) -> Result<RoleSlot, (&'static str, String)> {
+) -> Result<Option<u64>, (&'static str, String)> {
     if superuser {
-        return Ok(RoleSlot(None));
+        return Ok(None);
     }
     // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
     // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
@@ -1783,7 +1891,19 @@ pub async fn admit_role_login(
     {
         return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
     }
-    let Some(limit) = attrs.conn_limit else {
+    Ok(attrs.conn_limit)
+}
+
+/// Admits a session that authenticated as `role` (roles plan R2): refused
+/// as [`role_may_connect`] says, or beyond its `CONNECTION LIMIT` (53300). A
+/// role with no limit counts nothing, so the common case takes no lock.
+pub async fn admit_role_login(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    superuser: bool,
+    by_password: bool,
+) -> Result<RoleSlot, (&'static str, String)> {
+    let Some(limit) = role_may_connect(database, role, superuser, by_password).await? else {
         return Ok(RoleSlot(None));
     };
     let key = (database.name.clone(), role.to_string());
@@ -1887,7 +2007,9 @@ async fn drop_role_privileges(
         names.push(folded);
     }
     let rows = privileges::load(database, tx).await?;
-    let owned: Vec<&str> = rows
+    // (Of a function's overloads, each that has an owner of its own.)
+    let named = crate::core::rql::routine_rights::by_name(&rows);
+    let owned: Vec<&str> = named
         .iter()
         // Every object's OWNER row: a function's, a type's or a domain's
         // (`@kind:name`) too. Skipped, a role owning only a function was
@@ -1928,13 +2050,16 @@ async fn drop_role_privileges(
 }
 
 /// The SQLSTATE of a role statement's failure, read off its message:
-/// 42704 for a missing role, 2BP01 for one other objects depend on, 42710
-/// otherwise (one that exists already).
+/// 42704 for a missing role, 2BP01 for one other objects depend on, 22023
+/// for a verifier that asks for too much work, 42710 otherwise (one that
+/// exists already).
 pub fn role_statement_sqlstate(message: &str) -> &'static str {
     if message.contains("does not exist") {
         "42704"
     } else if message.contains("cannot be dropped because some objects depend on it") {
         "2BP01"
+    } else if message.starts_with("a SCRAM-SHA-256 verifier may have at most") {
+        "22023"
     } else {
         "42710"
     }
@@ -1947,6 +2072,18 @@ pub async fn execute_role_statement(
     method: AuthMethod,
 ) -> Result<(), String> {
     execute_role_statement_in(database, statement, method, None).await
+}
+
+/// The transactions role `from` prepared follow its new name `to`, or its
+/// `DROP` (`None`), once that is committed: a block's when it commits
+/// (`pgwire::commit_block`).
+pub(crate) fn prepared_role_changed(database: &crate::core::database::Database, from: &str, to: Option<&str>) {
+    #[cfg(feature = "sharding_2pc")]
+    if let Err(e) = database.prepared_role_changed(from, to) {
+        log::error!("the transactions role \"{from}\" prepared do not follow its change: {e}");
+    }
+    #[cfg(not(feature = "sharding_2pc"))]
+    let _ = (database, from, to);
 }
 
 /// [`execute_role_statement`] as part of transaction `tx`, an open block's:
@@ -2014,6 +2151,15 @@ pub async fn execute_role_statement_in(
             _ => build_scram_verifier(password),
         },
     };
+    let verifier_for = |name: &str, password: &str| {
+        let verifier = verifier_for(name, password);
+        match verifier.is_affordable() {
+            true => Ok(verifier),
+            false => Err(format!(
+                "a SCRAM-SHA-256 verifier may have at most {SCRAM_MAX_ITERATIONS} iterations on this server"
+            )),
+        }
+    };
 
     match statement {
         RoleStatement::Create {
@@ -2027,7 +2173,7 @@ pub async fn execute_role_statement_in(
                 return Err(format!("role \"{}\" already exists", name));
             }
             let role = Role {
-                verifier: password.as_deref().map(|p| verifier_for(&name, p)),
+                verifier: password.as_deref().map(|p| verifier_for(&name, p)).transpose()?,
                 name,
                 can_login,
                 is_superuser,
@@ -2044,7 +2190,7 @@ pub async fn execute_role_statement_in(
                 sets.push(format!(
                     "password = {}",
                     match password.as_deref() {
-                        Some(p) => quote(&verifier_for(&name, p).to_stored()),
+                        Some(p) => quote(&verifier_for(&name, p)?.to_stored()),
                         None => "NULL".to_string(),
                     }
                 ));
@@ -2099,14 +2245,18 @@ pub async fn execute_role_statement_in(
             .await?;
             crate::core::rql::privileges::rename_role(database, &name, &to, tx).await?;
             // The row-level security policies that name it, too.
-            crate::core::rql::policies::rename_role(database, &name, &to, tx).await
+            crate::core::rql::policies::rename_role(database, &name, &to, tx).await?;
+            if tx.is_none() {
+                prepared_role_changed(database, &name, Some(&to));
+            }
+            Ok(())
         }
         RoleStatement::AlterPassword { name, password } => {
             if lookup_role_in(database, &name, tx).await.is_none() {
                 return Err(format!("role \"{}\" does not exist", name));
             }
             let stored = match password.as_deref() {
-                Some(p) => quote(&verifier_for(&name, p).to_stored()),
+                Some(p) => quote(&verifier_for(&name, p)?.to_stored()),
                 None => "NULL".to_string(),
             };
             run(
@@ -2146,7 +2296,11 @@ pub async fn execute_role_statement_in(
                 &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)),
                 tx,
             )
-            .await
+            .await?;
+            if tx.is_none() {
+                prepared_role_changed(database, &name, None);
+            }
+            Ok(())
         }
     }
 }
@@ -2721,6 +2875,45 @@ mod tests {
     fn a_user_name_with_structural_characters_is_escaped() {
         let (_, client_first) = ScramClient::start("a,b=c", "pw", ChannelBinding::None);
         assert!(client_first.contains("n=a=2Cb=3Dc"), "{}", client_first);
+    }
+
+    /// A role's owner chose the work of every login that sends the password:
+    /// a verifier of two billion iterations held a worker for minutes.
+    #[test]
+    fn a_verifier_asks_for_so_much_work_and_no_more() {
+        let of = |iterations| Verifier::Scram { iterations, salt: vec![1], stored_key: vec![2], server_key: vec![3] };
+        assert!(of(SCRAM_MAX_ITERATIONS).within(SCRAM_MAX_ITERATIONS));
+        assert!(!of(SCRAM_MAX_ITERATIONS + 1).within(SCRAM_MAX_ITERATIONS));
+        assert!(build_scram_verifier("pw").is_affordable());
+        assert!(md5_verifier("u", "pw").within(0), "md5 derives nothing");
+        if !crate::core::policy_hooks::installed() {
+            assert!(of(u32::MAX).is_affordable(), "a server of one owner takes any");
+        }
+        assert_eq!(role_statement_sqlstate("a SCRAM-SHA-256 verifier may have at most 5 iterations"), "22023");
+    }
+
+    /// Checks past the turns of a database and an address wait, another
+    /// database's and another address's do not, whether or not there is such
+    /// a database, and a check gives its turn back.
+    #[tokio::test]
+    async fn passwords_are_checked_a_few_at_a_time_per_database() {
+        let runtime = tokio::runtime::Handle::current();
+        let verifier = Some(build_scram_verifier("right"));
+        let busy = "auth_turns_busy";
+        let turns = password_turns(busy, None);
+        let held = turns.clone().acquire_many_owned(CHECKS_AT_ONCE as u32).await.unwrap();
+        let soon = std::time::Duration::from_millis(100);
+        let waiting = check_password(&runtime, busy, verifier.clone(), "u", "right");
+        assert!(tokio::time::timeout(soon, waiting).await.is_err(), "no turn is free");
+        assert!(check_password(&runtime, "auth_turns_other", verifier.clone(), "u", "right").await);
+        let elsewhere = Some("203.0.113.58".parse().unwrap());
+        let check = check_password(&runtime, busy, verifier.clone(), "u", "right");
+        assert!(crate::core::arrivals::FROM.scope(elsewhere, check).await, "another address has its own turns");
+        drop(held);
+        assert!(check_password(&runtime, busy, verifier.clone(), "u", "right").await);
+        assert!(!check_password(&runtime, busy, verifier, "u", "wrong").await);
+        assert!(!check_password(&runtime, busy, None, "u", "").await);
+        assert_eq!(turns.available_permits(), CHECKS_AT_ONCE);
     }
 
     /// Reproduces what a client computes, so the exchange can be driven from

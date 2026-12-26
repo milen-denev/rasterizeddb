@@ -863,8 +863,8 @@ async fn locate(locations: &[String], loc: u32, placement: &dyn Placement, store
     match placement.resolve(path) {
         Some(now) => Ok(Located::Dir(PathBuf::from(now))),
         None => Err(format!(
-            "is in {path}, which is not a storage location of this database; add it back with \
-             STORAGE ADD LOCATION '{path}', or restore the partition's files there"
+            "is in {path}, which is not a storage location of this database. If it was one and no other database \
+             uses it, add it back with STORAGE ADD LOCATION '{path}'"
         )),
     }
 }

@@ -8,6 +8,8 @@
 //! which is how it is usually written — sent the item down a path that dropped
 //! the filter and counted everything.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

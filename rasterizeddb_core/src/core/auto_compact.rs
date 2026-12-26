@@ -399,3 +399,7 @@ async fn compact_part(database: &rclite::Arc<Database>, name: &str, pid: u32) ->
 #[cfg(test)]
 #[path = "auto_compact_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "auto_compact_tail_tests.rs"]
+mod tail_tests;

@@ -89,6 +89,10 @@ fn arguments(toks: &[Tok<'_>], open: usize) -> Option<(Vec<std::ops::Range<usize
     } else if !out.is_empty() {
         return None;
     }
+    // `f(, x)`: no argument to read the text of.
+    if out.iter().any(|arg| arg.is_empty()) {
+        return None;
+    }
     Some((out, past))
 }
 

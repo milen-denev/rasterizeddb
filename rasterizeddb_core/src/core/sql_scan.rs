@@ -27,6 +27,7 @@
 //! right on its own.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 /// A byte that continues an identifier. A quote or `$` right after one belongs
 /// to (or follows) a name rather than opening something: `ELSE'x'` is the
@@ -278,6 +279,7 @@ pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
+                    crate::core::cancel::text_read(i - open);
                     return Some(i);
                 }
             }
@@ -285,6 +287,7 @@ pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
         }
         i += 1;
     }
+    crate::core::cancel::text_read(bytes.len().saturating_sub(open));
     None
 }
 
@@ -302,6 +305,7 @@ pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
 /// clause but `WHERE` (`LIMIT 0`, `HAVING` and a set operation change the
 /// count). Anything else is left as written, to be refused as before.
 pub fn from_less_exists(sql: &str) -> Option<String> {
+    crate::core::stack_limit::must();
     if !contains_ignore_ascii_case(sql, b"EXISTS") {
         return None;
     }
@@ -595,6 +599,9 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
     }
     let mut changed = false;
     let mut out_items: Vec<String> = Vec::new();
+    // The subqueries written so far, one per column; more than this ends it.
+    let most = crate::core::stack_limit::most_text(sql.len());
+    let mut written = sql.len();
     for item in split_top_level(list, b',') {
         if !item.starts_with('(') {
             out_items.push(item.to_string());
@@ -649,17 +656,24 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
                         format!("{value} AS __row_value{}", n + 1)
                     })
                     .collect();
+                let named = named.join(", ");
+                let each = named.len() + tail.len();
+                written = written.saturating_add(columns.len().saturating_mul(each + 80));
+                crate::core::stack_limit::must_fit_text(most, written);
                 for (n, column) in columns.iter().enumerate() {
+                    crate::core::cancel::text_read(each);
                     out_items.push(format!(
-                        "{column} = (SELECT __row_value{} FROM (SELECT {} {tail}) AS __row_values)",
-                        n + 1,
-                        named.join(", ")
+                        "{column} = (SELECT __row_value{} FROM (SELECT {named} {tail}) AS __row_values)",
+                        n + 1
                     ));
                 }
                 changed = true;
                 continue;
             }
+            written = written.saturating_add(columns.len().saturating_mul(tail.len() + 16));
+            crate::core::stack_limit::must_fit_text(most, written);
             for (column, value) in columns.iter().zip(items) {
+                crate::core::cancel::text_read(tail.len());
                 out_items.push(format!("{column} = (SELECT {value} {tail})"));
             }
         } else {
@@ -710,7 +724,9 @@ pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
         None => (sql.len(), sql.len()),
     };
     let clause_start = (at + "WINDOW".len()).min(clause_end);
-    let mut windows: Vec<(String, String)> = Vec::new();
+    let most = crate::core::stack_limit::most_text(sql.len());
+    let mut held = 0usize;
+    let mut windows: HashMap<String, String> = HashMap::new();
     for definition in split_top_level(&sql[clause_start..clause_end], b',') {
         let name_len = definition.bytes().take_while(|b| is_identifier_byte(*b)).count();
         let name = definition[..name_len].to_ascii_lowercase();
@@ -721,8 +737,10 @@ pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
         if name.is_empty() || !rest.starts_with('(') || matching_close(rest, 0) != Some(rest.len() - 1) {
             return Ok(None);
         }
-        let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows)?;
-        windows.push((name, spec));
+        let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows, most.saturating_sub(held))?;
+        held += spec.len();
+        // The first of a name counts.
+        windows.entry(name).or_insert(spec);
     }
     let body = if at == sql.len() {
         sql.to_string()
@@ -750,7 +768,7 @@ pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
             if bytes.get(start) == Some(&b'(') {
                 let Some(close) = matching_close(&body, start) else { return Ok(None) };
                 let spec = body[start + 1..close].trim();
-                let expanded = expand_window_spec(spec, &windows)?;
+                let expanded = expand_window_spec(spec, &windows, most.saturating_sub(out.len()))?;
                 if expanded != spec {
                     out.push_str(&body[copied..start]);
                     out.push_str(&format!("({expanded})"));
@@ -762,9 +780,11 @@ pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
             let name_len = body[start..].bytes().take_while(|b| is_identifier_byte(*b)).count();
             if name_len > 0 {
                 let name = body[start..start + name_len].to_ascii_lowercase();
-                let Some((_, spec)) = windows.iter().find(|(n, _)| *n == name) else {
+                let Some(spec) = windows.get(&name) else {
                     return Err(format!("window \"{name}\" does not exist"));
                 };
+                crate::core::cancel::text_read(spec.len());
+                crate::core::stack_limit::must_fit_text(most, out.len() + spec.len() + (start - copied));
                 out.push_str(&body[copied..start]);
                 out.push_str(&format!("({spec})"));
                 copied = start + name_len;
@@ -783,8 +803,9 @@ pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
 }
 
 /// A window specification with the window it opens with, when it names one
-/// of `windows`, written out in front of the rest.
-fn expand_window_spec(spec: &str, windows: &[(String, String)]) -> Result<String, String> {
+/// of `windows`, written out in front of the rest. `room`: what the text may
+/// still grow by.
+fn expand_window_spec(spec: &str, windows: &HashMap<String, String>, room: usize) -> Result<String, String> {
     let name_len = spec.bytes().take_while(|b| is_identifier_byte(*b)).count();
     if name_len == 0 {
         return Ok(spec.to_string());
@@ -793,8 +814,12 @@ fn expand_window_spec(spec: &str, windows: &[(String, String)]) -> Result<String
     if ["partition", "order", "rows", "range", "groups"].contains(&first.as_str()) {
         return Ok(spec.to_string());
     }
-    match windows.iter().find(|(n, _)| *n == first) {
-        Some((_, base)) => Ok(format!("{} {}", base, spec[name_len..].trim()).trim().to_string()),
+    match windows.get(&first) {
+        Some(base) => {
+            crate::core::cancel::text_read(base.len());
+            crate::core::stack_limit::must_fit_text(room, base.len() + spec.len());
+            Ok(format!("{} {}", base, spec[name_len..].trim()).trim().to_string())
+        }
         None => Err(format!("window \"{first}\" does not exist")),
     }
 }
@@ -1425,8 +1450,66 @@ pub fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     )
 }
 
-/// Index just past the (possibly nested) block comment opening at `start`.
+/// Index just past the (possibly nested) block comment opening at `start`:
+/// the end of the text for one that is never closed.
 pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
+    nested_comment_end(bytes, start).unwrap_or(bytes.len())
+}
+
+/// Where block comments end, for who takes them out of a statement. They
+/// nest, as PostgreSQL's do; one that is not closed so ends at its first
+/// `*/`, as every one did before 1.2.10. Each is judged by the text from it to
+/// the end alone, so a statement and what is left of it after its first words
+/// are cut off read the same.
+#[derive(Default)]
+pub struct CommentEnds {
+    /// Once a comment was not closed: each later `/*` and `*/` by position,
+    /// with where the comment around it ends (`usize::MAX`: it does not).
+    /// Without it a text full of such comments is read through for each one.
+    closes: Option<Vec<(usize, usize)>>,
+}
+
+impl CommentEnds {
+    /// Index just past the block comment opening at `start`. Asked in the
+    /// order of the text.
+    pub fn end(&mut self, bytes: &[u8], start: usize) -> usize {
+        let body = (start + 2).min(bytes.len());
+        let nested = match &self.closes {
+            Some(closes) => Self::closing(closes, body),
+            None => {
+                let end = nested_comment_end(bytes, start);
+                if end.is_none() {
+                    self.closes = Some(Self::read(bytes, body));
+                }
+                end
+            }
+        };
+        nested.unwrap_or_else(|| memchr::memmem::find(&bytes[body..], b"*/").map_or(bytes.len(), |p| body + p + 2))
+    }
+
+    /// Where the comment that is open at `from` ends.
+    fn closing(closes: &[(usize, usize)], from: usize) -> Option<usize> {
+        let next = closes.partition_point(|(at, _)| *at < from);
+        closes.get(next).map(|(_, end)| *end).filter(|end| *end != usize::MAX)
+    }
+
+    fn read(bytes: &[u8], from: usize) -> Vec<(usize, usize)> {
+        let mark = |at: &usize| matches!(bytes.get(*at..*at + 2), Some(b"/*" | b"*/"));
+        let mut closes: Vec<(usize, usize)> = (from..bytes.len()).filter(mark).map(|at| (at, usize::MAX)).collect();
+        // From the last on: each needs only those after it.
+        for k in (0..closes.len()).rev() {
+            let at = closes[k].0;
+            let end = match bytes[at] {
+                b'*' => Some(at + 2),
+                _ => Self::closing(&closes, at + 2).and_then(|inner| Self::closing(&closes, inner)),
+            };
+            closes[k].1 = end.unwrap_or(usize::MAX);
+        }
+        closes
+    }
+}
+
+fn nested_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = start + 2;
     while i < bytes.len() && depth > 0 {
@@ -1440,7 +1523,7 @@ pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
             i += 1;
         }
     }
-    i
+    (depth == 0).then_some(i)
 }
 
 /// If a quoted run — string, escape string, dollar-quoted string or quoted
@@ -1888,10 +1971,11 @@ pub fn missing_from_entry(qualifier: &str) -> String {
 /// Whether `needle` occurs anywhere in `text`, ignoring ASCII case, quotes
 /// and comments included: a scanner's cheap precondition, so one that can
 /// only match where these bytes are can skip a statement that has none.
-/// `needle` must not be empty.
+/// An empty `needle` is in no text: it is asked for the names of objects, and
+/// one kept without a name is named by no statement.
 pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     let b = text.as_bytes();
-    if b.len() < needle.len() {
+    if needle.is_empty() || b.len() < needle.len() {
         return false;
     }
     // Searched for by its least common byte, not its first: a statement's
@@ -1961,20 +2045,23 @@ pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
 /// `sql` from its first word on: leading whitespace and `--` / `/* */`
 /// comments skipped. What a check that reads a statement's first words
 /// must look at: a script's statement often begins with a note.
+///
+/// A block comment ends where the parser and `strip_sql_comments` end it
+/// ([`CommentEnds`]).
 pub fn after_leading_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
+    let mut comments = CommentEnds::default();
     let mut i = 0;
     loop {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i + 1 < bytes.len()
-            && let Some(end) = skip_comment(bytes, i)
-        {
-            i = end;
-            continue;
-        }
-        return &sql[i..];
+        let end = match (bytes.get(i), bytes.get(i + 1)) {
+            (Some(b'-'), Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
+            (Some(b'/'), Some(b'*')) => Some(comments.end(bytes, i)),
+            _ => return &sql[i..],
+        };
+        i = end.unwrap_or(bytes.len());
     }
 }
 
@@ -2493,17 +2580,21 @@ pub fn text_operators(sql: &str) -> Option<String> {
     }
     let mut text = sql.to_string();
     let mut changed = false;
+    let most = crate::core::stack_limit::most_text(sql.len());
     // Each round rewrites the first one found; bounded for a statement that
     // keeps one we cannot read.
     for _ in 0..64 {
-        let Some((start, end, replacement)) = next_text_operator(&text) else { break };
+        crate::core::cancel::text_read(text.len());
+        let Some((start, end, replacement)) = next_text_operator(&text, most) else { break };
+        crate::core::stack_limit::must_fit_text(most, text.len() + replacement.len());
         text.replace_range(start..end, &replacement);
         changed = true;
     }
     changed.then_some(text)
 }
 
-fn next_text_operator(sql: &str) -> Option<(usize, usize, String)> {
+/// The first of them. `most`: how long the text may become.
+fn next_text_operator(sql: &str, most: usize) -> Option<(usize, usize, String)> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -2529,7 +2620,7 @@ fn next_text_operator(sql: &str) -> Option<(usize, usize, String)> {
             && bytes.len() >= i + 8
             && bytes[i..i + 8].eq_ignore_ascii_case(b"OVERLAPS")
             && bytes.get(i + 8).is_none_or(|b| !is_identifier_byte(*b))
-            && let Some(rewritten) = overlaps_at(sql, i)
+            && let Some(rewritten) = overlaps_at(sql, i, most)
         {
             return Some(rewritten);
         }
@@ -2552,6 +2643,7 @@ fn next_text_operator(sql: &str) -> Option<(usize, usize, String)> {
 /// derived table it means (`(a UNION b) INTERSECT c` read its group as a
 /// relation with no name).
 pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
+    crate::core::stack_limit::must();
     use crate::core::rql::join::find_keyword;
     use std::borrow::Cow;
     const OPERATORS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
@@ -2697,6 +2789,7 @@ pub fn nested_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
         };
         if let Cow::Owned(plain) = plain_branch_parentheses(&text[i + 1..close]) {
             if starts_with_keyword(plain.trim_start(), "SELECT") {
+                crate::core::cancel::text_read(text.len());
                 out = Some(format!("{}{}{}", &text[..=i], plain, &text[close..]));
             }
         }
@@ -2813,6 +2906,7 @@ pub(crate) fn whole_select_item(sql: &str, start: usize, end: usize) -> bool {
     if !after_ok || !(before.ends_with(',') || before.to_ascii_uppercase().ends_with("SELECT")) {
         return false;
     }
+    crate::core::cancel::text_read(start);
     let upper = before.to_ascii_uppercase();
     let Some(select) = upper.rfind("SELECT") else { return false };
     let between = &before[select + 6..];
@@ -2839,7 +2933,7 @@ pub(crate) fn whole_select_item(sql: &str, start: usize, end: usize) -> bool {
 }
 
 /// `(a, b) OVERLAPS (c, d)` around the keyword at `at`.
-fn overlaps_at(sql: &str, at: usize) -> Option<(usize, usize, String)> {
+fn overlaps_at(sql: &str, at: usize, most: usize) -> Option<(usize, usize, String)> {
     let before = sql[..at].trim_end();
     if !before.ends_with(')') {
         return None;
@@ -2854,6 +2948,8 @@ fn overlaps_at(sql: &str, at: usize) -> Option<(usize, usize, String)> {
         return None;
     }
     let close = matching_close(sql, open)?;
+    // Each operand is written up to 44 times below.
+    crate::core::stack_limit::must_fit_text(most, (close - start).saturating_mul(44).saturating_add(sql.len()));
     let pair = |inner: &str| -> Option<(String, String)> {
         let parts = split_top_level(inner, b',');
         let [a, b] = parts.as_slice() else { return None };
@@ -3063,6 +3159,7 @@ fn operand_start(sql: &str, end: usize) -> Option<usize> {
                 let mut quote: Option<u8> = None;
                 loop {
                     if k == 0 {
+                        crate::core::cancel::text_read(end);
                         return None;
                     }
                     k -= 1;
@@ -3109,6 +3206,7 @@ fn operand_start(sql: &str, end: usize) -> Option<usize> {
             _ => break,
         }
     }
+    crate::core::cancel::text_read(end - i);
     start
 }
 
@@ -3122,6 +3220,7 @@ fn operand_start(sql: &str, end: usize) -> Option<usize> {
 /// `numeric(10,2)` into pieces, and when the piece count happens to match
 /// what was expected the pieces are used as values.
 pub fn split_top_level(list: &str, delimiter: u8) -> Vec<&str> {
+    crate::core::cancel::text_read(list.len());
     let bytes = list.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -3163,6 +3262,7 @@ pub fn within_group(sql: &str) -> Cow<'_, str> {
     let mut from = 0usize;
     let mut changed = false;
     while let Some((start, end, replacement)) = next_within_group(&text, from) {
+        crate::core::cancel::text_read(text.len());
         from = start + replacement.len();
         text.replace_range(start..end, &replacement);
         changed = true;
@@ -3280,7 +3380,9 @@ pub fn like_quantified_arrays(sql: &str) -> Cow<'_, str> {
     let mut changed = false;
     // One rewrite at a time, re-scanning after it: each changes the text
     // after the operand it found.
-    while let Some((start, end, replacement)) = next_like_quantified(&text, from) {
+    let most = crate::core::stack_limit::most_text(sql.len());
+    while let Some((start, end, replacement)) = next_like_quantified(&text, from, most) {
+        crate::core::cancel::text_read(text.len());
         from = start + replacement.len();
         text.replace_range(start..end, &replacement);
         changed = true;
@@ -3289,8 +3391,8 @@ pub fn like_quantified_arrays(sql: &str) -> Cow<'_, str> {
 }
 
 /// The first `… LIKE ANY (…)` at or after `from` that can be spelled out:
-/// its span and its replacement.
-fn next_like_quantified(sql: &str, from: usize) -> Option<(usize, usize, String)> {
+/// its span and its replacement. `most`: how long the text may become.
+fn next_like_quantified(sql: &str, from: usize, most: usize) -> Option<(usize, usize, String)> {
     let bytes = sql.as_bytes();
     let word_at = |i: usize, w: &str| {
         sql.get(i..i + w.len()).is_some_and(|t| t.eq_ignore_ascii_case(w))
@@ -3361,6 +3463,9 @@ fn next_like_quantified(sql: &str, from: usize) -> Option<(usize, usize, String)
                 (if quantifier == "ALL" { "(1 = 1)" } else { "(1 = 0)" }).to_string()
             }
             Some(list) => {
+                // The operand is written once for each pattern.
+                let grown = list.len().saturating_mul(comparison.len() + 16).saturating_add(sql.len());
+                crate::core::stack_limit::must_fit_text(most, grown);
                 let parts: Vec<String> = list
                     .iter()
                     .map(|e| match e {
@@ -3683,6 +3788,7 @@ pub fn matching_close(text: &str, open: usize) -> Option<usize> {
             b')' | b']' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
+                    crate::core::cancel::text_read(i - open);
                     return Some(i);
                 }
             }
@@ -3690,6 +3796,7 @@ pub fn matching_close(text: &str, open: usize) -> Option<usize> {
         }
         i += 1;
     }
+    crate::core::cancel::text_read(bytes.len().saturating_sub(open));
     None
 }
 
@@ -3794,6 +3901,7 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
                     counter += 1;
                     let name = format!("__lat{counter}");
                     laterals.push(format!("LEFT JOIN LATERAL (SELECT {} AS __v) AS {name} ON TRUE ", &cond[i..=close]));
+                    crate::core::cancel::text_read(cond.len());
                     cond = format!("{}{name}.__v{}", &cond[..i], &cond[close + 1..]);
                     i += name.len() + 4;
                     continue;
@@ -3819,7 +3927,7 @@ pub(crate) fn scalar_subqueries_in_join_conditions(sql: &str) -> Option<String> 
 /// reference to an outer relation.
 fn reads_outer_labels(sub: &str) -> bool {
     let bytes = sub.as_bytes();
-    let mut defined: Vec<String> = Vec::new();
+    let mut defined: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut qualifiers: Vec<String> = Vec::new();
     let mut words: Vec<(String, bool)> = Vec::new(); // (word, followed by '.')
     let mut i = 0usize;
@@ -3854,14 +3962,14 @@ fn reads_outer_labels(sub: &str) -> bool {
             while j < words.len() && words[j].1 && j + 1 < words.len() {
                 j += 1;
             }
-            defined.push(words[j].0.clone());
+            defined.insert(words[j].0.clone());
             let mut a = j + 1;
             if words.get(a).is_some_and(|(w, _)| w == "as") {
                 a += 1;
             }
             if let Some((alias, _)) = words.get(a) {
                 if !NOT_ALIAS.contains(&alias.as_str()) {
-                    defined.push(alias.clone());
+                    defined.insert(alias.clone());
                 }
             }
         }
@@ -4048,6 +4156,7 @@ fn expand_array_composites(sql: &str) -> Option<String> {
     for name in &names {
         for field in ["x", "n"] {
             loop {
+                crate::core::cancel::text_read(text.len());
                 let lower = text.to_ascii_lowercase();
                 let Some(at) = find_field_read(&lower, name, field) else { break };
                 let (open, close) = at;
@@ -4356,23 +4465,24 @@ pub(crate) fn upsert_xmax(sql: &str) -> Option<String> {
         }
         found
     };
-    let (inserts, updates, deletes) = (words("INSERT"), words("UPDATE"), words("DELETE"));
+    // `DO UPDATE` (the conflict's action) and `FOR UPDATE` start no statement.
+    let starts = |kw: &str| -> Vec<usize> {
+        let mut found = words(kw);
+        found.retain(|&p| {
+            let before = sql[..p].trim_end().as_bytes();
+            let ends = |w: &[u8]| before.len() >= w.len() && before[before.len() - w.len()..].eq_ignore_ascii_case(w);
+            !(ends(b"DO") || ends(b"FOR"))
+        });
+        found
+    };
+    let (inserts, updates, deletes) = (starts("INSERT"), starts("UPDATE"), starts("DELETE"));
     let mut out = String::with_capacity(sql.len() + 32);
     let mut copied = 0usize;
     for ret in words("RETURNING") {
         let from = ret + "RETURNING".len();
         // The statement it ends: the nearest INSERT / UPDATE / DELETE before
-        // it. `DO UPDATE` (the conflict's action) and `FOR UPDATE` start none.
-        let last = |at: &[usize]| {
-            at.iter()
-                .copied()
-                .filter(|&p| p < ret)
-                .filter(|&p| {
-                    let before = sql[..p].trim_end().to_ascii_uppercase();
-                    !(before.ends_with("DO") || before.ends_with("FOR"))
-                })
-                .max()
-        };
+        // it.
+        let last = |at: &[usize]| at.partition_point(|&p| p < ret).checked_sub(1).map(|k| at[k]);
         let insert = last(&inserts);
         let other = last(&updates).max(last(&deletes));
         if insert.is_none() || other.is_some_and(|o| o > insert.unwrap()) {
@@ -4405,13 +4515,15 @@ pub(crate) fn upsert_xmax(sql: &str) -> Option<String> {
             }
             i += 1;
         }
-        let mut i = from;
+        crate::core::cancel::text_read(end - from);
+        // Not again over what the RETURNING before this one wrote.
+        let mut i = from.max(copied);
         while i < end {
             if bytes[i] == b'\'' {
                 i = skip_quoted(bytes, i).unwrap_or(end).max(i + 1);
                 continue;
             }
-            let quoted = sql[i..end].starts_with("\"xmax\"");
+            let quoted = bytes[i..end].starts_with(b"\"xmax\"");
             let word = sql.get(i..i + 4).is_some_and(|w| w.eq_ignore_ascii_case("xmax"))
                 && !bytes.get(i + 4).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'"');
             let starts = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'"');
@@ -4431,7 +4543,7 @@ pub(crate) fn upsert_xmax(sql: &str) -> Option<String> {
                             q -= 1;
                         }
                     }
-                    s = q;
+                    s = q.max(copied);
                 }
                 out.push_str(&sql[copied..s]);
                 out.push_str(INSERTED_XMAX);
@@ -4466,6 +4578,12 @@ mod upsert_xmax_tests {
         assert_eq!(x("UPDATE t SET n = 1 RETURNING xmax"), None);
         assert_eq!(x("SELECT xmax_total FROM t"), None);
         assert_eq!(x("INSERT INTO t VALUES ('xmax') RETURNING id"), None);
+        assert_eq!(
+            x("WITH a AS (INSERT INTO t VALUES (1) RETURNING xmax), b AS (UPDATE t SET n = 1 RETURNING xmax) INSERT INTO t VALUES (2) ON CONFLICT (id) do update SET n = 1 RETURNING xmax"),
+            Some(format!("WITH a AS (INSERT INTO t VALUES (1) RETURNING {Z}), b AS (UPDATE t SET n = 1 RETURNING xmax) INSERT INTO t VALUES (2) ON CONFLICT (id) do update SET n = 1 RETURNING {Z}"))
+        );
+        // No statement, but a client may send it.
+        assert_eq!(x("insert returning insert returning é, xmax"), Some(format!("insert returning insert returning é, {Z}")));
     }
 }
 
@@ -4580,14 +4698,20 @@ pub(crate) fn constant_order_terms(sql: &str) -> Option<String> {
     if !described.iter().any(|(_, c)| *c) {
         return None;
     }
+    let mut aliases: HashMap<&str, bool> = HashMap::new();
+    for (alias, constant) in &described {
+        if let Some(alias) = alias {
+            // The first of a name counts.
+            aliases.entry(alias.as_str()).or_insert(*constant);
+        }
+    }
     let terms = split_top_level_commas(&sql[terms_start..terms_end]);
     let mut kept = Vec::new();
     let mut dropped = false;
     for term in &terms {
         let key = term.split_whitespace().next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
-        let by_position = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|k| described.get(k));
-        let by_alias = described.iter().find(|(a, _)| a.as_deref() == Some(key.as_str()));
-        if by_position.or(by_alias).is_some_and(|(_, c)| *c) {
+        let by_position = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|k| described.get(k)).map(|(_, c)| *c);
+        if by_position.or_else(|| aliases.get(key.as_str()).copied()).unwrap_or(false) {
             dropped = true;
             continue;
         }
@@ -4999,6 +5123,7 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
         }
         let Some(close) = matching_paren_at(bytes, open) else { break };
         if let Some(array) = handed_on_array(&text[open + 1..close]) {
+            crate::core::cancel::text_read(text.len());
             text.replace_range(open + 1..close, &array);
             changed = true;
             i = open + 1 + array.len();
@@ -5045,6 +5170,7 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
         match closes {
             // The array's parentheses are the argument's whole.
             Some((inner_close, outer_close)) if text[inner_close + 1..outer_close].trim().is_empty() => {
+                crate::core::cancel::text_read(text.len());
                 text.replace_range(inner_close + 1..outer_close + 1, "");
                 text.replace_range(open + 1..inner + 1, "");
                 changed = true;
@@ -5079,6 +5205,7 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
             if casts.len() > 1 && through_text {
                 let last = casts[casts.len() - 1];
                 let kept = text[last.0..last.1].to_string();
+                crate::core::cancel::text_read(text.len());
                 text.replace_range(end..last.1, &kept);
                 changed = true;
                 i = end + kept.len();
@@ -5118,6 +5245,7 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
             i += word_len;
         }
         let Some((start, end, replacement)) = found else { break };
+        crate::core::cancel::text_read(text.len());
         from = start + replacement.len();
         text.replace_range(start..end, &replacement);
         changed = true;
@@ -5236,11 +5364,31 @@ fn quantified_at(text: &str, word: usize, after_word: usize, operators: &[&str])
         return None;
     }
     let operand_text = before[..operand_end].trim_end();
-    let start = operand_text
-        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
-        .map_or(0, |p| p + operand_text[p..].chars().next().map_or(1, char::len_utf8));
+    let name_start = |text: &str| {
+        text.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
+            .map_or(0, |p| p + text[p..].chars().next().map_or(1, char::len_utf8))
+    };
+    let mut start = name_start(operand_text);
+    // `a::int`: the column with its casts. Of `'sad'::mood` the type alone
+    // was taken for a column.
+    while let Some(head) = operand_text[..start].trim_end().strip_suffix("::") {
+        let head = head.trim_end();
+        start = name_start(head);
+        if start == head.len() {
+            return None;
+        }
+    }
     let operand = &operand_text[start..];
     if operand.is_empty() || operand.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    // The end of a longer operand (`a + b`, `s COLLATE "C"`) is not compared
+    // alone.
+    let leads = operand_text[..start].trim_end();
+    let word = &leads[name_start(leads)..];
+    if leads.ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '!', '@', '?', '<', '>', ':', ')', ']', '\''])
+        || ["COLLATE", "ZONE", "TIME", "DOUBLE", "CHARACTER", "BIT"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    {
         return None;
     }
     let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
@@ -5266,45 +5414,70 @@ pub(crate) fn timezone_calls(sql: &str) -> Option<String> {
     // After these a name is a relation's (or an index's), never a call.
     const RELATION_WORDS: &[&str] =
         &["INTO", "TABLE", "FROM", "JOIN", "UPDATE", "ON", "REFERENCES", "EXISTS", "ONLY", "COPY", "INDEX"];
-    let bytes = sql.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
-            i = end.max(i + 1);
-            continue;
-        }
-        let named = bytes.len() - i >= 8
-            && bytes[i..i + 8].eq_ignore_ascii_case(b"timezone")
-            && (i == 0 || !(word(bytes[i - 1]) || matches!(bytes[i - 1], b'.' | b'"')));
-        if !named {
-            i += 1;
-            continue;
-        }
-        let mut open = i + 8;
-        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
-            open += 1;
-        }
-        let before = sql[..i].trim_end();
-        let previous = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
-        let call = bytes.get(open) == Some(&b'(') && !RELATION_WORDS.iter().any(|w| previous.eq_ignore_ascii_case(w));
-        let Some(close) = call.then(|| matching_paren_at(bytes, open)).flatten() else {
-            i += 8;
-            continue;
-        };
-        let arguments = split_top_level(&sql[open + 1..close], b',');
-        if arguments.len() != 2 || arguments.iter().any(|a| a.trim().is_empty()) {
-            i += 8;
-            continue;
-        }
-        let zone = arguments[0].trim();
-        let value = arguments[1].trim();
-        let rewritten = format!("{}(({}) AT TIME ZONE {}){}", &sql[..i], value, zone, &sql[close + 1..]);
-        // What is left to read starts where this call did: its arguments
-        // may hold another, and so may the text after it.
-        return Some(timezone_calls(&rewritten).unwrap_or(rewritten));
+    enum Piece {
+        Written(&'static str),
+        /// Of `sql`, still to be read.
+        Text(usize, usize),
     }
-    None
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::new();
+    let mut changed = false;
+    // What is left, the next piece last. A call is put back as its parts,
+    // for its arguments may hold another, and so may the text after it.
+    let mut left = vec![Piece::Text(0, sql.len())];
+    'pieces: while let Some(piece) = left.pop() {
+        let (from, to) = match piece {
+            Piece::Written(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Piece::Text(from, to) => (from, to),
+        };
+        let bytes = &sql.as_bytes()[..to];
+        let mut i = from;
+        while i < to {
+            if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let named = bytes.len() - i >= 8
+                && bytes[i..i + 8].eq_ignore_ascii_case(b"timezone")
+                && (i == 0 || !(word(bytes[i - 1]) || matches!(bytes[i - 1], b'.' | b'"')));
+            if !named {
+                i += 1;
+                continue;
+            }
+            let mut open = i + 8;
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            let before = sql[..i].trim_end();
+            let previous = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+            let call = bytes.get(open) == Some(&b'(') && !RELATION_WORDS.iter().any(|w| previous.eq_ignore_ascii_case(w));
+            let Some(close) = call.then(|| matching_paren_at(bytes, open)).flatten() else {
+                i += 8;
+                continue;
+            };
+            let arguments = split_top_level(&sql[open + 1..close], b',');
+            if arguments.len() != 2 || arguments.iter().any(|a| a.trim().is_empty()) {
+                i += 8;
+                continue;
+            }
+            let part = |argument: &str| {
+                let argument = argument.trim();
+                let at = argument.as_ptr() as usize - sql.as_ptr() as usize;
+                Piece::Text(at, at + argument.len())
+            };
+            let (zone, value) = (part(arguments[0]), part(arguments[1]));
+            out.push_str(&sql[from..i]);
+            out.push_str("((");
+            left.extend([Piece::Text(close + 1, to), Piece::Written(")"), zone, Piece::Written(") AT TIME ZONE "), value]);
+            changed = true;
+            continue 'pieces;
+        }
+        out.push_str(&sql[from..to]);
+    }
+    changed.then_some(out)
 }
 
 /// `SELECT <constants> FROM t [WHERE w] HAVING h` (or that SELECT under an
@@ -6036,6 +6209,61 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 mod tests {
     /// Found wherever it is, whichever of its bytes leads the search, and
     /// never read past either end of the text.
+    /// A check reads the first words where the parser reads them: comments
+    /// nest, and one not closed so ends at its first `*/`.
+    #[test]
+    fn leading_comments_end_as_the_parser_ends_them() {
+        for (sql, rest) in [
+            ("/* /* */ DROP TABLE t", "DROP TABLE t"),
+            ("/* a /* b */ c */ DROP TABLE t", "DROP TABLE t"),
+            ("-- note\n  /* a */SELECT 1", "SELECT 1"),
+            ("/**/x", "x"),
+            ("/*/ */x", "x"),
+            ("/* open", ""),
+            ("-- open", ""),
+            ("-1", "-1"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(super::after_leading_comments(sql), rest, "{sql}");
+        }
+    }
+
+    /// The ends worked out after an unclosed comment are those a reading of
+    /// each comment by itself finds.
+    #[test]
+    fn a_comment_ends_the_same_whatever_stood_before_it() {
+        let mut seed = 7u32;
+        for round in 0..3000 {
+            let text: Vec<u8> = (0..round % 40)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    b"/*x"[(seed >> 16) as usize % 3]
+                })
+                .collect();
+            let mut comments = super::CommentEnds::default();
+            let mut i = 0;
+            while i < text.len() {
+                if text[i..].starts_with(b"/*") {
+                    let end = comments.end(&text, i);
+                    let alone = super::CommentEnds::default().end(&text, i);
+                    assert_eq!(end, alone, "{} at {i}", String::from_utf8_lossy(&text));
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Read once, not once for each.
+        let many = b"/*/**/".repeat(100_000);
+        let mut comments = super::CommentEnds::default();
+        let mut i = 0;
+        while i < many.len() {
+            i = comments.end(&many, i);
+        }
+        assert_eq!(i, many.len());
+    }
+
     #[test]
     fn contains_ignore_ascii_case_finds_the_needle_anywhere() {
         for (text, needle, found) in [
@@ -6052,6 +6280,8 @@ mod tests {
             ("partattrs", "partattrs", true),
             ("xxpartattr", "partattrs", false),
             ("é_indkeyé", "INDKEY", true),
+            ("x", "", false),
+            ("", "", false),
         ] {
             assert_eq!(contains_ignore_ascii_case(text, needle.as_bytes()), found, "{needle} in {text}");
         }
@@ -7142,6 +7372,14 @@ mod spaced_identifier_tests {
             Some("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"),
         );
         assert_eq!(quantified_array_operators("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"), None);
+        // The whole operand, or none of it.
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE NOT t.n::text::int < ANY('{7,8}'::int[])").as_deref(),
+            Some("SELECT 1 FROM t WHERE NOT (t.n::text::int < '7'::int OR t.n::text::int < '8'::int)"),
+        );
+        for left in ["'sad'::mood", "a + b", "s || t.s", "f(a)::int", "s COLLATE c", "a::timestamp with time zone", "a::double precision", "5::int"] {
+            assert_eq!(quantified_array_operators(&format!("SELECT {left} < ANY('{{8}}'::int[])")), None, "{left}");
+        }
         assert_eq!(
             quantified_array_operators("SELECT 1 FROM t WHERE id = ANY(ARRAY(SELECT id FROM u WHERE (a) = 1 LIMIT 3)) AND b").as_deref(),
             Some("SELECT 1 FROM t WHERE id = ANY(SELECT id FROM u WHERE (a) = 1 LIMIT 3) AND b"),
@@ -7168,5 +7406,23 @@ mod spaced_identifier_tests {
         );
         assert_eq!(timezone_calls("SELECT 'timezone(1, 2)', a.timezone FROM a"), None);
         assert_eq!(timezone_calls("INSERT INTO timezone (a, b) VALUES (1, 2)"), None);
+        assert_eq!(
+            timezone_calls("SELECT timezone('é', timezone( 'b' , x )), timezone(1), f(timezone(timezone(1, 2), 'timezone(3, 4)')) -- é").as_deref(),
+            Some("SELECT ((((x) AT TIME ZONE 'b')) AT TIME ZONE 'é'), timezone(1), f((('timezone(3, 4)') AT TIME ZONE ((2) AT TIME ZONE 1))) -- é"),
+        );
+        // As many as a client likes, on a small stack.
+        let of = |item: &str| format!("SELECT {}", vec![item; 5000].join(","));
+        assert_eq!(timezone_calls(&of("timezone(1,2)")), Some(of("((2) AT TIME ZONE 1)")));
+    }
+
+    #[test]
+    fn the_first_of_a_name_counts() {
+        assert_eq!(constant_order_terms("SELECT 1 AS x, a AS x, b FROM t ORDER BY x, b").as_deref(), Some("SELECT 1 AS x, a AS x, b FROM t ORDER BY b"));
+        assert_eq!(constant_order_terms("SELECT a AS x, 1 AS x, b FROM t ORDER BY x, b"), None);
+        assert_eq!(constant_order_terms("SELECT a, 1, b FROM t ORDER BY 2, b").as_deref(), Some("SELECT a, 1, b FROM t ORDER BY b"));
+        assert_eq!(
+            named_windows("SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY b), w AS (ORDER BY c)").unwrap().as_deref(),
+            Some("SELECT sum(a) OVER (ORDER BY b) FROM t ")
+        );
     }
 }

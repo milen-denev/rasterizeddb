@@ -137,6 +137,13 @@ pub(crate) fn nearest_in_scope() -> Option<std::sync::Arc<NearestKeep>> {
     NEAREST.try_with(|k| k.clone()).ok().flatten()
 }
 
+/// Whether this read's rows are a page's proposals. The query cache then has
+/// no part in it: kept as the clause's answer, the few rows proposed for a
+/// page were every later `count(*)`'s answer too.
+pub(crate) fn proposed_in_scope() -> bool {
+    NEAREST.try_with(|k| k.as_ref().is_some_and(|k| k.index_top)).unwrap_or(false)
+}
+
 /// The hint in scope if it is for this read: this clause. The scope is one
 /// table's read (the executor sets it around a single source), and the scan
 /// knows that table by its cache scope, not its name, so the name is not

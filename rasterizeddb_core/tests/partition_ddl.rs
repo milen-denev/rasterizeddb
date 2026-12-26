@@ -7,6 +7,8 @@
 //! reason the wire reports as 0A000, and writes nothing. DDL that would
 //! change a partitioned table's schema is refused before it writes.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

@@ -6,11 +6,13 @@ using System.Text;
 namespace RasterizedDb.Data.Internal;
 
 /// <summary>Where one placeholder sits in a statement's UTF-8 text, and which parameter fills it.</summary>
-internal readonly struct PlaceholderSpan(int start, int end, int parameter)
+internal readonly struct PlaceholderSpan(int start, int end, int parameter, Keeps keeps)
 {
     public readonly int Start = start;
     public readonly int End = end;
     public readonly int Parameter = parameter;
+    /// <summary>Whether a value here keeps its type.</summary>
+    public readonly Keeps Keeps = keeps;
 }
 
 internal enum TransactionVerb : byte
@@ -124,6 +126,9 @@ internal sealed class ParsedSql
     private static ParsedSql Parse(ReadOnlySpan<byte> bytes)
     {
         List<PlaceholderSpan>? spans = null;
+        // Where the placeholders start in the input, and what `Places` reads past.
+        List<int> starts = [];
+        List<(int From, int To, byte Fill)> skipped = [];
         List<string>? names = null;
         // Set when a named placeholder is rewritten to `$n`: the text then differs from the input.
         ByteWriter? rewritten = null;
@@ -147,19 +152,24 @@ internal sealed class ParsedSql
 
                 i += next;
                 var b = bytes[i];
+                var from = i;
                 switch (b)
                 {
                     case (byte)'\'':
                         i = SkipQuoted(bytes, i, (byte)'\'', EscapeStringAt(bytes, i));
+                        skipped.Add((from, i, b));
                         break;
                     case (byte)'"':
                         i = SkipQuoted(bytes, i, (byte)'"', false);
+                        skipped.Add((from, i, b));
                         break;
                     case (byte)'-' when i + 1 < bytes.Length && bytes[i + 1] == '-':
                         i = SkipLineComment(bytes, i);
+                        skipped.Add((from, i, (byte)' '));
                         break;
                     case (byte)'/' when i + 1 < bytes.Length && bytes[i + 1] == '*':
                         i = SkipBlockComment(bytes, i);
+                        skipped.Add((from, i, (byte)' '));
                         break;
                     case (byte)';':
                         if (!multiple && !OnlyTriviaAfter(bytes, i + 1))
@@ -196,7 +206,8 @@ internal sealed class ParsedSql
                                 throw new ArgumentException("$0 is not a placeholder: parameters are numbered from $1");
                             }
 
-                            (spans ??= []).Add(new PlaceholderSpan(i, i + 1 + digits, n - 1));
+                            (spans ??= []).Add(new PlaceholderSpan(i, i + 1 + digits, n - 1, Keeps.Bare));
+                            starts.Add(i);
                             positional = Math.Max(positional, n);
                             i += 1 + digits;
                         }
@@ -204,6 +215,10 @@ internal sealed class ParsedSql
                         {
                             var end = DollarQuoteEnd(bytes, i);
                             i = end < 0 ? i + 1 : end;
+                            if (end >= 0)
+                            {
+                                skipped.Add((from, i, (byte)'\''));
+                            }
                         }
 
                         break;
@@ -244,7 +259,9 @@ internal sealed class ParsedSql
                         var start = rewritten.Length;
                         rewritten.WriteByte((byte)'$');
                         rewritten.WriteInt64Text(index + 1);
-                        (spans ??= []).Add(new PlaceholderSpan(start, rewritten.Length, index));
+                        (spans ??= []).Add(new PlaceholderSpan(start, rewritten.Length, index, Keeps.Bare));
+                        starts.Add(i);
+                        skipped.Add((i, end, (byte)'0'));
                         copied = end;
                         i = end;
                         break;
@@ -252,6 +269,15 @@ internal sealed class ParsedSql
                     default:
                         i++;
                         break;
+                }
+            }
+
+            if (spans is not null)
+            {
+                var keeps = Places.Of(bytes, starts, skipped);
+                for (var k = 0; k < keeps.Length; k++)
+                {
+                    spans[k] = new PlaceholderSpan(spans[k].Start, spans[k].End, spans[k].Parameter, keeps[k]);
                 }
             }
 

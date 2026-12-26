@@ -120,11 +120,17 @@ persisted bit-sliced filter checkpoint, not a B-tree.
 
 `forgotten_below` is the transaction id below which outcomes are no longer
 looked up (every row stamped below it has been proven free of aborted ids by
-vacuum's forget sweeps), and `forgetting_held_by` names the hash-partitioned
-tables that cannot be opened and therefore hold it where it was when they were
-refused: until such a table opens or is dropped the transaction status log
-grows (2 bits per transaction), and the server also logs a warning naming it
-every ten minutes. `partition_compaction_held_by` names the hash-partitioned
+vacuum's forget sweeps), and `forgetting_held_by` names the tables that are not
+open (a storage location that is missing or not confirmed, a schema that cannot
+be read, a hash-partitioned table that was refused) and therefore hold it where
+it was when they were left: until a start opens such a table the
+transaction status log grows (2 bits per transaction), and the server also logs
+a warning naming it every ten minutes. `DROP TABLE` does not find a table that is
+not open. Make its files available again and restart. If a plain table in the
+database's own directory is lost for good, stop the server, move
+`<name>.db`, `<name>_pointers.db`, their `.tmp` files and `<name>_schema.db` out
+of the directory, and start it: a table with no rows on disk holds nothing.
+`partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first
@@ -348,6 +354,10 @@ when a statement finishes.
 started_at | duration_ms | rows | rows_scanned | materialised | materialised_ms | status | database | username | statement | error
 queryid | calls | total_ms | mean_ms | min_ms | max_ms | stddev_ms | rows | rows_scanned | materialised | materialised_ms | errors | last_seen | statement
 ```
+
+`SHOW QUERY STATS` ends with `database`, `last_sqlstate` and `last_error`: the
+code and the message of the shape's latest failure. A role that is not a
+superuser reads the message only of a failure of its own.
 
 ### `rows_scanned` says *why* — when the statement is scan-bound
 

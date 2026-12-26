@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
+    SessionState, fail_statement, read_frame_body, send_command_complete, refuse_message,
     send_message, sqlstate_for,
 };
 use crate::core::database::Database;
@@ -783,6 +783,27 @@ fn target_columns(
         .collect()
 }
 
+/// The refusal of a COPY into `table` by the rights of the session's role: it
+/// needs INSERT on the table, or on each column `named`, on every column when
+/// none is. One the role has no right to is refused whether it is there or
+/// not.
+async fn insert_refusal(database: &Arc<Database>, state: &SessionState, table: &str, named: &[String]) -> Option<Refusal> {
+    use crate::core::rql::views::quote_ident;
+    if state.principal.may_administer() {
+        return None;
+    }
+    // By the names they are kept by, where they are there.
+    let table = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    let kept: Vec<String> = target_columns(database, &table, &[]).unwrap_or_default().into_iter().map(|(name, _)| name).collect();
+    let columns: Vec<String> = match named {
+        [] => kept.iter().map(|c| quote_ident(c)).collect(),
+        named => named.iter().map(|n| quote_ident(kept.iter().find(|c| c.eq_ignore_ascii_case(n)).unwrap_or(n))).collect(),
+    };
+    let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
+    let insert = format!("INSERT INTO {}{list} VALUES (NULL)", quote_ident(&table));
+    Box::pin(super::privilege_statements::check(database, state, &insert)).await
+}
+
 /// Rows written per INSERT.
 const BATCH: usize = 500;
 
@@ -801,6 +822,11 @@ where
         return crdb_from(database, state, stream, &table).await;
     }
     let real = table.clone();
+    // INSERT is asked for before anything is told of the table: the rows'
+    // own statements ask again, and there may be none.
+    if let Some(refusal) = insert_refusal(database, state, &real, &copy.columns).await {
+        return Ok(Err(refusal));
+    }
     let columns = match target_columns(database, &real, &copy.columns) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
@@ -951,6 +977,10 @@ where
 {
     use crate::core::rql::lock_set::{self, Tok};
     if !stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) || !bulk::enabled() {
+        return Ok(None);
+    }
+    // Below the write floor the statement path refuses it.
+    if crate::core::write_floor::is_low() {
         return Ok(None);
     }
     let (toks, spans) = lock_set::tokens_spanned(stmt);
@@ -1130,7 +1160,10 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     state.names_resolved = true;
+    // (Asked for with the statement it is of, when that was asked ahead.)
+    state.asked_rights = state.rights.as_ref().filter(|rights| client_text && rights.is_asked()).map(|rights| rights.asked());
     let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.asked_rights = None;
     state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
@@ -1211,6 +1244,12 @@ where
                 true
             }
         };
+        // Asked as the rows come, as each INSERT asks: a load may be longer
+        // than what is left of the disk, or of the database's limit.
+        if failure.is_none() && crate::core::write_floor::is_low() {
+            let refusal = crate::core::write_floor::refusal();
+            failure = Some(("53100", refusal.trim_start_matches("53100: ").to_string()));
+        }
         #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
         if let Some(lane) = &mut lane
             && failure.is_none()
@@ -1846,7 +1885,7 @@ where
             if state.transaction.is_some() {
                 fail_statement(state, stream, code, &message).await
             } else {
-                send_error_response(stream, code, &message).await
+                refuse_message(&mut state.error_in_batch, stream, code, &message).await
             }
         }
     }

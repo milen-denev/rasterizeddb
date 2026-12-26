@@ -944,10 +944,15 @@ pub fn header(chunk: &[u8]) -> Result<Header, String> {
     if chunk[1] != VERSION {
         return Err(format!("column chunk version {} (this build reads {VERSION})", chunk[1]));
     }
+    // Every decoder sizes what it makes by this.
+    let rows = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
+    if rows > super::group::GROUP_ROWS {
+        return Err(format!("a column chunk of {rows} rows; one holds {} at most", super::group::GROUP_ROWS));
+    }
     Ok(Header {
         encoding: Encoding::from_u8(chunk[2])?,
         class: Class::from_tag([chunk[3], chunk[4], chunk[5]])?,
-        rows: u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize,
+        rows,
         nulls: u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize,
     })
 }

@@ -464,3 +464,25 @@ async fn an_untyped_value_beside_a_text_expression_is_text() {
         assert_eq!(texts(found), expected, "{condition} bound to {value}");
     }
 }
+
+/// An untyped parameter that a timestamp column takes is a string: eight
+/// digits are a day, a longer count the microseconds it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untyped_compact_date_is_a_timestamps_day() {
+    let server = TestServer::start().await.expect("server");
+    let mut c = Raw::connect(server.port()).await;
+    c.simple("CREATE TABLE cd (id INT NOT NULL, a TIMESTAMP, b TIMESTAMPTZ)").await;
+    let insert = "INSERT INTO cd VALUES ($1, $2, $3)";
+    c.run("", Some(insert), &[], &[Some("1"), Some("20240131"), Some("20240131")]).await.expect("a day");
+    let count = Some("1767225600000000");
+    c.run("", Some(insert), &[], &[Some("2"), count, count]).await.expect("a count");
+    c.run("", Some("INSERT INTO cd VALUES (3, NULL, NULL)"), &[], &[]).await.expect("nothing");
+    c.run("", Some("UPDATE cd SET a = $1 WHERE id = $2"), &[], &[Some("20240201"), Some("3")]).await.expect("update");
+    assert_eq!(
+        texts(c.simple("SELECT a FROM cd ORDER BY id").await),
+        [["2024-01-31 00:00:00"], ["2026-01-01 00:00:00"], ["2024-02-01 00:00:00"]]
+    );
+    let find = "SELECT id FROM cd WHERE b = $1";
+    assert_eq!(texts(c.run("", Some(find), &[], &[Some("20240131")]).await.expect("find")), [["1"]]);
+    assert_eq!(texts(c.run("", Some(find), &[], &[count]).await.expect("find")), [["2"]]);
+}

@@ -355,9 +355,11 @@ async fn mysql_driver_end_to_end() {
     assert_eq!(n, 1);
 
     // Databases: CREATE DATABASE, then a connection to it, then USE.
+    // A database is made from the default one (1142 in another).
     c.execute("CREATE DATABASE IF NOT EXISTS shop")
         .await
         .unwrap();
+    c.execute("CREATE DATABASE other").await.unwrap();
     let mut c3 = sqlx::MySqlConnection::connect(&mysql_url(&s, "shop", "required"))
         .await
         .unwrap();
@@ -368,6 +370,17 @@ async fn mysql_driver_end_to_end() {
         .await
         .unwrap();
     assert_eq!(db, "shop");
+    // A write that names a table of another database is refused: it wrote
+    // this one's table of that name. So is a name that is no database's.
+    c.execute("INSERT INTO shop.t VALUES (1)").await.unwrap();
+    assert!(c.execute("UPDATE nosuch.t SET a = 2").await.is_err());
+    assert_eq!(code(&c.execute("CREATE DATABASE third").await.unwrap_err()).0, Some(1142));
+    for sql in ["UPDATE other.t SET a = 3", "DELETE FROM other.t", "INSERT INTO other.t VALUES (4)", "DROP TABLE other.t"] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    let kept: Vec<i32> = sqlx::query_scalar("SELECT a FROM t").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [1]);
 
     c.close().await.unwrap();
     c2.close().await.unwrap();
@@ -1419,6 +1432,102 @@ async fn mysql_upsert_from_a_derived_select() {
     assert_eq!(rows, [("u1".to_string(), 5, "F1b".to_string())]);
 }
 
+/// `ON DUPLICATE KEY UPDATE` asks an account for INSERT and UPDATE, as in
+/// MySQL, and for SELECT only on the columns whose stored values it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_upsert_by_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute("CREATE TABLE up (id INT AUTO_INCREMENT PRIMARY KEY, n INT)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON up TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    for sql in [
+        "INSERT INTO up (id, n) VALUES (1, 5) ON DUPLICATE KEY UPDATE n = VALUES(n)",
+        "INSERT INTO up (id, n) VALUES (1, 6) ON DUPLICATE KEY UPDATE n = VALUES(n)",
+    ] {
+        let done = clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        // The id may be that of a row that was there: not told.
+        assert_eq!((done.rows_affected() > 0, done.last_insert_id()), (true, 0), "{sql}");
+    }
+    let bound = "INSERT INTO up (id, n) VALUES (?, ?) ON DUPLICATE KEY UPDATE n = VALUES(n)";
+    for (id, n) in [(1, 7), (2, 8)] {
+        sqlx::query(bound).bind(id).bind(n).execute(&mut clerk).await.unwrap();
+    }
+    for sql in ["INSERT INTO up (id, n) VALUES (1, 1) ON DUPLICATE KEY UPDATE n = up.n + 1", "SELECT n FROM up"] {
+        assert!(clerk.execute(sql).await.is_err(), "{sql}");
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, n FROM up ORDER BY id").fetch_all(&mut root).await.unwrap();
+    assert_eq!(rows, [(1, 7), (2, 8)]);
+    // An account that may read the column is told the id.
+    let told = root.execute("INSERT INTO up (id, n) VALUES (3, 9) ON DUPLICATE KEY UPDATE n = VALUES(n)").await.unwrap();
+    assert_eq!(told.last_insert_id(), 3);
+}
+
+/// An `ON UPDATE CURRENT_TIMESTAMP` column is set for an account that may
+/// write the table and not read it, as in MySQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_on_update_time_by_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute(
+        "CREATE TABLE stamped (id INT PRIMARY KEY, a INT, u DATETIME(6) DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP(6))",
+    )
+    .await
+    .unwrap();
+    root.execute("INSERT INTO stamped (id, a) VALUES (1, 1)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON stamped TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    let reset = "UPDATE stamped SET u = '2000-01-01 00:00:00'";
+    let stamped = "SELECT count(*) FROM stamped WHERE u > '2001-01-01 00:00:00'";
+    for (sql, changes) in [
+        ("UPDATE stamped SET a = 2", 1i64),
+        ("UPDATE stamped SET a = 2", 0),
+        ("INSERT INTO stamped (id, a) VALUES (1, 3) ON DUPLICATE KEY UPDATE a = 3", 1),
+        ("INSERT INTO stamped (id, a) VALUES (1, 4) ON DUPLICATE KEY UPDATE a = VALUES(a)", 1),
+    ] {
+        root.execute(reset).await.unwrap();
+        clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let (n,): (i64,) = sqlx::query_as(stamped).fetch_one(&mut root).await.unwrap();
+        assert_eq!(n, changes, "{sql}");
+    }
+    sqlx::query("UPDATE stamped SET a = ?").bind(9).execute(&mut clerk).await.unwrap();
+    for sql in ["UPDATE stamped SET a = a + 1", "UPDATE stamped SET a = 1 WHERE u IS NOT NULL", "SELECT a FROM stamped"] {
+        assert!(clerk.execute(sql).await.is_err(), "{sql}");
+    }
+}
+
+/// The counter moves past the ids a statement gave, though its account may not
+/// read them: the next id drawn is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_the_counter_passes_the_ids_of_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute("CREATE TABLE up (id INT AUTO_INCREMENT PRIMARY KEY, n INT)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON up TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    let mut last = 0;
+    for (sql, given) in [
+        ("INSERT INTO up (id, n) VALUES (1, 5) ON DUPLICATE KEY UPDATE n = VALUES(n)", 1),
+        ("INSERT INTO up (id, n) VALUES (10, 5)", 10),
+        ("REPLACE INTO up (id, n) VALUES (20, 5)", 20),
+    ] {
+        clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let drawn = root.execute("INSERT INTO up (n) VALUES (9)").await.unwrap_or_else(|e| panic!("after {sql}: {e}")).last_insert_id();
+        assert!(drawn > given && drawn > last, "after {sql}: {drawn}");
+        last = drawn;
+    }
+    assert!(clerk.execute("SELECT max(id) FROM up").await.is_err());
+}
+
 /// information_schema.columns in MySQL's words (Doctrine's MySQL schema
 /// reader, Nextcloud's install): COLUMN_TYPE, COLUMN_KEY, EXTRA, MySQL type
 /// names and unquoted defaults.
@@ -2168,6 +2277,12 @@ async fn mysql_sql_level_prepare_execute() {
     c.execute("DEALLOCATE PREPARE ins").await.unwrap();
     assert!(c.execute("EXECUTE ins USING @a, @b").await.is_err(), "deallocated");
     c.execute("DROP PREPARE sel").await.unwrap();
+    // The statements over prepared ones are not prepared (1295).
+    for text in ["EXECUTE own", "/* a */ execute own", "PREPARE p FROM ''SELECT 1''", "DEALLOCATE PREPARE own", "DROP PREPARE own"] {
+        let refused = c.execute(sqlx::AssertSqlSafe(format!("PREPARE own FROM '{text}'"))).await.unwrap_err();
+        assert!(refused.to_string().contains("1295"), "{text}: {refused}");
+        assert!(c.execute("EXECUTE own").await.is_err(), "{text}");
+    }
 }
 
 /// knex's columnInfo (Directus's setNullable): `select * from
@@ -2240,4 +2355,365 @@ async fn mysql_point_reads_take_the_express_lane() {
         let gone = sqlx::query("SELECT v, n FROM lane_my WHERE id = ?").bind(i + 100).fetch_optional(&mut my).await.unwrap();
         assert!(gone.is_none());
     }
+}
+
+/// Whether the session with this `pg_backend_pid()` is there, asked over
+/// PostgreSQL. By its pid: the list has every session of the process, and so
+/// those of the tests that run beside. `CONNECTION_ID()` is another number,
+/// counted for the MySQL sessions alone.
+async fn has_session(pg: &tokio_postgres::Client, pid: i32) -> bool {
+    let rows = pg.query("SELECT pid FROM pg_stat_activity", &[]).await.unwrap();
+    rows.iter().any(|r| r.get::<_, i32>(0) == pid)
+}
+
+async fn postgres(s: &Servers) -> tokio_postgres::Client {
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    pg
+}
+
+/// The procedures of the tests below: none ends by itself, and some send the
+/// engine nothing.
+const ENDLESS: [(&str, &str); 6] = [
+    ("e_while", "WHILE TRUE DO SET @i = 1; END WHILE;"),
+    ("e_repeat", "REPEAT SET @i = 1; UNTIL FALSE END REPEAT;"),
+    ("e_loop", "l: LOOP ITERATE l; END LOOP;"),
+    ("e_handler", "DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; l: LOOP ITERATE l; END LOOP;"),
+    ("e_select", "DECLARE n INT; l: LOOP SELECT 1 INTO n; END LOOP;"),
+    (
+        "e_sleeping",
+        "DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; l: LOOP SELECT pg_sleep(60); END LOOP;",
+    ),
+];
+
+async fn endless(c: &mut sqlx::MySqlConnection) {
+    for (name, body) in ENDLESS {
+        let sql = format!("CREATE PROCEDURE {name}() BEGIN {body} END");
+        c.execute(sqlx::AssertSqlSafe(sql)).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// A CALL is one statement: its time ends it wherever it is, no handler of
+/// its own goes on after that, and the session answers the next statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_call_ends_with_its_time() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    endless(&mut c).await;
+    c.execute("SET max_execution_time = 1000").await.unwrap();
+    for (name, _) in ENDLESS {
+        let call = sqlx::AssertSqlSafe(format!("CALL {name}()"));
+        let ended = tokio::time::timeout(wait, c.execute(call)).await.unwrap_or_else(|_| panic!("{name} did not end"));
+        let e = ended.err().unwrap_or_else(|| panic!("{name} ended without an error"));
+        assert_eq!(code(&e).0, Some(1317), "{name}: {e}");
+        let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(one, 1, "after {name}");
+    }
+}
+
+/// KILL QUERY ends a CALL between two statements of it, and a client that
+/// has gone leaves none running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_call_ends_with_a_kill_and_with_its_client() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let mut killer = mysql(&s).await;
+    endless(&mut killer).await;
+    let pg = postgres(&s).await;
+    for name in ["e_loop", "e_handler"] {
+        let mut c = mysql(&s).await;
+        let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
+        let running = tokio::spawn(async move {
+            let ended = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()"))).await;
+            (ended.err(), c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        killer.execute(sqlx::AssertSqlSafe(format!("KILL QUERY {id}"))).await.unwrap();
+        let (e, mut c) = tokio::time::timeout(wait, running).await.expect("the killed CALL ends").unwrap();
+        let e = e.expect("an error");
+        assert_eq!(code(&e).0, Some(1317), "{name}: {e}");
+        let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(one, 1);
+        c.close().await.unwrap();
+
+        let mut c = mysql(&s).await;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut c).await.unwrap();
+        let call = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()")));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(500), call).await.is_err(), "it runs");
+        assert!(has_session(&pg, pid).await, "its session is there");
+        drop(c);
+        let since = std::time::Instant::now();
+        while has_session(&pg, pid).await {
+            assert!(since.elapsed() < wait, "{name} runs on without its client");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// More loops that wait for nothing than the server has threads: the other
+/// sessions still get their turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_loops_leave_the_threads_to_the_others() {
+    let wait = std::time::Duration::from_secs(30);
+    let s = start(MyAuth::Password);
+    let mut other = mysql(&s).await;
+    endless(&mut other).await;
+    let mut loops = Vec::new();
+    for _ in 0..8 {
+        let mut c = mysql(&s).await;
+        c.execute("SET max_execution_time = 5000").await.unwrap();
+        loops.push(tokio::spawn(async move { c.execute("CALL e_loop()").await.err().map(|e| code(&e).0) }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    for _ in 0..5 {
+        let answer = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut other);
+        assert_eq!(tokio::time::timeout(wait, answer).await.expect("an answer beside the loops").unwrap(), 1);
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(4), "answered only when the loops had ended");
+    for l in loops {
+        assert_eq!(tokio::time::timeout(wait, l).await.expect("each ends").unwrap(), Some(Some(1317)));
+    }
+}
+
+/// An error in a handler's own body is not that handler's to handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_handler_does_not_handle_itself() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute(
+        "CREATE PROCEDURE again()
+         BEGIN
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'second';
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first';
+         END",
+    )
+    .await
+    .unwrap();
+    let e = c.execute("CALL again()").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1644), "{e}");
+    assert!(e.to_string().contains("second"), "{e}");
+
+    // A block further out handles it, and is the one that is left.
+    c.execute(
+        "CREATE PROCEDURE further_out()
+         BEGIN
+           SET @after = 0;
+           BEGIN
+             DECLARE EXIT HANDLER FOR SQLEXCEPTION SET @after = 1;
+             BEGIN
+               DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'second';
+               SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first';
+               SET @after = 2;
+             END;
+             SET @after = 3;
+           END;
+         END",
+    )
+    .await
+    .unwrap();
+    c.execute("CALL further_out()").await.unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT @after").fetch_one(&mut c).await.unwrap();
+    assert_eq!(after, 1);
+}
+
+/// UPDATE and DELETE over joined tables write the joined rows of the table
+/// named, however the join is written; what cannot be is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE jw_a (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    c.execute("CREATE TABLE jw_b (id BIGINT PRIMARY KEY, y BIGINT, x BIGINT)").await.unwrap();
+    c.execute("INSERT INTO jw_a VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)").await.unwrap();
+    c.execute("INSERT INTO jw_b VALUES (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)").await.unwrap();
+    for sql in [
+        "UPDATE jw_a JOIN jw_b ON jw_a.id = jw_b.id SET jw_b.x = 9",
+        "UPDATE jw_a LEFT JOIN jw_b ON jw_a.id = jw_b.id SET jw_b.x = 9",
+        "UPDATE jw_a STRAIGHT_JOIN jw_b ON jw_a.id = jw_b.id SET jw_a.x = 9",
+        "UPDATE jw_a, jw_b SET jw_a.x = 9 WHERE jw_a.id = jw_b.id",
+    ] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT x FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [1, 2, 3, 4, 5, 6]);
+    for (sql, left) in [
+        ("DELETE jw_a FROM jw_a LEFT JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.id IS NULL AND jw_a.id > 1", vec![1, 2, 3, 4, 5]),
+        ("DELETE jw_a FROM jw_a CROSS JOIN jw_b WHERE jw_a.id = jw_b.id AND jw_b.y = 5", vec![1, 2, 3, 4]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id) WHERE jw_b.y = 4", vec![1, 2, 3]),
+        ("DELETE FROM jw_a USING jw_a JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.y = 3", vec![1, 2]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id)", vec![1]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), 1, "{sql}");
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(ids, left, "{sql}");
+    }
+    // Prepared, with a parameter: by a key of two columns, and over a CROSS
+    // JOIN.
+    c.execute("CREATE TABLE jw_l (o BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY (o, n))").await.unwrap();
+    c.execute("INSERT INTO jw_l VALUES (2, 1), (2, 2), (3, 1), (4, 1), (9, 1)").await.unwrap();
+    for (sql, y, left) in [
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.y = ? AND l.n = 1", 2i64, vec![22i64, 31, 41, 91]),
+        ("DELETE l FROM jw_l l CROSS JOIN jw_b b WHERE l.o = b.id AND b.y = ?", 3, vec![22, 41, 91]),
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.id IS NULL AND l.n = ?", 1, vec![22, 41]),
+    ] {
+        assert_eq!(sqlx::query(sql).bind(y).execute(&mut c).await.unwrap().rows_affected(), 1, "{sql}");
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT o * 10 + n FROM jw_l ORDER BY o, n").fetch_all(&mut c).await.unwrap();
+        assert_eq!(rows, left, "{sql}");
+    }
+    // Of two rows alike, the one the target's label names.
+    c.execute("CREATE TABLE jw_c (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    c.execute("INSERT INTO jw_c VALUES (1, 7), (2, 7)").await.unwrap();
+    let e = c.execute("DELETE jw_c FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id < jw_c.id").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1235), "{e}");
+    c.execute("DELETE z FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id > jw_c.id").await.unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_c").fetch_all(&mut c).await.unwrap();
+    assert_eq!(ids, [1]);
+}
+
+/// `UPDATE t AS x … ORDER BY x.id LIMIT n` and its DELETE write the first
+/// rows of that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_limited_write_under_an_alias_takes_its_rows() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE lw (id INT PRIMARY KEY, a INT, v INT)").await.unwrap();
+    c.execute("INSERT INTO lw VALUES (1, 0, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0)").await.unwrap();
+    for (sql, count, values) in [
+        ("UPDATE lw AS x SET x.v = 9 WHERE x.a = 1 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 0, 9]),
+        ("UPDATE lw x SET v = 7 WHERE a = 1 AND v = 0 ORDER BY x.id DESC LIMIT 1", 1, vec![0, 0, 7, 9]),
+        ("UPDATE lw AS x SET x.v = 8 WHERE x.a = 1 ORDER BY x.id LIMIT 2", 2, vec![0, 8, 8, 9]),
+        ("DELETE FROM lw AS x ORDER BY x.id DESC LIMIT 1", 1, vec![0, 8, 8]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), count, "{sql}");
+        let v: Vec<i32> = sqlx::query_scalar("SELECT v FROM lw ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(v, values, "{sql}");
+    }
+}
+
+/// An UPDATE over a LEFT JOIN with a subquery that reads the joined table:
+/// the subquery keeps its columns for the rows without a match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_left_join_update_keeps_its_subqueries() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "required")).await.unwrap();
+    c.execute("CREATE TABLE lj_a (id INT PRIMARY KEY, x INT)").await.unwrap();
+    c.execute("CREATE TABLE lj_b (id INT PRIMARY KEY, aid INT, flag INT)").await.unwrap();
+    c.execute("INSERT INTO lj_b VALUES (10, 1, 1), (11, 9, 1)").await.unwrap();
+    for (sql, values) in [
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [1, 1, 1]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE NOT EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [0, 0, 0]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = (SELECT MAX(b.id) FROM lj_b b)", [11, 11, 11]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE b.id IS NULL", [0, 1, 1]),
+    ] {
+        c.execute("DELETE FROM lj_a").await.unwrap();
+        c.execute("INSERT INTO lj_a VALUES (1, 0), (2, 0), (3, 0)").await.unwrap();
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let x: Vec<i32> = sqlx::query_scalar("SELECT x FROM lj_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(x, values, "{sql}");
+    }
+}
+
+/// A SET list is assigned from left to right: a column assigned before is
+/// read as it was assigned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_set_list_reads_what_it_assigned() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE lw (id INT PRIMARY KEY, a INT, v INT)").await.unwrap();
+    c.execute("INSERT INTO lw VALUES (1, 0, 0), (2, 1, 0), (3, 1, 0)").await.unwrap();
+    for (sql, values) in [
+        ("UPDATE lw SET a = a + 1, v = a WHERE id = 2", [0, 2, 0]),
+        ("UPDATE lw SET a = 2.6, v = a * 10 WHERE id = 3", [0, 2, 30]),
+        ("UPDATE lw SET v = a, a = 7 WHERE id = 3", [0, 2, 3]),
+        ("UPDATE lw SET v = 5 WHERE id = 1 /*!99999 OR 1 = 1 */", [5, 2, 3]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), 1, "{sql}");
+        let v: Vec<i32> = sqlx::query_scalar("SELECT v FROM lw ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(v, values, "{sql}");
+    }
+    let done = sqlx::query("UPDATE lw SET a = ?, v = a + 1 WHERE id = ?").bind(40).bind(1).execute(&mut c).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(v, 41);
+    // A boolean column is one where a condition reads it, whatever it was given.
+    c.execute("CREATE TABLE lwb (id INT PRIMARY KEY, a BOOLEAN, b BOOLEAN, n INT, label VARCHAR(9))").await.unwrap();
+    c.execute("INSERT INTO lwb VALUES (1, 0, 0, 3, '')").await.unwrap();
+    for (list, on) in [
+        ("a = 1, label = IF(a, 'on', 'off')", true),
+        ("a = NOT (n > 5), label = IF(a, 'on', 'off')", true),
+        ("a = !(n < 5), label = IF(a, 'on', 'off')", false),
+        ("a = (n > 1) AND (n < 3), label = IF(a, 'on', 'off')", false),
+        ("a = 0, b = NOT a, label = IF(b, 'on', 'off')", true),
+        ("a = 1, label = IF(a AND n BETWEEN 1 AND 5, 'on', 'off')", true),
+        ("a = 1, label = IF(n BETWEEN 4 AND 5 AND a, 'on', 'off')", false),
+        ("a = 1, b = a AND n BETWEEN 1 AND 5, label = IF(b, 'on', 'off')", true),
+    ] {
+        c.execute(sqlx::AssertSqlSafe(format!("UPDATE lwb SET {list} WHERE id = 1"))).await.unwrap();
+        let label: String = sqlx::query_scalar("SELECT label FROM lwb WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(label, if on { "on" } else { "off" }, "{list}");
+    }
+    // The row a key met is assigned so too.
+    for (list, row) in [
+        ("a = a + 1, v = a", (41, 41)),
+        ("a = VALUES(a), v = a + 1", (5, 6)),
+        ("a = 9, v = VALUES(a)", (9, 5)),
+    ] {
+        let sql = format!("INSERT INTO lw (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE {list}");
+        c.execute(sqlx::AssertSqlSafe(sql.clone())).await.unwrap();
+        let got: (i32, i32) = sqlx::query_as("SELECT a, v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(got, row, "{sql}");
+    }
+}
+
+/// A procedure is its maker's to drop: another login's DROP and CREATE put a
+/// body of its own under the name, which ran with the rights of who called it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_procedures_have_an_owner() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    for user in ["maker", "other"] {
+        root.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw1234'"))).await.unwrap();
+    }
+    let login = |user: &str| format!("mysql://{user}:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut maker = sqlx::MySqlConnection::connect(&login("maker")).await.unwrap();
+    let mut other = sqlx::MySqlConnection::connect(&login("other")).await.unwrap();
+    postgres(&s).await.batch_execute("GRANT CREATE ON SCHEMA public TO maker, other").await.unwrap();
+    root.execute("CREATE PROCEDURE monthly() SELECT 1 AS n").await.unwrap();
+    maker.execute("CREATE PROCEDURE mine() SELECT 2 AS n").await.unwrap();
+    for sql in ["DROP PROCEDURE monthly", "DROP PROCEDURE IF EXISTS monthly", "DROP PROCEDURE mine"] {
+        let e = other.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1142), "{sql}: {e}");
+    }
+    assert!(maker.execute("DROP PROCEDURE monthly").await.is_err());
+    other.execute("CALL mine()").await.unwrap();
+    // Its own, and again under the name.
+    maker.execute("DROP PROCEDURE mine").await.unwrap();
+    other.execute("CREATE PROCEDURE mine() SELECT 3 AS n").await.unwrap();
+    assert!(maker.execute("DROP PROCEDURE mine").await.is_err());
+    other.execute("DROP PROCEDURE IF EXISTS nothere").await.unwrap();
+    root.execute("DROP PROCEDURE mine").await.unwrap();
+    // So are the names and the ON UPDATE columns of a table, whoever's table
+    // was the first to have some.
+    root.execute("CREATE TABLE Kept (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("CREATE TABLE Own2 (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("RENAME TABLE Own2 TO Own3").await.unwrap();
+    maker.execute("DROP TABLE Own3").await.unwrap();
+    // Another's IF NOT EXISTS makes nothing and records nothing: its column
+    // would be written by every UPDATE of the owner's.
+    maker.execute("CREATE TABLE `own 4` (id INT, v INT)").await.unwrap();
+    maker.execute("INSERT INTO `own 4` VALUES (1, 1)").await.unwrap();
+    other.execute("CREATE TABLE IF NOT EXISTS `own 4` (id INT, up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("UPDATE `own 4` SET v = 2").await.unwrap();
+    // CREATE on the schema is asked for, as of a function.
+    postgres(&s).await.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC, other").await.unwrap();
+    assert!(other.execute("CREATE PROCEDURE late() SELECT 4 AS n").await.is_err());
 }

@@ -1,6 +1,8 @@
 //! The `--settle-status-at-open` switch reaches the status log a database
 //! opens with. Its own test binary: the switch is process-wide.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::configuration::Configuration;
 use rasterizeddb_core::core::database::catalog::DatabaseCatalog;
 

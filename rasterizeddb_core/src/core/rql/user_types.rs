@@ -45,7 +45,7 @@ use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, sk
 /// The system table types are kept in.
 pub const TYPE_TABLE: &str = "__rdb_types";
 
-const TYPE_TABLE_DDL: &str = "CREATE TABLE __rdb_types (name TEXT PRIMARY KEY, labels TEXT NOT NULL)";
+const TYPE_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_types (name TEXT PRIMARY KEY, labels TEXT NOT NULL)";
 
 /// The prefix of the constraint that keeps an enum column to its labels.
 pub const CONSTRAINT_PREFIX: &str = "__enum_";
@@ -202,6 +202,9 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
     let mut at = 2;
     if kw(w.first(), "CREATE") {
         let name = type_name(w, &mut at).ok_or_else(|| syntax("TYPE"))?;
+        if name.is_empty() {
+            return Err(syntax("\"\""));
+        }
         if !kw(w.get(at), "AS") {
             return Err(refusal("0A000", "CREATE TYPE is supported for enums only (CREATE TYPE name AS ENUM (…))"));
         }
@@ -289,7 +292,11 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
         return Ok(TypeStatement::AddValue { name, label, if_not_exists, place });
     }
     if kw(w.get(at), "RENAME") && kw(w.get(at + 1), "TO") && w.len() == at + 3 {
-        return Ok(TypeStatement::Rename { name, to: fold(&w[at + 2]) });
+        let to = fold(&w[at + 2]);
+        if to.is_empty() {
+            return Err(syntax("\"\""));
+        }
+        return Ok(TypeStatement::Rename { name, to });
     }
     if kw(w.get(at), "RENAME") && kw(w.get(at + 1), "VALUE") && kw(w.get(at + 3), "TO") && w.len() == at + 5 {
         let from = literal(&w[at + 2]).ok_or_else(|| syntax(&w[at + 2]))?;
@@ -330,7 +337,7 @@ pub(crate) fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
                 .await
                 .map_err(|e| format!("the type catalogue statement did not finish: {e}"))?,
@@ -591,6 +598,24 @@ pub fn rewrite_with(sql: &str, defs: &[EnumType], columns: &[(String, String, St
     Ok(Some(out))
 }
 
+/// Whether `name` is a type of the engine's own, which it means wherever it
+/// is written without a schema, as PostgreSQL finds `pg_catalog` first: a
+/// domain or an enum of that name is `public.name`. Not those PostgreSQL has
+/// and the engine does not cast to (`money`, `name`, `regrole`,
+/// `regnamespace`), or takes for a column alone (`citext`): a database may
+/// have made one to have it.
+pub(crate) fn is_engines_type(name: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "bigint", "bigserial", "bit", "bool", "boolean", "box", "bpchar", "bytea", "char", "character", "cidr", "circle", "date",
+        "daterange", "decimal", "double", "float", "float4", "float8", "halfvec", "inet", "int", "int2", "int4", "int4range", "int8",
+        "int8range", "integer", "interval", "json", "jsonb", "line", "lseg", "macaddr", "macaddr8", "numeric",
+        "numrange", "oid", "path", "point", "polygon", "real", "regclass", "regconfig", "regproc", "regprocedure",
+        "regtype", "serial", "serial2", "serial4", "serial8", "smallint", "smallserial", "sparsevec", "text", "time",
+        "timestamp", "timestamptz", "timetz", "tsquery", "tsrange", "tstzrange", "tsvector", "uuid", "varbit", "varchar", "vector",
+    ];
+    TYPES.binary_search(&name).is_ok()
+}
+
 /// A type name written at `sql[at..]` (`mood`, `"Mood"`, `public.mood`,
 /// optionally `[]`): the type, whether an array, and where the name ends.
 fn type_at<'d>(sql: &str, at: usize, defs: &'d [EnumType]) -> Option<(&'d EnumType, bool, usize)> {
@@ -605,10 +630,14 @@ fn type_at<'d>(sql: &str, at: usize, defs: &'d [EnumType]) -> Option<(&'d EnumTy
         }
     };
     let (mut name, mut end) = read(at)?;
-    if bytes.get(end) == Some(&b'.') && (name == "public" || name == "pg_catalog") {
+    let in_public = bytes.get(end) == Some(&b'.') && name == "public";
+    if in_public || bytes.get(end) == Some(&b'.') && name == "pg_catalog" {
         let (n, e) = read(end + 1)?;
         name = n;
         end = e;
+    }
+    if !in_public && is_engines_type(&name) {
+        return None;
     }
     if bytes.get(end).is_some_and(|b| is_identifier_byte(*b) || *b == b'.') {
         return None;
@@ -1509,5 +1538,19 @@ mod tests {
             Some("invalid input value for enum \"Status\"")
         );
         assert_eq!(violation("violates check constraint \"t_check\""), None);
+    }
+
+    #[test]
+    fn an_enum_named_like_an_engines_type_is_the_one_in_public() {
+        let int4 = [EnumType { name: "int4".into(), labels: vec!["a".into()] }];
+        for sql in ["SELECT '7'::int4", "SELECT '7'::pg_catalog.int4", "CREATE TABLE t (a int4)"] {
+            assert_eq!(rewrite_with(sql, &int4, &[]).unwrap(), None, "{sql}");
+        }
+        assert_eq!(rewrite_with("SELECT '7'::public.int4", &int4, &[]).unwrap_err().0, "22P02");
+        let source = include_str!("user_types.rs");
+        let list = source.split("const TYPES: &[&str] = &[").nth(1).and_then(|t| t.split("];").next()).unwrap();
+        let names: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        assert!(names.is_sorted(), "searched by halves");
+        assert!(names.iter().all(|n| is_engines_type(n)));
     }
 }

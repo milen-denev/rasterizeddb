@@ -40,7 +40,7 @@ const RESIDENT_BASE: u64 = 256 << 10;
 const RESIDENT_SHARE: u64 = 8;
 use crate::core::row::schema::SchemaCalculator;
 use crate::core::vacuum::{
-    CompactReport, FreeSpace, ReadTicket, ReaderRegistry, VacuumConfig, VacuumReport,
+    CompactReport, FreeSpace, LiveRecord, ReadTicket, ReaderRegistry, VacuumConfig, VacuumReport,
     VacuumService, VacuumStats, VersionHorizon, collect_live, plan_row_moves,
 };
 use arc_swap::ArcSwapOption;
@@ -803,6 +803,10 @@ impl<S: StorageIO> Drop for Table<S> {
         // A stored permit if the task is not waiting yet: never lost.
         self.services_released.notify_one();
         if let Ok(d) = self.data() {
+            #[cfg(feature = "columnar")]
+            if self.schema.special.is_column_only() {
+                crate::core::columnar::store::unregister_only(&*d.io_pointers);
+            }
             crate::core::index_store::load::closed(&self.gate, &d.seal.closed);
         }
     }
@@ -2258,7 +2262,7 @@ impl<S: StorageIO> Table<S> {
         // forget sweep before one can run.
         #[cfg(feature = "columnar")]
         if schema.special.is_column_only() {
-            crate::core::columnar::store::register_only(&io_pointers.get_name(), columnar_changes.clone(), io_schema.clone());
+            crate::core::columnar::store::register_only(&*io_pointers, columnar_changes.clone(), io_schema.clone());
         }
         Self {
             schema,
@@ -2445,7 +2449,7 @@ impl<S: StorageIO> Table<S> {
         if self.schema.special.is_column_only()
             && let Ok(d) = self.data()
         {
-            crate::core::columnar::store::unregister_only(&d.io_pointers.get_name());
+            crate::core::columnar::store::unregister_only(&*d.io_pointers);
         }
     }
 
@@ -2891,6 +2895,12 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Whether this is a relation a statement made for itself
+    /// ([`crate::core::rql::cte::is_statement_relation`]).
+    pub(crate) fn is_statement_relation(&self) -> bool {
+        crate::core::rql::cte::is_statement_relation(&self.schema.name)
+    }
+
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
     /// the snapshot every read of that statement shares
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
@@ -2901,6 +2911,16 @@ impl<S: StorageIO> Table<S> {
             return Visibility::All;
         };
         let noting = if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+            // A relation the reading transaction made for its statement is
+            // read as that transaction sees it. The statement's snapshot may
+            // be another's: the wire materialises `UPDATE … FROM (SELECT …)
+            // x` and takes it there, and the update then runs under an id of
+            // its own. What it materialised in turn (an EXISTS counted for
+            // each joined row) came back empty, and the update changed
+            // nothing, saying so.
+            if tx != FROZEN_TX && self.max_writer.load(AtomicOrdering::SeqCst) == tx && self.is_statement_relation() {
+                return self.visibility_for(tx);
+            }
             crate::core::rql::statement_snapshot::Noting::Derived
         } else {
             crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer)
@@ -3097,6 +3117,17 @@ impl<S: StorageIO> Table<S> {
             return Err(e.into());
         }
 
+        // What moves where, and that every row to move can be read, before the
+        // first effect. A row that is not whole in the file, two that overlap
+        // or one that cannot be read, and the table stays as it is.
+        let (live, dead_rows, moves, compacted_rows_len) = match plan_compaction(d, &horizon).await {
+            Ok(plan) => plan,
+            Err(e) => {
+                error!("Compaction of {} given up, nothing was moved: {}", self.schema.name, e);
+                return Err(e.into());
+            }
+        };
+
         // The slot epoch, durably, before the first effect (§6 step 2): its
         // own WAL transaction in the directory's `rdb.ixe`, synced with the
         // directory log, so any replay that contains a move contains the
@@ -3143,16 +3174,12 @@ impl<S: StorageIO> Table<S> {
         let n_slots_before = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         let renumbering = self.begin_renumbering(d, n_slots_before, &ticket).await;
 
-        let rows_len = d.io_rows.get_len().await;
-        let (live, dead_rows) = collect_live(&*d.io_pointers, rows_len, &horizon).await?;
-
         let mut report = CompactReport {
             live_rows: live.len() as u64,
             dead_rows,
             ..Default::default()
         };
 
-        let (moves, compacted_rows_len) = plan_row_moves(&live);
         let mut pointers = live;
 
         // Every way out of the two move phases ends the open storage
@@ -3179,20 +3206,14 @@ impl<S: StorageIO> Table<S> {
             let record = &mut pointers[index];
             let length = record.pointer.length as usize;
 
-            buffer.clear();
-            buffer.resize(length, 0);
-            let mut read_at = record.pointer.position;
-            if let Err(e) = d
-                .io_rows
-                .read_data_into_buffer(&mut read_at, &mut buffer)
-                .await
-            {
-                error!(
-                    "Compaction could not read row at {}: {}; leaving it in place",
-                    record.pointer.position, e
-                );
-                continue;
+            // Given up, not skipped: the rows after it are packed over where
+            // it is, and the file is cut below it. The batches already
+            // committed leave the table valid.
+            let read = read_row_to_move(&*d.io_rows, record, &mut buffer).await;
+            if let Err(e) = &read {
+                error!("Compaction of {} given up part-way: {}", self.schema.name, e);
             }
+            or_abort!(read, txn);
 
             // The row's checksum entry moves with it. Checked first: a row
             // whose bytes no longer match keeps its old CRC, so the move does
@@ -3295,6 +3316,10 @@ impl<S: StorageIO> Table<S> {
 
             let mut tombstone = record.pointer.clone();
             tombstone.deleted = true;
+            // Its stamps are the moved row's, not this slot's. A server that
+            // reads them before the flag counts the slot as a live row when
+            // the `xmax` rolled back (`VersionHorizon::is_reclaimable`).
+            tombstone.xmax = NO_TX;
             #[cfg(feature = "enable_long_row")]
             {
                 tombstone.is_active = false;
@@ -6380,7 +6405,7 @@ impl<S: StorageIO> Table<S> {
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
         let generation = self.cache_generation();
-        let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
+        let cache_generation = (cache && self.caches_queries() && !crate::core::vector::proposed_in_scope()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
         // Read from an index in the statement's order when one holds it
         // (`ordered_window_rows`). Boxed: taken by few statements, and held
@@ -6836,7 +6861,7 @@ impl<S: StorageIO> Table<S> {
         // retired by a mutation that lands while it runs.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
         let generation = self.cache_generation();
-        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
+        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries() && !crate::core::vector::proposed_in_scope());
 
         // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
         // An ordered read is row mode's either way (`process_into_bytes`),
@@ -9398,6 +9423,45 @@ impl Drop for RenumberingGuard<'_> {
     }
 }
 
+/// What [`Table::compact`] does, decided before it does any of it: the live
+/// records in slot order, how many are dead, the row moves and the length the
+/// rows pack to. Every row to move is read once here, so that one that cannot
+/// be read is found while the table is still as it was.
+async fn plan_compaction<S: StorageIO>(
+    d: &TableData<S>,
+    horizon: &VersionHorizon,
+) -> std::io::Result<(Vec<LiveRecord>, u64, Vec<(usize, u64)>, u64)> {
+    let rows_len = d.io_rows.get_len().await;
+    let (live, dead) = collect_live(&*d.io_pointers, rows_len, horizon).await?;
+    let (moves, compacted_rows_len) = plan_row_moves(&live)?;
+    let mut buffer: Vec<u8> = Vec::new();
+    for &(index, _) in &moves {
+        read_row_to_move(&*d.io_rows, &live[index], &mut buffer).await?;
+    }
+    Ok((live, dead, moves, compacted_rows_len))
+}
+
+/// Reads the whole row `record` names into `buffer`.
+async fn read_row_to_move<S: StorageIO>(io_rows: &S, record: &LiveRecord, buffer: &mut Vec<u8>) -> std::io::Result<()> {
+    buffer.clear();
+    buffer.resize(record.pointer.length as usize, 0);
+    let mut read_at = record.pointer.position;
+    #[cfg(test)]
+    let failed = compact_test_hooks::unreadable(record.slot);
+    #[cfg(not(test))]
+    let failed: std::io::Result<()> = Ok(());
+    let read = match failed {
+        Ok(()) => io_rows.read_data_into_buffer(&mut read_at, buffer).await,
+        Err(e) => Err(e),
+    };
+    read.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("the row in slot {} at {} could not be read: {e}", record.slot, record.pointer.position),
+        )
+    })
+}
+
 /// Failpoints inside [`Table::compact`], for the tests that need it to fail
 /// at a chosen point. Thread-local: the caller runs `compact` on its own task.
 #[cfg(test)]
@@ -9411,11 +9475,29 @@ pub(crate) mod compact_test_hooks {
         /// committing those moves.
         pub static FAIL_PHASE1_AFTER_ROW_MOVES: std::cell::Cell<Option<u64>> =
             const { std::cell::Cell::new(None) };
+        /// Makes the row at this slot unreadable to `compact` after this many
+        /// reads of it that succeed: 0 fails the check before anything moves,
+        /// 1 the move itself.
+        pub static UNREADABLE_ROW: std::cell::Cell<Option<(u64, u32)>> = const { std::cell::Cell::new(None) };
         /// Set by `compact` to 1 when it starts waiting for the compaction
         /// gate and to 2 once it holds it, so a test can tell a compaction
         /// that is blocked on the gate from one that is running.
         pub static GATE_PROBE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicU8>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn unreadable(slot: u64) -> std::io::Result<()> {
+        UNREADABLE_ROW.with(|h| match h.get() {
+            Some((s, 0)) if s == slot => {
+                h.set(None);
+                Err(std::io::Error::other("injected read failure"))
+            }
+            Some((s, n)) if s == slot => {
+                h.set(Some((s, n - 1)));
+                Ok(())
+            }
+            _ => Ok(()),
+        })
     }
 
     pub(super) fn gate_point(state: u8) {

@@ -50,6 +50,73 @@ pub(crate) use crate::sqlcompat::{
     LexError, Tok, Token, matching_paren, split_commas, split_statements,
 };
 
+/// The end of the comment or the quoted run that opens at `i`, as [`lex`]
+/// reads them, without what it holds; `None` when none does. One that is not
+/// closed ends with the text.
+pub(crate) fn skip(sql: &[u8], i: usize, mode: Mode) -> Option<usize> {
+    let rest = &sql[i..];
+    let line = || Some(memchr::memchr(b'\n', rest).map_or(sql.len(), |p| i + p));
+    match rest {
+        [b'#', ..] | [b'-', b'-'] => line(),
+        [b'-', b'-', c, ..] if c.is_ascii_whitespace() || *c < 0x20 => line(),
+        [b'/', b'*', b'!', ..] => (comment_version(sql, i).0 > super::SERVER_VERSION_ID).then(|| later_comment_end(sql, i).unwrap_or(sql.len())),
+        [b'/', b'*', inside @ ..] => Some(memchr::memmem::find(inside, b"*/").map_or(sql.len(), |p| i + 2 + p + 2)),
+        [quote @ (b'\'' | b'"' | b'`'), ..] => {
+            let escapes = match quote {
+                b'`' => false,
+                b'"' => !mode.ansi_quotes && !mode.no_backslash_escapes,
+                _ => !mode.no_backslash_escapes,
+            };
+            let mut j = i + 1;
+            while j < sql.len() {
+                if escapes && sql[j] == b'\\' {
+                    j += 2;
+                } else if sql[j] != *quote {
+                    j += 1;
+                } else if sql.get(j + 1) == Some(quote) {
+                    j += 2;
+                } else {
+                    return Some(j + 1);
+                }
+            }
+            Some(sql.len())
+        }
+        _ => None,
+    }
+}
+
+/// The version a `/*!` comment at `i` is for (0 when it names none: five or
+/// six digits do) and where its text starts.
+fn comment_version(sql: &[u8], i: usize) -> (u32, usize) {
+    let text = &sql[i + 3..];
+    let digits = text.iter().take(6).take_while(|b| b.is_ascii_digit()).count();
+    if digits < 5 {
+        return (0, i + 3);
+    }
+    let version = text[..digits].iter().fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+    (version, i + 3 + digits)
+}
+
+/// The end of a `/*!` comment at `i` that is for a later server: a plain
+/// comment, which may hold comments.
+fn later_comment_end(sql: &[u8], i: usize) -> Option<usize> {
+    let mut nested = false;
+    let mut k = i + 3;
+    while k + 1 < sql.len() {
+        match (&sql[k..k + 2], nested) {
+            (b"*/", false) => return Some(k + 2),
+            (b"*/", true) => nested = false,
+            (b"/*", _) => nested = true,
+            _ => {
+                k += 1;
+                continue;
+            }
+        }
+        k += 2;
+    }
+    None
+}
+
 /// Splits `sql` into tokens. Placeholders are numbered across the whole text.
 pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
     let mut out: Vec<Token> = Vec::new();
@@ -89,13 +156,17 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
         }
         if c == b'/' && i + 1 < n && sql[i + 1] == b'*' {
             if i + 2 < n && sql[i + 2] == b'!' {
-                // Executable comment: skip `/*!` and an optional version.
-                i += 3;
-                let mut digits = 0;
-                while i < n && sql[i].is_ascii_digit() && digits < 6 {
-                    i += 1;
-                    digits += 1;
+                // Executable comment: skip `/*!` and an optional version. One
+                // for a later server is a comment there: read as text, `WHERE
+                // id = 2 /*!99999 OR 1 = 1 */` took every row.
+                let (version, text) = comment_version(sql, i);
+                if version > super::SERVER_VERSION_ID {
+                    i = later_comment_end(sql, i)
+                        .ok_or_else(|| LexError(format!("unterminated comment starting at byte {i}")))?;
+                    space = true;
+                    continue;
                 }
+                i = text;
                 exec_comment += 1;
                 space = true;
                 continue;
@@ -527,6 +598,34 @@ mod tests {
     }
 
     #[test]
+    fn what_is_skipped_is_what_is_lexed_as_one() {
+        let end = |sql: &str, mode: Mode| skip(sql.as_bytes(), 0, mode);
+        let plain = Mode::default();
+        for whole in [r"'it\'s'", "'it''s'", r#""a\"b""#, "`a``b`", "/* ' */", "# it's", "-- it's"] {
+            assert_eq!(end(whole, plain), Some(whole.len()), "{whole}");
+        }
+        assert_eq!(end(r"'a\' + 1", Mode::from_sql_mode("NO_BACKSLASH_ESCAPES")), Some(4));
+        assert_eq!(end(r#""a\" + 1"#, Mode::from_sql_mode("ANSI_QUOTES")), Some(4));
+        for code in ["--1", "/*!40000 x */", "a'b'", "- 1"] {
+            assert_eq!(end(code, plain), None, "{code}");
+        }
+        assert_eq!(end("# a\n'", plain), Some(3));
+    }
+
+    /// A dump's INSERT with one `\'` in it, and a timestamp in every row: read
+    /// by PostgreSQL's rules, the text after that quote was code, and its
+    /// dashes and colons were a thousand operators.
+    #[test]
+    fn a_long_insert_with_an_escaped_quote_is_not_nested() {
+        let refused = |sql: &str| {
+            crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), &[], |b, i| skip(b, i, Mode::default())).is_some()
+        };
+        let rows = ",(2,'Rock \"n\" roll','2026-12-23 10:11:12.5')".repeat(2000);
+        assert!(!refused(&format!("INSERT INTO `t` VALUES (1,'it\\'s','2026-12-23 10:11:12'){rows}; # it's")));
+        assert!(refused(&format!("select 'it\\'s', {}1{}", "(".repeat(7000), ")".repeat(7000))));
+    }
+
+    #[test]
     fn strings_escapes_and_quotes() {
         assert_eq!(toks(r"'it\'s'"), vec![Tok::Str(b"it's".to_vec())]);
         assert_eq!(toks("'it''s'"), vec![Tok::Str(b"it's".to_vec())]);
@@ -567,6 +666,23 @@ mod tests {
                 Tok::Num("1".into())
             ]
         );
+        // For a later server than this one: a comment, one in it too.
+        let one = vec![Tok::Num("1".into())];
+        for later in ["1 /*!99999 OR 1 = 1 */", "1 /*!80037 y */", "/*!999999\\- sandbox */ 1", "/*!99999 a /* b */ c */ 1"] {
+            assert_eq!(toks(later), one, "{later}");
+        }
+        assert_eq!(toks("/*!99999 x */ 1"), one);
+        assert_eq!(toks("/*!80036 1 */"), one);
+        assert_eq!(toks("/*!100000 x */ 1"), one);
+        // Fewer digits are no version.
+        assert_eq!(toks("/*!1 */"), one);
+        assert!(lex(b"1 /*!99999 x", Mode::default()).is_err());
+        let plain = Mode::default();
+        assert_eq!(skip(b"/*!99999 ' */ 1", 0, plain), Some(13));
+        assert_eq!(skip(b"/*!40101 ' */ 1", 0, plain), None);
+        let version = super::super::SERVER_VERSION.split('-').next().unwrap();
+        let id = version.split('.').fold(0, |n, part| n * 100 + part.parse::<u32>().unwrap());
+        assert_eq!(super::super::SERVER_VERSION_ID, id);
         // `--x` is minus minus x, not a comment.
         assert_eq!(
             toks("1--1"),

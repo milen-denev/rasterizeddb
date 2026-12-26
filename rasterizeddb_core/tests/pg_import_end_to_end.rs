@@ -23,6 +23,8 @@
 //! The tests work in a schema of their own and drop it first, so they cannot
 //! disturb anything else in the database they are pointed at.
 
+#![recursion_limit = "256"]
+
 #![cfg(feature = "pg_import")]
 
 use rasterizeddb_core::core::database::catalog::DatabaseCatalog;

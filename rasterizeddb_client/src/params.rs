@@ -24,7 +24,10 @@ pub enum Param<'a> {
     I16(i16),
     /// An `INTEGER`.
     I32(i32),
-    /// A `BIGINT`.
+    /// A `BIGINT`. Written `5::bigint` in arithmetic, beside a bit operator and
+    /// in a select list, where a bare small number is an `integer`:
+    /// `$1 * 100000` overflows and `$1 << 40` is 256. Not in a `SUM`, which
+    /// over a `bigint` is a `NUMERIC`.
     I64(i64),
     /// Rendered as a single-quoted literal. Must not contain a NUL, which no
     /// text value can hold.
@@ -43,7 +46,12 @@ pub enum Param<'a> {
     /// As [`Param::F32`], for `f64`.
     F64(f64),
     /// An exact decimal, as text (`-12.50`, `1e-9`, `NaN`). Checked to be a
-    /// number before it is written: it is not quoted.
+    /// number before it is written: it is not quoted. A whole one is an
+    /// integer as it stands, so [`render`] writes `5::numeric` where no column
+    /// says its type (`$1 / 2`, `coalesce($1, 0)`, `SELECT $1`). The places of
+    /// `round` and `trunc`, and a number of days beside a date written out
+    /// (`'2026-01-01'::date + $1`), stay plain. A `date` column takes no
+    /// decimal: `day + $1` needs an integer.
     Numeric(&'a str),
     /// A UUID, as its canonical text.
     Uuid(Uuid),
@@ -813,26 +821,25 @@ fn check_not_transaction_control(sql: &str) -> Result<()> {
 ///
 /// A second statement after a `;` is an error, as is transaction control
 /// (see [`check_statement`]).
+///
+/// A whole [`Param::Numeric`] and a [`Param::I64`] are cast to their type
+/// where nothing else says it (`5::numeric / 2`), and bare beside a column, in
+/// an `IN` list and in an `INSERT`'s row.
 pub fn render(sql: &str, params: &[Param<'_>]) -> Result<String> {
-    render_with(sql, params.len(), |i, out| push_param(out, &params[i]))
+    render_with(sql, params.len(), |i| params[i])
 }
 
 /// [`render`] for values given as [`ToSql`], as [`params!`](crate::params)
 /// builds them.
 pub fn render_dyn(sql: &str, params: &[&dyn ToSql]) -> Result<String> {
-    render_with(sql, params.len(), |i, out| {
-        push_param(out, &params[i].to_param())
-    })
+    render_with(sql, params.len(), |i| params[i].to_param())
 }
 
-pub(crate) fn render_with(
-    sql: &str,
-    count: usize,
-    mut write: impl FnMut(usize, &mut String) -> Result<()>,
-) -> Result<String> {
+fn render_with<'p>(sql: &str, count: usize, param: impl Fn(usize) -> Param<'p>) -> Result<String> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + count * 8);
     let mut copied = 0usize;
+    let mut types = Types::of(sql);
     for event in scan(sql) {
         match event {
             Event::Semicolon(at) => {
@@ -857,7 +864,9 @@ pub(crate) fn render_with(
                     )));
                 }
                 out.push_str(&sql[copied..start]);
-                write(n - 1, &mut out)?;
+                let value = param(n - 1);
+                push_param(&mut out, &value)?;
+                out.push_str(types.cast(&value, start, end));
                 copied = end;
             }
         }
@@ -869,7 +878,9 @@ pub(crate) fn render_with(
 
 /// [`render`]'s statement as an EXEC request (`rastcp::exec`): the text as
 /// written, each value's literal as [`render`] would write it in, and where
-/// each placeholder sits. The same scan, the same checks and the same errors
+/// each placeholder sits. The cast [`render`] gives a value is written on its
+/// placeholder in the text (`$1::numeric / 2`): one parameter may be cast in
+/// one place and bare in another, and has one literal. The same scan, the same checks and the same errors
 /// as [`render_with`], and a value is written only where a placeholder names
 /// it, as there; so the server, splicing the literals into those places, runs
 /// byte for byte the text [`render`] makes.
@@ -884,15 +895,19 @@ pub(crate) fn render_with(
 /// bounds what a small request may make it allocate): such a statement is
 /// sent as text, which a server whose message limit allows it still takes.
 /// Measured as the server measures it, from the same spans and literals.
-pub(crate) fn exec_request_with(
+pub(crate) fn exec_request_with<'p>(
     sql: &str,
     count: usize,
-    mut write: impl FnMut(usize, &mut String) -> Result<()>,
+    param: impl Fn(usize) -> Param<'p>,
 ) -> Result<Option<Vec<u8>>> {
     let bytes = sql.as_bytes();
     // Per parameter, its literal once a placeholder named it.
     let mut literals: Vec<Option<String>> = Vec::new();
     let mut spans: Vec<rastcp::exec::Span> = Vec::new();
+    // The text with its casts, once there is one, and how much of `sql` it holds.
+    let mut text = String::new();
+    let mut copied = 0usize;
+    let mut types = Types::of(sql);
     for event in scan(sql) {
         match event {
             Event::Semicolon(at) => {
@@ -919,19 +934,34 @@ pub(crate) fn exec_request_with(
                 if literals.len() < n {
                     literals.resize(n, None);
                 }
+                let value = param(n - 1);
                 if literals[n - 1].is_none() {
-                    let mut text = String::new();
-                    write(n - 1, &mut text)?;
-                    literals[n - 1] = Some(text);
+                    let mut written = String::new();
+                    push_param(&mut written, &value)?;
+                    literals[n - 1] = Some(written);
                 }
+                // What the casts before this place add.
+                let shift = text.len() - copied;
                 let position = |p: usize| {
                     u32::try_from(p).map_err(|_| Error::Param("a statement too long for a request".to_string()))
                 };
-                spans.push(rastcp::exec::Span { start: position(start)?, end: position(end)?, literal });
+                spans.push(rastcp::exec::Span { start: position(start + shift)?, end: position(end + shift)?, literal });
+                let cast = types.cast(&value, start, end);
+                if !cast.is_empty() {
+                    text.push_str(&sql[copied..end]);
+                    text.push_str(cast);
+                    copied = end;
+                }
             }
         }
     }
     check_not_transaction_control(sql)?;
+    let sql = if copied == 0 {
+        sql
+    } else {
+        text.push_str(&sql[copied..]);
+        text.as_str()
+    };
     let literals: Vec<&str> = literals.iter().map(|l| l.as_deref().unwrap_or("")).collect();
     let rendered = spans.iter().try_fold(sql.len(), |len, s| {
         len.checked_sub((s.end - s.start) as usize)?.checked_add(literals[s.literal as usize].len())
@@ -940,6 +970,474 @@ pub(crate) fn exec_request_with(
         return Ok(None);
     }
     rastcp::exec::encode(sql, &literals, &spans).map(Some).map_err(Error::Param)
+}
+
+// ------------------------------------------------- the type a number keeps
+
+/// A column, an `IN` list or an `INSERT`'s row reads the value and says its
+/// type: the bare number is what a key lookup, a learned plan and a batch know.
+const BARE: u8 = 0;
+/// In an `ARRAY[…]` or a `SUM`: a decimal alone keeps its type.
+const DECIMAL: u8 = 1;
+/// Alone in a condition's or an assignment's call or `CASE`: as [`DECIMAL`],
+/// and [`TYPED`] once arithmetic takes the call.
+const IN_CALL: u8 = 2;
+/// In arithmetic, or in a select list: a `bigint` keeps its type too.
+const TYPED: u8 = 3;
+/// Beside a bit operator, which takes no decimal: a `bigint` alone does.
+const WIDE: u8 = 4;
+
+/// The casts of one statement's values.
+struct Types<'s> {
+    sql: &'s str,
+    /// What each placeholder keeps, read once a value asks.
+    places: Option<Vec<(usize, u8)>>,
+}
+
+impl<'s> Types<'s> {
+    fn of(sql: &'s str) -> Self {
+        Types { sql, places: None }
+    }
+
+    /// The cast that `param` needs at the placeholder `start..end`, or `""`.
+    fn cast(&mut self, param: &Param<'_>, start: usize, end: usize) -> &'static str {
+        let (bigint, cast) = match *param {
+            Param::Numeric(n)
+                if n.eq_ignore_ascii_case("nan")
+                    || n.strip_prefix(['+', '-']).unwrap_or(n).bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (false, "::numeric")
+            }
+            Param::I64(_) => (true, "::bigint"),
+            Param::U64(v) if i64::try_from(v).is_ok() => (true, "::bigint"),
+            Param::I128(v) if i64::try_from(v).is_ok() => (true, "::bigint"),
+            Param::F64(v) if !v.is_finite() => (false, "::float8"),
+            _ => return "",
+        };
+        // `WHERE id = $1`, most statements, is told without reading the rest.
+        let bytes = self.sql.as_bytes();
+        let compared = matches!(bytes[..start].trim_ascii_end().last(), Some(b'=' | b'<' | b'>'));
+        if compared && !operator_at(bytes, after_trivia(bytes, end)).1.computes() {
+            return "";
+        }
+        let places = self.places.get_or_insert_with(|| places(self.sql));
+        let kept = places.binary_search_by_key(&start, |p| p.0).map_or(BARE, |i| places[i].1);
+        let keeps = if bigint { kept >= TYPED } else { kept != BARE && kept != WIDE };
+        if keeps { cast } else { "" }
+    }
+}
+
+/// What the text just read is to what follows it.
+#[derive(Clone, Copy, PartialEq)]
+enum Before<'s> {
+    Start,
+    Open,
+    Comma,
+    /// `SELECT`, `THEN` and the like: a value after it is the whole of an item.
+    Lead,
+    Arithmetic,
+    /// `&`, `|`, `#`, or a `~` before a value.
+    Bits,
+    /// A comparison, or any other operator.
+    Operator,
+    /// A `.` or a `::`: the word after it is no keyword.
+    Name,
+    Word(&'s str),
+    Value,
+}
+
+/// What an open parenthesis, bracket or `CASE` makes of the values in it.
+#[derive(Clone, Copy)]
+struct Around {
+    /// What a value alone in it keeps.
+    alone: u8,
+    /// What a value alone in a call or a `CASE` in it keeps.
+    in_call: u8,
+    /// In a `LIMIT` or an `OFFSET`, which take plain constants.
+    count: bool,
+    case: bool,
+    /// In a `SUM`: over a bigint it is a `numeric`, which a program that reads
+    /// the sum of an `integer` column as an `i64` does not expect.
+    sum: bool,
+    /// In a `ROUND` or a `TRUNC`, whose places are a plain constant.
+    rounds: bool,
+    /// In a condition, where `<<` is a shift only beside a number.
+    condition: bool,
+    /// How many placeholders came before it.
+    first: usize,
+}
+
+/// Where each placeholder of `sql` starts, and what a number keeps of its
+/// type there. The server has the rule for the parameters of the other
+/// protocols (`pg_params.rs`, `Places`); here only the client knows the types.
+/// The .NET and JavaScript clients read it alike (`Places.cs`, `places.ts`).
+fn places(sql: &str) -> Vec<(usize, u8)> {
+    // A parenthesis after one of these is no call's.
+    const NO_CALL: &[&str] = &[
+        "IN", "ANY", "SOME", "AS", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "EXISTS", "USING", "INTO", "BETWEEN",
+        "LIKE", "ILIKE", "AND", "OR", "NOT", "IS", "WHERE", "BY", "HAVING", "SET", "ON", "WHEN", "CASE", "LIMIT",
+        "OFFSET", "CAST",
+    ];
+    // These take a plain constant.
+    const COUNTS: &[&str] = &["LAG", "LEAD", "NTILE", "NTH_VALUE", "PERCENTILE_CONT", "PERCENTILE_DISC"];
+    let one_of = |words: &[&str], word: &str| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+
+    let bytes = sql.as_bytes();
+    let outside =
+        Around { alone: BARE, in_call: IN_CALL, count: false, case: false, sum: false, rounds: false, condition: false, first: 0 };
+    let mut around = vec![outside];
+    let mut before = Before::Start;
+    // The last word is an operand of arithmetic: `9 * abs($1)`.
+    let mut operand = false;
+    let mut out: Vec<(usize, u8)> = Vec::new();
+    // `coalesce($1, 0) * 9`: what stands alone in the call is in arithmetic.
+    let closed = |out: &mut Vec<(usize, u8)>, first: usize, end: usize| {
+        if operator_at(bytes, after_trivia(bytes, end)).1.computes() {
+            out[first..].iter_mut().filter(|p| p.1 == IN_CALL).for_each(|p| p.1 = TYPED);
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let top = around[around.len() - 1];
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i),
+            b'\'' => {
+                i = skip_quoted(bytes, i, b'\'', escape_string_at(bytes, i));
+                before = Before::Value;
+            }
+            b'"' => {
+                i = skip_quoted(bytes, i, b'"', false);
+                if before != Before::Name {
+                    operand = before == Before::Arithmetic;
+                }
+                before = Before::Word("");
+            }
+            b'$' if i == 0 || !is_ident_byte(bytes[i - 1]) => {
+                let start = i;
+                let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits == 0 {
+                    i = dollar_quote_end(bytes, i).unwrap_or(i + 1);
+                } else {
+                    i += 1 + digits;
+                    let next = after_trivia(bytes, i);
+                    // `($1) / 2`
+                    let mut past = next;
+                    while before == Before::Open && bytes.get(past) == Some(&b')') {
+                        past = after_trivia(bytes, past + 1);
+                    }
+                    let (len, after) = operator_at(bytes, past);
+                    let shifted = after == Op::Shift
+                        && (!top.condition || matches!(bytes.get(after_trivia(bytes, past + len)), Some(b'$' | b'0'..=b'9')));
+                    let dated = if before == Before::Arithmetic {
+                        after != Op::Arithmetic && follows_a_date(&sql[..start])
+                    } else {
+                        precedes_a_date(&sql[next..])
+                    };
+                    let kept = if top.count || dated || bytes[next..].starts_with(b"::") {
+                        BARE
+                    } else if before == Before::Arithmetic || after == Op::Arithmetic {
+                        if added_to_its_column(&sql[..start], &sql[next..]) { BARE } else { TYPED }
+                    } else if shifted {
+                        WIDE
+                    } else if before == Before::Bits || after == Op::Bits {
+                        if top.sum { BARE } else { WIDE }
+                    } else if matches!(before, Before::Open | Before::Comma | Before::Lead) && !read_by(sql, next) {
+                        top.alone
+                    } else {
+                        BARE
+                    };
+                    let kept = if top.sum && !shifted && matches!(kept, IN_CALL | TYPED) { DECIMAL } else { kept };
+                    out.push((start, kept));
+                }
+                before = Before::Value;
+            }
+            open @ (b'(' | b'[') => {
+                let (alone, in_call) = match before {
+                    Before::Arithmetic => (TYPED, TYPED),
+                    Before::Bits => (if top.sum { BARE } else { WIDE }, top.in_call),
+                    Before::Operator => (BARE, top.in_call),
+                    Before::Word(w) if open == b'[' && w.eq_ignore_ascii_case("ARRAY") => (top.alone.min(DECIMAL), top.in_call),
+                    // A subscript.
+                    Before::Word(_) | Before::Value if open == b'[' => (BARE, BARE),
+                    Before::Word(w) if one_of(COUNTS, w) => (BARE, BARE),
+                    Before::Word(w) if one_of(NO_CALL, w) => (BARE, top.in_call),
+                    Before::Word(_) if operand => (TYPED, TYPED),
+                    Before::Word(_) => (top.in_call, top.in_call),
+                    _ => (top.alone, top.in_call),
+                };
+                let calls = |words: &[&str]| open == b'(' && matches!(before, Before::Word(w) if one_of(words, w));
+                around.push(Around {
+                    alone,
+                    in_call,
+                    count: top.count,
+                    sum: top.sum || calls(&["SUM"]),
+                    rounds: calls(&["ROUND", "TRUNC"]),
+                    first: out.len(),
+                    ..outside
+                });
+                before = Before::Open;
+                i += 1;
+            }
+            b')' | b']' => {
+                i += 1;
+                while around.len() > 1 {
+                    let ended = around[around.len() - 1];
+                    around.pop();
+                    if !ended.case {
+                        closed(&mut out, ended.first, i);
+                        break;
+                    }
+                }
+                before = Before::Value;
+            }
+            b',' => {
+                let last = around.len() - 1;
+                around[last].count |= top.rounds;
+                before = Before::Comma;
+                i += 1;
+            }
+            b'.' => {
+                before = Before::Name;
+                i += 1;
+            }
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                before = Before::Name;
+                i += 2;
+            }
+            b';' => {
+                around = vec![Around { first: out.len(), ..outside }];
+                before = Before::Start;
+                i += 1;
+            }
+            b if is_ident_byte(b) => {
+                let start = i;
+                i += bytes[i..].iter().take_while(|b| is_ident_byte(**b)).count();
+                let word = &sql[start..i];
+                if before == Before::Name {
+                    before = Before::Word("");
+                    continue;
+                }
+                if b.is_ascii_digit() {
+                    before = Before::Value;
+                    continue;
+                }
+                // `n AS offset`: a name, but where a query follows.
+                if matches!(before, Before::Word(w) if w.eq_ignore_ascii_case("AS")) && !one_of(&["SELECT", "VALUES"], word) {
+                    before = Before::Word("");
+                    operand = false;
+                    continue;
+                }
+                let came = std::mem::replace(&mut before, Before::Word(word));
+                operand = came == Before::Arithmetic;
+                let mut upper = [0u8; 9];
+                let Some(upper) = upper.get_mut(..word.len()) else { continue };
+                upper.copy_from_slice(word.as_bytes());
+                upper.make_ascii_uppercase();
+                let last = around.len() - 1;
+                let clause = |alone, in_call| Around { alone, in_call, case: top.case, first: top.first, ..outside };
+                match &*upper {
+                    b"CASE" => {
+                        let in_call = if came == Before::Arithmetic { TYPED } else { top.in_call };
+                        around.push(Around { in_call, count: top.count, case: true, sum: top.sum, first: out.len(), ..outside });
+                    }
+                    b"END" if top.case => {
+                        around.pop();
+                        closed(&mut out, top.first, i);
+                        before = Before::Value;
+                    }
+                    b"WHEN" if top.case => around[last].alone = BARE,
+                    b"THEN" | b"ELSE" if top.case => {
+                        around[last].alone = top.in_call;
+                        before = Before::Lead;
+                    }
+                    b"SELECT" | b"RETURNING" => {
+                        around[last] = clause(TYPED, TYPED);
+                        before = Before::Lead;
+                    }
+                    b"DISTINCT" | b"ALL" => before = Before::Lead,
+                    // Matched with the select list by their text: a call has one there.
+                    b"HAVING" | b"BY" => around[last] = clause(BARE, TYPED),
+                    b"WHERE" | b"ON" | b"WHEN" => around[last] = Around { condition: true, ..clause(BARE, IN_CALL) },
+                    b"SET" => around[last] = clause(BARE, IN_CALL),
+                    // The rows of a query (`FROM (VALUES ($1))`), or an `INSERT`'s.
+                    b"VALUES" if bytes.get(after_trivia(bytes, i)) == Some(&b'(') => {
+                        let query = matches!(came, Before::Open | Before::Lead)
+                            || matches!(came, Before::Word(w) if one_of(&["UNION", "EXCEPT", "INTERSECT"], w));
+                        around[last] = if query { clause(TYPED, TYPED) } else { clause(BARE, IN_CALL) };
+                        before = Before::Lead;
+                    }
+                    // `IS DISTINCT FROM`
+                    b"FROM" if came == Before::Lead => {}
+                    b"FROM" | b"JOIN" | b"INTO" | b"UPDATE" => around[last] = clause(BARE, BARE),
+                    b"CALL" | b"EXECUTE" if came == Before::Start => around[last] = clause(BARE, BARE),
+                    b"LIMIT" | b"OFFSET" => around[last] = Around { count: true, ..clause(BARE, BARE) },
+                    _ => {}
+                }
+            }
+            b => {
+                let (len, op) = operator_at(bytes, i);
+                // A sign leaves the value where it was: `= -$1`, `(-$1`.
+                let prefix = !matches!(before, Before::Word(_) | Before::Value | Before::Name);
+                let sign = len == 1 && matches!(b, b'-' | b'+') && prefix;
+                if len > 0 && !sign {
+                    before = match op {
+                        Op::Arithmetic => Before::Arithmetic,
+                        Op::Bits => Before::Bits,
+                        Op::Not if prefix => Before::Bits,
+                        _ => Before::Operator,
+                    };
+                }
+                i += len.max(1);
+            }
+        }
+    }
+    out
+}
+
+/// Past the whitespace and comments at `at`.
+fn after_trivia(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() {
+        match bytes[at] {
+            b if b.is_ascii_whitespace() => at += 1,
+            b'-' if bytes.get(at + 1) == Some(&b'-') => at = skip_line_comment(bytes, at),
+            b'/' if bytes.get(at + 1) == Some(&b'*') => at = skip_block_comment(bytes, at),
+            _ => break,
+        }
+    }
+    at
+}
+
+/// What an operator does with the numbers beside it.
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Arithmetic,
+    /// `<<` and `>>`, computed in the width of what is on their left.
+    Shift,
+    /// `&`, `|` and `#`, in the width of the wider side.
+    Bits,
+    /// `~`, a bit operator before a value and a match between two.
+    Not,
+    Other,
+}
+
+impl Op {
+    /// Whether the type of what stands before it is the result's.
+    fn computes(self) -> bool {
+        matches!(self, Op::Arithmetic | Op::Shift | Op::Bits)
+    }
+}
+
+/// The length of the operator at `at`, 0 for none, and what it is. A sign
+/// written against it (`*-`, `=-`) is taken with it.
+fn operator_at(bytes: &[u8], at: usize) -> (usize, Op) {
+    let rest = &bytes[at.min(bytes.len())..];
+    let mut len = 0;
+    while len < rest.len()
+        && b"=<>!~+-*/%^|&#@?".contains(&rest[len])
+        && !rest[len..].starts_with(b"--")
+        && !rest[len..].starts_with(b"/*")
+    {
+        len += 1;
+    }
+    let mut run = &rest[..len];
+    while let [head @ .., b'-' | b'+'] = run
+        && !head.is_empty()
+    {
+        run = head;
+    }
+    let op = match run {
+        [b'+' | b'-' | b'*' | b'/' | b'%' | b'^'] => Op::Arithmetic,
+        b"<<" | b">>" => Op::Shift,
+        [b'&' | b'|'] => Op::Bits,
+        // (`#-` is a JSON operator.)
+        [b'#'] if len == 1 => Op::Bits,
+        [b'~'] => Op::Not,
+        _ => Op::Other,
+    };
+    (len, op)
+}
+
+/// Whether what stands at `at` reads the value before it as its own type: a
+/// comparison, a subscript, `IS`, `BETWEEN` and the like.
+fn read_by(sql: &str, at: usize) -> bool {
+    let bytes = sql.as_bytes();
+    operator_at(bytes, at).0 > 0
+        || bytes.get(at) == Some(&b'[')
+        || ["IS", "IN", "BETWEEN", "NOT", "LIKE", "ILIKE", "AND", "OR", "PRECEDING", "FOLLOWING"].into_iter().any(|w| word_at(bytes, at, w))
+}
+
+/// Whether the word at `at` is `word`.
+fn word_at(bytes: &[u8], at: usize, word: &str) -> bool {
+    let end = at + word.len();
+    bytes.get(at..end).is_some_and(|b| b.eq_ignore_ascii_case(word.as_bytes())) && bytes.get(end).is_none_or(|b| !is_ident_byte(*b))
+}
+
+/// Whether `before` ends in a date or an interval written out and an operator:
+/// `'…'::date + `, `interval '1 day' * `. The server computes such a bound
+/// once from bare numbers alone, and a date takes no decimal.
+fn follows_a_date(before: &str) -> bool {
+    let left = before.trim_end_matches(|c: char| c.is_ascii_whitespace() || "+-*/".contains(c));
+    let word = |text: &str| text.len() - text.bytes().rev().take_while(|b| is_ident_byte(*b)).count();
+    if let Some(quoted) = left.strip_suffix('\'') {
+        return quoted.rfind('\'').is_some_and(|open| {
+            let typed = quoted[..open].trim_end();
+            is_a_time(&typed[word(typed)..]) && !typed[..word(typed)].ends_with(['.', ':'])
+        });
+    }
+    let (rest, name) = left.split_at(word(left));
+    is_a_time(name) && rest.trim_end().strip_suffix("::").is_some_and(|value| value.trim_end().ends_with('\''))
+}
+
+/// Whether `after` is an operator and a date or an interval written out:
+/// ` * interval '1 day'`.
+fn precedes_a_date(after: &str) -> bool {
+    let Some(right) = after.strip_prefix(['*', '+']) else { return false };
+    let right = right.trim_start();
+    let word = |text: &str| text.bytes().take_while(|b| is_ident_byte(*b)).count();
+    if let Some(quoted) = right.strip_prefix('\'') {
+        return quoted
+            .find('\'')
+            .and_then(|close| quoted[close + 1..].trim_start().strip_prefix("::"))
+            .map(str::trim_start)
+            .is_some_and(|ty| is_a_time(&ty[..word(ty)]));
+    }
+    let (name, rest) = right.split_at(word(right));
+    is_a_time(name) && rest.trim_start().starts_with('\'')
+}
+
+fn is_a_time(name: &str) -> bool {
+    ["DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL"].into_iter().any(|t| name.eq_ignore_ascii_case(t))
+}
+
+/// Whether the value is all that is added to (or taken from, or multiplies)
+/// the column an assignment writes, `SET n = n + $1`: the result is of the
+/// column's type whatever the number's, and the write path knows the bare
+/// form. Also the `n + $1` of the ORM's `set_raw`, which is rendered alone.
+fn added_to_its_column(before: &str, after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let ends = matches!(bytes.first(), None | Some(b',' | b';')) || ["WHERE", "FROM", "RETURNING"].into_iter().any(|w| word_at(bytes, 0, w));
+    let Some(left) = before.trim_end().strip_suffix(['+', '-', '*']).filter(|_| ends) else {
+        return false;
+    };
+    let name = |text: &str| text.len() - text.bytes().rev().take_while(|b| is_ident_byte(*b) || *b == b'"').count();
+    let left = left.trim_end();
+    let (rest, read) = left.split_at(name(left));
+    if read.is_empty() || read.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    if rest.trim_end().is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.trim_end().strip_suffix('=') else {
+        return false;
+    };
+    let rest = rest.trim_end();
+    let (rest, written) = rest.split_at(name(rest));
+    let rest = rest.trim_end();
+    written.trim_matches('"').eq_ignore_ascii_case(read.trim_matches('"'))
+        && (rest.ends_with(',') || rest.len().checked_sub(3).is_some_and(|at| word_at(rest.as_bytes(), at, "SET")))
 }
 
 /// Whether the quote at `quote` opens an `E'…'` string, whose backslashes
@@ -1100,7 +1598,7 @@ mod tests {
         assert_eq!(r("SELECT $1", &[Param::F64(100.0)]), "SELECT 100.0");
         assert!(render("SELECT $1", &[Param::Numeric("1; DROP")]).is_err());
         assert!(render("SELECT $1", &[Param::Numeric("")]).is_err());
-        assert_eq!(r("SELECT $1", &[Param::Numeric("+5")]), "SELECT 5");
+        assert_eq!(r("SELECT $1", &[Param::Numeric("+5")]), "SELECT 5::numeric");
         let ancient = Timestamp::from_micros(-70_000_000_000_000_000);
         assert!(render("SELECT $1", &[Param::Timestamp(ancient)]).is_err());
     }
@@ -1219,7 +1717,7 @@ mod tests {
     #[test]
     fn a_negative_after_a_minus_is_not_a_comment() {
         let sql = r("SELECT x-$1 FROM t WHERE k = 1", &[Param::I64(-3)]);
-        assert_eq!(sql, "SELECT x-(-3) FROM t WHERE k = 1");
+        assert_eq!(sql, "SELECT x-(-3)::bigint FROM t WHERE k = 1");
         assert!(!sql.contains("--"));
         let sql = r("SELECT x-$1 FROM t", &[Param::F64(-3.5)]);
         assert!(!sql.contains("--"), "{sql}");
@@ -1241,10 +1739,10 @@ mod tests {
     #[test]
     fn placeholders_in_strings_identifiers_and_comments_are_left_alone() {
         let sql =
-            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$ -- $1\n /* $1 /* $1 */ $1 */ $1";
+            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$, -- $1\n /* $1 /* $1 */ $1 */ $1";
         assert_eq!(
             r(sql, &[Param::I64(9)]),
-            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$ -- $1\n /* $1 /* $1 */ $1 */ 9"
+            "SELECT '$1', \"$1\", E'\\'$1', $$ $1 $$, $q$ $1 $q$, -- $1\n /* $1 /* $1 */ $1 */ 9::bigint"
         );
     }
 
@@ -1252,19 +1750,19 @@ mod tests {
     fn a_doubled_quote_does_not_end_the_string() {
         assert_eq!(
             r("SELECT 'a''$1', $1", &[Param::I64(1)]),
-            "SELECT 'a''$1', 1"
+            "SELECT 'a''$1', 1::bigint"
         );
     }
 
     #[test]
     fn an_identifier_tail_is_not_a_placeholder() {
-        assert_eq!(r("SELECT a$1, $1", &[Param::I64(2)]), "SELECT a$1, 2");
+        assert_eq!(r("SELECT a$1, $1", &[Param::I64(2)]), "SELECT a$1, 2::bigint");
     }
 
     #[test]
     fn multi_digit_placeholders_are_one_number() {
         let params: Vec<Param<'_>> = (1..=12).map(|n| Param::I64(n * 100)).collect();
-        assert_eq!(r("SELECT $1, $12, $10", &params), "SELECT 100, 1200, 1000");
+        assert_eq!(r("SELECT $1, $12, $10", &params), "SELECT 100::bigint, 1200::bigint, 1000::bigint");
     }
 
     #[test]
@@ -1284,14 +1782,14 @@ mod tests {
     #[test]
     fn unicode_passes_through() {
         assert_eq!(r("SELECT $1", &[Param::Text("ж€😀'")]), "SELECT 'ж€😀'''");
-        assert_eq!(r("SELECT 'ж', $1", &[Param::I64(1)]), "SELECT 'ж', 1");
+        assert_eq!(r("SELECT 'ж', $1", &[Param::I64(1)]), "SELECT 'ж', 1::bigint");
     }
 
     #[test]
     fn an_unterminated_quote_hides_the_rest() {
         assert_eq!(
             r("SELECT $1, 'oops $1", &[Param::I64(1)]),
-            "SELECT 1, 'oops $1"
+            "SELECT 1::bigint, 'oops $1"
         );
     }
 
@@ -1301,8 +1799,108 @@ mod tests {
         let n: Option<i32> = None;
         assert_eq!(
             render_dyn("SELECT $1, $2, $3", &[&name, &n, &7u32]).unwrap(),
-            "SELECT 'o''k', NULL, 7"
+            "SELECT 'o''k', NULL, 7::bigint"
         );
+    }
+
+    /// `$1 / 2` with `Numeric("5")` was `5 / 2`, the integer 2, and
+    /// `$1 * 100000` with an `i64` "integer out of range". A column that reads
+    /// the value alone is still sent the bare number.
+    #[test]
+    fn a_number_keeps_its_type_where_no_column_says_it() {
+        // `#` is where a decimal is cast, `@` where a bigint is too.
+        for marked in [
+            "SELECT $1@ / 2",
+            "SELECT 2 * -$1@",
+            "SELECT ($1@) / 2, a FROM t",
+            "SELECT $1@",
+            "SELECT DISTINCT a, $1@ AS c FROM t",
+            "SELECT 1 UNION ALL SELECT $1@",
+            "SELECT coalesce($1@, 0), to_hex($1@), sum(coalesce(a, $1#)) FROM t",
+            "SELECT coalesce($1@, 0) /* c */ * 9 FROM t",
+            "SELECT 9 * (abs($1@)), 9 * abs($1@) FROM t",
+            "SELECT CASE WHEN a = $1 THEN $1@ ELSE $1@ END, $1@ FROM t",
+            "SELECT CASE WHEN a THEN $1@ END / 2 FROM t",
+            "SELECT ARRAY[$1#, 2]",
+            "SELECT x.p / 2 FROM (VALUES (1, $1@), (2, $1@)) x(id, p)",
+            "SELECT a IS DISTINCT FROM $1, $1@ FROM t",
+            "SELECT 'it''s (' || a, $1@ -- don't (\n FROM t",
+            "SELECT a FROM t WHERE b = $1@ * 100000 AND c = $1",
+            "SELECT a FROM t WHERE b = coalesce($1#, 0)",
+            "SELECT a FROM t GROUP BY coalesce(a, $1@) HAVING sum(a) / $1@ > $1 AND coalesce(a, $1@) * 2 > 5",
+            "SELECT coalesce(a, $1@) * 2, sum(a * $1#) * $1@ FROM t GROUP BY coalesce(a, $1@) ORDER BY coalesce(a, $1@)",
+            "SELECT a FROM t WHERE b = coalesce($1#, 0) AND c = coalesce($1@, 0) * 2",
+            "SELECT round($1@, 2), round(a, $1), trunc(a / $1@, $1 + 1) * 2 FROM t",
+            "SELECT n AS offset, a AS limit, $1@ / 2 FROM t",
+            "CREATE TABLE u AS SELECT $1@ AS n",
+            "SELECT a FROM t WHERE d < '2026-01-01'::date + $1 AND e > now() - interval '1 day' * $1 AND f < $1 * INTERVAL '1 day'",
+            "SELECT date '2026-01-01' + $1@ * 2, 1 / $1@ * interval '1 day', '5'::int * $1@, b.date + $1@ FROM b",
+            "UPDATE t SET p = $1@ / 2, q = $1 WHERE id = $1",
+            "UPDATE t SET p = q + $1@ WHERE id = $1",
+            "UPDATE t SET p = p / $1@ WHERE id = $1",
+            "UPDATE t SET p = p + $1@ / 2",
+            "INSERT INTO t (a, b) VALUES ($1, $1@ / 2), ($1, coalesce($1#, 0))",
+            "INSERT INTO t (a, b) VALUES ($1, $1) RETURNING a + $1@",
+            "INSERT INTO t SELECT a, $1@ FROM u",
+            // A column or a plain constant.
+            "SELECT * FROM t WHERE id = $1 AND $1 < b AND c IN ($1, $1) AND d BETWEEN $1 AND $1",
+            "SELECT * FROM t WHERE (a, b) > ($1, $1) AND c = ($1) AND d = ANY ($1) AND e = -$1",
+            "SELECT * FROM t ORDER BY a, $1 LIMIT $1 OFFSET ($1 - 1) * $1",
+            "SELECT * FROM generate_series(1, $1) g",
+            "SELECT lag(a, $1) OVER (ORDER BY b ROWS $1 PRECEDING), j -> $1, r[$1] FROM t",
+            "SELECT now() - make_interval(days => $1), $1::int, $1::int / 2",
+            "UPDATE t SET a = 1, \"n\" = n + $1 WHERE id = $1",
+            "INSERT INTO t VALUES ($1, -$1), ($1, $1) ON CONFLICT (a) DO UPDATE SET n = $1",
+            "MERGE INTO t USING u ON t.a = $1 WHEN MATCHED THEN UPDATE SET b = $1 WHEN NOT MATCHED THEN INSERT (a) VALUES ($1)",
+            "EXECUTE p($1, 2)",
+            "($1, $1)",
+            "n + $1",
+        ] {
+            let sql = marked.replace(['#', '@'], "");
+            let text = |decimal: &str, bigint: &str, value: &str| {
+                marked.replace("$1", value).replace('#', decimal).replace('@', bigint)
+            };
+            for (param, want) in [
+                (Param::Numeric("5"), text("::numeric", "::numeric", "5")),
+                (Param::Numeric("-5"), text("::numeric", "::numeric", "(-5)")),
+                (Param::Numeric("NaN"), text("::numeric", "::numeric", "'NaN'")),
+                (Param::F64(f64::INFINITY), text("::float8", "::float8", "'Infinity'")),
+                (Param::I64(5), text("", "::bigint", "5")),
+                (Param::U64(5), text("", "::bigint", "5")),
+                // Their digits say what they are.
+                (Param::Numeric("5.0"), text("", "", "5.0")),
+                (Param::F64(5.0), text("", "", "5.0")),
+                (Param::I32(5), text("", "", "5")),
+                (Param::Null, text("", "", "NULL")),
+            ] {
+                assert_eq!(r(&sql, &[param]), want, "{sql} with {param:?}");
+                let request = exec_request_with(&sql, 1, |_| param).unwrap().unwrap();
+                let exec = rastcp::exec::decode(&request).unwrap().unwrap();
+                assert_eq!(exec.render(), want, "{sql} with {param:?}");
+                // One literal, bare: the casts are the text's.
+                assert_eq!(exec.literals.len(), 1);
+                let mut bare = String::new();
+                push_param(&mut bare, &param).unwrap();
+                assert_eq!(exec.literals[0], bare);
+            }
+        }
+    }
+
+    /// `1 << 40` is 256 in 32 bits. A decimal is no operand of these.
+    #[test]
+    fn a_bigint_is_64_bits_wide_beside_a_bit_operator() {
+        for marked in [
+            "SELECT $1@ << 40, ($1@) >> 2, a << $1, sum($1@ << a), sum(a & $1) FROM t",
+            "SELECT a & $1@, $1@ | a, a # $1@, ~$1@, a & -$1@, a & ($1@ | 1)",
+            "UPDATE t SET mask = $1@ << a WHERE b = $1@ << 4 AND (c & $1@) <> 0 AND d = ~$1@",
+            // Beside a column there `<<` is a network's operator to the server.
+            "SELECT a FROM t WHERE b = $1 << a AND c = ($1@ << a)",
+            "SELECT a FROM t WHERE b && $1 AND c ~ $1 AND d #- $1 AND e || $1 = 'x' AND f #> $1 = g",
+        ] {
+            let sql = marked.replace('@', "");
+            assert_eq!(r(&sql, &[Param::I64(1)]), marked.replace("$1", "1").replace('@', "::bigint"));
+            assert_eq!(r(&sql, &[Param::Numeric("1")]), sql.replace("$1", "1"));
+        }
     }
 
     /// An EXEC request is the rendered statement taken apart: spliced back
@@ -1312,7 +1910,7 @@ mod tests {
     /// `E''` escapes, repeated and unused placeholders, and every value kind.
     ///
     /// Mutation: write a placeholder's literal from the value after it
-    /// (`write(n, …)`): every statement with values differs.
+    /// (`param(n)`): every statement with values differs.
     #[test]
     fn an_exec_request_renders_as_the_text_render_writes() {
         let values = [
@@ -1351,12 +1949,13 @@ mod tests {
                 for start in 0..values.len() {
                     let params: Vec<Param<'_>> = (0..take).map(|i| values[(start + i) % values.len()].clone()).collect();
                     let text = render(sql, &params);
-                    let request = exec_request_with(sql, params.len(), |i, out| push_param(out, &params[i]))
+                    let request = exec_request_with(sql, params.len(), |i| params[i])
                         .map(|r| r.expect("a short statement is sent as EXEC"));
                     match (text, request) {
                         (Ok(text), Ok(request)) => {
                             let exec = rastcp::exec::decode(&request).expect("an EXEC request").expect("well formed");
-                            assert_eq!(exec.sql, sql);
+                            // The text as given, but for the casts.
+                            assert_eq!(exec.sql.replace("::bigint", "").replace("::float8", ""), sql);
                             assert_eq!(exec.render(), text, "{sql} with {params:?}");
                             // `$n`'s literal at `n - 1`; one no placeholder
                             // names, empty.
@@ -1389,15 +1988,15 @@ mod tests {
         let max = rastcp::exec::MAX_RENDERED;
         // `SELECT ` + the quoted literal: 7 + len + 2 bytes rendered.
         let at_limit = "x".repeat(max - 9);
-        let request = exec_request_with("SELECT $1", 1, |_, out| push_param(out, &Param::Text(&at_limit)))
+        let request = exec_request_with("SELECT $1", 1, |_| Param::Text(&at_limit))
             .unwrap()
             .expect("at the limit, an EXEC request");
         let exec = rastcp::exec::decode(&request).unwrap().expect("the server takes it");
         assert_eq!(exec.render().len(), max);
         let past = "x".repeat(max - 8);
-        assert!(exec_request_with("SELECT $1", 1, |_, out| push_param(out, &Param::Text(&past))).unwrap().is_none());
+        assert!(exec_request_with("SELECT $1", 1, |_| Param::Text(&past)).unwrap().is_none());
         let value = "y".repeat(100_000);
         let sql = format!("SELECT {}", vec!["$1"; 100].join(", "));
-        assert!(exec_request_with(&sql, 1, |_, out| push_param(out, &Param::Text(&value))).unwrap().is_none());
+        assert!(exec_request_with(&sql, 1, |_| Param::Text(&value)).unwrap().is_none());
     }
 }

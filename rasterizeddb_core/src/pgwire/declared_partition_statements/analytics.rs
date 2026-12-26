@@ -35,6 +35,7 @@ impl Own {
             ConnectionLimits::default(),
         );
         state.system_catalog = true;
+        state.engines_job = true;
         state.lock_timeout_ms = Some(WAIT_MS);
         Own { database: database.clone(), state }
     }
@@ -305,6 +306,9 @@ async fn make_them(
         if let Err(e) = privileges::put(database, &row, state.current_tx()).await {
             return Ok(Err(engine(e)));
         }
+        if let Err(e) = privileges::mark_asked(database, &partition, &owner, state.current_tx()).await {
+            return Ok(Err(engine(e)));
+        }
         *loaded = match load(database, state, &name).await {
             Ok(Some(again)) => again,
             Ok(None) => return Ok(Err(not_partitioned(database, &name))),
@@ -340,6 +344,12 @@ async fn make_beside(
     let Some(mut parent) = dp::load(database, name, key_kind, None).await.map_err(engine)?.filter(same) else {
         return Ok(None);
     };
+    // (A name that is no role's is a superuser's.)
+    let rows = privileges::load_shared(database, None).await.map_err(engine)?;
+    let plain_owner = match privileges::owner_of(&rows, name) {
+        Some(owner) => crate::auth::lookup_role_in(database, owner, None).await.filter(|role| !role.is_superuser),
+        None => None,
+    };
     let mut known = held(database, &parent).await;
     let mut made = Vec::new();
     for &spot in missing {
@@ -348,7 +358,15 @@ async fn make_beside(
         }
         let (from, to) = stretch_for(options, kind, &known, spot.1)?;
         let (partition, written, bound) = named(database, name, kind, spot, from, to);
-        own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await?;
+        // As the table's owner, no superuser unless it is one: its DEFAULTs
+        // and CHECKs are read as they are declared, and the functions in them.
+        let job = own.state.principal.clone();
+        if let Some(owner) = &plain_owner {
+            own.state.principal = Principal { name: owner.name.clone(), superuser: false, authenticated: true };
+        }
+        let ran = own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await;
+        own.state.principal = job;
+        ran?;
         known.push(Held { from, to, rows: 0 });
         parent.partitions.push(Partition { name: partition.clone(), bound, written });
         made.push(partition);
@@ -935,6 +953,51 @@ pub(crate) async fn rows_of(
                     n(c.columnar_bytes),
                     n(c.total_bytes),
                 ]);
+            }
+        }
+    }
+    // What a job failed with may name a value of a row: the table's owner's
+    // to read, and a superuser's.
+    if let Some(at) = columns_of(view).and_then(|columns| columns.iter().position(|(name, _)| *name == "last_error"))
+        && out.iter().any(|row| !matches!(row[at], V::N))
+        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+    {
+        let rights = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| e.to_string())?;
+        for row in &mut out {
+            if !matches!(&row[0], V::T(table) if crate::core::rql::privileges::owns(&rights, &who.user, table)) {
+                row[at] = V::N;
+            }
+        }
+    }
+    // How many NULLs a column holds, and how its values are stored, are told
+    // to who may read the column, and to nobody policies hold on the table,
+    // as PostgreSQL's `pg_stats` tells them.
+    if view == "pg_rdb_columnar_columns"
+        && !out.is_empty()
+        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+    {
+        use crate::core::rql::{policies, privileges};
+        let rights = privileges::load_shared(database, tx).await?;
+        let above = policies::all_parents(database, tx).await?;
+        // Of the partition last seen, whose columns stand together: its
+        // name, whether all of it may be read, and the columns that may.
+        let mut last: Option<(String, bool, Vec<String>)> = None;
+        for row in &mut out {
+            let [V::T(table), V::T(partition), V::T(column), encodings, nulls, _] = row.as_mut_slice() else { continue };
+            if last.as_ref().is_none_or(|(name, ..)| *name != *partition) {
+                let held = policies::holds(&rights, &above, &who.user, partition) || policies::holds(&rights, &above, &who.user, table);
+                let names = [table.as_str(), partition.as_str()];
+                let whole = !held && names.iter().any(|name| privileges::allows(&rights, &who.user, name, "SELECT"));
+                let some = match held || whole {
+                    true => Vec::new(),
+                    false => names.iter().flat_map(|name| privileges::granted_columns(&rights, &who.user, name, "SELECT")).collect(),
+                };
+                last = Some((partition.clone(), whole, some));
+            }
+            let readable = last.as_ref().is_some_and(|(_, whole, some)| *whole || some.iter().any(|c| c.eq_ignore_ascii_case(column)));
+            if !readable {
+                *encodings = V::N;
+                *nulls = V::N;
             }
         }
     }

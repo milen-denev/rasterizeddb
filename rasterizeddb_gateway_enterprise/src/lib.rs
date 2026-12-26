@@ -13,7 +13,7 @@ pub mod traffic;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rasterizeddb_gateway::hooks::{Pin, RouteWatch, UserRouting};
 
@@ -39,20 +39,22 @@ pub struct Routes {
     table: RwLock<BTreeMap<(String, String), Arc<Entry>>>,
     /// Raised by every change, for the API.
     epoch: AtomicU64,
+    /// The shards the table names, and the epoch they were read at.
+    used: Mutex<(u64, Vec<u32>)>,
     /// `require`: an unmapped login is refused.
     require: bool,
 }
 
 impl Routes {
     pub fn open(path: &std::path::Path, require: bool) -> Result<Routes, String> {
-        let r = Routes { path: Some(path.to_path_buf()), table: RwLock::new(BTreeMap::new()), epoch: AtomicU64::new(0), require };
+        let r = Routes { path: Some(path.to_path_buf()), table: RwLock::new(BTreeMap::new()), epoch: AtomicU64::new(0), used: Mutex::default(), require };
         r.reload()?;
         Ok(r)
     }
 
     /// Routes kept by the configuration API ([`Routes::set`]), none yet.
     pub fn held(require: bool) -> Routes {
-        Routes { path: None, table: RwLock::new(BTreeMap::new()), epoch: AtomicU64::new(0), require }
+        Routes { path: None, table: RwLock::new(BTreeMap::new()), epoch: AtomicU64::new(0), used: Mutex::default(), require }
     }
 
     /// Whether these routes come from a file (the API leaves them alone).
@@ -167,6 +169,27 @@ impl UserRouting for Routes {
         self.epoch.load(Ordering::Acquire)
     }
 
+    fn shards(&self) -> Vec<u32> {
+        // Every change raises the epoch after it is made, so what was read
+        // under an older one is read again. No route has none (epoch 0).
+        let now = self.epoch.load(Ordering::Acquire);
+        let mut used = self.used.lock().unwrap();
+        if used.0 != now {
+            let t = self.table.read().unwrap();
+            let mut ids: Vec<u32> = t
+                .values()
+                .filter_map(|e| match &*e.pin.read().unwrap() {
+                    Pin::Shard(id) | Pin::Paused(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            *used = (now, ids);
+        }
+        used.1.clone()
+    }
+
     fn watch(&self, database: &str, role: &str) -> Option<Arc<RouteWatch>> {
         self.entry(database, role).map(|e| e.watch.clone())
     }
@@ -197,6 +220,21 @@ mod tests {
         r.set("acme", "*", None);
         assert!(matches!(r.pin("acme", "app"), Pin::Refuse(_)), "require: an unmapped login is refused");
         assert_eq!(globex.version(), vg);
+    }
+
+    #[test]
+    fn routes_name_the_shards_in_use() {
+        let r = Routes::held(true);
+        assert!(r.shards().is_empty());
+        r.set("acme", "*", Some(Pin::Shard(4)));
+        r.set("globex", "*", Some(Pin::Paused(1)));
+        r.set("initech", "*", Some(Pin::Shard(4)));
+        r.set("barred", "*", Some(Pin::Refuse("no".into())));
+        assert_eq!(r.shards(), [1, 4]);
+        r.set("globex", "*", Some(Pin::Shard(2)));
+        assert_eq!(r.shards(), [2, 4], "a moved route");
+        r.set("globex", "*", None);
+        assert_eq!(r.shards(), [4]);
     }
 
     #[test]

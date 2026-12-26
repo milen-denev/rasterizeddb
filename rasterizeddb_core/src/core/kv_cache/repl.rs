@@ -985,7 +985,7 @@ mod tests {
         let mut bytes = Vec::new();
         let mut shipped = Vec::new();
         {
-            let mut out = Resp { out: &mut bytes, v3 };
+            let mut out = Resp::new(&mut bytes, v3);
             if spec.is(commands::BLOCKING) {
                 let hashes: Vec<u64> = spec.keys(&args).iter().map(|k| store.hash(k)).collect();
                 let mut pinned = Pinned::lock(store, &hashes);
@@ -1276,7 +1276,7 @@ mod tests {
     fn resp_replies_parse_back() {
         let _settings = settings();
         let mut bytes = Vec::new();
-        let mut r = Resp { out: &mut bytes, v3: true };
+        let mut r = Resp::new(&mut bytes, true);
         r.map(1);
         r.bulk(b"k");
         r.double(1.5);

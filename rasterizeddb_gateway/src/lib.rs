@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+mod answers;
 #[cfg(feature = "config_api")]
 pub mod api;
 #[cfg(feature = "config_api")]
@@ -37,6 +38,7 @@ pub mod firewall;
 pub mod handover;
 pub mod hooks;
 pub mod limits;
+pub mod login_keys;
 pub mod meter;
 mod kv;
 #[cfg(feature = "native")]
@@ -91,6 +93,13 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let mut cfg = cfg;
     // Hybrid ML-KEM-768 key exchange first (RDB_TLS_KEY_EXCHANGE).
     rastcp::tls::install_default_provider();
+    // A client holds two descriptors (the connection, and the handle that
+    // tells whether it is still there), and a stock unit's soft limit is 1,024.
+    if let Some((before, after)) = rastcp::peer::raise_descriptor_limit()
+        && before != after
+    {
+        log::info!("descriptors: soft limit raised from {before} to {after}");
+    }
     // The admin endpoint, the configuration API, the native front end and
     // the signal watcher share one small runtime of their own, off the
     // cores' paths.
@@ -196,6 +205,19 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(feature = "tls")]
     let tls = client_tls(&cfg)?;
     hooks.limits.set_defaults(cfg.database_limits());
+    hooks.limits.set_shares(limits::Shares {
+        messages: cfg.database_large_share(),
+        replies: cfg.database_reply_share(),
+        kept: cfg.database_session_share(),
+    });
+    let token_file = cfg.api_token_file.as_deref().filter(|_| cfg.api_listen.is_some());
+    let (salt_secret, is_secret) = scram::salt_secret(cfg.login_salt_secret_file.as_deref(), token_file, map.cluster_id())?;
+    if !is_secret && cfg.auth == config::AuthMode::Scram && cfg.user_routing != UserRoutingMode::Off {
+        log::warn!(
+            "login_salt_secret_file is not set: the salts that unknown roles are answered with follow from the cluster's id alone, \
+             so whoever knows that id can tell which roles exist. Name a file of random bytes, the same on every gateway of the cluster"
+        );
+    }
     let shared = Arc::new(Shared {
         map: MapHolder::new(map, epoch_file)?,
         templates: SharedTemplates::new(cfg.template_cache_shared),
@@ -207,9 +229,13 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
+        large: pg::LargeMemory::new(cfg.large_memory(), cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: scram::random_bytes::<32>(),
+        salt_secret,
+        ended: Default::default(),
+        proven: Default::default(),
+        logins: Default::default(),
         #[cfg(feature = "tls")]
         tls,
         cfg,
@@ -528,6 +554,40 @@ fn serve_here(core: &Rc<core::Core>, balance: &Arc<Balance>, id: usize, stream: 
     });
 }
 
+/// What a core does about once a second. It waits for no shard: whatever
+/// asks one has a task of its own, so that one that is down holds up neither
+/// the counters nor another shard's links and sessions.
+fn each_second(core: &Rc<crate::core::Core>) {
+    core.publish();
+    // Links with nothing to say are kept open: a transaction may wait on one.
+    for link in core.quiet_links() {
+        let core = core.clone();
+        tokio::task::spawn_local(async move { link.keep_alive(&core).await });
+    }
+    // Idle shard sessions kept too long are closed, each shard's in turn.
+    let mut by_shard: std::collections::HashMap<u32, Vec<_>> = std::collections::HashMap::new();
+    for (shard, id, route) in core.expired_idle() {
+        by_shard.entry(shard).or_default().push((id, route));
+    }
+    for (shard, sessions) in by_shard {
+        let core = core.clone();
+        tokio::task::spawn_local(async move {
+            let mut down = false;
+            for (id, route) in sessions {
+                // A shard that cannot be reached has closed them itself, with
+                // the connection they were opened on.
+                if !down && let Ok(link) = core.link(shard) {
+                    let closed = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
+                    down = matches!(closed, Err(crate::core::CallError::Down(_)));
+                }
+                if let Some(w) = route {
+                    w.pool(false);
+                }
+            }
+        });
+    }
+}
+
 /// One core: its runtime, its listeners and its sessions.
 fn worker(
     id: usize,
@@ -589,16 +649,7 @@ fn worker(
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
-                    core.publish();
-                    // Idle shard sessions kept too long are closed.
-                    for (shard, id, route) in core.expired_idle() {
-                        if let Ok(link) = core.link(shard) {
-                            let _ = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
-                        }
-                        if let Some(w) = route {
-                            w.pool(false);
-                        }
-                    }
+                    each_second(&core);
                 }
             });
         }
@@ -774,9 +825,13 @@ fn probe_shared(cfg: Config) -> Shared {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
+        large: pg::LargeMemory::new(cfg.large_memory(), cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: [0; 32],
+        salt_secret: [0; 32],
+        ended: Default::default(),
+        proven: Default::default(),
+        logins: Default::default(),
         #[cfg(feature = "tls")]
         tls: None,
         cfg,

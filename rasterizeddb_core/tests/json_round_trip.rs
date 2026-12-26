@@ -6,6 +6,8 @@
 //! this file guards is silent: the document comes back well-formed and
 //! plausible, with `[1,2]` turned into `["1","2"]`.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

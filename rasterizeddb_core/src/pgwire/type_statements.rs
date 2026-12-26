@@ -40,13 +40,48 @@ async fn replace_constraint(
         let ran = if ddl {
             view_statements::run_internal_ddl(database, state, &sql).await?
         } else {
-            view_statements::run_internal(database, state, &sql).await?
+            // The type's owner's to change, in whoever's table.
+            run_step_on(database, state, table, crate::core::rights::READ | crate::core::rights::UPDATE, &sql).await?
         };
         if let Err(e) = ran {
             return Ok(Err(e));
         }
     }
     Ok(Ok(()))
+}
+
+/// Runs `sql`, the engine's own `SELECT` or `UPDATE` of `table`, for the owner
+/// of a type or domain its rows have, whoever's the table is. What a client's
+/// expression in it reads besides is asked for as ever: whether a row fails
+/// would tell of it.
+async fn run_step_on(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    bits: u8,
+    sql: &str,
+) -> io::Result<Result<String, String>> {
+    let rights = state.rights.clone();
+    if let Some(rights) = &rights {
+        rights.note_step_on(Some(table), bits);
+    }
+    let ran = view_statements::run_internal(database, state, sql).await;
+    if let Some(rights) = &rights {
+        rights.note_step_on(None, 0);
+    }
+    ran
+}
+
+/// Deletes what the privilege catalogue holds of the dropped `kind` `name`,
+/// its owner's row among it.
+async fn forget_rights(
+    database: &Arc<Database>,
+    kind: &str,
+    name: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Result<(), String> {
+    let key = crate::auth::quote(&format!("@{kind}:{name}"));
+    crate::core::rql::privileges::delete_where(database, &format!("relation = {key}"), tx).await
 }
 
 /// The enum columns, without those of a table this block drops at its end
@@ -138,6 +173,10 @@ where
             }
             for name in dropping {
                 if let Err(e) = user_types::remove(database, &name, tx).await {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
+                // Who owned it goes with it.
+                if let Err(e) = forget_rights(database, "type", &name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
             }
@@ -238,11 +277,36 @@ async fn apply_change(
     if let Err(e) = user_types::store(database, new, Some(old_name), tx).await {
         return Ok(Err(e));
     }
+    // Who owns it is kept under its new name.
+    if old_name != new.name {
+        let (old, renamed) = (format!("@type:{old_name}"), format!("@type:{}", new.name));
+        if let Err(e) = crate::core::rql::privileges::rename(database, &old, &renamed, tx).await {
+            return Ok(Err(e));
+        }
+    }
     let columns: Vec<(String, String)> = live_enum_columns(database, state)
         .into_iter()
         .filter(|(_, _, t)| t == old_name)
         .map(|(table, column, _)| (table, column))
         .collect();
+    // To PostgreSQL a label's new name changes no row: no trigger of the
+    // tables fires, in whose body the type's owner would run another's text.
+    let held_off = state.triggers_suppressed.len();
+    state.triggers_suppressed.extend(columns.iter().map(|(table, _)| table.clone()));
+    let changed = change_columns(database, state, old_name, new, rename, columns).await;
+    state.triggers_suppressed.truncate(held_off);
+    changed
+}
+
+/// The part of [`apply_change`] that is each column's.
+async fn change_columns(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    old_name: &str,
+    new: &EnumType,
+    rename: Option<(String, String)>,
+    columns: Vec<(String, String)>,
+) -> io::Result<Result<(), String>> {
     for (table, column) in columns {
         let update = rename.as_ref().map(|(from, to)| {
             use crate::auth::quote;
@@ -355,6 +419,9 @@ where
                 if let Err(e) = domains::remove(database, &name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
+                if let Err(e) = forget_rights(database, "domain", &name, tx).await {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
             }
             send_command_complete(stream, verb).await
         }
@@ -447,7 +514,7 @@ async fn alter_domain(
             for (table, column) in &columns {
                 let test = domains::value_as(expr, &quote_ident(column));
                 let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
-                match view_statements::run_internal(database, state, &probe).await? {
+                match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err((
                             "23514",
@@ -508,11 +575,21 @@ async fn alter_domain(
                 return Ok(Err(("42710", format!("constraint \"{to}\" for domain {name} already exists"))));
             }
             for (table, column) in &columns {
+                // The column's constraint as it is kept: a query in the
+                // domain's was answered when the column was made.
+                let kept = database.schema_view(table).and_then(|v| {
+                    let name = check_name(column, from);
+                    v.schema().checks.iter().find(|c| !c.is_deleted && c.name == name).map(|c| c.expression.clone())
+                });
+                let kept = match kept {
+                    Some(kept) => kept,
+                    None if policy_paths::holds_a_query(&expr) => continue,
+                    None => domains::value_as(&expr, &quote_ident(column)),
+                };
                 statements.push(format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})",
+                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({kept})",
                     quote_ident(table),
-                    quote_ident(&check_name(column, to)),
-                    domains::value_as(&expr, &quote_ident(column))
+                    quote_ident(&check_name(column, to))
                 ));
                 if has_constraint(table, &check_name(column, from)) {
                     statements.push(format!(
@@ -539,7 +616,7 @@ async fn alter_domain(
             }
             for (table, column) in &columns {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
-                match view_statements::run_internal(database, state, &probe).await? {
+                match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err(("23502", format!("column \"{column}\" of table \"{table}\" contains null values"))));
                     }
@@ -635,6 +712,10 @@ async fn alter_domain(
                     ));
                     statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&constraint)));
                 }
+            }
+            let (from, renamed) = (format!("@domain:{old}"), format!("@domain:{to}"));
+            if let Err(e) = crate::core::rql::privileges::rename(database, &from, &renamed, tx).await {
+                return Ok(Err((sqlstate_for(&e), e)));
             }
             domain.name = to.clone();
         }

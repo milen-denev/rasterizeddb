@@ -65,6 +65,18 @@ pub mod mock_table;
 pub mod large_memory;
 /// `--memory-limit`: end a statement before the kernel ends the server.
 pub mod memory_guard;
+/// The stack that is left, for everything that calls itself.
+pub mod stack_limit;
+/// Sockets are answered while statements compute.
+pub mod pulse;
+/// A database's own limits, the same on every front end.
+pub mod tenant_limits;
+/// Connections that have not logged in yet.
+pub mod arrivals;
+/// Large commands still being received are counted, and may be closed.
+pub mod receive;
+/// What sessions keep (prepared statements, variables) has a total.
+pub(crate) mod kept;
 pub mod mvcc;
 pub mod pg_ops;
 pub mod pg_types;
@@ -78,6 +90,8 @@ pub mod query_stats;
 /// Cutting statement text at a secret, for every surface that keeps one.
 pub mod redact;
 pub mod row;
+/// What a role's statement may open, asked again where a table is opened.
+pub(crate) mod rights;
 pub mod rql;
 pub mod similar_to;
 /// The transaction's and the statement's start, which `now()` and

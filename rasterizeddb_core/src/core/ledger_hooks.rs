@@ -138,6 +138,22 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// error means nothing commits and the caller aborts.
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String>;
 
+    /// What the surviving `members` of a transaction being prepared in two
+    /// phases have pending, which only memory holds: kept with it, for a
+    /// commit after a restart ([`Self::put_pending_back`]). It stays pending.
+    /// `None` when there is nothing; an error where a commit now would be
+    /// refused, and the transaction is then not prepared.
+    fn copy_pending(&self, _store: &str, _members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
+    /// Makes what [`Self::copy_pending`] read pending again for the prepared
+    /// transaction `members`, about to commit: unless it still is, or the
+    /// chain has it from an attempt before this one.
+    fn put_pending_back(&self, _store: &str, _members: &[(TxId, bool)], _kept: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Forgets anything `tx` left pending (it aborted).
     fn discard(&self, tx: TxId);
 
@@ -242,6 +258,12 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
         (**self).prepare_commit(store, members)
     }
+    fn copy_pending(&self, store: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+        (**self).copy_pending(store, members)
+    }
+    fn put_pending_back(&self, store: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+        (**self).put_pending_back(store, members, kept)
+    }
     fn discard(&self, tx: TxId) {
         (**self).discard(tx)
     }
@@ -289,12 +311,13 @@ pub struct LedgerRequest<'a> {
     /// verifier): what a vault's change is audited at the commit of, and
     /// forgotten at the abort of (`LedgerHooks::prepare_commit`, `discard`).
     pub tx: TxId,
-    /// Whether a transaction is known to have aborted (`None` where no
-    /// outcome log is at hand, the offline verifier). A chain entry is
-    /// written before its commit, which can still fail (the replication
-    /// record, a crash before the outcome is durable): VERIFY passes over
-    /// such an entry rather than report its rows "missing".
-    pub aborted: Option<&'a (dyn Fn(TxId) -> bool + Sync)>,
+    /// Whether a transaction the chain names aborted, or has not ended
+    /// (`Database::chained_tx_aborted`), or why that cannot be read; `None`
+    /// where no outcome log is at hand. A chain entry is written before its
+    /// commit, which can still fail (the replication record, a crash before
+    /// the outcome is durable): VERIFY passes over such an entry rather than
+    /// report its rows "missing".
+    pub aborted: Option<&'a (dyn Fn(TxId) -> Result<bool, String> + Sync)>,
 }
 
 /// What a ledger statement returns.
@@ -317,8 +340,9 @@ tokio::task_local! {
     /// the wire front end around each statement. A vault read is audited as
     /// this role, and the ledger's administrative statements are checked
     /// against it. Unset (a path that never says), the role is unknown, and
-    /// those statements are refused.
-    static SESSION: (String, bool);
+    /// those statements are refused. Last, whether it speaks for the server's
+    /// operator ([`speaks_for_the_operator`]).
+    static SESSION: (String, bool, bool);
 }
 
 tokio::task_local! {
@@ -338,14 +362,23 @@ pub fn vault_write_active() -> bool {
     VAULT_WRITE.try_with(|_| ()).is_ok()
 }
 
-/// Runs `f` as `role`.
-pub async fn with_session<F: std::future::Future>(role: String, superuser: bool, f: F) -> F::Output {
-    SESSION.scope((role, superuser), f).await
+/// Runs `f` as `role`; `operator`: it speaks for the server's operator
+/// (`policy_hooks::speaks_for_the_operator`).
+pub async fn with_session<F: std::future::Future>(role: String, superuser: bool, operator: bool, f: F) -> F::Output {
+    SESSION.scope((role, superuser, operator), f).await
 }
 
 /// The role running this statement, if the front end said.
 pub fn session() -> Option<(String, bool)> {
-    SESSION.try_with(|s| s.clone()).ok()
+    SESSION.try_with(|(role, superuser, _)| (role.clone(), *superuser)).ok()
+}
+
+/// Whether the statement running speaks for the server's operator, if the
+/// front end said who runs it. Not the same as a superuser where a tenancy
+/// policy is installed: a superuser of a customer's database reads that
+/// database's data, and names nothing of the server's.
+pub fn speaks_for_the_operator() -> Option<bool> {
+    SESSION.try_with(|(_, _, operator)| *operator).ok()
 }
 
 /// [`LedgerHooks::on_insert`], for a special table.
@@ -391,6 +424,20 @@ pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), Strin
             if h.has_pending(&ids) { h.prepare_commit(store, members) } else { Ok(()) }
         }
         None => Ok(()),
+    }
+}
+
+/// [`LedgerHooks::copy_pending`]; `None` without installed hooks.
+pub fn copy_pending(store: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+    HOOKS.get().map_or(Ok(None), |h| h.copy_pending(store, members))
+}
+
+/// [`LedgerHooks::put_pending_back`], refused without installed hooks: the
+/// rows would be committed with no chain entry.
+pub fn put_pending_back(store: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+    match HOOKS.get() {
+        Some(h) => h.put_pending_back(store, members, kept),
+        None => Err("0A000: a transaction that wrote a ledger table needs the enterprise build with feature `ledger`".to_string()),
     }
 }
 

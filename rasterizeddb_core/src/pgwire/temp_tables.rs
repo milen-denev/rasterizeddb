@@ -188,7 +188,7 @@ where
         }
         Err(e) => {
             let e = e.replace(&format!("\"{real}\""), &format!("\"{}\"", "<temporary>"));
-            send_error_response(stream, sqlstate_for(&e), &e).await?;
+            refuse_message(&mut state.error_in_batch, stream, sqlstate_for(&e), &e).await?;
         }
     }
     Ok(true)

@@ -101,6 +101,7 @@ pub mod row_lock;
 /// partitions under one snapshot.
 pub(crate) mod row_source;
 pub mod sequence;
+pub mod sequence_rights;
 pub(crate) mod shadow_lock;
 /// Combining the branches of a `UNION`.
 pub mod set_ops;
@@ -113,16 +114,20 @@ pub mod window;
 pub mod views;
 pub mod vector_sql;
 pub mod analytics;
+pub(crate) mod applied_names;
 pub mod rollups;
 pub mod declared_partitions;
 pub mod publications;
 pub mod sequence_catalog;
 pub mod functions;
+pub(crate) mod call_scope;
+pub(crate) mod call_sites;
 pub(crate) mod plpgsql_inline;
 pub mod triggers;
 pub mod merge;
 pub mod policies;
 pub mod privileges;
+pub mod routine_rights;
 
 #[cfg(test)]
 mod rename_column_tests;

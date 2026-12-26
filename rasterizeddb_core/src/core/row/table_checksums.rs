@@ -4,6 +4,7 @@
 use log::error;
 
 use super::Table;
+use crate::core::index_store::gate;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::FROZEN_TX;
 use crate::core::row::row_pointer::{ROW_POINTER_RECORD_LEN, RowPointerIterator};
@@ -297,16 +298,30 @@ impl<S: StorageIO> Table<S> {
     /// Writes a peer's copy of a damaged row back over it.
     ///
     /// Only a copy whose bytes hash to the row's checksum entry, as it is now,
-    /// and that `choose` takes for the row. Inside the reader barrier and on a
-    /// pointer read again here: a row still visible cannot have its extent
+    /// and that `choose` takes for the row. A write path like the others: the
+    /// write watch, a ticket and the compaction gate, in their order, before
+    /// the pointer is read and until the bytes are read back. A compaction
+    /// waits for no reader, and one that moved another row to this position
+    /// meanwhile had that row written over. Inside the reader barrier too, and
+    /// on a pointer read again here: a row still visible cannot have its extent
     /// handed to another row until this leaves, and a row an update moved is
     /// left alone. The bytes go through the table's log like any in-place
     /// write and are durable when this returns `Repaired`; read back after.
+    ///
+    /// The caller holds none of those locks (`replication::repair`, which
+    /// asks the peers first).
     pub async fn repair_row(&self, row: DamagedRow, candidates: &[Vec<u8>]) -> Result<RepairOutcome, String> {
         let d = self.data().map_err(|e| format!("{e:?}"))?;
         let Some(sums) = d.checksums.clone() else {
             return Ok(RepairOutcome::NothingToDo);
         };
+        let _watch = self.enter_write().await.map_err(|e| format!("{e:?}"))?;
+        let _ticket = gate::ticket(&self.gate, self.family()).await.map_err(|e| e.to_string())?;
+        let _gate = self.compaction_gate.read().await;
+        // Its files are another instance's, or about to be deleted.
+        if d.seal.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("the table was changed or dropped since the damage was found".to_string());
+        }
         let _read = d.readers.enter();
         let mut rec = vec![0u8; ROW_POINTER_RECORD_LEN];
         let mut at = row.slot * ROW_POINTER_RECORD_LEN as u64;

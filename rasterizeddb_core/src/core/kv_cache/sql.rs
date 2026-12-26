@@ -283,20 +283,41 @@ pub fn result_fields(sql: &str) -> Vec<(String, DbType)> {
     }
 }
 
+/// Whether a command changes the process's settings, writes files, or
+/// empties every numbered database: `resp`'s `administers`, for SQL.
+fn administers(spec: &Spec, args: &[Vec<u8>]) -> bool {
+    match spec.cmd {
+        Cmd::Save | Cmd::BgSave | Cmd::FlushAll => true,
+        Cmd::Config => !args.get(1).is_some_and(|sub| eq(sub, b"GET")),
+        _ => false,
+    }
+}
+
 /// Runs a `KV` statement and encodes its rows (or its error) the way the
 /// executor's other surfaces do.
-pub async fn execute(sql: &str, handle: &super::KvCacheHandle) -> Vec<u8> {
-    match run(sql, handle).await {
+///
+/// `process_admin` is whether the session administers the process
+/// (`policy_hooks::session_is_process_admin`). Asked of the command as this
+/// reader parsed it, however it was spelled: the front ends' own check reads
+/// the statement's text.
+pub async fn execute(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> Vec<u8> {
+    match run(sql, handle, process_admin).await {
         Ok(rows) => encode_rows(rows),
         Err(message) => failure(&message),
     }
 }
 
-async fn run(sql: &str, handle: &super::KvCacheHandle) -> Result<Vec<Vec<Cell>>, String> {
+async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> Result<Vec<Vec<Cell>>, String> {
     let (args, binary) = statement(sql)?;
     let (spec, shape) = plan(&args)?;
+    if !process_admin && administers(spec, &args) {
+        return Err(format!(
+            "permission denied: KV {} administers the server",
+            spec.name.to_ascii_uppercase()
+        ));
+    }
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    let mut out = Collect::default();
+    let mut out = if spec.is(commands::WRITE) { Collect::default() } else { Collect::bounded() };
     match spec.cmd {
         Cmd::Save => {
             let handle = handle.clone();
@@ -340,7 +361,7 @@ async fn run(sql: &str, handle: &super::KvCacheHandle) -> Result<Vec<Vec<Cell>>,
         // A write on a replicating node is recorded for the peers.
         _ if spec.is(SERVER) => match spec.is(commands::WRITE).then(|| super::repl::capturing(handle)).flatten() {
             Some(replication) => super::repl::run_server_write(replication, handle, 0, spec, &refs, &mut out),
-            None => super::server::run(spec, handle, 0, &refs, &mut out),
+            None => super::server::run_as(spec, handle, 0, &refs, &mut out, process_admin),
         },
         _ => {
             let store = handle.db(0);
@@ -352,6 +373,9 @@ async fn run(sql: &str, handle: &super::KvCacheHandle) -> Result<Vec<Vec<Cell>>,
                 }
             }
         }
+    }
+    if let Some(e) = out.refused() {
+        return Err(e);
     }
     rows_of(out.take(), shape, binary)
 }

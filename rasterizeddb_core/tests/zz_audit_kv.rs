@@ -1,4 +1,6 @@
 //! TEMPORARY audit reproducers for the kv storage driver. Delete before finishing.
+
+#![recursion_limit = "256"]
 #![cfg(feature = "kv_storage")]
 
 use std::io;

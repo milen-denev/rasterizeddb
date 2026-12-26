@@ -36,6 +36,9 @@ const GUARD: i64 = 16;
 /// argument's integer; past it, through `exp(n · ln(x))` at a working
 /// precision wide enough for the result.
 const EXACT_POWER_DIGITS: u64 = 4000;
+/// The same for a result of thousands of digits, where the series over as
+/// many take minutes and the power itself milliseconds: `10 ^ 100000`.
+const EXACT_LONG_POWER_DIGITS: u64 = 400_000;
 
 pub(crate) const LOG_OF_ZERO: &str = "cannot take logarithm of zero";
 pub(crate) const LOG_OF_NEGATIVE: &str = "cannot take logarithm of a negative number";
@@ -154,12 +157,13 @@ fn estimate_ln_dweight(x: &WideNum) -> i64 {
 }
 
 /// `ln(2)` at `w` places: `2·atanh(1/3)`.
-fn ln2(w: i64) -> BigInt {
+fn ln2(w: i64) -> Result<BigInt, String> {
     let f = pow10(w);
     let mut term = &f / 3u32;
     let mut sum = term.clone();
     let mut k = 1u32;
     loop {
+        look(w, k)?;
         term /= 9u32;
         if term.is_zero() {
             break;
@@ -167,12 +171,19 @@ fn ln2(w: i64) -> BigInt {
         sum += &term / (2 * k + 1);
         k += 1;
     }
-    sum * 2u32
+    Ok(sum * 2u32)
+}
+
+/// Whether the statement may go on, asked in the loops of a value of `w`
+/// digits: each turn of a long one, whose step takes milliseconds, and
+/// now and then of a short one.
+fn look(w: i64, turn: u32) -> Result<(), String> {
+    if w > 2000 || turn % 256 == 0 { crate::core::cancel::go_on() } else { Ok(()) }
 }
 
 /// `ln(x)` at `w` places, for `x > 0` at `w` places: `x = 2^j · y` with `y`
 /// within a third of one, and `ln(y) = 2·atanh((y-1)/(y+1))`.
-fn ln_fixed(x: &BigInt, w: i64) -> BigInt {
+fn ln_fixed(x: &BigInt, w: i64) -> Result<BigInt, String> {
     let f = pow10(w);
     let shifted = |j: i64| if j >= 0 { x >> (j as usize) } else { x << ((-j) as usize) };
     let mut j = x.bits() as i64 - f.bits() as i64;
@@ -192,6 +203,7 @@ fn ln_fixed(x: &BigInt, w: i64) -> BigInt {
     let mut sum = z;
     let mut k = 1u32;
     loop {
+        look(w, k)?;
         term = div_round(&(&term * &z2), &f);
         if term.is_zero() {
             break;
@@ -199,21 +211,22 @@ fn ln_fixed(x: &BigInt, w: i64) -> BigInt {
         sum += &term / (2 * k + 1);
         k += 1;
     }
-    sum * 2u32 + ln2(w) * j
+    Ok(sum * 2u32 + ln2(w)? * j)
 }
 
 /// `e^x` at `w` places, for `x` at `w` places: `x = n·ln(2) + r`, `e^r` by its
 /// series over `r / 2^10` squared back ten times, shifted by `n`.
-fn exp_fixed(x: &BigInt, w: i64) -> BigInt {
+fn exp_fixed(x: &BigInt, w: i64) -> Result<BigInt, String> {
     const HALVINGS: usize = 10;
     let f = pow10(w);
-    let l2 = ln2(w);
+    let l2 = ln2(w)?;
     let n = div_round(x, &l2);
     let r = div_round(&(x - &n * &l2), &(BigInt::one() << HALVINGS));
     let mut sum = f.clone();
     let mut term = f.clone();
     let mut i = 1u32;
     loop {
+        look(w, i)?;
         term = div_round(&(&term * &r), &(&f * i));
         if term.is_zero() {
             break;
@@ -222,14 +235,15 @@ fn exp_fixed(x: &BigInt, w: i64) -> BigInt {
         i += 1;
     }
     for _ in 0..HALVINGS {
+        look(w, 1)?;
         sum = div_round(&(&sum * &sum), &f);
     }
     let n = n.to_i64().expect("|x| is bounded by the callers' overflow tests");
-    if n >= 0 {
+    Ok(if n >= 0 {
         sum << (n as usize)
     } else {
         div_round(&sum, &(BigInt::one() << ((-n) as usize)))
-    }
+    })
 }
 
 /// `exp(numeric)`.
@@ -242,7 +256,7 @@ pub(crate) fn exp(x: &WideNum) -> Result<AnyNum, String> {
         return if val > 0.0 { Err(OVERFLOW.to_string()) } else { Ok(zero_at(rscale)) };
     }
     let w = rscale + GUARD + weight.max(0.0) as i64 + 4;
-    finish(&exp_fixed(&fixed(x, w), w), w, rscale)
+    finish(&exp_fixed(&fixed(x, w), w)?, w, rscale)
 }
 
 fn check_log_argument(x: &WideNum) -> Result<(), String> {
@@ -258,7 +272,7 @@ pub(crate) fn ln(x: &WideNum) -> Result<AnyNum, String> {
     check_log_argument(x)?;
     let rscale = result_scale((MIN_SIG_DIGITS - estimate_ln_dweight(x)).max(i64::from(x.s)));
     let w = rscale + GUARD + 4;
-    finish(&ln_fixed(&fixed(x, w), w), w, rscale)
+    finish(&ln_fixed(&fixed(x, w), w)?, w, rscale)
 }
 
 /// `log(base, x)`: `log_var`. `log(x)` and `log10(x)` are `log(10, x)`.
@@ -273,7 +287,7 @@ pub(crate) fn log(base: &WideNum, x: &WideNum) -> Result<AnyNum, String> {
     // A base near one has a tiny logarithm, which magnifies the error in the
     // dividend's; and a large quotient needs places for its integer digits.
     let w = rscale + GUARD + 4 + (-base_weight).max(0) + (x_weight - base_weight).max(0);
-    let (lb, lx) = (ln_fixed(&fixed(base, w), w), ln_fixed(&fixed(x, w), w));
+    let (lb, lx) = (ln_fixed(&fixed(base, w), w)?, ln_fixed(&fixed(x, w), w)?);
     finish(&div_round(&(lx * pow10(w)), &lb), w, rscale)
 }
 
@@ -318,7 +332,7 @@ pub(crate) fn power(base: &WideNum, exponent: &WideNum) -> Result<AnyNum, String
     let ln_weight = estimate_ln_dweight(&base);
     let low = (8 - ln_weight).max(0);
     let lw = low + GUARD;
-    let ln_low = div_round(&ln_fixed(&fixed(&base, lw), lw), &pow10(GUARD));
+    let ln_low = div_round(&ln_fixed(&fixed(&base, lw), lw)?, &pow10(GUARD));
     let product = div_round(&(ln_low * &exponent.m), &pow10(i64::from(exponent.s)));
     let val = product.to_f64().unwrap_or(f64::INFINITY) / 10f64.powi(low as i32);
     if val.abs() > MAX_RESULT_SCALE * 3.01 {
@@ -328,9 +342,9 @@ pub(crate) fn power(base: &WideNum, exponent: &WideNum) -> Result<AnyNum, String
     let rscale = result_scale((MIN_SIG_DIGITS - weight as i64).max(i64::from(base.s)).max(i64::from(exponent.s)));
     let exponent_digits = exponent.m.abs().to_str_radix(10).len() as i64 - i64::from(exponent.s);
     let w = rscale + GUARD + 4 + weight.max(0.0) as i64 + exponent_digits.max(0) + (-ln_weight).max(0);
-    let ln_base = ln_fixed(&fixed(&base, w), w);
+    let ln_base = ln_fixed(&fixed(&base, w), w)?;
     let scaled = div_round(&(ln_base * fixed(exponent, w)), &pow10(w));
-    let v = exp_fixed(&scaled, w);
+    let v = exp_fixed(&scaled, w)?;
     let v = if negative { -v } else { v };
     finish(&v, w, rscale)
 }
@@ -372,7 +386,9 @@ fn power_int(base: &WideNum, n: i32, exponent_scale: i64) -> Result<AnyNum, Stri
             }
             BigInt::zero()
         }
-        _ if (u64::from(n.unsigned_abs())) * digits_of_base <= EXACT_POWER_DIGITS => {
+        _ if u64::from(n.unsigned_abs()) * digits_of_base
+            <= if f > 1000.0 { EXACT_LONG_POWER_DIGITS } else { EXACT_POWER_DIGITS } =>
+        {
             let k = n.unsigned_abs();
             let num = m.pow(k);
             let den = pow10(s * i64::from(k));
@@ -383,8 +399,8 @@ fn power_int(base: &WideNum, n: i32, exponent_scale: i64) -> Result<AnyNum, Stri
             // enough for the result's integer digits and the exponent's.
             let magnitude = base.abs();
             let w = rscale + GUARD + 4 + f.max(0.0) as i64 + 10 + (-estimate_ln_dweight(&magnitude)).max(0);
-            let ln_base = ln_fixed(&fixed(&magnitude, w), w);
-            let v = exp_fixed(&(ln_base * n), w);
+            let ln_base = ln_fixed(&fixed(&magnitude, w), w)?;
+            let v = exp_fixed(&(ln_base * n), w)?;
             let v = if base.m.is_negative() && n % 2 != 0 { -v } else { v };
             return finish(&v, w, rscale);
         }
@@ -470,8 +486,24 @@ mod tests {
         ] {
             assert_eq!(show(power(&n(base), &n(e))), want, "power({base}, {e})");
         }
+        // A hundred thousand digits, at once; and past the exact power's
+        // reach, stopped when the statement is.
+        assert_eq!(show(power(&n("10"), &n("100000"))), format!("1{}", "0".repeat(100_000)));
         assert_eq!(show(power(&n("0.0"), &n("-1"))), format!("ERROR: {ZERO_TO_NEGATIVE}"));
         assert_eq!(show(power(&n("-8"), &n("0.3333"))), format!("ERROR: {NEGATIVE_TO_FRACTION}"));
+    }
+
+    /// `1.5001 ^ 700000` has 123,000 digits and takes minutes: a statement
+    /// cancelled, or past its time, ends at the next turn.
+    #[tokio::test]
+    async fn a_long_power_ends_with_its_statement() {
+        let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+        )));
+        let e = crate::core::cancel::STATEMENT_CANCEL
+            .scope(cancel, async { show(power(&n("1.5001"), &n("700000"))) })
+            .await;
+        assert_eq!(e, "ERROR: canceling statement due to statement timeout");
     }
 
     /// The base-10000 digits estimate_ln_dweight and power_var_int read.

@@ -47,6 +47,9 @@ pub const SECRET_BEARING: &[&str] = &[
     "SECRET",
     "SESSION_TOKEN",
     "TOKEN",
+    // MySQL's password clause, `CREATE USER … IDENTIFIED [WITH plugin] BY 'x'`,
+    // which holds none of the words above.
+    "IDENTIFIED",
 ];
 
 /// `sql` with everything from the first secret-bearing keyword onward removed.
@@ -71,6 +74,38 @@ pub fn statement(sql: &str) -> String {
         Some((at, word)) => format!("{}{} <redacted>", &sql[..at], word),
         None => sql.to_string(),
     }
+}
+
+thread_local! {
+    /// The database whose statement is being cut ([`in_database`]).
+    static DATABASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, which cuts or judges statement text, for a statement of the
+/// database `name`: only that database's encrypted columns decide then.
+/// Outside of it every database's do, which keeps a value out of the log but
+/// lets one database's text depend on another's tables. While no database
+/// has one there is nothing to decide, and the name is not kept.
+#[inline]
+pub fn in_database<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    if crate::core::column_crypto::any() { keeping(name, f) } else { f() }
+}
+
+fn keeping<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<String>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            DATABASE.with(|d| *d.borrow_mut() = before);
+        }
+    }
+    let _back = Back(DATABASE.with(|d| d.borrow_mut().replace(name.to_string())));
+    f()
+}
+
+/// The database [`in_database`] said, if a caller did.
+pub fn current_database() -> Option<String> {
+    DATABASE.with(|d| d.borrow().clone())
 }
 
 static LOG_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -463,6 +498,16 @@ const fn is_ident_byte(b: u8) -> bool {
 mod tests {
 
     #[test]
+    fn the_database_of_a_statement_is_known_only_while_it_is_cut() {
+        assert_eq!(super::current_database(), None);
+        super::keeping("a", || {
+            assert_eq!(super::keeping("b", super::current_database).as_deref(), Some("b"));
+            assert_eq!(super::current_database().as_deref(), Some("a"));
+        });
+        assert_eq!(super::current_database(), None);
+    }
+
+    #[test]
     fn the_log_keeps_no_values_when_told_not_to() {
         let sql = "INSERT INTO t (id, note) VALUES (7, 'Мек предпазен гръб'), (8, $$x$$)";
         assert_eq!(super::for_log(sql), sql);
@@ -490,6 +535,15 @@ mod tests {
             statement("CREATE USER alice PASSWORD 's3cret'"),
             "CREATE USER alice PASSWORD <redacted>"
         );
+        assert_eq!(
+            statement("CREATE USER 'b9'@'%' IDENTIFIED BY 's3cret'"),
+            "CREATE USER 'b9'@'%' IDENTIFIED <redacted>"
+        );
+        assert_eq!(
+            statement("alter user b9 identified with caching_sha2_password by 's3cret'"),
+            "alter user b9 IDENTIFIED <redacted>"
+        );
+        assert!(!super::keeps("ALTER USER b9 IDENTIFIED BY 's3cret'"));
         assert_eq!(
             statement("IMPORT FROM POSTGRES HOST 'h' USER 'u' PASSWORD 'p' INTO t"),
             "IMPORT FROM POSTGRES HOST 'h' USER 'u' PASSWORD <redacted>"
@@ -566,7 +620,7 @@ mod tests {
             "password", "PASSWORD", "PassWord", "password_hash", "xpassword", "passwords",
             "access_key_id", "ACCESS_KEY", "access_key_idx", "secret_access_key",
             "SECRET_KEY", "secret", "Secret", "secretive", "_secret", "session_token",
-            "token", "TOKENS", "tok", "token1", "1token", "é", "日本", "😀", "Ω",
+            "token", "TOKENS", "tok", "token1", "1token", "identified", "Identified_", "é", "日本", "😀", "Ω",
             " ", "\n", "\t", "(", ")", ",", "=", "'", "'x'", "_", "a", "Z", "9", "--", ";",
             "SELECT", "FROM", "WITH", "SET", "user", "ßecret",
         ];

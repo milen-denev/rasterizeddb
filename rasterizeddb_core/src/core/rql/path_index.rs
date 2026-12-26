@@ -351,16 +351,30 @@ pub fn parse_create(sql: &str) -> Option<Result<CreatePathIndex, String>> {
 /// spaces and `""` included: read up to the first space, `"mix é 1"` was
 /// `mix`, and the drop matched nothing.
 pub fn parse_drop(sql: &str) -> Option<(String, bool)> {
-    parse_drop_parts(sql).map(|(name, if_exists, _)| (name, if_exists))
+    parse_drop_parts(sql).map(|parts| (parts.name, parts.if_exists))
 }
 
 /// Whether `DROP INDEX … <name> CASCADE` says `CASCADE`: the word after the
 /// name, so an index called "cascade" is a name and nothing more.
 pub fn drop_cascades(sql: &str) -> bool {
-    parse_drop_parts(sql).is_some_and(|(_, _, cascade)| cascade)
+    parse_drop_parts(sql).is_some_and(|parts| parts.cascade)
 }
 
-fn parse_drop_parts(sql: &str) -> Option<(String, bool, bool)> {
+/// What the index's name is qualified with in `DROP INDEX … <this>.<name>`:
+/// a schema, or the temporary table a member of a group is told of
+/// (`Database::index_drop`).
+pub fn drop_qualifier(sql: &str) -> Option<String> {
+    parse_drop_parts(sql)?.qualifier
+}
+
+struct DropParts {
+    qualifier: Option<String>,
+    name: String,
+    if_exists: bool,
+    cascade: bool,
+}
+
+fn parse_drop_parts(sql: &str) -> Option<DropParts> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_ascii_uppercase();
     if !upper.starts_with("DROP INDEX") {
@@ -384,6 +398,7 @@ fn parse_drop_parts(sql: &str) -> Option<(String, bool, bool)> {
     // part of it. `DROP INDEX public.idx` looked for an index called
     // "public.idx", found none, and answered DROP INDEX with the index still
     // there.
+    let mut qualifier: Option<String> = None;
     let mut name: String;
     loop {
         if let Some(quoted) = rest.strip_prefix('"') {
@@ -413,7 +428,10 @@ fn parse_drop_parts(sql: &str) -> Option<(String, bool, bool)> {
             rest = &rest[end..];
         }
         match rest.strip_prefix('.') {
-            Some(after) => rest = after,
+            Some(after) => {
+                qualifier = Some(name);
+                rest = after;
+            }
             None => break,
         }
     }
@@ -424,7 +442,7 @@ fn parse_drop_parts(sql: &str) -> Option<(String, bool, bool)> {
     // read here).
     let behaviour = rest.trim_start_matches(',').trim();
     let cascade = word_is(behaviour, "CASCADE");
-    Some((name, if_exists, cascade))
+    Some(DropParts { qualifier, name, if_exists, cascade })
 }
 
 fn matching_paren(text: &str, open: usize) -> Option<usize> {

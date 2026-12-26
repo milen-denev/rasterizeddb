@@ -401,6 +401,80 @@ async fn what_needs_tls_is_refused_rather_than_ignored() {
     .await
 }
 
+/// An answer that counts itself for as long as the server keeps it.
+struct Counted(Vec<u8>, Arc<AtomicU64>);
+
+impl AsRef<[u8]> for Counted {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An answer is kept until its client has read it; a client that reads
+/// nothing loses its connection within the request timeout, and the answer
+/// goes with it.
+#[tokio::test]
+async fn an_answer_nobody_reads_is_held_until_its_connection_is_closed() {
+    bounded(async {
+        const LARGE: usize = 32 << 20;
+        let path = socket_path("unread");
+        let limit = Duration::from_secs(3);
+        let server = Arc::new(TcpServerBuilder::unix(&path).request_timeout(limit).build().await.unwrap());
+        let held = Arc::new(AtomicU64::new(0));
+        let (running, count) = (server.clone(), held.clone());
+        let task = tokio::spawn(async move {
+            running
+                .run_with_answers(
+                    count,
+                    |_: &Arc<AtomicU64>, _: &Arc<Principal>, _: &rastcp::server::ConnectionInfo, _: rastcp::server::ConnectionCloser| (),
+                    |count: Arc<AtomicU64>, _: Arc<Principal>, _: Arc<()>, _: Vec<u8>| async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Counted(vec![7; LARGE], count)
+                    },
+                )
+                .await
+        });
+
+        for reads in [true, false] {
+            let mut raw = tokio::net::UnixStream::connect(&path).await.unwrap();
+            raw.write_all(b"rastcp/1").await.unwrap();
+            raw.write_all(&[1, 0, 0, 0, 9]).await.unwrap();
+            while held.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(held.load(Ordering::SeqCst), 1, "not read yet");
+            if reads {
+                let mut answer = vec![0; 4 + LARGE];
+                raw.read_exact(&mut answer).await.unwrap();
+                assert!(answer[4..].iter().all(|&b| b == 7));
+            }
+            let began = std::time::Instant::now();
+            while held.load(Ordering::SeqCst) != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            if reads {
+                assert!(began.elapsed() < limit / 2, "given back once it is read");
+            }
+            while !reads && server.active_connections() > 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+            drop(raw);
+            while server.active_connections() > 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        task.abort();
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_connection_that_does_not_name_the_protocol_is_closed() {
     bounded(async {

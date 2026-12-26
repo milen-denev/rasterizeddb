@@ -188,13 +188,14 @@ where
                 return Ok(Err((code, e)));
             }
         };
+        cdc::earlier_decided(&slot).await;
         let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at)), None, Some(slot.plugin.clone())];
         text_rows(stream, &["slot_name", "consistent_point", "snapshot_name", "output_plugin"], &[row]).await?;
         send_command_complete(stream, "CREATE_REPLICATION_SLOT").await?;
         return Ok(Ok(()));
     }
     if is(0, "DROP_REPLICATION_SLOT") {
-        return Ok(match cdc::drop_slot(word(1)) {
+        return Ok(match cdc::drop_slot(database.id, word(1)) {
             Ok(()) => {
                 send_command_complete(stream, "DROP_REPLICATION_SLOT").await?;
                 Ok(())
@@ -286,6 +287,7 @@ where
         let temporary = args.get(2).is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "1"));
         return Ok(match cdc::create_slot(name, plugin, database.id, &database.name, Some(database.transactions.clone()), durable_dir(database, temporary)) {
             Ok(slot) => {
+                cdc::earlier_decided(&slot).await;
                 let row = vec![Some(slot.name.clone()), Some(cdc::lsn_text(slot.created_at))];
                 text_rows(stream, &["slot_name", "lsn"], &[row]).await?;
                 send_command_complete(stream, "SELECT 1").await?;
@@ -298,7 +300,7 @@ where
         let Some(name) = args.first() else {
             return Ok(Err(("42883", "pg_drop_replication_slot(slot_name)".to_string())));
         };
-        return Ok(match cdc::drop_slot(name) {
+        return Ok(match cdc::drop_slot(database.id, name) {
             Ok(()) => {
                 text_rows(stream, &["pg_drop_replication_slot"], &[vec![Some(String::new())]]).await?;
                 send_command_complete(stream, "SELECT 1").await?;
@@ -317,7 +319,7 @@ where
     let Some(name) = args.first() else {
         return Ok(Err(("42883", "pg_logical_slot_get_changes(slot_name, upto_lsn, upto_nchanges)".to_string())));
     };
-    let Some(slot) = cdc::slot(name).filter(|s| s.database == database.id) else {
+    let Some(slot) = cdc::slot(database.id, name) else {
         return Ok(Err(("42704", format!("replication slot \"{name}\" does not exist"))));
     };
     if slot.streaming.load(std::sync::atomic::Ordering::Acquire) {
@@ -477,7 +479,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let _ = &state;
-    let Some(slot) = cdc::slot(name).filter(|s| s.database == database.id) else {
+    let Some(slot) = cdc::slot(database.id, name) else {
         return Ok(Err(("42704", format!("replication slot \"{name}\" does not exist"))));
     };
     let binary = slot.plugin == "pgoutput";

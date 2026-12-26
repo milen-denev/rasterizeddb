@@ -241,6 +241,8 @@ pub struct Aggregate {
     /// The message of this shape's latest failure, empty when it never
     /// failed; cut as a statement's text is.
     pub last_error: String,
+    /// Whose statement that was: the message is worded for that role.
+    pub last_error_of: String,
 }
 
 impl Aggregate {
@@ -667,7 +669,8 @@ pub fn finish_coded(
 
     // Redacted and cut in one bounded pass: a multi-megabyte bulk `INSERT`
     // costs a copy of its first `MAX_SQL_CHARS` characters, not of itself.
-    let text = crate::core::redact::statement_bounded(sql, MAX_SQL_CHARS);
+    // By the statement's own database's encrypted columns, never another's.
+    let text = crate::core::redact::in_database(database, || crate::core::redact::statement_bounded(sql, MAX_SQL_CHARS));
     // A learned statement's answer stands only for its text as written: one
     // that redaction or the length cut changed is normalised as it is kept.
     let as_written = text.len() == sql.len() && text == sql;
@@ -752,6 +755,7 @@ pub fn finish_coded(
         last_seen_unix_us: 0,
         last_sqlstate: String::new(),
         last_error: String::new(),
+        last_error_of: String::new(),
     });
     entry.calls += 1;
     entry.errors += u64::from(error.is_some());
@@ -759,6 +763,7 @@ pub fn finish_coded(
         entry.last_sqlstate.clear();
         entry.last_sqlstate.push_str(sqlstate.unwrap_or("XX000"));
         entry.last_error = bounded(e);
+        entry.last_error_of = username.to_string();
     }
     entry.total_us += duration_us;
     entry.min_us = entry.min_us.min(duration_us);
@@ -917,7 +922,7 @@ pub(crate) fn express_record(
     // holds no keyword, a string is looked at.
     if known.introspection
         || request.len() > MAX_SQL_CHARS / 2
-        || literals.iter().any(|l| l.starts_with('\'') && !crate::core::redact::keeps(l))
+        || !keeps_strings(database, literals)
     {
         return false;
     }
@@ -935,11 +940,17 @@ pub(crate) fn express_record(
                     if state.shapes.len() >= LANE_SHAPES {
                         return false;
                     }
+                    // Not under the lane's lock: this looks the database up.
+                    // Only this thread adds to its lane, so what may change
+                    // meanwhile is that a reader empties it.
+                    drop(state);
+                    let clean = crate::core::redact::in_database(database, || crate::core::redact::keeps(sql));
+                    state = lane.0.lock();
                     state.shapes.push(LaneShape {
                         shape: shape.clone(),
                         database: database.into(),
                         username: username.into(),
-                        clean: crate::core::redact::keeps(sql),
+                        clean,
                         calls: 0,
                         total_us: 0,
                         min_us: u64::MAX,
@@ -992,6 +1003,15 @@ pub(crate) fn express_record(
     recorded
 }
 
+/// Whether redaction would keep every string among `literals` as it is, for
+/// a statement of `database`.
+fn keeps_strings(database: &str, literals: &[&str]) -> bool {
+    let mut strings = literals.iter().filter(|l| l.starts_with('\'')).peekable();
+    // Most point statements hold only numbers: they do not pay for the scope.
+    strings.peek().is_none()
+        || crate::core::redact::in_database(database, || strings.all(|l| crate::core::redact::keeps(l)))
+}
+
 /// Records, from its text, a statement [`express_record`] did not.
 pub(crate) fn express_finish(
     clock: ExpressClock,
@@ -1008,9 +1028,15 @@ pub(crate) fn express_finish(
     finish(recording, sql, database, username, None);
 }
 
+/// Held while a [`settle`] carries records from the lanes to the log, so that
+/// when another returns, none is between the two: [`forget_database`] would
+/// miss it there.
+static SETTLING: Mutex<()> = Mutex::new(());
+
 /// Moves what every thread's lane holds into the log. Called by every
 /// reader of the log before it reads.
 fn settle() {
+    let _settling = SETTLING.lock();
     let lanes: Vec<Arc<Lane>> = LANES.lock().clone();
     let mut drained: Vec<LaneState> = Vec::new();
     for lane in &lanes {
@@ -1033,7 +1059,10 @@ fn settle() {
         for (l, state) in drained.iter().enumerate() {
             for (r, record) in state.recent.iter().enumerate() {
                 if let Some(Ok(exec)) = rastcp::exec::decode(&record.request) {
-                    let text = crate::core::redact::statement_bounded(&exec.render(), MAX_SQL_CHARS);
+                    let database = &state.shapes[record.shape as usize].database;
+                    let text = crate::core::redact::in_database(database, || {
+                        crate::core::redact::statement_bounded(&exec.render(), MAX_SQL_CHARS)
+                    });
                     texts.push((l, r, text.into_boxed_str()));
                 }
             }
@@ -1066,6 +1095,7 @@ fn settle() {
                 last_seen_unix_us: 0,
                 last_sqlstate: String::new(),
                 last_error: String::new(),
+                last_error_of: String::new(),
             });
             entry.calls += shape.calls;
             entry.total_us += shape.total_us;
@@ -1168,6 +1198,33 @@ pub fn reset() -> (usize, usize) {
     // after being asked to forget it.
     log.aggregate.shrink_to_fit();
     counts
+}
+
+/// Drops every statement and every shape recorded in the database called
+/// `name`, those still in the threads' lanes included.
+///
+/// The log knows a database by its name, so without this whoever is given a
+/// dropped name next reads the statements of the one that had it. Called when
+/// a database is dropped, after its last session is gone, and before one that
+/// is made or restored under the name takes a session. Not with an entry of
+/// the catalogue's map held: cutting a statement's text looks there.
+pub fn forget_database(name: &str) {
+    settle();
+    // Freed after the lock is released, as in [`finish_coded`].
+    let mut records: Vec<StoredRecord> = Vec::new();
+    let mut shapes: Vec<Aggregate> = Vec::new();
+    let mut log = log().lock();
+    let (gone, kept): (VecDeque<_>, VecDeque<_>) =
+        std::mem::take(&mut log.recent).into_iter().partition(|r| *r.database == *name);
+    log.recent = kept;
+    records.extend(gone);
+    let keys: Vec<u64> = log.aggregate.iter().filter(|(_, a)| a.database == name).map(|(k, _)| *k).collect();
+    for key in keys {
+        shapes.extend(log.aggregate.remove(&key));
+    }
+    drop(log);
+    drop(records);
+    drop(shapes);
 }
 
 fn now_unix_us() -> i64 {
@@ -2027,6 +2084,36 @@ mod tests {
         reset();
     }
 
+    /// The next database of a dropped name starts with an empty history,
+    /// whether a statement took the log's lock or is still in a thread's
+    /// lane; another database keeps its own.
+    #[test]
+    fn a_forgotten_database_leaves_nothing_behind() {
+        let _serial = super::exclusive();
+        reset();
+        finish(begin().unwrap(), "SELECT mine FROM t WHERE id = 1", "gone", "u", Some("no (SQLSTATE 42P01)"));
+        finish(begin().unwrap(), "SELECT mine FROM t WHERE id = 1", "kept", "u", None);
+        // A learned statement, which goes to this thread's lane.
+        let shape = Arc::new(ShapeStats::default());
+        let sql = "SELECT mine FROM t WHERE id = 1";
+        let normalized = normalize(sql);
+        shape.learn(&normalized, hash_query(&normalized), false);
+        // Not a start time that is due a check against the text.
+        let clock = ExpressClock { started: Instant::now(), started_unix_us: now_unix_us() | 1 };
+        for database in ["gone", "kept"] {
+            assert!(express_record(&clock, &shape, 1, database, "u", b"", sql, &["1"]), "not in a lane");
+        }
+
+        forget_database("gone");
+        assert!(recent(100).iter().all(|r| r.database == "kept"), "a statement stayed");
+        assert!(aggregated_in("gone").is_empty(), "a shape stayed");
+        let kept = aggregated_in("kept");
+        assert_eq!((kept.len(), kept[0].calls), (1, 2));
+        forget_database("never there");
+        assert_eq!(aggregated_in("kept").len(), 1);
+        reset();
+    }
+
     #[test]
     fn a_full_map_evicts_a_batch_of_the_coldest() {
         let _serial = super::exclusive();
@@ -2121,6 +2208,7 @@ mod tests {
         assert_eq!(recent[0].error.as_deref(), Some("table not found"));
         assert_eq!(aggregated()[0].errors, 1);
         assert_eq!(aggregated()[0].last_error, "table not found");
+        assert_eq!(aggregated()[0].last_error_of, "u");
         assert_eq!(aggregated()[0].last_sqlstate, "XX000", "a message without a code is an internal error");
         reset();
     }
@@ -2164,6 +2252,7 @@ mod tests {
             last_seen_unix_us: 0,
             last_sqlstate: String::new(),
             last_error: String::new(),
+            last_error_of: String::new(),
         };
         for d in [10u64, 20, 30] {
             agg.calls += 1;

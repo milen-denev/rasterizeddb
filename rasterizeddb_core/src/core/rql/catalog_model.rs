@@ -572,6 +572,7 @@ pub(crate) struct GrantRow {
 /// owner's are).
 fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<GrantRow> {
     use crate::core::rql::privileges::{ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
+    let acl = &*crate::core::rql::routine_rights::by_name(acl);
     let kind_of = |object: &str| -> Option<(&'static str, &'static [&'static str], String)> {
         if let Some(name) = object.strip_prefix("@function:") {
             return Some(("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
@@ -1608,10 +1609,8 @@ pub(crate) async fn build_model(
         .filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized)
     {
         let select = format!("SELECT * FROM {}", quote_ident(&view.name));
-        let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
-            Ok(Some((fields, true))) => fields,
-            _ => Vec::new(),
-        };
+        // (By its text: no subquery of the view's is run.)
+        let fields = Box::pin(crate::pgwire::describe_by_text(database, &select)).await.unwrap_or_default();
         let columns = fields
             .iter()
             .enumerate()
@@ -1889,12 +1888,8 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
             crate::auth::ROLE_TABLE
         );
         if let Some(purpose) = recognize_query_purpose(&sql) {
-            let response = executor::execute_as(
-                crate::core::mvcc::owner::OwnerKind::Auth,
-                purpose,
-                database.clone(),
-            )
-            .await;
+            let read = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone());
+            let response = crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, read).await;
             if response.first() == Some(&2)
                 && let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..])
             {
@@ -2107,7 +2102,11 @@ pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64
     // Another database: a superuser's to measure, as PostgreSQL's needs
     // CONNECT on it; on a server of tenants anyone else would learn of
     // theirs.
-    if !current && !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+    let administers = || {
+        crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+            && crate::core::policy_hooks::session_is_process_admin(&model.database)
+    };
+    if !current && !administers() {
         return Err(match name {
             Some(n) => format!("permission denied for database {n}"),
             None => "permission denied for that database".to_string(),

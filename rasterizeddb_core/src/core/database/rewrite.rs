@@ -493,7 +493,7 @@ impl Database {
             point(self, "after_backup")?;
 
             let mut opened: Option<Arc<DbTable>> = None;
-            let changed: Result<T, String> = async {
+            let changed: Result<T, String> = crate::core::stack_limit::caught(async {
                 let seed = self.seed_of(table_name).await;
                 if !discard_files_in(&seed, &self.storage, self.location.as_deref(), table_name, RENAMED_SUFFIXES)
                     .await
@@ -521,7 +521,7 @@ impl Database {
                     .map_err(|e| format!("the rewrite of \"{table_name}\" could not be made durable: {e}"))?;
                 point(self, "after_sync")?;
                 Ok(out)
-            }
+            })
             .await;
 
             match changed {
@@ -534,6 +534,8 @@ impl Database {
                         if let Some(table) = opened.take() {
                             table.retire().await;
                         }
+                        // Swept by nobody until then.
+                        self.left_unopened(&backup_name(table_name));
                         return Err(format!(
                             "the rewrite of \"{table_name}\" finished but its intent could not be removed: {e}"
                         ));
@@ -551,6 +553,8 @@ impl Database {
                              the next open restores them",
                             table_name, e, restore
                         );
+                        // Swept by nobody until then.
+                        self.left_unopened(&backup_name(table_name));
                     }
                     Err(e)
                 }
@@ -607,13 +611,13 @@ impl Database {
                 .backup_begin(&tables, FileSet::Schema)
                 .await
                 .map_err(|e| format!("could not set \"{table_name}\"'s schema aside: {e}"))?;
-            let worked = async {
+            let worked = crate::core::stack_limit::caught(async {
                 let out = work(old).await?;
                 point(self, "metadata_after_work")?;
                 self.sync_durable()
                     .map_err(|e| format!("the change to \"{table_name}\" could not be made durable: {e}"))?;
                 Ok::<T, String>(out)
-            }
+            })
             .await;
             match worked {
                 Ok(out) => {
@@ -696,6 +700,18 @@ pub(super) async fn restore_from_backup(
         )));
     }
     copy_files_between(&backup_seed, &table_seed, backup, table, &suffixes).await
+}
+
+/// The backups of tables' rows that intents still in `root` are to put back
+/// at a later start.
+pub(super) fn backups_waiting(root: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let paths = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(INTENT_PREFIX))
+            && p.extension().is_some_and(|x| x == INTENT_EXTENSION)
+    });
+    let of_rows = |p: PathBuf| parse_intent(&std::fs::read_to_string(p).ok()?).filter(|(_, set)| *set != FileSet::Schema);
+    paths.filter_map(of_rows).flat_map(|(entries, _)| entries.into_iter().map(|(_, backup)| backup)).collect()
 }
 
 /// Puts back every table a crash left mid-change: for each intent in the

@@ -14,6 +14,7 @@ fn read(query: &str) -> Result<Option<Node>, String> {
 /// `numnode(query)`: its operands and operators.
 pub fn query_nodes(query: &str) -> Result<usize, String> {
     fn count(node: &Node) -> usize {
+        crate::core::stack_limit::must();
         match node {
             Node::Term(_) | Node::Prefix(_) => 1,
             Node::Not(a) => 1 + count(a),
@@ -27,6 +28,7 @@ pub fn query_nodes(query: &str) -> Result<usize, String> {
 /// match with none of the query's words.
 pub fn query_tree(query: &str) -> Result<String, String> {
     fn kept(node: Node) -> Option<Node> {
+        crate::core::stack_limit::must();
         match node {
             Node::Term(_) | Node::Prefix(_) => Some(node),
             Node::Not(_) => None,
@@ -288,6 +290,7 @@ fn tokens<'a>(configuration: &str, document: &'a str, compiled: Option<&Compiled
 /// and how far before that it begins (`TS_execute_locations`). `None` when
 /// the document does not match.
 fn locations(compiled: &CompiledQuery, node: &CNode, found: &Found) -> Option<Vec<Vec<(u32, u32)>>> {
+    crate::core::stack_limit::must();
     match node {
         CNode::Term(at) => (!found[*at].is_empty()).then(|| vec![found[*at].iter().map(|p| (*p, 0)).collect()]),
         CNode::Not(inner) => locations(compiled, inner, found).is_none().then(Vec::new),

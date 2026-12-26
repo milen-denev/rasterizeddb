@@ -41,7 +41,7 @@ use crate::core::rql::lock_set::RelationRef;
 /// catalogue relations a client lists (`catalog_views::is_internal`).
 pub const VIEW_TABLE: &str = "__rdb_views";
 
-const VIEW_TABLE_DDL: &str = "CREATE TABLE __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
+const VIEW_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
      definition TEXT NOT NULL, columns TEXT NOT NULL, deps TEXT NOT NULL)";
 
 /// How deep views may be nested in one another before expansion stops: a
@@ -515,7 +515,7 @@ fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
                 .await
                 .map_err(|e| format!("the view catalogue statement did not finish: {e}"))?,
@@ -841,16 +841,20 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
         // Every committed view, added to the names (never taken from them:
         // the set only has to hold every view some snapshot may see). One
         // statement reads it; the others go on with the names as they are.
-        if let Ok(all) = load(database, None, None).await {
-            for view in all {
-                database.views.note(&view.name);
-            }
-            if first {
-                database.views.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            database.views.loaded_at.store(now, Ordering::Release);
         }
     }
     database.views.mentioned_in(sql)
+}
+
+/// Adds the views `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for view in load(database, None, tx).await? {
+        database.views.note(&view.name);
+    }
+    Ok(())
 }
 
 /// [`may_name_a_view`] for a caller that cannot read the catalogue or wait
@@ -906,6 +910,7 @@ pub async fn expand(
             .into_iter()
             .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
             .filter(|r| database.views.names.contains_key(&r.name))
+            .filter(|r| !crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]))
             .collect();
         if refs.is_empty() {
             return Ok(changed.then_some(text));
@@ -919,6 +924,8 @@ pub async fn expand(
             }
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        // The relations read by the queries put in.
+        let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -959,7 +966,15 @@ pub async fn expand(
                         Some(rollup) => Some(crate::core::rql::rollups::reading(database, rollup, tx).await?),
                         None => None,
                     };
-                    let query = computed.as_ref().unwrap_or(&view.definition);
+                    let query = computed.unwrap_or_else(|| view.definition.clone());
+                    // Its owner's own functions of the engine's names.
+                    let query = match query.contains('(') {
+                        true => Box::pin(crate::core::rql::functions::marked_for_relation(database, query, &view.name, tx))
+                            .await
+                            .map_err(|e| refusal("XX000", e))?,
+                        false => query,
+                    };
+                    brought.extend(crate::core::rql::call_scope::relation_names(&query));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {
@@ -971,6 +986,13 @@ pub async fn expand(
         }
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
+        }
+        // A view's query names the relations of the catalogue: an item of the
+        // statement's WITH called as one of them would stand in for it.
+        if let Some(renamed) = crate::core::rql::policies::with_items_renamed(&text, &brought)? {
+            text = renamed;
+            changed = true;
+            continue;
         }
         replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         for (span, derived) in replaced {

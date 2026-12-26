@@ -60,6 +60,50 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     run_held(database, state, sql, false).await
 }
 
+/// Opens a transaction for the steps of a statement outside a block that are
+/// kept or lost together, whatever the session's own blocks begin as: each
+/// step sees what others have committed by then. For [`end_own`] to end.
+pub(super) async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), String>> {
+    // (The notices so far are the statement's, not the `BEGIN`'s.)
+    let _said = crate::core::notice::hold();
+    Ok(run_internal(database, state, "BEGIN ISOLATION LEVEL READ COMMITTED").await?.map(drop))
+}
+
+/// Makes the transaction [`begin_own`] opened act for the statement's lock
+/// owner until the guard drops, which is after [`end_own`]. The statement
+/// holds the table locks and the transaction waits for the catalogue rows:
+/// as two owners, a session that had changed such a row and then waited for
+/// one of the tables closed a cycle no deadlock check could see, and both
+/// waited without end.
+pub(super) fn own_for_statement<'a>(
+    database: &'a Arc<Database>,
+    state: &SessionState,
+) -> Option<crate::core::mvcc::row_locks::AliasGuard<'a>> {
+    let root = state.transaction.as_ref()?.id;
+    crate::core::mvcc::owner::ensure().map(|o| database.row_locks.owner_alias(root, o.owner))
+}
+
+/// Ends the transaction [`begin_own`] opened: kept, or taken back after a
+/// failure, which was reported already and stays the statement's. `Err` when
+/// it was to be kept and its commit failed, or its peers missed it
+/// ([`missed_by_a_peer`]).
+pub(super) async fn end_own(database: &Arc<Database>, state: &mut SessionState, keep: bool) -> io::Result<Result<(), String>> {
+    let _said = crate::core::notice::hold();
+    let ended = run_internal(database, state, if keep { "COMMIT" } else { "ROLLBACK" }).await?;
+    // No block goes on that could keep its DDL's locks.
+    state.kept_ddl_locks = false;
+    Ok(match ended {
+        Err(e) if keep => Err(e),
+        _ => Ok(()),
+    })
+}
+
+/// Whether a commit's failure `e` is that peers did not acknowledge it in
+/// time under strict replication: it committed here (08007).
+pub(super) fn missed_by_a_peer(e: &str) -> bool {
+    sqlstate_for(e) == "08007"
+}
+
 /// [`run_internal`] for text a client wrote: held to the session's role, as
 /// the statement it is run for is.
 pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
@@ -107,6 +151,14 @@ pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut Sessi
     ran
 }
 
+/// Has the next statement read `sql`, a query with its views written out or
+/// one a view is stored by, for tables by their own names, where a temporary
+/// table of this session has the name of one of them. (Only there: the body of
+/// a function it calls may read a temporary table.) For the caller to end.
+fn resolve_names(state: &mut SessionState, sql: &str) {
+    state.names_resolved = temp_tables::rewrite(&state.temp_tables, sql).is_some();
+}
+
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
 /// block's own DDL is (`execute_recorded`): a `DROP TABLE` deferred to the
 /// block's commit, and any other kept aside by `block_ddl_prepare`, so a
@@ -139,7 +191,12 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     let result = if let Some(drops) = deferred_drops(database, root, sql) {
         transactional = true;
         Ok(match drops {
-            Ok(drops) => database.block_drop_defer(root, drops).await.map(|_| "DROP TABLE".to_string()),
+            Ok(drops) => {
+                use crate::core::rights::{Runs, Step, held};
+                let tx = state.current_tx().unwrap_or(root);
+                let runs = if client_text { state.opens(database, sql) } else { Runs::Unasked(Step::EngineDdl) };
+                held(runs, database.block_drop_defer(root, tx, drops)).await.map(|_| "DROP TABLE".to_string())
+            }
             Err((_, message)) => Err(message),
         })
     } else {
@@ -213,12 +270,16 @@ fn row_description_names(bytes: &[u8]) -> Vec<String> {
     Vec::new()
 }
 
-/// Reports a failure a [`run_internal`] statement already recorded.
-async fn report_run_failure<S>(stream: &mut S, message: &str) -> io::Result<()>
+/// Reports a failure a [`run_internal`] statement already recorded, or one
+/// of the steps around it, which record nothing: the block fails either way.
+async fn report_run_failure<S>(state: &mut SessionState, stream: &mut S, message: &str) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response(stream, sqlstate_for(message), message).await
+    if state.transaction.as_ref().is_some_and(|t| !t.failed) {
+        return fail_statement(state, stream, sqlstate_for(message), message).await;
+    }
+    refuse_message(&mut state.error_in_batch, stream, sqlstate_for(message), message).await
 }
 
 fn read_only(state: &SessionState) -> bool {
@@ -318,7 +379,12 @@ where
     if existing.is_none() && or_replace && database.has_table(&name) {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
-    let taken = existing.is_some() || database.has_table(&name);
+    let taken = existing.is_some()
+        || database.has_table(&name)
+        || match Box::pin(sequence_statements::is_sequence(database, &name, tx)).await {
+            Ok(taken) => taken,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        };
     if taken && (kind != ViewKind::View || !or_replace || existing.is_none()) {
         if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
@@ -351,13 +417,31 @@ where
     // The creator must hold SELECT on what the view reads, as PostgreSQL
     // asks: the view's readers read it with its owner's rights, so a view
     // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
+    let refusal = match kind {
+        ViewKind::View => privilege_statements::check_of_a_view(database, state, &query).await,
+        _ => privilege_statements::check(database, state, &query).await,
+    };
+    if let Some((code, message)) = refusal {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    // One that keeps its rows keeps what the functions it calls read too.
+    if kind != ViewKind::View
+        && let Some((code, message)) = Box::pin(privilege_statements::called_reads_refusal(database, state, &query)).await
+    {
         return fail_statement(state, stream, code, &message).await;
     }
 
-    // The columns, as the query describes them.
-    let expanded = match views::expand(database, &query, tx, Default::default()).await {
-        Ok(text) => text.unwrap_or_else(|| query.clone()),
+    // The columns, as the query describes them. Its own calls are read before
+    // the views are written out in it: those of a view are its owner's.
+    let writers = state.writers();
+    let marked = crate::core::rql::functions::marked_for(database, &query, &writers, tx);
+    let marked = match Box::pin(marked).await {
+        Ok(marked) => marked.unwrap_or_else(|| query.clone()),
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    let written_out = views::expand(database, &marked, tx, Default::default()).await;
+    let expanded = match written_out {
+        Ok(text) => text.unwrap_or(marked),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
@@ -381,7 +465,19 @@ where
                 }
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
-            match run_for_view_described(database, state, &probe).await? {
+            // The query was asked for; `expanded` names what its views read.
+            // (That of a view as one that is not run.)
+            if kind != ViewKind::View || Box::pin(privilege_statements::check(database, state, &query)).await.is_none() {
+                state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+            }
+            resolve_names(state, &probe);
+            // (Its calls were read above.)
+            let around = state.body_writers.replace(Vec::new());
+            let probed = run_for_view_described(database, state, &probe).await;
+            state.body_writers = around;
+            state.names_resolved = false;
+            state.asked_rights = None;
+            match probed? {
                 Ok(columns) if !columns.is_empty() => columns,
                 Ok(_) => {
                     return fail_statement(
@@ -392,7 +488,7 @@ where
                     )
                     .await;
                 }
-                Err(e) => return report_run_failure(stream, &e).await,
+                Err(e) => return report_run_failure(state, stream, &e).await,
             }
         }
         Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
@@ -488,10 +584,21 @@ where
             if with_data { "" } else { " WITH NO DATA" }
         );
         // The client's query, held to its role: its rows are what the view
-        // keeps, for everyone who may read it.
-        match run_ddl_as_caller(database, state, &ctas).await? {
+        // keeps, for everyone who may read it. It was asked for above, before
+        // its views were written out.
+        state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+        // (The client's own names were read before this.)
+        resolve_names(state, &ctas);
+        // (So were the functions it calls.)
+        let around = state.body_writers.replace(Vec::new());
+        let ran = run_ddl_as_caller(database, state, &ctas).await;
+        state.body_writers = around;
+        // (One that did not come to run has not taken them.)
+        state.names_resolved = false;
+        state.asked_rights = None;
+        match ran? {
             Ok(tag) => tag,
-            Err(e) => return report_run_failure(stream, &e).await,
+            Err(e) => return report_run_failure(state, stream, &e).await,
         }
     } else {
         "CREATE VIEW".to_string()
@@ -592,15 +699,15 @@ where
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
-        let filter = format!("relation = {}", crate::auth::quote(&view.name));
-        if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+        if let Err(e) = crate::core::rql::privileges::forget_relation(database, &view.name, tx).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
-            let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-                report_run_failure(stream, &e).await?;
+            // (One whose table is gone already is dropped all the same.)
+            let sql = format!("DROP TABLE IF EXISTS {}", views::quote_ident(&view.name));
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
+                report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -609,7 +716,7 @@ where
             let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
-                report_run_failure(stream, &e).await?;
+                report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -636,7 +743,18 @@ where
         Ok(order) => order,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
-    if drop_in_order(database, state, stream, &order).await?.is_err() {
+    // All of it or none: a materialized view whose table was not dropped (its
+    // lock was waited for in vain) had lost its query, owner and grants.
+    let own_block = tx.is_none() && !order.is_empty();
+    if own_block && let Err(e) = begin_own(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let _alias = if own_block { own_for_statement(database, state) } else { None };
+    let dropped = drop_in_order(database, state, stream, &order).await?.is_ok();
+    if own_block && let Err(e) = end_own(database, state, dropped).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    if !dropped {
         return Ok(());
     }
     send_command_complete(stream, verb).await
@@ -684,7 +802,7 @@ where
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = run_internal(database, state, "BEGIN").await? {
-            return report_run_failure(stream, &e).await;
+            return report_run_failure(state, stream, &e).await;
         }
     }
     let previous = state.refreshing_materialized.replace(name.clone());
@@ -695,9 +813,30 @@ where
         Ok(before) => (None, before),
         Err((_, message)) => (Some(message), None),
     };
+    // Its query is asked for by itself, as when the view was made: under the
+    // `SELECT *` it is stored by, a right to some columns was none.
+    let around = state.begin_rights();
+    if failure.is_none() && with_data {
+        let mut refusal = Box::pin(privilege_statements::check(database, state, &view.definition)).await;
+        if refusal.is_none() {
+            refusal = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await;
+        }
+        failure = refusal.map(|(_, message)| message);
+    }
+    let mut asked = state.rights.as_ref().map(|rights| {
+        rights.note(&name, crate::core::rights::INSERT);
+        rights.asked()
+    });
+    state.rights = around;
     let mut ran = Ok(Ok(String::new()));
-    for sql in statements.iter().filter(|_| failure.is_none()) {
+    for (n, sql) in statements.iter().enumerate().filter(|_| failure.is_none()) {
+        if n > 0 {
+            state.asked_rights = asked.take();
+        }
+        resolve_names(state, sql);
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
+        state.asked_rights = None;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }
@@ -717,7 +856,7 @@ where
         }
     }
     match failure {
-        Some(e) => report_run_failure(stream, &e).await,
+        Some(e) => report_run_failure(state, stream, &e).await,
         None => send_command_complete(stream, "REFRESH MATERIALIZED VIEW").await,
     }
 }
@@ -759,13 +898,17 @@ where
     }
     if database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))
+        || match Box::pin(sequence_statements::is_sequence(database, to, tx)).await {
+            Ok(taken) => taken,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        }
     {
         return fail_statement(state, stream, "42P07", &format!("relation \"{to}\" already exists")).await;
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-            return report_run_failure(stream, &e).await;
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
+            return report_run_failure(state, stream, &e).await;
         }
     }
     if let Err(e) = views::rename(database, from, to, tx).await {
@@ -895,7 +1038,7 @@ where
             match run_internal_ddl(database, state, stmt).await? {
                 Ok(_) => {}
                 Err(e) => {
-                    report_run_failure(stream, &e).await?;
+                    report_run_failure(state, stream, &e).await?;
                     return Ok(true);
                 }
             }

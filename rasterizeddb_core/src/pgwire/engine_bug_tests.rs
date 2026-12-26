@@ -1110,7 +1110,7 @@ async fn self_referencing_foreign_key_inside_a_block() {
 
 /// Runs `COPY table FROM STDIN` with `data` (text format) as the client's
 /// rows, and returns its tag or its error.
-async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
+pub(super) async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     // The client's CopyData and CopyDone, ahead of the statement that reads
     // them (the duplex holds them).
@@ -2103,4 +2103,367 @@ async fn a_parenthesised_on_condition_keeps_its_keys() {
         assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("0")])], "{sql}");
     }
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pj_o JOIN pj_n ON (id = nid)").await, vec![r(&[Some("10000")])]);
+}
+
+/// Ranges of the same bounds, inclusive or not, are different values to
+/// every comparison, as in PostgreSQL.
+///
+/// Mutation: `compare_bytes_as_type` compares the bounds alone; every
+/// condition takes all four rows of a table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (t, ty, lo, hi) in [
+        ("rk_n", "NUMRANGE", "1", "5"),
+        ("rk_t", "TSRANGE", "2026-01-01", "2026-01-05"),
+        ("rk_z", "TSTZRANGE", "2026-01-01 00:00+00", "2026-01-05 00:00+00"),
+    ] {
+        let closed = format!("[{lo},{hi}]");
+        let half = format!("[{lo},{hi})");
+        let other = format!("({lo},{hi}]");
+        let open = format!("({lo},{hi})");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, r {ty})")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, '{closed}'), (2, '{half}'), (3, '{other}'), (4, '{open}'), (5, 'empty'), (6, NULL)")).await;
+        for (condition, ids) in [
+            (format!("r = '{half}'"), vec!["2"]),
+            (format!("r <> '{half}'"), vec!["1", "3", "4", "5"]),
+            (format!("r IN ('{closed}', '{other}')"), vec!["1", "3"]),
+            ("r = 'empty'".to_string(), vec!["5"]),
+        ] {
+            let sql = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+            assert_eq!(one(&db, &mut s, &sql).await, ids.iter().map(|id| r(&[Some(*id)])).collect::<Rows>(), "{sql}");
+        }
+        let joined = format!("SELECT count(*) FROM {t} a JOIN {t} b ON a.r = b.r");
+        assert_eq!(one(&db, &mut s, &joined).await, vec![r(&[Some("5")])], "{joined}");
+        let groups = format!("SELECT r, count(*) FROM {t} WHERE id < 5 GROUP BY r");
+        assert_eq!(one(&db, &mut s, &groups).await.len(), 4, "{groups}");
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE r = '{closed}'")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET r = 'empty' WHERE r = '{open}'")).await;
+        let left = format!("SELECT id, isempty(r) FROM {t} WHERE id < 5 ORDER BY id");
+        assert_eq!(
+            one(&db, &mut s, &left).await,
+            vec![r(&[Some("2"), Some("f")]), r(&[Some("3"), Some("f")]), r(&[Some("4"), Some("t")])],
+            "{left}"
+        );
+    }
+}
+
+/// `ORDER BY 2` over a join is the second item, also when an earlier item has
+/// the same name in the answer.
+#[tokio::test]
+async fn a_place_in_order_by_over_a_join_is_the_item_there() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pl_a (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE pl_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO pl_a VALUES (1), (2), (3)").await;
+    ok(&db, &mut s, "INSERT INTO pl_b VALUES (30, 1), (20, 2), (10, 3)").await;
+    let by_place = vec![
+        r(&[Some("3"), Some("10")]),
+        r(&[Some("2"), Some("20")]),
+        r(&[Some("1"), Some("30")]),
+    ];
+    for sql in [
+        "SELECT a.id AS x, b.id AS x FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id AS id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+    ] {
+        assert_eq!(one(&db, &mut s, sql).await, by_place, "{sql}");
+    }
+}
+
+/// A `timestamp` a join groups by is a timestamp without a zone in a set
+/// operation too.
+#[tokio::test]
+async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gz_a (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "CREATE TABLE gz_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO gz_a VALUES (1, '2026-03-04 05:06:07')").await;
+    ok(&db, &mut s, "INSERT INTO gz_b VALUES (1, 1), (2, 1)").await;
+    let sql = "SELECT date_trunc('hour', a.ts), count(*) FROM gz_a a JOIN gz_b b ON b.aid = a.id \
+               GROUP BY date_trunc('hour', a.ts) \
+               UNION ALL SELECT ts, 9 FROM gz_a ORDER BY 2";
+    assert_eq!(
+        one(&db, &mut s, sql).await,
+        vec![r(&[Some("2026-03-04 05:00:00"), Some("2")]), r(&[Some("2026-03-04 05:06:07"), Some("9")])],
+        "{sql}"
+    );
+}
+
+/// A quoted literal is read as the other side's type, whichever side of the
+/// comparison it stands on.
+#[tokio::test]
+async fn a_quoted_literal_on_the_left_takes_the_others_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ql_t (id INT PRIMARY KEY, d DATE, n INT, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ql_t VALUES (1, '2026-02-01', 10, 'a')").await;
+    let sql = "SELECT CASE WHEN '2026-02-01' = d THEN 'y' ELSE 'n' END, \
+               CASE WHEN d = '2026-02-01' THEN 'y' ELSE 'n' END, \
+               CASE WHEN '9' < n THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'a' = s THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'b' = s THEN 'y' ELSE 'n' END FROM ql_t";
+    assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("y"), Some("y"), Some("y"), Some("y"), Some("n")])], "{sql}");
+}
+
+/// Arithmetic with an `interval` column in a WHERE clause is an interval's.
+#[tokio::test]
+async fn an_interval_column_is_added_in_a_where() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE iv_t (id INT PRIMARY KEY, ts TIMESTAMP, iv INTERVAL)").await;
+    ok(&db, &mut s, "INSERT INTO iv_t VALUES (1, '2026-01-01 00:00:00', '1 day'), (2, '2026-01-01 00:00:00', '3 days')").await;
+    for (sql, want) in [
+        ("SELECT id FROM iv_t WHERE ts + iv > TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["2"]),
+        ("SELECT id FROM iv_t WHERE ts + iv < TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["1"]),
+        ("SELECT id FROM iv_t WHERE now() - iv < now() ORDER BY id", vec!["1", "2"]),
+        ("SELECT id FROM iv_t WHERE iv > interval '2 days' ORDER BY id", vec!["2"]),
+    ] {
+        let want: Rows = want.into_iter().map(|v| r(&[Some(v)])).collect();
+        assert_eq!(one(&db, &mut s, sql).await, want, "{sql}");
+    }
+}
+
+/// A date of the joined source in an assigned expression is a date.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_date() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ud_t (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "CREATE TABLE ud_s (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "INSERT INTO ud_t VALUES (1, NULL), (2, NULL)").await;
+    ok(&db, &mut s, "INSERT INTO ud_s VALUES (1, '2026-01-31'), (2, '2026-02-10')").await;
+    ok(&db, &mut s, "UPDATE ud_t t SET d = s.d + 1 FROM ud_s s WHERE s.id = t.id").await;
+    assert_eq!(
+        one(&db, &mut s, "SELECT id, d FROM ud_t ORDER BY id").await,
+        vec![r(&[Some("1"), Some("2026-02-01")]), r(&[Some("2"), Some("2026-02-11")])]
+    );
+}
+
+/// `'20240131'` for a timestamp is that day, stored and compared.
+#[tokio::test]
+async fn a_compact_date_is_a_timestamps_day() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd_t (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "INSERT INTO cd_t VALUES (1, '20240131'), (2, '2024-02-01 10:00:00')").await;
+    assert_eq!(one(&db, &mut s, "SELECT ts FROM cd_t WHERE id = 1").await, vec![r(&[Some("2024-01-31 00:00:00")])]);
+    assert_eq!(one(&db, &mut s, "SELECT id FROM cd_t WHERE ts >= '20240201'").await, vec![r(&[Some("2")])]);
+}
+
+/// A value kept in a layout of its own is its text beside `||`, in `concat`
+/// and `format` and in a document, read from a table or from the joined
+/// source of an UPDATE whose own columns have the same names.
+#[tokio::test]
+async fn an_address_and_a_time_are_their_text_in_a_text_and_a_document() {
+    let db = db().await;
+    let mut s = session(&db);
+    let columns = "ip INET, net CIDR, ti TIME, iv INTERVAL, r INT4RANGE";
+    ok(&db, &mut s, &format!("CREATE TABLE lt_t (id INT PRIMARY KEY, t TEXT, f TEXT, u TEXT, j JSONB, {columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE lt_s (id INT PRIMARY KEY, {columns})")).await;
+    ok(&db, &mut s, "INSERT INTO lt_t (id) VALUES (1)").await;
+    ok(&db, &mut s, "INSERT INTO lt_s VALUES (1, '10.0.0.1', '10.1.0.0/16', '10:00', '1 day 02:00', '[1,5)')").await;
+    let items = |s: &str| {
+        [
+            format!("concat({s}ti, ' ', {s}ip, ' ', {s}net, ' ', {s}r)"),
+            format!("format('%s|%s', {s}ti, {s}ip)"),
+            format!("'x' || {s}ti || ' ' || {s}iv || ' ' || {s}r"),
+            format!("jsonb_build_object('ip', {s}ip, 'net', {s}net, 'at', {s}ti)"),
+        ]
+    };
+    let want = vec![r(&[
+        Some("10:00:00 10.0.0.1 10.1.0.0/16 [1,5)"),
+        Some("10:00:00|10.0.0.1"),
+        Some("x10:00:00 1 day 02:00:00 [1,5)"),
+        Some("{\"at\": \"10:00:00\", \"ip\": \"10.0.0.1\", \"net\": \"10.1.0.0/16\"}"),
+    ])];
+    assert_eq!(one(&db, &mut s, &format!("SELECT {} FROM lt_s", items("").join(", "))).await, want);
+    let [t, f, u, j] = items("x.");
+    ok(&db, &mut s, &format!("UPDATE lt_t SET t = {t}, f = {f}, u = {u}, j = {j} FROM lt_s x WHERE x.id = lt_t.id")).await;
+    assert_eq!(one(&db, &mut s, "SELECT t, f, u, j FROM lt_t").await, want);
+}
+
+/// An array of the joined source keeps its elements' type.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_array() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ua_t (id INT PRIMARY KEY, n INT, m INT, f TEXT, a INT[], w TEXT[])").await;
+    ok(&db, &mut s, "CREATE TABLE ua_s (id INT PRIMARY KEY, a INT[], w TEXT[])").await;
+    ok(&db, &mut s, "INSERT INTO ua_t (id) VALUES (1), (2)").await;
+    ok(&db, &mut s, "INSERT INTO ua_s VALUES (1, '{1,2}', '{x,y z}'), (2, NULL, NULL)").await;
+    ok(
+        &db,
+        &mut s,
+        "UPDATE ua_t SET n = array_length(x.a, 1), m = x.a[2], f = CASE WHEN 2 = ANY(x.a) THEN 'in' ELSE 'out' END, \
+         a = x.a || 3, w = x.w || 'q'::text FROM ua_s x WHERE x.id = ua_t.id AND x.id = 1",
+    )
+    .await;
+    assert_eq!(
+        one(&db, &mut s, "SELECT n, m, f, a, w FROM ua_t WHERE id = 1").await,
+        vec![r(&[Some("2"), Some("2"), Some("in"), Some("{1,2,3}"), Some("{x,\"y z\",q}")])]
+    );
+    ok(&db, &mut s, "UPDATE ua_t SET n = array_length(x.a, 1) FROM ua_s x WHERE x.id = ua_t.id AND x.id = 2").await;
+    assert_eq!(one(&db, &mut s, "SELECT n FROM ua_t WHERE id = 2").await, vec![r(&[None])]);
+    // A NULL array beside `||` gives the other side, and is NULL elsewhere.
+    ok(&db, &mut s, "UPDATE ua_t SET a = '{9}', w = '{z}' WHERE id = 2").await;
+    for (list, want) in [
+        ("a = x.a || 3, w = x.w || 'q'::text", ["{3}", "{q}"]),
+        ("a = 4 || x.a, w = ua_t.w || x.w", ["{4}", "{q}"]),
+        ("a = COALESCE(x.a, '{7}'), w = CASE WHEN x.w IS NULL THEN '{n}' ELSE x.w END", ["{7}", "{n}"]),
+    ] {
+        ok(&db, &mut s, &format!("UPDATE ua_t SET {list} FROM ua_s x WHERE x.id = ua_t.id AND x.id = 2")).await;
+        assert_eq!(one(&db, &mut s, "SELECT a, w FROM ua_t WHERE id = 2").await, vec![r(&[Some(want[0]), Some(want[1])])], "{list}");
+    }
+}
+
+/// A `numeric` of the joined source is one when it is NULL, and when it is a
+/// whole number: `trunc` of it, which the SQL Server front end writes for a
+/// whole-number column, keeps every digit.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_numeric() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE un_t (id INT PRIMARY KEY, d BIGINT, h NUMERIC(9,2))").await;
+    ok(&db, &mut s, "CREATE TABLE un_s (id INT PRIMARY KEY, d NUMERIC(18,0), h NUMERIC(9,2))").await;
+    ok(&db, &mut s, "INSERT INTO un_t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)").await;
+    ok(&db, &mut s, "INSERT INTO un_s VALUES (1, 9007199254740993, 1.5), (2, NULL, NULL), (3, -7, -1.5)").await;
+    ok(&db, &mut s, "UPDATE un_t SET d = trunc(s.d), h = trunc(s.h) FROM un_s s WHERE s.id = un_t.id").await;
+    let sql = "SELECT id, d, h FROM un_t ORDER BY id";
+    assert_eq!(
+        one(&db, &mut s, sql).await,
+        vec![
+            r(&[Some("1"), Some("9007199254740993"), Some("1.00")]),
+            r(&[Some("2"), None, None]),
+            r(&[Some("3"), Some("-7"), Some("-1.00")]),
+        ]
+    );
+    ok(&db, &mut s, "UPDATE un_t SET h = s.d / 2 FROM un_s s WHERE s.id = un_t.id AND s.id = 3").await;
+    assert_eq!(one(&db, &mut s, "SELECT h FROM un_t WHERE id = 3").await, vec![r(&[Some("-3.50")])]);
+    // Of a derived source, whose types are not known, all NULL.
+    ok(&db, &mut s, "UPDATE un_t SET d = trunc(q.d) FROM (SELECT id, d FROM un_s WHERE id = 2) q WHERE q.id = un_t.id").await;
+    assert_eq!(one(&db, &mut s, "SELECT d FROM un_t WHERE id = 2").await, vec![r(&[None])]);
+}
+
+/// `ALTER SEQUENCE` in a block waited for its own block for ever, and a
+/// sequence made in one had no reservation written, so that its first values
+/// were handed out again after a restart. What the row says is what a restart
+/// goes on from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_made_and_altered_in_a_block() {
+    use crate::core::rql::sequence_catalog;
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    let next = |n: i64| vec![vec![Some(n.to_string())]];
+    let kept = async |name: &str| {
+        let def = sequence_catalog::load(&db, Some(&[name.to_string()]), None).await.unwrap();
+        (def[0].last_value, def[0].is_called)
+    };
+    let work = async {
+        for sql in ["CREATE SEQUENCE a", "CREATE SEQUENCE b", "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(1));
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 100").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(100));
+        // Another session goes on meanwhile, with a sequence of its own too.
+        assert_eq!(rows(&db, &mut other, "SELECT 1").await.unwrap(), next(1));
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('b')").await.unwrap(), next(1));
+        ok(&db, &mut s, "ALTER SEQUENCE a INCREMENT BY 5").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(105));
+        for n in 1..=60 {
+            assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(105 + 5 * n));
+        }
+        ok(&db, &mut s, "COMMIT").await;
+        let (last, called) = kept("a").await;
+        assert!(called && last >= 405, "{last} {called}");
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('a')").await.unwrap(), next(410));
+
+        // Rolled back, as a whole and to a savepoint, it counts as before.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 7 INCREMENT BY 1").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(7));
+        ok(&db, &mut s, "SAVEPOINT p").await;
+        ok(&db, &mut s, "ALTER SEQUENCE a RESTART WITH 50").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(50));
+        ok(&db, &mut s, "ROLLBACK TO SAVEPOINT p").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(8));
+        ok(&db, &mut s, "DROP SEQUENCE a").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('a')").await.unwrap(), next(415));
+
+        // One made in a block has its reservation in its row.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "CREATE SEQUENCE c").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(1));
+        let (last, called) = kept("c").await;
+        assert!(called && last > 1, "{last} {called}");
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE c RENAME TO d").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('d')").await.unwrap(), next(2));
+        ok(&db, &mut s, "ROLLBACK").await;
+        // (A new name is no new counter: PostgreSQL goes on, too.)
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(3));
+        assert!(rows(&db, &mut s, "SELECT nextval('d')").await.is_err());
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "CREATE SEQUENCE e").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, "CREATE SEQUENCE e START 9").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('e')").await.unwrap(), next(9));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
+}
+
+/// A sequence that a block drops, alters or renames is every other session's
+/// until it commits: they were given its values from 1 again, and after a
+/// rollback those handed out meanwhile were handed out a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_changed_in_a_block_repeats_no_value() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    let next = |n: i64| vec![vec![Some(n.to_string())]];
+    let work = async {
+        ok(&db, &mut s, "CREATE SEQUENCE f").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('f')").await.unwrap(), next(1));
+        for (n, change) in [(2, "DROP SEQUENCE f"), (4, "ALTER SEQUENCE f OWNED BY NONE"), (6, "ALTER SEQUENCE f MAXVALUE 900")] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, change).await;
+            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n + 1), "{change}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE f RENAME TO g").await;
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(8));
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(9));
+        ok(&db, &mut s, "COMMIT").await;
+        assert!(rows(&db, &mut other, "SELECT nextval('f')").await.is_err());
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('g')").await.unwrap(), next(10));
+        // There and back again, and dropped and made again.
+        for sql in ["BEGIN", "ALTER SEQUENCE g RENAME TO h", "ALTER SEQUENCE h RENAME TO g", "COMMIT"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('g')").await.unwrap(), next(11));
+        assert!(rows(&db, &mut other, "SELECT nextval('h')").await.is_err());
+        for sql in ["CREATE SEQUENCE i", "BEGIN", "DROP SEQUENCE i", "CREATE SEQUENCE i START 70", "COMMIT"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('i')").await.unwrap(), next(70));
+        // Another's ALTER waits for the block, and goes on from what is left.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE g RESTART WITH 500").await;
+        tokio::join!(ok(&db, &mut other, "ALTER SEQUENCE g OWNED BY NONE"), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        });
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(12));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
 }

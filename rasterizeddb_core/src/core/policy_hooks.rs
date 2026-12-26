@@ -24,6 +24,17 @@ pub struct SessionContext<'a> {
     pub superuser: bool,
 }
 
+/// How a statement came to run as its session's role: what a policy that
+/// lets one login do more than the others needs to know beside the role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The role logged in, and the client sent the text.
+    Login,
+    /// The role was taken on (`SET ROLE`, the owner of a `SECURITY DEFINER`
+    /// routine), or the text is a stored one (a routine's body, a trigger's).
+    Acting,
+}
+
 /// Process-wide surfaces a tenant must not reach in strict tenant mode
 /// (sharding-plan.md §4.10, T1–T10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +82,18 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     /// Whether `ctx` may use a process-wide surface.
     fn may_use(&self, _ctx: &SessionContext<'_>, _surface: ProcessSurface) -> Result<(), String> {
         Ok(())
+    }
+
+    /// [`TenancyPolicy::may_use`], told how the statement came to run. For a
+    /// policy that has an exemption for a login of its own.
+    fn may_use_from(&self, ctx: &SessionContext<'_>, surface: ProcessSurface, _standing: Standing) -> Result<(), String> {
+        self.may_use(ctx, surface)
+    }
+
+    /// Whether `role` is the name the operator's own sessions run under in
+    /// every database: no other role of a database may take it.
+    fn is_operator_role(&self, _role: &str) -> bool {
+        false
     }
 
     /// The limits for sessions of database `name`.
@@ -127,6 +150,12 @@ pub trait TenancyPolicy: Send + Sync + 'static {
     /// included. `Err` carries `SQLSTATE: message`. Open by default.
     fn check_statement(&self, _ctx: &SessionContext<'_>, _stmt: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// [`TenancyPolicy::check_statement`], told how the statement came to
+    /// run (see [`TenancyPolicy::may_use_from`]).
+    fn check_statement_from(&self, ctx: &SessionContext<'_>, stmt: &str, _standing: Standing) -> Result<(), String> {
+        self.check_statement(ctx, stmt)
     }
 
     /// Whether this policy refuses any statement at all: `false` keeps
@@ -201,9 +230,9 @@ pub fn backs_up(database: &str) -> bool {
 /// The statement-gate check ([`TenancyPolicy::check_statement`]); free when
 /// no policy that checks statements is installed.
 #[inline]
-pub fn check_statement(ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+pub fn check_statement(ctx: &SessionContext<'_>, stmt: &str, standing: Standing) -> Result<(), String> {
     match TENANCY.get() {
-        Some(p) if p.checks_statements() => p.check_statement(ctx, stmt),
+        Some(p) if p.checks_statements() => p.check_statement_from(ctx, stmt, standing),
         _ => Ok(()),
     }
 }
@@ -268,9 +297,9 @@ pub fn surface_of_verb(verb: &str) -> Option<ProcessSurface> {
 /// The tenancy check for an admin-only statement that already passed the
 /// superuser check: `Err` with the refusal when the policy reserves its
 /// surface to process administrators.
-pub fn check_privileged(ctx: &SessionContext<'_>, verb: &str) -> Result<(), String> {
+pub fn check_privileged(ctx: &SessionContext<'_>, verb: &str, standing: Standing) -> Result<(), String> {
     match surface_of_verb(verb) {
-        Some(surface) => tenancy().may_use(ctx, surface),
+        Some(surface) => tenancy().may_use_from(ctx, surface, standing),
         None => Ok(()),
     }
 }
@@ -278,14 +307,38 @@ pub fn check_privileged(ctx: &SessionContext<'_>, verb: &str) -> Result<(), Stri
 /// The process-wide surface a `SHOW` reads, when it reads one (T2, T4):
 /// other sessions' statements and statistics, or the server's own state.
 pub fn surface_of_show(stmt: &str) -> Option<ProcessSurface> {
-    let up = stmt.trim().to_ascii_uppercase();
-    let words: Vec<&str> = up.split_whitespace().take(3).collect();
+    // Read as the parser reads it, which drops comments and the closing `;`:
+    // `SHOW/**/BACKUPS;` lists the backups too. Only the leading words
+    // decide, and no `SHOW` is long, so nothing longer is copied.
+    let trimmed = stmt.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+    let commented = trimmed.starts_with("--") || trimmed.starts_with("/*");
+    if !commented && !trimmed.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("SHOW")) {
+        return None;
+    }
+    let clean = if trimmed.contains("--") || trimmed.contains("/*") {
+        std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(trimmed))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let words: Vec<String> = clean
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
         // The stores of the session's own database (a tenant's, which the
         // operator defined): its to read, never its to change.
         ["SHOW", "STORAGE", "STORES"] => None,
         ["SHOW", "QUERIES", ..] | ["SHOW", "QUERY", "STATS", ..] | ["SHOW", "RECENT", ..] => Some(ProcessSurface::QueryStats),
+        // The filter's settings, thread counts and hit counters are one set
+        // for the process, and its reader takes any word that starts so.
+        ["SHOW", word, ..] if word.starts_with("FILTER") => Some(ProcessSurface::Show),
         ["SHOW", "BACKUP", ..]
+        // Every database's backups, by key.
+        | ["SHOW", "BACKUPS", ..]
+        | ["SHOW", "STANDBY", ..]
         | ["SHOW", "REPLICATION", ..]
         | ["SHOW", "STORAGE", ..]
         | ["SHOW", "CONFIG", ..]
@@ -302,6 +355,64 @@ pub fn check_show(ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
         Some(surface) => tenancy().may_use(ctx, surface),
         None => Ok(()),
     }
+}
+
+/// Whether the session this statement runs for may use `surface`, for the
+/// readers that answer after the front end's own checks and have only the
+/// database at hand. Always, without a tenancy policy. With one, a statement
+/// no session is known for (`cancel::viewer`) may not.
+pub fn session_may_use(database: &str, surface: ProcessSurface) -> bool {
+    !installed()
+        // (The viewer is who logged in, whatever role the session acts as.)
+        || viewer_may(crate::core::cancel::viewer(), database, |ctx| {
+            tenancy().may_use_from(ctx, surface, Standing::Login).is_ok()
+        })
+}
+
+/// Whether a tenancy policy holds `ctx` to its own database: there is one,
+/// and it does not make `ctx` an administrator of the process. A superuser
+/// so held administers that database's data, not who else is a superuser.
+pub fn held_to_its_database(ctx: &SessionContext<'_>) -> bool {
+    held_by(TENANCY.get().map(|p| p.as_ref()), ctx)
+}
+
+fn held_by(policy: Option<&dyn TenancyPolicy>, ctx: &SessionContext<'_>) -> bool {
+    policy.is_some_and(|p| !p.is_process_admin(ctx))
+}
+
+/// Whether `ctx` sees and acts on the sessions and statements of every
+/// database: a superuser no tenancy policy holds to its own.
+pub fn sees_every_database(ctx: &SessionContext<'_>) -> bool {
+    ctx.superuser && !held_to_its_database(ctx)
+}
+
+/// Whether `ctx` speaks for the server's operator where a statement asks for
+/// it (a ledger's anchor, a vault's key provider, a legal hold): any
+/// superuser without a tenancy policy; with one, an administrator of the
+/// process, or the operator's own login in a database it holds.
+pub fn speaks_for_the_operator(ctx: &SessionContext<'_>, standing: Standing) -> bool {
+    speaks_under(TENANCY.get().map(|p| p.as_ref()), ctx, standing)
+}
+
+fn speaks_under(policy: Option<&dyn TenancyPolicy>, ctx: &SessionContext<'_>, standing: Standing) -> bool {
+    ctx.superuser
+        && policy.is_none_or(|p| p.is_process_admin(ctx) || (standing == Standing::Login && p.is_operator_role(ctx.role)))
+}
+
+/// Whether the session this statement runs for administers the process (see
+/// [`session_may_use`] for the cases without a policy or a session).
+pub fn session_is_process_admin(database: &str) -> bool {
+    !installed() || viewer_may(crate::core::cancel::viewer(), database, |ctx| tenancy().is_process_admin(ctx))
+}
+
+fn viewer_may(
+    viewer: Option<crate::core::cancel::Viewer>,
+    database: &str,
+    allowed: impl FnOnce(&SessionContext<'_>) -> bool,
+) -> bool {
+    viewer.is_some_and(|v| {
+        allowed(&SessionContext { role: &v.user, database, protocol: "session", superuser: v.superuser })
+    })
 }
 
 /// The databases of `names` that `ctx` may see exist (T3).
@@ -389,5 +500,113 @@ pub fn placement() -> &'static dyn PlacementPolicy {
     match PLACEMENT.get() {
         Some(p) => p.as_ref(),
         None => &Open,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_show_of_the_process_is_known_however_it_is_written() {
+        for stmt in [
+            "SHOW BACKUPS",
+            "show backups;",
+            "SHOW BACKUPS FROM 'x'",
+            "SHOW/**/BACKUPS",
+            "-- mine\nSHOW BACKUPS",
+            "/* a */ SHOW /* b */ FILTER",
+            "SHOW FILTER",
+            "SHOW FILTER STATS",
+            "SHOW FILTER;",
+            "SHOW FILTERS",
+            "SHOW STANDBY",
+            "SHOW CONFIG;",
+            "SHOW BACKUP STATUS",
+            "SHOW STORAGE",
+            "SHOW STORAGE LOCATIONS",
+        ] {
+            assert_eq!(surface_of_show(stmt), Some(ProcessSurface::Show), "{stmt}");
+        }
+        for stmt in ["SHOW QUERIES", "SHOW QUERIES;", "SHOW/**/QUERY/**/STATS", "SHOW RECENT QUERIES"] {
+            assert_eq!(surface_of_show(stmt), Some(ProcessSurface::QueryStats), "{stmt}");
+        }
+        // The session's own database's.
+        for stmt in [
+            "SHOW STATS",
+            "SHOW TABLES",
+            "SHOW TABLE STATS filter",
+            "SHOW COLUMNS FROM backups",
+            "SHOW STORAGE STORES;",
+            "SELECT 'SHOW BACKUPS'",
+            "",
+            "é",
+        ] {
+            assert_eq!(surface_of_show(stmt), None, "{stmt}");
+        }
+    }
+
+    /// Says who administers the process, and the operator's role, alone.
+    struct Hosted;
+    impl TenancyPolicy for Hosted {
+        fn is_process_admin(&self, ctx: &SessionContext<'_>) -> bool {
+            ctx.superuser && ctx.database == "ops"
+        }
+        fn is_operator_role(&self, role: &str) -> bool {
+            role == "operator"
+        }
+    }
+
+    #[test]
+    fn a_policy_holds_a_superuser_to_its_own_database() {
+        let ctx = |role, database, superuser| SessionContext { role, database, protocol: "pgwire", superuser };
+        assert!(!held_by(None, &ctx("root", "shop", true)), "no policy holds nobody");
+        assert!(!held_by(Some(&Hosted), &ctx("root", "ops", true)));
+        assert!(held_by(Some(&Hosted), &ctx("root", "shop", true)));
+        assert!(held_by(Some(&Hosted), &ctx("operator", "shop", true)));
+        assert!(held_by(Some(&Hosted), &ctx("app", "ops", false)));
+    }
+
+    #[test]
+    fn only_the_operator_s_login_speaks_for_it() {
+        let ctx = |role, database, superuser| SessionContext { role, database, protocol: "pgwire", superuser };
+        for standing in [Standing::Login, Standing::Acting] {
+            assert!(speaks_under(None, &ctx("root", "shop", true), standing), "no policy: any superuser");
+            assert!(!speaks_under(None, &ctx("app", "shop", false), standing));
+            assert!(speaks_under(Some(&Hosted), &ctx("root", "ops", true), standing));
+            assert!(!speaks_under(Some(&Hosted), &ctx("root", "shop", true), standing));
+            assert!(!speaks_under(Some(&Hosted), &ctx("operator", "shop", false), standing));
+        }
+        assert!(speaks_under(Some(&Hosted), &ctx("operator", "shop", true), Standing::Login));
+        assert!(!speaks_under(Some(&Hosted), &ctx("operator", "shop", true), Standing::Acting));
+    }
+
+    /// A policy that knows nothing of standings answers as it did.
+    #[test]
+    fn a_policy_with_no_exemption_answers_every_standing_alike() {
+        struct Plain;
+        impl TenancyPolicy for Plain {
+            fn may_use(&self, _: &SessionContext<'_>, _: ProcessSurface) -> Result<(), String> {
+                Err("no".to_string())
+            }
+            fn check_statement(&self, _: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
+                if stmt == "BACKUP" { Err("no".to_string()) } else { Ok(()) }
+            }
+        }
+        let ctx = SessionContext { role: "r", database: "d", protocol: "pgwire", superuser: true };
+        for standing in [Standing::Login, Standing::Acting] {
+            assert!(Plain.may_use_from(&ctx, ProcessSurface::Show, standing).is_err());
+            assert!(Plain.check_statement_from(&ctx, "BACKUP", standing).is_err());
+            assert!(Plain.check_statement_from(&ctx, "SELECT 1", standing).is_ok());
+        }
+        assert!(!Plain.is_operator_role("r"));
+    }
+
+    #[test]
+    fn a_statement_with_no_session_is_nobody_special() {
+        assert!(!viewer_may(None, "a", |_| true));
+        let viewer = |superuser| Some(crate::core::cancel::Viewer { user: "app".into(), superuser });
+        assert!(!viewer_may(viewer(false), "a", |ctx| ctx.superuser));
+        assert!(viewer_may(viewer(true), "a", |ctx| ctx.superuser && ctx.database == "a"));
     }
 }

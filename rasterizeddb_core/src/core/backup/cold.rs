@@ -152,6 +152,15 @@ pub async fn copy_cold_tables(location: &Path, now: impl Fn() -> u64) -> ColdCop
                 reason,
             });
         }
+        // In a location no copy follows until the operator has confirmed it.
+        for table in crate::core::storage::waiting_tables(&database_dir).unwrap_or_default() {
+            warn!("snapshot: table {table} of {} is not contained: its storage location is unconfirmed", database_dir.display());
+            copy.uncovered.push(UncoveredTable {
+                database: database.clone(),
+                table,
+                reason: "it is in a storage location that waits to be confirmed (STORAGE ADD LOCATION)".to_string(),
+            });
+        }
         // Stores, each with its tables.
         let mut on_store: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (table, spec) in placements(&database_dir) {

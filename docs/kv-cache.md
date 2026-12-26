@@ -119,7 +119,7 @@ atomic group of key/value commands.
 (`CONFIG SET`/`RESETSTAT`, `SAVE`, `BGSAVE`, `FLUSHALL`) need a superuser role on
 both ports, as `SET CONFIG` does in SQL. A Redis client gets `NOPERM`; a SQL
 client gets the same refusal as any other privileged statement. `CONFIG GET`
-and everything else is open to any role that can log in.
+and everything else is open to any role that can log in and has CONNECT on the database.
 
 **What is the process's** needs a *process administrator*: a superuser of the
 default database (in strict tenant mode, of the operator's database). A

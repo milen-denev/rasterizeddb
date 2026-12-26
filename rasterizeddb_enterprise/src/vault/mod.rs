@@ -39,15 +39,17 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rasterizeddb_core::core::ledger_hooks::{LedgerReply, LedgerRequest};
 use rasterizeddb_core::core::row::schema::TableSchema;
 
 use crate::crypto::{self, KeyProvider, secure};
-use crate::ledger::store::{self, Item, OP_EVENT};
+use crate::ledger::store::{self, Item, OP_EVENT, OP_POLICY};
 use crate::ledger::{LedgerGuard, clock};
+use crate::server_names;
 
 /// One row of a vault, decoded.
 #[derive(Clone, Debug, Default)]
@@ -303,9 +305,154 @@ impl Keyring {
 
 // ---- providers ------------------------------------------------------------
 
-static PROVIDERS: OnceLock<Mutex<HashMap<String, Arc<dyn KeyProvider>>>> = OnceLock::new();
+/// Open providers by (database, URI): under a tenancy policy each database
+/// opens its own, so none is served through what another one opened. Without
+/// one the first half is empty.
+static PROVIDERS: OnceLock<Mutex<HashMap<(String, String), Arc<dyn KeyProvider>>>> = OnceLock::new();
 
-fn provider(uri: &str) -> Result<Arc<dyn KeyProvider>, String> {
+/// A provider whose errors and description a tenant does not see: they name
+/// the operator's files, hosts and variables.
+struct Quiet(Box<dyn KeyProvider>);
+
+fn quiet(e: String) -> String {
+    if !server_names::held() {
+        return e;
+    }
+    log::warn!("a vault's key provider failed: {e}");
+    "58030: the vault's key provider is not available".to_string()
+}
+
+impl KeyProvider for Quiet {
+    fn describe(&self) -> String {
+        if server_names::held() { "the operator's key provider".to_string() } else { self.0.describe() }
+    }
+    fn wrap(&self, dek: &[u8; 32]) -> Result<Vec<u8>, String> {
+        self.0.wrap(dek).map_err(quiet)
+    }
+    fn unwrap(&self, wrapped: &[u8]) -> Result<crypto::Dek, String> {
+        self.0.unwrap(wrapped).map_err(quiet)
+    }
+    fn hsm(&self) -> Option<&dyn crypto::HsmKeys> {
+        self.0.hsm()
+    }
+}
+
+/// How many operations one database's vaults run at once under a tenancy
+/// policy. One can wait minutes on a key service that does not answer, or on
+/// the keyring another one holds, and each keeps a thread.
+const AT_ONCE: usize = 8;
+
+/// How long an operation waits for its turn before it is refused: a pool's
+/// connections that all open one column's key after a restart take turns,
+/// instead of failing their queries.
+const TURN_WAIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(5) };
+
+/// How many operations wait for a turn at once, of one database and of all.
+/// A waiting one keeps a thread, and the runtime has 512 for everything.
+const WAITING_OF_ONE: usize = 64;
+const WAITING_OF_ALL: usize = 256;
+
+#[derive(Default)]
+struct Turns {
+    /// Operations running, by what bounds them: a database, or one key of it.
+    running: HashMap<String, usize>,
+    /// Operations waiting, by database.
+    waiting: HashMap<String, usize>,
+}
+
+impl Turns {
+    fn full(&self, gate: &str, at_once: usize) -> bool {
+        self.running.get(gate).is_some_and(|n| *n >= at_once)
+    }
+}
+
+static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
+static TURN_ENDED: Condvar = Condvar::new();
+
+fn turns() -> &'static Mutex<Turns> {
+    TURNS.get_or_init(Default::default)
+}
+
+fn less_one(counts: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = counts.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
+struct Slot(String);
+
+impl Slot {
+    /// A turn at `gate`, which `at_once` hold at a time, for an operation of
+    /// the database `store_key`. Waits for it ([`TURN_WAIT`]): called off the
+    /// runtime's workers.
+    fn take(gate: &str, store_key: &str, at_once: usize) -> Result<Slot, String> {
+        let mut t = turns().lock();
+        if t.full(gate, at_once) {
+            let room = t.waiting.get(store_key).is_none_or(|n| *n < WAITING_OF_ONE) && t.waiting.values().sum::<usize>() < WAITING_OF_ALL;
+            if room {
+                *t.waiting.entry(store_key.to_string()).or_insert(0) += 1;
+                let until = Instant::now() + TURN_WAIT;
+                while t.full(gate, at_once) && !TURN_ENDED.wait_until(&mut t, until).timed_out() {}
+                less_one(&mut t.waiting, store_key);
+            }
+            if t.full(gate, at_once) {
+                return Err(
+                    "53000: too many vault operations of this database are running already: run this one again when one has ended".to_string()
+                );
+            }
+        }
+        *t.running.entry(gate.to_string()).or_insert(0) += 1;
+        Ok(Slot(gate.to_string()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        less_one(&mut turns().lock().running, &self.0);
+        // All of them: they wait for different turns.
+        TURN_ENDED.notify_all();
+    }
+}
+
+/// Runs `f`, which may wait on a key service or on another operation's
+/// keyring, without keeping a runtime worker: the tasks behind it, other
+/// databases' above all, move to another thread. Four statements against a
+/// key service that never answered stopped the whole server.
+fn off_worker<R>(f: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        return tokio::task::block_in_place(f);
+    }
+    f()
+}
+
+/// One vault operation of the database `store_key`: bounded ([`AT_ONCE`]),
+/// off the runtime's workers, its errors without the server's paths.
+fn operation<R>(store_key: &str, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    off_worker(|| {
+        let _slot = if server_names::tenancy() { Some(Slot::take(store_key, store_key, AT_ONCE)?) } else { None };
+        f()
+    })
+    .map_err(|e| server_names::without_paths(store_key, e))
+}
+
+/// Runs `f`, which opens the key `what` of the database `store_key` unless
+/// one before it has, one caller at a time under a tenancy policy: a pool's
+/// first reads of an encrypted column share one call to the key service
+/// rather than take every slot of their database.
+pub(crate) fn one_at_a_time<R>(store_key: &str, what: &str, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    if !server_names::tenancy() {
+        return f();
+    }
+    off_worker(|| {
+        let _turn = Slot::take(&format!("{store_key}\0{what}"), store_key, 1)?;
+        f()
+    })
+}
+
+fn provider(store_key: &str, uri: &str) -> Result<Arc<dyn KeyProvider>, String> {
     if uri.starts_with("file:") && std::env::var("RDB_VAULT_ALLOW_FILE_KEY").as_deref() != Ok("1") {
         return Err(
             "55000: this vault's key is a file on the database host; set RDB_VAULT_ALLOW_FILE_KEY=1 to allow it \
@@ -314,18 +461,21 @@ fn provider(uri: &str) -> Result<Arc<dyn KeyProvider>, String> {
         );
     }
     let all = PROVIDERS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(p) = all.lock().get(uri) {
+    let key = (if server_names::tenancy() { store_key.to_string() } else { String::new() }, uri.to_string());
+    if let Some(p) = all.lock().get(&key) {
         return Ok(p.clone());
     }
-    let p: Arc<dyn KeyProvider> = Arc::from(crypto::provider(uri)?);
-    all.lock().insert(uri.to_string(), p.clone());
+    let p: Arc<dyn KeyProvider> = Arc::new(Quiet(crypto::provider(uri).map_err(quiet)?));
+    all.lock().insert(key, p.clone());
     Ok(p)
 }
 
 /// Opens the key provider `uri` names (and keeps it, as a first use
 /// would): `CREATE VAULT` refuses one that cannot open, with its SQLSTATE.
 pub(crate) fn check_provider(uri: &str) -> Result<(), String> {
-    provider(uri).map(drop).map_err(|e| {
+    // No database is known here. Under a tenancy policy the vault's own
+    // opens it again.
+    provider("", uri).map(drop).map_err(|e| {
         if e.get(5..7) == Some(": ") && e[..5].bytes().all(|b| b.is_ascii_alphanumeric()) {
             e
         } else {
@@ -335,10 +485,20 @@ pub(crate) fn check_provider(uri: &str) -> Result<(), String> {
 }
 
 /// The provider `ring`'s keys are wrapped by: the one its header names, or
-/// the policy's for a keyring never rotated.
-fn wrapped_by(ring: &Keyring, policy: &crate::ledger::policy::LedgerPolicy) -> Result<Arc<dyn KeyProvider>, String> {
+/// the policy's for a keyring never rotated. Under a tenancy policy only one
+/// the operator named is opened, whoever asks: a keyring or a policy from an
+/// earlier build may name a file of the server's and a customer's own host,
+/// which would be sent it.
+fn wrapped_by(store_key: &str, ring: &Keyring, policy: &crate::ledger::policy::LedgerPolicy) -> Result<Arc<dyn KeyProvider>, String> {
     let uri = ring.provider.as_deref().or(policy.key_provider.as_deref()).ok_or("XX001: the vault has no key provider")?;
-    provider(uri)
+    if !server_names::provider_approved(policy, uri) {
+        return Err(
+            "42501: this vault's key provider is not opened: the operator of this server has not approved it \
+             (VAULT … ROTATE KEY, run by the operator, approves it)"
+                .to_string(),
+        );
+    }
+    provider(store_key, uri)
 }
 
 /// What the keyring records for a key that lives in the HSM.
@@ -379,7 +539,7 @@ fn key_use(g: &LedgerGuard, store_key: &str, vault: &TableSchema, name: &str) ->
         .get(&(full, 1))
         .cloned()
         .ok_or_else(|| format!("42704: vault \"{}\" has no key '{name}' (VAULT {} CREATE KEY '{name}')", vault.name, vault.name))?;
-    let provider = wrapped_by(&keyring(store_key, policy.id)?.lock(), &policy)?;
+    let provider = wrapped_by(store_key, &keyring(store_key, policy.id)?.lock(), &policy)?;
     if wrapped == HSM_MARKER {
         provider.hsm().ok_or("0A000: the vault's key provider has no HSM")?;
         return Ok(KeyUse::Hsm(provider, hsm_label(policy.id, name)));
@@ -390,18 +550,18 @@ fn key_use(g: &LedgerGuard, store_key: &str, vault: &TableSchema, name: &str) ->
 /// `plain` sealed under the vault key `name`, bound to `aad`: how an
 /// encrypted column's data key is wrapped (`crate::columns`).
 pub(crate) fn key_seal(g: &LedgerGuard, store_key: &str, vault: &TableSchema, name: &str, plain: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
-    match key_use(g, store_key, vault, name)? {
+    operation(store_key, || match key_use(g, store_key, vault, name)? {
         KeyUse::Material(m) => crypto::seal(&m, plain, aad),
         KeyUse::Hsm(p, label) => p.hsm().ok_or("0A000: no HSM")?.aes_encrypt(&label, plain, aad),
-    }
+    })
 }
 
 /// [`key_seal`] undone.
 pub(crate) fn key_open(g: &LedgerGuard, store_key: &str, vault: &TableSchema, name: &str, sealed: &[u8], aad: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-    match key_use(g, store_key, vault, name)? {
+    operation(store_key, || match key_use(g, store_key, vault, name)? {
         KeyUse::Material(m) => crypto::open(&m, sealed, aad),
         KeyUse::Hsm(p, label) => p.hsm().ok_or("0A000: no HSM")?.aes_decrypt(&label, sealed, aad),
-    }
+    })
 }
 
 // ---- audit ----------------------------------------------------------------
@@ -511,6 +671,10 @@ fn refuse_in_block(what: &str) -> Result<(), String> {
 }
 
 pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
+    operation(store_key, || run_here(g, store_key, req))
+}
+
+fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
     secure::harden_process();
     let Some((table, raw)) = req.tables.first() else {
         return Err("42P01: VAULT names no vault".to_string());
@@ -594,7 +758,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                 .max()
                 .unwrap_or(0)
                 + 1;
-            let provider = wrapped_by(&ring, &policy)?;
+            let provider = wrapped_by(store_key, &ring, &policy)?;
             let dek = crypto::new_dek()?;
             let wrapped = provider.wrap(&dek)?;
             let sealed = crypto::seal(&dek, value.as_slice(), &aad(vault, &name, version))?;
@@ -617,7 +781,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
             };
             let now = clock::now_micros();
             let ring = keyring(store_key, vault)?;
-            let provider = wrapped_by(&ring.lock(), &policy)?;
+            let provider = wrapped_by(store_key, &ring.lock(), &policy)?;
             let mut out = Vec::new();
             for (name, (newest, state)) in &secrets {
                 if name.starts_with("key:") || state != "active" || prefix.as_ref().is_some_and(|p| !name.starts_with(p.as_str())) {
@@ -675,7 +839,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
             let Some(wrapped) = keyring(store_key, vault)?.lock().keys.get(&(name.clone(), row.version)).cloned() else {
                 return refuse("its key was purged; it can no longer be read");
             };
-            let provider = wrapped_by(&keyring(store_key, vault)?.lock(), &policy)?;
+            let provider = wrapped_by(store_key, &keyring(store_key, vault)?.lock(), &policy)?;
             let dek = provider.unwrap(&wrapped)?;
             let sealed = base64::engine::general_purpose::STANDARD
                 .decode(row.value.as_bytes())
@@ -787,12 +951,28 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                 let ring = ring.lock();
                 ring.provider.clone().or(policy.key_provider.clone()).ok_or("XX001: the vault has no key provider")?
             };
+            // Under a tenancy policy naming a provider is the operator's,
+            // and so is opening one it has not approved: this statement, run
+            // by the operator, approves it.
+            if server_names::tenancy() && (at(4) == "TO" || !server_names::provider_approved(&policy, &old_uri)) {
+                server_names::may_name()?;
+            }
+            let approves = server_names::tenancy() && server_names::asker() == server_names::Asker::Operator;
             let new_uri = match at(4) {
                 "TO" => quoted(w.get(5), "a key provider")?,
                 _ => old_uri.clone(),
             };
-            let old = provider(&old_uri)?;
-            let new = provider(&new_uri)?;
+            // Without one the vault's owner may name the provider it has.
+            if new_uri != old_uri {
+                server_names::may_name()?;
+            }
+            // The policy keeps it on a line of its own: a line break in it
+            // would write other lines there.
+            if new_uri.is_empty() || new_uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err("42601: a key provider has no spaces or control characters".to_string());
+            }
+            let old = provider(store_key, &old_uri)?;
+            let new = provider(store_key, &new_uri)?;
             let ring = keyring(store_key, vault)?;
             let mut ring = ring.lock();
             let mut rewrapped = BTreeMap::new();
@@ -816,9 +996,20 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                 return Err(e);
             }
             drop(ring);
-            audit(store_key, vault, &format!("ROTATE KEY {} by {role}: {n} key(s) rewrapped under {}", table.name, new.describe()))?;
+            // The vault's owner reads the audit: under a tenancy policy it
+            // does not say where the operator's key is.
+            let under = if server_names::tenancy() { "the operator's key provider".to_string() } else { new.describe() };
+            audit(store_key, vault, &format!("ROTATE KEY {} by {role}: {n} key(s) rewrapped under {under}", table.name))?;
             let mut out = reply(vec![format!("{n} data key(s) rewrapped under {}", new.describe())], Vec::new());
-            if new_uri != old_uri {
+            if approves {
+                let payload = format!("v1\nkey_provider {new_uri}\n{}", crate::ledger::policy::operator_mark(vault));
+                let record = crate::ledger::policy::record(&payload);
+                // In force in this process once core has written it, as an
+                // `ALTER LEDGER TABLE`'s is: the vault opens it from now.
+                let item = Item { op: OP_POLICY, ledger: vault, row_ts: clock::now_micros(), width: 0, leaf: store::policy_leaf(&payload) };
+                g.stash_policy_record(store_key, vault, record.clone(), vec![item]);
+                out.records.push((table.name.clone(), record));
+            } else if new_uri != old_uri {
                 out.records.push((
                     table.name.clone(),
                     crate::ledger::policy::record(&format!("v1\nkey_provider {new_uri}\n")),
@@ -899,7 +1090,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                     vec![insert(&full, 1, "", "active", &kind, 0, 0, "")],
                 ));
             }
-            let provider = wrapped_by(&keyring(store_key, vault)?.lock(), &policy)?;
+            let provider = wrapped_by(store_key, &keyring(store_key, vault)?.lock(), &policy)?;
             if kind.starts_with("hsm-") {
                 // Made inside the token and used there; the keyring only
                 // records that it exists.
@@ -914,7 +1105,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
             {
                 let ring = keyring(store_key, vault)?;
                 let mut ring = ring.lock();
-                let provider = wrapped_by(&ring, &policy)?;
+                let provider = wrapped_by(store_key, &ring, &policy)?;
                 ring.add(&full, 1, provider.wrap(&material)?)?;
             }
             g.audit_at_commit(store_key, vault, req.tx, format!("CREATE KEY {} '{name}' {kind} by {role}", table.name))?;
@@ -936,7 +1127,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<
                 .get(&(full.clone(), 1))
                 .cloned()
                 .ok_or_else(|| format!("55000: key '{name}' was purged"))?;
-            let provider = wrapped_by(&keyring(store_key, vault)?.lock(), &policy)?;
+            let provider = wrapped_by(store_key, &keyring(store_key, vault)?.lock(), &policy)?;
             let value = || quoted(w.get(6), "a value").map(|v| (v, at(5) == "VALUE"));
             let aad_k = aad(vault, &full, 1);
             if kind.starts_with("hsm-") {
@@ -1016,6 +1207,73 @@ mod tests {
             words("VAULT v SET SECRET 'db' = 'p''w=1' EXPIRES '2027-01-01'"),
             vec!["VAULT", "v", "SET", "SECRET", "'db", "=", "'p'w=1", "EXPIRES", "'2027-01-01"]
         );
+    }
+
+    #[test]
+    fn a_database_runs_a_bounded_number_of_operations_at_once() {
+        fn nested(store: &str, n: usize) -> Result<(), String> {
+            if n == 0 { Ok(()) } else { operation(store, || nested(store, n - 1)) }
+        }
+        server_names::run_as(server_names::Asker::Customer, || {
+            nested("memory:slots", AT_ONCE).unwrap();
+            assert!(nested("memory:slots", AT_ONCE + 1).unwrap_err().starts_with("53000"));
+            nested("memory:slots", AT_ONCE).expect("every slot was given back");
+            operation("memory:slots", || nested("memory:slots-b", AT_ONCE)).expect("another database has its own");
+        });
+        nested("memory:slots", AT_ONCE + 1).expect("no bound without a tenancy policy");
+    }
+
+    #[test]
+    fn an_operation_waits_for_its_turn() {
+        const STORE: &str = "memory:turns";
+        let slots: Vec<Slot> = (0..AT_ONCE).map(|_| Slot::take(STORE, STORE, AT_ONCE).unwrap()).collect();
+        let ninth = std::thread::spawn(|| Slot::take(STORE, STORE, AT_ONCE).map(drop));
+        while !ninth.is_finished() && !turns().lock().waiting.contains_key(STORE) {
+            std::thread::yield_now();
+        }
+        drop(slots);
+        ninth.join().unwrap().expect("a turn that ended was given to it");
+        let t = turns().lock();
+        assert!(!t.waiting.contains_key(STORE) && !t.running.contains_key(STORE), "nothing is left counted");
+    }
+
+    #[test]
+    fn a_bounded_number_of_operations_waits() {
+        const STORE: &str = "memory:turns-full";
+        let _held = Slot::take(STORE, STORE, 1).unwrap();
+        turns().lock().waiting.insert(STORE.to_string(), WAITING_OF_ONE);
+        let asked = Instant::now();
+        let refused = Slot::take(STORE, STORE, 1).map(drop).unwrap_err();
+        turns().lock().waiting.remove(STORE);
+        assert!(refused.starts_with("53000") && asked.elapsed() < TURN_WAIT, "{refused}");
+    }
+
+    #[test]
+    fn a_key_many_ask_for_is_opened_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        static KEY: Mutex<Option<u8>> = Mutex::new(None);
+        // More than run at once, as a pool's connections after a restart.
+        let readers: Vec<_> = (0..3 * AT_ONCE)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    server_names::run_as(server_names::Asker::Customer, || {
+                        one_at_a_time("memory:one-key", "column 1", || {
+                            if let Some(k) = *KEY.lock() {
+                                return Ok(k);
+                            }
+                            OPENED.fetch_add(1, Ordering::Relaxed);
+                            *KEY.lock() = Some(7);
+                            Ok(7)
+                        })
+                    })
+                })
+            })
+            .collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap(), Ok(7));
+        }
+        assert_eq!(OPENED.load(Ordering::Relaxed), 1);
     }
 
     #[test]

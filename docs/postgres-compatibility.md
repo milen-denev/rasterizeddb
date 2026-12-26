@@ -1330,12 +1330,16 @@ implementation is pinned against the RFC 7677 worked example.
 `md5` and cleartext exist for clients that speak nothing else. Both put a
 replayable secret on the wire, and cleartext is only safe under TLS.
 
-Three properties are deliberate:
+Four properties are deliberate:
 
 - **An unknown user is indistinguishable from a wrong password.** The SCRAM
   exchange runs to completion for a user that does not exist, using a salt
   derived from the stored secret rather than a random one — a random salt would
   differ between attempts and reveal that the account is missing.
+- **A role with no password has none, not an empty one.** Whatever is sent for it
+  is refused as a wrong password; it logs in by `trust`, `peer` or `cert` alone. A
+  password set to the empty string (`PASSWORD ''`) is one all the same, and the
+  role logs in with it; PostgreSQL clears the password instead.
 - **Channel binding is refused rather than ignored.** Accepting `p=` and not
   binding would defeat the protection the client asked for.
 - **The verifier format follows the configured method**, as `password_encryption`
@@ -1380,6 +1384,12 @@ the native protocol, and the MySQL and SQL Server front ends.
   - Every table, view, sequence, function, procedure, type, domain, index and
     trigger has an owner, who alone alters or drops it.
   - `ALTER … OWNER TO`, `REASSIGN OWNED BY`, and `DROP OWNED BY` are supported.
+    There is no `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE … OWNER TO` yet
+    (the name in it is taken for a table's, so do not run one):
+    drop the function and create it again as the role that should own it
+    (`SET ROLE name`), or move all that a role owns with `REASSIGN OWNED BY`.
+    `CREATE OR REPLACE` keeps the owner. `pg_proc.proowner` does not show the
+    recorded one.
     `DROP OWNED BY` revokes the role's grants, and refuses while the role
     still owns objects, which is stricter than PostgreSQL.
   - `DROP ROLE` is refused while the role owns anything.
@@ -1397,10 +1407,14 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A function runs with its caller's privileges, or its owner's when it
     is `SECURITY DEFINER`. PUBLIC may execute a function until
     `REVOKE EXECUTE … FROM PUBLIC`.
+  - A function a view calls needs EXECUTE from whoever reads the view, as
+    in PostgreSQL. What a materialized view has stored does not.
   - Sequence calls are checked as in PostgreSQL. A SERIAL column's
     sequence follows its table's privileges.
-  - A column default that calls `nextval` is not checked, which is laxer
-    than PostgreSQL.
+  - A column default that calls `nextval` is checked when it is declared:
+    whoever declares it needs USAGE on another role's sequence. Whoever
+    writes the row does not, which is laxer than PostgreSQL, unless the
+    default computes the sequence's name for each row.
 - **Row-level security:**
   - `CREATE/ALTER/DROP POLICY` and `ALTER TABLE … ENABLE|DISABLE|FORCE|NO
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.

@@ -41,6 +41,19 @@ pub(crate) struct Session<'a> {
     pub setting: &'a dyn Fn(&str) -> Option<String>,
 }
 
+impl Session<'_> {
+    /// Whether it sees the sessions and locks of every database: a superuser
+    /// no tenancy policy holds to its own. (In its own it sees every role's.)
+    fn sees_every_database(&self) -> bool {
+        crate::core::policy_hooks::sees_every_database(&crate::core::policy_hooks::SessionContext {
+            role: self.user,
+            database: self.database,
+            protocol: "pgwire",
+            superuser: self.superuser,
+        })
+    }
+}
+
 /// Whether `sql` names a session value that [`rewrite`] would put in it, or
 /// asks `current_setting` for a parameter: what the native protocol hands to
 /// a pgwire session rather than run without one (`NativeSession::
@@ -55,6 +68,17 @@ pub(crate) fn names_any(sql: &str) -> bool {
 /// describe a view's query, which names them (`current_user`) and is put in
 /// where no session is at hand. `None` when it names none.
 pub(crate) fn stand_ins(sql: &str) -> Option<String> {
+    with_stand_ins(|session| rewrite(sql, session).ok().flatten())
+}
+
+/// `sql` with the relations that read the session written out as they are
+/// before it runs (`FROM version()`): what is checked of a text that has not
+/// come so far. `None` when it names none.
+pub(crate) fn relations_written_out(sql: &str) -> Option<String> {
+    with_stand_ins(|session| from_session_relations(sql, session))
+}
+
+fn with_stand_ins(read: impl FnOnce(&Session) -> Option<String>) -> Option<String> {
     let empty = |_: &str| Some(String::new());
     let session = Session {
         user: "",
@@ -66,7 +90,7 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         xact: 0,
         setting: &empty,
     };
-    rewrite(sql, &session).ok().flatten()
+    read(&session)
 }
 
 /// The functions that read privileges, which [`rewrite`] answers when the
@@ -139,6 +163,13 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         return None;
     }
     let superuser = session.superuser && role == session.user;
+    // `f(integer, text)`: which of the functions of a name is asked about.
+    let arguments = match function {
+        "has_function_privilege" => {
+            name_argument(rest[0], session).and_then(|named| crate::core::rql::functions::named_with_arguments(&named).1)
+        }
+        _ => None,
+    };
     let holds = |object: &str, privilege: &str| -> bool {
         let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
             Some(base) => (base.trim(), true),
@@ -158,7 +189,14 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
-            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
+            "has_function_privilege" => {
+                use crate::core::rql::routine_rights::{key_of, keys_of};
+                let keys = match arguments {
+                    Some(args) => vec![key_of(acl, "function", object, args)],
+                    None => keys_of(acl, "function", object),
+                };
+                privilege == "EXECUTE" && keys.iter().all(|key| p::may_execute(acl, &role, key))
+            }
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
             "has_database_privilege" => object == session.database && p::may_use_database(acl, &role, privilege),
@@ -410,6 +448,12 @@ const SCALAR_RELATIONS: &[&str] = &[
     "pg_backend_pid", "current_setting",
 ];
 
+/// Whether an unquoted call of `name` may be one [`from_session_relations`]
+/// answers, which it does straight after a FROM or JOIN.
+pub(crate) fn answers_call(name: &str) -> bool {
+    SCALAR_RELATIONS.contains(&name) || ["pg_get_keywords", "pg_control_system"].contains(&name)
+}
+
 /// Relations that read the session, in a FROM or JOIN: `pg_settings`
 /// (Hibernate and Liquibase read it, and a failing read aborted Keycloak's
 /// validation transaction), `pg_get_keywords()` (pgjdbc's getSQLKeywords)
@@ -558,14 +602,15 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
 
 /// Whether `sql` is `SHOW SESSIONS` (any case, any spacing, a `;` after).
 fn is_show_sessions(sql: &str) -> bool {
-    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().take(3).collect();
     matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("show") && b.eq_ignore_ascii_case("sessions"))
 }
 
 /// `rdb_sessions`: every connection on every protocol, one row each, what
 /// `pg_stat_activity` says and what it leaves to arithmetic: the protocol,
 /// and how long the session has been connected, in its transaction, in its
-/// statement and idle, in milliseconds. A superuser sees every database's;
+/// statement and idle, in milliseconds. A superuser sees every database's
+/// (its own alone where a tenancy policy holds it to that);
 /// any other role its own database's, with another role's client, times
 /// and statement left out, as `pg_stat_activity` shows them.
 fn sessions_relation(session: &Session) -> String {
@@ -578,10 +623,11 @@ fn sessions_relation(session: &Session) -> String {
     let now = std::time::SystemTime::now();
     let ms = |t: std::time::SystemTime| format!("{:.3}", now.duration_since(t).unwrap_or_default().as_secs_f64() * 1000.0);
     let null = || "NULL".to_string();
+    let everywhere = session.sees_every_database();
     let rows = crate::core::cancel::activities()
         .into_iter()
         .filter(|(_, a)| a.state != "starting")
-        .filter(|(_, a)| session.superuser || a.database == session.database)
+        .filter(|(_, a)| everywhere || a.database == session.database)
         .map(|(pid, a)| {
             let shown = session.superuser || a.user == session.user || a.user == session.session_user;
             let active = a.state == "active";
@@ -685,10 +731,11 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 ("backend_xmin", "bigint"), ("query_id", "bigint"), ("query", "text"), ("backend_type", "text"),
             ];
             let null = || "NULL".to_string();
+            let everywhere = session.sees_every_database();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
-                .filter(|(_, a)| session.superuser || a.database == session.database)
+                .filter(|(_, a)| everywhere || a.database == session.database)
                 .map(|(pid, a)| {
                     let shown = session.superuser || a.user == session.user || a.user == session.session_user;
                     let at = |t: Option<std::time::SystemTime>| if shown { t.map_or_else(null, timestamp_sql) } else { null() };
@@ -745,7 +792,7 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                         Some(_) => databases.iter().find(|d| d.id == l.database).map(|d| d.name.clone())?,
                         None => session.database.to_string(),
                     };
-                    if !session.superuser && name != session.database {
+                    if name != session.database && !session.sees_every_database() {
                         return None;
                     }
                     let mut row = vec!["NULL".to_string(); columns.len()];
@@ -958,7 +1005,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                     // logical replication consumer (Debezium) reads to know
                     // where the stream stands. Text, as `pg_lsn` prints.
                     "pg_current_wal_lsn" | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" if args.is_empty() => {
-                        Some(literal(&wal_position()))
+                        Some(literal(&wal_position(session)))
                     }
                     // Never a standby replaying a log (above).
                     "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" if args.is_empty() => Some("NULL".to_string()),
@@ -1001,14 +1048,18 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     Ok(Some(out))
 }
 
-/// Where the change stream stands, as `X/Y`.
-fn wal_position() -> String {
+/// Where the change stream stands, as `X/Y`: where customers share the
+/// server, their own database's.
+fn wal_position(session: &Session) -> String {
     #[cfg(feature = "logical_replication")]
     {
-        crate::core::cdc::lsn_text(crate::core::cdc::position())
+        use crate::core::cdc;
+        let shared = crate::core::policy_hooks::installed() && !session.sees_every_database();
+        cdc::lsn_text(if shared { cdc::position_in(session.database) } else { cdc::position() })
     }
     #[cfg(not(feature = "logical_replication"))]
     {
+        let _ = session;
         "0/0".to_string()
     }
 }

@@ -295,6 +295,7 @@ pub(crate) fn rewrite_statement(
     sql: &str,
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
     if !(has(b"using") || has(b"natural")) {
         return None;

@@ -86,9 +86,54 @@ fn is_truncating() -> bool {
     TRUNCATING.try_with(|_| ()).is_ok()
 }
 
+tokio::task_local! {
+    /// Set over a committed block's `DROP TABLE` ([`deferred_drop`]).
+    static DEFERRED_DROP: ();
+}
+
+/// Runs `work`, a `DROP TABLE` a block deferred to its commit: the entry of
+/// the block has it already ([`record_deferred_drop`]).
+pub async fn deferred_drop<F: std::future::Future>(work: F) -> F::Output {
+    DEFERRED_DROP.scope((), work).await
+}
+
+/// Records `sql`, a `DROP TABLE` of one table that a block defers to its
+/// commit, where it stands among what the block does: run after the commit,
+/// it came too late for the entry, and the other members kept the table.
+/// `IF EXISTS`: a member that crashed inside the entry has dropped it already.
+pub fn record_deferred_drop(database: u64, tx: TxId, sql: &str) {
+    record(database, tx, Op::Ddl { sql: sql.replacen("DROP TABLE ", "DROP TABLE IF EXISTS ", 1) });
+}
+
+/// `ops` without the rows of a table that is dropped further on: they are of
+/// no use to a member, and one that crashed inside the entry has the table no
+/// more. Only where nothing but a `DROP TABLE` is between the two, as any other
+/// statement may read the rows, or keep them under another name.
+pub fn without_dropped_rows(ops: Vec<Op>) -> Vec<Op> {
+    let mut gone: Vec<String> = Vec::new();
+    let mut kept: Vec<Op> = Vec::with_capacity(ops.len());
+    for op in ops.into_iter().rev() {
+        match &op {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => {
+                if gone.contains(table) {
+                    continue;
+                }
+            }
+            Op::Ddl { sql } => match crate::core::rql::lexer_alter::parse_drop_table(sql) {
+                Ok((table, _)) => gone.push(table),
+                Err(_) => gone.clear(),
+            },
+        }
+        kept.push(op);
+    }
+    kept.reverse();
+    kept
+}
+
 /// Records `op`, stamped by transaction `tx` of database `database`.
 pub fn record(database: u64, tx: TxId, op: Op) {
     if is_temp(&op)
+        || DEFERRED_DROP.try_with(|_| ()).is_ok()
         || (is_truncating() && !matches!(op, Op::Ddl { .. }))
         || super::raft_apply::is_applying(database, tx)
         || super::certified::is_uncaptured()
@@ -189,18 +234,23 @@ fn is_stage(table: &str) -> bool {
 /// itself or of a session's temporary table: the name it changes, which is
 /// what stands before its first `(` or `AS`, has the reserved prefix. Such
 /// a table is on the node that made it and nowhere else; sent on, every
-/// follower refused the reserved name and its group halted.
+/// follower refused the reserved name and its group halted. A `DROP INDEX`
+/// names it before the index (`Database::index_drop`).
 fn names_temporary(sql: &str) -> bool {
     let prefix = crate::core::rql::cte::TEMP_TABLE_PREFIX;
     let head = sql.split('(').next().unwrap_or(sql);
     let mut words = head.split_whitespace();
+    let mut is = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let parts = if is("DROP") && is("INDEX") { 2 } else { 1 };
     let mut named = false;
-    for word in &mut words {
+    for word in head.split_whitespace() {
         if word.eq_ignore_ascii_case("AS") {
             break;
         }
-        let name = word.rsplit('.').next().unwrap_or(word).trim_matches(|c| c == '"' || c == ';' || c == ',');
-        named |= name.starts_with(prefix) || is_stage(name);
+        for name in word.rsplit('.').take(parts) {
+            let name = name.trim_matches(|c| c == '"' || c == ';' || c == ',');
+            named |= name.starts_with(prefix) || is_stage(name);
+        }
     }
     named
 }
@@ -219,6 +269,35 @@ pub fn take_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
     }
     all.sort_by_key(|(seq, _)| *seq);
     all.into_iter().map(|(_, op)| op).collect()
+}
+
+/// [`take_family`] without taking: the ops stay for the commit.
+#[cfg(feature = "sharding_2pc")]
+pub fn copy_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
+    let mut all: Vec<(u64, Op)> = Vec::new();
+    for &(tx, _) in members.iter().filter(|(_, survived)| *survived) {
+        if let Some(ops) = BUFFER.get(&(database, tx)) {
+            all.extend(ops.iter().cloned());
+        }
+    }
+    all.sort_by_key(|(seq, _)| *seq);
+    all.into_iter().map(|(_, op)| op).collect()
+}
+
+/// Gives prepared transaction `tx` the ops [`copy_family`] read from its
+/// family, in their order, instead of what it has.
+#[cfg(feature = "sharding_2pc")]
+pub fn put_back(database: u64, tx: TxId, ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let ops = ops.into_iter().map(|op| (SEQ.fetch_add(1, Ordering::Relaxed), op)).collect();
+    BUFFER.insert((database, tx), ops);
+}
+
+/// Whether anything is captured for one of `members`.
+pub fn holds_any(database: u64, members: &[(TxId, bool)]) -> bool {
+    members.iter().any(|(tx, _)| BUFFER.contains_key(&(database, *tx)))
 }
 
 /// Drops what `tx` captured, keeping its snapshot note: a local-only write
@@ -401,6 +480,8 @@ mod temporary_tests {
             "CREATE INDEX i ON __cte_tmp_00000000000000a1_t (id)",
             "ALTER TABLE public.__cte_tmp_00000000000000a1_t ADD COLUMN c INT",
             "TRUNCATE __cte_tmp_00000000000000a1_t;",
+            "DROP INDEX \"__cte_tmp_00000000000000a1_t\".\"i\"",
+            "DROP INDEX IF EXISTS \"__cte_tmp_00000000000000a1_my t\".\"i\" CASCADE",
         ] {
             assert!(super::names_temporary(sql), "{sql}");
             assert!(super::is_temp(&super::Op::Ddl { sql: sql.to_string() }), "{sql}");
@@ -411,6 +492,8 @@ mod temporary_tests {
             "ALTER TABLE t ADD COLUMN c INT",
             "CREATE INDEX i ON t (id)",
             "DROP TABLE t",
+            "DROP INDEX public.i",
+            "CREATE TABLE \"__cte_x\".t (id INT)",
         ] {
             assert!(!super::names_temporary(sql), "{sql}");
         }

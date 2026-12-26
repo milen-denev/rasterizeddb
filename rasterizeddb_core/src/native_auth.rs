@@ -272,7 +272,8 @@ impl RoleAuthenticator {
     /// The database a hello named, or why it cannot be logged in to. Said
     /// to a caller that has not authenticated yet, as pgwire says it: a
     /// database's roles decide the login, so it has to be resolved first,
-    /// and database names are not secret.
+    /// and database names are not secret, except under a tenancy policy
+    /// (`run` then keeps it to itself).
     fn resolve(&self, name: &str) -> Result<Arc<Database>, String> {
         crate::core::database::resolve_native_database(
             self.catalog.as_deref(),
@@ -305,10 +306,18 @@ impl RoleAuthenticator {
 
         // The database whose roles decide this login: the one the hello
         // named, or this listener's own.
+        // Where customers share the server (a tenancy policy), a database that
+        // is not there is refused as a wrong password is, and a role that
+        // cannot log in shows a salt like any other's.
+        let quiet = match &self.catalog {
+            Some(catalog) if crate::core::policy_hooks::installed() && self.method != AuthMethod::Trust => Some(catalog),
+            _ => None,
+        };
         let database = match named.as_deref() {
-            None => self.database.clone(),
+            None => Some(self.database.clone()),
             Some(name) => match self.resolve(name) {
-                Ok(database) => database,
+                Ok(database) => Some(database),
+                Err(_) if quiet.is_some() => None,
                 Err(e) => {
                     let mut message = vec![S_ERROR];
                     message.extend_from_slice(e.as_bytes());
@@ -324,7 +333,10 @@ impl RoleAuthenticator {
 
         // Looked up before anything is decided, so that the same messages and
         // roughly the same work happen whether or not the role exists.
-        let role = crate::auth::lookup_role(&database, &user).await;
+        let role = match &database {
+            Some(database) => crate::auth::lookup_role(database, &user).await,
+            None => None,
+        };
         let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
         let superuser = role.as_ref().map(|r| r.is_superuser).unwrap_or(false);
 
@@ -362,7 +374,15 @@ impl RoleAuthenticator {
             return Ok(principal(user, superuser));
         }
 
-        let verifier = match role.as_ref().and_then(|r| r.verifier.clone()) {
+        let stored = role.as_ref().and_then(|r| r.verifier.clone());
+        let stored = match quiet {
+            Some(catalog) if !may_login || stored.is_none() => {
+                let name = named.as_deref().unwrap_or(&self.database.name);
+                Some(catalog.stand_in_verifier(name, &user).await)
+            }
+            _ => stored,
+        };
+        let verifier = match stored {
             // A password stored as written is usable: derive the SCRAM keys
             // from it now rather than refusing an account an operator set up by
             // hand.
@@ -405,6 +425,13 @@ impl RoleAuthenticator {
         // Checked after the proof, so that a role that exists but may not log
         // in fails at the same point as a wrong password.
         if !may_login {
+            return Err(Self::refuse(channel, &user).await);
+        }
+        // The exchange takes as long as the caller does: the name may be
+        // another database's by now, whose roles were not asked.
+        if let (Some(name), Some(checked)) = (named.as_deref(), &database)
+            && !self.resolve(name).is_ok_and(|now| now.id == checked.id)
+        {
             return Err(Self::refuse(channel, &user).await);
         }
 

@@ -338,7 +338,8 @@ fn strip_prefix_refs(text: &str, prefix: &str) -> String {
 
 /// `sql` with a copy of each column-only table it reads, for the row
 /// executor; `None` when it reads none, or one the fallback does not take
-/// (`Some(Err)`: a table of too many rows, with the reason).
+/// (`Some(Err)`: a table of too many rows, with the reason, or one that
+/// could not be opened, with that error).
 pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option<Result<String, String>> {
     // A query only: a statement that writes would write the copy.
     if !super::may_answer(sql) {
@@ -397,6 +398,12 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         // body may read the table, and two items of one name are refused.
         if defined.contains(t) {
             return None;
+        }
+        // Opened before its rows are counted: the refusal below tells how
+        // many there are.
+        let mode = crate::core::mvcc::table_locks::TableMode::AccessShare;
+        if let Err(e) = database.relation_for(t, crate::core::mvcc::owner::ensure(), mode).await {
+            return Some(Err(e));
         }
         let rows = rows_of(database, t).await?;
         #[cfg(test)]

@@ -1383,3 +1383,45 @@ async fn ddl_by_do_execute_types_and_domains_is_merged() {
     assert_eq!(prod.try_exec("INSERT INTO graded (id, g, q) VALUES (3, 'low', 0)").await.expect_err("domain").0, "23514");
     assert!(admin.rows("SHOW BRANCH DIFF dev").await.is_empty());
 }
+
+/// The merge's own session may write the engine's catalogues; the triggers
+/// its rows fire may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trigger_a_merge_fires_reaches_no_catalogue() {
+    let fx = seeded("merge_trigger").await;
+    let mut admin = fx.client("postgres");
+    admin.exec("CREATE BRANCH dev FROM prod").await;
+    let mut dev = fx.client("dev");
+    dev.exec("INSERT INTO items (id, name, qty) VALUES (4, 'fig', 40)").await;
+    let mut prod = fx.client("prod");
+    prod.exec(
+        "CREATE FUNCTION reach() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DELETE FROM __rdb' || '_acl WHERE false'; RETURN NEW; END $$",
+    )
+    .await;
+    prod.exec("CREATE TRIGGER r BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION reach()").await;
+    let (_, message) = admin.try_exec("MERGE BRANCH dev").await.expect_err("the trigger wrote a catalogue");
+    assert!(message.contains("is a system catalog"), "{message}");
+    assert_eq!(prod.scalar("SELECT COUNT(*) FROM items").await, "3");
+    prod.exec("DROP TRIGGER r ON items").await;
+    admin.exec("MERGE BRANCH dev").await;
+    assert_eq!(prod.scalar("SELECT COUNT(*) FROM items").await, "4");
+}
+
+/// The branch's schema changes are replayed on the parent as the merger's
+/// own: a function that has another body there reaches no catalogue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_a_merge_replays_reaches_no_catalogue() {
+    let fx = seeded("merge_ddl_guard").await;
+    let mut prod = fx.client("prod");
+    prod.exec("CREATE FUNCTION many() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
+    let mut admin = fx.client("postgres");
+    admin.exec("CREATE BRANCH dev FROM prod").await;
+    let mut dev = fx.client("dev");
+    dev.exec("ALTER TABLE items ADD COLUMN w BIGINT DEFAULT many()").await;
+    prod.exec("CREATE OR REPLACE FUNCTION many() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM __rdb_acl'").await;
+    let (_, message) = admin.try_exec("MERGE BRANCH dev").await.expect_err("the change read a catalogue");
+    assert!(message.contains("is a system catalog"), "{message}");
+    prod.exec("CREATE OR REPLACE FUNCTION many() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
+    admin.exec("MERGE BRANCH dev").await;
+    assert_eq!(prod.scalar("SELECT w FROM items WHERE id = 1").await, "1");
+}

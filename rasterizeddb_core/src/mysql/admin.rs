@@ -95,6 +95,9 @@ pub(crate) enum Show {
 pub(crate) struct Filter {
     pub(crate) like: Option<String>,
     pub(crate) condition: Option<Vec<Token>>,
+    /// The database a SHOW names (`SHOW COLUMNS FROM t FROM db`), when it
+    /// names one.
+    pub(crate) database: Option<String>,
 }
 
 fn word(tokens: &[Token], i: usize) -> String {
@@ -124,6 +127,11 @@ fn filter_from(tokens: &[Token], from: usize) -> Filter {
         filter.condition = Some(tokens[at + 1..].to_vec());
     }
     filter
+}
+
+/// `FROM db` / `IN db` at `i`.
+fn database_at(tokens: &[Token], i: usize) -> Option<String> {
+    matches!(word(tokens, i).as_str(), "FROM" | "IN").then(|| ident(tokens, i + 1)).flatten()
 }
 
 fn isolation_of(tokens: &[Token], from: usize) -> Option<String> {
@@ -399,7 +407,7 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
         }
     }
     let what = word(tokens, i);
-    let filter = filter_from(tokens, i);
+    let mut filter = filter_from(tokens, i);
     let show = match what.as_str() {
         "DATABASES" | "SCHEMAS" => Show::Databases,
         "TABLES" => {
@@ -418,7 +426,10 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
                 );
             }
             match table_at(tokens, i + 2) {
-                Some((table, _)) => Show::Columns { full, table },
+                Some((table, after)) => {
+                    filter.database = database_at(tokens, after);
+                    Show::Columns { full, table }
+                }
                 None => {
                     return (
                         Action::Error(MyError::syntax("SHOW COLUMNS needs a table")),
@@ -428,7 +439,10 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
             }
         }
         "INDEX" | "INDEXES" | "KEYS" => match table_at(tokens, i + 2) {
-            Some((table, _)) => Show::Index { table },
+            Some((table, after)) => {
+                filter.database = database_at(tokens, after);
+                Show::Index { table }
+            }
             None => {
                 return (
                     Action::Error(MyError::syntax("SHOW INDEX needs a table")),
@@ -477,7 +491,10 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
         "COLLATION" => Show::Collation,
         "PROCESSLIST" => Show::Processlist,
         "GRANTS" => Show::Grants,
-        "TABLE" if word(tokens, i + 1) == "STATUS" => Show::TableStatus,
+        "TABLE" if word(tokens, i + 1) == "STATUS" => {
+            filter.database = database_at(tokens, i + 2);
+            Show::TableStatus
+        }
         "TRIGGERS" => Show::Empty(vec![
             "Trigger",
             "Event",
@@ -697,6 +714,16 @@ mod tests {
             }
         ));
         assert!(matches!(classify_sql("SELECT 1"), Action::Data));
+    }
+
+    #[test]
+    fn a_show_keeps_the_database_it_names() {
+        let named = |sql: &str| classify(&lex(sql.as_bytes(), Mode::default()).unwrap()).1.database;
+        assert_eq!(named("SHOW TABLE STATUS FROM `other` LIKE 'a%'").as_deref(), Some("other"));
+        assert_eq!(named("SHOW FULL COLUMNS FROM t FROM other").as_deref(), Some("other"));
+        assert_eq!(named("SHOW INDEX FROM t IN other").as_deref(), Some("other"));
+        assert_eq!(named("SHOW COLUMNS FROM t"), None);
+        assert_eq!(named("SHOW TABLE STATUS WHERE Name = 'x'"), None);
     }
 
     #[test]

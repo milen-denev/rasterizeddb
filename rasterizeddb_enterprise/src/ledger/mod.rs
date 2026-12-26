@@ -93,8 +93,18 @@ impl LedgerGuard {
         if policy.anchors.is_empty() {
             return;
         }
-        if self.anchors_of.read().get(&policy.id) != Some(&policy.anchors) {
-            self.anchors_of.write().insert(policy.id, policy.anchors.clone());
+        // Under a tenancy policy only what the operator named: a sink a
+        // customer named in an earlier build is not written any more.
+        let sinks = crate::server_names::sinks(policy);
+        if self.anchors_of.read().get(&policy.id).map(Vec::as_slice) != Some(&*sinks) {
+            if sinks.len() < policy.anchors.len() {
+                log::warn!(
+                    "ledger {:032x} names {} anchor(s) the operator has not approved: they are not written",
+                    policy.id,
+                    policy.anchors.len() - sinks.len()
+                );
+            }
+            self.anchors_of.write().insert(policy.id, sinks.into_owned());
         }
     }
 
@@ -141,6 +151,23 @@ impl LedgerGuard {
         );
         self.policies.write().insert(key, p.clone());
         Ok(p)
+    }
+
+    /// Whether `store_key`'s chain takes `items` now: refused when the
+    /// unanchored window is used up and the policy is to stop (plan §3.4, Q2).
+    fn admit_items(&self, store_key: &str, items: &[Item]) -> Result<(), String> {
+        {
+            let anchors_of = self.anchors_of.read();
+            let mut seen = std::collections::HashSet::new();
+            for i in items {
+                if seen.insert(i.ledger) {
+                    if let Some(sinks) = anchors_of.get(&i.ledger) {
+                        anchor::add_sinks(store_key, sinks);
+                    }
+                }
+            }
+        }
+        anchor::admit_writes(store_key)
     }
 
     fn admit_drop(&self, table: &TableSchema, policy: &LedgerPolicy) -> Result<(), String> {
@@ -246,7 +273,24 @@ impl LedgerHooks for LedgerGuard {
     }
 
     fn create_policy(&self, kind: SpecialTable, clauses: &str) -> Result<Vec<u8>, String> {
-        let policy = clauses::parse(kind, clauses).map_err(|e| format!("42601: {e}"))?;
+        let mut policy = clauses::parse(kind, clauses).map_err(|e| format!("42601: {e}"))?;
+        // Under a tenancy policy a sink or a provider is the operator's to
+        // name (`crate::server_names`): refused before anything named is
+        // looked at. Applied from another server, it is recorded unmarked
+        // and nothing is done with it here. Without one it is a superuser's.
+        let mut opens = true;
+        let named: Vec<String> = policy.anchors.iter().chain(policy.key_provider.iter()).cloned().collect();
+        if !named.is_empty() && !crate::server_names::tenancy() {
+            crate::server_names::may_name()?;
+        } else if !named.is_empty() {
+            match crate::server_names::asker() {
+                crate::server_names::Asker::Operator => policy.vouched = named,
+                crate::server_names::Asker::Customer => return Err(crate::server_names::REFUSED.to_string()),
+                crate::server_names::Asker::Unknown => opens = false,
+            }
+        }
+        #[cfg(not(feature = "vault"))]
+        let _ = opens;
         // A vault's key provider is opened now, before the vault exists: a
         // missing PIN, key file directory or token otherwise surfaced only
         // at its first use, past a CREATE VAULT that had succeeded and
@@ -256,6 +300,7 @@ impl LedgerHooks for LedgerGuard {
         // halt its whole stream.
         #[cfg(feature = "vault")]
         if let Some(uri) = policy.key_provider.as_deref()
+            && opens
             && !rasterizeddb_core::core::mvcc::owner::current()
                 .is_some_and(|o| o.kind == rasterizeddb_core::core::mvcc::owner::OwnerKind::Replication)
         {
@@ -323,7 +368,7 @@ impl LedgerHooks for LedgerGuard {
             // In force in this process from now (the open table's schema
             // holds the bytes it was opened with).
             self.overlay.write().entry(ledger).or_default().extend_from_slice(record);
-            let chain = store::chain(store_key)?;
+            let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
             let hash = chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
             anchor::note_append(store_key, &chain, hash);
         }
@@ -378,20 +423,8 @@ impl LedgerHooks for LedgerGuard {
         if items.is_empty() && audits.is_empty() {
             return Ok(());
         }
-        // Refused before anything is appended when the unanchored window is
-        // used up and the policy is to stop (plan §3.4, Q2).
-        {
-            let anchors_of = self.anchors_of.read();
-            let mut seen = std::collections::HashSet::new();
-            for i in &items {
-                if seen.insert(i.ledger) {
-                    if let Some(sinks) = anchors_of.get(&i.ledger) {
-                        anchor::add_sinks(store_key, sinks);
-                    }
-                }
-            }
-        }
-        anchor::admit_writes(store_key)?;
+        // Refused before anything is appended.
+        self.admit_items(store_key, &items)?;
         // Written before the chain entry that covers them, as `audit` does:
         // a line that cannot be written fails the commit.
         #[cfg(feature = "vault")]
@@ -399,9 +432,81 @@ impl LedgerHooks for LedgerGuard {
             items.push(crate::vault::audit_line(store_key, *vault, line)?);
         }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
-        let chain = store::chain(store_key)?;
+        let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
         let hash = chain.lock().append(top, &items)?;
         anchor::note_append(store_key, &chain, hash);
+        Ok(())
+    }
+
+    fn copy_pending(&self, store_key: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+        let live = || members.iter().filter(|(_, survives)| *survives).map(|(id, _)| id);
+        let mut ordered: Vec<(u64, Item)> = {
+            let pending = self.pending.lock();
+            live().filter_map(|id| pending.get(id)).flatten().cloned().collect()
+        };
+        ordered.sort_by_key(|(at, _)| *at);
+        let items: Vec<Item> = ordered.into_iter().map(|(_, item)| item).collect();
+        let audits: Vec<(u128, String)> = {
+            let staged = self.audits.lock();
+            let mine = live().filter_map(|id| staged.get(id)).flatten();
+            mine.filter(|(store, _, _)| store == store_key).map(|(_, vault, line)| (*vault, line.clone())).collect()
+        };
+        if items.is_empty() && audits.is_empty() {
+            return Ok(None);
+        }
+        self.admit_items(store_key, &items)?;
+        let mut anchors: Vec<(u128, String)> = Vec::new();
+        {
+            let anchors_of = self.anchors_of.read();
+            let mut seen = std::collections::HashSet::new();
+            for i in items.iter().filter(|i| seen.insert(i.ledger)) {
+                anchors.extend(anchors_of.get(&i.ledger).into_iter().flatten().map(|sink| (i.ledger, sink.clone())));
+            }
+        }
+        Ok(Some(KeptPending { items, audits, anchors }.encode()))
+    }
+
+    fn put_pending_back(&self, store_key: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+        let ids: Vec<TxId> = members.iter().map(|(id, _)| *id).collect();
+        // The id its entry has (`prepare_commit`).
+        let Some(tx) = ids.iter().copied().min() else { return Ok(()) };
+        if self.has_pending(&ids) {
+            return Ok(());
+        }
+        let kept = KeptPending::decode(kept)
+            .ok_or_else(|| format!("XX001: what transaction {tx} adds to the ledger chain was kept in a form this server does not read"))?;
+        {
+            let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
+            let chain = chain.lock();
+            // The attempt before this one chained it.
+            if chain.max_txid >= tx {
+                let read = chain.reread().map_err(|e| crate::server_names::without_paths(store_key, e))?;
+                if read.entries.iter().any(|e| e.txid == tx) {
+                    return Ok(());
+                }
+            }
+        }
+        // Known in this process already where a row was written since.
+        let mut anchors: HashMap<u128, Vec<String>> = HashMap::new();
+        for (ledger, sink) in kept.anchors {
+            anchors.entry(ledger).or_default().push(sink);
+        }
+        {
+            let mut known = self.anchors_of.write();
+            for (ledger, sinks) in anchors {
+                known.entry(ledger).or_insert(sinks);
+            }
+        }
+        for item in &kept.items {
+            clock::raise_high_water(item.row_ts);
+        }
+        if !kept.items.is_empty() {
+            self.pending.lock().insert(tx, kept.items.into_iter().map(|item| (next_write(), item)).collect());
+        }
+        if !kept.audits.is_empty() {
+            let audits = kept.audits.into_iter().map(|(vault, line)| (store_key.to_string(), vault, line)).collect();
+            self.audits.lock().insert(tx, audits);
+        }
         Ok(())
     }
 
@@ -416,7 +521,7 @@ impl LedgerHooks for LedgerGuard {
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
-        statements::run(self, store_key, request)
+        statements::run(self, store_key, request).map_err(|e| crate::server_names::without_paths(store_key, e))
     }
 
     fn highest_chained_tx(&self, store_key: &str) -> Option<u64> {
@@ -435,6 +540,62 @@ impl LedgerHooks for LedgerGuard {
 }
 
 mod statements;
+
+/// What a transaction prepared in two phases keeps on disk of what it has
+/// pending (`LedgerHooks::copy_pending`).
+struct KeptPending {
+    /// In the order they were written.
+    items: Vec<Item>,
+    /// A vault's changes: its id and the audit line.
+    audits: Vec<(u128, String)>,
+    /// The anchors its tables name: a ledger id and a sink.
+    anchors: Vec<(u128, String)>,
+}
+
+impl KeptPending {
+    /// Parts, each behind its length: the items as an entry's payload, then
+    /// of either list how many it has, and an id and a text of each.
+    fn encode(&self) -> Vec<u8> {
+        fn put(out: &mut Vec<u8>, part: &[u8]) {
+            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        let mut out = Vec::new();
+        put(&mut out, &store::encode(0, 0, 0, &self.items));
+        for list in [&self.audits, &self.anchors] {
+            put(&mut out, &(list.len() as u64).to_le_bytes());
+            for (id, text) in list {
+                put(&mut out, &id.to_le_bytes());
+                put(&mut out, text.as_bytes());
+            }
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<KeptPending> {
+        fn take<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let (len, tail) = rest.split_at_checked(8)?;
+            let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
+            let (part, tail) = tail.split_at_checked(len)?;
+            *rest = tail;
+            Some(part)
+        }
+        fn list(rest: &mut &[u8]) -> Option<Vec<(u128, String)>> {
+            let n = u64::from_le_bytes(take(rest)?.try_into().ok()?);
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let id = u128::from_le_bytes(take(rest)?.try_into().ok()?);
+                out.push((id, String::from_utf8(take(rest)?.to_vec()).ok()?));
+            }
+            Some(out)
+        }
+        let mut rest = bytes;
+        let (_, _, _, items) = store::decode(take(&mut rest)?)?;
+        let audits = list(&mut rest)?;
+        let anchors = list(&mut rest)?;
+        rest.is_empty().then_some(KeptPending { items, audits, anchors })
+    }
+}
 
 /// Installs the ledger guard and makes the ledger and vault directory flags
 /// known. Called by the enterprise server and embedded builds before the
@@ -511,6 +672,42 @@ mod tests {
     }
 
     #[test]
+    fn a_customer_names_no_anchor_under_a_tenancy_policy() {
+        use crate::server_names::{Asker, REFUSED, run_as};
+        let g = LedgerGuard::new();
+        let create = |clauses: &str| g.create_policy(SpecialTable::Ledger, clauses);
+        let plain = "NO DELETE UNTIL 0 SECONDS AFTER INSERT";
+        let anchored = "NO DELETE UNTIL 0 SECONDS AFTER INSERT ANCHOR TO 'dir:/tmp/planted'";
+        assert!(run_as(Asker::Customer, || create(plain)).is_ok());
+        assert_eq!(run_as(Asker::Customer, || create(anchored)).unwrap_err(), REFUSED);
+        // The operator's is written; one a replica applies is only recorded.
+        for (asker, written) in [(Asker::Operator, 1), (Asker::Unknown, 0)] {
+            let record = run_as(asker, || create(anchored)).unwrap();
+            let policy = policy::fold(&record, SpecialTable::Ledger).unwrap();
+            assert_eq!((policy.anchors.len(), policy.vouched.len()), (1, written), "{asker:?}");
+            run_as(Asker::Customer, || g.note_anchors(&policy));
+            assert_eq!(g.anchors_of.read().get(&policy.id).unwrap().len(), written, "{asker:?}");
+        }
+        // Without a tenancy policy nothing is marked or held back.
+        let policy = policy::fold(&create(anchored).unwrap(), SpecialTable::Ledger).unwrap();
+        assert!(policy.vouched.is_empty());
+        g.note_anchors(&policy);
+        assert_eq!(g.anchors_of.read().get(&policy.id).unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    fn a_customers_key_provider_is_refused_before_it_is_looked_at() {
+        use crate::server_names::{Asker, REFUSED, run_as};
+        let g = LedgerGuard::new();
+        // One that is there, one that is not, a host: the same answer.
+        for uri in ["mlkem:/etc/passwd", "mlkem:/nonexistent", "kms+http://127.0.0.1:1/v1/keys?key=k&token-file=/etc/passwd"] {
+            let clauses = format!("KEY PROVIDER '{uri}'");
+            assert_eq!(run_as(Asker::Customer, || g.create_policy(SpecialTable::Vault, &clauses)).unwrap_err(), REFUSED, "{uri}");
+        }
+    }
+
+    #[test]
     fn a_row_inside_its_retention_or_a_hold_is_not_deleted() {
         let g = LedgerGuard::new();
         let now = clock::now_micros();
@@ -543,5 +740,137 @@ mod tests {
         assert_eq!(read.entries.len(), 1);
         assert_eq!(read.entries[0].items.len(), 1);
         assert!(!g.has_pending(&[10, 11]));
+    }
+
+    /// A transaction prepared in two phases is chained as it commits, once,
+    /// also by a process that did not write its rows; rolled back it leaves
+    /// nothing, and its table is dropped as an empty one is.
+    #[test]
+    fn a_prepared_transaction_is_chained_by_its_commit_alone() {
+        // The first is never written: its anchor is nowhere.
+        let (anchored, store) = ("memory:unit-prepared-anchored", "memory:unit-prepared");
+        let at = clock::now_micros();
+        let t = ledger(3_600_000_000);
+        let id = LedgerGuard::new().policy(&t).unwrap().id;
+        let members = [(20, true), (21, true), (22, false)];
+        let g = LedgerGuard::new();
+        g.anchors_of.write().insert(id, vec!["memory-sink".to_string()]);
+        for (tx, ts) in [(21, at), (20, at + 1), (22, at + 2), (21, at + 3)] {
+            g.on_insert(&t, tx, ts, &[(0, b"a")]);
+        }
+        g.audits.lock().insert(21, vec![(anchored.to_string(), 5, "SET a".to_string()), ("other".to_string(), 5, "SET b".to_string())]);
+        let kept = KeptPending::decode(&copied(&g, anchored, &members)).unwrap();
+        let order = [at, at + 1, at + 3];
+        assert_eq!(kept.items.iter().map(|i| i.row_ts).collect::<Vec<_>>(), order);
+        assert_eq!(kept.audits, [(5, "SET a".to_string())]);
+        assert_eq!(kept.anchors, [(id, "memory-sink".to_string())]);
+        assert!(KeptPending::decode(&kept.encode()[1..]).is_none());
+        assert!(g.has_pending(&[20]) && g.has_pending(&[21]), "a copy");
+        // The ledger rows alone from here on.
+        g.anchors_of.write().clear();
+        g.audits.lock().clear();
+        let kept = copied(&g, store, &members);
+
+        // Rolled back.
+        for (tx, _) in members {
+            g.discard(tx);
+        }
+        assert_eq!(g.copy_pending(store, &members), Ok(None));
+        assert_eq!(store::last_insert(id), None);
+        assert!(g.admit(&t, WriteKind::Drop).is_ok());
+
+        // Committed by the next process, and again after an answer was lost.
+        let next = LedgerGuard::new();
+        for _ in 0..2 {
+            next.put_pending_back(store, &members, &kept).unwrap();
+            next.put_pending_back(store, &members, &kept).unwrap();
+            if next.has_pending(&[20]) {
+                next.prepare_commit(store, &members).unwrap();
+            }
+            let read = store::chain(store).unwrap().lock().reread().unwrap();
+            assert_eq!((read.entries.len(), read.entries[0].txid), (1, 20));
+            assert_eq!(read.entries[0].items.iter().map(|i| i.row_ts).collect::<Vec<_>>(), order);
+        }
+        assert!(next.admit(&t, WriteKind::Drop).unwrap_err().starts_with("55000"));
+    }
+
+    fn copied(g: &LedgerGuard, store: &str, members: &[(TxId, bool)]) -> Vec<u8> {
+        g.copy_pending(store, members).unwrap().unwrap()
+    }
+
+    /// A receipt is of a committed row.
+    #[test]
+    fn a_receipt_passes_over_what_did_not_commit() {
+        let g = LedgerGuard::new();
+        let t = ledger(1);
+        let store = "memory:unit-receipt";
+        for (tx, ts) in [(10, 100), (11, 101)] {
+            g.on_insert(&t, tx, ts, &[(0, b"a")]);
+            g.prepare_commit(store, &[(tx, true)]).unwrap();
+        }
+        let receipt = |ts: i64, aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
+            let request = LedgerRequest {
+                sql: &format!("SHOW LEDGER RECEIPT payments {ts}"),
+                tables: vec![(&t, Vec::new())],
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                aborted: Some(aborted),
+            };
+            g.statement(store, request).map(|reply| reply.lines)
+        };
+        let ends = |tx| if tx == 11 { Ok(true) } else { Ok(false) };
+        assert_eq!(receipt(100, &ends).unwrap()[0], "receipt rdb-v1");
+        assert!(receipt(101, &ends).unwrap_err().starts_with("42704"));
+        assert_eq!(receipt(101, &|_| Ok(false)).unwrap()[0], "receipt rdb-v1");
+        let unread = |_| Err("no file has it".to_string());
+        assert!(receipt(101, &unread).unwrap_err().starts_with("58030"));
+    }
+
+    /// An entry whose transaction aborted has no rows to look for; one whose
+    /// end cannot be read is neither good nor bad, and what is wrong with the
+    /// other rows is still found.
+    #[test]
+    fn verify_passes_over_what_aborted_and_says_what_it_cannot_tell() {
+        let g = LedgerGuard::new();
+        let t = ledger(1);
+        let store = "memory:unit-verify";
+        for (tx, ts, cell) in [(10, 100, b"a"), (11, 101, b"b"), (12, 102, b"c")] {
+            g.on_insert(&t, tx, ts, &[(0, cell)]);
+            g.prepare_commit(store, &[(tx, true)]).unwrap();
+        }
+        let row = |ts: i64, cell: &[u8]| (ts, vec![(0u32, cell.to_vec())]);
+        let verify = |rows: &[(i64, Vec<(u32, Vec<u8>)>)], aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
+            let request = LedgerRequest {
+                sql: "VERIFY LEDGER payments",
+                tables: vec![(&t, rows.to_vec())],
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                aborted: Some(aborted),
+            };
+            let lines = g.statement(store, request).unwrap().lines;
+            lines.into_iter().filter(|l| l.contains("payments") || l.starts_with(' ')).collect::<Vec<_>>()
+        };
+        // 11's rows never committed.
+        let rows = [row(100, b"a"), row(102, b"c")];
+        assert_eq!(verify(&rows, &|tx| Ok(tx == 11)), ["OK        payments: 2 row(s) match the chain"]);
+        let lines = verify(&rows, &|_| Ok(false));
+        assert!(lines[0].starts_with("TAMPERED  payments: 1 problem(s)") && lines[1].contains("101 is missing"), "{lines:?}");
+        // How 11 ended cannot be read, whether its row is there or not.
+        let unread = |tx| if tx == 11 { Err("no file has it".to_string()) } else { Ok(false) };
+        for with_it in [false, true] {
+            let mut rows = rows.to_vec();
+            if with_it {
+                rows.push(row(101, b"b"));
+            }
+            let lines = verify(&rows, &unread);
+            assert!(lines[0].starts_with("UNKNOWN   payments: 1 row(s)") && lines[0].contains("transaction 11"), "{lines:?}");
+            assert_eq!(lines[1..], ["OK        payments: 2 row(s) match the chain"]);
+        }
+        let lines = verify(&[row(100, b"x"), row(102, b"c")], &unread);
+        assert!(lines[1].starts_with("TAMPERED") && lines[2].contains("100 differs"), "{lines:?}");
     }
 }

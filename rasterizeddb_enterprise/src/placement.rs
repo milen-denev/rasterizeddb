@@ -69,15 +69,11 @@ fn parse_hosted(text: &str) -> Result<Vec<(String, String)>, String> {
 /// Written whole and renamed into place, then synced, so a crash leaves the
 /// old list or the new one.
 fn write_hosted(path: &std::path::Path, list: &[(String, String)]) -> Result<(), String> {
-    use std::io::Write;
     let mut text = String::from("# per-user-shard roles this shard hosts (SHARD HOST ROLE); database role\n");
     for (db, role) in list {
         text.push_str(&format!("{db} {role}\n"));
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::replace_file(path, text.as_bytes())?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }

@@ -67,9 +67,10 @@ static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// `(database id, writing transaction)` → its ops with their order.
 static BUFFER: LazyLock<DashMap<(u64, TxId), Vec<(u64, Raw)>>> = LazyLock::new(DashMap::new);
-/// Slots by name (names are unique in the process, as in a PostgreSQL
-/// cluster).
-static SLOTS: LazyLock<DashMap<String, Arc<Slot>>> = LazyLock::new(DashMap::new);
+/// Slots by database and name. Names are unique in the process, as in a
+/// PostgreSQL cluster ([`name_taken`]), except where the databases are
+/// different customers': there each has names of its own.
+static SLOTS: LazyLock<DashMap<(u64, String), Arc<Slot>>> = LazyLock::new(DashMap::new);
 /// What a slot may hold before it is invalidated, in bytes.
 static SLOT_BUDGET: AtomicUsize = AtomicUsize::new(256 << 20);
 /// The spool of each database with a durable slot.
@@ -409,10 +410,12 @@ impl Slot {
             return Err(format!("replication slot \"{}\": its change stream spool is not open", self.name));
         };
         let transactions = self.transactions.clone();
-        let keep = move |root: u64| {
-            transactions
-                .as_ref()
-                .is_none_or(|t| t.outcome(root) == crate::core::mvcc::TxOutcome::Committed)
+        // A record is durable before its commit, and may be read long after a
+        // crash between the two: as recorded, since a forgotten outcome reads
+        // as committed, and the slot sent what never happened.
+        let keep = move |root: u64| match &transactions {
+            Some(t) => t.recorded_outcome(root).map(|o| o == crate::core::mvcc::TxOutcome::Committed),
+            None => Ok(true),
         };
         spool
             .read(from, upto, limit, cursor, keep)
@@ -553,11 +556,42 @@ pub fn position() -> u64 {
     o.base + o.next
 }
 
+/// Where the stream of `database` (its name) stands: past the last commit
+/// handed to its slots; 1 where it has none. What a customer is told in
+/// place of [`position`], which moves with the commits of every database
+/// that has a slot.
+pub fn position_in(database: &str) -> u64 {
+    let slots = SLOTS.iter().filter(|s| s.database_name == database);
+    slots.map(|s| s.created_at.max(released(s.database).saturating_add(1))).max().unwrap_or(1)
+}
+
+/// Whether a slot of `database` cannot be called `name`. With `customers`
+/// (a tenancy policy is installed) only the database's own slots are asked.
+fn name_taken(database: u64, name: &str, customers: bool) -> bool {
+    if customers {
+        SLOTS.contains_key(&(database, name.to_string()))
+    } else {
+        SLOTS.iter().any(|s| s.name == name)
+    }
+}
+
 /// Creates a slot at the current position.
 ///
 /// `durable`: the database's spool directory (`<database>/rdb_cdc`), for a
 /// slot that survives a restart; `None` for a temporary one.
 pub fn create_slot(
+    name: &str,
+    plugin: &str,
+    database: u64,
+    database_name: &str,
+    transactions: Option<Arc<crate::core::mvcc::TransactionManager>>,
+    durable: Option<PathBuf>,
+) -> Result<Arc<Slot>, String> {
+    create_slot_among(crate::core::policy_hooks::installed(), name, plugin, database, database_name, transactions, durable)
+}
+
+fn create_slot_among(
+    customers: bool,
     name: &str,
     plugin: &str,
     database: u64,
@@ -574,7 +608,7 @@ pub fn create_slot(
     if !plugin.eq_ignore_ascii_case("pgoutput") && !plugin.eq_ignore_ascii_case("test_decoding") {
         return Err(format!("could not access output plugin \"{plugin}\": pgoutput and test_decoding are the ones built in"));
     }
-    if SLOTS.contains_key(name) {
+    if name_taken(database, name, customers) {
         return Err(format!("replication slot \"{name}\" already exists"));
     }
     // A durable slot's spool is open before its position is read: a commit
@@ -584,7 +618,8 @@ pub fn create_slot(
         spool_for(database, dir).map_err(|e| format!("replication slot \"{name}\" could not be made durable in {}: {e}", dir.display()))?;
     }
     // Under the order's lock: no commit is handed out between reading the
-    // position and the slot being there to take it.
+    // position and the slot being there to take it. And no other slot is
+    // created meanwhile, so the name is asked again here.
     let o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let at = o.base + o.next;
     let slot = Arc::new(Slot {
@@ -600,30 +635,42 @@ pub fn create_slot(
         durable: durable.clone(),
         budget: AtomicUsize::new(0),
     });
-    match SLOTS.entry(name.to_string()) {
-        dashmap::mapref::entry::Entry::Occupied(_) => {
-            drop(o);
-            if durable.is_some() {
-                retire_spool_if_unused(database);
-            }
-            return Err(format!("replication slot \"{name}\" already exists"));
+    if name_taken(database, name, customers) {
+        drop(o);
+        if durable.is_some() {
+            retire_spool_if_unused(database);
         }
-        dashmap::mapref::entry::Entry::Vacant(v) => {
-            v.insert(slot.clone());
-        }
+        return Err(format!("replication slot \"{name}\" already exists"));
     }
+    SLOTS.insert((database, name.to_string()), slot.clone());
     slot.count(true);
     drop(o);
     if durable.is_some()
         && let Err(e) = persist_slots(database, true)
     {
-        if let Some((_, removed)) = SLOTS.remove(name) {
+        if let Some((_, removed)) = SLOTS.remove(&(database, name.to_string())) {
             removed.count(false);
         }
         retire_spool_if_unused(database);
         return Err(format!("replication slot \"{name}\" could not be kept: {e}"));
     }
     Ok(slot)
+}
+
+/// Waits until every commit that took its place before `slot` was created is
+/// decided: the slot is not given those, so whoever copies the tables once it
+/// has the slot must find them there. In a Raft group a place is held until
+/// the group has answered.
+pub async fn earlier_decided(slot: &Slot) {
+    loop {
+        {
+            let o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if !o.pending.iter().any(|(seq, database)| *database == slot.database && o.base + *seq < slot.created_at) {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
 }
 
 /// The spool of `database` in `dir`, opened if it is not.
@@ -651,23 +698,38 @@ fn retire_spool_if_unused(database: u64) {
     }
 }
 
-pub fn slot(name: &str) -> Option<Arc<Slot>> {
-    SLOTS.get(name).map(|s| s.value().clone())
+/// The slot of `database` called `name`.
+pub fn slot(database: u64, name: &str) -> Option<Arc<Slot>> {
+    SLOTS.get(&(database, name.to_string())).map(|s| s.value().clone())
 }
 
-pub fn drop_slot(name: &str) -> Result<(), String> {
-    let Some(found) = slot(name) else {
+/// Drops the slot called `name`, asked for in `database`. A slot of another
+/// database can be dropped too, its name being the only one, but not where
+/// that database may be another customer's: there it does not exist.
+pub fn drop_slot(database: u64, name: &str) -> Result<(), String> {
+    drop_slot_among(crate::core::policy_hooks::installed(), database, name)
+}
+
+fn drop_slot_among(customers: bool, database: u64, name: &str) -> Result<(), String> {
+    let found = slot(database, name).or_else(|| {
+        if customers {
+            return None;
+        }
+        SLOTS.iter().find(|s| s.name == name).map(|s| s.value().clone())
+    });
+    let Some(found) = found else {
         return Err(format!("replication slot \"{name}\" does not exist"));
     };
+    let key = (found.database, name.to_string());
     if found.streaming.load(Ordering::Acquire) {
         return Err(format!("replication slot \"{name}\" is active"));
     }
-    if let Some((_, removed)) = SLOTS.remove(name) {
+    if let Some((_, removed)) = SLOTS.remove(&key) {
         removed.count(false);
         if removed.durable.is_some() {
             if let Err(e) = persist_slots(removed.database, true) {
                 // Back, so that what is on disk and what is live agree.
-                if SLOTS.insert(name.to_string(), removed.clone()).is_none() {
+                if SLOTS.insert(key, removed.clone()).is_none() {
                     removed.count(true);
                 }
                 return Err(format!("replication slot \"{name}\" could not be dropped: {e}"));
@@ -686,7 +748,7 @@ pub fn drop_slot(name: &str) -> Result<(), String> {
 pub fn drop_database(database: u64) {
     let names: Vec<String> = SLOTS.iter().filter(|s| s.database == database).map(|s| s.name.clone()).collect();
     for name in names {
-        if let Some((_, removed)) = SLOTS.remove(&name) {
+        if let Some((_, removed)) = SLOTS.remove(&(database, name)) {
             removed.count(false);
         }
     }
@@ -761,19 +823,25 @@ pub fn recover(database: &crate::core::database::Database) {
         }
     }
     for kept in stored {
-        if let Some(existing) = slot(&kept.name) {
-            if existing.durable.as_deref() == Some(dir.as_path()) {
-                if let Some((_, removed)) = SLOTS.remove(&kept.name) {
-                    removed.count(false);
-                }
-            } else {
-                log::error!(
-                    "change stream: replication slot \"{}\" of {} is not open: another database of this server has a slot of that name",
-                    kept.name,
-                    database.name
-                );
-                continue;
+        // This directory's own slot, left by its earlier opening (under that
+        // opening's id), gives way.
+        let earlier: Vec<u64> = SLOTS
+            .iter()
+            .filter(|s| s.name == kept.name && s.durable.as_deref() == Some(dir.as_path()))
+            .map(|s| s.database)
+            .collect();
+        for id in earlier {
+            if let Some((_, removed)) = SLOTS.remove(&(id, kept.name.clone())) {
+                removed.count(false);
             }
+        }
+        if name_taken(database.id, &kept.name, crate::core::policy_hooks::installed()) {
+            log::error!(
+                "change stream: replication slot \"{}\" of {} is not open: another database of this server has a slot of that name",
+                kept.name,
+                database.name
+            );
+            continue;
         }
         let slot = Arc::new(Slot {
             name: kept.name.clone(),
@@ -788,7 +856,7 @@ pub fn recover(database: &crate::core::database::Database) {
             durable: Some(dir.clone()),
             budget: AtomicUsize::new(0),
         });
-        SLOTS.insert(kept.name.clone(), slot.clone());
+        SLOTS.insert((database.id, kept.name.clone()), slot.clone());
         slot.count(true);
         log::info!("change stream: replication slot \"{}\" of {} is open again at {}", kept.name, database.name, lsn_text(kept.confirmed));
     }
@@ -856,6 +924,31 @@ pub struct Prepared {
     seq: u64,
     database: u64,
     transaction: Option<Transaction>,
+}
+
+/// A place in the commit order of a commit that may not be streamed, held
+/// until it is dropped ([`hold_place`]).
+pub struct Held {
+    seq: u64,
+    database: u64,
+}
+
+/// Takes one for a commit of `database` that is about to wait for others: the
+/// slots made meanwhile ([`earlier_decided`]) wait until it is visible.
+pub fn hold_place(database: u64) -> Held {
+    let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = o.next;
+    o.next += 1;
+    o.pending.insert(seq, database);
+    Held { seq, database }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut o = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        o.pending.remove(&self.seq);
+        o.flush();
+    }
 }
 
 /// Takes a committing family's ops, in stamp order, and a place in the
@@ -1179,6 +1272,47 @@ pub fn parse_lsn(text: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// A record is on disk before its commit. If a crash came between the two,
+    /// the slot never sends it, also once vacuum has let the outcome be
+    /// forgotten, which then reads as committed.
+    #[test]
+    fn a_spooled_transaction_that_did_not_commit_is_not_sent_once_forgotten() {
+        use crate::core::mvcc::status::StatusLog;
+        use crate::core::mvcc::{TransactionManager, TxOutcome};
+        const DATABASE: u64 = u64::MAX - 1210;
+        let dir = tempfile::tempdir().unwrap();
+        let transactions = Arc::new(TransactionManager::new(StatusLog::open_with(dir.path().join("status"), true).unwrap()));
+        let (lost, sent) = (transactions.begin(), transactions.begin());
+        transactions.abort(lost);
+        transactions.commit(sent);
+        let spool = Spool::open(&dir.path().join("rdb_cdc")).unwrap();
+        for (lsn, root) in [(10, lost), (11, sent)] {
+            let body = crate::core::cdc_spool::encode_changes(root as u32, 0, &[]);
+            spool.append(|| ((), lsn, root, body)).unwrap();
+        }
+        SPOOLS.insert(DATABASE, Arc::new(spool));
+        let slot = Slot {
+            name: "s".into(),
+            database: DATABASE,
+            database_name: "d".into(),
+            plugin: "test_decoding".into(),
+            created_at: 0,
+            queue: Mutex::new(SlotQueue::default()),
+            streaming: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            transactions: Some(transactions.clone()),
+            durable: Some(dir.path().join("rdb_cdc")),
+            budget: AtomicUsize::new(0),
+        };
+        let positions = || slot.read_spool(0, 100, 10, &mut None).unwrap().0.iter().map(|t| t.lsn).collect::<Vec<_>>();
+        let before = positions();
+        transactions.forget_all_so_far();
+        let after = positions();
+        SPOOLS.remove(&DATABASE);
+        assert_eq!(transactions.outcome(lost), TxOutcome::Committed, "not forgotten, so nothing is shown");
+        assert_eq!((before, after), (vec![11], vec![11]));
+    }
+
     fn rel(keyed: bool) -> Arc<RelationDesc> {
         Arc::new(RelationDesc {
             id: 7,
@@ -1198,6 +1332,19 @@ mod tests {
         }
         assert_eq!(lsn_text(0x1_0000_002A), "1/2A");
         assert_eq!(parse_lsn("nonsense"), None);
+    }
+
+    #[test]
+    fn a_customers_position_is_its_own_databases() {
+        assert_eq!(position_in("cdc_position_none"), 1);
+        let id = u64::MAX - 20;
+        let slot = create_slot("cdc_position", "pgoutput", id, "cdc_position_shop", None, None).unwrap();
+        assert_eq!(position_in("cdc_position_shop"), slot.created_at);
+        RELEASED.insert(id, slot.created_at + 5);
+        assert_eq!(position_in("cdc_position_shop"), slot.created_at + 6, "past the last one it was told of");
+        assert_eq!(position_in("cdc_position_none"), 1, "another's commits do not show");
+        drop_slot(id, "cdc_position").unwrap();
+        RELEASED.remove(&id);
     }
 
     #[test]
@@ -1271,7 +1418,43 @@ mod tests {
         record(db, 15, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"5".to_vec())] });
         prepare(db, 15, &[(15, true)], describe, decode).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 2);
-        drop_slot("order_test_slot").unwrap();
+        drop_slot(db, "order_test_slot").unwrap();
+    }
+
+    /// A slot made while a commit waits (for its Raft group, or its file) is
+    /// not given it, and is not handed out before it is visible either.
+    #[tokio::test]
+    async fn a_new_slot_waits_for_the_commits_before_it() {
+        let (db, other) = (0xC0DE_0006u64, 0xC0DE_0007u64);
+        create_slot("waits_first", "test_decoding", db, "d", None, None).unwrap();
+        create_slot("waits_other", "test_decoding", other, "o", None, None).unwrap();
+        let r = rel(true);
+        let decode = |_: &str, image: &Image| Some(vec![Some(String::from_utf8(image[0].2.clone()).unwrap()), None]);
+        let take = |database, tx| {
+            record(database, tx, Raw::Insert { table: "t".into(), new: vec![(0, 0, b"1".to_vec())] });
+            prepare(database, tx, &[(tx, true)], |_| Some(r.clone()), decode).unwrap().unwrap()
+        };
+        let (_elsewhere, before) = (take(other, 31), take(db, 32));
+        let slot = create_slot("waits_second", "test_decoding", db, "d", None, None).unwrap();
+        // One after it is the slot's own, and not waited for.
+        let _after = take(db, 33);
+        let short = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(short, earlier_decided(&slot)).await.is_err(), "it did not wait");
+        before.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), earlier_decided(&slot)).await.expect("it still waits");
+        assert!(slot.pending(0, 10).unwrap().is_empty());
+        // The first slot of a database: the commit before it found none.
+        let first = 0xC0DE_0008u64;
+        let unseen = hold_place(first);
+        assert!(prepare(first, 34, &[(34, true)], |_| Some(r.clone()), decode).unwrap().is_none());
+        let slot = create_slot("waits_unseen", "test_decoding", first, "f", None, None).unwrap();
+        assert!(tokio::time::timeout(short, earlier_decided(&slot)).await.is_err(), "it did not wait");
+        drop(unseen);
+        tokio::time::timeout(std::time::Duration::from_secs(10), earlier_decided(&slot)).await.expect("it still waits");
+        drop_slot(first, "waits_unseen").unwrap();
+        for (database, name) in [(db, "waits_first"), (db, "waits_second"), (other, "waits_other")] {
+            drop_slot(database, name).unwrap();
+        }
     }
 
     #[test]
@@ -1289,7 +1472,28 @@ mod tests {
         prepare(a, 22, &[(22, true)], describe, decode).unwrap().unwrap().release();
         assert_eq!(slot.pending(0, 10).unwrap().len(), 1, "a's commit is streamed without waiting for b's");
         slow.release();
-        drop_slot("order_test_other_db").unwrap();
-        drop_slot("order_test_other_db_b").unwrap();
+        drop_slot(a, "order_test_other_db").unwrap();
+        drop_slot(b, "order_test_other_db_b").unwrap();
+    }
+
+    /// Between customers a slot's name is its database's: neither creating nor
+    /// dropping one says that, or changes what, another database has.
+    #[test]
+    fn a_slot_name_is_its_databases_among_customers() {
+        let (a, b) = (0xC0DE_0004u64, 0xC0DE_0005u64);
+        let name = "among_customers_slot";
+        create_slot_among(true, name, "test_decoding", a, "a", None, None).unwrap();
+        assert!(slot(b, name).is_none());
+        let refused = drop_slot_among(true, b, name).unwrap_err();
+        assert_eq!(refused, format!("replication slot \"{name}\" does not exist"));
+        assert!(slot(a, name).is_some(), "dropped from another database");
+        create_slot_among(true, name, "test_decoding", b, "b", None, None).unwrap();
+        assert!(create_slot_among(true, name, "test_decoding", b, "b", None, None).err().unwrap().contains("already exists"));
+        drop_slot_among(true, b, name).unwrap();
+        assert!(slot(a, name).is_some());
+        // One owner's server keeps one name for all, as a PostgreSQL cluster.
+        assert!(create_slot(name, "test_decoding", b, "b", None, None).err().unwrap().contains("already exists"));
+        drop_slot(b, name).unwrap();
+        assert!(slot(a, name).is_none());
     }
 }

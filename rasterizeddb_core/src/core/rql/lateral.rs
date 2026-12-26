@@ -979,8 +979,13 @@ fn unquote_qualified(sql: &str, mixed: bool) -> String {
         let qualifier_kept = !mixed && bytes[i] == b'"' && !q_unquoted;
         if (q_unquoted || c_unquoted) && !third && !qualifier_kept {
             out.push_str(&sql[copied..i]);
-            out.push_str(&q_text);
-            out.push('.');
+            // (`"pg_catalog".a` is `a`, as `sql_scan::catalog_syntax` has it.
+            // Left bare for the next pass over the text to take off, a name was
+            // read there as another than the one looked up here.)
+            if q_text != "pg_catalog" {
+                out.push_str(&q_text);
+                out.push('.');
+            }
             out.push_str(&c_text);
             copied = c_end;
         }
@@ -1579,7 +1584,7 @@ async fn column_types(
 /// [`cte::sql_type_name`](crate::core::rql::cte::sql_type_name)'s, which
 /// declares a column: `DOUBLE` and `ARRAY` declare one, and no cast takes
 /// either (`type "double" does not exist`).
-fn cast_type_name(ty: &crate::core::db_type::DbType) -> Option<String> {
+pub(crate) fn cast_type_name(ty: &crate::core::db_type::DbType) -> Option<String> {
     use crate::core::db_type::DbType;
     match ty {
         DbType::F64 => Some("DOUBLE PRECISION".to_string()),
@@ -2045,7 +2050,12 @@ pub(crate) async fn materialize(
                 // the outer item to carry one: a point lookup with a
                 // select-list subquery paid 4 ms for those, where the
                 // lookup and the subquery take 0.14 ms each.
-                if let [tuple] = tuples.as_slice() {
+                // Not where an outer join adds rows of NULLs to the outer
+                // item: theirs is not the one value the relation holds.
+                let padded = item.form == Form::Left && null_extended(&current, &item, alias);
+                if let [tuple] = tuples.as_slice()
+                    && (!padded || tuple.iter().all(|v| v.is_none()))
+                {
                     let constants: Vec<String> = tuple
                         .iter()
                         .zip(&types)
@@ -2204,10 +2214,126 @@ pub(crate) async fn materialize(
                     temps.push(built.clone());
                     current = format!("{}{} {}{}", &current[..start], built, derived, &current[end..]);
                 }
+                // A row an outer join adds for the outer item holds no key
+                // to join on (the key is a column of the item's copy), so a
+                // correlated count was NULL for it, and the `NOT EXISTS`
+                // that asks whether the count is 0 left the row out. The
+                // count such a row has is the item's over NULLs.
+                if padded && item.columns.is_none() && item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX) {
+                    let counts = count_values(&item.body);
+                    if !counts.is_empty() {
+                        let (rows, _) = crate::core::rql::executor::run_query_rows_scaled(&described, database, tx).await?;
+                        let over_nulls: Vec<(String, i64)> = counts
+                            .into_iter()
+                            .filter_map(|(at, name)| {
+                                let cell = rows.first()?.columns.get(at)?;
+                                let count = <[u8; 8]>::try_from(cell.data.into_slice()).ok().map(i64::from_le_bytes)?;
+                                Some((name, count))
+                            })
+                            .collect();
+                        current = with_counts_over_nulls(&current, &item.alias, &over_nulls);
+                    }
+                }
             }
         }
     }
     Ok(found.then_some(current))
+}
+
+/// Whether a join before `item` may add rows of NULLs for the outer item
+/// `alias`: it is what a `LEFT` or `FULL JOIN` joins, or a `RIGHT` or `FULL
+/// JOIN` comes after it. An item this cannot place (one after a `,` that
+/// follows an `ON`) counts as before every join.
+fn null_extended(sql: &str, item: &Item, alias: &str) -> bool {
+    let before = &sql[..item.start];
+    let Some(from) = find_keyword(before, "FROM", 0) else {
+        return false;
+    };
+    let mut at = from + "FROM".len();
+    let mut joined_by = String::new();
+    let (mut seen, mut extended, mut any) = (false, false, false);
+    loop {
+        let join = find_keyword(before, "JOIN", at);
+        let segment = format!("FROM {}", &before[at..join.unwrap_or(before.len())]);
+        if items_before(&segment, segment.len()).iter().any(|(name, _)| name == alias) {
+            seen = true;
+            extended = joined_by == "LEFT" || joined_by == "FULL";
+        }
+        let Some(join) = join else { break };
+        joined_by = match word_before(before, join) {
+            Some((word, start)) if word == "OUTER" => word_before(before, start).map(|(word, _)| word).unwrap_or_default(),
+            Some((word, _)) => word,
+            None => String::new(),
+        };
+        if joined_by == "RIGHT" || joined_by == "FULL" {
+            any = true;
+            extended |= seen;
+        }
+        at = join + "JOIN".len();
+    }
+    if seen { extended } else { any }
+}
+
+/// The columns of `body`, `SELECT count(…) AS name, … FROM …`, that are a
+/// `count` and nothing else, by position and name. None unless the body
+/// answers one row whatever it reads: a `count` that is NULL beside an outer
+/// row is then one that was not joined.
+fn count_values(body: &str) -> Vec<(usize, String)> {
+    let body = body.trim();
+    let one_row = word_at(body, 0, "SELECT")
+        && !["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+            .iter()
+            .any(|w| find_keyword(body, w, 0).is_some());
+    let Some(from) = find_keyword(body, "FROM", 0).filter(|_| one_row) else {
+        return Vec::new();
+    };
+    crate::core::sql_scan::split_top_level(&body["SELECT".len()..from], b',')
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, column)| {
+            let named = find_keyword(column, "AS", 0)?;
+            let (value, name) = (column[..named].trim(), column[named + "AS".len()..].trim());
+            if !value.get(.."count".len())?.eq_ignore_ascii_case("count") {
+                return None;
+            }
+            let open = skip_ws(value, "count".len());
+            let counts = value.as_bytes().get(open) == Some(&b'(')
+                && matching_paren(value, open) == Some(value.len() - 1);
+            (counts && name.bytes().all(is_word)).then(|| (at, name.to_string()))
+        })
+        .collect()
+}
+
+/// `sql` with each `alias.name` of `counts` read as its count over NULLs
+/// where it is NULL ([`count_values`]: where no row was joined).
+fn with_counts_over_nulls(sql: &str, alias: &str, counts: &[(String, i64)]) -> String {
+    let mut out = sql.to_string();
+    for (name, count) in counts {
+        let wanted = format!("{alias}.{name}");
+        let text = std::mem::take(&mut out);
+        let bytes = text.as_bytes();
+        let (mut copied, mut i) = (0, 0);
+        while i < bytes.len() {
+            if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let end = i + wanted.len();
+            if bytes[i..].starts_with(wanted.as_bytes())
+                && (i == 0 || !(is_word(bytes[i - 1]) || bytes[i - 1] == b'.'))
+                && !bytes.get(end).is_some_and(|b| is_word(*b))
+            {
+                out.push_str(&text[copied..i]);
+                out.push_str(&format!("coalesce({wanted}, {count}::bigint)"));
+                copied = end;
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        out.push_str(&text[copied..]);
+    }
+    out
 }
 
 /// An item that reads columns of two or more of the items before it
@@ -3686,6 +3812,55 @@ mod tests {
     }
 
     #[test]
+    fn an_outer_item_a_join_adds_nulls_for_is_told() {
+        let extended = |from: &str, alias: &str| {
+            let sql = format!("SELECT 1 FROM {from} LEFT JOIN LATERAL (SELECT count(*) AS __v FROM z WHERE z.a < {alias}.a) __cs0 ON true");
+            let item = next_item(&sql).unwrap().unwrap();
+            null_extended(&sql, &item, alias)
+        };
+        for (from, alias) in [
+            ("c LEFT JOIN o ON o.c = c.id", "o"),
+            ("c x LEFT OUTER JOIN ord AS o ON o.c = x.id JOIN p ON p.id = x.p", "o"),
+            ("c RIGHT JOIN o ON o.c = c.id", "c"),
+            ("c JOIN p ON p.id = c.p FULL OUTER JOIN o ON o.c = c.id", "p"),
+            ("c FULL JOIN o ON o.c = c.id", "o"),
+        ] {
+            assert!(extended(from, alias), "{alias} in {from}");
+        }
+        for (from, alias) in [
+            ("c", "c"),
+            ("c, o", "o"),
+            ("c JOIN o ON o.c = c.id", "o"),
+            ("c LEFT JOIN o ON o.c = c.id", "c"),
+            ("c LEFT JOIN o ON o.c = c.id JOIN p ON p.id = c.p", "p"),
+            ("c RIGHT JOIN o ON o.c = c.id", "o"),
+        ] {
+            assert!(!extended(from, alias), "{alias} in {from}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_was_not_joined_is_the_one_over_nulls() {
+        let counts = |body: &str| count_values(body).into_iter().map(|(at, name)| format!("{at}{name}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(counts("SELECT count(*) AS __v FROM z WHERE z.a < o.a"), "0__v");
+        assert_eq!(counts("SELECT max(z.a) AS __v, count(CASE WHEN z.b THEN 1 END) AS __v2 FROM z WHERE z.a < o.a"), "1__v2");
+        // More than the count, or a body that may answer no row.
+        for body in [
+            "SELECT count(*) + 1 AS __v FROM z",
+            "SELECT count(*) FILTER (WHERE z.b) + count(*) AS __v FROM z",
+            "SELECT count(*) AS __v FROM z GROUP BY z.b",
+            "SELECT count(*) AS __v FROM z LIMIT 0",
+            "SELECT counted AS __v FROM z",
+        ] {
+            assert_eq!(counts(body), "", "{body}");
+        }
+        assert_eq!(
+            with_counts_over_nulls("SELECT __cs0.__v AS \"count\", __cs0.__v2, '__cs0.__v' FROM t WHERE (__cs0.__v = 0)", "__cs0", &[("__v".into(), 2)]),
+            "SELECT coalesce(__cs0.__v, 2::bigint) AS \"count\", __cs0.__v2, '__cs0.__v' FROM t WHERE (coalesce(__cs0.__v, 2::bigint) = 0)"
+        );
+    }
+
+    #[test]
     fn a_function_item_knows_its_arguments_span() {
         let sql = "SELECT id, v FROM tl, LATERAL unnest(r) WITH ORDINALITY AS a(v, n)";
         let item = next_item(sql).unwrap().unwrap();
@@ -3968,6 +4143,8 @@ mod unquote_plain_qualified_tests {
         assert_eq!(u(r#"'"d"."id"' || "d"."id""#), r#"'"d"."id"' || d.id"#);
         assert_eq!(u(r#""s"."t"."c" + "denevcloud․erp․x"."c""#), r#""s"."t"."c" + "denevcloud․erp․x".c"#);
         assert_eq!(u("no quotes at all"), "no quotes at all");
+        // The catalogue's qualifier is left out, as it is without quotes.
+        assert_eq!(u(r#""pg_catalog"."id" + "pg_catalog".v + "pg_catalog"."t"."c""#), r#"id + v + "pg_catalog"."t"."c""#);
     }
 }
 

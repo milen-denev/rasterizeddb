@@ -75,13 +75,14 @@ impl ColumnDefault {
     pub fn into_vec(&self) -> Vec<u8> {
         let mut out = vec![0u8; COLUMN_DEFAULT_SIZE as usize];
 
-        let filtered: String = self
-            .column
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let name = filtered.as_bytes();
-        let name_len = name.len().min(128);
+        // UTF-8, cut at a character boundary within 128 bytes, as a CHECK's
+        // name is: filtered to ASCII letters, `va]l` or `prénom` was kept as
+        // a column the table has not. The layout is unchanged.
+        let name = self.column.as_bytes();
+        let mut name_len = name.len().min(128);
+        while !self.column.is_char_boundary(name_len) {
+            name_len -= 1;
+        }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
         let expression = self.expression.as_bytes();
@@ -404,6 +405,8 @@ pub fn evaluate_for_row(expression: &str, db_type: &DbType, database: u64) -> Re
     match evaluate(expression, db_type, database) {
         Ok(literal) => Ok(Some(literal)),
         Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() => Err(e),
+        // Nor one that is refused to who writes the row.
+        Err(e) if e.contains("permission denied for sequence") => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -588,6 +591,7 @@ fn evaluate_in(
     if let Some(name) = crate::core::rql::sequence::parse_nextval(text) {
         return Ok(match database {
             Some(database) => {
+                crate::core::rql::sequence_rights::ask_default(text, &name, database)?;
                 let next = crate::core::rql::sequence::next_checked(database, &name)?;
                 // An explicit sequence's values are its own; an implicit
                 // counter's take the shard id on a shard (B1a.9).
@@ -689,7 +693,9 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if database.is_none() {
         return Ok(String::new());
     }
-    let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
+    let value = crate::core::rql::sequence_rights::stored(text, || {
+        crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])
+    })?;
     let crate::core::rql::expr::Value::Data { .. } = &value else {
         return Ok("NULL".to_string());
     };
@@ -701,6 +707,20 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         text
     } else {
         format!("'{}'", text.replace('\'', "''"))
+    })
+}
+
+/// The text of `expression` when it reads no row, `None` for its NULL; an
+/// error when it is no such constant.
+pub(crate) fn constant_text(expression: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::expr::{Value, coerce_to_public, eval, parse};
+    let value = eval(&parse(&cstring_free(expression), &[])?, &crate::core::row::row::Row::default(), &[])?;
+    Ok(match value {
+        Value::Data { .. } => match coerce_to_public(value, &DbType::STRING) {
+            Value::Data { bytes, .. } => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::Null => None,
+        },
+        Value::Null => None,
     })
 }
 
@@ -893,6 +913,12 @@ mod tests {
             identity: None,
         };
         assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        // Mutation: the name kept without what is no ASCII letter or digit,
+        // and the column's DEFAULT lost.
+        for column in ["va]l", "prénom", "sale date"] {
+            let entry = ColumnDefault { column: column.to_string(), ..entry.clone() };
+            assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        }
     }
 
     /// A column whose name merely contains the keyword is not a DEFAULT clause.

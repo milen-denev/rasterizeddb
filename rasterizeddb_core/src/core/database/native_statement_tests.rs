@@ -24,6 +24,10 @@ async fn send(context: &NativeContext, superuser: bool, sql: &str) -> Vec<u8> {
     .await
 }
 
+/// Held by a test that turns the native path for roles on or off, or counts
+/// what it answers: the switch is the process's.
+static NATIVE_ROLE_PATH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn text(response: &[u8]) -> String {
     String::from_utf8_lossy(response.get(1..).unwrap_or_default()).to_string()
 }
@@ -2146,6 +2150,7 @@ async fn describe_of_returning_carries_the_column_typmod() {
 /// row-level security goes to pgwire's path and shows the role its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_superuser_answers_the_same_on_the_native_path() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
     let (_dir, database) = database().await;
     let context = context(&database, true);
     let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
@@ -2163,6 +2168,11 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         "GRANT SELECT, UPDATE ON t TO reader",
         "GRANT SELECT (id) ON c TO reader",
         "GRANT SELECT ON docs TO reader",
+        "CREATE TABLE \"my notes\" (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO \"my notes\" VALUES (1, 'n')",
+        "CREATE TABLE \"our notes\" (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO \"our notes\" VALUES (1, 'o')",
+        "GRANT SELECT ON \"our notes\" TO reader",
         "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
         "CREATE POLICY own ON docs USING (owner_name = current_user)",
     ] {
@@ -2201,6 +2211,16 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         ("INSERT INTO t VALUES (3, 'x')", false, true),
         ("DELETE FROM t WHERE id = 1", false, true),
         ("SELECT id FROM docs ORDER BY id", false, false),
+        // Read as it is run, not as it is written.
+        ("SELECT id, name FROM \"our notes\"", true, false),
+        ("SELECT id FROM t /* a /* note */ here */ WHERE id = 1;", true, false),
+        ("SELECT name FROM t WHERE name = E'a'", false, false),
+        ("SELECT id FROM \"my notes\"", false, true),
+        ("UPDATE \"my notes\" SET name = 'x'", false, true),
+        ("DELETE FROM \"my notes\"", false, true),
+        ("SELECT id FROM t UNION ALL TABLE u", false, true),
+        ("SELECT id FROM t WHERE id IN (TABLE u)", false, true),
+        ("SELECT id FROM t UNION ALL TABLE t", true, false),
     ] {
         crate::pgwire::set_native_role_fast_path(false);
         let before = ask(sql).await;
@@ -2221,9 +2241,135 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
             assert!(!took, "{sql} went to pgwire's path");
         }
     }
+    // A comment ends where PostgreSQL ends it, on either path; one that is
+    // left open is refused.
+    let answer = ask("SELECT id FROM t WHERE id = 1 /* /* */ UNION ALL SELECT id FROM u --*/").await;
+    assert_eq!(crate::core::row::row::vec_into_rows(&answer[1..]).expect("rows").len(), 1);
+    for sql in [
+        "SELECT id FROM t WHERE id = 1 /* /* */ UNION ALL SELECT id FROM u",
+        "/* /* */ SELECT id FROM t WHERE id = 1 /* a /* b */ UNION ALL SELECT id FROM u --*/",
+    ] {
+        let answer = ask(sql).await;
+        assert_eq!(answer.first(), Some(&3), "{sql}");
+    }
     // Row-level security showed the role its own row alone.
     let rows = crate::core::row::row::vec_into_rows(&ask("SELECT id FROM docs ORDER BY id").await[1..]).expect("rows");
     assert_eq!(rows.len(), 1);
+}
+
+/// A relation the check of a statement's text says nothing of is refused as
+/// it is opened, on the native path too (`core::rights`), and opened for a
+/// role that holds the right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_statement_is_held_to_its_checks_as_it_opens_a_table() {
+    // (That mode refuses nothing.)
+    if crate::core::rights::shadowing() {
+        return;
+    }
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    let setup = [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE guard_native_kept (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO guard_native_kept VALUES (1, 10)",
+        "CREATE TABLE guard_native_open (id INT PRIMARY KEY)",
+        "INSERT INTO guard_native_open VALUES (1)",
+        "GRANT SELECT ON guard_native_open TO reader",
+    ];
+    let granted = ["GRANT SELECT, INSERT, UPDATE, DELETE ON guard_native_kept TO reader"];
+    crate::core::rights::test_hooks::pass_over("guard_native_kept");
+    for (given, refused) in [(&setup[..], true), (&granted[..], false)] {
+        for sql in given {
+            let said = read_simple(
+                &process_native_request(
+                    context.clone(),
+                    std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                    Some(&admin),
+                    simple_request(sql),
+                )
+                .await,
+            );
+            assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+        }
+        for (sql, refused) in [
+            ("SELECT id FROM guard_native_open WHERE id = 1", false),
+            ("SELECT n FROM guard_native_kept WHERE id = 1", refused),
+            ("SELECT n FROM guard_native_kept WHERE id = 1", refused),
+            ("SELECT count(*) FROM guard_native_kept", refused),
+            ("SELECT o.id FROM guard_native_open o JOIN guard_native_kept k ON k.id = o.id", refused),
+            ("INSERT INTO guard_native_kept VALUES (2, 20)", refused),
+            ("UPDATE guard_native_kept SET n = 11 WHERE id = 1", refused),
+            ("DELETE FROM guard_native_kept WHERE id = 2", refused),
+        ] {
+            let answer = process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(&reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await;
+            assert_eq!(answer.first() == Some(&3), refused, "{sql}: {}", text(&answer));
+            assert!(!refused || text(&answer).contains("permission denied"), "{sql}: {}", text(&answer));
+        }
+    }
+}
+
+/// A view's columns are listed for a role that may read the view and not
+/// what its subqueries read, over either protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_columns_are_listed_whatever_its_subqueries_read() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    for sql in [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE listed_t (id INT PRIMARY KEY)",
+        "CREATE TABLE listed_kept (x INT)",
+        "CREATE VIEW listed_v AS SELECT id, (SELECT max(x) FROM listed_kept) AS m FROM listed_t",
+        "GRANT SELECT ON listed_v TO reader",
+    ] {
+        let said = read_simple(
+            &process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                Some(&admin),
+                simple_request(sql),
+            )
+            .await,
+        );
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    for sql in [
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'listed_v'",
+        "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'listed_v'",
+    ] {
+        let mut answers = Vec::new();
+        // On pgwire's path, then on the native one.
+        for native in [false, true] {
+            crate::pgwire::set_native_role_fast_path(native);
+            let answer = process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(&reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await;
+            assert_eq!(answer.first(), Some(&2), "{sql}: {}", text(&answer));
+            let mut listed: Vec<Vec<Vec<u8>>> = crate::core::row::row::vec_into_rows(&answer[1..])
+                .expect("rows")
+                .iter()
+                .map(|r| r.columns.iter().map(|c| c.data.into_slice().to_vec()).collect())
+                .collect();
+            listed.sort();
+            assert_eq!(listed.len(), 2, "{sql}, native: {native}");
+            answers.push(listed);
+        }
+        assert_eq!(answers[0], answers[1], "{sql}");
+    }
 }
 
 /// `ALTER ROLE … SET statement_timeout` reaches a native connection of that
@@ -2307,4 +2453,59 @@ async fn the_final_semicolon_is_no_part_of_the_last_condition() {
         assert_eq!(rows(&c, &format!("SELECT brand FROM part WHERE brand <> ';'{end}")).await.len(), 2, "{end:?}");
         assert_eq!(affected(&c, &format!("UPDATE line SET price = price + 1 WHERE (quantity > 10 + 10){end}")).await, 1, "{end:?}");
     }
+}
+
+/// A column's default that computes its sequence's name asks who writes the
+/// row on the native path too; one that names it asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computed_default_is_asked_about_over_native() {
+    let _path = NATIVE_ROLE_PATH.lock().await;
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let session = |role: &str| crate::pgwire::NativeSession::new(database.clone(), role, role == "rasterized", true, false);
+    let (admin, na, nb) = (session("rasterized"), session("na"), session("nb"));
+    let ask = |role: &'static str, request: Vec<u8>| {
+        let (context, session) = (context.clone(), match role {
+            "na" => &na,
+            "nb" => &nb,
+            _ => &admin,
+        });
+        async move {
+            let principal = std::sync::Arc::new(rastcp::session::Principal::new(role, role == "rasterized"));
+            process_native_request(context, principal, Some(session), request).await
+        }
+    };
+    for (role, sql) in [
+        ("rasterized", "CREATE ROLE na LOGIN PASSWORD 'pw'"),
+        ("rasterized", "CREATE ROLE nb LOGIN PASSWORD 'pw'"),
+        ("rasterized", "GRANT CREATE ON SCHEMA public TO na"),
+        ("rasterized", "CREATE SEQUENCE ns_seq"),
+        ("na", "CREATE SEQUENCE na_seq"),
+        ("na", "CREATE TABLE nset (id INT, x BIGINT DEFAULT setval(replace('ns_valseq', 'val', ''), 77))"),
+        ("na", "CREATE TABLE nnext (id INT, x BIGINT DEFAULT 1 + nextval(replace('ns_valseq', 'val', '')))"),
+        ("na", "CREATE TABLE nown (id SERIAL, x BIGINT DEFAULT 1 + nextval(replace('na_valseq', 'val', '')), a INT)"),
+        ("na", "CREATE TABLE nnamed (id SERIAL, y BIGINT DEFAULT nextval('na_seq'), a INT)"),
+        ("na", "GRANT INSERT ON nown, nnamed TO nb"),
+    ] {
+        let said = read_simple(&ask(role, simple_request(sql)).await);
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    crate::pgwire::set_native_role_fast_path(true);
+    for (role, sql, refused) in [
+        ("na", "INSERT INTO nset (id) VALUES (1)", true),
+        ("na", "INSERT INTO nnext (id) VALUES (1)", true),
+        ("na", "INSERT INTO nown (a) VALUES (1)", false),
+        ("nb", "INSERT INTO nown (a) VALUES (1)", true),
+        ("nb", "INSERT INTO nnamed (a) VALUES (1)", false),
+    ] {
+        let session = if role == "na" { &na } else { &nb };
+        let taken = session.fast_path_taken();
+        let answer = ask(role, sql.as_bytes().to_vec()).await;
+        assert!(session.fast_path_taken() > taken, "{role}: {sql} ran on the native path");
+        assert_eq!(answer.first() == Some(&3), refused, "{role}: {sql}: {}", text(&answer));
+        assert!(!refused || text(&answer).contains("permission denied for sequence"), "{role}: {sql}: {}", text(&answer));
+    }
+    // Nothing was taken from it.
+    let left = crate::core::rql::sequence::explicit(database.id, "ns_seq").expect("the sequence");
+    assert!(!left.called.load(std::sync::atomic::Ordering::SeqCst));
 }

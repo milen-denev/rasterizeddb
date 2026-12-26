@@ -64,6 +64,37 @@ pub struct Link {
     /// The shard on this connection knows [`Request::Reserve`], as far as is
     /// known.
     reserves: Cell<bool>,
+    /// When a request was last sent ([`Core::quiet_links`]).
+    used: Cell<Instant>,
+}
+
+/// How long a link may go without a request before one is sent for its own
+/// sake. A shard of an older version closes a link after 30 s without one,
+/// and with it every transaction open there.
+const LINK_QUIET: Duration = Duration::from_secs(10);
+
+/// How long a link has been silent when the kernel asks after the shard
+/// (`TcpClientBuilder::probe_when_quiet`): however busy this core is.
+const LINK_PROBE: Duration = Duration::from_secs(15);
+
+/// A call that waits for its shard, counted until it is dropped: a login
+/// that has other keys stops waiting before the shard is back.
+struct Waiting<'a> {
+    core: &'a Core,
+    since: Instant,
+}
+
+impl<'a> Waiting<'a> {
+    fn begin(core: &'a Core) -> Waiting<'a> {
+        core.counters.borrow_mut().shard_waits += 1;
+        Waiting { core, since: Instant::now() }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.core.counters.borrow_mut().shard_waits_ended += 1;
+    }
 }
 
 impl Link {
@@ -81,15 +112,14 @@ impl Link {
         if wait.is_zero() {
             return self.call_once(core, req).await;
         }
-        let mut waiting: Option<Instant> = None;
+        let mut waiting: Option<Waiting> = None;
         loop {
             let down = match self.call_once(core, req).await {
                 Err(CallError::Down(e)) => e,
                 other => {
-                    if let Some(since) = waiting {
-                        let mut c = core.counters.borrow_mut();
-                        c.shard_waits_ended += 1;
-                        c.shard_wait_micros += since.elapsed().as_micros() as u64;
+                    if let Some(w) = &waiting {
+                        let since = w.since;
+                        core.counters.borrow_mut().shard_wait_micros += since.elapsed().as_micros() as u64;
                         if other.is_ok() {
                             log::info!("shard {} answers again: a call waited {} ms for it", self.shard, since.elapsed().as_millis());
                         }
@@ -97,13 +127,9 @@ impl Link {
                     return other;
                 }
             };
-            let since = *waiting.get_or_insert_with(|| {
-                core.counters.borrow_mut().shard_waits += 1;
-                Instant::now()
-            });
+            let since = waiting.get_or_insert_with(|| Waiting::begin(core)).since;
             // A gateway that is stopping answers now: its drain is short.
             if since.elapsed() >= wait || core.shared.draining.load(std::sync::atomic::Ordering::Acquire) {
-                core.counters.borrow_mut().shard_waits_ended += 1;
                 return Err(CallError::Down(format!("{down} (waited {} ms)", since.elapsed().as_millis())));
             }
             // The circuit's own probe time, never past the wait's end and
@@ -164,6 +190,7 @@ impl Link {
             return Ok(refused);
         }
         let started = Instant::now();
+        self.used.set(started);
         let packed = self.pack(core, req);
         let bytes = match self.client.send(packed.as_deref().unwrap_or(req)).await {
             Ok(b) => b,
@@ -371,6 +398,15 @@ impl Link {
         }
     }
 
+    /// Keeps the link from being closed as idle: asks for more of a session
+    /// there is none of (their ids start at 1), which every version of a
+    /// shard refuses and nothing comes of. A link that is not open is left so.
+    pub async fn keep_alive(&self, core: &Core) {
+        if self.client.is_connected() && self.hello.get() && !self.stopping.get() {
+            let _ = self.call_inner(core, &Request::Continue { session: 0 }.encode()).await;
+        }
+    }
+
     fn mark_down(&self) {
         let backoff = match self.circuit.get() {
             Circuit::Up => Duration::from_millis(100),
@@ -393,6 +429,10 @@ pub struct SessionKey {
     pub role: String,
     pub pinned: bool,
     pub params: Vec<(String, String)>,
+    /// The `role_epoch` of the keys the login was proven against
+    /// (`Shared::checks_identity`): the role of the same name in the database
+    /// that has the name now is another role, and is never handed it.
+    pub epoch: Option<u64>,
 }
 
 /// A shard session no client holds, reset and kept for the next one
@@ -406,6 +446,9 @@ pub struct IdleSession {
     /// The route its client was pinned by: once that route is edited the
     /// session is never handed out again, and the sweep closes it.
     route: Option<IdleRoute>,
+    /// [`crate::state::Ended::now`] at its client's login: likewise once its
+    /// database was dropped since.
+    login: u64,
 }
 
 /// A pooled session's route, as its client's login saw it.
@@ -529,7 +572,8 @@ impl Core {
     }
 
     /// Relays the gateway-wide channels a waiting session watches (its
-    /// shutdown, the firewall's rules) to [`Core::wake`], once per core.
+    /// shutdown, dropped databases, the firewall's rules) to [`Core::wake`],
+    /// once per core.
     pub fn ensure_relays(self: &Rc<Self>, shutdown: &tokio::sync::watch::Receiver<bool>) {
         if self.relays.replace(true) {
             return;
@@ -537,6 +581,12 @@ impl Core {
         let (core, mut stop) = (self.clone(), shutdown.clone());
         tokio::task::spawn_local(async move {
             while stop.changed().await.is_ok() {
+                core.wake.notify_waiters();
+            }
+        });
+        let (core, mut ended) = (self.clone(), self.shared.ended.subscribe());
+        tokio::task::spawn_local(async move {
+            while ended.changed().await.is_ok() {
                 core.wake.notify_waiters();
             }
         });
@@ -639,7 +689,7 @@ impl Core {
         }
         // A core's links are used only by its own sessions, all tasks of
         // its `LocalSet`: the connection's task runs there with them.
-        let client = build_client_with(&self.shared, &info.addr, true)?;
+        let client = build_client_with(&self.shared, &info.addr, true, LARGEST_REPLY)?;
         let link = Rc::new(Link {
             shard,
             addr: info.addr.clone(),
@@ -652,9 +702,27 @@ impl Core {
             schema_epoch: Cell::new(0),
             connection: Cell::new(0),
             reserves: Cell::new(true),
+            used: Cell::new(Instant::now()),
         });
         self.links.borrow_mut().insert(shard, link.clone());
         Ok(link)
+    }
+
+    /// The open links nothing was sent on for a while, each given once in
+    /// that time, for [`Link::keep_alive`].
+    pub fn quiet_links(&self) -> Vec<Rc<Link>> {
+        let now = Instant::now();
+        let quiet: Vec<Rc<Link>> = self
+            .links
+            .borrow()
+            .values()
+            .filter(|l| l.hello.get() && now.saturating_duration_since(l.used.get()) >= LINK_QUIET)
+            .cloned()
+            .collect();
+        for link in &quiet {
+            link.used.set(now);
+        }
+        quiet
     }
 
     /// A pooled buffer (G8).
@@ -679,10 +747,11 @@ impl Core {
         let mut idle = self.idle.borrow_mut();
         let list = idle.get_mut(key)?;
         let mut found = None;
-        // An edited route's sessions stay for the sweep to close.
+        // An edited route's sessions, and a dropped database's, stay for the
+        // sweep to close.
         let mut edited = Vec::new();
         while let Some(s) = list.pop() {
-            if stale(&s.route) {
+            if stale(&s.route) || self.shared.ended.is_over(&key.database, s.login) {
                 edited.push(s);
                 continue;
             }
@@ -703,21 +772,22 @@ impl Core {
     }
 
     /// Keeps a reset session for the next client; `false` when the pool is
-    /// full (the caller closes it).
-    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64, route: Option<IdleRoute>) -> bool {
-        if self.idle_count.get() >= self.shared.cfg.session_pool || stale(&route) {
+    /// full, or its database was dropped after its client's `login`
+    /// (`Ended::now` then): the caller closes it.
+    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64, route: Option<IdleRoute>, login: u64) -> bool {
+        if self.idle_count.get() >= self.shared.cfg.session_pool || stale(&route) || self.shared.ended.is_over(&key.database, login) {
             return false;
         }
         if let Some((w, _)) = &route {
             w.pool(true);
         }
-        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now(), route });
+        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now(), route, login });
         self.idle_count.set(self.idle_count.get() + 1);
         true
     }
 
     /// The idle sessions kept past `session_pool_idle`, and those of a route
-    /// edited since, taken out: the caller closes them on their shards, then
+    /// edited or a database dropped since, taken out: the caller closes them on their shards, then
     /// tells the route (`RouteWatch::pool`).
     pub fn expired_idle(&self) -> Vec<(u32, u64, Option<std::sync::Arc<crate::hooks::RouteWatch>>)> {
         if self.idle_count.get() == 0 {
@@ -727,7 +797,7 @@ impl Core {
         let mut out = Vec::new();
         self.idle.borrow_mut().retain(|key, list| {
             list.retain(|s| {
-                let keep = s.since.elapsed() < ttl && !stale(&s.route);
+                let keep = s.since.elapsed() < ttl && !stale(&s.route) && !self.shared.ended.is_over(&key.database, s.login);
                 if !keep {
                     out.push((key.shard, s.id, s.route.as_ref().map(|(w, _)| w.clone())));
                 }
@@ -747,19 +817,28 @@ impl Core {
 /// A mux client to a shard, with the gateway's mTLS identity and the
 /// configured trust.
 pub fn build_client(shared: &Shared, addr: &str) -> Result<MuxClient, String> {
-    build_client_with(shared, addr, false)
+    build_client_with(shared, addr, false, LARGEST_REPLY)
 }
+
+/// [`build_client`] for one who takes no reply over `largest` bytes: one that
+/// is longer is refused by its length, before any memory is taken for it.
+pub fn build_client_for(shared: &Shared, addr: &str, largest: usize) -> Result<MuxClient, String> {
+    build_client_with(shared, addr, false, largest)
+}
+
+/// A reply may be as large as a request: a row with one large value is one
+/// frame, and one refused as too large would end the connection every session
+/// of a core has to the shard.
+const LARGEST_REPLY: usize = rshard::MAX_FIELD + 64;
 
 /// [`build_client`]; `local`: its connection task runs on the caller's
 /// `LocalSet` (`TcpClientBuilder::local_driver`).
-fn build_client_with(shared: &Shared, addr: &str, local: bool) -> Result<MuxClient, String> {
+fn build_client_with(shared: &Shared, addr: &str, local: bool, largest: usize) -> Result<MuxClient, String> {
     let cfg = &shared.cfg;
-    // A reply may be as large as a request: a row with one large value is one
-    // frame, and one refused as too large would end the connection every
-    // session of this core has to the shard.
     let mut b = TcpClientBuilder::new(addr)
         .max_in_flight(cfg.max_in_flight)
-        .max_message_size(rshard::MAX_FIELD + 64)
+        .max_message_size(largest)
+        .probe_when_quiet(LINK_PROBE)
         .local_driver(local);
     b = match cfg.shard_timeout {
         Some(t) => b.timeout(t),
@@ -816,5 +895,106 @@ fn unpack(frame: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     {
         let _ = (codec, len, body);
         Err("a compressed reply, and this gateway was built without shard_compression".to_string())
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn key(database: &str, epoch: u64) -> SessionKey {
+        SessionKey { shard: 0, database: database.into(), role: "owner".into(), pinned: true, params: Vec::new(), epoch: Some(epoch) }
+    }
+
+    #[test]
+    fn a_dropped_databases_pooled_sessions_are_nobodys() {
+        let mut cfg = Config::default();
+        cfg.session_pool = 8;
+        let core = Core::new(0, Arc::new(crate::probe_shared(cfg)));
+        let login = core.shared.ended.now();
+        assert!(core.keep_idle(key("shop", 1), 7, 1, 70, None, login));
+        assert!(core.keep_idle(key("other", 1), 8, 1, 80, None, login));
+        assert!(core.take_idle(&key("shop", 2), 1).is_none(), "the role of that name with other keys is another role");
+        core.shared.end_database("shop");
+        assert!(core.take_idle(&key("shop", 1), 1).is_none(), "its database is gone");
+        assert!(!core.keep_idle(key("shop", 1), 9, 1, 90, None, login), "nor kept by a session that ends after the drop");
+        assert_eq!(core.expired_idle().iter().map(|(_, id, _)| *id).collect::<Vec<_>>(), [7], "closed by the sweep");
+        assert_eq!(core.take_idle(&key("other", 1), 1).map(|s| s.id), Some(8), "another database's is kept");
+        // The name's next owner pools its own.
+        let login = core.shared.ended.now();
+        assert!(core.keep_idle(key("shop", 2), 10, 1, 100, None, login));
+        assert_eq!(core.take_idle(&key("shop", 2), 1).map(|s| s.id), Some(10));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_link_is_spoken_on_once_in_a_while() {
+        let shared = Arc::new(crate::probe_shared(Config::default()));
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let core = Core::new(0, shared);
+        let link = core.link(0).unwrap();
+        let Some(before) = Instant::now().checked_sub(LINK_QUIET) else { return };
+        link.used.set(before);
+        assert!(core.quiet_links().is_empty(), "not open: it is not opened for this");
+        link.hello.set(true);
+        assert_eq!(core.quiet_links().len(), 1);
+        assert!(core.quiet_links().is_empty(), "not again at once");
+        // Well before a shard gives up on it.
+        assert!(LINK_QUIET * 2 < Duration::from_secs(30));
+        assert_ne!(core.session_id(), 0, "the session asked for is nobody's");
+    }
+
+    /// A shard that is down keeps its own closes waiting, and nothing else a
+    /// core does each second.
+    #[tokio::test]
+    async fn a_shard_that_is_down_holds_up_no_other_work() {
+        let mut cfg = Config::default();
+        cfg.session_pool = 8;
+        cfg.session_pool_idle = Duration::ZERO;
+        cfg.shard_down_wait = Duration::from_secs(60);
+        let shared = Arc::new(crate::probe_shared(cfg));
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let core = Rc::new(Core::new(0, shared));
+        let link = core.link(0).unwrap();
+        link.circuit.set(Circuit::Down { until: Instant::now() + Duration::from_secs(60), backoff: Duration::from_secs(5) });
+        let login = core.shared.ended.now();
+        let route = crate::hooks::RouteWatch::new();
+        let kept = |id: u64| {
+            let seen = route.subscribe();
+            assert!(core.keep_idle(key("shop", id), id, 1, id, Some((route.clone(), seen)), login));
+        };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                kept(7);
+                crate::each_second(&core);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(route.pooled(), 1, "its close waits for the shard");
+                // The next second comes all the same.
+                kept(8);
+                crate::each_second(&core);
+                assert!(core.expired_idle().is_empty(), "taken out, to be closed");
+                assert_eq!(route.pooled(), 2);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_while_it_waits_is_counted_as_ended() {
+        let mut cfg = Config::default();
+        cfg.shard_down_wait = Duration::from_secs(60);
+        let shared = Arc::new(crate::probe_shared(cfg));
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let core = Core::new(0, shared);
+        let link = core.link(0).unwrap();
+        // Down for longer than the test: nothing is dialled.
+        link.circuit.set(Circuit::Down { until: Instant::now() + Duration::from_secs(60), backoff: Duration::from_secs(5) });
+        let ask = Request::MapFetch.encode();
+        assert!(tokio::time::timeout(Duration::from_millis(5), link.call(&core, &ask)).await.is_err(), "it waits");
+        let c = core.counters.borrow();
+        assert_eq!((c.shard_waits, c.shard_waits_ended), (1, 1));
     }
 }

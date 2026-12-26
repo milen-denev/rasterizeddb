@@ -390,3 +390,169 @@ async fn a_prepared_transaction_holds_its_locks_to_its_outcome() {
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
+
+/// `COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared
+/// the transaction and for a superuser; one of a server that did not keep the
+/// role is a superuser's.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_transaction_is_ended_by_its_own_role() {
+    use super::roles_tests::{act_as, refused, roles};
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "role2pc").await);
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ada", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE a (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "GRANT INSERT ON a TO ada").await;
+    act_as(&mut s, Some("ada"));
+    for (id, gid) in [(1, "mine"), (2, "admins"), (4, "old")] {
+        for sql in ["BEGIN".to_string(), format!("INSERT INTO a VALUES ({id}, {id})"), format!("PREPARE TRANSACTION '{gid}'")] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("bob"));
+    for outcome in ["COMMIT", "ROLLBACK"] {
+        let e = refused(&db, &mut s, &format!("{outcome} PREPARED 'mine'")).await;
+        assert!(e.contains("42501"), "{outcome}: {e}");
+        let e = refused(&db, &mut s, &format!("{outcome} PREPARED 'none'")).await;
+        assert!(e.contains("42704"), "{outcome}: {e}");
+    }
+    act_as(&mut s, Some("ada"));
+    ok(&db, &mut s, "COMMIT PREPARED 'mine'").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "COMMIT PREPARED 'admins'").await;
+    // As 1.2.9 leaves one: its line in `rdb_prepared` alone.
+    std::fs::remove_file(dir.path().join("rdb_prepared_by")).unwrap();
+    act_as(&mut s, Some("ada"));
+    let e = refused(&db, &mut s, "ROLLBACK PREPARED 'old'").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ROLLBACK PREPARED 'old'").await;
+    assert_eq!(cell(&db, &mut s, "SELECT count(*) || '|' || sum(v) FROM a").await, "2|3");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// A block that dropped a column, or changed a type so that values are lost,
+/// is not prepared: a ROLLBACK PREPARED has nothing to put them back from.
+/// Other DDL is, as is what a savepoint undid or a table the block made.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "ddl2pc").await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE d (id INT PRIMARY KEY, a TEXT, b NUMERIC(10,3), n INT DEFAULT 1, CONSTRAINT pos CHECK (id > 0))").await;
+    ok(&db, &mut s, "INSERT INTO d VALUES (1, 'kept', 7.125, 5)").await;
+    let row = "SELECT a || '|' || b || '|' || n FROM d WHERE id = 1";
+    for sqls in [
+        &["ALTER TABLE d DROP COLUMN a"][..],
+        &["ALTER TABLE d DROP a"],
+        &["alter  table\n d drop column a"],
+        &["ALTER TABLE d DROP COLUMN IF EXISTS a"],
+        &["ALTER TABLE d ADD COLUMN z INT, DROP COLUMN a"],
+        &["ALTER TABLE d ALTER COLUMN a TYPE INT USING length(a)"],
+        &["ALTER TABLE d ALTER COLUMN b SET DATA TYPE INT"],
+        &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(10,1)"],
+        // What follows does not hide it.
+        &["ALTER TABLE d DROP COLUMN a", "ALTER TABLE d RENAME TO e", "SAVEPOINT p", "ALTER TABLE e ADD COLUMN y INT", "ROLLBACK TO p"],
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        let e = send(&db, &mut s, "PREPARE TRANSACTION 'g'").await.expect_err(sqls[0]);
+        assert!(e.contains("0A000"), "{}: {e}", sqls[0]);
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(cell(&db, &mut s, row).await, "kept|7.125|5", "{}", sqls[0]);
+    }
+    for sqls in [
+        &["ALTER TABLE d ADD COLUMN x INT"][..],
+        &["ALTER TABLE d DROP COLUMN IF EXISTS nosuch"],
+        &["ALTER TABLE d ALTER COLUMN n DROP DEFAULT"],
+        &["ALTER TABLE d DROP CONSTRAINT pos"],
+        &["ALTER TABLE d ALTER COLUMN n TYPE BIGINT"],
+        &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(12,3)"],
+        &["ALTER TABLE d ALTER COLUMN a TYPE VARCHAR(40)"],
+        &["SAVEPOINT p", "ALTER TABLE d DROP COLUMN a", "ROLLBACK TO p"],
+        &["CREATE TABLE made (id INT PRIMARY KEY, a TEXT)", "ALTER TABLE made DROP COLUMN a"],
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "UPDATE d SET a = 'undone' WHERE id = 1").await;
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        ok(&db, &mut s, "PREPARE TRANSACTION 'g'").await;
+        ok(&db, &mut s, "ROLLBACK PREPARED 'g'").await;
+        assert_eq!(cell(&db, &mut s, row).await, "kept|7.125|5", "{}", sqls[0]);
+    }
+    // The change itself runs in a block that is committed.
+    for sql in ["BEGIN", "ALTER TABLE d DROP COLUMN a", "COMMIT"] {
+        ok(&db, &mut s, sql).await;
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// The role of a prepared transaction follows `ALTER ROLE … RENAME` and
+/// `DROP ROLE`, in a block once it commits.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_transaction_follows_its_role() {
+    use super::roles_tests::{act_as, refused, roles};
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "role2pcname").await);
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ada", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE a (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "GRANT INSERT ON a TO ada, bob").await;
+    for (id, role, gid) in [(1, "ada", "one"), (2, "ada", "two"), (3, "ada", "three"), (4, "bob", "four")] {
+        act_as(&mut s, Some(role));
+        for sql in ["BEGIN".to_string(), format!("INSERT INTO a VALUES ({id})"), format!("PREPARE TRANSACTION '{gid}'")] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    // Each step, then the role `one`, `two` and `three` are of by it.
+    let steps: [(&[&str], &str, &str); 4] = [
+        (&["BEGIN", "ALTER ROLE ada RENAME TO eve", "ROLLBACK"], "ada", ""),
+        (&["ALTER ROLE ada RENAME TO eve", "CREATE ROLE ada LOGIN"], "eve", "one"),
+        (&["BEGIN", "ALTER ROLE eve RENAME TO kim", "COMMIT", "CREATE ROLE eve LOGIN"], "kim", "two"),
+        (&["BEGIN", "SAVEPOINT p", "ALTER ROLE kim RENAME TO lee", "ROLLBACK TO p", "COMMIT"], "kim", "three"),
+    ];
+    for (sqls, role, ended) in steps {
+        act_as(&mut s, None);
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        for other in ["ada", "eve", "lee", "bob"].into_iter().filter(|o| *o != role) {
+            act_as(&mut s, Some(other));
+            let e = refused(&db, &mut s, "COMMIT PREPARED 'three'").await;
+            assert!(e.contains("42501"), "{sqls:?} {other}: {e}");
+        }
+        if !ended.is_empty() {
+            act_as(&mut s, Some(role));
+            ok(&db, &mut s, &format!("COMMIT PREPARED '{ended}'")).await;
+        }
+    }
+    act_as(&mut s, None);
+    for sql in ["REVOKE INSERT ON a FROM bob", "DROP ROLE bob", "CREATE ROLE bob LOGIN"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    let e = refused(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert_eq!(cell(&db, &mut s, "SELECT count(*) FROM a").await, "3");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}

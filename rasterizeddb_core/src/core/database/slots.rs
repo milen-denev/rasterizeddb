@@ -367,6 +367,18 @@ pub struct SchemaStats<'v> {
 }
 
 impl SchemaStats<'_> {
+    /// Bytes of the row files that a sweep freed for new rows and none has
+    /// taken: files do not shrink. An open table's or partition's; what a
+    /// closed partition has free is not known until it opens and is swept.
+    pub(crate) fn reclaimable(&self) -> u64 {
+        match self.of {
+            ViewOf::Partitioned(table) => {
+                table.open_partitions_now().iter().map(|(_, part)| part.reclaimable_bytes().unwrap_or(0)).sum()
+            }
+            ViewOf::Plain(table) => table.reclaimable_bytes().unwrap_or(0),
+        }
+    }
+
     /// The relation's file lengths and id counter. Errs on a table that
     /// cannot serve data (a broken partitioned table, a shell with no
     /// partitioned table behind it) rather than reporting it empty.
@@ -782,6 +794,8 @@ impl Database {
     /// moves nothing.
     pub(crate) fn install_table(&self, name: String, table: Arc<DbTable>) {
         let name = Self::canonical_key(name);
+        // The statement that makes a table may open it (`core::rights`).
+        crate::core::rights::made(&name);
         let private = super::table_for::lock_exempt(&name);
         let epoch = if private { 0 } else { self.draw_shape_epoch() };
         let name_for_note = catalogue_bit(&name).map(|_| name.clone()).unwrap_or_default();
@@ -848,6 +862,7 @@ impl Database {
         shell: Option<Arc<DbTable>>,
     ) {
         let name = Self::canonical_key(name);
+        crate::core::rights::made(&name);
         self.partitioned_tables.insert(name.clone(), table);
         if let Some(shell) = shell {
             self.install_table(name, shell);

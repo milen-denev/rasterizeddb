@@ -118,6 +118,17 @@ pub fn parse_nextval(expression: &str) -> Option<String> {
     Some(inner.trim_matches('"').to_string())
 }
 
+/// The sequence a column's default reads ([`parse_nextval`]), by the name it
+/// has: in small letters, but as written in double quotes
+/// (`nextval('"T_ID_SEQ"')`), which is another sequence.
+pub fn read_by_default(expression: &str) -> Option<String> {
+    let name = parse_nextval(expression)?;
+    match expression.contains(&format!("\"{name}\"")) {
+        true => Some(name),
+        false => Some(name.to_ascii_lowercase()),
+    }
+}
+
 /// Whether a type name declares a serial column, and the integer type it means.
 ///
 /// The width matters: `SMALLSERIAL` past 32767 is an error in PostgreSQL rather
@@ -311,6 +322,7 @@ pub fn forget_database(database: u64) {
     let prefix = key(database, "");
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
+    super::sequence_catalog::forget_blocks(database);
 }
 
 /// The sequences a table owns, which go when it does.
@@ -371,7 +383,7 @@ pub fn owned_by(
 ///
 /// The column part is whatever the column was called when the `SERIAL` was
 /// declared, which a later `RENAME COLUMN` does not change.
-fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
+pub(crate) fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
     let rest = name.strip_prefix(table.to_ascii_lowercase().as_str())?;
     let column = rest.strip_prefix('_')?.strip_suffix("_seq")?;
     (!column.is_empty()).then_some(column)
@@ -636,6 +648,11 @@ pub fn register_explicit(database: u64, name: &str, sequence: ExplicitSequence) 
     ANY_EXPLICIT.store(true, Ordering::Release);
 }
 
+/// [`register_explicit`], of a counter there was before.
+pub fn put_explicit(database: u64, name: &str, sequence: std::sync::Arc<ExplicitSequence>) {
+    EXPLICIT.insert(key(database, name), sequence);
+}
+
 /// Forgets `database`'s explicit sequence `name`.
 pub fn forget_explicit(database: u64, name: &str) {
     EXPLICIT.remove(&key(database, name));
@@ -688,7 +705,12 @@ pub fn explicit_needing_reserve(database: u64) -> Vec<(String, i64)> {
 /// Where a reservation from `last` reaches: `RESERVE_AHEAD` steps on,
 /// clamped to the sequence's bounds.
 pub fn reserve_target(sequence: &ExplicitSequence, last: i64) -> i64 {
-    last.saturating_add(sequence.increment.saturating_mul(RESERVE_AHEAD)).clamp(sequence.min.min(sequence.max), sequence.max.max(sequence.min))
+    reserve_target_by(sequence, last, RESERVE_AHEAD)
+}
+
+/// [`reserve_target`], `steps` on.
+pub fn reserve_target_by(sequence: &ExplicitSequence, last: i64, steps: i64) -> i64 {
+    last.saturating_add(sequence.increment.saturating_mul(steps)).clamp(sequence.min.min(sequence.max), sequence.max.max(sequence.min))
 }
 
 /// The next value of an explicit sequence, as PostgreSQL's `nextval`:
@@ -806,6 +828,9 @@ pub mod session {
     pub struct Scope {
         pub database: u64,
         pub values: Arc<Mutex<SessionSequences>>,
+        /// Whose rights the calls are held to; `None` for a superuser and
+        /// for the engine's own text.
+        pub asked: Option<Arc<crate::core::rql::sequence_rights::Asked>>,
     }
 
     tokio::task_local! {
@@ -836,6 +861,27 @@ pub mod session {
     /// The scope's database, when a statement set one.
     pub fn database() -> Option<u64> {
         SCOPE.try_with(|s| s.database).ok()
+    }
+
+    tokio::task_local! {
+        static MAKER: Option<String>;
+    }
+
+    /// Runs `fut`, a statement of `role`'s and the engine's own steps for it;
+    /// `None` for a superuser's and for the engine's jobs.
+    pub(crate) async fn made_by<F: std::future::Future>(role: Option<String>, fut: F) -> F::Output {
+        MAKER.scope(role, fut).await
+    }
+
+    /// Whose tables the statement running makes: [`made_by`]'s, or who its
+    /// calls are asked of where no session runs it (the native autocommit path).
+    pub(crate) fn maker() -> Option<String> {
+        MAKER.try_with(Clone::clone).unwrap_or_else(|_| asked().map(|asked| asked.role().to_string()))
+    }
+
+    /// Whose rights the statement's calls are held to, if anyone's.
+    pub(crate) fn asked() -> Option<Arc<crate::core::rql::sequence_rights::Asked>> {
+        SCOPE.try_with(|s| s.asked.clone()).ok().flatten()
     }
 
     pub(super) fn record(name: &str, value: i64) {
@@ -1058,6 +1104,8 @@ mod tests {
             parse_nextval("nextval('public.\"T id\"'::regclass)").as_deref(),
             Some("T id")
         );
+        assert_eq!(read_by_default("nextval('T_id_seq'::regclass)").as_deref(), Some("t_id_seq"));
+        assert_eq!(read_by_default("nextval('public.\"T_id_seq\"'::regclass)").as_deref(), Some("T_id_seq"));
         assert!(parse_nextval("CURRENT_TIMESTAMP").is_none());
         assert!(parse_nextval("gen_random_uuid()").is_none());
     }

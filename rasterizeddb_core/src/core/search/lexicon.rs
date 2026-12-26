@@ -139,6 +139,46 @@ fn registry() -> &'static RwLock<HashMap<u64, Weak<Lexicon>>> {
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// The id a lexicon is found by. One saved to `path` is named by its file: a
+/// statement rewritten before the index was rebuilt, or before a restart,
+/// still names it.
+///
+/// An id written by hand finds any lexicon of the process, and the function
+/// that reads it (`search::query::compile`) has no database to hold it
+/// against. Where customers share the server (`secret`) the id is therefore
+/// one nobody can work out: keyed by a number this process drew at its
+/// start, and learnt only from a statement over the index itself. What was
+/// written with an id before a restart then finds none, and its words are
+/// asked as typed.
+fn id_for(path: Option<&Path>, secret: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    if secret {
+        let key = KEY.get_or_init(|| {
+            let mut key = [0u8; 32];
+            crate::auth::fill_random(&mut key);
+            key
+        });
+        // SipHash under the key: `DefaultHasher` alone has a known one.
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut state);
+        match path {
+            Some(path) => path.hash(&mut state),
+            None => NEXT.fetch_add(1, Ordering::Relaxed).hash(&mut state),
+        }
+        return state.finish() | (1 << 63);
+    }
+    match path {
+        Some(path) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut hasher);
+            hasher.finish() | (1 << 63)
+        }
+        None => NEXT.fetch_add(1, Ordering::Relaxed),
+    }
+}
+
 /// The lexicon a statement names by its id (`search::sql` writes the ids of
 /// a column's lexicons into the statement it rewrites).
 pub fn by_id(id: u64) -> Option<Arc<Lexicon>> {
@@ -341,7 +381,6 @@ impl Lexicon {
     }
 
     fn make(path: Option<&Path>, simple: bool) -> Arc<Lexicon> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let header = format!(
             "{HEADER_PREFIX} {} {}",
             super::doc::configuration(simple),
@@ -379,17 +418,7 @@ impl Lexicon {
             _ => super::ranks::Ranks::new(),
         });
         let lexicon = Arc::new(Lexicon {
-            // A saved lexicon is named by its file: a statement rewritten
-            // before the index was rebuilt, or before a restart, still names it.
-            id: match path {
-                Some(path) => {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    path.hash(&mut hasher);
-                    hasher.finish() | (1 << 63)
-                }
-                None => NEXT.fetch_add(1, Ordering::Relaxed),
-            },
+            id: id_for(path, crate::core::policy_hooks::installed()),
             inner: RwLock::new(inner),
             documents: AtomicU64::new(documents),
             length: AtomicU64::new(length),
@@ -784,6 +813,23 @@ mod tests {
             lexicon.observe(&[(w, item(w))], 1);
         }
         lexicon
+    }
+
+    /// An id is all a hand-written call needs to read a lexicon, so where
+    /// customers share the server it is not one they can work out.
+    #[test]
+    fn a_secret_id_is_not_worked_out_from_the_file_or_from_another() {
+        let file = |name: &str| std::path::PathBuf::from(format!("/data/{name}/t_body.lex"));
+        let (mine, theirs) = (file("c1"), file("c2"));
+        // Anybody can hash a path; without a policy that is the id, as before.
+        assert_eq!(id_for(Some(&theirs), false), id_for(Some(&theirs), false));
+        assert_ne!(id_for(Some(&theirs), true), id_for(Some(&theirs), false));
+        // The same while the process runs, so a rebuilt index keeps its id.
+        assert_eq!(id_for(Some(&theirs), true), id_for(Some(&theirs), true));
+        assert_ne!(id_for(Some(&theirs), true), id_for(Some(&mine), true));
+        // One in memory is counted; the count is not the id.
+        let (a, b) = (id_for(None, true), id_for(None, true));
+        assert!(a.abs_diff(b) > 1 << 20 && a > 1 << 32 && b > 1 << 32, "{a} {b}");
     }
 
     #[test]

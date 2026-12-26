@@ -342,6 +342,9 @@ pub struct Reader {
     header: Option<Header>,
     rows: u64,
     groups: u32,
+    /// Room for the groups of one [`Reader::push`], as they are unpacked: a
+    /// file of a few bytes may say it holds a gigabyte.
+    room: crate::core::large_memory::Growth,
     /// The end mark was read: what is left is the hash.
     ended: bool,
 }
@@ -382,6 +385,7 @@ impl Reader {
             self.header = Some(header);
             self.hashed(past);
         }
+        let mut unpacked = 0u64;
         while !self.ended {
             match self.buf.first() {
                 None => break,
@@ -401,9 +405,16 @@ impl Reader {
                     if len > BODY_MOST || stored > BODY_MOST {
                         return Err(format!("a row group of {len} bytes"));
                     }
+                    // The format's own most, not this server's setting.
+                    if group_rows as usize > super::group::GROUP_ROWS {
+                        return Err(format!("a row group of {group_rows} rows; one holds {} at most", super::group::GROUP_ROWS));
+                    }
                     if self.buf.len() < GROUP_HEAD + stored {
                         break;
                     }
+                    // The body, its chunks' copy, and their values.
+                    unpacked += 2 * len as u64 + n as u64 * group_rows as u64 * 8;
+                    self.room.reach(unpacked)?;
                     let body = zstd::bulk::decompress(c.take(stored)?, len).map_err(|e| format!("a row group could not be read: {e}"))?;
                     let header = self.header.as_ref().expect("read above");
                     out.push(group_of(header, group_rows, n, &body, len)?);
@@ -577,6 +588,24 @@ mod tests {
         longer.extend_from_slice(b"more");
         assert!(read(&longer).is_err());
         assert!(read(b"not a file at all, but long enough to look at").is_err());
+    }
+
+    #[test]
+    fn a_group_of_more_rows_than_the_format_holds_is_refused() {
+        let int = Class::Int { width: 8, signed: true, big_endian: false };
+        let (mut header, _) = sample();
+        header.columns.truncate(1);
+        let (encoding, stats, bytes) = chunk_of(int, &vec![Some(7i64.to_le_bytes().to_vec()); 1000]);
+        let most = crate::core::columnar::group::GROUP_ROWS as u32;
+        for (rows, message) in [(most, "is not what the file says"), (most + 1, "a row group of 122881 rows"), (4_000_000_000, "a row group of 4000000000 rows")] {
+            let chunks = vec![FileChunk { column: 0, encoding, stats: stats.clone(), bytes: bytes.clone() }];
+            let e = read(&written(&header, &[FileGroup { rows, chunks }])).unwrap_err();
+            assert!(e.contains(message), "{rows}: {e}");
+        }
+        // A chunk that says so by itself is refused before it is decoded.
+        let mut chunk = bytes.clone();
+        chunk[8..12].copy_from_slice(&4_000_000_000u32.to_le_bytes());
+        assert!(chunk::decode_checked(&chunk).unwrap_err().contains("4000000000 rows"));
     }
 
     #[test]

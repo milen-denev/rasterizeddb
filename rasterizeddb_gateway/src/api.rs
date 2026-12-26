@@ -201,9 +201,11 @@ pub async fn serve(
         let ctx = ctx.clone();
         let ext = ext.clone();
         tokio::spawn(async move {
+            // What an answer of the SQL endpoint takes, until it is written.
+            let mut held = None;
             let reply = match read_request(&mut s).await {
                 Ok(req) => {
-                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req).await;
+                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
                     if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
                         // `actor @ peer: detail`, read apart again by GET /v1/audit.
@@ -227,8 +229,10 @@ pub async fn serve(
                 }
                 Err((status, msg)) => (status, json!({ "error": msg })),
             };
+            let status = reply.0;
             let body = reply.1.to_string();
-            let reason = match reply.0 {
+            drop(reply);
+            let reason = match status {
                 200 => "OK",
                 201 => "Created",
                 204 => "No Content",
@@ -241,17 +245,25 @@ pub async fn serve(
                 404 => "Not Found",
                 405 => "Method Not Allowed",
                 409 => "Conflict",
+                412 => "Precondition Failed",
                 413 => "Payload Too Large",
                 _ => "Error",
             };
             let head = format!(
                 "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                reply.0,
+                status,
                 body.len()
             );
-            let _ = s.write_all(head.as_bytes()).await;
-            let _ = s.write_all(body.as_bytes()).await;
-            let _ = s.shutdown().await;
+            // A caller that does not read its answer does not keep it here.
+            let time = std::time::Duration::from_secs(30 + (body.len() / crate::pg::LEAST_RATE) as u64);
+            let write = async {
+                s.write_all(head.as_bytes()).await?;
+                s.write_all(body.as_bytes()).await?;
+                s.shutdown().await
+            };
+            let _ = tokio::time::timeout(time, write).await;
+            drop(body);
+            drop(held);
         });
     }
 }
@@ -265,6 +277,10 @@ pub struct Request {
     /// a console), for the audit log. The token alone authorises; this
     /// only names.
     pub actor: Option<String>,
+    /// `If-None-Match: *`: a PUT that makes a thing and must not change one
+    /// that is there. An extension's path reads it as `only_new=1` in the
+    /// query.
+    pub only_new: bool,
     pub body: Vec<u8>,
 }
 
@@ -296,6 +312,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
         let mut length = 0usize;
         let mut token = None;
         let mut actor = None;
+        let mut only_new = false;
         for l in lines {
             let Some((k, v)) = l.split_once(':') else { continue };
             match k.trim().to_ascii_lowercase().as_str() {
@@ -306,6 +323,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
                     let a: String = v.trim().chars().filter(|c| !c.is_control()).take(64).collect();
                     actor = Some(a).filter(|a| !a.is_empty());
                 }
+                "if-none-match" => only_new = v.trim() == "*",
                 _ => {}
             }
         }
@@ -321,7 +339,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
             body.extend_from_slice(&chunk[..n]);
         }
         body.truncate(length);
-        Ok(Request { method, path, query, token, actor, body })
+        Ok(Request { method, path, query, token, actor, only_new, body })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
@@ -331,7 +349,7 @@ fn is_sql_path(path: &str) -> bool {
     path.trim_end_matches('/') == "/v1/sql"
 }
 
-async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[u8; 32], req: &Request) -> Reply {
+async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[u8; 32], req: &Request, held: &mut Option<crate::pg::Held>) -> Reply {
     use subtle_eq::eq;
     // `POST /v1/sql` (api_sql.rs) is a database role's own login, checked
     // against that role's password: the operator's token is not its key.
@@ -340,7 +358,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             return (405, json!({ "error": "POST a JSON body here" }));
         }
         return match serde_json::from_slice::<Value>(&req.body) {
-            Ok(body) => crate::api_sql::handle(ctx, &body).await,
+            Ok(body) => crate::api_sql::handle(ctx, &body, held).await,
             Err(e) => (400, json!({ "error": format!("the body is not JSON: {e}") })),
         };
     }
@@ -357,6 +375,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
         }
     };
     let path = req.path.trim_end_matches('/');
+    let query = if req.only_new { format!("{}&only_new=1", req.query) } else { req.query.clone() };
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     #[cfg(feature = "firewall")]
     if let ["v1", "firewall", rest @ ..] = segs.as_slice() {
@@ -568,7 +587,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                 Err(e) => (500, json!({ "error": e.to_string() })),
             }
         }
-        (method, _) => match ext.and_then(|x| x.handle(ctx, method, path, &req.query, &body)) {
+        (method, _) => match ext.and_then(|x| x.handle(ctx, method, path, &query, &body)) {
             Some(f) => f.await,
             None => (404, json!({ "error": format!("no {method} {path}") })),
         },

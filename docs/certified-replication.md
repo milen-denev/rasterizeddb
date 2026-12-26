@@ -159,13 +159,37 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   itself; MySQL and SQL Server run through pgwire sessions; the native
   protocol's autocommit path wraps one in `BEGIN … COMMIT`
   (`NativeSession::run_alone`).
+- **`DROP TABLE` in a block is in the block's entry.** The node that runs it
+  drops the table after its commit; the entry has the statement in its place
+  among the block's changes, and the other members drop the table there. (It
+  was missing from the entry, in leader mode too, and a later `CREATE TABLE`
+  of the name halted them.) A commit that waits for its verdict while another
+  member's schema change is applied fails at once with 40001: it comes after
+  that change, which needs the block's table locks.
+  After the `DROP`, a statement of the block that needs the table (an index on
+  it, a key naming it, `LIKE`, `TRUNCATE`) is refused with 42P01, and so is, with
+  its own error, the `DROP` of a ledger table that its policy keeps: the other
+  members would halt at either.
 - **Group commit.** The group's loop takes in every queued event before it
   drives the node, so concurrent proposals share one append, fsync and
   round trip. The hard state is rewritten only when the term or the vote
   changes. The commit index is relearned from the leader after a restart.
   An apply adds no sync of its own, because the Raft log is durable.
+- **Databases dropped by the only member** (leader mode too). The log keeps
+  the entries of a database that is dropped, and a restart reads them again.
+  A member that alone holds data notes in `raft/earlier_databases` through
+  which entry a name was a database it dropped, or one before the database of
+  that name it has now, and passes over those. An entry of a database that is
+  not there for another reason halts the member, as before.
 - **First-start rows.** Each node's own catalogues (its roles, its owner
-  rows) are not captured, as under statement replication.
+  rows) are not captured, as under statement replication. A member may
+  therefore hold such a row when another does not. The deletion of an owner's
+  or PUBLIC's row in `__rdb_acl` travels as a statement, not as a row image,
+  and a member that applies one replaces what it has. The insertion of an
+  owner's row, or of a grant to PUBLIC, travels after that same statement: a
+  member may have derived the row, and one of an earlier release halts on a
+  row it has. Such an entry counts as a schema change (it ends the open
+  writers it meets).
 - **Raft fix.** A follower that missed entries while it was down was not
   sent them again until a new entry arrived: a heartbeat's reply moved
   nothing, and `next` stayed past the lost appends. An idle cluster left it
@@ -237,6 +261,92 @@ node that takes writes. `/metrics` reports `rdb_raft_leader`,
 `rdb_raft_leader_id`, `rdb_raft_node_id`, `rdb_raft_witness`,
 `rdb_raft_term`, `rdb_raft_commit_index`, `rdb_raft_applied_index`,
 `rdb_raft_snapshot_index` and `rdb_raft_halted`.
+
+**When a commit fails on its own node** (both modes). What may refuse a
+commit there (strict statement replication, a slot's file on a full disk) is
+asked before the entry is proposed, so a refusal is one on every member. The
+log not taking the outcome of a commit the group has accepted is tried again
+for 30 s: make room on the disk. After that, or when a sync of the log
+fails, the member halts (`57P03`) and another member leads. A restart applies
+the entry from the group's log. The client is told `08007` where the failure
+is found in the commit itself: every member gets the write, so it must not be
+run again. A shard of one member has no other to lead; it needs room and a
+restart.
+
+**Prepared transactions** (both modes). A `COMMIT PREPARED` or `ROLLBACK
+PREPARED` whose transaction may have an entry in the log already (an answer
+that was lost, a restart since the `PREPARE`) first waits until this member
+has applied it. In certified mode it orders an entry of its own for that,
+which changes nothing on any member, so it needs a leader; without one it is
+refused and can be repeated.
+
+## 7d. Comparing the members of a group, and rebuilding one
+
+These apply to both modes (`leader` and `certified`), with every member on
+1.2.10 or later for the rebuilding. Stop the writes to the group first, and
+leave them stopped until the members agree.
+
+**Comparing.** `rdb_raft_applied_index` says how far a member has read the
+log, not that it holds every row. So compare the rows, table by table, on each
+member's own SQL port, in every database and as a superuser:
+
+```
+psql -h MEMBER -d DATABASE -c "COPY (SELECT * FROM orders) TO STDOUT" \
+  | LC_ALL=C sort | sha256sum
+```
+
+One table must give the same sum on every member. Counting its rows is not
+enough: a member can lack an `UPDATE`, or a `DELETE` and an `INSERT`. Where the
+sums differ, keep the sorted output of each member and `diff` the files.
+
+**Which member is right.** Where all but one agree, that one is wrong. Where
+all differ, the files show which rows. Rebuild from the member that is the most
+complete, keep the files, and write what it lacks by hand at the end. A row
+that one member alone has may be one that was deleted: look before you add it.
+
+**Rebuilding, in a group of three.** `G` is the member that is right, `X` the
+one to rebuild, `Y` the third.
+
+1. Stop all three.
+2. Move the data directory of `X` aside; do not delete it yet. Make an empty
+   one in its place, with the old one's `rasterizeddb.conf` if there is one,
+   and any key or certificate file that was kept there.
+3. Start `G` and `X`. Leave `Y` stopped. `G` is elected, because `X` has an
+   empty log, and `X` gets everything from it: the log, or a snapshot of `G`'s
+   data where the log was cut.
+4. Wait until both show the same applied index, and compare them.
+5. If `Y` is right, start it. If it is not, do step 2 for it now, and then start
+   it.
+6. Compare all three. Then let the writes begin. Remove the directories that
+   were moved aside when a backup has been made.
+
+**When the log does not go back to the beginning of the data.** A group that was
+made over servers with data in them, or with a database besides the first one,
+even an empty one, has a log that begins after that. An empty member cannot be
+filled from such a log, and halts. It needs the snapshot,
+which is taken only once the log was cut. Look at `rdb_raft_snapshot_index` of
+`G` before step 1. If it is 0 and the group was made that way, start `G` and `Y`
+with a small `--raft-log-keep` (20, say) and wait until it is above 0 on `G`:
+the log is cut once it holds more than twice that many entries. If it stays 0,
+the log is shorter than that: take 2. Then go on with
+step 1, and take the option out again at the end.
+
+Three things to keep to:
+
+- **Never have two empty members at once.** In a group of three they are a
+  majority, and could elect one another.
+- **Do not empty a member while the others run on.** The leader takes it for
+  up to date until another leader is elected, and it stays empty. A snapshot is
+  also a copy of whichever member leads, so a wrong one that leads makes
+  another wrong one.
+- **Not for a database under a customer-controlled key.** A snapshot does not
+  carry it; that replica is relocated from a backup.
+
+In a group with a witness, start `G` and the witness first, and `X` when `G`
+leads (`rdb_raft_leader 1`): the witness votes and holds no rows. In a larger
+group, give every member `--raft-preferred-leader` with the id of `G` while you
+rebuild, stop all, start `G` and as many of the others as a majority needs, none
+of them empty, and start the empty member when `G` leads.
 
 ## 8. Configuration
 
@@ -324,3 +434,31 @@ Tests:
   directory point those at the follower's same paths.
 - `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
   restart then loads that node's reservation.
+- A schema change of a table while another node writes to that table can
+  lose those rows, or leave the table unreadable, on the node that runs it,
+  or halt that node. Stop the writes to the table first. The same holds for
+  `TRUNCATE`: the nodes can then hold different rows, with no message.
+- Schema changes on two nodes at the same moment can halt one of them, or
+  leave a table, a column or an index on one node only: the same name on
+  both, or two changes of one table. Run migrations on one node, and those
+  of the other application servers after it. (Since 1.2.10, the first view
+  of a database made on two nodes at once no longer halts one, nor the first
+  sequence, function, type, trigger or partitioned table: two of the same
+  kind. One of them can get `40001`.)
+- The internal table that each of those kinds is kept in is made by a
+  statement of its own. If that gets `40001`, because another node made an
+  object of another kind or changed a table at the same moment, or finds no
+  leader, or the node ends inside it, the table can be on that node alone.
+  The next such object made there, the same statement run again too, then
+  halts the others.
+- A schema change inside a `DO` block or a function that runs outside a
+  transaction commits by itself: one that fails, or is cut short by a crash,
+  can stay on that node alone. So can `CREATE UNLOGGED TABLE` and `SELECT
+  ... INTO` a new table: use `CREATE TABLE` and `CREATE TABLE ... AS`. In
+  leader mode too, and there also `CREATE ANALYTICS TABLE`, and `ALTER
+  TABLE` with `PARTITION BY`, `SET TABLESPACE` or `SET ACCESS METHOD`. Run
+  other schema changes as statements of their own.
+- `CREATE ROLE` and `CREATE USER`, `COMMENT ON` and `CREATE POLICY` are not
+  available in a certified group.
+- `setval` and `ALTER SEQUENCE ... RESTART` move the sequence only on the
+  node they are run on. Run them on every node.

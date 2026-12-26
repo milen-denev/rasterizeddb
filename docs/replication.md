@@ -425,9 +425,11 @@ engine stores no per-row commit stamp, so the finest granularity available is
 "when did this node last commit anything to this table". A record older than the
 local write to *every* table it touches is dropped; one that is newer for any of
 them still carries information and applies. Ties are broken by node id so both
-ends of a link reach the same verdict. Schema changes are never dropped this way
-— a `CREATE TABLE` discarded as superseded would leave everything after it with
-nowhere to go.
+ends of a link reach the same verdict. Schema changes on their own are never
+dropped this way — a `CREATE TABLE` discarded as superseded would leave
+everything after it with nowhere to go. A transaction that has row writes beside
+a schema change goes by the tables of its row writes, and is dropped or applied
+whole.
 
 When each table was last written is rebuilt at start from the replication log,
 as far back as the log goes. It used to be kept in memory only, so after a
@@ -728,6 +730,14 @@ and saying why it might drift. Compute the value in the client and send a
 literal.
 
 Values the *engine* generates internally are not affected — see §3.1.
+
+Each peer evaluates a statement by its own release's rules, so where a release
+corrects how a value is read, peers of the older one store the older value.
+1.2.10 reads `'20240131'` written for a `timestamp` column as that day; 1.2.9
+reads it as microseconds after 1970. Bring all peers to one release soon after
+each other, and while they differ write dates as `'2024-01-31'`, which every
+release reads alike. A Raft group ships rows, not statements, and is not
+affected.
 
 ### 9.2 What authentication does not cover
 

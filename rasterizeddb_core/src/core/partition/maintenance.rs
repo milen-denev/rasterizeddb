@@ -237,7 +237,8 @@ const BROKEN_WARNING_EVERY: Duration = Duration::from_secs(600);
 struct Queue {
     units: Vec<Weak<dyn Unit>>,
     boards: Vec<Weak<PinBoard>>,
-    /// Broken tables holding forgetting back (`PartitionedTable::broken_pin`):
+    /// Broken tables holding forgetting back (`PartitionedTable::broken_pin`,
+    /// `database::unopened`):
     /// the name, and a token that lives as long as the table does.
     broken: Vec<(String, Weak<()>)>,
     running: bool,
@@ -338,8 +339,9 @@ impl Scheduler {
         self.start(&mut q);
     }
 
-    /// Registers a broken table that holds forgetting back, to be named in
-    /// the log every [`BROKEN_WARNING_EVERY`] while `token` lives.
+    /// Registers a broken table (or a plain one left unopened) that holds
+    /// forgetting back, to be named in the log every
+    /// [`BROKEN_WARNING_EVERY`] while `token` lives.
     pub(crate) fn register_broken(self: &StdArc<Self>, name: &str, token: Weak<()>) {
         let mut q = self.queue.lock();
         q.broken.retain(|(_, t)| t.strong_count() > 0);
@@ -347,7 +349,8 @@ impl Scheduler {
         self.start(&mut q);
     }
 
-    /// The broken partitioned tables holding the forgotten horizon back now.
+    /// The broken partitioned tables, and the plain ones left unopened,
+    /// holding the forgotten horizon back now.
     pub fn broken_pins(&self) -> Vec<String> {
         let mut q = self.queue.lock();
         q.broken.retain(|(_, t)| t.strong_count() > 0);
@@ -536,7 +539,7 @@ impl Scheduler {
             *last_warned = Some(std::time::Instant::now());
             for name in broken {
                 ::log::warn!(
-                    "partitioned table \"{name}\" cannot be opened, so it holds the database's forgotten \
+                    "table \"{name}\" cannot be opened, so it holds the database's forgotten \
                      horizon where it was refused: the transaction status log grows until it opens or is dropped"
                 );
             }

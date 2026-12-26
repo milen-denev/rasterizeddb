@@ -12,13 +12,13 @@ use crate::core::mvcc::owner::probe::{self, Record, Site};
 use crate::core::mvcc::owner::{LockOwner, OwnerKind};
 use tokio::io::AsyncReadExt;
 
-pub(super) struct Session {
+pub(crate) struct Session {
     pub(super) state: SessionState,
     pub(super) server: tokio::io::DuplexStream,
     pub(super) client: tokio::io::DuplexStream,
 }
 
-pub(super) fn session(db: &Arc<Database>) -> Session {
+pub(crate) fn session(db: &Arc<Database>) -> Session {
     let catalog = DatabaseCatalog::single(db.clone());
     let auth = AuthConfig {
         method: crate::auth::AuthMethod::Trust,
@@ -46,7 +46,7 @@ pub(super) fn session(db: &Arc<Database>) -> Session {
 
 /// Runs one statement and reads its reply up to `CommandComplete` or an
 /// error: `Ok(rows)` or `Err(message)`.
-pub(super) async fn send(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
+pub(crate) async fn send(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
     Box::pin(execute_recorded(
         db,
         &mut s.state,
@@ -73,7 +73,7 @@ pub(super) async fn send(db: &Arc<Database>, s: &mut Session, sql: &str) -> Resu
     }
 }
 
-pub(super) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> usize {
+pub(crate) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> usize {
     send(db, s, sql)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))

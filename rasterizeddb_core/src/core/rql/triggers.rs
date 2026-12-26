@@ -26,7 +26,7 @@ use crate::core::mvcc::TxId;
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
 
-const TRIGGER_TABLE_DDL: &str = "CREATE TABLE __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+const TRIGGER_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
      tbl TEXT NOT NULL, timing TEXT NOT NULL, events TEXT NOT NULL, update_columns TEXT NOT NULL, \
      row_level BOOLEAN NOT NULL, when_condition TEXT NOT NULL, function TEXT NOT NULL, args TEXT NOT NULL)";
 
@@ -158,6 +158,11 @@ fn words(sql: &str) -> Vec<String> {
 /// `None` for any other statement.
 pub fn parse_trigger_statement(sql: &str) -> Option<Result<TriggerStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") && !crate::core::sql_scan::starts_with_keyword(text, "DROP") {
+        return None;
+    }
     let w = words(text);
     let is = |i: usize, kw: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(kw));
     if is(0, "DROP") && is(1, "TRIGGER") {
@@ -305,7 +310,7 @@ fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
                 .await
                 .map_err(|e| format!("the trigger catalogue statement did not finish: {e}"))?,
@@ -428,16 +433,20 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
         || now.saturating_sub(loaded_at) >= 2_000
             && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        if let Ok(all) = load(database, None, None).await {
-            for trigger in all {
-                registry.tables.insert(trigger.table, ());
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            registry.loaded_at.store(now, Ordering::Release);
         }
     }
     registry.tables.contains_key(table)
+}
+
+/// Adds the tables with triggers `tx` sees to those writes are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for trigger in load(database, None, tx).await? {
+        database.triggers.tables.insert(trigger.table, ());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -550,7 +559,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     let mut flat: Vec<String> = statements(&text).into_iter().map(|s| s.trim().to_string()).collect();
     flat.retain(|s| !s.is_empty());
     let mut at = 1;
-    let PlStmt::Block { body, handlers } = nested_block(flat[0].clone(), &flat, &mut at)? else {
+    let PlStmt::Block { body, handlers } = nested_block(&flat[0], &flat, &mut at)? else {
         return Err(("42601", "a PL/pgSQL body is BEGIN … END".to_string()));
     };
     if at < flat.len() {
@@ -585,19 +594,50 @@ fn without_comments(text: &str) -> String {
     out
 }
 
+/// The deepest one PL/pgSQL statement may stand inside others. A program
+/// has a handful; without a bound a body of `BEGIN BEGIN …` took the memory
+/// and the stack of the server.
+const MAX_NESTING: u32 = 256;
+
+thread_local! {
+    /// How many statements the one being parsed on this thread is inside.
+    static NESTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`NESTING`], left when dropped.
+struct Nested;
+
+impl Nested {
+    fn enter() -> Result<Nested, Refusal> {
+        use crate::core::stack_limit;
+        if NESTING.get() >= MAX_NESTING || stack_limit::low() {
+            return Err((stack_limit::SQLSTATE, stack_limit::MESSAGE.to_string()));
+        }
+        NESTING.set(NESTING.get() + 1);
+        Ok(Nested)
+    }
+}
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        NESTING.set(NESTING.get() - 1);
+    }
+}
+
 /// The statement that opens with `item`, which holds its header and, after
 /// a `THEN`, `LOOP` or `BEGIN`, the first statement inside it (the split at
 /// `;` keeps them together); the rest of it is read from `items[*at..]`.
-fn statement(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let _level = Nested::enter()?;
     let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
-    match head(&item).as_str() {
+    match head(item).as_str() {
         "IF" => if_statement(item, items, at),
         "CASE" => case_statement(item, items, at),
         "BEGIN" => nested_block(item, items, at),
         "FOR" => for_loop(item, items, at),
         "FOREACH" => foreach_loop(item, items, at),
         "WHILE" => {
-            let do_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("WHILE without LOOP: {item}")))?;
+            let do_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("WHILE without LOOP: {item}")))?;
             let cond = item[5..do_at].trim().to_string();
             let body = loop_body(item[do_at + 4..].trim(), items, at)?;
             Ok(PlStmt::While { cond: Some(cond), body })
@@ -605,48 +645,48 @@ fn statement(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, R
         "LOOP" => Ok(PlStmt::While { cond: None, body: loop_body(item[4..].trim(), items, at)? }),
         "DECLARE" => Err(unsupported("a nested DECLARE")),
         _ if item.starts_with("<<") => Err(unsupported("a block or loop label")),
-        _ => simple(&item),
+        _ => simple(item),
     }
 }
 
 /// `BEGIN … [EXCEPTION WHEN … THEN …] END`, from the item that opens it.
-fn nested_block(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut body = Vec::new();
     let tail = item[5..].trim();
     if !tail.is_empty() {
-        body.push(statement(tail.to_string(), items, at)?);
+        body.push(statement(tail, items, at)?);
     }
     body.extend(block(items, at, &["EXCEPTION", "END"])?);
     let mut handlers: Vec<(Vec<String>, Vec<PlStmt>)> = Vec::new();
     let unclosed = || ("42601", "BEGIN without END".to_string());
-    let mut next = items.get(*at).cloned().ok_or_else(unclosed)?;
+    let mut next = items.get(*at).ok_or_else(unclosed)?.as_str();
     *at += 1;
-    if head(&next) == "EXCEPTION" {
+    if head(next) == "EXCEPTION" {
         // `EXCEPTION WHEN a OR b THEN stmt`, then `WHEN c THEN stmt` for
         // each further handler.
-        let mut piece = next["EXCEPTION".len()..].trim().to_string();
+        let mut piece = next["EXCEPTION".len()..].trim();
         loop {
-            if head(&piece) != "WHEN" {
+            if head(piece) != "WHEN" {
                 return Err(("42601", format!("EXCEPTION needs WHEN: {piece}")));
             }
-            let then = keyword_at(&piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
+            let then = keyword_at(piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
             let conditions = exception_conditions(&piece[4..then])?;
             let mut stmts = Vec::new();
             let tail = piece[then + 4..].trim();
             if !tail.is_empty() {
-                stmts.push(statement(tail.to_string(), items, at)?);
+                stmts.push(statement(tail, items, at)?);
             }
             stmts.extend(block(items, at, &["WHEN", "END"])?);
             handlers.push((conditions, stmts));
-            next = items.get(*at).cloned().ok_or_else(unclosed)?;
+            next = items.get(*at).ok_or_else(unclosed)?.as_str();
             *at += 1;
-            if head(&next) != "WHEN" {
+            if head(next) != "WHEN" {
                 break;
             }
             piece = next;
         }
     }
-    if head(&next) != "END" || ["END IF", "END LOOP", "END CASE"].iter().any(|e| next.to_ascii_uppercase().starts_with(e)) {
+    if head(next) != "END" || ["END IF", "END LOOP", "END CASE"].iter().any(|e| next.to_ascii_uppercase().starts_with(e)) {
         return Err(("42601", format!("BEGIN without END: found {next}")));
     }
     Ok(PlStmt::Block { body, handlers })
@@ -682,7 +722,7 @@ fn exception_conditions(text: &str) -> Result<Vec<String>, Refusal> {
 fn loop_body(tail: &str, items: &[String], at: &mut usize) -> Result<Vec<PlStmt>, Refusal> {
     let mut body = Vec::new();
     if !tail.is_empty() {
-        body.push(statement(tail.to_string(), items, at)?);
+        body.push(statement(tail, items, at)?);
     }
     body.extend(block(items, at, &["END LOOP"])?);
     match items.get(*at) {
@@ -695,8 +735,8 @@ fn loop_body(tail: &str, items: &[String], at: &mut usize) -> Result<Vec<PlStmt>
 }
 
 /// `FOR target IN … LOOP`: over a query's rows, or over an integer range.
-fn for_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
-    let loop_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("FOR without LOOP: {item}")))?;
+fn for_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOR without LOOP: {item}")))?;
     let header = &item[3..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOR without IN: {item}")))?;
     let targets: Vec<String> =
@@ -735,8 +775,8 @@ fn for_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Re
 /// of the array in storage order, as the query loop over `unnest(expr)`
 /// gives them (one target; several for a composite element are not taken).
 /// A slice of a multidimensional array is not supported yet.
-fn foreach_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
-    let loop_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
+fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
     let header = &item["FOREACH".len()..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
     let mut target = header[..in_at].trim();
@@ -791,8 +831,8 @@ fn range_dots(text: &str) -> Option<usize> {
 fn block(items: &[String], at: &mut usize, stops: &[&str]) -> Result<Vec<PlStmt>, Refusal> {
     let mut out = Vec::new();
     while *at < items.len() {
-        let item = items[*at].clone();
-        let first = head(&item);
+        let item = items[*at].as_str();
+        let first = head(item);
         if stops.iter().any(|s| first == *s || (first == "END" && item.to_ascii_uppercase().starts_with(s))) {
             return Ok(out);
         }
@@ -805,7 +845,7 @@ fn block(items: &[String], at: &mut usize, stops: &[&str]) -> Result<Vec<PlStmt>
     Ok(out)
 }
 
-fn if_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn if_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut branches: Vec<(String, Vec<PlStmt>)> = Vec::new();
     let mut otherwise: Vec<PlStmt> = Vec::new();
     // The current piece: `IF cond THEN stmt`, `ELSIF cond THEN stmt`, `ELSE
@@ -813,21 +853,21 @@ fn if_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStm
     let mut piece = first;
     let mut in_else = false;
     loop {
-        let upper_head = head(&piece);
-        let mut rest: Option<String> = None;
+        let upper_head = head(piece);
+        let mut rest: Option<&str> = None;
         if upper_head == "IF" || upper_head == "ELSIF" || upper_head == "ELSEIF" {
-            let then = keyword_at(&piece, "THEN").ok_or_else(|| ("42601", format!("IF without THEN: {piece}")))?;
+            let then = keyword_at(piece, "THEN").ok_or_else(|| ("42601", format!("IF without THEN: {piece}")))?;
             let cond = piece[upper_head.len()..then].trim().to_string();
             branches.push((cond, Vec::new()));
             let tail = piece[then + 4..].trim();
             if !tail.is_empty() {
-                rest = Some(tail.to_string());
+                rest = Some(tail);
             }
         } else if upper_head == "ELSE" {
             in_else = true;
             let tail = piece[4..].trim();
             if !tail.is_empty() {
-                rest = Some(tail.to_string());
+                rest = Some(tail);
             }
         } else {
             return Err(("42601", format!("unexpected {piece} in IF")));
@@ -846,7 +886,7 @@ fn if_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStm
         } else if let Some(last) = branches.last_mut() {
             last.1 = stmts;
         }
-        let Some(next) = items.get(*at).cloned() else {
+        let Some(next) = items.get(*at).map(String::as_str) else {
             return Err(("42601", "IF without END IF".to_string()));
         };
         *at += 1;
@@ -861,23 +901,23 @@ fn if_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStm
 /// the `IF` it is. `CASE x WHEN a, b THEN` tests `x IN (a, b)`; with no
 /// `ELSE`, a value no branch takes raises `case_not_found` (20000), as
 /// PostgreSQL does.
-fn case_statement(first: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let mut branches: Vec<(String, Vec<PlStmt>)> = Vec::new();
     let mut otherwise: Option<Vec<PlStmt>> = None;
     // `CASE operand WHEN …` or `CASE WHEN …`: the operand, if any.
-    let when = keyword_at(&first, "WHEN").ok_or_else(|| ("42601", format!("CASE without WHEN: {first}")))?;
+    let when = keyword_at(first, "WHEN").ok_or_else(|| ("42601", format!("CASE without WHEN: {first}")))?;
     let operand = first[4..when].trim().to_string();
-    let mut piece = first[when..].to_string();
+    let mut piece = &first[when..];
     loop {
         let mut stmts = Vec::new();
-        match head(&piece).as_str() {
+        match head(piece).as_str() {
             "WHEN" => {
-                let then = keyword_at(&piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
+                let then = keyword_at(piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
                 let tested = piece[4..then].trim();
                 let cond = if operand.is_empty() { tested.to_string() } else { format!("({operand}) IN ({tested})") };
                 let tail = piece[then + 4..].trim();
                 if !tail.is_empty() {
-                    stmts.push(statement(tail.to_string(), items, at)?);
+                    stmts.push(statement(tail, items, at)?);
                 }
                 stmts.extend(block(items, at, &["WHEN", "ELSE", "END CASE"])?);
                 branches.push((cond, stmts));
@@ -885,14 +925,14 @@ fn case_statement(first: String, items: &[String], at: &mut usize) -> Result<PlS
             "ELSE" => {
                 let tail = piece[4..].trim();
                 if !tail.is_empty() {
-                    stmts.push(statement(tail.to_string(), items, at)?);
+                    stmts.push(statement(tail, items, at)?);
                 }
                 stmts.extend(block(items, at, &["END CASE"])?);
                 otherwise = Some(stmts);
             }
             _ => return Err(("42601", format!("unexpected {piece} in CASE"))),
         }
-        let Some(next) = items.get(*at).cloned() else {
+        let Some(next) = items.get(*at).map(String::as_str) else {
             return Err(("42601", "CASE without END CASE".to_string()));
         };
         *at += 1;
@@ -1057,6 +1097,19 @@ pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_nested_past_reading_is_refused() {
+        let nested = |n: usize, open: &str, close: &str| {
+            parse_plpgsql(&format!("BEGIN {}NULL; {}END", open.repeat(n), close.repeat(n))).map(|_| ())
+        };
+        for (open, close) in [("BEGIN ", "END; "), ("IF true THEN ", "END IF; "), ("LOOP ", "END LOOP; ")] {
+            assert!(nested(100, open, close).is_ok(), "{open}");
+            assert_eq!(nested(20_000, open, close).unwrap_err().0, "54001", "{open}");
+            // The refused one left nothing behind.
+            assert!(nested(100, open, close).is_ok(), "{open}");
+        }
+    }
 
     #[test]
     fn trigger_statements_are_read() {

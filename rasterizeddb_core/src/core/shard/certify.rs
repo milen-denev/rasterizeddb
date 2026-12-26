@@ -313,7 +313,7 @@ fn table_key(kind: Kind, database: &str, table: &str) -> Key {
     Key { kind, hash: hash(&[database.as_bytes(), table.as_bytes(), b"#rows-gone"]) }
 }
 
-fn database_key(kind: Kind, database: &str) -> Key {
+pub(super) fn database_key(kind: Kind, database: &str) -> Key {
     Key { kind, hash: hash(&[database.as_bytes(), b"#schema"]) }
 }
 

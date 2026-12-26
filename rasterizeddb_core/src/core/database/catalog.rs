@@ -38,6 +38,8 @@
 //! database and not in another. A database therefore has to be resolved
 //! *before* its connection can be authenticated, which is why a name that does
 //! not exist is reported as such to a client that has not authenticated yet.
+//! Under a tenancy policy it is answered as a wrong password instead
+//! ([`DatabaseCatalog::stand_in_verifier`]).
 //! Database names are not secret; the alternative is refusing a typo with
 //! "password authentication failed".
 
@@ -182,6 +184,9 @@ pub struct DatabaseCatalog {
     /// Each branch's merge base, once opened: `(generation, database)`.
     #[cfg(feature = "db_branching")]
     bases: DashMap<String, (u64, Arc<Database>), ahash::RandomState>,
+    /// What the salts of roles that do not exist are made with
+    /// ([`DatabaseCatalog::stand_in_verifier`]), once one was asked for.
+    salt_secret: std::sync::OnceLock<[u8; 32]>,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
@@ -273,6 +278,21 @@ impl DatabaseCatalog {
             }
         }
 
+        // Databases from before identities get theirs, for the backups made
+        // from here on. One that cannot be written is said and the server
+        // starts: a restore that needs it is refused.
+        if let Some(root) = root
+            && crate::core::policy_hooks::installed()
+        {
+            let root = std::path::Path::new(root);
+            for name in databases.iter().map(|e| e.key().clone()).collect::<Vec<String>>() {
+                let dir = if name == default_name { root.to_path_buf() } else { root.join(&name) };
+                if let Err(e) = super::identity::ensure(&dir) {
+                    warn!("database \"{name}\" has no identity, so nothing can be restored for it: {e}");
+                }
+            }
+        }
+
         let databases = StdArc::new(databases);
         crate::core::auto_compact::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
@@ -293,6 +313,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            salt_secret: Default::default(),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -346,6 +367,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            salt_secret: Default::default(),
             _lock: None,
         })
     }
@@ -367,6 +389,7 @@ impl DatabaseCatalog {
             fixed: true,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            salt_secret: Default::default(),
             _lock: None,
         })
     }
@@ -575,6 +598,11 @@ impl DatabaseCatalog {
         if !staged.join(DATABASE_MARKER_FILE).is_file() {
             return Err(format!("{} does not hold a database", staged.display()));
         }
+        #[cfg(feature = "sharding_raft")]
+        if let Some(root) = &self.root {
+            crate::core::shard::raft_apply::note_made(std::path::Path::new(root), name)
+                .map_err(|e| format!("could not create database \"{name}\": {e}"))?;
+        }
         // No record of this name's log wrote these files: its open starts a
         // `Replaced` generation, so no replay of the name's earlier log is
         // ever taken for theirs.
@@ -606,6 +634,8 @@ impl DatabaseCatalog {
         match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
             Ok(database) => {
                 let database = Arc::new(database);
+                // What an earlier database of the name ran is not this one's.
+                forget_statements(name);
                 self.databases.insert(name.to_string(), Entry::new(database.clone()));
                 Ok(database)
             }
@@ -631,6 +661,59 @@ impl DatabaseCatalog {
                 Err(e)
             }
         }
+    }
+
+    /// What a login as `user` to `name` is checked against when there is no
+    /// such database, no such role in it, or none that may log in: a SCRAM
+    /// verifier no password matches, whose salt says nothing about which it
+    /// was.
+    ///
+    /// A role of the default database shows the salt it has there. CREATE
+    /// DATABASE copies the operator's role as it is stored, so that one salt
+    /// told an existing database from a missing one, where the copy cannot be
+    /// given another without the password. Any other name has a salt of its
+    /// own in each database, the same at every attempt and after a restart,
+    /// as a real one is.
+    pub(crate) async fn stand_in_verifier(&self, name: &str, user: &str) -> crate::auth::Verifier {
+        use crate::auth::Verifier;
+        let known = match self.get(&self.default_name) {
+            Some(default) => crate::auth::lookup_role(&default, user).await.and_then(|r| r.verifier),
+            None => None,
+        };
+        let (iterations, salt) = match known {
+            Some(Verifier::Scram { iterations, salt, .. }) => (iterations, salt),
+            _ => {
+                let secret = self.salt_secret.get_or_init(|| self.new_salt_secret());
+                // A NUL cannot be in either name, so no two pairs read the same.
+                let salt = crate::core::fips::hmac_sha256(secret, format!("{name}\0{user}").as_bytes());
+                (crate::auth::SCRAM_DEFAULT_ITERATIONS, salt[..crate::auth::SCRAM_SALT_LEN].to_vec())
+            }
+        };
+        Verifier::Scram { iterations, salt, stored_key: vec![0; 32], server_key: vec![0; 32] }
+    }
+
+    /// The secret of the stand-in salts: from the default database's
+    /// identity, which is random and stays. A salt that changed with a
+    /// restart would mark the roles that are not there. Not from a stored
+    /// password, which a salt made of it would let anyone guess at.
+    fn new_salt_secret(&self) -> [u8; 32] {
+        let mut seed = [0u8; 16];
+        match self.root.as_deref().map(|root| super::identity::ensure(std::path::Path::new(root))) {
+            Some(Ok(identity)) => seed = identity,
+            made => {
+                if let Some(Err(e)) = made {
+                    warn!("the salts shown for roles that do not exist change with a restart: {e}");
+                }
+                crate::auth::fill_random(&mut seed);
+            }
+        }
+        crate::core::fips::hmac_sha256(&seed, b"rasterizeddb stand-in salt")
+    }
+
+    /// How many sessions are attached to the database `name`.
+    #[cfg(test)]
+    pub(crate) fn sessions_of(&self, name: &str) -> usize {
+        self.databases.get(name).map_or(0, |e| e.sessions.load(Ordering::Acquire))
     }
 
     /// Whether catalogue changes replicate: the default database replicates,
@@ -777,6 +860,12 @@ impl DatabaseCatalog {
                          and a database is never made over one here"
                     ));
                 }
+                // (Not of one adopted: the entries so far may be its own.)
+                #[cfg(feature = "sharding_raft")]
+                if !path.join(DATABASE_MARKER_FILE).is_file() {
+                    crate::core::shard::raft_apply::note_made(std::path::Path::new(root), name)
+                        .map_err(|e| format!("could not create database \"{name}\": {e}"))?;
+                }
                 tokio::fs::create_dir_all(&path)
                     .await
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
@@ -784,9 +873,24 @@ impl DatabaseCatalog {
                 // this one's log goes on past them (see `keep_stream_marks`).
                 resume_stream_marks(std::path::Path::new(root), name, &path)
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
+                // Which database this is, whatever its name: a backup of an
+                // earlier one of the name is told from its own by it.
+                // One made here goes again when the create fails: left, it
+                // would make the directory look like one that holds data.
+                let kept = path.join(super::identity::IDENTITY_FILE).exists();
+                let forget = || {
+                    if !kept {
+                        let _ = std::fs::remove_file(path.join(super::identity::IDENTITY_FILE));
+                        let _ = std::fs::remove_file(path.join(format!("{}.partial", super::identity::IDENTITY_FILE)));
+                    }
+                };
+                super::identity::ensure(&path).map_err(|e| {
+                    forget();
+                    format!("could not create database \"{}\": {}", name, e)
+                })?;
                 // Refused as an error, not a panic: a panic here ends the
                 // client's session where it should answer the statement.
-                Database::try_new_named(&path.to_string_lossy(), false, name).await?
+                Database::try_new_named(&path.to_string_lossy(), false, name).await.inspect_err(|_| forget())?
             }
             None => Database::try_new_named("", true, name).await?,
         };
@@ -859,6 +963,8 @@ impl DatabaseCatalog {
             );
         }
 
+        // What an earlier database of the name ran is not this one's.
+        forget_statements(name);
         self.databases
             .insert(name.to_string(), Entry::new(database.clone()));
 
@@ -907,6 +1013,32 @@ impl DatabaseCatalog {
         Ok(())
     }
 
+    /// Before `what` makes database `name` here: `Err` in a Raft group whose
+    /// other members would not have it. A name that is taken, or is none, is
+    /// told as ever.
+    pub(crate) fn admits_new(&self, name: &str, what: &str) -> Result<(), String> {
+        #[cfg(feature = "sharding_raft")]
+        if validate_name(name).is_ok() && self.get(name).is_none() {
+            crate::core::shard::raft_apply::admits_database_change(what)?;
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = (name, what);
+        Ok(())
+    }
+
+    /// Before database `name` is dropped by a session of `current`: `Err`
+    /// where a Raft group's log still has entries of it. One that cannot be
+    /// dropped at all is told as ever.
+    pub(crate) fn admits_drop(&self, name: &str, current: &str) -> Result<(), String> {
+        #[cfg(feature = "sharding_raft")]
+        if name != self.default_name && name != current && self.get(name).is_some() {
+            crate::core::shard::raft_apply::admits_drop(name)?;
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = (name, current);
+        Ok(())
+    }
+
     /// [`DatabaseCatalog::drop_database`] without recording it for the
     /// peers: what applying a peer's `DROP DATABASE` record does.
     pub(crate) async fn drop_unrecorded(&self, name: &str, current: &str) -> Result<(), String> {
@@ -949,6 +1081,12 @@ impl DatabaseCatalog {
                 name, attached
             ));
         }
+        // What the log of its Raft group has of it is passed over from here.
+        #[cfg(feature = "sharding_raft")]
+        if let Some(root) = &self.root {
+            crate::core::shard::raft_apply::note_dropped(std::path::Path::new(root), name)
+                .map_err(|e| format!("could not drop database \"{name}\": {e}"))?;
+        }
         // Its replication slots go with it: one left behind would keep
         // the change stream on for a database that is gone. Only once the
         // DROP is going ahead: a refused one leaves them.
@@ -965,6 +1103,9 @@ impl DatabaseCatalog {
         // Out of the map first: a session that resolves the name after this
         // point must not be handed files that are about to be unlinked.
         self.databases.remove(name);
+        // What it ran is kept by its name, which another customer may be
+        // given next. No session of it is left to add to that.
+        forget_statements(name);
         // Its sequences' counters. A recreated database has a new id and would
         // never read them, so this only releases them.
         crate::core::rql::sequence::forget_database(database_id);
@@ -1119,6 +1260,15 @@ const PENDING_CREATE: &str = "db_replication.pending_create";
 /// recorded for the peers. See [`DatabaseCatalog::drop_database`].
 const PENDING_DROP: &str = "db_replication.pending_drop.";
 
+/// Lets go of the recent statements and figures kept under a database's name
+/// (`SHOW QUERIES`, `SHOW QUERY STATS`).
+fn forget_statements(name: &str) {
+    #[cfg(feature = "query_stats")]
+    crate::core::query_stats::forget_database(name);
+    #[cfg(not(feature = "query_stats"))]
+    let _ = name;
+}
+
 /// Where a dropped database's log counters wait for a database created again
 /// under its name. A leading dot: never a database.
 const STREAM_MARKS_DIR: &str = ".rdb_stream_marks";
@@ -1154,6 +1304,19 @@ fn keep_stream_marks(
     }
     std::fs::rename(&temp, &at)?;
     crate::core::wal::sync_parent_dir(&at)
+}
+
+/// Whether the last database `name` under `root` was dropped here, and none was
+/// created since ([`keep_stream_marks`]).
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn was_dropped(root: &std::path::Path, name: &str) -> bool {
+    root.join(STREAM_MARKS_DIR).join(name).is_file()
+}
+
+/// Whether the files of a database `name` are under `root`, open or not.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn has_files(root: &std::path::Path, name: &str) -> bool {
+    root.join(name).join(DATABASE_MARKER_FILE).is_file()
 }
 
 /// Seeds the log marks of a database being created as `name` in `dir` from
@@ -2186,6 +2349,67 @@ mod role_seeding_tests {
             .await
             .expect("in-memory catalogue");
         assert!(catalog.create("no_roles_here").await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use super::*;
+    use crate::auth::{AuthMethod, Verifier};
+
+    fn salt(v: &Verifier) -> Vec<u8> {
+        match v {
+            Verifier::Scram { salt, .. } => salt.clone(),
+            other => panic!("no SCRAM verifier: {other:?}"),
+        }
+    }
+
+    /// The operator's role shows one salt whatever database is named, there
+    /// or not; any other role that is missing one of its own per database.
+    #[tokio::test]
+    async fn a_salt_does_not_say_which_databases_there_are() {
+        let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
+        let default = catalog.get("postgres").expect("the default database");
+        crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.expect("roles");
+        let created = catalog.create("salt_tenant").await.expect("create");
+        let real = crate::auth::lookup_role(&created, "root").await.expect("copied").verifier.expect("a password");
+        let stand_in = catalog.stand_in_verifier("salt_missing", "root").await;
+        assert_eq!(salt(&stand_in), salt(&real));
+        assert_eq!(salt(&catalog.stand_in_verifier("salt_tenant", "root").await), salt(&real));
+        assert!(!crate::auth::verify_password(&stand_in, "root", "rootpw"), "it lets nobody in");
+
+        let one = salt(&catalog.stand_in_verifier("salt_missing", "ana").await);
+        assert_eq!(one.len(), salt(&real).len());
+        assert_eq!(one, salt(&catalog.stand_in_verifier("salt_missing", "ana").await), "the same at every attempt");
+        assert_ne!(one, salt(&catalog.stand_in_verifier("salt_tenant", "ana").await));
+        assert_ne!(one, salt(&catalog.stand_in_verifier("salt_missing", "bob").await));
+    }
+
+    /// A database has an identity from its CREATE, and one made again under
+    /// its name another: a restore tells the two apart by it.
+    #[tokio::test]
+    async fn a_name_made_again_has_another_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(root.path().to_str(), "postgres").await.expect("catalogue");
+        let dir = root.path().join("again");
+        let of = || super::super::identity::read(&dir).expect("readable");
+        catalog.create("again").await.expect("create");
+        let first = of().expect("made with the database");
+        catalog.drop_database("again", "postgres").await.expect("drop");
+        catalog.create("again").await.expect("create again");
+        assert_ne!(of().expect("made with the database"), first);
+    }
+
+    #[tokio::test]
+    async fn an_attached_session_is_counted_until_it_ends() {
+        let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
+        catalog.create("counted").await.expect("create");
+        assert_eq!(catalog.sessions_of("counted"), 0);
+        let guard = catalog.connect("counted").expect("connect");
+        assert_eq!(catalog.sessions_of("counted"), 1);
+        drop(guard);
+        assert_eq!(catalog.sessions_of("counted"), 0);
+        assert_eq!(catalog.sessions_of("no_such_database"), 0);
     }
 }
 

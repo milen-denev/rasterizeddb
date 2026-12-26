@@ -421,6 +421,18 @@ pub fn is_catalog_view(name: &str) -> bool {
         .any(|v| v.eq_ignore_ascii_case(bare) && (qualified || !needs_qualifier(v)))
 }
 
+/// Whether a relation written so in a statement is the catalogue's, whatever
+/// view or sequence a database keeps by its last name: `pg_tables`,
+/// `information_schema.tables`. PostgreSQL finds `pg_catalog` first; the one
+/// in `public` is `public.pg_tables`.
+pub(crate) fn is_the_catalogues(written: &str) -> bool {
+    let plain: String = written.chars().filter(|c| *c != '"' && !c.is_whitespace()).collect();
+    match plain.rsplit_once('.') {
+        Some((schema, _)) if !["information_schema", "pg_catalog"].iter().any(|s| s.eq_ignore_ascii_case(schema)) => false,
+        _ => is_catalog_view(&plain),
+    }
+}
+
 /// Builds every catalogue relation the statement names and points it at them.
 ///
 /// Returns `None` when the statement names none, which is the ordinary case and
@@ -1834,10 +1846,11 @@ async fn build(
                     ));
                 }
             }
-            // A view's columns and their types, as its query describes them.
+            // A view's columns and their types, as its query describes them,
+            // with none of its subqueries run: a type is no answer about rows.
             for view in view_defs.iter().filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized) {
                 let select = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&view.name));
-                let Ok(Some((fields, true))) = Box::pin(crate::pgwire::describe_query(database, &select)).await else {
+                let Some(fields) = Box::pin(crate::pgwire::describe_by_text(database, &select)).await else {
                     continue;
                 };
                 for (position, (column, db_type)) in fields.iter().enumerate() {
@@ -1897,7 +1910,20 @@ async fn build(
         }
         "sequences" | "pg_sequences" => {
             let mut rows = Vec::new();
+            // The value a sequence is at is NULL to who may not read it, as in
+            // PostgreSQL.
+            let asked = match crate::core::cancel::viewer().filter(|who| view == "pg_sequences" && !who.superuser) {
+                Some(who) => Some((
+                    who.user,
+                    crate::core::rql::privileges::load_shared(database, view_tx).await?,
+                    crate::core::rql::sequence_catalog::implicit_sequences(database),
+                )),
+                None => None,
+            };
             for seq in &sequences {
+                let last = seq.last.filter(|_| {
+                    asked.as_ref().is_none_or(|(role, acl, columns)| crate::core::rql::sequence_rights::told(acl, role, &seq.name, columns))
+                });
                 rows.push(match view {
                     "sequences" => format!(
                         "INSERT INTO {} (sequence_catalog, sequence_schema, sequence_name, data_type, start_value, \
@@ -1928,7 +1954,7 @@ async fn build(
                         seq.increment,
                         if seq.cycle { "TRUE" } else { "FALSE" },
                         seq.cache,
-                        seq.last.map_or("NULL".to_string(), |v| v.to_string())
+                        last.map_or("NULL".to_string(), |v| v.to_string())
                     ),
                 });
             }
@@ -2449,6 +2475,7 @@ async fn build(
         other => return Err(format!("'{}' is not a catalogue relation", other)),
     };
 
+    crate::core::cancel::note_temporary(database, &temp);
     crate::core::rql::executor::run_statement(&create, database, tx)
         .await
         .map_err(|e| format!("could not build {}: {}", view, e))?;
@@ -2479,14 +2506,16 @@ async fn build(
 /// reporting itself empty.
 /// Measures the databases `pg_database_size` may be asked about: every one
 /// the catalogue holds for a superuser, the current one for anyone else
-/// (`catalog_model::database_bytes` refuses the others to them). A
+/// (`catalog_model::database_bytes` refuses the others to them), nor to a
+/// superuser a tenancy policy holds to its own. A
 /// database's size is every file of every relation it has, its internal
 /// catalogue tables too: what it holds on disk.
 async fn measure_databases(
     database: &Arc<Database>,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<(), String> {
-    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser);
+    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+        && crate::core::policy_hooks::session_is_process_admin(&database.name);
     let mut databases = vec![database.clone()];
     if everyone && let Some(catalog) = catalog {
         for name in catalog.names() {
@@ -2812,7 +2841,7 @@ pub(crate) async fn sequence_rows(
 /// ones, JSON shadow tables, and the role table every database holds (a
 /// client listing a new database's tables found `rdb_roles`, a table it never
 /// made; xorm, Doctrine and Liquibase diff against that list).
-fn is_internal(name: &str) -> bool {
+pub(crate) fn is_internal(name: &str) -> bool {
     name.starts_with("__")
         || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
         || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)

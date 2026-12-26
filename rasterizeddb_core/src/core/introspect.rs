@@ -264,6 +264,19 @@ pub fn is_introspect_statement(sql: &str) -> bool {
 /// unusable instead of a bare "unsupported query".
 pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = trimmed.split_whitespace().next()?;
+    if !["DESCRIBE", "DESC", "RESET", "SET", "SHARD", "SHOW"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    // A setting's value may be long too.
+    if first.eq_ignore_ascii_case("RESET") || first.eq_ignore_ascii_case("SET") {
+        let second = trimmed.split_whitespace().nth(1)?;
+        if !second.eq_ignore_ascii_case("QUERY") && !second.eq_ignore_ascii_case("CONFIG") {
+            return None;
+        }
+    }
     let upper = trimmed.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     let original: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1082,6 +1095,40 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 /// included. That is what the disk actually holds, and a size that left them
 /// out would be wrong in the direction that matters.
 async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
+    database_stats_for(database, sees_the_server(database)).await
+}
+
+/// Whether the session may be told the server's paths and process-wide
+/// counters: anyone without a tenancy policy, and with one its operator.
+fn sees_the_server(database: &Database) -> bool {
+    crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    )
+}
+
+/// The statistics that say where the server keeps its files, or count what
+/// every database of the process does: one customer's activity to another.
+/// The texts among them name files by path.
+fn of_the_server(metric: &str) -> bool {
+    matches!(
+        metric,
+        "location"
+            | "storage_location"
+            | "kv_store"
+            | "wal_poison_reason"
+            | "wal_last_checkpoint_error"
+            | "data_flush_failure"
+            | "statements_recorded"
+            | "query_cache_hits"
+            | "query_cache_misses"
+            | "query_cache_entries"
+            | "auto_compactions"
+            | "auto_compactions_skipped_busy"
+    ) || metric.starts_with("wal_location:")
+}
+
+async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<Vec<Row>, String> {
     let mut names: Vec<String> = table_names(database);
     names.sort();
 
@@ -1146,6 +1193,9 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 
     let mut out = Vec::new();
     let mut push = |metric: &str, value: String, detail: &str| {
+        if !operator && of_the_server(metric) {
+            return;
+        }
         out.push(row(&[
             Cell::Text(metric.to_string()),
             Cell::Text(value),
@@ -1287,7 +1337,7 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
     push(
         "forgetting_held_by",
         database.partition_maintenance().broken_pins().join(", "),
-        "partitioned tables that cannot open and hold the forgotten horizon where they were refused",
+        "tables that are not open and hold the forgotten horizon where they were left",
     );
     push(
         "partition_compaction_held_by",
@@ -1340,7 +1390,10 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 
     #[cfg(feature = "query_stats")]
     {
-        let (recorded, shapes) = crate::core::query_stats::counts();
+        let (recorded, mut shapes) = crate::core::query_stats::counts();
+        if !operator {
+            shapes = crate::core::query_stats::aggregated_in(&database.name).len();
+        }
         push(
             "statements_recorded",
             recorded.to_string(),
@@ -1531,6 +1584,10 @@ fn durability_metrics(locations: &[String]) -> Vec<(String, String, String)> {
 }
 
 async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+    table_stats_for(database, name, sees_the_server(database)).await
+}
+
+async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -> Result<Vec<Row>, String> {
     let relation = database
         .relation(name)
         .ok_or_else(|| format!("relation `{}` does not exist", name))?;
@@ -1547,6 +1604,9 @@ async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, S
 
     let mut out = Vec::new();
     let mut push = |metric: &str, value: String, detail: &str| {
+        if !operator && of_the_server(metric) {
+            return;
+        }
         out.push(row(&[
             Cell::Text(metric.to_string()),
             Cell::Text(value),
@@ -2235,6 +2295,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
         Some(Relation::Partitioned(table)) => table,
     };
     let infos = table.partitions().await.map_err(|e| e.to_string())?;
+    let paths = sees_the_server(database);
     Ok(infos
         .into_iter()
         .map(|p| {
@@ -2242,7 +2303,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
                 Cell::Number(p.pid as u64),
                 Cell::Text(format!("{:#018x}", p.lo)),
                 Cell::Text(format!("{:#018x}", p.hi)),
-                Cell::Text(p.location.unwrap_or_default()),
+                Cell::Text(p.location.filter(|_| paths).unwrap_or_default()),
                 Cell::Text(p.state.to_string()),
                 Cell::Number(p.slots),
                 Cell::Number(p.bytes),
@@ -2556,6 +2617,11 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
             } else {
                 "older snapshots, and the segments only they needed, are deleted by BACKUP PRUNE"
             },
+        );
+        push(
+            "retain_change_snapshots",
+            config.retain_change_snapshots().to_string(),
+            "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched",
         );
 
         let staged = service.staged_bytes();
@@ -4470,17 +4536,29 @@ fn reset_query_stats() -> Result<String, String> {
 }
 
 /// Whether the running session may see a statement `username` ran in
-/// `in_database`, asked from `database`: a superuser sees every one; any
-/// other role its own, in its own database, as `pg_stat_activity` and
+/// `in_database`, asked from `database`: a superuser sees every one (where a
+/// tenancy policy holds it to its database, every role's there); any other
+/// role its own, in its own database, as `pg_stat_activity` and
 /// `pg_stat_statements` show another role's work to it as nothing. Outside
 /// a session (an internal statement), the database's own alone.
 #[cfg(feature = "query_stats")]
 fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
     match crate::core::cancel::viewer() {
-        Some(v) if v.superuser => true,
-        Some(v) => in_database == database && username.is_none_or(|u| u == v.user),
+        Some(v) => {
+            sees(crate::core::policy_hooks::session_is_process_admin(database), &v, database, in_database, username)
+        }
         None => in_database == database,
     }
+}
+
+/// [`may_see`] for `viewer`; `everywhere`: nothing holds a superuser to its
+/// own database.
+#[cfg(feature = "query_stats")]
+fn sees(everywhere: bool, viewer: &crate::core::cancel::Viewer, database: &str, in_database: &str, username: Option<&str>) -> bool {
+    if viewer.superuser {
+        return everywhere || in_database == database;
+    }
+    in_database == database && username.is_none_or(|u| u == viewer.user)
 }
 
 /// The last statements this server answered, newest first: those the
@@ -4522,6 +4600,17 @@ fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String
         .collect())
 }
 
+/// `error`, the latest failure of a shape, for the running session: a role
+/// that is not a superuser reads that of its own statement alone, and of
+/// another's the code beside it.
+#[cfg(feature = "query_stats")]
+fn error_shown(error: String, of: &str) -> String {
+    match crate::core::cancel::viewer() {
+        Some(v) if !v.superuser && v.user != of => String::new(),
+        _ => error,
+    }
+}
+
 /// One row per statement shape, the most expensive in total first.
 #[cfg(feature = "query_stats")]
 fn query_stats(database: &str) -> Result<Vec<Row>, String> {
@@ -4551,7 +4640,7 @@ fn query_stats(database: &str) -> Result<Vec<Row>, String> {
                 Cell::Text(agg.query),
                 Cell::Text(agg.database),
                 Cell::Text(agg.last_sqlstate),
-                Cell::Text(agg.last_error),
+                Cell::Text(error_shown(agg.last_error, &agg.last_error_of)),
             ])
         })
         .collect())
@@ -4667,12 +4756,21 @@ mod tests {
                 assert!(!may_see("shop", "other", Some("alice")), "another database's");
                 assert!(may_see("shop", "shop", None), "a statement with no role recorded, in its own database");
                 assert!(!may_see("shop", "other", None));
+                assert_eq!(error_shown("no".into(), "alice"), "no");
+                assert_eq!(error_shown("no".into(), "bob"), "", "another role's error");
             })
             .await;
         let root = Viewer { user: "root".into(), superuser: true };
         VIEWER
             .scope(root, async {
                 assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
+                // Held to its database by a tenancy policy: every role's there.
+                let root = Viewer { user: "root".into(), superuser: true };
+                assert!(sees(false, &root, "shop", "shop", Some("bob")));
+                assert!(!sees(false, &root, "shop", "other", Some("bob")));
+                assert!(!sees(false, &root, "shop", "other", Some("root")), "its own name elsewhere is another's role");
+                assert!(!sees(false, &root, "shop", "other", None));
+                assert_eq!(error_shown("no".into(), "bob"), "no");
             })
             .await;
         assert!(may_see("shop", "shop", Some("bob")));
@@ -4953,6 +5051,39 @@ mod tests {
             "a single-directory database grew per-location rows: {:?}",
             metrics
         );
+    }
+
+    /// What a customer of a shared server is told: its database's figures,
+    /// and nothing of the server's directories or of the other databases.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_customers_statistics_name_no_path_and_count_no_one_else() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("a UTF-8 path").to_string();
+        let database = Arc::new(Database::new(&path).await);
+        crate::core::rql::executor::execute(
+            crate::core::rql::lexer_s1::recognize_query_purpose("CREATE TABLE stats_mine (id BIGINT)").expect("a statement"),
+            database.clone(),
+        )
+        .await;
+        let told = |rows: Vec<Row>| -> Vec<(String, String)> {
+            let text = |r: &Row, i: usize| String::from_utf8_lossy(r.columns[i].data.into_slice()).into_owned();
+            rows.iter().map(|r| (text(r, 0), text(r, 1))).collect()
+        };
+
+        let whole = told(database_stats_for(&database, true).await.expect("stats"));
+        assert!(whole.iter().any(|(m, v)| m == "location" && *v == path), "{whole:?}");
+        let mut customer = told(database_stats_for(&database, false).await.expect("stats"));
+        customer.extend(told(table_stats_for(&database, "stats_mine", false).await.expect("table stats")));
+        for (metric, value) in &customer {
+            assert!(!value.contains(&path) && !metric.contains(&path), "{metric} = {value}");
+            assert!(!metric.starts_with("query_cache") && metric != "statements_recorded", "{metric}");
+        }
+        for kept in ["name", "tables", "total_bytes", "wal_poisoned", "row_slots"] {
+            assert!(customer.iter().any(|(m, _)| m == kept), "`{kept}` went missing");
+        }
     }
 
     /// The count has to be the set `SHOW TABLES` lists, or a console's front

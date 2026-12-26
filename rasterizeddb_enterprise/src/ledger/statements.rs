@@ -112,21 +112,39 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
     // down read as "no anchors".
     for (table, _) in &req.tables {
         if let Ok(policy) = g.policy(table) {
-            anchor::add_sinks(store_key, &policy.anchors);
+            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
         }
     }
     lines.extend(anchor::verify_lines(store_key, &read));
     for (table, rows) in &req.tables {
         let policy = g.policy(table)?;
+        if let Some(why) = unapproved(&policy) {
+            lines.push(format!("WARNING   {}: {why}", table.name));
+        }
         // Every row the chain says was inserted, and whether it was deleted.
         let mut chained: HashMap<i64, (u32, store::Hash, bool)> = HashMap::new();
+        // The rows of entries whose transaction's end cannot be read: neither
+        // right nor wrong, and said so.
+        let mut undecided: HashSet<i64> = HashSet::new();
+        let mut unread: Option<(u64, String)> = None;
         for e in &read.entries {
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
-            if req.aborted.is_some_and(|aborted| aborted(e.txid)) {
+            let mut items = e.items.iter().filter(|i| i.ledger == policy.id).peekable();
+            if items.peek().is_none() {
                 continue;
             }
-            for i in e.items.iter().filter(|i| i.ledger == policy.id) {
+            // An entry whose transaction aborted after it was written, or is
+            // still prepared (its commit had no answer): its rows have not
+            // committed.
+            match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(why) => {
+                    undecided.extend(items.map(|i| i.row_ts));
+                    unread.get_or_insert((e.txid, why));
+                    continue;
+                }
+            }
+            for i in items {
                 match i.op {
                     OP_INSERT => {
                         chained.insert(i.row_ts, (i.width, i.leaf, false));
@@ -170,6 +188,9 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 problems.push(format!("row stamped {ts} appears more than once: a copy written past the guard"));
                 continue;
             }
+            if undecided.contains(ts) {
+                continue;
+            }
             let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
             match chained.get(ts) {
                 None => problems.push(format!("row stamped {ts} is not in the chain: written past the guard")),
@@ -184,9 +205,16 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             }
         }
         for (ts, (_, _, deleted)) in &chained {
-            if !deleted && !seen.contains(ts) {
+            if !deleted && !seen.contains(ts) && !undecided.contains(ts) {
                 problems.push(format!("row stamped {ts} is missing, and the chain records no deletion of it"));
             }
+        }
+        if let Some((tx, why)) = unread {
+            lines.push(format!(
+                "UNKNOWN   {}: {} row(s) in the chain not checked: how transaction {tx} ended could not be read: {why}",
+                table.name,
+                undecided.len()
+            ));
         }
         if problems.is_empty() {
             lines.push(format!("OK        {}: {matched} row(s) match the chain", table.name));
@@ -202,6 +230,13 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
+}
+
+/// What of `policy` is left alone because the operator has not approved it
+/// (`crate::server_names`).
+fn unapproved(policy: &policy::LedgerPolicy) -> Option<String> {
+    let left = policy.anchors.len() - crate::server_names::sinks(policy).len();
+    (left > 0).then(|| format!("{left} anchor(s) it names are not written: the operator of this server has not approved them"))
 }
 
 /// A provider URI as shown: never a PIN or a secret parameter.
@@ -243,12 +278,27 @@ fn receipt(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>, ts: i64) -
     if let Some((seq, why)) = &read.broken {
         return Err(format!("XX001: the chain is broken at entry {seq}: {why}"));
     }
-    let Some((at, item)) = read
-        .entries
-        .iter()
-        .enumerate()
-        .find_map(|(i, e)| e.items.iter().find(|it| it.op == OP_INSERT && it.ledger == policy.id && it.row_ts == ts).map(|it| (i, it.clone())))
-    else {
+    let mut found = None;
+    for (i, e) in read.entries.iter().enumerate() {
+        let Some(item) = e.items.iter().find(|it| it.op == OP_INSERT && it.ledger == policy.id && it.row_ts == ts) else {
+            continue;
+        };
+        // A row that was not committed is proved to nobody (as in `verify`).
+        match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
+            Ok(true) => {}
+            Ok(false) => {
+                found = Some((i, item.clone()));
+                break;
+            }
+            Err(why) => {
+                return Err(format!(
+                    "58030: whether the row of \"{}\" stamped {ts} was committed could not be read (transaction {}): {why}",
+                    table.name, e.txid
+                ));
+            }
+        }
+    }
+    let Some((at, item)) = found else {
         return Err(format!("42704: no row of \"{}\" stamped {ts} is in the chain", table.name));
     };
     let entry = &read.entries[at];
@@ -378,11 +428,14 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
         let c = chain.lock();
         (c.seq, c.head, c.path.clone())
     };
+    // The paths, sinks and providers are the server's: a tenant sees that
+    // they are there, not where.
+    let held = crate::server_names::held();
     let mut lines = vec![format!(
         "chain: {} entries, head {}, at {}",
         seq,
         store::hex(&head),
-        path.map_or_else(|| "memory".to_string(), |p| p.display().to_string())
+        path.map_or_else(|| "memory".to_string(), |p| if held { "disk".to_string() } else { p.display().to_string() })
     )];
     if store::same_device(store_key) == Some(true) {
         lines.push("WARNING: the chain is on the same device as the data".to_string());
@@ -401,14 +454,25 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
             p.drop_idle_us / 1_000_000,
             p.hash.name(),
             if p.versioned { ", versioned" } else { "" },
-            if p.anchors.is_empty() { String::new() } else { format!(", anchors {}", p.anchors.join(" ")) },
+            if p.anchors.is_empty() {
+                String::new()
+            } else if held {
+                format!(", anchors {}", p.anchors.len())
+            } else {
+                format!(", anchors {}", p.anchors.join(" "))
+            },
             if p.holds.is_empty() {
                 String::new()
             } else {
                 format!(", holds {}", p.holds.keys().cloned().collect::<Vec<_>>().join(" "))
             },
-            p.key_provider.as_ref().map_or_else(String::new, |k| format!(", key provider {}", redact_provider(k))),
+            p.key_provider.as_ref().map_or_else(String::new, |k| {
+                format!(", key provider {}", if held { format!("{}:…", k.split(':').next().unwrap_or("")) } else { redact_provider(k) })
+            }),
         ));
+        if let Some(why) = unapproved(&p) {
+            lines.push(format!("WARNING: {}: {why}", table.name));
+        }
     }
     Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
 }
@@ -466,7 +530,14 @@ fn alter(
             let sink = quoted(w.get(6))?;
             clauses::parse(SpecialTable::Ledger, &format!("NO DELETE UNTIL 0 SECONDS AFTER INSERT ANCHOR TO '{sink}'"))
                 .map_err(|e| format!("42601: {e}"))?;
-            (format!("v1\nanchor {sink}\n"), format!("anchor {sink} added"))
+            // A path or a bucket of the server's: the operator's to name.
+            // Added again by the operator, one recorded before is approved.
+            // (Without a tenancy policy, one it has already names nothing new.)
+            let mark = match !crate::server_names::tenancy() && current.anchors.contains(&sink) {
+                true => String::new(),
+                false => crate::server_names::record_mark(current.id)?,
+            };
+            (format!("v1\nanchor {sink}\n{mark}"), format!("anchor {sink} added"))
         }
         _ => {
             return Err("42601: ALTER LEDGER TABLE takes SET RETENTION, SET NO DROP UNTIL … IDLE, SET LEGAL HOLD, \

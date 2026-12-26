@@ -198,6 +198,15 @@ async fn wait_for(database: &Database, site: Site, waiter: TxId, blocker: TxId, 
     // As in `Pacing::pause`. `watch_ends` is signalled after retirement
     // (`TransactionManager::commit`), so the wait wakes when this changes.
     let live = |tx: TxId| transactions.unfinished(tx);
+    // One from before this start that has not ended is a prepared one, which
+    // ends when its coordinator says so: a step that waits only briefly
+    // (`cancel::locks_at_most`) does not begin to. The start of a server and
+    // the end of each statement have such steps.
+    if crate::core::cancel::locks_most().is_some() && blocker < transactions.opened_at() && live(blocker) {
+        return Pause::Fail(format!(
+            "canceling statement due to lock timeout (waiting for transaction {blocker})"
+        ));
+    }
     row_locks.conflict_waits.waits[site as usize].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let started = Instant::now();
     let lock_timeout = crate::core::cancel::lock_timeout();

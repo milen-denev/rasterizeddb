@@ -88,6 +88,37 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The first word of `text`, past parentheses and comments.
+fn opening_word(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(inner) = text.strip_prefix('(') {
+        text = crate::core::sql_scan::after_leading_comments(inner);
+    }
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// PostgreSQL's 42601 for a part of a `WITH`, or the statement after it,
+/// that is neither a query nor a change of rows. Both are run as statements,
+/// so any other would run too.
+fn refuse_other_statements(text: &str) -> Result<(), String> {
+    const ALLOWED: [&str; 8] = ["SELECT", "VALUES", "TABLE", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"];
+    let word = opening_word(text);
+    if ALLOWED.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return Ok(());
+    }
+    if word.is_empty() {
+        let next = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()).chars().next();
+        return Err(match next {
+            Some(c) => format!("syntax error at or near \"{c}\""),
+            None => "syntax error at end of input".to_string(),
+        });
+    }
+    Err(format!("syntax error at or near \"{word}\""))
+}
+
 /// Splits `WITH a AS (…), b AS (…) <rest>` into its definitions and the rest.
 ///
 /// `Ok(None)` when the statement has no `WITH` at all. `Err` when it has one
@@ -112,10 +143,27 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
 
     loop {
         // `name [(cols)] AS ( body )`
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .ok_or_else(|| "a WITH clause names no query".to_string())?;
-        let name = rest[..name_end].trim().trim_matches('"').to_string();
+        let quoted = rest.starts_with('"');
+        let name_end = if quoted {
+            crate::core::sql_scan::quoted_end(rest.as_bytes(), 0, b'"')
+        } else {
+            rest.find(|c: char| c.is_whitespace() || c == '(')
+                .ok_or_else(|| "a WITH clause names no query".to_string())?
+        };
+        let written = &rest[..name_end];
+        let name = if quoted {
+            // The quote closes, and none stands inside the name.
+            let inner = written[1..].strip_suffix('"').unwrap_or("");
+            if inner.contains('"') {
+                return Err(format!("syntax error at or near \"{}\"", inner.replace('"', "")));
+            }
+            inner.to_string()
+        } else {
+            if !written.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                return Err(format!("syntax error at or near \"{}\"", written.replace('"', "")));
+            }
+            written.to_string()
+        };
         if name.is_empty() {
             return Err("a WITH clause names no query".to_string());
         }
@@ -150,6 +198,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if body.is_empty() {
             return Err(format!("the WITH clause '{}' has an empty body", name));
         }
+        refuse_other_statements(&body)?;
         // `WITH m(o, n) AS (VALUES ('x', 'y'))`: the SELECT it means, its
         // columns `column1`… until the column list renames them. Every
         // reader of a body takes a query; a bare `VALUES` was run as a
@@ -168,6 +217,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if let Some(next) = after_body.strip_prefix(',') {
             rest = next.trim_start();
             continue;
+        }
+        // A `CREATE TABLE … AS` whose own `WITH` was moved to the front
+        // (`hoist_insert_with`) stands here too. Nothing at all is reported
+        // by who runs the statement.
+        if !after_body.trim().is_empty() && crate::core::rql::ctas::parse(after_body).is_none() {
+            refuse_other_statements(after_body)?;
         }
         return Ok(Some((defs, after_body.to_string())));
     }
@@ -1219,6 +1274,23 @@ const FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// writes has to reach a disk.
 pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 
+/// Whether `name` is a relation a statement made for itself, read by that
+/// statement alone: not a session's temporary table, which has the same
+/// prefix (`__cte_tmp_<session, 16 digits>_<name>`) and outlives a statement.
+pub(crate) fn is_statement_relation(name: &str) -> bool {
+    name.starts_with(TEMP_TABLE_PREFIX) && temporary_session(name).is_none()
+}
+
+/// The session whose temporary table `name` is the real name of, in any case
+/// it is written in: a table is found by its name in another case too.
+pub(crate) fn temporary_session(name: &str) -> Option<u64> {
+    let head = name.get(..TEMP_TABLE_PREFIX.len()).filter(|head| head.eq_ignore_ascii_case(TEMP_TABLE_PREFIX))?;
+    let rest = name[head.len()..].as_bytes();
+    let rest = rest.get(4..).filter(|_| rest[..4].eq_ignore_ascii_case(b"tmp_"))?;
+    let digits = rest.get(..16).filter(|digits| rest.get(16) == Some(&b'_') && digits.iter().all(u8::is_ascii_hexdigit))?;
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
 tokio::task_local! {
     /// Set while this module creates one of its own temporaries, and while a
     /// replica applies a peer's statements (the peer's temporaries arrive as
@@ -1229,6 +1301,9 @@ tokio::task_local! {
 
 /// Runs `create`, a `CREATE TABLE` of a temporary this module named.
 async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
+    if let Some(name) = create.strip_prefix("CREATE TABLE ").and_then(|rest| rest.split([' ', '(']).next()) {
+        crate::core::cancel::note_temporary(database, name);
+    }
     CREATING_TEMPORARY
         .scope((), crate::core::rql::executor::run_statement(create, database, tx))
         .await
@@ -1369,7 +1444,11 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
     if !(star == "*" || qualifier.is_some_and(|q| q == alias)) {
         return None;
     }
-    let hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    let mut hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    // Not a row's version: the copy cannot be declared with a column of that
+    // name, so once one statement had read the table's `xmin`, every other
+    // one that copied its rows failed.
+    hidden.retain(|c| c != crate::core::rql::row_version::COLUMN);
     if hidden.is_empty() {
         return None;
     }
@@ -1751,7 +1830,12 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
         .filter(|c| c.is_alphanumeric() || *c == '_')
         .take(24)
         .collect();
-    format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
+    let name = format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash);
+    // An item a client calls `tmp_<16 digits>_x` is no session's table.
+    if temporary_session(&name).is_some() {
+        return format!("{TEMP_TABLE_PREFIX}x{safe}_{index}_{hash:x}");
+    }
+    name
 }
 
 /// Replaces references to a CTE *as a relation*, leaving same-named columns
@@ -1901,11 +1985,16 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
+    // A name that is no plain word keeps the quotes it was written in.
+    let spelled = |name: &str| {
+        let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        if plain { name.to_string() } else { format!("\"{name}\"") }
+    };
     let clauses: Vec<String> = defs
         .iter()
         .map(|def| match &def.columns {
-            Some(columns) => format!("{} ({}) AS ({})", def.name, columns.join(", "), def.body),
-            None => format!("{} AS ({})", def.name, def.body),
+            Some(columns) => format!("{} ({}) AS ({})", spelled(&def.name), columns.join(", "), def.body),
+            None => format!("{} AS ({})", spelled(&def.name), def.body),
         })
         .collect();
     let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
@@ -3046,6 +3135,8 @@ async fn materialize_query_inner(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table may hold derived tables of its own, to any depth. Those
     // are materialised first, so the query that runs here reads relations
     // only. Without this the inner query reached the scan with `FROM (SELECT`
@@ -3286,6 +3377,8 @@ async fn build_table_as(
         .zip(columns.iter())
         .map(|(name, column)| format!("{} {}", quote_ident(name), column.sql_type))
         .collect();
+    // From here a failure has a table to drop.
+    let _unbroken = crate::core::cancel::unbroken();
     crate::core::rql::executor::run_statement(
         &format!("CREATE TABLE {} ({})", statement.name, definitions.join(", ")),
         database,
@@ -3340,8 +3433,9 @@ pub async fn drop_temps(
     for temp in temps {
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::DropTemps, tx, database);
         let sql = format!("DROP TABLE {}", temp);
-        if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, tx).await {
-            log::warn!("could not drop the temporary table {}: {}", temp, e);
+        match crate::core::rql::executor::run_statement(&sql, database, tx).await {
+            Ok(()) => crate::core::cancel::temporary_dropped(temp),
+            Err(e) => log::warn!("could not drop the temporary table {}: {}", temp, e),
         }
     }
 }
@@ -3349,6 +3443,31 @@ pub async fn drop_temps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A statement that ends without dropping its temporary tables, as one
+    /// that unwinds does, leaves none behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_unwinds_leaves_no_temporary_table() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let statement = std::sync::Arc::new(StatementCancel::new(None));
+        let temps = STATEMENT_CANCEL
+            .scope(statement, async {
+                let sql = "WITH a AS (SELECT 1 AS x) SELECT a.x, b.x FROM a JOIN a b ON a.x = b.x";
+                let tx = crate::core::mvcc::transaction::FROZEN_TX;
+                let made = Box::pin(materialize(sql, &db, tx)).await.unwrap().expect("a CTE");
+                assert!(!made.temps.is_empty() && made.temps.iter().all(|t| db.has_table(t)), "{:?}", made.temps);
+                made.temps
+            })
+            .await;
+        for _ in 0..200 {
+            if !temps.iter().any(|t| db.has_table(t)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{temps:?} were left");
+    }
 
     /// An alias without `AS` names the item; an expression's last keyword
     /// or operand does not.
@@ -3531,8 +3650,34 @@ mod tests {
         }
     }
 
+    /// A CTE called `tmp` is a statement's too.
+    #[test]
+    fn a_sessions_temporary_table_is_no_statements() {
+        for (name, statements) in [
+            ("__cte_x_0_ab12", true),
+            ("__cte_tmp_0_ab12", true),
+            ("__cte_tmp_00000000000000a1_t", false),
+            ("t", false),
+        ] {
+            assert_eq!(is_statement_relation(name), statements, "{name}");
+        }
+        for (name, session) in [
+            ("__cte_tmp_00000000000000a1_t", Some(0xa1)),
+            ("__CTE_Tmp_00000000000000A1_t", Some(0xa1)),
+            ("__cte_tmp_0_ab12", None),
+            ("__cte_tmp_00000000000000a1", None),
+            ("__cte_x_0_ab12", None),
+            ("__cte_t", None),
+            ("t", None),
+        ] {
+            assert_eq!(temporary_session(name), session, "{name}");
+        }
+    }
+
     #[test]
     fn temp_names_are_prefixed_and_never_shared() {
+        let named_as_a_table = temp_name("tmp_00000000000000a1_t", "WITH tmp_00000000000000a1_t AS (SELECT 1) SELECT 1", 0);
+        assert!(is_statement_relation(&named_as_a_table), "{named_as_a_table}");
         let a = temp_name("roles", "WITH roles AS (SELECT 1) SELECT 1", 0);
         let b = temp_name("roles", "WITH roles AS (SELECT 2) SELECT 2", 0);
         assert!(a.starts_with("__cte_roles_0_"));
@@ -3608,6 +3753,60 @@ mod tests {
         let one = CteDef { name: "t".into(), body: String::new(), columns: Some(vec!["k".into()]), recursive: false };
         assert_eq!(renamed(vec!["a".into(), "b".into()], &one).unwrap(), ["k", "b"]);
         assert!(renamed(vec![], &one).unwrap_err().contains("has 0 columns available but 1 columns specified"));
+    }
+
+    #[test]
+    fn a_quoted_with_name_is_read_to_its_closing_quote() {
+        let sql = "WITH \"x\tAS\t(DELETE\tFROM\tt\tRETURNING\tid),\ty\" AS (SELECT 1) SELECT 1";
+        let (defs, rest) = split_with(sql).expect("split").expect("a WITH");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "x\tAS\t(DELETE\tFROM\tt\tRETURNING\tid),\ty");
+        assert_eq!((defs[0].body.as_str(), rest.as_str()), ("SELECT 1", "SELECT 1"));
+        let (defs, _) = split_with("WITH \"A b\"(\"c\") AS (SELECT 1) SELECT 1").expect("split").expect("a WITH");
+        assert_eq!((defs[0].name.as_str(), defs[0].columns.as_deref()), ("A b", Some(&["c".to_string()][..])));
+        for sql in [
+            "WITH \"x AS (SELECT 1) SELECT 1",
+            "WITH \"\" AS (SELECT 1) SELECT 1",
+            "WITH \"x\"\"y\" AS (SELECT 1) SELECT 1",
+            "WITH x\"y\" AS (SELECT 1) SELECT 1",
+            "WITH x;y AS (SELECT 1) SELECT 1",
+            "WITH a (\"x) AS (SELECT 1), b(y\") AS (SELECT 1) SELECT 1",
+        ] {
+            assert!(split_with(sql).is_err(), "{sql}");
+        }
+        // Moved to the front, such a name keeps its quotes.
+        assert_eq!(
+            hoist_insert_with("INSERT INTO t WITH \"a-b\" AS (SELECT 1 AS n) SELECT n FROM \"a-b\"").as_deref(),
+            Some("WITH \"a-b\" AS (SELECT 1 AS n) INSERT INTO t SELECT n FROM \"a-b\"")
+        );
+    }
+
+    #[test]
+    fn a_with_holds_queries_and_changes_of_rows_alone() {
+        for sql in [
+            "WITH q AS (SELECT 1) SELECT 1",
+            "WITH q AS ((SELECT 1) UNION (SELECT 2)) (SELECT 1)",
+            "WITH q AS (VALUES (1)) VALUES (2)",
+            "WITH q AS (/* n */ SELECT 1) SELECT 1",
+            "WITH q AS (WITH r AS (SELECT 1) SELECT * FROM r) SELECT 1",
+            "WITH q AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT id FROM q",
+            "WITH q AS (SELECT 1) UPDATE t SET a = 1",
+            "WITH q AS (SELECT 1 AS a) CREATE TABLE n AS SELECT a FROM q",
+        ] {
+            assert!(split_with(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).is_some(), "{sql}");
+        }
+        for (sql, near) in [
+            ("WITH q AS (TRUNCATE t) SELECT 1", "TRUNCATE"),
+            ("WITH q AS ((DROP TABLE t)) SELECT 1", "DROP"),
+            ("WITH q AS (/* n */ ALTER TABLE t ADD z INT) SELECT 1", "ALTER"),
+            ("WITH q AS (UPDATEX t SET a = 1) SELECT 1", "UPDATEX"),
+            ("WITH q AS (SELECT 1) TRUNCATE t", "TRUNCATE"),
+            ("WITH q AS (SELECT 1) DROP TABLE t", "DROP"),
+            ("WITH q AS (SELECT 1), r AS (GRANT SELECT ON t TO u) SELECT 1", "GRANT"),
+            ("WITH q AS (SELECT 1) CREATE TABLE n (a INT)", "CREATE"),
+        ] {
+            assert_eq!(split_with(sql).unwrap_err(), format!("syntax error at or near \"{near}\""), "{sql}");
+        }
     }
 
     #[test]

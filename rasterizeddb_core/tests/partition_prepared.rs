@@ -13,6 +13,8 @@
 //! cannot see: which partitions each execution read, and that the parse is
 //! skipped.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::collections::BTreeMap;

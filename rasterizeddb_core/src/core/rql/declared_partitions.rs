@@ -55,7 +55,7 @@ use crate::core::rql::lock_set::{self, Tok};
 /// The per-database system table of parents and partitions.
 pub const PART_TABLE: &str = "__rdb_partitions";
 
-const PART_TABLE_DDL: &str = "CREATE TABLE __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
+const PART_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
      strategy TEXT NOT NULL, key_column TEXT NOT NULL, bound TEXT NOT NULL, recipe TEXT NOT NULL)";
 
 /// How long the names read from the catalogue table are trusted; as
@@ -122,16 +122,20 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
         || now.saturating_sub(loaded_at) >= RELOAD_AFTER_MS
             && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        if let Ok(names) = parent_names(database, None).await {
-            for name in names {
-                registry.note(&name);
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            registry.loaded_at.store(now, Ordering::Release);
         }
     }
     registry.mentioned_in(sql)
+}
+
+/// Adds the parents `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for name in parent_names(database, tx).await? {
+        database.declared_partitions.note(&name);
+    }
+    Ok(())
 }
 
 /// [`may_name_a_parent`] for a caller that cannot read the catalogue or
@@ -1394,7 +1398,7 @@ pub(crate) fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
                 .await
                 .map_err(|e| format!("the partition catalogue statement did not finish: {e}"))?,

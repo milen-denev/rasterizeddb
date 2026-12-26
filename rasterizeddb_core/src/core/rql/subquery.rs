@@ -210,6 +210,7 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
     }
     // Back to the clause the comma is in, at its own depth.
     let bytes = before.as_bytes();
+    let walked = |to: usize| crate::core::cancel::text_read(bytes.len() - to);
     let mut depth = 0i32;
     let mut i = bytes.len();
     while i > 0 {
@@ -218,6 +219,7 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
             b')' => depth += 1,
             b'(' => {
                 if depth == 0 {
+                    walked(i);
                     return false;
                 }
                 depth -= 1;
@@ -235,15 +237,22 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
                 let end = bytes[i..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(bytes.len(), |e| i + e);
                 let word = before[i..end].to_ascii_uppercase();
                 match word.as_str() {
-                    "FROM" | "JOIN" => return true,
+                    "FROM" | "JOIN" => {
+                        walked(i);
+                        return true;
+                    }
                     "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
-                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
+                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => {
+                        walked(i);
+                        return false;
+                    }
                     _ => {}
                 }
             }
             _ => {}
         }
     }
+    walked(0);
     false
 }
 
@@ -299,6 +308,7 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
     if !may_hold(sql, b"SELECT") {
         return None;
     }
+    crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
     let upper = sql.to_ascii_uppercase();
 
@@ -349,7 +359,9 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // `DELETE … USING (SELECT …) s` names a derived source the
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
-                let derived_table = (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
+                // Asked for a SELECT alone: a tuple of a long VALUES list is
+                // none, and the look back is as long as the list.
+                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
                     && word_before_previous != "DISTINCT")
                     || after_comma_in_from_list(sql, open);
                 // A parenthesised branch of a `UNION` is a query of its own,
@@ -363,8 +375,8 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                     || (matches!(previous_word.as_str(), "ALL" | "DISTINCT") && set_word(&word_before_previous));
                 let is_select = crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT")
                     && !matches!(previous_word.as_str(), "IN" | "EXISTS")
-                    && !derived_table
-                    && !union_branch;
+                    && !union_branch
+                    && !derived_table();
 
                 let mut d = 1usize;
                 let mut m = i + 1;
@@ -814,7 +826,7 @@ fn unwrap_parens(text: &str) -> &str {
 }
 
 pub fn exists_to_in(clause: &ExistsClause, outer_relations: &[String]) -> Result<String, String> {
-    exists_to_in_pinned(clause, outer_relations, &|_, _, _| None)
+    exists_to_in_pinned(clause, outer_relations, &|_, _, _| None, false)
 }
 
 /// The literal a statement pins `outer_ref` to beside the `EXISTS` at
@@ -881,10 +893,16 @@ pub fn pinned_outer_literal(sql: &str, clause: &ExistsClause, outer_ref: &str) -
 /// (SELECT bench_id FROM orders WHERE bench_id IS NOT NULL AND bench_id = 7
 /// LIMIT 1)`. Unpinned, it listed every value of the inner column, the whole
 /// table's, to test one row against.
+///
+/// `value_read`: more than the truth of the `EXISTS` is read (it stands
+/// under a `NOT`, in a select list, before `IS UNKNOWN`). The `IN` is then
+/// written with the test for a NULL outer column beside it: `EXISTS` is
+/// false there, where the `IN` alone is NULL.
 pub fn exists_to_in_pinned(
     clause: &ExistsClause,
     outer_relations: &[String],
     pin: &dyn Fn(&str, &str, &str) -> Option<String>,
+    value_read: bool,
 ) -> Result<String, String> {
     const SELECT_LEN: usize = "SELECT".len();
     let inner = clause.inner_sql.trim();
@@ -993,7 +1011,8 @@ pub fn exists_to_in_pinned(
     if !crate::core::rql::lexer_query::find_aggregate_calls(select_list).is_empty()
         && crate::core::rql::join::find_keyword(select_list, "OVER", 0).is_none()
     {
-        return Ok(uncorrelated_exists_predicate(clause.negated, true).to_string());
+        let holds = uncorrelated_exists_predicate(clause.negated, true);
+        return Ok(if value_read { format!("({holds})") } else { holds.to_string() });
     }
 
     // An outer column anywhere but an equality — `e2.v > ev.v` — would be
@@ -1063,6 +1082,11 @@ pub fn exists_to_in_pinned(
         // while `NULL NOT IN (…)` is unknown and drops the row.
         Ok(format!(
             "({} IS NULL OR {} NOT IN ({}))",
+            outer_ref, outer_ref, subquery
+        ))
+    } else if value_read {
+        Ok(format!(
+            "({} IS NOT NULL AND {} IN ({}))",
             outer_ref, outer_ref, subquery
         ))
     } else {
@@ -1348,10 +1372,14 @@ fn exists_parts(
 ///
 /// The inner query runs **once**, like the `IN` path, rather than once per outer
 /// row.
+///
+/// `value_read` as for [`exists_to_in_pinned`]: a tuple match over a NULL
+/// outer column is NULL, and the `EXISTS` is false.
 pub fn multi_exists_predicate(
     spec: &MultiCorrelatedExists,
     rows: &[Row],
     exact_text: &[bool],
+    value_read: bool,
 ) -> Result<String, String> {
     let mut groups: Vec<String> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1395,7 +1423,8 @@ pub fn multi_exists_predicate(
 
     if groups.is_empty() {
         // Nothing to match: `EXISTS` is false for every row, `NOT EXISTS` true.
-        return Ok(if spec.negated { "1 = 1" } else { "1 = 0" }.to_string());
+        let holds = if spec.negated { "1 = 1" } else { "1 = 0" };
+        return Ok(if value_read { format!("({holds})") } else { holds.to_string() });
     }
 
     let joiner = if spec.negated { " AND " } else { " OR " };
@@ -1413,6 +1442,14 @@ pub fn multi_exists_predicate(
             nulls.join(" OR "),
             groups.join(joiner)
         ));
+    }
+    if value_read {
+        let known: Vec<String> = spec
+            .outer_refs
+            .iter()
+            .map(|outer| format!("{} IS NOT NULL", outer))
+            .collect();
+        return Ok(format!("({} AND ({}))", known.join(" AND "), groups.join(joiner)));
     }
     Ok(format!("({})", groups.join(joiner)))
 }
@@ -2664,7 +2701,7 @@ mod tests {
             outer_refs: vec!["a.x".to_string(), "a.y".to_string()],
             negated: true,
         };
-        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[]).unwrap();
+        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[], false).unwrap();
         // De Morgan: "differs in at least one column", per inner row.
         assert_eq!(
             predicate,
@@ -2673,7 +2710,7 @@ mod tests {
 
         // The pair (1,1) must be excluded as a *pair*. A per-column rewrite
         // would also exclude (1,2) and (2,1), which is the bug this replaces.
-        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[]).unwrap();
+        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[], false).unwrap();
         assert_eq!(
             two,
             "(a.x IS NULL OR a.y IS NULL OR ((a.x != 1 OR a.y != 1) AND (a.x != 2 OR a.y != 2)))"
@@ -2684,12 +2721,17 @@ mod tests {
             ..spec
         };
         assert_eq!(
-            multi_exists_predicate(&positive, &[row(1, 1)], &[]).unwrap(),
+            multi_exists_predicate(&positive, &[row(1, 1)], &[], false).unwrap(),
             "((a.x = 1 AND a.y = 1))"
         );
 
         // No inner rows: NOT EXISTS holds for everything, EXISTS for nothing.
-        assert_eq!(multi_exists_predicate(&positive, &[], &[]).unwrap(), "1 = 0");
+        assert_eq!(multi_exists_predicate(&positive, &[], &[], false).unwrap(), "1 = 0");
+        // Its value read, it is false for a NULL outer column, not NULL.
+        let read = multi_exists_predicate(&positive, &[row(1, 1)], &[], true).unwrap();
+        let known: Vec<String> = positive.outer_refs.iter().map(|o| format!("{o} IS NOT NULL")).collect();
+        assert!(read.starts_with(&format!("({} AND (", known.join(" AND "))), "{read}");
+        assert_eq!(multi_exists_predicate(&positive, &[], &[], true).unwrap(), "(1 = 0)");
     }
 
     #[test]
@@ -2706,6 +2748,18 @@ mod tests {
         let found = find_in_subquery(sql).expect("should find the subquery");
         assert_eq!(found.inner_sql, "SELECT y FROM u WHERE (z = 1 OR z = 2)");
         assert!(sql[found.end..].starts_with(" AND w = 3"));
+    }
+
+    #[test]
+    fn a_subquery_after_a_comma_is_a_value_but_in_a_from_list() {
+        for (sql, value) in [
+            ("INSERT INTO t VALUES (1), (2), ((SELECT 1))", true),
+            ("SELECT (1), (SELECT 1)", true),
+            ("SELECT a FROM t, (SELECT 1) AS x", false),
+            ("SELECT a FROM t, u WHERE a IN (1, (SELECT 1))", true),
+        ] {
+            assert_eq!(find_scalar_subquery(sql).is_some(), value, "{sql}");
+        }
     }
 
     #[test]
@@ -2877,13 +2931,18 @@ mod pinned_exists_tests {
         let pinned = exists_to_in_pinned(&clause, &outer, &|outer_ref, relation, column| {
             assert_eq!((outer_ref, relation, column), ("b.id", "orders o", "bench_id"));
             Some("7".to_string())
-        })
+        }, false)
         .unwrap();
         assert_eq!(pinned, "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND bench_id = 7 AND (o.amount > 3) LIMIT 1)");
         // Unpinned, as it was.
         assert_eq!(
             exists_to_in(&clause, &outer).unwrap(),
             "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3))"
+        );
+        // Its value read, two-valued.
+        assert_eq!(
+            exists_to_in_pinned(&clause, &outer, &|_, _, _| None, true).unwrap(),
+            "(b.id IS NOT NULL AND b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3)))"
         );
     }
 }

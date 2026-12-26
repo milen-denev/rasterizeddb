@@ -17,8 +17,9 @@
 //! compares it with `txid_current()` here (the engine has none), and a client
 //! that does would need the real one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
 
+use parking_lot::Mutex;
 use rclite::Arc;
 
 use crate::core::database::Database;
@@ -26,21 +27,24 @@ use crate::core::database::Database;
 /// The hidden column a table's `xmin` is read from.
 pub const COLUMN: &str = "__row_version";
 
-/// A value no earlier `UPDATE` wrote: a counter that starts at the clock's
-/// microseconds, so it keeps rising across a restart.
-pub fn next_value() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut current = NEXT.load(Ordering::Relaxed);
-    if current == 0 {
-        let now = std::time::SystemTime::now()
+/// A value no earlier `UPDATE` of the database whose id is `database`
+/// (`Database::id`) wrote: a counter that starts at the clock's microseconds,
+/// so it keeps rising across a restart. One a database: from a counter they
+/// share, a customer reads how much the others write between two updates of
+/// its own.
+pub fn next_value(database: u64) -> u64 {
+    // An id is never used again, so a database that is gone leaves its two
+    // words.
+    static NEXT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+    let mut all = NEXT.lock();
+    let next = all.entry(database).or_insert_with(|| {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
-            .unwrap_or(1);
-        let _ = NEXT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-        current = NEXT.load(Ordering::Relaxed);
-    }
-    let _ = current;
-    NEXT.fetch_add(1, Ordering::Relaxed) + 1
+            .unwrap_or(1)
+    });
+    *next += 1;
+    *next
 }
 
 /// Whether `sql` reads `xmin` (`t.xmin`, `"xmin"`, a bare `xmin`) outside a
@@ -159,21 +163,49 @@ fn versioned(database: &Database, name: &str) -> Option<bool> {
     Some(view.schema().fields.iter().any(|f| !f.is_deleted && f.name == COLUMN))
 }
 
-/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
-/// (every row it has reads 0). A table with a column of its own named `xmin`
-/// is left alone: `xmin` names that there.
-pub async fn ensure(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+/// The tables `sql` names, when it reads `xmin`, that have no [`COLUMN`] yet.
+/// A table with a column of its own named `xmin` is none: `xmin` names that
+/// there.
+pub(crate) fn unversioned(database: &Database, sql: &str) -> Vec<String> {
     if !mentions_xmin(sql) {
-        return Ok(());
+        return Vec::new();
     }
+    let mut out: Vec<String> = Vec::new();
     for name in relations_named(sql) {
         let Some(view) = database.schema_view(&name) else { continue };
-        let fields = &view.schema().fields;
-        if fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
+        let schema = view.schema();
+        if schema.fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
             continue;
         }
-        let table = view.schema().name.clone();
-        drop(view);
+        if !out.contains(&schema.name) {
+            out.push(schema.name.clone());
+        }
+    }
+    out
+}
+
+/// Whether a table `sql` names has an `xmin` to read: [`COLUMN`], or a column
+/// of its own of that name.
+pub(crate) fn readable(database: &Database, sql: &str) -> bool {
+    relations_named(sql).iter().filter_map(|name| database.schema_view(name)).any(|view| {
+        view.schema().fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin")))
+    })
+}
+
+/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
+/// (every row it has reads 0), but those in `except`, which the role that
+/// runs `sql` may not read, and a partitioned parent (`declared_partitions`):
+/// its rows are its partitions', which would not have the column its
+/// `UPDATE` then set.
+pub async fn ensure(database: &Arc<Database>, sql: &str, except: &[String]) -> Result<(), String> {
+    use crate::core::rql::declared_partitions::{PART_TABLE, parent_names};
+    let mut missing = unversioned(database, sql);
+    missing.retain(|table| !except.contains(table));
+    if !missing.is_empty() && database.has_table(PART_TABLE) {
+        let parents = Box::pin(parent_names(database, None)).await?;
+        missing.retain(|table| !parents.contains(table));
+    }
+    for table in missing {
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
             crate::core::rql::ctas::quote_ident(&table)
@@ -224,8 +256,11 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
 
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
 /// CONFLICT … DO UPDATE` of one) also setting it to [`next_value`]; `None`
-/// when there is none.
-pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
+/// when there is none. With it, each text put in: no role is asked for a
+/// right to what the engine sets ([`without_added`]). Not one of `parents`,
+/// the partitioned parents: one has the column when an earlier release gave
+/// it one, its partitions do not.
+pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -271,6 +306,7 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
             };
             if let Some(table) = table
                 && versioned(database, &table) == Some(true)
+                && !database.schema_view(&table).is_some_and(|v| parents.contains(&v.schema().name))
             {
                 // The `SET` that follows.
                 let mut j = i + 6;
@@ -295,13 +331,28 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
     let mut copied = 0;
+    let mut added = Vec::with_capacity(inserts.len());
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
-        out.push_str(&format!(" {COLUMN} = {},", next_value()));
+        let set = format!(" {COLUMN} = {},", next_value(database.id));
+        out.push_str(&set);
+        added.push(set);
         copied = at;
     }
     out.push_str(&sql[copied..]);
-    Some(out)
+    Some((out, added))
+}
+
+/// `sql` as it was before [`rewrite_updates`] put `added` in, each once: one
+/// the client wrote itself stays.
+pub fn without_added<'a>(sql: &'a str, added: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut plain = std::borrow::Cow::Borrowed(sql);
+    for set in added {
+        if plain.contains(set.as_str()) {
+            plain = std::borrow::Cow::Owned(plain.replacen(set.as_str(), "", 1));
+        }
+    }
+    plain
 }
 
 #[cfg(test)]
@@ -321,9 +372,23 @@ mod tests {
     }
 
     #[test]
+    fn what_was_added_is_taken_out_once() {
+        let added = [format!(" {COLUMN} = 7,"), format!(" {COLUMN} = 8,")];
+        let sql = format!("UPDATE t SET {COLUMN} = 7, v = 1; UPDATE u SET {COLUMN} = 8, {COLUMN} = 8, v = 1");
+        assert_eq!(without_added(&sql, &added), format!("UPDATE t SET v = 1; UPDATE u SET {COLUMN} = 8, v = 1"));
+        assert_eq!(without_added("UPDATE t SET v = 1", &added), "UPDATE t SET v = 1");
+    }
+
+    #[test]
     fn values_rise() {
-        let a = next_value();
-        let b = next_value();
-        assert!(b > a);
+        // Ids no database of this process has.
+        let (mine, theirs) = (u64::MAX, u64::MAX - 1);
+        let a = next_value(mine);
+        assert_eq!(next_value(mine), a + 1);
+        // Another database's updates leave no gap in this one's.
+        for _ in 0..5 {
+            next_value(theirs);
+        }
+        assert_eq!(next_value(mine), a + 2);
     }
 }

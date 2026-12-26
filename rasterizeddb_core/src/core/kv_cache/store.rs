@@ -332,10 +332,82 @@ pub struct Shard {
     hints: Arc<[Hint]>,
     index: usize,
     hasher: RandomState,
+    held: Held,
+}
+
+/// What the sixteen numbered stores of one database hold in each stripe,
+/// kept where customers share the server: `maxmemory` then bounds the sixteen
+/// together, where each had the whole of it. `None` for a store bounded on
+/// its own, which costs a plain write one test and shares no line.
+struct Held {
+    stripes: Option<Arc<[AtomicUsize]>>,
+    index: usize,
+}
+
+/// What the stores of every database that shares the server hold in each
+/// stripe: each database has its own bound, and enough of them together had
+/// all the memory there is. A cache line each: neighbouring stripes are
+/// written by different customers' connections.
+static EVERYONE: [Line; SHARDS] = [const { Line(AtomicUsize::new(0)) }; SHARDS];
+
+#[repr(align(64))]
+struct Line(AtomicUsize);
+
+/// [`EVERYONE`]'s stripes together.
+pub fn everyone() -> usize {
+    EVERYONE.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+}
+
+impl Held {
+    #[inline]
+    fn add(&self, bytes: usize) {
+        if let Some(stripes) = &self.stripes {
+            stripes[self.index].fetch_add(bytes, Ordering::Relaxed);
+            EVERYONE[self.index].0.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn sub(&self, bytes: usize) {
+        if let Some(stripes) = &self.stripes {
+            stripes[self.index].fetch_sub(bytes, Ordering::Relaxed);
+            EVERYONE[self.index].0.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// What this stripe holds over the sixteen stores.
+    #[inline]
+    fn bytes(&self) -> Option<usize> {
+        self.stripes.as_ref().map(|s| s[self.index].load(Ordering::Relaxed))
+    }
+
+    /// Whether a value larger than a stripe's share still fits the whole
+    /// bound. Reads every stripe; only such a value asks. A store bounded on
+    /// its own always takes it (see [`Shard::make_room`]).
+    fn has_room(&self, need: usize, whole: usize) -> bool {
+        match &self.stripes {
+            None => true,
+            Some(stripes) => {
+                let held: usize = stripes.iter().map(|s| s.load(Ordering::Relaxed)).sum();
+                held.saturating_add(need) <= whole
+            }
+        }
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        self.held.sub(self.used);
+    }
+}
+
+/// An empty account for [`KvCache::sharing`].
+pub fn stripes() -> Arc<[AtomicUsize]> {
+    (0..SHARDS).map(|_| AtomicUsize::new(0)).collect()
 }
 
 impl Shard {
-    fn new(hasher: RandomState, seed: u64, hints: Arc<[Hint]>, index: usize) -> Shard {
+    fn new(hasher: RandomState, seed: u64, hints: Arc<[Hint]>, index: usize, held: Held) -> Shard {
         Shard {
             table: HashTable::new(),
             version: 0,
@@ -349,6 +421,7 @@ impl Shard {
             hints,
             index,
             hasher,
+            held,
         }
     }
 
@@ -379,7 +452,9 @@ impl Shard {
             Ok(entry) => {
                 if entry.get().is_expired(now) {
                     let (slot, _) = entry.remove();
-                    self.used -= slot.cost();
+                    let freed = slot.cost();
+                    self.used -= freed;
+                    self.held.sub(freed);
                     if slot.expires_at != 0 {
                         self.ttl_keys -= 1;
                     }
@@ -404,7 +479,9 @@ impl Shard {
     /// the old one).
     pub fn insert(&mut self, h: u64, mut slot: Slot) {
         slot.version = self.next_version();
-        self.used += slot.cost();
+        let cost = slot.cost();
+        self.used += cost;
+        self.held.add(cost);
         if slot.expires_at != 0 {
             self.ttl_keys += 1;
         }
@@ -426,7 +503,9 @@ impl Shard {
     pub fn remove(&mut self, h: u64, key: &[u8]) -> Option<Slot> {
         let entry = self.table.find_entry(h, |s| s.key() == key).ok()?;
         let (slot, _) = entry.remove();
-        self.used -= slot.cost();
+        let freed = slot.cost();
+        self.used -= freed;
+        self.held.sub(freed);
         if slot.expires_at != 0 {
             self.ttl_keys -= 1;
         }
@@ -448,7 +527,9 @@ impl Shard {
         if entry.get().is_expired(now) {
             // Expired: gone, and the caller sees it as absent.
             let (slot, _) = entry.remove();
-            self.used -= slot.cost();
+            let freed = slot.cost();
+            self.used -= freed;
+            self.held.sub(freed);
             self.ttl_keys -= 1;
             self.expired += 1;
             self.version += 1;
@@ -461,6 +542,8 @@ impl Shard {
         slot.version = self.version;
         let (after, has_ttl) = (slot.cost(), slot.expires_at != 0);
         self.used = self.used + after - before;
+        self.held.add(after);
+        self.held.sub(before);
         match (had_ttl, has_ttl) {
             (false, true) => self.ttl_keys += 1,
             (true, false) => self.ttl_keys -= 1,
@@ -531,7 +614,9 @@ impl Shard {
         let (index, _) = best?;
         let entry = self.table.get_bucket_entry(index).ok()?;
         let (slot, _) = entry.remove();
-        self.used -= slot.cost();
+        let freed = slot.cost();
+        self.used -= freed;
+        self.held.sub(freed);
         if slot.expires_at != 0 {
             self.ttl_keys -= 1;
         }
@@ -556,13 +641,46 @@ impl Shard {
                 // whole budget is stored into an empty shard rather than
                 // refused, so the shard split never refuses what the store
                 // as a whole has room for.
-                if self.table.is_empty() {
+                if self.table.is_empty() && self.held.has_room(need, super::max_memory()) {
                     return Ok(());
                 }
                 return Err(KvError::OutOfMemory);
             }
         }
         Ok(())
+    }
+
+    /// This shard's share of `whole`, the bytes one shard's stripe may hold,
+    /// once the database's other numbered stores have theirs: `whole` itself
+    /// for a store that is bounded on its own.
+    ///
+    /// Where keys may be evicted, never less than an equal split. A store
+    /// evicts only its own keys, so one that filled the stripe would
+    /// otherwise shut the other fifteen out for good.
+    pub fn budget(&self, whole: usize, policy: EvictionPolicy) -> usize {
+        let Some(all) = self.held.bytes() else { return whole };
+        let left = whole.saturating_sub(all.saturating_sub(self.used));
+        // Zero would read as unbounded.
+        let least = if policy == EvictionPolicy::NoEviction { 1 } else { (whole / super::DATABASES).max(1) };
+        left.max(least)
+    }
+
+    /// Whether the numbered stores of this shard's database share one bound.
+    #[inline]
+    pub fn shares_bound(&self) -> bool {
+        self.held.stripes.is_some()
+    }
+
+    /// Whether `need` more bytes here leave the stores of every database
+    /// within `ceiling` together. One load while this stripe is within its
+    /// share of it; the others are added up only then.
+    #[inline]
+    pub fn fits_everyone(&self, need: usize, ceiling: usize) -> bool {
+        EVERYONE[self.index].0.load(Ordering::Relaxed).saturating_add(need) <= ceiling / SHARDS
+            || everyone().saturating_add(need) <= ceiling
+            // A database with next to nothing still gets that much: the
+            // others filled the rest before it came.
+            || self.held.has_room(need, 16 << 20)
     }
 
     /// Removes up to `limit` expired keys from the next `buckets` buckets.
@@ -583,7 +701,9 @@ impl Shard {
             if expired {
                 if let Ok(entry) = self.table.get_bucket_entry(index) {
                     let (slot, _) = entry.remove();
-                    self.used -= slot.cost();
+                    let freed = slot.cost();
+                    self.used -= freed;
+                    self.held.sub(freed);
                     self.ttl_keys -= 1;
                     self.expired += 1;
                     self.version += 1;
@@ -600,6 +720,7 @@ impl Shard {
         self.table = HashTable::new();
         self.hinted_buckets = 0;
         self.hints[self.index].set(0, 0);
+        self.held.sub(self.used);
         self.used = 0;
         self.ttl_keys = 0;
         self.version += 1;
@@ -697,6 +818,16 @@ pub struct KvCache {
 
 impl KvCache {
     pub fn new(db: usize) -> KvCache {
+        Self::build(db, None)
+    }
+
+    /// A store whose bytes count with those of every other store given the
+    /// same `held` (see [`stripes`]).
+    pub fn sharing(db: usize, held: Arc<[AtomicUsize]>) -> KvCache {
+        Self::build(db, Some(held))
+    }
+
+    fn build(db: usize, held: Option<Arc<[AtomicUsize]>>) -> KvCache {
         let hasher = RandomState::new();
         let mut seed = now_ms() ^ 0x9E37_79B9_7F4A_7C15;
         let hints: Arc<[Hint]> = (0..SHARDS).map(|_| Hint::default()).collect();
@@ -705,7 +836,13 @@ impl KvCache {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(i as u64 | 1);
                 ShardCell {
                     hits: AtomicU64::new(0),
-                    lock: RwLock::new(Shard::new(hasher.clone(), seed, hints.clone(), i)),
+                    lock: RwLock::new(Shard::new(
+                        hasher.clone(),
+                        seed,
+                        hints.clone(),
+                        i,
+                        Held { stripes: held.clone(), index: i },
+                    )),
                     misses: AtomicU64::new(0),
                 }
             })

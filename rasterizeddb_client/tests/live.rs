@@ -246,6 +246,27 @@ async fn values_round_trip_through_parameters() {
         let xs: Vec<i64> = rows.iter().map(|r| r.get_i64(0).unwrap()).collect();
         assert_eq!(xs, vec![6], "a WHERE after x-$1 must still filter");
 
+        // A whole decimal is one in a division, and an i64 is 64 bits wide:
+        // 2, and "integer out of range", before.
+        for (sql, param, want) in [
+            ("SELECT ($1 / 2)::text", Param::Numeric("5"), "2.5000000000000000"),
+            ("SELECT (coalesce($1, 0) / 2)::text", Param::Numeric("-5"), "-2.5000000000000000"),
+            ("SELECT ($1 * 100000)::text", Param::I64(5_000_000), "500000000000"),
+            ("SELECT ($1 << 40)::text", Param::I64(1), "1099511627776"),
+            ("SELECT to_hex($1)", Param::I64(-1), "ffffffffffffffff"),
+            ("SELECT round(2.345, $1)::text", Param::Numeric("2"), "2.35"),
+            ("SELECT ('2026-01-01'::date + $1)::text", Param::I64(7), "2026-01-08"),
+            ("SELECT x::text FROM m WHERE x * 100000 = $1 * 50000", Param::I64(10), "5"),
+        ] {
+            let rows = client.query(sql, &[param]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(rows.get(0).unwrap().get::<String>(0).unwrap(), want, "{sql}");
+        }
+        // The value is written alike in the select list and in GROUP BY, which
+        // match by their text.
+        let sql = "SELECT coalesce(x, $1) FROM m WHERE x = 5 GROUP BY coalesce(x, $1)";
+        let rows = client.query(sql, &[Param::I64(0)]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows.get(0).unwrap().get_i64(0).unwrap(), 5, "{sql}");
+
         let count = client.query("SELECT count(*) FROM t", &[]).await.unwrap();
         let total = count.get(0).unwrap().get_i64(0).unwrap();
         assert_eq!(total as usize, expected.len() + 4);

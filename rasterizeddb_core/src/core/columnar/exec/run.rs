@@ -4470,6 +4470,21 @@ impl<'a> Shares<'a> {
 /// arguments, each written over the input's columns and those before it
 /// (as column `width + j`), and the aggregates with them replaced.
 fn share_args(aggs: &[AggSpec], width: usize) -> (Vec<BE>, Vec<AggSpec>) {
+    // Each is told by its whole text, which for one long chain would be the
+    // square of its length: arguments past `MOST_SHARED` are left as written.
+    const MOST_SHARED: usize = 256;
+    fn past(e: &BE, left: &mut usize) -> bool {
+        let K::Arith(_, l, r) = &e.k else { return false };
+        if *left == 0 {
+            return true;
+        }
+        *left -= 1;
+        past(l, left) || past(r, left)
+    }
+    let mut left = MOST_SHARED;
+    if aggs.iter().filter_map(|a| a.arg.as_ref()).any(|e| past(e, &mut left)) {
+        return (Vec::new(), aggs.to_vec());
+    }
     fn walk(e: &BE, seen: &mut Vec<(String, usize, BE)>) {
         if let K::Arith(_, l, r) = &e.k {
             walk(l, seen);
@@ -4767,4 +4782,26 @@ pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<(std::sync::Arc<cra
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::expr::Arith;
+    use super::*;
+    use crate::core::db_type::DbType;
+
+    /// What two sums have in common is computed once; one long chain is not
+    /// searched for it, which took the square of its length in memory.
+    #[test]
+    fn only_short_arguments_are_searched_for_common_parts() {
+        let col = |i| BE::col(i, Ty::Int, DbType::I64);
+        let add = |l: BE, r: BE| BE::new(K::Arith(Arith::Add, Box::new(l), Box::new(r)), Ty::Int);
+        let sum = |e: BE| AggSpec { f: AggF::Sum, arg: Some(e), by: None, distinct: false, ty: Ty::Int, db: DbType::I64 };
+        let both = [sum(add(add(col(0), col(1)), col(0))), sum(add(add(col(0), col(1)), col(1)))];
+        assert_eq!(share_args(&both, 2).0.len(), 1);
+        let long = (0..600).fold(col(0), |e, _| add(e, col(1)));
+        let (shared, aggs) = share_args(&[sum(long.clone()), sum(long)], 2);
+        assert!(shared.is_empty());
+        assert_eq!(aggs.len(), 2);
+    }
 }

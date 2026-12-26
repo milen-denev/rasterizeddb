@@ -21,7 +21,7 @@ use crate::core::rql::sequence::{self, ExplicitSequence};
 /// The system table sequences are kept in.
 pub const SEQUENCE_TABLE: &str = "__rdb_sequences";
 
-const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
+const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
      increment BIGINT NOT NULL, minvalue BIGINT NOT NULL, maxvalue BIGINT NOT NULL, start_value BIGINT NOT NULL, \
      cache_size BIGINT NOT NULL, cycle BOOLEAN NOT NULL, last_value BIGINT NOT NULL, is_called BOOLEAN NOT NULL, \
      owned_by TEXT NOT NULL)";
@@ -196,7 +196,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return Some(Err(("0A000", "CREATE TEMPORARY SEQUENCE is not supported yet".to_string())));
         }
         let if_not_exists = w.eat_all(&["IF", "NOT", "EXISTS"]);
-        let Some(name) = w.name() else {
+        let Some(name) = w.name().filter(|n| !n.is_empty()) else {
             return Some(Err(("42601", "syntax error in CREATE SEQUENCE: expected a name".to_string())));
         };
         return Some(options(&mut w, false).map(|options| SequenceStatement::Create { name, if_not_exists, options }));
@@ -210,7 +210,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected a name".to_string())));
         };
         if w.eat_all(&["RENAME", "TO"]) {
-            let Some(to) = w.name() else {
+            let Some(to) = w.name().filter(|n| !n.is_empty()) else {
                 return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected the new name".to_string())));
             };
             return Some(Ok(SequenceStatement::Alter { name, if_exists, options: SequenceOptions::default(), rename_to: Some(to) }));
@@ -413,12 +413,29 @@ fn run(
     let database = database.clone();
     let sql = sql.to_string();
     Box::pin(async move {
+        // Not inherited by the task spawned below, and taken along (`flush`).
+        // Asked in here: the scope is around this future, and not around the
+        // call that made it.
+        #[cfg(feature = "sharding_raft")]
+        let uncaptured = crate::core::shard::certified::is_uncaptured();
+        let most = crate::core::cancel::locks_most();
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                #[cfg(feature = "sharding_raft")]
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
+                    Box::pin(crate::core::shard::certified::uncaptured(work))
+                } else {
+                    Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = match most {
+                    Some(most) => Box::pin(crate::core::cancel::locks_at_most(most, work)),
+                    None => Box::pin(work),
+                };
+                tokio::spawn(work).await.map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -527,31 +544,36 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
 /// The in-memory counter for `def`, as its row says: resumed at its
 /// reservation, so nothing handed out before a restart is handed out again.
 pub fn register(database: &Database, def: &SequenceDef) {
-    sequence::register_explicit(
-        database.id,
-        &def.name,
-        ExplicitSequence {
-            data_type: def.data_type.clone(),
-            increment: def.increment,
-            min: def.min,
-            max: def.max,
-            start: def.start,
-            cache: def.cache,
-            cycle: def.cycle,
-            last: std::sync::atomic::AtomicI64::new(def.last_value),
-            called: std::sync::atomic::AtomicBool::new(def.is_called),
-            reserved: std::sync::atomic::AtomicI64::new(if def.is_called {
-                def.last_value
-            } else {
-                def.last_value.saturating_sub(def.increment)
-            }),
-            log_cnt: std::sync::atomic::AtomicI64::new(0),
-        },
-    );
+    sequence::register_explicit(database.id, &def.name, counter_of(def));
+}
+
+/// The counter `def`'s row says, not registered yet.
+fn counter_of(def: &SequenceDef) -> ExplicitSequence {
+    ExplicitSequence {
+        data_type: def.data_type.clone(),
+        increment: def.increment,
+        min: def.min,
+        max: def.max,
+        start: def.start,
+        cache: def.cache,
+        cycle: def.cycle,
+        last: std::sync::atomic::AtomicI64::new(def.last_value),
+        called: std::sync::atomic::AtomicBool::new(def.is_called),
+        reserved: std::sync::atomic::AtomicI64::new(if def.is_called {
+            def.last_value
+        } else {
+            def.last_value.saturating_sub(def.increment)
+        }),
+        log_cnt: std::sync::atomic::AtomicI64::new(0),
+    }
 }
 
 /// The databases whose sequences this process has read, by id.
 static LOADED: std::sync::LazyLock<dashmap::DashMap<u64, ()>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Held while the sequences of a database are read: two sessions that did it
+/// at once would each take up the prepared transactions.
+static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads every committed sequence into memory, once per process, before a
 /// statement may take a value from one.
@@ -559,33 +581,425 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
     if LOADED.contains_key(&database.id) || !database.has_table(SEQUENCE_TABLE) {
         return Ok(());
     }
-    for def in load(database, None, None).await? {
-        if sequence::explicit(database.id, &def.name).is_none() {
-            register(database, &def);
+    let _loading = LOADING.lock().await;
+    if LOADED.contains_key(&database.id) {
+        return Ok(());
+    }
+    // Listed before the committed rows are read: one that ends meanwhile is
+    // found among them, or here.
+    #[cfg(feature = "sharding_2pc")]
+    let prepared = prepared_before_start(database);
+    let committed = load(database, None, None).await?;
+    // Read before a counter is registered: from then on the end of any
+    // statement may write a reservation, which would look like a change of the
+    // prepared transaction's.
+    #[cfg(feature = "sharding_2pc")]
+    let mut changed: Vec<(TxId, Vec<SequenceDef>)> = Vec::new();
+    #[cfg(feature = "sharding_2pc")]
+    for tx in prepared {
+        match seen_by_prepared(database, tx).await {
+            Ok(seen) => changed.push((tx, seen)),
+            Err(e) => {
+                log::warn!("Database \"{}\": the sequences that prepared transaction {tx} changed could not be read: {e}", database.name)
+            }
         }
+    }
+    for def in &committed {
+        if sequence::explicit(database.id, &def.name).is_none() {
+            register(database, def);
+        }
+    }
+    #[cfg(feature = "sharding_2pc")]
+    for (tx, seen) in &changed {
+        take_up_prepared(database, &committed, seen, *tx);
     }
     LOADED.insert(database.id, ());
     Ok(())
 }
 
+/// The transactions that were prepared before this start. What those of this
+/// process changed is known ([`IN_BLOCKS`]).
+#[cfg(feature = "sharding_2pc")]
+fn prepared_before_start(database: &Database) -> Vec<TxId> {
+    if database.location.is_none() {
+        return Vec::new();
+    }
+    match database.prepared() {
+        Ok(all) => all.into_values().filter(|tx| *tx < database.transactions.opened_at()).collect(),
+        Err(e) => {
+            log::warn!("Database \"{}\": its prepared transactions could not be read: {e}", database.name);
+            Vec::new()
+        }
+    }
+}
+
+/// The sequences as `tx`, prepared before this start, sees them.
+#[cfg(feature = "sharding_2pc")]
+async fn seen_by_prepared(database: &Arc<Database>, tx: TxId) -> Result<Vec<SequenceDef>, String> {
+    use crate::core::mvcc::owner::{OwnerKind, statement};
+    // An owner of this read alone: it would leave the transaction with a
+    // table lock more, kept to its end. And snapshots of its own: this runs
+    // inside the first statement that names a sequence, whose reads, and those
+    // of the next prepared transaction, would share the one taken here.
+    let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx)));
+    crate::core::rql::statement_snapshot::apart(read).await
+}
+
+/// The sequences whose rows `tx`, prepared before this start, has written
+/// (`seen` against `committed`), as this process would know them had it run
+/// `tx` itself: they are `tx`'s until it ends ([`held_by`]), so no statement
+/// waits for it to write a reservation, and [`settle`] gives each the counter
+/// its outcome leaves, past every value drawn meanwhile.
+#[cfg(feature = "sharding_2pc")]
+fn take_up_prepared(database: &Database, committed: &[SequenceDef], seen: &[SequenceDef], tx: TxId) {
+    let gone: Vec<&SequenceDef> = committed.iter().filter(|c| !seen.iter().any(|s| s.name == c.name)).collect();
+    let mut renamed: Vec<&str> = Vec::new();
+    let mut marks: Vec<(String, Undo)> = Vec::new();
+    for def in seen {
+        let undo = match committed.iter().find(|c| c.name == def.name) {
+            Some(before) if before == def => continue,
+            Some(_) => {
+                let was = sequence::explicit(database.id, &def.name);
+                register(database, def);
+                Undo::Counter(was, sequence::explicit(database.id, &def.name))
+            }
+            None => {
+                // One that went while this came, alike in all but the name:
+                // renamed. It is one counter by both names ([`rename`]). (One
+                // dropped and another made may look so, and then the new one
+                // starts late.)
+                let from = gone.iter().find(|c| {
+                    !renamed.contains(&c.name.as_str())
+                        && c.data_type == def.data_type
+                        && (c.increment, c.min, c.max, c.start, c.cache, c.cycle)
+                            == (def.increment, def.min, def.max, def.start, def.cache, def.cycle)
+                });
+                match from.and_then(|c| Some((c, sequence::explicit(database.id, &c.name)?))) {
+                    Some((from, live)) => {
+                        renamed.push(from.name.as_str());
+                        go_on_from(&live, &counter_of(def));
+                        // Neither row covers what comes next: written ahead
+                        // once `tx` has ended.
+                        live.reserved.store(live.last.load(Ordering::SeqCst).saturating_sub(live.increment), Ordering::SeqCst);
+                        sequence::put_explicit(database.id, &def.name, live);
+                    }
+                    None => register(database, def),
+                }
+                Undo::Counter(None, None)
+            }
+        };
+        marks.push((def.name.clone(), undo));
+    }
+    for def in gone {
+        marks.push((def.name.clone(), Undo::Dropped(sequence::explicit(database.id, &def.name))));
+    }
+    let mut all = IN_BLOCKS.lock();
+    all.extend(marks.into_iter().map(|(name, undo)| InBlock { database: database.id, name, tx, undo }));
+    IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+}
+
+/// What the end of a block undoes of a sequence it changed, when it is
+/// rolled back.
+enum Undo {
+    /// Not known yet ([`mark`], before [`changing`]), or nothing.
+    Nothing,
+    /// The counter the name had (none for a sequence the block made), and the
+    /// one that goes on from it ([`went_on`]).
+    Counter(Option<std::sync::Arc<ExplicitSequence>>, Option<std::sync::Arc<ExplicitSequence>>),
+    /// Nothing: the name is the block's to give up, and its counter goes when
+    /// the block commits ([`dropped`]).
+    Dropped(Option<std::sync::Arc<ExplicitSequence>>),
+    /// A reservation written in the block is not there any more.
+    Reservation,
+}
+
+/// A sequence whose row a transaction still open has written: no statement
+/// of another may write it, its own reservation least of all.
+struct InBlock {
+    database: u64,
+    name: String,
+    tx: TxId,
+    undo: Undo,
+}
+
+/// The sequences of open blocks, in the order they were changed.
+static IN_BLOCKS: parking_lot::Mutex<Vec<InBlock>> = parking_lot::Mutex::new(Vec::new());
+
+/// How many there are: nearly always none, and then nothing is locked.
+static IN_BLOCKS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held (shared) while a reservation is written by itself, so that a block
+/// which marks a sequence can wait for the one under way. By the sequence
+/// ([`reserving`]): one that waits, as for a transaction prepared before a
+/// restart, keeps no others waiting.
+static RESERVING: [tokio::sync::RwLock<()>; 64] = [const { tokio::sync::RwLock::const_new(()) }; 64];
+
+fn reserving(database: u64, name: &str) -> &'static tokio::sync::RwLock<()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (database, name).hash(&mut hasher);
+    &RESERVING[hasher.finish() as usize % RESERVING.len()]
+}
+
+/// The most steps a reservation written in a block reaches ahead: each is
+/// another version of the row until the block ends, so a long block writes
+/// fewer.
+const RESERVE_IN_BLOCK: i64 = 32 * sequence::RESERVE_AHEAD;
+
+/// Before the block `tx` writes the row of the sequence `name`: from here to
+/// the block's end no other transaction writes its reservation. Without it
+/// `ALTER SEQUENCE` in a block never answered: the reservation after it
+/// waited for the block it was itself a statement of.
+pub async fn mark(database: &Database, name: &str, tx: Option<TxId>) {
+    let Some(tx) = tx else {
+        return;
+    };
+    {
+        let mut all = IN_BLOCKS.lock();
+        all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Nothing });
+        IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+    }
+    drop(reserving(database.id, name).write().await);
+}
+
+/// Once `tx` has written that row and before the counter is changed: the
+/// counter as it is, which a rollback gives back.
+pub fn changing(database: &Database, name: &str, tx: Option<TxId>) {
+    // (The block that had the row until now may have been rolled back.)
+    settle(database);
+    note(database, name, tx, |was| Undo::Counter(was, None));
+}
+
+/// Once a counter that goes on from the one there was, as after any `ALTER`
+/// but a `RESTART`, is in its place: other sessions draw from it before the
+/// block ends, and after a rollback the old one goes on past their values.
+pub fn went_on(database: &Database, name: &str, tx: Option<TxId>) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let now = sequence::explicit(database.id, name);
+    let mut all = IN_BLOCKS.lock();
+    if let Some(mark) = all.iter_mut().rev().find(|m| m.database == database.id && m.tx == tx && m.name == name)
+        && let Undo::Counter(_, on) = &mut mark.undo
+    {
+        *on = now;
+    }
+}
+
+/// Once `tx` has dropped or renamed the sequence `name`: its counter goes,
+/// for a block when it commits. Other sessions see the sequence until then,
+/// and without its counter they were given its values from 1 again.
+pub fn dropped(database: &Database, name: &str, tx: Option<TxId>) {
+    settle(database);
+    if tx.is_none() {
+        sequence::forget_explicit(database.id, name);
+    }
+    note(database, name, tx, Undo::Dropped);
+}
+
+/// The counter of `name` under its new name, `def`'s, whose [`changing`] has
+/// been called. It is one counter, whichever of the two a session draws by.
+pub fn rename(database: &Database, name: &str, def: &SequenceDef, tx: Option<TxId>) {
+    let live = sequence::explicit(database.id, name);
+    let there = sequence::explicit(database.id, &def.name);
+    match live {
+        // (Not back to a name the block has given up, whose counter goes.)
+        Some(live) if !there.as_ref().is_some_and(|there| std::sync::Arc::ptr_eq(there, &live)) => {
+            sequence::put_explicit(database.id, &def.name, live.clone());
+            // The row was written with the last value alone.
+            let last = def.last_value.saturating_sub(if def.is_called { 0 } else { def.increment });
+            live.reserved.store(last, Ordering::SeqCst);
+        }
+        live => {
+            let mut def = def.clone();
+            if let Some(live) = live {
+                def.last_value = live.last.load(Ordering::SeqCst);
+                def.is_called = live.called.load(Ordering::SeqCst);
+            }
+            register(database, &def);
+            went_on(database, &def.name, tx);
+        }
+    }
+    dropped(database, name, tx);
+}
+
+/// `undo`, of the counter there is, for the last [`mark`] of `tx` on `name`.
+fn note(database: &Database, name: &str, tx: Option<TxId>, undo: impl FnOnce(Option<std::sync::Arc<ExplicitSequence>>) -> Undo) {
+    let Some(tx) = tx else {
+        return;
+    };
+    let was = sequence::explicit(database.id, name);
+    let mut all = IN_BLOCKS.lock();
+    if let Some(mark) = all.iter_mut().rev().find(|m| m.database == database.id && m.tx == tx && m.name == name) {
+        mark.undo = undo(was);
+    }
+}
+
+/// Forgets the open blocks of a database that is gone.
+pub fn forget_blocks(database: u64) {
+    let mut all = IN_BLOCKS.lock();
+    all.retain(|m| m.database != database);
+    IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+}
+
+/// Lets go of the sequences whose block, or savepoint, has ended, and gives
+/// those of one rolled back the counter they had.
+pub fn settle(database: &Database) {
+    if IN_BLOCKS_LEN.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut all = IN_BLOCKS.lock();
+    // Asked about in their order, as a block may end meanwhile: a change is
+    // never undone before one that came after it.
+    let mut ended: Vec<(usize, bool)> = Vec::new();
+    for (i, m) in all.iter().enumerate() {
+        if m.database != database.id || database.transactions.unfinished(m.tx) {
+            continue;
+        }
+        if let Ok(outcome) = database.transactions.recorded_outcome(m.tx) {
+            ended.push((i, outcome == crate::core::mvcc::transaction::TxOutcome::Aborted));
+        }
+    }
+    // The last change first: each undoes what came after what it kept.
+    for (i, aborted) in ended.into_iter().rev() {
+        let ended = all.remove(i);
+        if !aborted {
+            // (Another may have been made under the name since.)
+            if let Undo::Dropped(Some(was)) = &ended.undo
+                && sequence::explicit(database.id, &ended.name).is_some_and(|now| std::sync::Arc::ptr_eq(&now, was))
+            {
+                sequence::forget_explicit(database.id, &ended.name);
+            }
+            continue;
+        }
+        match ended.undo {
+            Undo::Nothing | Undo::Dropped(_) => {}
+            Undo::Counter(Some(was), now) => {
+                if let Some(now) = now {
+                    go_on_from(&was, &now);
+                }
+                sequence::put_explicit(database.id, &ended.name, was)
+            }
+            Undo::Counter(None, _) => sequence::forget_explicit(database.id, &ended.name),
+            Undo::Reservation => {
+                if let Some(s) = sequence::explicit(database.id, &ended.name) {
+                    s.reserved.store(s.last.load(Ordering::SeqCst).saturating_sub(s.increment), Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+}
+
+/// The counter `was`, put back, past the values `now` has handed out since,
+/// so far as its bounds go.
+fn go_on_from(was: &ExplicitSequence, now: &ExplicitSequence) {
+    let last = now.last.load(Ordering::SeqCst);
+    let before = was.last.load(Ordering::SeqCst);
+    let past = if was.increment > 0 { last >= before } else { last <= before };
+    if past && now.called.load(Ordering::SeqCst) && last >= was.min && last <= was.max {
+        was.last.store(last, Ordering::SeqCst);
+        was.called.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whose the row of `name` is: `None` when no open block has written it,
+/// else whether that is the block `tx` belongs to, and the row still there.
+/// One whose statement failed while it waited for the row has not written it.
+fn held_by(database: &Database, name: &str, tx: Option<TxId>) -> Option<bool> {
+    if IN_BLOCKS_LEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let all = IN_BLOCKS.lock();
+    let mut held = all.iter().rev().filter(|m| m.database == database.id && m.name == name).peekable();
+    held.peek()?;
+    let own = tx.map(|tx| database.transactions.top_level(tx));
+    let written = held.find(|m| !matches!(m.undo, Undo::Nothing));
+    Some(written.is_some_and(|m| !matches!(m.undo, Undo::Dropped(_)) && Some(database.transactions.top_level(m.tx)) == own))
+}
+
+/// Writes ahead, in the block `tx` that changed it, the reservation of the
+/// sequence `name`: its row is the block's until it ends.
+async fn reserve_in_block(database: &Arc<Database>, name: &str, tx: TxId) {
+    let Some(s) = sequence::explicit(database.id, name) else {
+        return;
+    };
+    let last = s.last.load(Ordering::SeqCst);
+    let target = {
+        let mut all = IN_BLOCKS.lock();
+        let again = all.iter().any(|m| m.database == database.id && m.name == name && m.tx == tx && matches!(m.undo, Undo::Reservation));
+        if !again {
+            all.push(InBlock { database: database.id, name: name.to_string(), tx, undo: Undo::Reservation });
+            IN_BLOCKS_LEN.store(all.len(), Ordering::SeqCst);
+        }
+        // (Not as far as a bound: after a restart the sequence was used up.)
+        let far = sequence::reserve_target_by(&s, last, RESERVE_IN_BLOCK);
+        if again && far != s.min && far != s.max { far } else { sequence::reserve_target(&s, last) }
+    };
+    let sql = format!(
+        "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
+        crate::auth::quote(name)
+    );
+    match run(database, &sql, Some(tx)).await {
+        Ok(_) => s.reserved.store(target, Ordering::SeqCst),
+        Err(e) => log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}"),
+    }
+}
+
+/// The longest [`flush`] waits for a sequence's row. Every statement ends
+/// with it, so a sequence whose row another transaction keeps is left for the
+/// next: its counter goes on, and `reserved` still says it needs one.
+const FLUSH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Writes ahead every sequence of `database` whose values have reached past
 /// its reservation: its row's `last_value` set [`sequence::RESERVE_AHEAD`]
 /// steps on, on a statement of its own (a value is not transactional).
-pub async fn flush(database: &Arc<Database>) {
+///
+/// A sequence that an open block has made or changed is written in that
+/// block, after its own statements (`tx`), and by nobody else: another
+/// session's statement would wait for the block, or not see the row.
+pub async fn flush(database: &Arc<Database>, tx: Option<TxId>) {
+    settle(database);
     if !database.has_table(SEQUENCE_TABLE) {
         return;
     }
-    for (name, target) in sequence::explicit_needing_reserve(database.id) {
+    for (name, _) in sequence::explicit_needing_reserve(database.id) {
+        match (held_by(database, &name, tx), tx) {
+            (Some(true), Some(tx)) => {
+                reserve_in_block(database, &name, tx).await;
+                continue;
+            }
+            (Some(_), _) => continue,
+            (None, _) => {}
+        }
+        let _reserving = reserving(database.id, &name).read().await;
+        // (Marked since.)
+        if held_by(database, &name, tx).is_some() {
+            continue;
+        }
+        // (Or changed, by a block that has ended.)
+        let Some(s) = sequence::explicit(database.id, &name) else {
+            continue;
+        };
+        let target = sequence::reserve_target(&s, s.last.load(Ordering::SeqCst));
         let sql = format!(
             "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
             crate::auth::quote(&name)
         );
-        // Each node's own reservation under certified replication: not
-        // replicated (a sequence's row would be every writer's hot spot).
+        let written = crate::core::cancel::locks_at_most(FLUSH_LOCK_WAIT, run(database, &sql, None)).await;
+        // It goes to the other members, who have it when this one's data is
+        // lost, and a `setval` with it. Under certified replication another
+        // member's of the same sequence may fail it: this member's own row
+        // takes it all the same, or a restart hands its values out again.
         #[cfg(feature = "sharding_raft")]
-        let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
-        #[cfg(not(feature = "sharding_raft"))]
-        let written = run(database, &sql, None).await;
+        let written = match written {
+            Err(e) if crate::core::shard::certified::enabled() => {
+                log::debug!("sequence \"{name}\": its reservation is written here alone: {e}");
+                let again = crate::core::shard::certified::uncaptured(run(database, &sql, None));
+                crate::core::cancel::locks_at_most(FLUSH_LOCK_WAIT, again).await
+            }
+            written => written,
+        };
         match written {
             Ok(_) => {
                 if let Some(s) = sequence::explicit(database.id, &name) {
@@ -596,6 +1010,10 @@ pub async fn flush(database: &Arc<Database>) {
                     };
                     s.reserved.store(reached, Ordering::SeqCst);
                 }
+            }
+            // (The next statement writes it.)
+            Err(e) if e.contains("due to lock timeout") => {
+                log::debug!("sequence \"{name}\": its row is another transaction's, its reservation waits: {e}")
             }
             Err(e) => log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}"),
         }
@@ -614,12 +1032,61 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
             continue;
         };
         for d in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
-            if let Some(name) = sequence::parse_nextval(&d.expression) {
-                out.push((name.to_ascii_lowercase(), table.clone(), d.column.clone()));
+            if let Some(name) = sequence::read_by_default(&d.expression) {
+                out.push((name, table.clone(), d.column.clone()));
             }
         }
     }
     out
+}
+
+/// The refusal when a column of `table` that `defaults` are for would take its
+/// numbers from the sequence of a column of another role's table: `fj.k_no`
+/// and `fj_k.no` both have `fj_k_no_seq`. The two tables count together, so a
+/// high number in the one left the other none. Asked of the role making the
+/// table or the column ([`sequence::session::maker`]), a superuser may; the
+/// names there are already stay. PostgreSQL gives the second sequence a name
+/// of its own.
+///
+/// Read from the defaults as the engine keeps them, whatever the statement
+/// that declares them looked like and whichever way it came.
+pub(crate) async fn numbers_of_another<'a>(
+    database: &Arc<Database>,
+    table: &str,
+    defaults: impl Iterator<Item = (&'a str, &'a str)>,
+    tx: Option<TxId>,
+) -> Option<String> {
+    use crate::core::rql::privileges;
+    #[cfg(test)]
+    if database.legacy_shared_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let made: Vec<String> = defaults
+        .filter_map(|(column, expression)| {
+            sequence::read_by_default(expression).filter(|name| *name == sequence::sequence_name(table, column))
+        })
+        .collect();
+    if made.is_empty() {
+        return None;
+    }
+    let role = sequence::session::maker()?;
+    let gone = tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default();
+    let mut read = implicit_sequences(database);
+    read.retain(|(s, t, _)| {
+        t != table
+            && made.contains(s)
+            && sequence::serial_column_of(t, s).is_some()
+            && !gone.iter().any(|g| g.eq_ignore_ascii_case(t))
+    });
+    if read.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(e),
+    };
+    let (name, _, _) = read.iter().find(|(_, t, _)| privileges::owner_of(&rows, t) != Some(role.as_str()))?;
+    Some(format!("relation \"{name}\" already exists"))
 }
 
 /// Whether `name` is a sequence `tx` can see: an explicit one, or one a
@@ -660,6 +1127,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
         if database.has_table(&r.name)
             || database.views.contains(&r.name)
             || crate::core::rql::views::cte_names(sql).contains(&r.name.to_ascii_lowercase())
+            || crate::core::rql::catalog_views::is_the_catalogues(&sql[r.span.clone()])
         {
             continue;
         }
@@ -737,6 +1205,36 @@ pub fn named_in(sql: &str) -> Vec<String> {
 /// Each `nextval`/`currval`/`setval` call a statement makes, as (the
 /// function, the sequence), once per pair.
 pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
+    calls_and_rest(sql).0
+}
+
+/// Whether `sql` may call one of them on a sequence it does not name as a
+/// plain literal.
+pub fn computes_a_name(sql: &str) -> bool {
+    calls_and_rest(sql).1
+}
+
+/// The sequence an argument names as a plain literal (`'s'`,
+/// `'public.s'::regclass`); `None` for one that is computed (`'s' || '1'`).
+pub(crate) fn literal_name(arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if !arg.starts_with('\'') {
+        return None;
+    }
+    let end = crate::core::sql_scan::string_literal_end(arg.as_bytes(), 0, false);
+    let cast = arg[end..].trim();
+    // (To a type that keeps the whole text.)
+    let keeps = |ty: &str| {
+        let ty = ty.trim().to_ascii_lowercase();
+        matches!(ty.strip_prefix("pg_catalog.").unwrap_or(&ty), "regclass" | "text" | "varchar" | "character varying")
+    };
+    let plain = cast.is_empty() || cast.starts_with("::") && cast.split("::").skip(1).all(keeps);
+    (plain && end >= 2 && arg.as_bytes()[end - 1] == b'\'')
+        .then(|| sequence::sequence_name_of(&arg[1..end - 1].replace("''", "'")))
+}
+
+/// [`calls_in`], and [`computes_a_name`].
+fn calls_and_rest(sql: &str) -> (Vec<(&'static str, String)>, bool) {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     let lower = sql.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -756,30 +1254,95 @@ pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
         }
     }
     let mut out = Vec::new();
+    let mut rest_too = false;
     for func in ["nextval", "currval", "setval"] {
         let mut from = 0;
         while let Some(at) = lower[from..].find(func).map(|a| a + from) {
             from = at + func.len();
             let before_ok = at == 0 || !(lower.as_bytes()[at - 1].is_ascii_alphanumeric() || lower.as_bytes()[at - 1] == b'_');
             let rest = lower[from..].trim_start();
+            // (A quoted name is one, too.)
+            let before = rest_too;
+            rest_too |= before_ok && (code[at] || at > 0 && bytes[at - 1] == b'"');
             if !before_ok || !code[at] || !rest.starts_with('(') {
                 continue;
             }
             let open = sql.len() - rest.len();
             let inner = &sql[open + 1..];
-            let arg_end = inner.find([',', ')']).unwrap_or(inner.len());
-            let arg = inner[..arg_end].trim();
-            let arg = arg.split("::").next().unwrap_or(arg).trim();
-            if arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2 {
-                let name = sequence::sequence_name_of(&arg[1..arg.len() - 1].replace("''", "'"));
+            // (The literal may hold a comma or a parenthesis.)
+            let lead = inner.len() - inner.trim_start().len();
+            let past = match inner[lead..].starts_with('\'') {
+                true => crate::core::sql_scan::string_literal_end(inner.as_bytes(), lead, false),
+                false => 0,
+            };
+            let arg_end = inner[past..].find([',', ')']).map_or(inner.len(), |end| past + end);
+            if let Some(name) = literal_name(&inner[..arg_end]) {
                 let call = (func, name);
                 if !out.contains(&call) {
                     out.push(call);
                 }
+                rest_too = before;
             }
         }
     }
-    out
+    (out, rest_too)
+}
+
+/// The default `expression` with the calls that name the sequence `from`
+/// naming `to`, as a rename of the sequence changes it in PostgreSQL, which
+/// keeps the sequence and not its name. `None` when it does not read `from`,
+/// `Some(None)` when it does in a way that is not rewritten here.
+pub(crate) fn default_renamed(expression: &str, from: &str, to: &str) -> Option<Option<String>> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, skip_comment, skip_quoted};
+    let reads = |text: &str, name: &str| {
+        calls_in(text).iter().any(|(_, n)| n == name) || sequence::read_by_default(text).as_deref() == Some(name)
+    };
+    if !reads(expression, from) {
+        // (A name that is computed may be this one.)
+        let may = computes_a_name(expression) && contains_ignore_ascii_case(expression, from.as_bytes());
+        return may.then_some(None);
+    }
+    let plain = to.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !to.starts_with(|c: char| c.is_ascii_digit());
+    let written = crate::auth::quote(&if plain { to.to_string() } else { crate::core::rql::views::quote_ident(to) });
+    let called = |before: &str| {
+        let Some(before) = before.trim_end().strip_suffix('(').map(|b| b.trim_end().as_bytes()) else {
+            return false;
+        };
+        ["nextval", "currval", "setval"].iter().any(|func| {
+            before.len().checked_sub(func.len()).is_some_and(|at| {
+                before[at..].eq_ignore_ascii_case(func.as_bytes())
+                    && !before[..at].last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+        })
+    };
+    let bytes = expression.as_bytes();
+    let mut out = String::with_capacity(expression.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) else {
+            i += 1;
+            continue;
+        };
+        let end = end.clamp(i + 1, bytes.len());
+        if bytes[i] == b'\''
+            && end >= i + 2
+            && bytes[end - 1] == b'\''
+            && called(&expression[..i])
+            && sequence::sequence_name_of(&expression[i + 1..end - 1].replace("''", "'")) == from
+        {
+            out.push_str(&expression[copied..i]);
+            out.push_str(&written);
+            copied = end;
+        }
+        i = end;
+    }
+    out.push_str(&expression[copied..]);
+    // Read back: a spelling this does not know is refused, not left behind.
+    let follows = !reads(&out, from)
+        && calls_in(&out).iter().any(|(_, n)| n == to)
+        && sequence::read_by_default(&out).is_none_or(|n| n == to);
+    Some(follows.then_some(out))
 }
 
 #[cfg(test)]
@@ -820,6 +1383,24 @@ mod tests {
     }
 
     #[test]
+    fn a_default_follows_its_sequences_new_name() {
+        let to = |expression: &str, name: &str| default_renamed(expression, "q", name);
+        let is = |text: &str| Some(Some(text.to_string()));
+        assert_eq!(to("nextval('q')", "r"), is("nextval('r')"));
+        assert_eq!(to("nextval('public.q'::regclass)", "r"), is("nextval('r'::regclass)"));
+        assert_eq!(to("NEXTVAL ( 'Q' ) + 10", "r"), is("NEXTVAL ( 'r' ) + 10"));
+        assert_eq!(to("'q' || nextval('q')::text", "r"), is("'q' || nextval('r')::text"));
+        assert_eq!(to("nextval('q')", "Mixed"), is("nextval('\"Mixed\"')"));
+        assert_eq!(default_renamed("nextval('\"Mixed\"')", "Mixed", "q"), is("nextval('q')"));
+        // Another's, and a name in a text alone.
+        for other in ["nextval('q2')", "nextval('\"Q\"')", "'nextval(''q'')'", "'q'", "xnextval('q')"] {
+            assert_eq!(to(other, "r"), None, "{other}");
+        }
+        // It may read `q`, and how is not known: refused.
+        assert_eq!(to("nextval('q' || '')", "r"), Some(None));
+    }
+
+    #[test]
     fn calls_name_their_sequences() {
         assert_eq!(
             named_in("SELECT nextval('public.s'::regclass), currval('\"S\"'), setval('t_id_seq', 5), xnextval('q')"),
@@ -828,5 +1409,11 @@ mod tests {
         // A call inside a string, a quoted name or a comment is text.
         assert!(named_in("SELECT 'nextval(''t_id_seq'')' AS d, \"currval('q')\" -- setval('r', 1)\n").is_empty());
         assert_eq!(named_in("SELECT 'x', nextval('s') /* currval('q') */"), vec!["s"]);
+        for plain in ["nextval('s')", "nextval  ( 'public.s'::pg_catalog.regclass )", "setval('a,b)', 1)"] {
+            assert!(!computes_a_name(plain) && !calls_in(plain).is_empty(), "{plain}");
+        }
+        for computed in ["nextval(('s'))", "nextval('s' || '1')", "nextval('s'::text || '1')", "nextval('st'::char)", "nextval(\"s\")"] {
+            assert!(computes_a_name(computed) && calls_in(computed).is_empty(), "{computed}");
+        }
     }
 }

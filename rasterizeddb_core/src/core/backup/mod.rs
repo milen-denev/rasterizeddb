@@ -124,10 +124,7 @@ const INSTANCE_FILE: &str = "backup_instance.id";
 /// somewhere under a different name ([`RESTORED_LOCATION_PREFIX`]).
 pub const LOCATION_KEY_PREFIX: &str = "~loc-";
 
-/// What a restore into a new directory names the subdirectory a location's
-/// files are placed in. They cannot go back where they came from: that is the
-/// source's disk, still in use.
-pub const RESTORED_LOCATION_PREFIX: &str = "pool-location-";
+pub use crate::core::storage::RESTORED_LOCATION_PREFIX;
 
 /// The stream key of the storage location at `path`.
 fn location_key(path: &str) -> String {
@@ -172,6 +169,8 @@ const EXCLUDED: &[&str] = &[
     // The serving process's lock: this node's, not the data's, and on
     // Windows unreadable while held.
     crate::core::database::catalog::LOCK_FILE,
+    // How this directory's pool file was before an upgrade: not a copy's.
+    crate::core::storage::POOL_FILE_AS_READ,
     "temp.db",
     // Holds copies of what is being uploaded, one subdirectory per log.
     // Backing it up would nest a snapshot inside a snapshot; the walk below
@@ -420,6 +419,58 @@ impl BackupConfig {
     fn key(&self, suffix: &str) -> String {
         format!("{}{}", self.normalized_prefix(), suffix)
     }
+}
+
+impl BackupConfig {
+    /// How many snapshots taken for a change are kept beside
+    /// [`Self::retain_snapshots`].
+    pub fn retain_change_snapshots(&self) -> usize {
+        (self.retain_snapshots / 2).max(1)
+    }
+}
+
+/// Held shared by a restore from its read of the catalogue until it has
+/// pinned the snapshot it chose, and exclusively by a prune from its plan
+/// until the catalogue without what it removes is published: a restore then
+/// reads a catalogue from after the prune, or is seen by it.
+static RETENTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn retention_gate() -> &'static RwLock<()> {
+    RETENTION_GATE.get_or_init(|| RwLock::new(()))
+}
+
+/// The snapshots restores of this process are reading: bucket, prefix, id,
+/// one entry for each restore.
+static PINNED: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps retention from removing a snapshot while a restore reads it. A
+/// restore takes as long as its download, and a snapshot removed under it
+/// failed it on the first object that was gone.
+struct PinnedSnapshot((String, String, String));
+
+impl PinnedSnapshot {
+    /// Taken under [`retention_gate`].
+    fn new(config: &BackupConfig, id: &str) -> Self {
+        let pin = (config.bucket.clone(), config.normalized_prefix(), id.to_string());
+        PINNED.lock().unwrap_or_else(|e| e.into_inner()).push(pin.clone());
+        PinnedSnapshot(pin)
+    }
+}
+
+impl Drop for PinnedSnapshot {
+    fn drop(&mut self) {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pinned.iter().position(|pin| *pin == self.0) {
+            pinned.swap_remove(at);
+        }
+    }
+}
+
+/// The ids of the snapshots being restored from the backup at `config`.
+fn pinned_snapshots(config: &BackupConfig) -> std::collections::HashSet<String> {
+    let prefix = config.normalized_prefix();
+    let pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    pinned.iter().filter(|(b, p, _)| *b == config.bucket && *p == prefix).map(|(_, _, id)| id.clone()).collect()
 }
 
 /// Blocks compaction while a snapshot copies files.
@@ -1416,17 +1467,24 @@ impl BackupService {
     /// Incremental when `incremental_min_bytes` is set: see
     /// [`BackupConfig::incremental_min_bytes`].
     pub async fn snapshot_now(self: &Arc<Self>) -> io::Result<SnapshotReport> {
-        self.take_snapshot(false).await
+        self.take_snapshot(false, false).await
+    }
+
+    /// [`Self::snapshot_now`], for a change the log does not describe: kept
+    /// beside the retained ones, not in the place of one
+    /// (`manifest::retained`).
+    async fn snapshot_for_change(self: &Arc<Self>) -> io::Result<SnapshotReport> {
+        self.take_snapshot(false, true).await
     }
 
     /// `full` refuses to reuse anything an earlier snapshot stored, so the
     /// result depends on no older object — what a rollover needs before it
     /// deletes every older generation.
-    async fn take_snapshot(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    async fn take_snapshot(self: &Arc<Self>, full: bool, for_change: bool) -> io::Result<SnapshotReport> {
         self.require_catalogue()?;
         let _one_at_a_time = self.snapshot_lock.lock().await;
         let attempt = self.activity.begin(activity::Operation::Snapshot);
-        let result = self.take_snapshot_locked(full).await;
+        let result = self.take_snapshot_locked(full, for_change).await;
         attempt.finish(&result, |report| {
             format!(
                 "{}: {} files, {} bytes compressed, in {:.1}s",
@@ -1440,7 +1498,7 @@ impl BackupService {
     }
 
     /// [`Self::take_snapshot`] once it holds `snapshot_lock`.
-    async fn take_snapshot_locked(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    async fn take_snapshot_locked(self: &Arc<Self>, full: bool, for_change: bool) -> io::Result<SnapshotReport> {
         let started = std::time::Instant::now();
         let started_at = timeutil::now_unix();
 
@@ -1528,9 +1586,10 @@ impl BackupService {
         upload_hooks::parked_here(&self.location).await;
 
         let id = format!(
-            "snap-{}-{:08x}",
+            "snap-{}-{:08x}{}",
             timeutil::format_basic(started_at),
-            fastrand::u32(..)
+            fastrand::u32(..),
+            if for_change { manifest::CHANGE_SNAPSHOT } else { "" }
         );
         let key = self.config.key(&format!("snapshots/{id}.rdba.zst"));
 
@@ -2662,7 +2721,7 @@ impl BackupService {
                 }
                 let mut wait = Duration::from_secs(5);
                 for attempt in 1..=5 {
-                    match service.snapshot_now().await {
+                    match service.snapshot_for_change().await {
                         Ok(_) => break,
                         Err(e) => {
                             error!("A snapshot that was due failed (attempt {attempt}): {e}");
@@ -3322,7 +3381,10 @@ impl BackupService {
         self.prune_keeping(self.config.retain_snapshots).await
     }
 
-    /// Drops everything past the newest `keep` snapshots.
+    /// Drops everything past the newest `keep` snapshots, and the snapshots
+    /// taken for a change that [`BackupConfig::retain_change_snapshots`] has
+    /// no room for beside them. One a restore is reading stays until a prune
+    /// after it.
     ///
     /// Split out from [`Self::prune`] so a rollover can ask for one generation
     /// without the configured retention having to say so — the two are separate
@@ -3333,9 +3395,11 @@ impl BackupService {
             return Ok(0);
         }
 
+        let gate = retention_gate().write().await;
+        let pinned = pinned_snapshots(&self.config);
         let doomed: Vec<String> = {
             let mut manifest = self.manifest.lock().await;
-            let plan = manifest.plan_retention(keep);
+            let plan = manifest.plan_retention_with(keep, self.config.retain_change_snapshots(), &pinned);
             if plan.doomed.is_empty() {
                 return Ok(0);
             }
@@ -3366,6 +3430,7 @@ impl BackupService {
         // storage; an entry that outlives its object is a restore that fails
         // partway through, which is far worse.
         self.publish_manifest().await?;
+        drop(gate);
         self.client.delete_objects(&doomed).await?;
 
         info!("Backup retention removed {} objects", doomed.len());
@@ -3390,7 +3455,7 @@ impl BackupService {
     async fn roll_over(self: &Arc<Self>) -> io::Result<(SnapshotReport, u32)> {
         // Full, never incremental: the prune below removes every older
         // generation, and a snapshot that reused their objects would lose them.
-        let report = self.take_snapshot(true).await?;
+        let report = self.take_snapshot(true, false).await?;
         let removed = self.prune_keeping(1).await?;
 
         // Stamped only once both halves are done, and published on its own
@@ -3425,6 +3490,19 @@ impl BackupService {
             .await
             .snapshots_newest_first()
             .first()
+            .map(|s| s.finished_at)
+    }
+
+    /// The same for those the schedule counts. One taken for a change does
+    /// not put the next scheduled one off: with a change a day, none was
+    /// taken by a server that also restarts.
+    async fn last_counted_snapshot_at(&self) -> Option<u64> {
+        self.manifest
+            .lock()
+            .await
+            .snapshots_newest_first()
+            .into_iter()
+            .find(|s| !s.is_for_change())
             .map(|s| s.finished_at)
     }
 
@@ -3554,7 +3632,10 @@ impl BackupService {
                     None => Some(Duration::ZERO),
                     // A base is already there and no schedule was asked for.
                     Some(_) if interval.is_zero() => None,
-                    Some(last) => Some(first_delay(interval, last)),
+                    Some(_) => Some(match service.last_counted_snapshot_at().await {
+                        Some(last) => first_delay(interval, last),
+                        None => Duration::ZERO,
+                    }),
                 };
                 let mut retrying = false;
                 while let Some(wait) = delay {
@@ -3606,6 +3687,7 @@ impl BackupService {
         if self.config.verify_interval_secs > 0 {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.verify_interval_secs);
+            remove_cut_off_checks(Path::new(service.location()));
             tokio::spawn(async move {
                 // The last outcome survives a restart in `/metrics`, and the
                 // first check is measured from the last one (`first_delay`).
@@ -4180,6 +4262,23 @@ impl BackupService {
         }
     }
 
+    /// Refuses a check whose copy would fill the disk it is made on, which by
+    /// default is the one the live files are on ([`no_room`]). A disk whose space cannot be read refuses none.
+    async fn room_for_a_check(&self, scratch: &Path) -> Result<(), String> {
+        let needed = {
+            let manifest = self.manifest.lock().await;
+            manifest.snapshots_newest_first().first().map_or(0, |s| s.uncompressed_bytes)
+        };
+        let disk = scratch.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+        let disk = disk.to_string_lossy();
+        let (Some(free), Some(total)) =
+            (crate::core::storage::available_bytes(&disk), crate::core::storage::total_bytes(&disk))
+        else {
+            return Ok(());
+        };
+        no_room(needed, free, total).map_or(Ok(()), |why| Err(format!("{why} at {disk}; nothing was restored")))
+    }
+
     async fn verify_inner(
         &self,
         scratch: Option<std::path::PathBuf>,
@@ -4206,6 +4305,7 @@ impl BackupService {
         if resolved(&scratch).starts_with(resolved(live)) {
             return Err("the scratch directory must be outside the one this server runs from".to_string());
         }
+        self.room_for_a_check(&scratch).await?;
         let report = match restore_from(self.config(), &scratch, target).await {
             Ok(report) => report,
             Err(e) => {
@@ -4585,8 +4685,72 @@ mod bundle_tests {
     }
 }
 
+/// Why a copy of `needed` bytes is not made on a disk with `free` of `total`
+/// bytes free, if it is not. As much again stays free, a gigabyte at least,
+/// but no more than a tenth of the disk.
+fn no_room(needed: u64, free: u64, total: u64) -> Option<String> {
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    let wanted = needed.saturating_add(needed.max(1 << 30).min(total / 10));
+    (free < wanted).then(|| {
+        format!(
+            "not enough disk space to check the backup: its copy takes {} MiB, {} MiB stay free, and {} MiB are free",
+            mib(needed),
+            mib(wanted - needed),
+            mib(free)
+        )
+    })
+}
+
+/// Removes the copies that checks of the backup of `live` left beside it when
+/// the server ended during them. Called at a start, before the first check.
+fn remove_cut_off_checks(live: &Path) {
+    let (Some(parent), Some(base)) = (live.parent(), live.file_name().and_then(|n| n.to_str())) else { return };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let copy = format!(".{base}.verify-backup-");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // `restore::staging_beside` names the half-built one.
+        let made = match name.strip_suffix(".restore-partial") {
+            Some(staged) => staged.strip_prefix('.').and_then(|n| n.strip_prefix(&copy)),
+            None => name.strip_prefix(&copy),
+        };
+        let ours = made.is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            info!("Removing {}: a backup check was cut off there", entry.path().display());
+            crate::core::database::catalog::remove_eventually(&entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_check_leaves_room_on_the_disk() {
+        let mib = |n: u64| n << 20;
+        let refused = |needed, free, total| super::no_room(mib(needed), mib(free), mib(total)).is_some();
+        assert!(refused(3400, 3800, 10000));
+        assert!(!refused(3400, 4400, 10000));
+        // A small copy on a large disk that is nearly full.
+        assert!(!refused(1, 34000, 458000));
+        assert!(refused(1, 500, 458000));
+    }
+
+    #[test]
+    fn copies_of_checks_that_were_cut_off_are_removed() {
+        let root = std::env::temp_dir().join(format!("rdb_cut_off_checks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gone = [".data.verify-backup-18ee", "..data.verify-backup-18ef.restore-partial"];
+        let kept = ["data", ".other.verify-backup-18ee", ".data.verify-backup-mine", "..data.restore-partial"];
+        for dir in gone.iter().chain(&kept) {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        super::remove_cut_off_checks(&root.join("data"));
+        assert!(gone.iter().all(|dir| !root.join(dir).exists()));
+        assert!(kept.iter().all(|dir| root.join(dir).is_dir()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     /// A broker partition's `.idx` or `.seg` removed while the snapshot

@@ -315,3 +315,63 @@ can use one bucket or directory; give each its own `PREFIX`, as a store's
 objects are named under it. The named database then places and moves its own
 tables onto the store (`STORAGE PLACE|MOVE TABLE`), declared partitions
 included: each is an ordinary table, read through its parent wherever it is.
+
+### Locations the operator has confirmed
+
+On a server that several customers share, a database's pool file does not by
+itself vouch for a location. `STORAGE ADD LOCATION` also records it in
+`db_operator_locations.cfg`, in the data directory beside the databases, under
+the database's identity. A location that is only in the pool file, as every one
+added before 1.2.10 is, is **unconfirmed** until the operator adds it again:
+
+```sql
+STORAGE ADD LOCATION '/mnt/nvme2/analytics' FOR DATABASE analytics;
+```
+
+The location keeps the role, weight and enabled flag it was recorded with. The
+default database's locations, and those inside a database's own directory, need
+no confirmation. Until then:
+
+- Tables and partitions the database already has there are read and written as
+  before. No new table or partition goes there, and no partition file there is
+  cleaned up.
+- A table recorded there stays closed when its files are not there, or when
+  another database records a table of the same name there and it cannot be told
+  whose it is. It opens with the first start after the confirmation.
+- A location for tables that holds a database's catalogue and does not say
+  whose is not opened at all, and its tables wait. A former mirror that was
+  made a primary location (`SET ROLE = 'primary'`) is one: confirm it after the
+  upgrade if it was this database's, and its tables open with the next start.
+- A location where the database has nothing, and every backup location, is not
+  used: nothing is written there, so a mirror is not kept up to date.
+
+The server's log names each such location at every start, and `SHOW STORAGE`
+marks it. `STORAGE DROP LOCATION` takes out one that is not yours; with tables
+recorded there it asks for `STORAGE DROP LOCATION '<path>' FORCE`, which lets
+those tables go from this database and deletes no file. Confirming a location
+gives the database the files in it, so look whose they are first.
+
+Confirm locations before the next backup, branch or promotion: a database with
+waiting tables cannot be branched, and a backup lists them as not contained.
+
+On such a server, each location belongs to one database: `ADD LOCATION` refuses
+a directory that is another database's or holds its tables. Where two databases
+were given one directory, only one can be confirmed; the other goes on with the
+tables it has there until you move them (`STORAGE MOVE TABLE`).
+That other one cannot be branched meanwhile: a branch copies whole directories.
+
+Nothing recorded in the pool file is given up: what is not followed stays in it
+as `unconfirmed`. When the start leaves a line out in this way, the file as it
+was before is kept once, as `db_storage.cfg.as_read`. A location that is followed
+because the database has tables there keeps its line, and then there may be no
+such file. Versions before 1.2.10 do not read `unconfirmed` lines. So to go back
+to one, look for `db_storage.cfg.as_read` in the database's directory: where it
+is, stop the server and put it back as `db_storage.cfg` first, with the lines of
+tables placed since added to it. Where there is none, there is nothing to do.
+
+A former mirror inside the data directory, beside the databases, counts as a
+database and cannot be confirmed. Before the upgrade, move its tables to another
+location with `STORAGE MOVE TABLE`.
+
+On every server, partition files are not cleaned up at start in a location that
+another database of the server names too.

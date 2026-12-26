@@ -52,11 +52,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
 use super::commands::{self, BLOCKING, CONN, Cmd, NO_AUTH, NO_MULTI, SERVER, Spec, WRITE, eq, parse_int};
-use super::pubsub::{Message, QUEUE, Subscriber};
+use super::pubsub::{Message, Subscriber};
 use super::reply::{Reply, Resp};
 use super::store::{Direct, KvCache, Pinned, now_ms};
 use super::{DATABASES, KvCacheHandle, REDIS_VERSION};
 use crate::core::database::Database;
+use crate::core::receive::{Receiving, SHARED_BULK, SHARED_QUERY};
 
 /// How clients prove who they are.
 #[derive(Clone, Debug)]
@@ -110,6 +111,19 @@ const MAX_ARGS: usize = 1024 * 1024;
 /// A command that has not completed within this many buffered bytes is a
 /// protocol error (Redis's `client-query-buffer-limit`).
 const MAX_QUERY: usize = 1024 * 1024 * 1024;
+
+/// [`MAX_BULK`] and [`MAX_QUERY`], lower where customers share the server:
+/// asked only past the lower ones.
+#[cold]
+fn max_bulk() -> usize {
+    if crate::core::policy_hooks::installed() { SHARED_BULK } else { MAX_BULK }
+}
+
+#[cold]
+fn max_query() -> usize {
+    if crate::core::policy_hooks::installed() { SHARED_QUERY } else { MAX_QUERY }
+}
+
 /// Output past this is written out mid-batch rather than buffered further.
 const FLUSH_AT: usize = 256 * 1024;
 /// Commands parsed ahead of the one running, so their keys' memory can be
@@ -123,6 +137,52 @@ const WINDOW_ARGS: usize = 96;
 const WINDOW_KEYS: usize = 32;
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
+
+/// A connection's `CLIENT ID`. Counted, as Redis counts them; random when the
+/// server is shared by customers (`shared`), since the difference of two
+/// counted ids says how many connections the others opened in between. 53
+/// bits, which a client that keeps numbers as doubles still holds exactly.
+fn client_id(shared: bool) -> u64 {
+    if !shared {
+        return NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut bytes = [0u8; 8];
+    crate::auth::fill_random(&mut bytes);
+    (u64::from_le_bytes(bytes) & ((1 << 53) - 1)).max(1)
+}
+
+/// Writes all of `out`, by `by` when there is one: a client that reads
+/// nothing would otherwise be waited for past its time to log in.
+async fn write_by(sock: &mut Sock, out: &[u8], by: Option<tokio::time::Instant>) -> io::Result<()> {
+    match by {
+        None => sock.write_all(out).await,
+        // The kind of a client that has gone, which is not logged.
+        Some(by) => tokio::time::timeout_at(by, sock.write_all(out))
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())),
+    }
+}
+
+/// [`write_by`], ended early when the memory guard closes the connection
+/// for the reply it holds (`sending`), or when it falls too far behind in
+/// what it subscribed to (`cut`).
+async fn send(
+    sock: &mut Sock,
+    out: &[u8],
+    by: Option<tokio::time::Instant>,
+    sending: &Receiving,
+    cut: Option<&Notify>,
+) -> io::Result<()> {
+    let write = sending.wait(write_by(sock, out, by));
+    match cut {
+        None => write.await,
+        Some(cut) => tokio::select! {
+            biased;
+            written = write => written,
+            _ = cut.notified() => Err(io::ErrorKind::BrokenPipe.into()),
+        },
+    }
+}
 
 /// Binds the listeners, refusing an unauthenticated one anyone can reach.
 pub async fn bind(config: &RespConfig) -> io::Result<RespListeners> {
@@ -230,7 +290,11 @@ pub async fn serve(
                         };
                         let (database, handle, config, main) =
                             (database.clone(), handle.clone(), config.clone(), main.clone());
-                        tokio::spawn(connection(socket, peer, database, handle, config, main));
+                        let from = peer.clone();
+                        let connection = connection(socket, peer, database, handle, config, main);
+                        if let Some(connection) = crate::core::listen::arriving(&from, "redis", connection) {
+                            tokio::spawn(connection);
+                        }
                     }
                 });
             })?;
@@ -286,6 +350,9 @@ async fn connection(
     stats.connected.fetch_add(1, Ordering::Relaxed);
     stats.connections_total.fetch_add(1, Ordering::Relaxed);
     let mut conn = Conn::new(handle.clone(), database, &config, peer.clone(), main);
+    if conn.authed {
+        crate::core::listen::logged_in();
+    }
     // A command that panics unwinds out of the loop; caught here so that the
     // cleanup below (its subscriptions, the client count) runs for it too.
     let ran = {
@@ -433,7 +500,7 @@ where
         if !authed && len > UNAUTH_BULK {
             return Frame::Error("Protocol error: unauthenticated bulk length".into());
         }
-        if len > MAX_BULK {
+        if len > SHARED_BULK && len > max_bulk() {
             return Frame::Error("Protocol error: invalid bulk length".into());
         }
         let start = eol + 2;
@@ -543,7 +610,7 @@ struct Conn {
     handle: KvCacheHandle,
     database: rclite::Arc<Database>,
     /// Keeps a database a login chose attached while the connection lives.
-    session: Option<crate::core::database::catalog::SessionGuard>,
+    session: crate::core::listen::Attached,
     /// The database's replication, held here so a write asks whether it is
     /// on with one load (see `super::repl`).
     repl: Arc<crate::replication::Replication>,
@@ -568,6 +635,11 @@ struct Conn {
     reply_mode: ReplyMode,
     multi: Option<Vec<Vec<Vec<u8>>>>,
     multi_failed: bool,
+    /// What the commands queued in `multi` take, and its room.
+    queued: usize,
+    queue_room: Receiving,
+    /// Room for the command being received.
+    receiving: Receiving,
     watches: Vec<Watch>,
     sub: Option<Subscriber>,
     rx: Option<mpsc::Receiver<Message>>,
@@ -600,8 +672,8 @@ impl Conn {
             repl: served.default.replication.clone(),
             database: served.default.clone(),
             served,
-            session: None,
-            id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
+            session: Default::default(),
+            id: client_id(crate::core::policy_hooks::installed()),
             peer,
             name: None,
             v3: false,
@@ -610,6 +682,9 @@ impl Conn {
             reply_mode: ReplyMode::On,
             multi: None,
             multi_failed: false,
+            queued: 0,
+            queue_room: Receiving::default(),
+            receiving: Receiving::default(),
             watches: Vec::new(),
             sub: None,
             rx: None,
@@ -636,7 +711,18 @@ impl Conn {
         let mut inbuf: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut need = 0usize;
+        // Room for the replies being sent.
+        let mut sending = Receiving::default();
+        // When a client that is not logged in is let go; `RESET` logs one
+        // out, and starts its time again.
+        let mut login_by: Option<tokio::time::Instant> = None;
         loop {
+            if self.authed {
+                login_by = None;
+            } else if login_by.is_none() && crate::core::policy_hooks::installed() {
+                login_by = Some(tokio::time::Instant::now() + crate::core::arrivals::LOGIN_TIME);
+            }
+            sending.of(&self.database.name);
             // Room for what the parser said the next command needs, and
             // never less than a healthy read, so a large value arrives in
             // few reads and a small one costs no reallocation.
@@ -644,26 +730,34 @@ impl Conn {
             // A step at a time: the size is the client's claim until its
             // bytes arrive.
             let want = want.min(8 << 20);
-            if inbuf.capacity() - inbuf.len() < want {
-                inbuf.reserve(want);
+            if let Err(e) = self.receiving.reserve(&mut inbuf, want) {
+                let by = tokio::time::Instant::now() + Duration::from_secs(5);
+                let _ = write_by(&mut sock, format!("-OOM {e}\r\n").as_bytes(), Some(by)).await;
+                return Ok(());
             }
             let n = if self.subscribed() {
                 let rx = self.rx.as_mut().expect("subscribed connections have a queue");
                 tokio::select! {
                     biased;
-                    r = sock.read_buf(&mut inbuf) => r?,
+                    r = self.queue_room.wait(self.receiving.wait(sock.read_buf(&mut inbuf))) => r?,
                     msg = rx.recv() => {
-                        if let Some(msg) = msg {
-                            encode_message(self.v3, &msg, &mut out);
-                            // Drain what else is waiting into the same write.
-                            while out.len() < FLUSH_AT {
-                                match rx.try_recv() {
-                                    Ok(m) => encode_message(self.v3, &m, &mut out),
-                                    Err(_) => break,
-                                }
+                        let sub = self.sub.as_ref();
+                        let mut next = msg;
+                        while let Some(msg) = next {
+                            if sending.reserve(&mut out, msg.bytes()).is_err() {
+                                return Ok(());
                             }
-                            sock.write_all(&out).await?;
+                            encode_message(self.v3, &msg, &mut out);
+                            if let Some(sub) = sub {
+                                sub.took(&msg);
+                            }
+                            // Drain what else is waiting into the same write.
+                            next = if out.len() < FLUSH_AT { rx.try_recv().ok() } else { None };
+                        }
+                        if !out.is_empty() {
+                            send(&mut sock, &out, None, &sending, sub.map(|s| &*s.cut)).await?;
                             out.clear();
+                            sending.shrink(&mut out, 16 * 1024);
                         }
                         if self.sub.as_ref().is_some_and(|s| s.overflowed.load(Ordering::Acquire)) {
                             return Ok(());
@@ -671,8 +765,18 @@ impl Conn {
                         continue;
                     }
                 }
+            } else if let Some(by) = login_by {
+                // Asked first: a client that keeps sending is always ready,
+                // and a read that is ready is taken before the time is.
+                if tokio::time::Instant::now() >= by {
+                    return Ok(());
+                }
+                match tokio::time::timeout_at(by, self.receiving.wait(sock.read_buf(&mut inbuf))).await {
+                    Ok(n) => n?,
+                    Err(_) => return Ok(()),
+                }
             } else {
-                sock.read_buf(&mut inbuf).await?
+                self.queue_room.wait(self.receiving.wait(sock.read_buf(&mut inbuf))).await?
             };
             if n == 0 {
                 return Ok(());
@@ -696,7 +800,7 @@ impl Conn {
                         commands_run += 1;
                         let mark = out.len();
                         flow = self
-                            .execute(queued.spec, &held[queued.start..queued.end], &mut out, &mut sock)
+                            .execute(queued.spec, &held[queued.start..queued.end], &mut out, &mut sock, &mut sending)
                             .await?;
                         match self.reply_mode {
                             ReplyMode::On => {}
@@ -714,7 +818,8 @@ impl Conn {
                             break 'batch;
                         }
                         if out.len() >= FLUSH_AT {
-                            sock.write_all(&out).await?;
+                            let cut = self.sub.as_ref().map(|s| &*s.cut);
+                            send(&mut sock, &out, login_by.filter(|_| !self.authed), &sending, cut).await?;
                             out.clear();
                         }
                     }
@@ -743,15 +848,23 @@ impl Conn {
                 self.handle.inner().stats.count_commands(commands_run);
             }
             if !out.is_empty() {
-                sock.write_all(&out).await?;
+                let cut = self.sub.as_ref().map(|s| &*s.cut);
+                send(&mut sock, &out, login_by.filter(|_| !self.authed), &sending, cut).await?;
                 out.clear();
             }
             if flow == Flow::Close {
-                let _ = sock.shutdown().await;
+                let _ = match login_by {
+                    Some(by) => tokio::time::timeout_at(by, sock.shutdown()).await.unwrap_or(Ok(())),
+                    None => sock.shutdown().await,
+                };
                 return Ok(());
             }
             inbuf.drain(..pos);
-            if inbuf.len() > MAX_QUERY {
+            if self.queued > 0 && self.multi.is_none() {
+                self.queued = 0;
+                self.queue_room.let_go();
+            }
+            if inbuf.len() > SHARED_QUERY && inbuf.len() > max_query() {
                 let _ = sock
                     .write_all(b"-ERR Protocol error: query buffer limit exceeded\r\n")
                     .await;
@@ -763,6 +876,7 @@ impl Conn {
             }
             if out.capacity() > 1024 * 1024 {
                 out = Vec::with_capacity(16 * 1024);
+                sending.let_go();
             }
         }
     }
@@ -771,7 +885,7 @@ impl Conn {
 
 fn encode_message(v3: bool, msg: &Message, out: &mut Vec<u8>) {
     {
-        let mut r = Resp { out, v3 };
+        let mut r = Resp::new(out, v3);
         match msg {
             Message::Message { channel, data } => {
                 push_header(&mut r, 3);
@@ -894,9 +1008,10 @@ impl Conn {
         args: &[&[u8]],
         out: &mut Vec<u8>,
         sock: &mut Sock,
+        sending: &mut Receiving,
     ) -> io::Result<Flow> {
-        let v3 = self.v3;
-        let mut r = Resp { out, v3 };
+        let mark = out.len();
+        let mut r = Resp::bounded(out, self.v3, sending);
         let Some(spec) = spec else {
             if self.multi.is_some() {
                 self.multi_failed = true;
@@ -962,6 +1077,13 @@ impl Conn {
                 r.error(&format!("ERR Command not allowed inside a transaction: '{}'", spec.name));
                 return Ok(Flow::Continue);
             }
+            // With what a queued argument costs besides its bytes.
+            self.queued += args.iter().map(|a| a.len() + 48).sum::<usize>();
+            if let Err(e) = self.queue_room.hold(self.queued) {
+                self.multi_failed = true;
+                r.error(&format!("OOM {e}"));
+                return Ok(Flow::Continue);
+            }
             self.multi
                 .as_mut()
                 .expect("in multi")
@@ -970,7 +1092,9 @@ impl Conn {
             return Ok(Flow::Continue);
         }
         if spec.is(CONN) {
-            return self.connection_command(spec, args, &mut r).await;
+            let flow = self.connection_command(spec, args, &mut r).await?;
+            r.finish(mark);
+            return Ok(flow);
         }
         if spec.is(SERVER) {
             match spec.cmd {
@@ -1001,6 +1125,7 @@ impl Conn {
                 }
                 _ => super::server::run_as(spec, &self.handle, self.db, args, &mut r, self.process_admin),
             }
+            r.finish(mark);
             return Ok(Flow::Continue);
         }
         if spec.is(BLOCKING) {
@@ -1009,12 +1134,16 @@ impl Conn {
         // A write on a replicating node is recorded for the peers. The one
         // thing a write pays when it is not is the relaxed load of the gate;
         // a read pays nothing.
+        if spec.is(WRITE) {
+            r.room = None;
+        }
         if spec.is(WRITE) && self.repl.is_active() {
             super::repl::run_write(&self.repl, &self.store, self.db, spec, args, &mut r);
             return Ok(Flow::Continue);
         }
         let mut access = Direct { store: &self.store, now: self.now };
         commands::run(spec, &mut access, args, &mut r);
+        r.finish(mark);
         Ok(Flow::Continue)
     }
 
@@ -1063,7 +1192,7 @@ impl Conn {
                     self.process_admin = false;
                     // Back to the default database: the next AUTH says which.
                     let default = self.served.default.clone();
-                    self.switch(default, None);
+                    self.switch(default, Default::default());
                 }
                 r.simple("RESET");
             }
@@ -1196,12 +1325,8 @@ impl Conn {
 
     fn subscriber(&mut self) -> Subscriber {
         if self.sub.is_none() {
-            let (tx, rx) = mpsc::channel(QUEUE);
-            self.sub = Some(Subscriber {
-                id: self.id,
-                tx,
-                overflowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            });
+            let (sub, rx) = Subscriber::new(self.id);
+            self.sub = Some(sub);
             self.rx = Some(rx);
         }
         self.sub.clone().expect("just made")
@@ -1251,7 +1376,7 @@ impl Conn {
     /// Moves the connection to `database`'s store. A login to another
     /// database leaves nothing of the one before reachable: its
     /// subscriptions end, its `WATCH`es go, and `SELECT` starts again at 0.
-    fn switch(&mut self, database: rclite::Arc<Database>, session: Option<crate::core::database::catalog::SessionGuard>) {
+    fn switch(&mut self, database: rclite::Arc<Database>, session: crate::core::listen::Attached) {
         if !rclite::Arc::ptr_eq(&database, &self.database) {
             self.unsubscribe_all();
             self.sub = None;
@@ -1270,6 +1395,8 @@ impl Conn {
             self.store = self.handle.db(0).clone();
         }
         self.session = session;
+        self.receiving.of(&self.database.name);
+        self.queue_room.of(&self.database.name);
     }
 
     async fn hello(&mut self, args: &[&[u8]], r: &mut Resp<'_>) {
@@ -1441,6 +1568,11 @@ impl Conn {
         for (spec, args) in specs.iter().zip(&queue) {
             let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
             let mark = r.out.len();
+            if passed_over(spec, r) {
+                r.finish(mark);
+                continue;
+            }
+            let room = if spec.is(WRITE) { r.room.take() } else { None };
             if spec.cmd == Cmd::FlushAll {
                 // This database through the held locks; the others directly.
                 for d in (0..DATABASES).filter(|&d| d != self.db) {
@@ -1464,6 +1596,10 @@ impl Conn {
             } else {
                 commands::run(spec, &mut pinned, &refs, r);
             }
+            if room.is_some() {
+                r.room = room;
+            }
+            r.finish(mark);
             if capture && spec.is(WRITE) {
                 if let Some((reply, _)) = super::repl::parse_reply(&r.out[mark..]) {
                     shipped.extend(super::repl::effects(spec, &refs, &reply, &mut |key| pinned.live_expiry(key)));
@@ -1480,12 +1616,12 @@ impl Conn {
         let timeout_arg = args[args.len() - 1];
         let timeout = match commands::parse_float(timeout_arg) {
             Some(t) if t < 0.0 => {
-                Resp { out, v3: self.v3 }.error("ERR timeout is negative");
+                Resp::new(out, self.v3).error("ERR timeout is negative");
                 return Ok(Flow::Continue);
             }
             Some(t) if t.is_finite() => t,
             _ => {
-                Resp { out, v3: self.v3 }.error("ERR timeout is not a float or out of range");
+                Resp::new(out, self.v3).error("ERR timeout is not a float or out of range");
                 return Ok(Flow::Continue);
             }
         };
@@ -1501,7 +1637,7 @@ impl Conn {
         let stats = &self.handle.inner().stats;
         loop {
             {
-                let mut r = Resp { out, v3: self.v3 };
+                let mut r = Resp::new(out, self.v3);
                 let answered = if self.repl.is_active() {
                     super::repl::bpop_attempt(&self.repl, &self.store, self.db, spec, args, &mut r)
                 } else {
@@ -1559,7 +1695,7 @@ impl Conn {
                 for k in &keys {
                     waiters.wake(k, 1);
                 }
-                let mut r = Resp { out, v3: self.v3 };
+                let mut r = Resp::new(out, self.v3);
                 match spec.cmd {
                     Cmd::BLPop | Cmd::BRPop => r.null_array(),
                     _ => r.null(),
@@ -1616,9 +1752,29 @@ fn push_header(r: &mut Resp<'_>, n: usize) {
     }
 }
 
+/// Whether a transaction's next command is refused and not run: its replies
+/// are held until the last, and have reached what they may be together. A
+/// command that writes always runs, for those before it did.
+fn passed_over(spec: &Spec, r: &mut Resp<'_>) -> bool {
+    !spec.is(WRITE) && r.out.len() >= crate::core::large_memory::LARGE && !r.fits(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transaction_without_reply_room_still_writes() {
+        let (get, set) = (commands::lookup(b"get").unwrap(), commands::lookup(b"set").unwrap());
+        let mut room = Receiving::default();
+        let mut out = Vec::new();
+        let mut r = Resp::bounded(&mut out, false, &mut room);
+        r.full = true;
+        assert!(!passed_over(get, &mut r), "a small reply asks for nothing");
+        r.out.resize(crate::core::large_memory::LARGE, 0);
+        assert!(passed_over(get, &mut r));
+        assert!(!passed_over(set, &mut r));
+    }
 
     fn parsed(buf: &[u8]) -> (Frame, Vec<Vec<u8>>) {
         let mut args = SmallVec::new();
@@ -1746,6 +1902,16 @@ mod tests {
         let (names, ended) = window_at(&buf, &mut pos, false, false);
         assert!(names.is_empty());
         assert!(matches!(ended, Some(Frame::Error(_))), "{ended:?}");
+    }
+
+    #[test]
+    fn a_client_id_on_a_shared_server_counts_nothing() {
+        let (a, b) = (client_id(true), client_id(true));
+        assert!(a >= 1 && a < 1 << 53 && b >= 1 && b < 1 << 53, "{a} {b}");
+        assert_ne!(a, b);
+        assert!(a.abs_diff(b) > 1, "they follow each other");
+        let counted = client_id(false);
+        assert!(client_id(false) > counted);
     }
 
     #[test]

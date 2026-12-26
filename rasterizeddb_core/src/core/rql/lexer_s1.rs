@@ -240,7 +240,7 @@ pub(crate) fn conflict_update_at(query: &str) -> Option<usize> {
 /// clause, so it is moved back onto the `INSERT`. Cutting at `ON CONFLICT` and
 /// discarding the rest would have dropped it, and the caller would have got no
 /// rows back from a statement that asked for them.
-fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
+pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
     // The clause is found as `ON CONFLICT` in the uppercased text; a statement
     // that holds it nowhere, in any case, skips the copy. Every `INSERT` asks.
     if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"ON CONFLICT") {
@@ -457,7 +457,8 @@ fn normalize_table_name(raw: &str) -> String {
 /// Removes `--` line comments and `/* … */` block comments.
 ///
 /// Text inside a string literal or a quoted identifier is data, so a `--` there
-/// is left alone.
+/// is left alone. Block comments nest, as PostgreSQL's do
+/// (`sql_scan::CommentEnds`).
 pub fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
     // Only a `--` or a `/*` starts what this removes, so text holding neither,
@@ -483,6 +484,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(sql.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut comments = crate::core::sql_scan::CommentEnds::default();
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -508,11 +510,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            i = comments.end(bytes, i);
             // A block comment separates tokens, exactly as whitespace would.
             out.push(b' ');
             continue;
@@ -530,6 +528,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
 }
 
 pub fn recognize_query_purpose(query: &str) -> Option<QueryPurpose> {
+    crate::core::stack_limit::must();
     // Every SQL client terminates a statement with a semicolon. Stripping it
     // once here covers every statement kind, rather than each clause parser
     // having to tolerate one — the `WHERE` lexer rejected it as an unexpected
@@ -660,7 +659,7 @@ fn recognize_surface_statement(query_trimmed: &str) -> Option<QueryPurpose> {
 /// SQL's own statements, by their opening keywords.
 /// `query` with the whitespace between its first three words (letters only)
 /// made one space; `None` when it already is.
-fn opening_keywords_spaced(query: &str) -> Option<String> {
+pub(crate) fn opening_keywords_spaced(query: &str) -> Option<String> {
     let bytes = query.as_bytes();
     let mut i = 0usize;
     let mut words = 0;
@@ -695,10 +694,19 @@ fn opening_keywords_spaced(query: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `query` (in capitals) opens with the words `verb`, the last of
+/// them whole: `UPDATEX t` is no `UPDATE`. A name's quote, a parenthesis or
+/// a `*` may follow at once.
+fn opens_with(query: &[u8], verb: &[u8]) -> bool {
+    simd_compare_strings(query, verb, &ComparerOperation::StartsWith)
+        && query
+            .get(verb.len())
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii()))
+}
+
 fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<QueryPurpose> {
-    use ComparerOperation::StartsWith;
     use QueryPurpose::*;
-    if simd_compare_strings(query_bytes, b"VACUUM", &StartsWith) {
+    if opens_with(query_bytes, b"VACUUM") {
         // `VACUUM`, `VACUUM FULL`, `VACUUM t`, `VACUUM FULL t`. Postgres also
         // accepts a parenthesised option list and a column list; neither adds
         // anything this engine can act on, so both are ignored rather than
@@ -743,22 +751,22 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         }
 
         Some(Vacuum(VacuumRequest { table_name, full, recompress }))
-    } else if simd_compare_strings(query_bytes, b"CREATE INDEX", &StartsWith)
+    } else if opens_with(query_bytes, b"CREATE INDEX")
         && (crate::core::rql::path_index::parse_create(query_trimmed).is_some()
             || crate::core::index::ddl::parse_create(query_trimmed).is_some())
     {
         Some(CreateIndex(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"DROP INDEX", &StartsWith) {
+    } else if opens_with(query_bytes, b"DROP INDEX") {
         Some(DropIndex(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"CREATE TABLE", &StartsWith)
+    } else if opens_with(query_bytes, b"CREATE TABLE")
         || crate::core::rql::ledger_ddl::split(query_trimmed).is_some()
     {
         // `CREATE LEDGER TABLE` and `CREATE VAULT` too: the executor turns
         // them into the plain create they stand for (`ledger_ddl`).
         Some(CreateTable(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"DROP TABLE", &StartsWith) {
+    } else if opens_with(query_bytes, b"DROP TABLE") {
         Some(DropTable(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"ALTER TABLE", &StartsWith) {
+    } else if opens_with(query_bytes, b"ALTER TABLE") {
         let upper = query_trimmed.to_ascii_uppercase();
         // Every `ALTER TABLE` is routed to the one handler, which decides what
         // the statement asks for. Matching on `ADD COLUMN` and friends left
@@ -771,16 +779,16 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         } else {
             Some(AddColumn(query_trimmed.to_string()))
         }
-    } else if simd_compare_strings(query_bytes, b"TRUNCATE", &StartsWith)
+    } else if opens_with(query_bytes, b"TRUNCATE")
         && query_bytes.get(b"TRUNCATE".len()).is_none_or(|b| b.is_ascii_whitespace())
     {
         Some(Truncate(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"LOCK", &StartsWith) {
+    } else if opens_with(query_bytes, b"LOCK") {
         match crate::core::rql::row_lock::parse_lock_table(query_trimmed) {
             Some(outcome) => Some(LockTable(outcome)),
             None => None,
         }
-    } else if simd_compare_strings(query_bytes, b"INSERT INTO", &StartsWith) {
+    } else if opens_with(query_bytes, b"INSERT INTO") {
         if let Some(table_name_extract) = query_trimmed.split_whitespace().nth(2) {
             let (query, on_conflict_do_nothing, on_conflict_update, on_conflict_target) =
                 split_on_conflict(query_trimmed);
@@ -794,32 +802,36 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         } else {
             None
         }
-    } else if simd_compare_strings(query_bytes, b"UPDATE", &StartsWith) {
+    } else if opens_with(query_bytes, b"UPDATE") {
         Some(UpdateRow(unqualify_write_target(query_trimmed, 1)))
-    } else if simd_compare_strings(query_bytes, b"DELETE FROM", &StartsWith) {
+    } else if opens_with(query_bytes, b"DELETE FROM") {
         Some(DeleteRow(unqualify_write_target(query_trimmed, 2)))
-    } else if simd_compare_strings(query_bytes, b"SELECT", &StartsWith) {
+    } else if opens_with(query_bytes, b"SELECT") {
         // Extract table name after the statement's own "FROM".
         //
         // Depth-aware, because a select item may contain one: `EXTRACT(EPOCH
         // FROM ts)` made the table name `ts)`, which then failed as "relation
         // does not exist" — naming nothing the author wrote, about a statement
         // whose real `FROM` names a table that is there.
-        let tokens: Vec<&str> = query_trimmed.split_whitespace().collect();
-        let from_index = {
+        // The word after it, `None` within when nothing follows. The words are
+        // read one by one: a list of them all took twice a long text's size.
+        let mut tokens = query_trimmed.split_whitespace();
+        let after_from: Option<Option<&str>> = {
             let mut depth = 0i32;
             let mut quote: Option<char> = None;
             let mut found = None;
-            for (at, token) in tokens.iter().enumerate() {
+            let mut previous = "";
+            while let Some(token) = tokens.next() {
                 // Not the `FROM` of `a IS [NOT] DISTINCT FROM b`.
                 if depth == 0
                     && quote.is_none()
                     && token.eq_ignore_ascii_case("FROM")
-                    && !at.checked_sub(1).is_some_and(|p| tokens[p].eq_ignore_ascii_case("DISTINCT"))
+                    && !previous.eq_ignore_ascii_case("DISTINCT")
                 {
-                    found = Some(at);
+                    found = Some(tokens.next());
                     break;
                 }
+                previous = token;
                 for c in token.chars() {
                     match quote {
                         Some(q) => {
@@ -838,8 +850,8 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
             }
             found
         };
-        if let Some(from_index) = from_index {
-            if let Some(table_name_extract) = tokens.get(from_index + 1) {
+        if let Some(after_from) = after_from {
+            if let Some(table_name_extract) = after_from {
                 Some(QueryRows(QueryRowsData {
                     table_name: normalize_table_name(table_name_extract),
                     query: query_trimmed.to_string(),
@@ -911,6 +923,10 @@ mod strip_comment_tests {
             "SELECT 1 \nFROM t"
         );
         assert_eq!(strip_sql_comments("SELECT /* mid */ 1"), "SELECT   1");
+        // One inside another, and one that is not closed so.
+        assert_eq!(strip_sql_comments("SELECT /* a /* b */ c */ 1 /* d */"), "SELECT   1  ");
+        assert_eq!(strip_sql_comments("/* a /* b */ SELECT 1 /* c */"), "  SELECT 1  ");
+        assert_eq!(strip_sql_comments("SELECT 1 /* open"), "SELECT 1  ");
         // A `--` inside a literal is data, not a comment.
         assert_eq!(
             strip_sql_comments("SELECT '-- not a comment'"),
