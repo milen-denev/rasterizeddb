@@ -48,13 +48,11 @@ pub(super) async fn taken_for_a_table(database: &Arc<Database>, state: &SessionS
         || !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty())
 }
 
-/// The sequence `stmt` would give a SERIAL or identity column of `table`, by
-/// making or renaming the table or adding the column, when a column of
-/// another role's table has the sequence of that name: `fj.k_no` and
-/// `fj_k.no` both have `fj_k_no_seq`. The two tables count together, so a
-/// high number in the one left the other none. The names there are before
-/// `stmt` runs stay; a superuser may make more. PostgreSQL gives the second
-/// sequence a name of its own.
+/// What `sequence_catalog::numbers_of_another` refuses of a table made or a
+/// column added, for an `ALTER TABLE` before it runs: a rename, by which a
+/// column's sequence would take the name of one that a column of another
+/// role's table has, and `ADD COLUMN … SERIAL`, whose sequence is a step
+/// before the column's.
 pub(super) async fn numbers_of_another(
     database: &Arc<Database>,
     state: &SessionState,
@@ -62,45 +60,27 @@ pub(super) async fn numbers_of_another(
     ddl: &crate::core::rql::views::TableDdl,
 ) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
-    use crate::core::rql::views::TableDdl;
-    use crate::core::sql_scan::contains_ignore_ascii_case as has;
-    let (table, new_name) = match ddl {
-        TableDdl::Create { name, .. } if !database.has_table(name) => (name, None),
-        TableDdl::Alter { name, rename_to } => (name, rename_to.as_ref()),
-        _ => return None,
+    let crate::core::rql::views::TableDdl::Alter { name: table, rename_to } = ddl else {
+        return None;
     };
-    let numbers = has(stmt, b"SERIAL") || has(stmt, b"IDENTITY");
-    if state.principal.may_administer() || !(numbers || new_name.is_some()) {
+    if state.principal.may_administer() {
         return None;
     }
     let tx = state.current_tx();
     let gone = dropped_in_block(database, tx);
     let mut read = sequence_catalog::implicit_sequences(database);
     read.retain(|(s, t, _)| sequence::serial_column_of(t, s).is_some() && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)));
-    let mut made: Vec<String> = Vec::new();
-    if let Some(to) = new_name {
-        made.extend(
-            read.iter()
-                .filter(|(_, t, _)| t == table)
-                .filter_map(|(s, _, _)| Some(sequence::sequence_name(to, sequence::serial_column_of(table, s)?))),
-        );
-    } else {
-        // A column the statement gives numbers, of whichever the name is made.
-        let words = stmt.to_ascii_lowercase();
-        let named = |c: &str| {
-            words.match_indices(c).any(|(at, _)| {
-                let part = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-                let its = words[at + c.len()..].split(',').next().unwrap_or("");
-                !part(words.as_bytes().get(at.wrapping_sub(1)))
-                    && !part(words.as_bytes().get(at + c.len()))
-                    && (has(its, b"SERIAL") || has(its, b"IDENTITY"))
-            })
-        };
-        made.extend(read.iter().filter(|(_, t, _)| t != table).filter_map(|(s, _, _)| {
-            let column = sequence::serial_column_of(table, s)?;
-            named(&column.to_ascii_lowercase()).then(|| s.clone())
-        }));
-    }
+    let made: Vec<String> = match rename_to {
+        Some(to) => read
+            .iter()
+            .filter(|(_, t, _)| t == table)
+            .filter_map(|(s, _, _)| Some(sequence::sequence_name(to, sequence::serial_column_of(table, s)?)))
+            .collect(),
+        None => crate::core::rql::lexer_alter::serial_add_column(stmt)
+            .and_then(|(create, _)| create.rsplit(' ').next().map(str::to_string))
+            .into_iter()
+            .collect(),
+    };
     read.retain(|(s, t, _)| t != table && made.contains(s));
     if read.is_empty() {
         return None;

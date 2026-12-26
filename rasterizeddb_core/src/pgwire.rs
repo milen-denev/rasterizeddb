@@ -12745,7 +12745,7 @@ where
         }
         return Ok(true);
     }
-    // Nor one whose numbers come from the sequence of another role's table.
+    // Nor give a column of its own the sequence of another role's table.
     if let Some((code, message)) = Box::pin(sequence_statements::numbers_of_another(database, state, stmt, &ddl)).await {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
@@ -12902,6 +12902,8 @@ where
         asked: sequence_statements::asked_of(database, state),
     };
     sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
+    // Whose tables it makes, by steps of the engine's own too.
+    let maker = (!state.principal.may_administer() && !state.engines_job).then(|| state.principal.name.clone());
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`), and whether it is the operator who does:
     // where customers share the server, its own login, no role that reached
@@ -12915,10 +12917,13 @@ where
         speaks,
         crate::core::rql::sequence::session::scoped(
             scope,
-            describing(
-                database,
-                stmt,
-                Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+            crate::core::rql::sequence::session::made_by(
+                maker,
+                describing(
+                    database,
+                    stmt,
+                    Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                ),
             ),
         ),
     )

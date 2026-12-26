@@ -550,12 +550,6 @@ where
             Err(e) => return fail_statement(state, stream, "XX000", &e).await,
         }
     }
-    if let Statement::CreateParent { name, if_not_exists, table_sql, .. } = &statement {
-        let ddl = crate::core::rql::views::TableDdl::Create { name: name.clone(), if_not_exists: *if_not_exists };
-        if let Some((code, message)) = Box::pin(sequence_statements::numbers_of_another(database, state, table_sql, &ddl)).await {
-            return fail_statement(state, stream, code, &message).await;
-        }
-    }
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,

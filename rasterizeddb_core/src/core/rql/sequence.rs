@@ -863,6 +863,22 @@ pub mod session {
         SCOPE.try_with(|s| s.database).ok()
     }
 
+    tokio::task_local! {
+        static MAKER: Option<String>;
+    }
+
+    /// Runs `fut`, a statement of `role`'s and the engine's own steps for it;
+    /// `None` for a superuser's and for the engine's jobs.
+    pub(crate) async fn made_by<F: std::future::Future>(role: Option<String>, fut: F) -> F::Output {
+        MAKER.scope(role, fut).await
+    }
+
+    /// Whose tables the statement running makes: [`made_by`]'s, or who its
+    /// calls are asked of where no session runs it (the native autocommit path).
+    pub(crate) fn maker() -> Option<String> {
+        MAKER.try_with(Clone::clone).unwrap_or_else(|_| asked().map(|asked| asked.role().to_string()))
+    }
+
     /// Whose rights the statement's calls are held to, if anyone's.
     pub(crate) fn asked() -> Option<Arc<crate::core::rql::sequence_rights::Asked>> {
         SCOPE.try_with(|s| s.asked.clone()).ok().flatten()

@@ -22979,6 +22979,17 @@ async fn execute_alter_table_action(
             {
                 return ddl_error("column names beginning with __null_ are reserved");
             }
+            if let Some(expression) = &default
+                && let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                    &database,
+                    &plan.table_name,
+                    std::iter::once((name.as_str(), expression.as_str())),
+                    Some(tx),
+                ))
+                .await
+            {
+                return ddl_error(&e);
+            }
             // A dropped column keeps its slot in the row layout but is no
             // longer a column, so it must not block one of the same name.
             let exists = schema
@@ -24324,7 +24335,19 @@ async fn execute_alter_table_action(
             // arm, reported done and doing nothing, so a restored identity
             // column had no default and every insert failed NOT NULL.
             if first == "ADD" {
-                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim()) {
+                let added = add_identity(&plan.table_name, &schema, &field, detail[3..].trim());
+                if let Ok(entry) = &added
+                    && let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                        &database,
+                        &plan.table_name,
+                        std::iter::once((entry.column.as_str(), entry.expression.as_str())),
+                        Some(tx),
+                    ))
+                    .await
+                {
+                    return ddl_error(&e);
+                }
+                return match added {
                     Ok(entry) => match database
                         .reload_with(&plan.table_name, |old| async move {
                             crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
@@ -28974,6 +28997,16 @@ async fn execute_with_need_inner(
                 // table. Anything new in this function belongs behind a call.
                 if create_table_already_satisfied(&create_table, &database) {
                     return ddl_ok(0);
+                }
+                if let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                    &database,
+                    &create_table.table_name,
+                    create_table.defaults.iter().map(|d| (d.column.as_str(), d.expression.as_str())),
+                    Some(tx),
+                ))
+                .await
+                {
+                    return ddl_error(&e);
                 }
                 let mut create_table = create_table;
                 if let Err(e) = resolve_default_referenced_columns(&database, &mut create_table) {

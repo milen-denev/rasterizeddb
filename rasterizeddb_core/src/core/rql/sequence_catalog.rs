@@ -912,6 +912,51 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
     out
 }
 
+/// The refusal when a column of `table` that `defaults` are for would take its
+/// numbers from the sequence of a column of another role's table: `fj.k_no`
+/// and `fj_k.no` both have `fj_k_no_seq`. The two tables count together, so a
+/// high number in the one left the other none. Asked of the role making the
+/// table or the column ([`sequence::session::maker`]), a superuser may; the
+/// names there are already stay. PostgreSQL gives the second sequence a name
+/// of its own.
+///
+/// Read from the defaults as the engine keeps them, whatever the statement
+/// that declares them looked like and whichever way it came.
+pub(crate) async fn numbers_of_another<'a>(
+    database: &Arc<Database>,
+    table: &str,
+    defaults: impl Iterator<Item = (&'a str, &'a str)>,
+    tx: Option<TxId>,
+) -> Option<String> {
+    use crate::core::rql::privileges;
+    let made: Vec<String> = defaults
+        .filter_map(|(column, expression)| {
+            sequence::read_by_default(expression).filter(|name| *name == sequence::sequence_name(table, column))
+        })
+        .collect();
+    if made.is_empty() {
+        return None;
+    }
+    let role = sequence::session::maker()?;
+    let gone = tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default();
+    let mut read = implicit_sequences(database);
+    read.retain(|(s, t, _)| {
+        t != table
+            && made.contains(s)
+            && sequence::serial_column_of(t, s).is_some()
+            && !gone.iter().any(|g| g.eq_ignore_ascii_case(t))
+    });
+    if read.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(e),
+    };
+    let (name, _, _) = read.iter().find(|(_, t, _)| privileges::owner_of(&rows, t) != Some(role.as_str()))?;
+    Some(format!("relation \"{name}\" already exists"))
+}
+
 /// Whether `name` is a sequence `tx` can see: an explicit one, or one a
 /// column default reads.
 pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
