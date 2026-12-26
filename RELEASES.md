@@ -72,6 +72,7 @@ On a server with a tenancy policy:
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.
 - **A sequence that an open transaction block drops or renames goes on for the others.** Other sessions were given its values from 1 again while the block had dropped it, and after a `ROLLBACK` too.
 - **A sequence that was made in a transaction block does not start over after a restart.** Its first values could be given a second time.
+- **`COMMENT ON FUNCTION f()` no longer runs the function.** A PL/pgSQL function without arguments was run by it, and by `ALTER FUNCTION f() …`, `SECURITY LABEL ON FUNCTION f()`, `CREATE CAST … WITH FUNCTION f()` and `CREATE EVENT TRIGGER … EXECUTE FUNCTION f()`, which answer 42601, and what it wrote stayed. A comment on a trigger function or on one with arguments is accepted now; as before, comments on functions are not stored.
 - **On ARM servers a reader no longer sees a row while it is being written in place.**
 - **The repair of a damaged row from a peer** cannot write over a row that a compaction moved there meanwhile.
 

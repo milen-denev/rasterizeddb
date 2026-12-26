@@ -294,6 +294,20 @@ impl<'a> Sites<'a> {
         if BEFORE_COLUMNS.contains(&word.as_str()) || word == "returns" {
             return true;
         }
+        // `COMMENT ON FUNCTION f(…)`, `ALTER ROUTINE f(…)`, `CREATE CAST … WITH
+        // FUNCTION f(…)`: the function is named, with the types of its
+        // arguments. (What a trigger executes is left as it was.)
+        if matches!(word.as_str(), "function" | "procedure" | "routine" | "aggregate") && self.is_outermost(last) {
+            let named = match opening[0].as_str() {
+                "comment" => opening[1] == "on",
+                "security" => opening[1] == "label",
+                "create" => matches!(opening[1].as_str(), "cast" | "event"),
+                verb => matches!(verb, "alter" | "drop" | "reindex"),
+            };
+            if named {
+                return true;
+            }
+        }
         match self.tokens[last].kind {
             // `IF NOT EXISTS n (`.
             Kind::Word if word == "exists" => return self.before(last, 1) == "not" && self.before(last, 2) == "if",
@@ -509,6 +523,36 @@ mod tests {
         assert!(no_call("SELECT TRIM( TRAILING ('x') FROM a)", "TRAILING"));
         for sql in ["SELECT left(a, 1)", "SELECT 1 + left(a, 1)", "SELECT a FROM t WHERE left(a, 1) = 'x'"] {
             assert!(!no_call(sql, "left"), "{sql}");
+        }
+    }
+
+    /// A statement about a function names it, and runs nothing.
+    #[test]
+    fn a_function_a_statement_is_about_is_not_called() {
+        for sql in [
+            "COMMENT ON FUNCTION f() IS 'x'",
+            "comment on function public.f(int) is 'x'",
+            "COMMENT ON AGGREGATE f(int) IS NULL",
+            "ALTER FUNCTION f() STABLE",
+            "ALTER ROUTINE public.f() RENAME TO g",
+            "ALTER EXTENSION e ADD FUNCTION f()",
+            "DROP PROCEDURE f()",
+            "SECURITY LABEL ON FUNCTION f() IS 'x'",
+            "CREATE CAST (a AS b) WITH FUNCTION f(a)",
+            "CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION f()",
+            "REINDEX FUNCTION f()",
+        ] {
+            assert!(no_call(sql, if sql.contains("public.f") { "public.f" } else { "f" }), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE t ADD COLUMN a int DEFAULT f()",
+            "ALTER TABLE t ALTER COLUMN a TYPE int USING f()",
+            "CREATE TABLE t (a int CHECK (a > f()))",
+            "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "SELECT function, f() FROM t",
+            "SELECT 1; SELECT f()",
+        ] {
+            assert!(!no_call(sql, "f"), "{sql}");
         }
     }
 

@@ -5203,3 +5203,48 @@ async fn a_columns_sequence_is_not_shared_with_another_roles_table() {
     ok(&db, &mut s, "CREATE TABLE fj_k (no SERIAL, v INT)").await;
     ok(&db, &mut s, "INSERT INTO fj_k (v) VALUES (1)").await;
 }
+
+/// A statement about a function runs nothing of it: `COMMENT ON FUNCTION
+/// purge()` deleted what `purge` deletes, as whoever wrote the comment, and
+/// an `ALTER FUNCTION` that is refused did too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_not_run_by_a_statement_about_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE TABLE orders (id INT PRIMARY KEY)",
+        "INSERT INTO orders VALUES (1), (2)",
+        "CREATE FUNCTION purge() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM orders; END $$",
+        "CREATE FUNCTION purge_of(a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN DELETE FROM orders; RETURN a; END $$",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for who in [Some("app"), None] {
+        act_as(&mut s, who);
+        for sql in [
+            "COMMENT ON FUNCTION purge() IS 'by hand only'",
+            "COMMENT ON FUNCTION public.purge() IS NULL",
+            "COMMENT ON FUNCTION purge_of(int) IS 'x'",
+            "COMMENT ON FUNCTION tf() IS 'x'",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        for sql in [
+            "ALTER FUNCTION purge() STABLE",
+            "ALTER ROUTINE purge() SET search_path = public",
+            "SECURITY LABEL ON FUNCTION purge() IS 'x'",
+            "CREATE CAST (int AS text) WITH FUNCTION purge()",
+            "CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION purge()",
+        ] {
+            refused(&db, &mut s, sql).await;
+        }
+        assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("2"), "{who:?}");
+    }
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "SELECT purge()").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("0"));
+}
