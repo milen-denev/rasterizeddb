@@ -671,12 +671,20 @@ async fn run_statements(
     if crate::core::stack_limit::low() {
         return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
     }
+    // What a failure here takes back: all of it in a transaction block, and
+    // in a trigger, whose writes are its statement's. The body of a function
+    // or a `DO` block outside one has committed what it wrote, and is not
+    // asked between its statements, or its caller is told of a failure and
+    // writes again.
+    let undone = !ctx.trigger.table.is_empty() || state.transaction.is_some();
     // Every turn of a loop runs its body here, an empty one too.
-    if let Err(e) = crate::core::cancel::step().await {
+    let asked = if undone { crate::core::cancel::step().await } else { crate::core::cancel::turn().await };
+    if let Err(e) = asked {
         return Ok(Err(stopped(e)));
     }
     for (n, stmt) in stmts.iter().enumerate() {
         if n > 0
+            && undone
             && let Err(e) = crate::core::cancel::step().await
         {
             return Ok(Err(stopped(e)));

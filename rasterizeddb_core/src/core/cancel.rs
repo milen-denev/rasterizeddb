@@ -134,6 +134,8 @@ pub struct StatementCancel {
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     /// What its passes read of long texts ([`text_read`]).
     text_read: AtomicU64,
+    /// Bodies and turns of loops its PL/pgSQL ran ([`turn`]).
+    turns: AtomicU64,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
     unbroken: std::sync::atomic::AtomicU32,
     /// Relations made for this statement alone and not dropped yet
@@ -255,6 +257,7 @@ impl StatementCancel {
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
             text_read: AtomicU64::new(0),
+            turns: AtomicU64::new(0),
             unbroken: std::sync::atomic::AtomicU32::new(0),
             temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
@@ -738,6 +741,25 @@ pub fn tripped() -> Option<CancelReason> {
 pub async fn step() -> Result<(), EvalError> {
     if let Some(reason) = tripped() {
         return Err(reason.eval_error());
+    }
+    tokio::task::consume_budget().await;
+    Ok(())
+}
+
+/// What a statement's PL/pgSQL may run of bodies and turns of loops before
+/// they ask.
+const TURNS_FREELY: u64 = 100;
+
+/// [`step`] for the body of a function or a `DO` block, or a turn of a loop
+/// in one. Outside a transaction block what the body wrote is committed as it
+/// goes, so a body that has all but ended is not failed for the time its last
+/// write took: only one that runs on, statement after statement, is.
+pub async fn turn() -> Result<(), EvalError> {
+    let asks = STATEMENT_CANCEL
+        .try_with(|c| c.turns.fetch_add(1, Ordering::Relaxed) >= TURNS_FREELY)
+        .unwrap_or(false);
+    if asks {
+        return step().await;
     }
     tokio::task::consume_budget().await;
     Ok(())

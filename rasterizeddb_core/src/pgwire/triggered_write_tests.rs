@@ -115,6 +115,46 @@ async fn a_loop_without_an_end_stops_at_the_timeout() {
     assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
 }
 
+/// A function that wrote and returned answers with what it returned, though
+/// its write took longer than the statement had: a failure told of a write
+/// that stayed, and the client wrote again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_has_written_is_not_failed_for_its_time() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE acc (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO acc SELECT g, 0 FROM generate_series(1, 3000) g").await;
+    ok(&db, &mut s, "CREATE FUNCTION pay() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN UPDATE acc SET n = n + 1; x := 1; IF x = 1 THEN RETURN x; END IF; RETURN 2; END $$").await;
+    let mut kept = 0;
+    for ms in [1, 5, 10, 20, 40, 80, 160, 0] {
+        ok(&db, &mut s, &format!("SET statement_timeout = {ms}")).await;
+        let answer = send(&db, &mut s, "SELECT pay()").await;
+        ok(&db, &mut s, "SET statement_timeout = 0").await;
+        let now: i32 = one(&db, &mut s, "SELECT max(n) FROM acc").await.parse().unwrap();
+        assert_eq!(answer.is_ok(), now > kept, "{ms} ms: {answer:?}");
+        kept = now;
+    }
+    assert!(kept > 0);
+}
+
+/// The bodies and the turns of loops a statement runs are asked once there
+/// are many of them.
+#[tokio::test]
+async fn a_body_that_runs_on_is_asked() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, turn};
+    let late = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+    let turns = STATEMENT_CANCEL
+        .scope(late, async {
+            let mut turns = 0;
+            while turns < 1000 && turn().await.is_ok() {
+                turns += 1;
+            }
+            turns
+        })
+        .await;
+    assert_eq!(turns, 100);
+}
+
 /// What a client nests past any written statement is one error: of its text,
 /// by the look every front end takes at it first, and of a text it computes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
