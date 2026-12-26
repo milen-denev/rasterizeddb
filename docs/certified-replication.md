@@ -417,3 +417,6 @@ Tests:
   directory point those at the follower's same paths.
 - `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
   restart then loads that node's reservation.
+- A schema change of a table while another node writes to that table can
+  lose those rows, or leave the table unreadable, on the node that runs it,
+  or halt that node. Stop the writes to the table first.

@@ -82,6 +82,10 @@ On a server with a tenancy policy:
 - **A new leader waits until it has applied its log** before it commits, and refuses only after 60 seconds without progress.
 - **Rows written to a partitioned table just after it arrived from a peer are stored in its partitions.** For up to two seconds they went into the parent, where no query finds them.
 - **Last-writer-wins compares every row write.** One fed by a `WITH` could replace a newer row.
+- **A member no longer changes alone which databases a group has.** With other data members in the group, `CREATE DATABASE`, `IMPORT DATABASE`, `STANDBY PROMOTE` and `PROMOTE BRANCH` are refused (0A000), and so is `DROP DATABASE` while the group's log still holds changes of the database. The other members halted, or stayed different. Make the databases on every member before the group is formed.
+- **A branch made in a certified group belongs to its member.** It can be read there, and takes no writes.
+- **In a certified group a `COMMIT` with a schema change keeps its rows on its own member** while another member writes to other tables. Tables made with `PARTITION BY` could be left there without partitions.
+- **A certified member keeps its reservation of a sequence** when another member's write of the same sequence comes first. Values could repeat after a crash.
 
 **Queries and writes with a wrong result**
 
@@ -256,7 +260,7 @@ More, in 1.2.9 too:
 
 Two of Raft groups, in 1.2.9 too:
 
-- **`CREATE DATABASE` stops a group.** The other members do not make the database: they halt, and a restart does not bring the group back. Make the databases before the servers become a group.
+- **In a certified group, change a table's schema only while no other member writes to that table.** Otherwise the member that runs the `ALTER TABLE` can lose the rows written meanwhile, be unable to read the table, or halt. [Compare the tables](docs/certified-replication.md#7d-comparing-the-members-of-a-group-and-rebuilding-one) afterwards.
 - **`nextval` can give a number a second time**: with `--raft-mode leader` after another member has become the leader, and in a certified group after a member that ended without a clean stop. In leader mode, `SERIAL` and identity columns are not affected: they go on above the rows that the table has. If your programs call `nextval` themselves, put a unique constraint on the column that takes the number, and after such a change set the sequence above the highest number in use, before the programs go on: `SELECT setval('s', 5000)`.
 
 ### Going back to 1.2.9
