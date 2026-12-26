@@ -929,6 +929,10 @@ pub(crate) async fn numbers_of_another<'a>(
     tx: Option<TxId>,
 ) -> Option<String> {
     use crate::core::rql::privileges;
+    #[cfg(test)]
+    if database.legacy_shared_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let made: Vec<String> = defaults
         .filter_map(|(column, expression)| {
             sequence::read_by_default(expression).filter(|name| *name == sequence::sequence_name(table, column))

@@ -4258,6 +4258,7 @@ async fn a_quoted_capital_name_is_another_sequence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
     let db = db().await;
+    db.legacy_shared_sequences.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut s = session(&db);
     roles(&db, &mut s, &["sa"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO sa").await;
@@ -4316,6 +4317,7 @@ async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
     let db = db().await;
+    db.legacy_shared_sequences.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut s = session(&db);
     roles(&db, &mut s, &["ea", "eb", "ec", "ed"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ea, eb").await;
@@ -4400,6 +4402,7 @@ async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_table_takes_its_own_sequences_to_a_new_owner() {
     let db = db().await;
+    db.legacy_shared_sequences.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut s = session(&db);
     roles(&db, &mut s, &["oa", "ob", "oc"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO oa, ob").await;

@@ -1792,6 +1792,10 @@ pub struct Database {
     /// test can hold such a column and convert it (`numeric_own_scale_tests`).
     #[cfg(test)]
     pub(crate) legacy_numeric_slot: std::sync::atomic::AtomicBool,
+    /// Tests only: a role may make a column whose sequence is that of another
+    /// role's table, as builds through 1.2.9 let it: such tables are there.
+    #[cfg(test)]
+    pub(crate) legacy_shared_sequences: std::sync::atomic::AtomicBool,
 
     /// The Redis-compatible key/value store (`KV …` statements and the RESP
     /// port). Built lazily: a database that never uses it allocates nothing.
@@ -2360,6 +2364,8 @@ impl Database {
         let database = Database {
             #[cfg(test)]
             legacy_numeric_slot: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            legacy_shared_sequences: std::sync::atomic::AtomicBool::new(false),
             views: crate::core::rql::views::ViewRegistry::default(),
             declared_partitions: Default::default(),
             types: crate::core::rql::user_types::TypeRegistry::default(),

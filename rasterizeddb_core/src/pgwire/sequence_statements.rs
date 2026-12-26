@@ -63,6 +63,10 @@ pub(super) async fn numbers_of_another(
     let crate::core::rql::views::TableDdl::Alter { name: table, rename_to } = ddl else {
         return None;
     };
+    #[cfg(test)]
+    if database.legacy_shared_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     if state.principal.may_administer() {
         return None;
     }
