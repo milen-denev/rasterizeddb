@@ -1491,12 +1491,13 @@ fn a_lone_schema_change_ends_with_its_transaction() {
 /// whatever hidden tables that one has made itself, and that one the group
 /// does not take leaves nothing.
 ///
-/// Mutations: `certified_ddl` asks for the certified mode alone; or a
-/// catalogue's text is without `IF NOT EXISTS`.
+/// Mutations: `certified_ddl` asks for the certified mode alone; a
+/// catalogue's text is without `IF NOT EXISTS`; or `execute_recorded` leaves
+/// out `members_ddl`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lone_schema_change_child() {
     use super::super::raft_group::{Group, Options, Transport};
-    use crate::pgwire::certified_ddl;
+    use crate::pgwire::{certified_ddl, opens_a_block};
     use crate::pgwire::feature_round_tests::q;
     use crate::pgwire::owner_tests::session;
     struct Nobody;
@@ -1553,9 +1554,9 @@ async fn lone_schema_change_child() {
         "CREATE INDEX CONCURRENTLY i ON t (n)",
         "ALTER INDEX i RENAME TO j",
         "CREATE UNIQUE INDEX u ON t (more)",
-        "DROP INDEX u",
+        "/* copy of u */ DROP INDEX u",
         "CREATE MATERIALIZED VIEW m AS SELECT id FROM t",
-        "CREATE TABLE gone (id INT PRIMARY KEY)",
+        "-- Create database tables\nCREATE TABLE gone (id INT PRIMARY KEY)",
         "DROP TABLE gone",
         "VACUUM t",
     ];
@@ -1565,6 +1566,9 @@ async fn lone_schema_change_child() {
     for (sql, block) in [
         ("CREATE TABLE a (id INT)", true),
         ("-- a note\nALTER TABLE t DROP COLUMN more", true),
+        ("-- Create database tables\nCREATE TABLE a (id INT)", true),
+        ("/* import */ CREATE /* a note */ INDEX a ON t (n)", true),
+        ("-- start\nDROP INDEX j", true),
         ("ALTER TABLE t RENAME TO a", true),
         ("CREATE INDEX CONCURRENTLY a ON t (n)", true),
         ("ALTER INDEX j RENAME TO a", true),
@@ -1576,12 +1580,27 @@ async fn lone_schema_change_child() {
         ("ALTER TABLE t OWNER TO a", false),
         ("ALTER TABLE t SET TABLESPACE a", false),
         ("ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", false),
+        ("-- a note\nALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2", false),
         ("TRUNCATE t", false),
         ("VACUUM t", false),
         ("INSERT INTO t (id, n) VALUES (2, 2)", false),
     ] {
         assert_eq!(certified_ddl(&db, sql), block, "{sql}");
+        assert!(!block || opens_a_block(sql), "{sql}");
     }
+    assert!(!opens_a_block("-- a note\nALTER TABLE t PARTITION BY HASH (id) PARTITIONS 2"));
+    // A block takes back what stands behind a comment too.
+    for sql in [
+        "BEGIN",
+        "-- a note\nCREATE TABLE noted (id INT PRIMARY KEY)",
+        "/* a note */ CREATE INDEX noted ON t (n)",
+        "-- a note\nDROP INDEX j",
+        "ROLLBACK",
+    ] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert!(!db.has_table("noted") && db.index_owner("noted").is_none());
+    assert_eq!(db.index_owner("j").as_deref(), Some("t"));
 
     let mut member = ShardMachine::new(other_catalog.clone(), 2, 0).unwrap();
     for (index, command) in seen.lock().unwrap().iter() {
@@ -1600,7 +1619,7 @@ async fn lone_schema_change_child() {
         assert!(!db.has_table("gone"));
     }
 
-    // Not taken by the group: nothing of it stays here.
+    // Refused by a halted group's member before it runs: nothing of it is here.
     group.halt("stopped by the test".to_string());
     for sql in ["CREATE TABLE late (id INT PRIMARY KEY)", "ALTER TABLE t ADD COLUMN late INT", "CREATE INDEX late ON t (n)"] {
         let refused = q(&db, &mut s, sql).await.unwrap_err();
