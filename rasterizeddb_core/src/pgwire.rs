@@ -13222,6 +13222,15 @@ where
         {
             return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
         }
+        // What the check above lets pass finds the table here, and the other
+        // members of a Raft group, which have dropped it by then, halt at it.
+        #[cfg(feature = "sharding_raft")]
+        if !pending.is_empty()
+            && crate::core::shard::capture::active()
+            && let Some(name) = declares_on_a_dropped_relation(stmt, &pending)
+        {
+            return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
+        }
         // `to_regclass('t')` of one of them: NULL, as for any table that is
         // not there (n8n asks before it creates the table again).
         if !pending.is_empty()
@@ -19390,6 +19399,32 @@ fn names_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
     if head.eq_ignore_ascii_case("DROP") {
         return None;
     }
+    dropped_relation_after(stmt, dropped, Some(&["from", "join", "into", "update", "table"]))
+}
+
+/// The table of `dropped` that schema change `stmt` needs where
+/// [`names_a_dropped_relation`] does not look: an index's, a key's parent, a
+/// `LIKE`'s, a `TRUNCATE`'s.
+#[cfg(feature = "sharding_raft")]
+fn declares_on_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
+    let mut words = stmt.split_whitespace();
+    let head = words.next().unwrap_or("");
+    let is = |word: &str| head.eq_ignore_ascii_case(word);
+    if is("TRUNCATE") {
+        return dropped_relation_after(stmt, dropped, None);
+    }
+    if is("CREATE") && words.take(2).any(|w| w.eq_ignore_ascii_case("INDEX")) {
+        return dropped_relation_after(stmt, dropped, Some(&["on", "only"]));
+    }
+    if is("CREATE") || is("ALTER") {
+        return dropped_relation_after(stmt, dropped, Some(&["references", "like"]));
+    }
+    None
+}
+
+/// The first name of `dropped` that stands in `stmt` after one of the words
+/// `before`; `None`: anywhere.
+fn dropped_relation_after(stmt: &str, dropped: &[String], before: Option<&[&str]>) -> Option<String> {
     let bytes = stmt.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut previous = String::new();
@@ -19420,7 +19455,7 @@ fn names_a_dropped_relation(stmt: &str, dropped: &[String]) -> Option<String> {
         };
         // `public.t`: the name after the dot is the relation.
         let qualified = bytes.get(end) == Some(&b'.');
-        let relation_position = matches!(previous.as_str(), "from" | "join" | "into" | "update" | "table");
+        let relation_position = before.is_none_or(|words| words.contains(&previous.as_str()));
         if relation_position && !qualified && dropped.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
             return Some(name);
         }

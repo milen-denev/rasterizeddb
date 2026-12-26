@@ -1136,11 +1136,13 @@ fn a_blocks_drop_table_is_in_its_entry() {
 ///
 /// Mutations: `block_drop_defer` does not record the drop; or records it for
 /// the block and not the savepoint; or `run_deferred_drops` is not under
-/// `deferred_drop`; or `propose_commit` leaves the dropped tables' rows in.
+/// `deferred_drop`; or `propose_commit` leaves the dropped tables' rows in; or
+/// a session does not ask `declares_on_a_dropped_relation`; or the apply writes
+/// the rows of a table that is gone and dropped further on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_in_blocks_child() {
     use super::super::raft_group::{Group, Options, Transport};
-    use crate::pgwire::owner_tests::{ok, session};
+    use crate::pgwire::owner_tests::{ok, send, session};
     struct Nobody;
     impl Transport for Nobody {
         fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
@@ -1235,6 +1237,20 @@ async fn dropped_in_blocks_child() {
         assert_eq!(there(db), [true, true, false, true, false, true, false]);
     }
     assert!(capture::open_transactions(db.id).is_empty(), "the later run left something");
+    // What would find the dropped table here alone.
+    for sql in [
+        "CREATE INDEX i ON gone (id)",
+        "TRUNCATE t, gone",
+        "CREATE TABLE z (id INT PRIMARY KEY, g INT REFERENCES gone (id))",
+        "ALTER TABLE t ADD COLUMN g INT REFERENCES gone (id)",
+        "CREATE TABLE z (LIKE gone)",
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "DROP TABLE gone").await;
+        let refused = send(&db, &mut s, sql).await.unwrap_err();
+        assert!(refused.contains("does not exist"), "{sql}: {refused}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
     assert_eq!(group.halted(), None);
 
     // Handed again to a member that crashed inside it: its tables went with the
@@ -1249,6 +1265,16 @@ async fn dropped_in_blocks_child() {
         }
     }
     assert_eq!(again, 3);
+    // The rows it wrote before another statement and the drop are of no use,
+    // and only those: a table that is missed is not passed over.
+    let any = || Op::Insert { table: "never".to_string(), row: vec![(0, 0, vec![1])] };
+    let of = |ops: Vec<Op>| capture::encode(&Command { origin_node: 1, origin_tx: 900, database: DATABASE.to_string(), ops, cert: None });
+    let drop = || Op::Ddl { sql: "DROP TABLE IF EXISTS never".to_string() };
+    member.apply(through + 10, &of(vec![any(), drop()])).unwrap();
+    for ops in [vec![any()], vec![drop(), any()]] {
+        let why = member.apply(through + 11, &of(ops)).unwrap_err();
+        assert!(why.contains("never does not exist here"), "{why}");
+    }
 }
 
 #[test]

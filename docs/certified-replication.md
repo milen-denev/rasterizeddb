@@ -166,6 +166,10 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   of the name halted them.) A commit that waits for its verdict while another
   member's schema change is applied fails at once with 40001: it comes after
   that change, which needs the block's table locks.
+  After the `DROP`, a statement of the block that needs the table (an index on
+  it, a key naming it, `LIKE`, `TRUNCATE`) is refused with 42P01, and so is, with
+  its own error, the `DROP` of a ledger table that its policy keeps: the other
+  members would halt at either.
 - **Group commit.** The group's loop takes in every queued event before it
   drives the node, so concurrent proposals share one append, fsync and
   round trip. The hard state is rewritten only when the term or the vote

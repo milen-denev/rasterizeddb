@@ -1247,6 +1247,17 @@ impl ShardMachine {
         // session's open block from when this node led, which gives way when
         // it has not ended by itself in a moment ([`block_gives_way`]).
         const ENDS_BY_ITSELF: u32 = 50;
+        // The tables the entry drops, and where: a drop is not undone when the
+        // rest of the entry fails.
+        let dropped: Vec<(usize, String)> = c
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op {
+                Op::Ddl { sql } => crate::core::rql::lexer_alter::parse_drop_table(sql).ok().map(|(table, _)| (at, table)),
+                _ => None,
+            })
+            .collect();
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
@@ -1261,8 +1272,12 @@ impl ShardMachine {
             // With whom its writes conflicted: not every message names it (a
             // key being written, a row locked only).
             let mut writes = std::pin::pin!(crate::core::rql::conflict_wait::capture(async {
-                for op in &c.ops {
+                for (at, op) in c.ops.iter().enumerate() {
                     match op {
+                        // Tried again after its drop, or handed out again
+                        // after a crash there: the table is gone already.
+                        Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. }
+                            if dropped.iter().any(|(drop, name)| at < *drop && name == table) && db.relation(table).is_none() => {}
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
                         Op::Delete { table, old } => delete(&db, table, old, tx).await?,
                         Op::Update { table, old, new } => {
