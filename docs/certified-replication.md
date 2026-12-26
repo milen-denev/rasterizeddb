@@ -171,6 +171,12 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   round trip. The hard state is rewritten only when the term or the vote
   changes. The commit index is relearned from the leader after a restart.
   An apply adds no sync of its own, because the Raft log is durable.
+- **Databases dropped by the only member** (leader mode too). The log keeps
+  the entries of a database that is dropped, and a restart reads them again.
+  A member that alone holds data notes in `raft/earlier_databases` through
+  which entry a name was a database it dropped, or one before the database of
+  that name it has now, and passes over those. An entry of a database that is
+  not there for another reason halts the member, as before.
 - **First-start rows.** Each node's own catalogues (its roles, its owner
   rows) are not captured, as under statement replication. A member may
   therefore hold such a row when another does not. The deletion of an owner's

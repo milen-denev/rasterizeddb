@@ -317,6 +317,78 @@ fn note_entry(database: &str, index: Index) {
     NEWEST.insert(database.to_string(), index);
 }
 
+/// Which entries of the log are of databases that this member dropped, or made
+/// again since: beside the log, a line each, `<earlier> <dropped> <name>`
+/// ([`Earlier`]).
+const EARLIER_FILE: &str = "earlier_databases";
+
+/// What this member knows of the databases of one name that it had before.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Earlier {
+    /// Entries through this one are of a database before the one made last.
+    earlier: Index,
+    /// The last entry when that one was dropped, 0 while it was not.
+    dropped: Index,
+}
+
+/// Held over a change of [`EARLIER_FILE`], and how many changes there were: a
+/// machine reads it again after one.
+static EARLIER_CHANGES: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn load_earlier(root: &std::path::Path) -> Result<HashMap<String, Earlier>, String> {
+    let path = super::raft_snapshot::raft_dir(root).join(EARLIER_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut known = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let mut number = || parts.next().and_then(|p| p.parse::<Index>().ok());
+        let (Some(earlier), Some(dropped)) = (number(), number()) else {
+            return Err(format!("{}: \"{line}\" is no line of it", path.display()));
+        };
+        let Some(name) = parts.next() else {
+            return Err(format!("{}: \"{line}\" names no database", path.display()));
+        };
+        known.insert(name.to_string(), Earlier { earlier, dropped });
+    }
+    Ok(known)
+}
+
+/// Before the only member with data drops its database `name`, whose files go
+/// next: the log keeps the entries of it, and each restart reads them again.
+/// (One of several is refused such a drop, [`admits_drop`].)
+pub(crate) fn note_dropped(root: &std::path::Path, name: &str) -> Result<(), String> {
+    note_earlier(root, name, |known, last| known.dropped = known.dropped.max(last))
+}
+
+/// Before the only member with data makes a database `name`: the entries so far
+/// are not of it, but of one of the name before it.
+pub(crate) fn note_made(root: &std::path::Path, name: &str) -> Result<(), String> {
+    note_earlier(root, name, |known, last| *known = Earlier { earlier: known.earlier.max(last), dropped: 0 })
+}
+
+fn note_earlier(root: &std::path::Path, name: &str, change: impl FnOnce(&mut Earlier, Index)) -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    let s = group.status();
+    if s.others_hold_data {
+        return Ok(());
+    }
+    let last = s.last_index.max(NEWEST.get(name).map_or(0, |newest| *newest));
+    let mut changes = EARLIER_CHANGES.lock().unwrap();
+    let mut known = load_earlier(root)?;
+    change(known.entry(name.to_string()).or_default(), last);
+    // The log has none of the entries before its beginning.
+    known.retain(|of, k| of == name || k.earlier.max(k.dropped) > s.snapshot_index);
+    let mut lines: Vec<String> = known.iter().map(|(of, k)| format!("{} {} {of}\n", k.earlier, k.dropped)).collect();
+    lines.sort();
+    super::raft_snapshot::write_durably(&super::raft_snapshot::raft_dir(root), EARLIER_FILE, lines.concat().as_bytes())?;
+    *changes += 1;
+    Ok(())
+}
+
 /// Before `database` is dropped here. While the log has entries of it, this
 /// member would halt at them when it starts again.
 pub fn admits_drop(database: &str) -> Result<(), String> {
@@ -798,6 +870,8 @@ pub struct ShardMachine {
     /// The last snapshot installed here, if any: whose copy the data is,
     /// and below which transaction ids its outcomes are that copy's.
     installed: Option<super::raft_snapshot::Installed>,
+    /// What [`EARLIER_FILE`] has, as of so many changes of it.
+    earlier: Option<(u64, HashMap<String, Earlier>)>,
 }
 
 impl ShardMachine {
@@ -818,6 +892,7 @@ impl ShardMachine {
             checkpoints: std::collections::VecDeque::new(),
             checkpoint_every: (log_keep / 4).max(1),
             installed,
+            earlier: None,
         })
     }
 
@@ -1000,6 +1075,29 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
 }
 
 impl ShardMachine {
+    /// Whether entry `index` is of a database that this member itself dropped:
+    /// a restart meets it again. One that is not here for another reason has
+    /// lost rows.
+    fn is_of_a_dropped_database(&mut self, index: Index, c: &Command) -> Result<bool, String> {
+        let changes = *EARLIER_CHANGES.lock().unwrap();
+        if self.earlier.as_ref().is_none_or(|(as_of, _)| *as_of != changes) {
+            self.earlier = Some((changes, load_earlier(&self.root)?));
+        }
+        let known = self.earlier.as_ref().and_then(|(_, known)| known.get(&c.database)).copied();
+        // (Here with its drop noted: a crash came between the two.)
+        if self.catalog.get(&c.database).is_some() {
+            return Ok(known.is_some_and(|k| index <= k.earlier));
+        }
+        Ok(match known {
+            Some(k) if index <= k.earlier.max(k.dropped) => true,
+            // Made since, and not dropped again.
+            Some(k) if k.dropped == 0 => false,
+            // Dropped by a release before 1.2.10, which noted nothing here, or
+            // this entry came while it was dropped.
+            _ => c.origin_node == self.node && crate::core::database::catalog::was_dropped(&self.root, &c.database),
+        })
+    }
+
     async fn apply_command(&mut self, index: Index, c: Command) -> Result<(), String> {
         note_entry(&c.database, index);
         // Certified: the verdict first, on every node, for every entry
@@ -1039,6 +1137,10 @@ impl ShardMachine {
         {
             *slot = Some(index);
             UNSETTLED.lock().unwrap().insert(index);
+            return Ok(());
+        }
+        if self.is_of_a_dropped_database(index, &c)? {
+            log::debug!("raft apply: entry {index} is of a database {} dropped here", c.database);
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;

@@ -1306,3 +1306,106 @@ async fn databases_child() {
     let beside = std::path::Path::new(other.location.as_deref().unwrap()).join(MEMBER_ONLY_FILE);
     assert!(beside.is_file(), "a restart forgets it");
 }
+
+#[test]
+fn a_restart_passes_over_the_entries_of_a_dropped_database() {
+    in_a_child("dropped_database_child");
+}
+
+/// The child half of the test above: the only member drops a database, and
+/// makes another of its name. A new machine is handed the log again, as at a
+/// restart.
+///
+/// Mutations: `drop_unrecorded` does not note it, or `create_unrecorded_with`;
+/// or `is_of_a_dropped_database` asks `dropped` of a database that is here, or
+/// is true of any that is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_database_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    use crate::pgwire::owner_tests::{ok, session};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let seen = Seen::default();
+    let machine = Box::new(Keeps { machine: ShardMachine::new(catalog.clone(), 1, 0).unwrap(), seen: seen.clone() });
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let made = async |n: i32| {
+        let db = catalog.create("db2").await.unwrap();
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)").await;
+        ok(&db, &mut s, &format!("INSERT INTO t (id, n) VALUES (1, {n})")).await;
+        db
+    };
+    let last = || {
+        let seen = seen.lock().unwrap();
+        seen.iter().rfind(|(_, command)| capture::decode(command).unwrap().database == "db2").expect("it wrote").0
+    };
+    let restarted = || {
+        let entries = seen.lock().unwrap().clone();
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        entries.iter().try_for_each(|(index, command)| machine.apply(*index, command)).map(|()| machine)
+    };
+    let of = |database: &str, origin_node: u64, op: Op| {
+        capture::encode(&Command { origin_node, origin_tx: 900, database: database.to_string(), ops: vec![op], cert: None })
+    };
+    let any = || Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] };
+    let lacks = |done: Result<(), String>| {
+        let why = done.unwrap_err();
+        assert!(why.contains("does not exist here"), "{why}");
+    };
+
+    drop(made(0).await);
+    let first = last();
+    catalog.drop_database("db2", DATABASE).await.unwrap();
+    let mut machine = restarted().unwrap();
+    // One that was never here is missed, and so is one of another member's
+    // that came after the drop.
+    lacks(machine.apply(first + 100, &of("db3", 1, any())));
+    lacks(machine.apply(first + 101, &of("db2", 2, any())));
+
+    // Dropped by a release that noted nothing: what it kept for the name says so,
+    // of this member's own entries.
+    let noted = dir.path().join("raft").join(EARLIER_FILE);
+    let text = std::fs::read(&noted).unwrap();
+    std::fs::remove_file(&noted).unwrap();
+    let mut machine = restarted().unwrap();
+    lacks(machine.apply(first + 100, &of("db3", 1, any())));
+    lacks(machine.apply(first + 101, &of("db2", 2, any())));
+    std::fs::write(&noted, text).unwrap();
+    // (No entry was at the index just tried.)
+    note_entry("db2", first);
+
+    // Another one of the name has none of the first one's rows. A crash between
+    // the note of its drop and the drop leaves it here, with entries to apply.
+    let db = made(5).await;
+    let second = last();
+    assert!(second > first);
+    let insert = |id: i32| of("db2", 2, Op::Insert { table: "t".to_string(), row: row(&db, id, 7) });
+    note_dropped(dir.path(), "db2").unwrap();
+    let mut machine = restarted().unwrap();
+    machine.apply(first, &insert(2)).unwrap();
+    machine.apply(second, &insert(3)).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await, value(&db, 3).await), (Some(5), None, Some(7)));
+
+    // And dropped in its turn.
+    drop(db);
+    catalog.drop_database("db2", DATABASE).await.unwrap();
+    restarted().unwrap();
+    let known = load_earlier(dir.path()).unwrap()["db2"];
+    assert!(known.earlier >= first && known.earlier < second && known.dropped >= second, "{known:?}");
+    assert_eq!(group.halted(), None);
+}
