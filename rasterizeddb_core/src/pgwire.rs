@@ -15324,6 +15324,13 @@ where
             crate::core::rights::held(runs, run).await
         }
     };
+    // A query whose reading was ended may have been taken for another that
+    // read no batch of rows, where it would have been asked.
+    if purpose_kind == PurposeKind::QueryRows
+        && let Some(e) = crate::core::cancel::ended_reading()
+    {
+        return fail_statement(state, stream, sqlstate_for(e), e).await;
+    }
     // The result is built and the statement holds its locks: a table that
     // changed shape since the description was computed is described again,
     // from the instance the rows came from, so the rows and the description

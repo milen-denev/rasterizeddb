@@ -3714,11 +3714,17 @@ fn distinct_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>
     let null = |side: &str| parse_condition(&format!("({side}) IS NULL"), schema).map(Cond::Cmp);
     let (left_null, right_null) = (null(left)?, null(right)?);
     let unequal = Cond::Cmp(parse_condition(&format!("({left}) <> ({right})"), schema)?);
-    let not = |c: &Cond| Cond::Not(Box::new(c.clone()));
+    // Each side stands here four times. A copy of a side that holds another
+    // of these is read again instead: copied, one in another took four times
+    // the memory at every level, and nothing counted it
+    // (`cancel::expression_read`).
+    let nested = [left, right].iter().any(|side| crate::core::sql_scan::contains_ignore_ascii_case(side, b"DISTINCT"));
+    let again = |side: &str, read: &Cond| if nested { null(side) } else { Ok(read.clone()) };
+    let not = |c: Cond| Cond::Not(Box::new(c));
     let distinct = Cond::Or(vec![
-        Cond::And(vec![left_null.clone(), not(&right_null)]),
-        Cond::And(vec![not(&left_null), right_null.clone()]),
-        Cond::And(vec![not(&left_null), not(&right_null), unequal]),
+        Cond::And(vec![again(left, &left_null)?, not(again(right, &right_null)?)]),
+        Cond::And(vec![not(again(left, &left_null)?), again(right, &right_null)?]),
+        Cond::And(vec![not(left_null), not(right_null), unequal]),
     ]);
     Ok(Some(if negated { Cond::Not(Box::new(distinct)) } else { distinct }))
 }
@@ -12831,6 +12837,41 @@ mod nested_reading_tests {
                 assert!(read_late("1 + 1").0.is_ok(), "{after}");
             }
         });
+    }
+
+    /// A stored expression read for a write is read whole, also by a
+    /// statement whose reading has ended; and an ordinary amount of reading
+    /// is not counted as memory.
+    #[test]
+    fn a_step_that_may_not_end_reads_whole() {
+        on_a_stack(|| {
+            let signal = Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+            STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+                for _ in 0..2_000 {
+                    assert!(parse("1 + 1", &[]).is_ok());
+                }
+                assert_eq!(signal.holding(), 0);
+                assert!(parse(&nested("true", "(", " IN (true, false))", 40), &[]).is_err());
+                assert!(cancel::out_of_memory().is_some());
+                {
+                    let _whole = cancel::unbroken();
+                    assert_eq!(cancel::out_of_memory(), None);
+                    assert!(parse("1 + 1", &[]).is_ok());
+                }
+                assert!(cancel::out_of_memory().is_some());
+            });
+        });
+    }
+
+    /// One side of an IS DISTINCT that holds another is the same condition
+    /// read again as copied.
+    #[test]
+    fn a_nested_is_distinct_keeps_its_answer() {
+        let holds = |text: &str| eval_cond(&parse_cond(text, &[]).unwrap(), &Row::default(), &[]).unwrap();
+        assert!(holds("(1 IS DISTINCT FROM 2) IS DISTINCT FROM false"));
+        assert!(!holds("(1 IS DISTINCT FROM 2) IS DISTINCT FROM true"));
+        assert!(holds("NULL IS DISTINCT FROM (1 IS DISTINCT FROM 1)"));
+        assert!(holds("(NULL IS DISTINCT FROM 1) IS NOT DISTINCT FROM (1 IS DISTINCT FROM NULL)"));
     }
 
     /// The boolean a condition in parentheses is keeps its three values, and

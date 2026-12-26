@@ -9376,6 +9376,9 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     // A named owner for the native protocol's statements (§7 Owner;
     // finding L3): never `FROZEN_TX`, and one per statement.
     let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
+    if read && let Some(ended) = crate::core::cancel::ended_reading() {
+        return error_response(ended);
+    }
     // The rows typed by their columns (`pgwire::native_retag`), from the
     // statement's description, read only when a cell may need it. A write's
     // `RETURNING` rows too: they are read from storage as a SELECT's are, and

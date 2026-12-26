@@ -6575,7 +6575,10 @@ fn rewrite_definition(
         unique_keys: table_schema
             .unique_keys
             .iter()
-            .filter(|k| match k.condition(schema) {
+            .filter(|k| match {
+                let _whole = crate::core::cancel::unbroken();
+                k.condition(schema)
+            } {
                 Ok(_) => true,
                 Err(e) => {
                     info!("unique index {} not carried across the rewrite: {}", k.describe(), e);
@@ -8835,6 +8838,7 @@ fn checks_stay_enforced(
     retyped: &crate::core::row::schema::SchemaField,
     declared: &str,
 ) -> Result<(), String> {
+    let _whole = crate::core::cancel::unbroken();
     let after: Vec<crate::core::row::schema::SchemaField> = schema
         .fields
         .iter()
@@ -19175,7 +19179,7 @@ const CATALOGUE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// behind the VACUUM, which waits for the block: nobody would go on, and no
 /// cycle of one owner's locks shows it.
 fn waited_for_briefly(name: &str) -> bool {
-    name.starts_with("__rdb_")
+    name.starts_with("__rdb_") || name == crate::auth::ROLE_TABLE
 }
 
 fn is_lock_timeout(message: &str) -> bool {
@@ -19776,6 +19780,9 @@ fn compile_check_cached(
     }) {
         return Ok(hit);
     }
+    // Read whole: the write goes on without a check that cannot be read, and
+    // what is made of it here is kept.
+    let _whole = crate::core::cancel::unbroken();
     let compiled = std::sync::Arc::new(compile_check(expression, fields)?);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -19853,6 +19860,11 @@ pub(crate) fn compile_check(
                 }
             }
         }
+    }
+    // One whose reading ended with its statement is not a check that cannot
+    // be read, which is kept unenforced below.
+    if let Some(ended) = crate::core::cancel::ended_reading() {
+        return Err(ended.to_string());
     }
     match compiled {
         // What none of the readers takes, around a regular expression, is
@@ -20273,6 +20285,8 @@ impl UpdateRowChecks {
             return out;
         }
 
+        // Read whole, as in `compile_check_cached`.
+        let _whole = crate::core::cancel::unbroken();
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
             let Ok(compiled) = compile_check(&constraint.expression, &schema.fields) else {
                 continue;
@@ -30231,6 +30245,9 @@ async fn execute_with_need_inner(
                 }
             };
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            if let Some(e) = crate::core::cancel::out_of_memory() {
+                return ddl_error(e);
+            }
 
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
@@ -30904,6 +30921,9 @@ async fn execute_partitioned_delete(
         }
     }
     let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    if let Some(e) = crate::core::cancel::out_of_memory() {
+        return ddl_error(e);
+    }
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,

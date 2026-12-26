@@ -235,7 +235,21 @@ impl UniqueKey {
         let Some(text) = self.predicate.as_deref() else {
             return Ok(None);
         };
-        match self.compiled.0.get_or_init(|| compile_predicate(text, fields)) {
+        let compiled = match self.compiled.0.get() {
+            Some(compiled) => compiled,
+            None => {
+                let compiled = compile_predicate(text, fields);
+                // One whose reading ended with its statement says nothing of
+                // the predicate, and is not kept.
+                if compiled.is_err()
+                    && let Some(ended) = crate::core::cancel::ended_reading()
+                {
+                    return Err(ended.to_string());
+                }
+                self.compiled.0.get_or_init(|| compiled)
+            }
+        };
+        match compiled {
             Ok(cond) => Ok(Some(cond)),
             Err(e) => Err(e.clone()),
         }
@@ -323,6 +337,9 @@ pub fn partial_check<'k>(
         Ok(None) => return Ok(Some((None, smallvec::SmallVec::new()))),
         Ok(Some(condition)) => condition,
         Err(e) => {
+            if let Some(ended) = crate::core::cancel::ended_reading() {
+                return Err(ended.to_string());
+            }
             if key.compiled.first_report() {
                 log::warn!(
                     "unique index {} has a predicate that no longer compiles ({}); not enforced",
@@ -364,6 +381,7 @@ pub fn dropped_with_column(
     fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
     column: &str,
 ) -> Vec<String> {
+    let _whole = crate::core::cancel::unbroken();
     let dropped: smallvec::SmallVec<[u64; 2]> = fields
         .iter()
         .filter(|f| {

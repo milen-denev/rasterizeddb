@@ -374,6 +374,7 @@ impl Fields {
 /// Whether a CHECK's text compiles against `fields`, the way the insert path
 /// compiles it.
 fn check_compiles(expression: &str, fields: &[SchemaField]) -> bool {
+    let _whole = crate::core::cancel::unbroken();
     let sv: smallvec::SmallVec<[SchemaField; 20]> = fields.iter().cloned().collect();
     crate::core::tokenizer::predicate_rewrite::rewrite_where(expression, &sv)
         .and_then(|lowered| crate::core::rql::expr::parse_cond(&lowered, fields))
@@ -381,6 +382,7 @@ fn check_compiles(expression: &str, fields: &[SchemaField]) -> bool {
 }
 
 fn generated_compiles(expression: &str, fields: &[SchemaField]) -> bool {
+    let _whole = crate::core::cancel::unbroken();
     generated::parse_expression(expression, fields).is_ok()
 }
 
