@@ -12902,8 +12902,9 @@ where
         asked: sequence_statements::asked_of(database, state),
     };
     sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
-    // Whose tables it makes, by steps of the engine's own too.
-    let maker = (!state.principal.may_administer() && !state.engines_job).then(|| state.principal.name.clone());
+    // Whose tables it makes, by steps of the engine's own too. (Of a job of
+    // the engine's, only what a body it runs says.)
+    let maker = (!state.principal.may_administer() && (!state.engines_job || state.role_rights())).then(|| state.principal.name.clone());
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`), and whether it is the operator who does:
     // where customers share the server, its own login, no role that reached

@@ -179,7 +179,7 @@ On a server with a tenancy policy:
 - **`ALTER TYPE … RENAME VALUE` fires no triggers** of the tables that use the type, as in PostgreSQL. If a trigger has to see the change, update the rows yourself.
 - **A domain, an enum, a view or a sequence with the name of the engine's own type or catalogue relation is written `public.name`**, as in PostgreSQL. The bare name is the engine's.
 - **A name belongs to one relation.** Making or renaming a table, a view, a materialized view or a sequence is refused with 42P07 where a view or a sequence has the name, a `SERIAL` or identity column's sequence included. A superuser's `CREATE TABLE` under a column's sequence is still accepted.
-- **A `SERIAL` or identity column of a new table is refused with 42P07 where its sequence would be that of another role's table**: `fj.k_no` and `fj_k.no` both have `fj_k_no_seq`. The same holds for `ADD COLUMN`, for `ALTER COLUMN … ADD GENERATED … AS IDENTITY` and for a new name of the table. Name the column or the table otherwise; PostgreSQL gives the second sequence a name of its own.
+- **A `SERIAL` or identity column of a new table is refused with 42P07 where its sequence would be that of another role's table**: `fj.k_no` and `fj_k.no` both have `fj_k_no_seq`. The same holds for `ADD COLUMN`, for `ALTER COLUMN … ADD GENERATED … AS IDENTITY` and for a new name of the table. A default written as `nextval` of that very sequence is refused with it, also where the role was granted the sequence. Name the column or the table otherwise; PostgreSQL gives the second sequence a name of its own.
 
 **Statements that 1.2.9 accepted and this release refuses**
 
