@@ -947,7 +947,7 @@ async fn certified_order_child() {
         }
         assert!(!sequence::explicit_needing_reserve(db.id).is_empty(), "nothing is shown");
         let before = group.status().last_index;
-        sequence_catalog::flush(&db).await;
+        sequence_catalog::flush(&db, None).await;
         assert!(sequence::explicit_needing_reserve(db.id).is_empty(), "it was not written");
         group.status().last_index - before
     };

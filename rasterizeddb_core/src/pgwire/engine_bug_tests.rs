@@ -2408,13 +2408,62 @@ async fn a_sequence_is_made_and_altered_in_a_block() {
         ok(&db, &mut s, "ALTER SEQUENCE c RENAME TO d").await;
         assert_eq!(rows(&db, &mut s, "SELECT nextval('d')").await.unwrap(), next(2));
         ok(&db, &mut s, "ROLLBACK").await;
-        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(2));
+        // (A new name is no new counter: PostgreSQL goes on, too.)
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('c')").await.unwrap(), next(3));
         assert!(rows(&db, &mut s, "SELECT nextval('d')").await.is_err());
         ok(&db, &mut s, "BEGIN").await;
         ok(&db, &mut s, "CREATE SEQUENCE e").await;
         ok(&db, &mut s, "ROLLBACK").await;
         ok(&db, &mut s, "CREATE SEQUENCE e START 9").await;
         assert_eq!(rows(&db, &mut s, "SELECT nextval('e')").await.unwrap(), next(9));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
+}
+
+/// A sequence that a block drops, alters or renames is every other session's
+/// until it commits: they were given its values from 1 again, and after a
+/// rollback those handed out meanwhile were handed out a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_changed_in_a_block_repeats_no_value() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    let next = |n: i64| vec![vec![Some(n.to_string())]];
+    let work = async {
+        ok(&db, &mut s, "CREATE SEQUENCE f").await;
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('f')").await.unwrap(), next(1));
+        for (n, change) in [(2, "DROP SEQUENCE f"), (4, "ALTER SEQUENCE f OWNED BY NONE"), (6, "ALTER SEQUENCE f MAXVALUE 900")] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, change).await;
+            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n + 1), "{change}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE f RENAME TO g").await;
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(8));
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(9));
+        ok(&db, &mut s, "COMMIT").await;
+        assert!(rows(&db, &mut other, "SELECT nextval('f')").await.is_err());
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('g')").await.unwrap(), next(10));
+        // There and back again, and dropped and made again.
+        for sql in ["BEGIN", "ALTER SEQUENCE g RENAME TO h", "ALTER SEQUENCE h RENAME TO g", "COMMIT"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('g')").await.unwrap(), next(11));
+        assert!(rows(&db, &mut other, "SELECT nextval('h')").await.is_err());
+        for sql in ["CREATE SEQUENCE i", "BEGIN", "DROP SEQUENCE i", "CREATE SEQUENCE i START 70", "COMMIT"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(rows(&db, &mut other, "SELECT nextval('i')").await.unwrap(), next(70));
+        // Another's ALTER waits for the block, and goes on from what is left.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE g RESTART WITH 500").await;
+        tokio::join!(ok(&db, &mut other, "ALTER SEQUENCE g OWNED BY NONE"), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        });
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(12));
     };
     tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
 }
