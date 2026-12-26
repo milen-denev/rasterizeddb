@@ -412,11 +412,13 @@ fn run(
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let database = database.clone();
     let sql = sql.to_string();
-    // Not inherited by the task spawned below, and taken along: a reservation
-    // under certified replication is this node's own (`flush`).
-    #[cfg(feature = "sharding_raft")]
-    let uncaptured = crate::core::shard::certified::is_uncaptured();
     Box::pin(async move {
+        // Not inherited by the task spawned below, and taken along: a
+        // reservation under certified replication is this node's own
+        // (`flush`). Asked in here: the scope is around this future, and not
+        // around the call that made it.
+        #[cfg(feature = "sharding_raft")]
+        let uncaptured = crate::core::shard::certified::is_uncaptured();
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
