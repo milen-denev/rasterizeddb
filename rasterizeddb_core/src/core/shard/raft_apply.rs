@@ -1088,6 +1088,11 @@ impl ShardMachine {
         if self.catalog.get(&c.database).is_some() {
             return Ok(known.is_some_and(|k| index <= k.earlier));
         }
+        // So it may be with one that is not open, whose files are here: it was
+        // not dropped.
+        if known.is_none_or(|k| index > k.earlier) && crate::core::database::catalog::has_files(&self.root, &c.database) {
+            return Ok(false);
+        }
         Ok(match known {
             Some(k) if index <= k.earlier.max(k.dropped) => true,
             // Made since, and not dropped again.

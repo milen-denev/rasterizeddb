@@ -1313,6 +1313,12 @@ pub(crate) fn was_dropped(root: &std::path::Path, name: &str) -> bool {
     root.join(STREAM_MARKS_DIR).join(name).is_file()
 }
 
+/// Whether the files of a database `name` are under `root`, open or not.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn has_files(root: &std::path::Path, name: &str) -> bool {
+    root.join(name).join(DATABASE_MARKER_FILE).is_file()
+}
+
 /// Seeds the log marks of a database being created as `name` in `dir` from
 /// those a dropped one left, so its log starts past them; then lets them go.
 fn resume_stream_marks(root: &std::path::Path, name: &str, dir: &std::path::Path) -> std::io::Result<()> {
