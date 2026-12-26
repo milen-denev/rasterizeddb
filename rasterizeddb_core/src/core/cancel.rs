@@ -314,14 +314,17 @@ impl StatementCancel {
     /// What the statement is taken to hold: what it charged, what it was
     /// given for its text, and the trees its readers made of expressions.
     pub fn holding(&self) -> u64 {
-        let trees = self.expressions_read.load(Ordering::Relaxed).saturating_mul(EXPRESSION_BYTES);
+        // (Counted only past what any statement reads: the guard ends the
+        // oldest of those that hold nothing counted.)
+        let trees = self.expressions_read.load(Ordering::Relaxed).saturating_sub(EXPRESSIONS_FREELY).saturating_mul(EXPRESSION_BYTES);
         self.charged().saturating_add(self.reserved).saturating_add(trees)
     }
 
     /// The error of a statement whose expressions were not read to the end,
-    /// for it was asked to stop ([`expression_read`]).
+    /// for it was asked to stop ([`expression_read`]). `None` within an
+    /// [`unbroken`] step, whose expressions are read whole.
     pub(crate) fn ended_reading(&self) -> Option<&'static str> {
-        if !self.ended_reading.load(Ordering::Relaxed) {
+        if !self.ended_reading.load(Ordering::Relaxed) || self.unbroken.load(Ordering::Relaxed) != 0 {
             return None;
         }
         self.tripped().map(|reason| reason.eval_error().as_str())
@@ -758,9 +761,14 @@ pub async fn step() -> Result<(), EvalError> {
     if let Some(reason) = tripped() {
         return Err(reason.eval_error());
     }
+    give_turn().await;
+    Ok(())
+}
+
+/// The half of [`step`] that asks nothing: other tasks get their turn.
+pub(crate) async fn give_turn() {
     read_afresh();
     tokio::task::consume_budget().await;
-    Ok(())
 }
 
 /// What a statement read of expressions before this is done with: only one
@@ -773,10 +781,10 @@ fn read_afresh() {
 /// they ask.
 const TURNS_FREELY: u64 = 100;
 
-/// [`step`] for the body of a function or a `DO` block, or a turn of a loop
-/// in one. Outside a transaction block what the body wrote is committed as it
-/// goes, so a body that has all but ended is not failed for the time its last
-/// write took: only one that runs on, statement after statement, is.
+/// [`step`] for the body of a function, or a turn of a loop in one or in a
+/// `DO` block, outside a transaction block. What the body wrote is committed
+/// as it goes, so one that has all but ended is not failed for the time its
+/// last write took: only one that runs on, turn after turn, is.
 pub async fn turn() -> Result<(), EvalError> {
     let asks = STATEMENT_CANCEL
         .try_with(|c| c.turns.fetch_add(1, Ordering::Relaxed) >= TURNS_FREELY)
@@ -784,8 +792,7 @@ pub async fn turn() -> Result<(), EvalError> {
     if asks {
         return step().await;
     }
-    read_afresh();
-    tokio::task::consume_budget().await;
+    give_turn().await;
     Ok(())
 }
 
@@ -949,13 +956,16 @@ pub(crate) fn ended_reading() -> Option<&'static str> {
     STATEMENT_CANCEL.try_with(|c| c.ended_reading()).ok().flatten()
 }
 
-/// While it lives, [`text_read`] does not end the statement: one that is to
-/// stop does so at its next ordinary check, as an error.
+/// While it lives, neither [`text_read`] nor [`expression_read`] ends the
+/// statement: one that is to stop does so at its next ordinary check, as an
+/// error.
 #[must_use]
 pub(crate) struct Unbroken(Option<Arc<StatementCancel>>);
 
 /// Held over a step that is finished or undone by hand (a table's files
-/// replaced, a commit): an unwind out of it skipped the undoing.
+/// replaced, a commit): an unwind out of it skipped the undoing. And over the
+/// reading of a stored CHECK for a write, which goes on without one that
+/// cannot be read.
 pub(crate) fn unbroken() -> Unbroken {
     let statement = current();
     if let Some(s) = &statement {

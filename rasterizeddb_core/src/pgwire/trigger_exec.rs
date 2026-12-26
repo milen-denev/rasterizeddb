@@ -654,6 +654,25 @@ pub(super) async fn value_of(
     })
 }
 
+/// Whether a failure in a body takes back what the body wrote: in a
+/// transaction block, and in a trigger, whose writes are its statement's. A
+/// function or a `DO` block outside one has committed its writes, and is not
+/// asked for its time between its statements, or its caller is told of a
+/// failure and writes again.
+fn is_undone(state: &SessionState, ctx: &Context<'_>) -> bool {
+    !ctx.trigger.table.is_empty() || state.transaction.is_some()
+}
+
+/// Before a turn of a loop, and the body of a function: one that is not
+/// undone ([`is_undone`]) is asked for its time here and nowhere else
+/// (`cancel::turn`). Any other is asked by [`run_statements`].
+async fn may_turn(undone: bool) -> Result<(), Failure> {
+    if undone {
+        return Ok(());
+    }
+    crate::core::cancel::turn().await.map_err(stopped)
+}
+
 /// Runs `stmts`, the body of the trigger function or one of its branches.
 #[allow(clippy::too_many_arguments)]
 async fn run_statements(
@@ -671,15 +690,11 @@ async fn run_statements(
     if crate::core::stack_limit::low() {
         return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
     }
-    // What a failure here takes back: all of it in a transaction block, and
-    // in a trigger, whose writes are its statement's. The body of a function
-    // or a `DO` block outside one has committed what it wrote, and is not
-    // asked between its statements, or its caller is told of a failure and
-    // writes again.
-    let undone = !ctx.trigger.table.is_empty() || state.transaction.is_some();
+    let undone = is_undone(state, ctx);
     // Every turn of a loop runs its body here, an empty one too.
-    let asked = if undone { crate::core::cancel::step().await } else { crate::core::cancel::turn().await };
-    if let Err(e) = asked {
+    if !undone {
+        crate::core::cancel::give_turn().await;
+    } else if let Err(e) = crate::core::cancel::step().await {
         return Ok(Err(stopped(e)));
     }
     for (n, stmt) in stmts.iter().enumerate() {
@@ -914,6 +929,9 @@ async fn run_statements(
                     if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, Some(row)) {
                         return Ok(Err(e));
                     }
+                    if let Err(e) = may_turn(undone).await {
+                        return Ok(Err(e));
+                    }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false })) => {}
                         Ok(Some(Returned::Leave { exit: true })) => break,
@@ -952,6 +970,10 @@ async fn run_statements(
                 let mut outcome = None;
                 while if *reverse { i >= to } else { i <= to } {
                     vars[slot].2 = Some(i.to_string());
+                    if let Err(e) = may_turn(undone).await {
+                        outcome = Some(Err(e));
+                        break;
+                    }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false })) => {}
                         Ok(Some(Returned::Leave { exit: true })) => break,
@@ -981,6 +1003,9 @@ async fn run_statements(
                         Ok(false) => break,
                         Err(e) => return Ok(Err(e)),
                     }
+                }
+                if let Err(e) = may_turn(undone).await {
+                    return Ok(Err(e));
                 }
                 match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                     Ok(None) | Ok(Some(Returned::Leave { exit: false })) => {}
@@ -1336,6 +1361,9 @@ async fn run_function_body(
             None => None,
         };
         vars.push((name.clone(), ty.clone(), value));
+    }
+    if let Err(e) = may_turn(is_undone(state, ctx)).await {
+        return Ok(Err(e));
     }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
