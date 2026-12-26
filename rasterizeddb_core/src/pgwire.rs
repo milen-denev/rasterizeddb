@@ -12765,8 +12765,98 @@ where
             return Ok(true);
         }
     }
+    // Outside a block, what goes with a dropped table goes in a transaction
+    // of its own, or not at all.
+    if matches!(ddl, crate::core::rql::views::TableDdl::Drop { .. }) && state.current_tx().is_none() {
+        return Box::pin(guarded_drop(database, state, stream, stmt, &ddl)).await;
+    }
+    Box::pin(object_guards(database, state, stream, stmt, &ddl)).await
+}
+
+/// [`object_guards`] of a `DROP TABLE` outside a block. What they take away
+/// with the tables (owned sequences, views with `CASCADE`, owner and grants,
+/// policies, partition rows, triggers) was each committed as it was done, and
+/// a drop that was then refused, or gave up waiting for its lock, left a
+/// table without them.
+///
+/// So the drop's locks are taken first, by the statement, which holds them to
+/// its end; the steps run in one transaction; and before that commits the
+/// drop is asked whether it would be refused. Then it runs as any drop does.
+/// `Ok(true)`: refused, and everything is as it was.
+async fn guarded_drop<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let there = match ddl {
+        crate::core::rql::views::TableDdl::Drop { names, .. } => {
+            names.iter().any(|name| database.has_table(name) || database.is_partitioned(name))
+        }
+        _ => false,
+    };
+    // (No table loses anything: `IF EXISTS`, a view's name.)
+    if !there {
+        return Box::pin(object_guards(database, state, stream, stmt, ddl)).await;
+    }
+    if state.default_read_only {
+        fail_statement(state, stream, "25006", &read_only_message("DROP TABLE")).await?;
+        return Ok(true);
+    }
+    // Twice: with CASCADE the tables whose keys name these are locked too, and
+    // one can be added until these are held. (A lock held is not waited for.)
+    for _ in 0..2 {
+        let locks = Box::pin(crate::core::rql::executor::lock_statement_set(database, stmt));
+        if let Err(e) = crate::core::rights::held(state.opens(database, stmt), locks).await {
+            fail_statement(state, stream, sqlstate_in(&e, stmt), &e).await?;
+            return Ok(true);
+        }
+    }
+    if let Err(e) = view_statements::begin_own(database, state).await? {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(true);
+    }
+    let _alias = view_statements::own_for_statement(database, state);
+    let batch_error = state.error_in_batch;
+    let mut refused = Box::pin(object_guards(database, state, stream, stmt, ddl)).await?;
+    if !refused && let Some(e) = crate::core::rql::executor::drop_refusal(stmt, database) {
+        fail_statement(state, stream, sqlstate_in(&e, stmt), &e).await?;
+        refused = true;
+    }
+    match view_statements::end_own(database, state, !refused).await? {
+        Ok(()) => {}
+        // It committed here: a DROP that stopped at this would leave its
+        // table without what is gone. It goes on, and reports its own.
+        Err(e) if view_statements::missed_by_a_peer(&e) => {
+            state.error_in_batch = batch_error;
+            log::warn!("{e}");
+        }
+        Err(e) => {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            refused = true;
+        }
+    }
+    Ok(refused)
+}
+
+/// The guards of table DDL that change the catalogues above the engine, once
+/// the statement's rights were asked: [`catalog_guards`]' second half.
+async fn object_guards<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
-        && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
+        && sequence_statements::guard_table_ddl(database, state, stream, stmt, ddl).await?
     {
         return Ok(true);
     }
@@ -12776,14 +12866,14 @@ where
         return Ok(true);
     }
     // (Read off the owner the next step forgets.)
-    if let Err(e) = Box::pin(sequence_statements::leave_sequences(database, state.current_tx(), stmt, &ddl)).await {
+    if let Err(e) = Box::pin(sequence_statements::leave_sequences(database, state.current_tx(), stmt, ddl)).await {
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:
     // kept, a table created later under the name took them over.
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)
-        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = ddl
     {
         for name in names {
             if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, state.current_tx()).await {
@@ -12794,7 +12884,7 @@ where
     }
     // Its row-level security policies too (R3).
     if database.has_table(crate::core::rql::policies::POLICY_TABLE)
-        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = ddl
     {
         for name in names {
             if let Err(e) = crate::core::rql::policies::remove(database, name, None, state.current_tx()).await {
@@ -12805,14 +12895,14 @@ where
     }
     // A dropped parent's or partition's rows in the partition catalogue.
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
-        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = ddl
         && let Err(e) = crate::core::rql::declared_partitions::forget(database, names, state.current_tx()).await
     {
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(true);
     }
     if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
-        && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let crate::core::rql::views::TableDdl::Drop { names, .. } = ddl
     {
         for name in names {
             if let Err(e) = crate::core::rql::triggers::remove_table(database, name, state.current_tx()).await {

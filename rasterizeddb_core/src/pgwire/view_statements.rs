@@ -60,6 +60,50 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     run_held(database, state, sql, false).await
 }
 
+/// Opens a transaction for the steps of a statement outside a block that are
+/// kept or lost together, whatever the session's own blocks begin as: each
+/// step sees what others have committed by then. For [`end_own`] to end.
+pub(super) async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), String>> {
+    // (The notices so far are the statement's, not the `BEGIN`'s.)
+    let _said = crate::core::notice::hold();
+    Ok(run_internal(database, state, "BEGIN ISOLATION LEVEL READ COMMITTED").await?.map(drop))
+}
+
+/// Makes the transaction [`begin_own`] opened act for the statement's lock
+/// owner until the guard drops, which is after [`end_own`]. The statement
+/// holds the table locks and the transaction waits for the catalogue rows:
+/// as two owners, a session that had changed such a row and then waited for
+/// one of the tables closed a cycle no deadlock check could see, and both
+/// waited without end.
+pub(super) fn own_for_statement<'a>(
+    database: &'a Arc<Database>,
+    state: &SessionState,
+) -> Option<crate::core::mvcc::row_locks::AliasGuard<'a>> {
+    let root = state.transaction.as_ref()?.id;
+    crate::core::mvcc::owner::ensure().map(|o| database.row_locks.owner_alias(root, o.owner))
+}
+
+/// Ends the transaction [`begin_own`] opened: kept, or taken back after a
+/// failure, which was reported already and stays the statement's. `Err` when
+/// it was to be kept and its commit failed, or its peers missed it
+/// ([`missed_by_a_peer`]).
+pub(super) async fn end_own(database: &Arc<Database>, state: &mut SessionState, keep: bool) -> io::Result<Result<(), String>> {
+    let _said = crate::core::notice::hold();
+    let ended = run_internal(database, state, if keep { "COMMIT" } else { "ROLLBACK" }).await?;
+    // No block goes on that could keep its DDL's locks.
+    state.kept_ddl_locks = false;
+    Ok(match ended {
+        Err(e) if keep => Err(e),
+        _ => Ok(()),
+    })
+}
+
+/// Whether a commit's failure `e` is that peers did not acknowledge it in
+/// time under strict replication: it committed here (08007).
+pub(super) fn missed_by_a_peer(e: &str) -> bool {
+    sqlstate_for(e) == "08007"
+}
+
 /// [`run_internal`] for text a client wrote: held to the session's role, as
 /// the statement it is run for is.
 pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
@@ -660,7 +704,8 @@ where
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
-            let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
+            // (One whose table is gone already is dropped all the same.)
+            let sql = format!("DROP TABLE IF EXISTS {}", views::quote_ident(&view.name));
             if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 report_run_failure(state, stream, &e).await?;
                 return Ok(Err(()));
@@ -698,7 +743,18 @@ where
         Ok(order) => order,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
-    if drop_in_order(database, state, stream, &order).await?.is_err() {
+    // All of it or none: a materialized view whose table was not dropped (its
+    // lock was waited for in vain) had lost its query, owner and grants.
+    let own_block = tx.is_none() && !order.is_empty();
+    if own_block && let Err(e) = begin_own(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let _alias = if own_block { own_for_statement(database, state) } else { None };
+    let dropped = drop_in_order(database, state, stream, &order).await?.is_ok();
+    if own_block && let Err(e) = end_own(database, state, dropped).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    if !dropped {
         return Ok(());
     }
     send_command_complete(stream, verb).await
