@@ -1384,6 +1384,11 @@ the native protocol, and the MySQL and SQL Server front ends.
   - Every table, view, sequence, function, procedure, type, domain, index and
     trigger has an owner, who alone alters or drops it.
   - `ALTER … OWNER TO`, `REASSIGN OWNED BY`, and `DROP OWNED BY` are supported.
+    There is no `ALTER FUNCTION`, `PROCEDURE` or `ROUTINE … OWNER TO` yet:
+    drop the function and create it again as the role that should own it
+    (`SET ROLE name`), or move all that a role owns with `REASSIGN OWNED BY`.
+    `CREATE OR REPLACE` keeps the owner. `pg_proc.proowner` does not show the
+    recorded one.
     `DROP OWNED BY` revokes the role's grants, and refuses while the role
     still owns objects, which is stricter than PostgreSQL.
   - `DROP ROLE` is refused while the role owns anything.
