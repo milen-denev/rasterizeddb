@@ -1795,7 +1795,8 @@ async fn dropped_in_blocks_child() {
             member.apply(through + again, &capture::encode(&command)).unwrap();
         }
     }
-    assert_eq!(again, 3);
+    let held = || entries.iter().map(|(_, c)| format!("{:?}", capture::decode(c).unwrap().ops)).collect::<Vec<_>>().join("\n");
+    assert_eq!(again, 3, "{}", held());
     // The rows it wrote before another statement and the drop are of no use,
     // and only those: a table that is missed is not passed over.
     let any = || Op::Insert { table: "never".to_string(), row: vec![(0, 0, vec![1])] };
@@ -2089,7 +2090,8 @@ async fn lone_schema_change_child() {
         "VACUUM t",
     ];
     for sql in lone.map(str::to_string).into_iter().chain(firsts(1)) {
-        q(&db, &mut s, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let run = tokio::time::timeout(std::time::Duration::from_secs(30), q(&db, &mut s, &sql)).await;
+        run.unwrap_or_else(|_| panic!("{sql}: waits")).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for (sql, block) in [
         ("CREATE TABLE a (id INT)", true),

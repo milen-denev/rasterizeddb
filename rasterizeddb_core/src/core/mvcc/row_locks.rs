@@ -134,6 +134,14 @@ impl TableMark {
     }
 }
 
+/// What an owner had marked at some time: how many rows of each table, and
+/// which tables whole ([`RowLocks::marks_so_far`]).
+#[derive(Default)]
+pub struct MarkPoint {
+    rows: SmallVec<[(Box<str>, usize); 1]>,
+    tables: SmallVec<[Box<str>; 1]>,
+}
+
 /// Who asks for a row's lock, and what the marks of the row's writers
 /// ([`RowLocks::mark_row_writes`]) mean to it. Each has the test of whether a
 /// mark's owner still counts.
@@ -337,6 +345,36 @@ impl Inner {
                     self.row_marks.remove(&*table);
                 }
             }
+        }
+    }
+
+    /// Drops the marks `owner` made after `point` ([`RowLocks::marks_so_far`]).
+    fn forget_marks_since(&mut self, owner: TxId, point: &MarkPoint) {
+        let before = |table: &str| point.rows.iter().find(|(t, _)| **t == *table).map_or(0, |(_, n)| *n);
+        if let Some(marks) = self.table_marks.get_mut(&owner) {
+            marks.retain(|m| point.tables.contains(&m.table));
+            if marks.is_empty() {
+                self.table_marks.remove(&owner);
+            }
+        }
+        let Some(marked) = self.marked_by.get_mut(&owner) else { return };
+        for (table, keys) in marked.iter_mut() {
+            let Some(rows) = self.row_marks.get_mut(&**table) else { continue };
+            for key in keys.drain(before(table).min(keys.len())..) {
+                if let Some(owners) = rows.get_mut(&key) {
+                    owners.retain(|o| *o != owner);
+                    if owners.is_empty() {
+                        rows.remove(&key);
+                    }
+                }
+            }
+            if rows.is_empty() {
+                self.row_marks.remove(&**table);
+            }
+        }
+        marked.retain(|_, keys| !keys.is_empty());
+        if marked.is_empty() {
+            self.marked_by.remove(&owner);
         }
     }
 
@@ -1393,6 +1431,26 @@ impl RowLocks {
         if self.acting_for(owner, is_live).is_none() {
             self.lock().forget_marks(owner);
         }
+    }
+
+    /// What `tx`'s owner has marked so far, for [`Self::forget_marks_since`].
+    pub fn marks_so_far(&self, tx: TxId) -> MarkPoint {
+        let owner = self.owner_of(tx);
+        let inner = self.lock();
+        MarkPoint {
+            rows: inner.marked_by.get(&owner).into_iter().flatten().map(|(t, keys)| (t.clone(), keys.len())).collect(),
+            tables: inner.table_marks.get(&owner).into_iter().flatten().map(|m| m.table.clone()).collect(),
+        }
+    }
+
+    /// Drops the marks of an attempt that met another writer and is over,
+    /// before its statement waits for that one with its transaction still
+    /// open: those made since `point`. A reader of one of those rows waited
+    /// for this statement, with its lock in place, and the other writer for
+    /// that reader (40P01).
+    pub fn forget_marks_since(&self, tx: TxId, point: &MarkPoint) {
+        let owner = self.owner_of(tx);
+        self.lock().forget_marks_since(owner, point);
     }
 
     /// Gives back a row lock `tx` took and will not keep (a `SKIP LOCKED` or

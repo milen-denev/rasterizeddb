@@ -3272,7 +3272,8 @@ fn plan_into(
                 {
                     match &alone {
                         Some((range, _)) if range.len() < stmt.len() => {
-                            edits.push((range.clone(), text));
+                            // (Apart from what follows it: an `ON CONFLICT`.)
+                            edits.push((range.clone(), text + " "));
                             continue;
                         }
                         _ => return Ok(Some(Rewrite::Text(text))),

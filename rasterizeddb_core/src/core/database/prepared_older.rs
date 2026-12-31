@@ -107,6 +107,9 @@ fn fields(body: &[u8]) -> Option<Kept> {
 /// The roles of [`BY_FILE`]; a line that does not read is not known.
 fn roles_in(text: &str) -> BTreeMap<TxId, String> {
     let name = |hex: &str| -> Option<String> {
+        if hex.len() % 2 != 0 {
+            return None;
+        }
         let pairs = hex.as_bytes().chunks(2).map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok());
         String::from_utf8(pairs.collect::<Option<Vec<u8>>>()?).ok()
     };

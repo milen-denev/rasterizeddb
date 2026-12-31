@@ -17087,6 +17087,7 @@ impl HeldUpserts {
         let response = loop {
             crate::core::rql::triggers::forget_held(held_mark);
             forget_put_off(&checks_mark);
+            let marked = database.row_locks.marks_so_far(tx);
             let Some(purpose) = recognize_query_purpose(&sql) else {
                 return Some(ddl_error(&format!("could not parse the rewritten {}", sql_literal(&sql))));
             };
@@ -17096,6 +17097,7 @@ impl HeldUpserts {
             if !is_retryable_conflict(&response) {
                 break response;
             }
+            database.row_locks.forget_marks_since(tx, &marked);
             let waiter = database.row_locks.owner_of(tx);
             match pacing.pause(database, waiter, met.blocker, MAX_CONFLICT_RETRIES).await {
                 crate::core::rql::conflict_wait::Pause::Retry => {}
@@ -24346,6 +24348,8 @@ async fn insert_values_tuples(
                 unreachable!("built as an InsertRow just above");
             };
             crate::owner_probe!(crate::core::mvcc::owner::probe::Site::BatchTuple, tx, database);
+            // (Only an upsert's row marks one that is there.)
+            let marked = row_data.on_conflict_update.is_some().then(|| database.row_locks.marks_so_far(tx));
             let (response, met) = crate::core::rql::conflict_wait::capture(Box::pin(insert_row_resolved(
                 database,
                 &purpose,
@@ -24361,6 +24365,9 @@ async fn insert_values_tuples(
             .await;
             if !is_retryable_conflict(&response) {
                 break response;
+            }
+            if let Some(marked) = &marked {
+                database.row_locks.forget_marks_since(tx, marked);
             }
             // The transaction that won has to end for this to clear: waited
             // for, in the graph, rather than slept on.
@@ -38315,6 +38322,7 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         // A replayed attempt applied nothing, but may have noted a ledger
         // row's deletion for the chain before its write met the conflict.
         let ledger_mark = crate::core::ledger_hooks::pending_mark(tx);
+        let marked = retryable.then(|| database.row_locks.marks_so_far(tx));
         // See `execute_with_sync`: a prepared `SELECT` skips the box sized for
         // every statement arm.
         let whole = retryable || matches!(query, QueryPurpose::PreparedRows(_) | QueryPurpose::QueryRows(_));
@@ -38347,6 +38355,9 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         }
         if !retryable || !is_retryable_conflict(&response) {
             return strip_conflict_marker(response);
+        }
+        if let Some(marked) = &marked {
+            database.row_locks.forget_marks_since(tx, marked);
         }
         // Until the transaction that won ends: a real wait, in the graph.
         let waiter = database.row_locks.owner_of(tx);
