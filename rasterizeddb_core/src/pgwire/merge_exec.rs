@@ -1604,18 +1604,16 @@ impl Run<'_> {
     }
 
     /// The columns whose values name a row, each a whole number, a `uuid` or a
-    /// text (no `character(n)`, which is compared without its blanks): rows
-    /// named by a list of them are found by the key.
+    /// text: rows named by a list of them are found by the key.
     fn short_key(&self, state: &SessionState) -> Option<Vec<SchemaField>> {
         use crate::core::db_type::DbType;
-        use crate::core::rql::type_modifier::TextTypmod;
         if policy_paths::held_role(state) || crate::core::rql::declared_partitions::may_be_a_parent(self.database, &self.merge.target) {
             return None;
         }
         let columns = crate::core::rql::triggers::key_columns(self.schema)?;
         let short = |f: &SchemaField| match f.db_type {
             DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID => true,
-            DbType::STRING => !f.json_text && !matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))),
+            DbType::STRING => !f.json_text,
             _ => false,
         };
         let named = |column: &String| self.fields.iter().find(|f| f.name.eq_ignore_ascii_case(column) && short(f)).cloned();
@@ -1634,10 +1632,11 @@ impl Run<'_> {
             for column in key {
                 let value = chosen.target.as_ref().and_then(|row| row.iter().find(|(name, _)| *name == column.name));
                 let Some((_, value @ Some(text))) = value else { return Ok(None) };
-                // (A whole number is written bare, which is read faster.)
+                // (A whole number is written bare, which is read faster; a
+                // `character(n)` with its type, whose blanks do not count.)
                 values.push(match text.parse::<i64>() {
                     Ok(number) if !matches!(column.db_type, DbType::UUID | DbType::STRING) => number.to_string(),
-                    _ => literal(value, cast_of(column)),
+                    _ => literal(value, read_cast_of(column)),
                 });
             }
             keys.push(values.join(", "));

@@ -345,3 +345,33 @@ async fn a_merge_gives_rows_alike_of_a_column_only_table_values() {
     ])
     .await;
 }
+
+/// A `MERGE` writes several rows of a table whose key is a `character(n)`,
+/// alone or beside another column: the blanks of a key do not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_finds_rows_by_a_character_key() {
+    answers(&[
+        ("create table t (k char(4) primary key, v text, c char(3))", &[]),
+        ("create table s (k text, v text, c char(3), del bool)", &[]),
+        ("insert into t select 'k' || g, 'old', 'x' from generate_series(1, 9) g", &[]),
+        ("insert into s values ('k1','a','p',false),('k2','b','q',false),('k3','c',null,false),('k5 ','d','r',true),('k6','e','r',true),('k7','f','r',true),('n1','g','s',false),('n2','h','t',false)", &[]),
+        ("merge into t using s on t.k = s.k::char(4) when matched and s.del then delete when matched then update set v = s.v || t.v, c = s.c when not matched then insert values (s.k, s.v, s.c)", &[]),
+        ("select k, v, c, length(k) from t order by k", &["k1  ,aold,p  ,2", "k2  ,bold,q  ,2", "k3  ,cold,NULL,2", "k4  ,old,x  ,2", "k8  ,old,x  ,2", "k9  ,old,x  ,2", "n1  ,g,s  ,2", "n2  ,h,t  ,2"]),
+        ("merge into t using s on t.k = s.k::char(4) when matched then update set v = 'same'", &[]),
+        ("select k, v from t order by k", &["k1  ,same", "k2  ,same", "k3  ,same", "k4  ,old", "k8  ,old", "k9  ,old", "n1  ,same", "n2  ,same"]),
+    ])
+    .await;
+}
+
+/// The same where the `character(n)` is one of two columns of the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_finds_rows_by_a_character_key_of_two_columns() {
+    answers(&[
+        ("create table t (k char(3), j int, n int, primary key (k, j))", &[]),
+        ("insert into t select 'k' || g % 2, g, g from generate_series(1, 6) g", &[]),
+        ("merge into t using (values ('k1', 1, 10), ('k0', 2, 20), ('k1', 3, 30), ('zz', 4, 40)) s(k, j, n) on t.k = s.k::char(3) and t.j = s.j when matched then update set n = t.n + s.n when not matched then insert values (s.k, s.j, s.n)", &[]),
+        ("merge into t using (values (5), (6)) s(j) on t.j = s.j when matched then delete", &[]),
+        ("select k, j, n from t order by j", &["k1 ,1,11", "k0 ,2,22", "k1 ,3,33", "k0 ,4,4", "zz ,4,40"]),
+    ])
+    .await;
+}
