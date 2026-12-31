@@ -30,6 +30,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **`COPY` reads its data as PostgreSQL 18 does**, through a gateway too: in text format a line feed behind a backslash belongs to the value, and `\.` that is not alone on its line is refused (`22P04`). In CSV a line of `\.` is a value unless it is the last line, and without `ESCAPE` the escape is the quote: load a file that an earlier version wrote with a `QUOTE` of your own with `ESCAPE '"'`.
 - **`NOT NULL` constraints have names and stand in `pg_constraint`**, as in PostgreSQL 18. A tool that lists constraints will show them.
 - **`CREATE INDEX` refuses words behind its columns that are none of its clauses** (`42601`), such as `DEFERRABLE`, and a PL/pgSQL function with a wrong cursor argument, option or `ALIAS` is refused when it is created. `SET check_function_bodies = off` keeps such a function.
+- **A PL/pgSQL body with an empty statement (`;;`) or a wrong label behind `END`** is refused when it is created (`42601`), as in PostgreSQL. Functions that are stored already still run.
 - **`CREATE FUNCTION` refuses what PostgreSQL refuses**: a type that does not exist, an option given twice, and a body whose last query gives other columns than are declared (`42P13`). Identity columns and column constraints are held to PostgreSQL's rules too, such as `NULL` beside `PRIMARY KEY`. Try your migrations on a copy first.
 - **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
 - **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
@@ -113,6 +114,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
 - **An `INSERT … SELECT` without a `FROM` stores what its items give**, also where the first of them begins with a call such as `now()` or `gen_random_uuid()` and goes on with an operator or a cast.
 - **A `DO` block or a function that fails, or that a timeout or a cancel request ends, leaves nothing behind**, also outside a transaction. What it had written before the error was kept.
+- **A table dropped in a `DO` block or a function comes back** when the transaction around it is rolled back.
 - **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, however many there are. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
 - **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
@@ -191,6 +193,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Not supported yet** (`0A000`): a materialized view over a temporary table. `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
 - `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
 - A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
+- In a Raft group with certified writes, run schema changes and `TRUNCATE` on one member at a time, with no writes to that table on the others ([docs/certified-replication.md](docs/certified-replication.md#10-not-done-yet)).
 
 ### Upgrading and going back
 
