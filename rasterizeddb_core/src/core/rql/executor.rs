@@ -17568,10 +17568,13 @@ async fn lock_selected_rows(
         let row_key = key.of_row(&cells);
         let held = database.row_locks.holds(table_name, &row_key, tx);
         if kept_changing && !held && key.is_of_null(&cells) {
-            // Shared, and only writers ask for it: there is nothing to wait for.
+            // Not waited for: writers to come are kept out, and one that has
+            // written such a row already is waited for at its row alone. Kept
+            // out as well, it waited for this one and this one for it.
             let live = |t: TxId| database.transactions.unfinished(t);
+            let owner_live = |o: TxId| database.transactions.owner_live(o) || database.transactions.is_running(o);
             let shared = crate::core::rql::row_lock::LockStrength::Share;
-            let _ = database.row_locks.acquire(table_name, RowLockKey::ANY_NULL, tx, shared, &live);
+            let _ = database.row_locks.acquire_to_read(table_name, RowLockKey::ANY_NULL, tx, shared, &live, &owner_live);
         }
 
         let outcome = acquire_row_lock(
@@ -17763,7 +17766,7 @@ async fn acquire_row_lock(
     let _place = (locker && matches!(outcome, Acquired::Held(_))).then(|| WaitingPlace { database, table_name, key, tx });
     let mut asked = None;
     if let (Acquired::Held(_), Some((by, cells))) = (&outcome, read)
-        && Box::pin(free_beside_writer(database, table_name, by, cells, key, tx, &mut asked)).await?
+        && Box::pin(free_beside_writer(database, table_name, by, cells, key, tx, &mut asked)).await
     {
         return Ok(Acquired::Yes);
     }
@@ -17779,14 +17782,20 @@ async fn acquire_row_lock(
     };
     let _waiting = database.row_locks.waiting_guard(tx);
     let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table_name, "row lock");
+    let blocked_by = |holder: TxId| {
+        let mut blockers = database.row_locks.row_blockers(table_name, key, tx, strength, &live);
+        // With the lock in place its writers are waited for, each of them.
+        // (Not named while another has the lock: they may be passed then.)
+        if locker && blockers.is_empty() {
+            blockers = database.row_locks.row_writers(table_name, key, tx, &owner_live);
+        }
+        if !blockers.contains(&holder) {
+            blockers.push(holder);
+        }
+        blockers
+    };
     while let Acquired::Held(holder) = outcome {
-        log.check(|| {
-            let mut blockers = database.row_locks.row_blockers(table_name, key, tx, strength, &live);
-            if !blockers.contains(&holder) {
-                blockers.push(holder);
-            }
-            blockers
-        });
+        log.check(|| blocked_by(holder));
         // The statement's own bound comes first: `statement_timeout` and a
         // client that has gone both end the wait, as the same error a
         // cancelled scan reports. An error and never the rows locked so far —
@@ -17794,21 +17803,7 @@ async fn acquire_row_lock(
         if let Some(reason) = crate::core::cancel::tripped() {
             return Err(reason.eval_error().as_str().to_string());
         }
-        if let Some(deadlock) = deadlock_check(
-            database,
-            tx,
-            started,
-            || {
-                let mut blockers = database.row_locks.row_blockers(table_name, key, tx, strength, &live);
-                if let Acquired::Held(writer) = &outcome {
-                    if !blockers.contains(writer) {
-                        blockers.push(*writer);
-                    }
-                }
-                blockers
-            },
-            &live,
-        ) {
+        if let Some(deadlock) = deadlock_check(database, tx, started, || blocked_by(holder), &live) {
             return Err(deadlock);
         }
         if limit.is_some_and(|limit| started.elapsed() >= limit) {
@@ -17817,7 +17812,7 @@ async fn acquire_row_lock(
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         outcome = acquire();
         if let (Acquired::Held(_), Some((by, cells))) = (&outcome, read)
-            && Box::pin(free_beside_writer(database, table_name, by, cells, key, tx, &mut asked)).await?
+            && Box::pin(free_beside_writer(database, table_name, by, cells, key, tx, &mut asked)).await
         {
             return Ok(Acquired::Yes);
         }
@@ -17855,6 +17850,11 @@ impl Drop for WaitingPlace<'_> {
 ///
 /// Not of an autocommit statement: it may write a row over in place, which
 /// leaves no other version to tell by, and it ends with its writes.
+///
+/// Where the row was found not written and the lock was not had, it is asked
+/// again: of two writers of many that both want the row, each takes the
+/// other's place away, and with one answer for good both waited (40P01). What
+/// cannot be told (a key no literal can name) is waited for.
 async fn free_beside_writer(
     database: &Arc<Database>,
     table_name: &str,
@@ -17863,25 +17863,33 @@ async fn free_beside_writer(
     key: &[u8],
     tx: TxId,
     asked: &mut Option<(TxId, u64)>,
-) -> Result<bool, String> {
+) -> bool {
     if tx == crate::core::mvcc::transaction::FROZEN_TX {
-        return Ok(false);
+        return false;
     }
     let owner_live = |o: TxId| database.transactions.owner_live(o) || database.transactions.is_running(o);
     let found = database.row_locks.idle_table_writer(table_name, key, tx, &owner_live);
-    let Some(writer) = found.filter(|writer| *asked != Some(*writer)) else { return Ok(false) };
-    *asked = Some(writer);
+    let Some(writer) = found.filter(|writer| *asked != Some(*writer)) else { return false };
     let unfinished = |t: TxId| database.transactions.unfinished(t);
-    let Some(acting) = database.row_locks.acting_for(writer.0, &unfinished) else { return Ok(false) };
+    let Some(acting) = database.row_locks.acting_for(writer.0, &unfinished) else { return false };
     if database.transactions.is_statement_scoped(acting) {
-        return Ok(false);
+        *asked = Some(writer);
+        return false;
     }
     let seen = |snapshot| crate::core::mvcc::Visibility::for_snapshot(snapshot, database.transactions.clone());
     let (its, everyones) = database.transactions.snapshots_with_and_without(acting);
-    if versions_differ(database, table_name, by, cells, key, seen(its), seen(everyones), tx).await? {
-        return Ok(false);
+    match versions_differ(database, table_name, by, cells, key, seen(its), seen(everyones), tx).await {
+        Ok(false) => database.row_locks.take_beside(table_name, key, tx, writer, &owner_live),
+        Ok(true) => {
+            *asked = Some(writer);
+            false
+        }
+        Err(e) => {
+            log::debug!("a row of '{table_name}' could not be asked for beside its writer: {e}");
+            *asked = Some(writer);
+            false
+        }
     }
-    Ok(database.row_locks.take_beside(table_name, key, tx, writer, &owner_live))
 }
 
 /// Takes the table locks a `LOCK TABLE` asks for, in the mode the statement
@@ -18871,6 +18879,9 @@ async fn refuse_write_to_locked_rows(
         if let Acquired::Held(owner) =
             acquire_row_lock(database, table_name, &row_key, LockStrength::Update, false, None, tx).await?
         {
+            let live = |t: TxId| database.transactions.unfinished(t);
+            let owner_live = |o: TxId| database.transactions.owner_live(o) || database.transactions.is_running(o);
+            let owner = database.row_locks.blocker_behind(table_name, &row_key, owner, tx, &live, &owner_live);
             crate::core::rql::conflict_wait::note_blocker(owner);
             return Err(format!(
                 "row of '{}' is locked by transaction {}; the statement that locked it must \
@@ -35725,21 +35736,23 @@ impl RowMarker {
                 crate::core::mvcc::transaction::TxOutcome::InProgress
             )
         };
-        if null {
-            let any = crate::core::rql::row_lock::LockStrength::Update;
-            if let Some(holder) = self.locks.conflict(&self.table, RowLockKey::ANY_NULL, tx, any, &live) {
-                return Err(locked(holder));
-            }
-        }
+        // The lock for all rows whose key is NULL with the row's own, in one
+        // turn of the mutex: asked for before it, a reader could come between.
+        let both: [&[u8]; 2] = [&key, RowLockKey::ANY_NULL];
+        let keys = if null { &both[..] } else { &both[..1] };
         let begins = !self.table_marked.load(std::sync::atomic::Ordering::Relaxed);
-        match self.locks.mark_statement_writes(&self.table, &[&key], tx, &live, begins) {
+        match self.locks.mark_statement_writes(&self.table, keys, tx, &live, begins) {
             Ok(crate::core::mvcc::row_locks::Marked::Rows) => Ok(()),
             Ok(crate::core::mvcc::row_locks::Marked::Table) => {
                 self.owner.store(self.locks.owner_of(tx), std::sync::atomic::Ordering::Relaxed);
                 self.table_marked.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
-            Err(holder) => Err(locked(holder)),
+            Err(holder) => {
+                let unfinished = |t: TxId| self.transactions.unfinished(t);
+                let owner_live = |o: TxId| self.transactions.owner_live(o) || self.transactions.is_running(o);
+                Err(locked(self.locks.blocker_behind(&self.table, &key, holder, tx, &unfinished, &owner_live)))
+            }
         }
     }
 }

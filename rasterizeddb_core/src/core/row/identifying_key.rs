@@ -160,7 +160,8 @@ impl RowLockKey {
     /// What a locking read holds, shared, beside the locks of its rows once
     /// rows whose key is NULL kept changing under it: no such row of the table
     /// is written by another then. Its lock names the values it read, so a
-    /// writer that never paused was ahead of it each time.
+    /// writer that never paused was ahead of it each time. Such a writer marks
+    /// it with the row, and one that had before the reader came goes on.
     pub(crate) const ANY_NULL: &'static [u8] = b"\0any\0null\0";
 
     /// `None` for a table without a key: its rows are not locked one by one.

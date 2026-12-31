@@ -1310,6 +1310,55 @@ impl RowLocks {
         inner.writer_on(table, key, &|o| o != me && o != txn && is_live_owner(o))
     }
 
+    /// Every owner [`Self::row_writer_on`] could name: whoever waits for the
+    /// row waits for all of them, and a deadlock through one that was not
+    /// named was not seen.
+    pub fn row_writers(
+        &self,
+        table: &str,
+        key: &[u8],
+        tx: TxId,
+        is_live_owner: &dyn Fn(TxId) -> bool,
+    ) -> SmallVec<[TxId; 4]> {
+        let table = &*crate::core::mvcc::fold_lock_name(table);
+        let (me, txn) = (self.owner_of(tx), self.txn_of(tx));
+        let inner = self.lock();
+        let of_row = inner.row_marks.get(table).and_then(|rows| rows.get(key)).into_iter().flatten().copied();
+        let of_table =
+            inner.table_marks.iter().filter(|(_, marks)| marks.iter().any(|m| &*m.table == table)).map(|(o, _)| *o);
+        of_row.chain(of_table).filter(|o| *o != me && *o != txn && is_live_owner(*o)).collect()
+    }
+
+    /// Whom a write by `tx` that `holder` keeps from this row is to wait for.
+    /// Where `holder` only waits itself, for a writer of the row
+    /// ([`Self::acquire_to_read`]), that writer: `holder` may give up, and its
+    /// transaction go on for long without the row. Its place is met again
+    /// when the write is run again. Not for a mark on the whole table, beside
+    /// which `holder` may have the row in a moment.
+    pub fn blocker_behind(
+        &self,
+        table: &str,
+        key: &[u8],
+        holder: TxId,
+        tx: TxId,
+        is_live: &dyn Fn(TxId) -> bool,
+        is_live_owner: &dyn Fn(TxId) -> bool,
+    ) -> TxId {
+        let folded = &*crate::core::mvcc::fold_lock_name(table);
+        let (its, me, txn) = (self.owner_of(holder), self.owner_of(tx), self.txn_of(tx));
+        let writer = {
+            let inner = self.lock();
+            let Some(name_id) = inner.names.get(folded).copied() else { return holder };
+            if !inner.is_pending(&(name_id, Key::from_slice(key)), holder) {
+                return holder;
+            }
+            let writers = inner.row_marks.get(folded).and_then(|rows| rows.get(key));
+            let other = |o: TxId| o != its && o != holder && o != me && o != txn && is_live_owner(o);
+            writers.and_then(|owners| owners.iter().copied().find(|o| other(*o)))
+        };
+        writer.and_then(|writer| self.acting_for(writer, is_live)).unwrap_or(holder)
+    }
+
     /// The transaction in progress that acts for `owner`: the one aliased to
     /// it, or else itself. The alias first: the owner of a statement that
     /// runs in blocks of its own (a `DO` that commits) is in progress until
@@ -1896,6 +1945,53 @@ mod tests {
         locks.release_all(writer);
         assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], third, LIVE), Ok(Marked::Rows));
         assert_eq!(locks.mark_row_writes("t", &[&[2u8][..]], third, LIVE), Err(reader));
+    }
+
+    /// Mutation: the holder is named though it only waits itself: the write
+    /// waits for its transaction after it has given up.
+    #[test]
+    fn who_is_behind_a_reader_that_waits_is_waited_for() {
+        let locks = RowLocks::default();
+        let (writer, other, reader, third) = (10, 11, 20, 30);
+        let read = || locks.acquire_to_read("t", &[1], reader, LockStrength::Update, LIVE, LIVE);
+        let behind = || locks.blocker_behind("T", &[1], reader, third, LIVE, LIVE);
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], writer, LIVE), Ok(Marked::Rows));
+        assert_eq!(read(), Acquired::Held(writer));
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], third, LIVE), Err(reader));
+        assert_eq!(behind(), writer);
+        // Of a table marked by several, each is waited for.
+        let keys: Vec<Vec<u8>> = (0..=ROW_MARKS_PER_TABLE as u32).map(|i| (i + 100).to_le_bytes().to_vec()).collect();
+        let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        assert_eq!(locks.mark_row_writes("t", &keys, other, LIVE), Ok(Marked::Table));
+        let mut all = locks.row_writers("t", &[1], reader, LIVE).to_vec();
+        all.sort_unstable();
+        assert_eq!(all, [writer, other]);
+        locks.release_all(writer);
+        assert_eq!(behind(), reader, "the writer of many may not have written the row");
+        locks.release_all(other);
+        assert_eq!(behind(), reader, "its place is still in front");
+        assert_eq!(read(), Acquired::Yes);
+        assert_eq!(behind(), reader);
+    }
+
+    /// The one lock for all rows whose key is NULL, marked with each of them.
+    ///
+    /// Mutation: the writer asks for it and does not mark it: a reader that
+    /// waits for the writer keeps it from its next row.
+    #[test]
+    fn a_shared_place_gives_way_to_the_writer_it_waits_for() {
+        let locks = RowLocks::default();
+        let (writer, reader, third) = (10, 20, 30);
+        let (one, two, any) = (&[1u8][..], &[2u8][..], &[9u8][..]);
+        let read = || locks.acquire_to_read("t", any, reader, LockStrength::Share, LIVE, LIVE);
+        assert_eq!(locks.mark_row_writes("t", &[one, any], writer, LIVE), Ok(Marked::Rows));
+        assert_eq!(read(), Acquired::Held(writer));
+        assert_eq!(locks.mark_row_writes("t", &[two, any], third, LIVE), Err(reader));
+        assert_eq!(locks.mark_row_writes("t", &[two, any], writer, LIVE), Ok(Marked::Rows));
+        assert_eq!(read(), Acquired::Held(writer));
+        locks.release_all(writer);
+        assert_eq!(read(), Acquired::Yes);
+        assert_eq!(locks.mark_row_writes("t", &[two, any], third, LIVE), Err(reader));
     }
 
     /// Mutation: whether the lock is in place is not asked: a row somebody
