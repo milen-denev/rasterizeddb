@@ -254,14 +254,15 @@ pub(super) async fn keep(
     // Looked up once no look can aggregate another one.
     let parent = dp::load(database, table, |key| field(&fields, key).and_then(Kind::of), None).await.map_err(engine)?;
     let partitions = parent.as_ref().and_then(rollups::partitions_of).unwrap_or_default();
-    let Some(from) = partitions.iter().find(|p| p.0 == name).map(|p| p.1) else { return Ok(()) };
+    let Some((from, to)) = partitions.iter().find(|p| p.0 == name).map(|p| (p.1, p.2)) else { return Ok(()) };
     // The store's rows of a stretch do not say which of its partitions (one
     // for each `partition_by` bucket) they are of. Where they are kept as
     // they are, one that stayed would be read beside its own rows as soon as
     // it is not known any more that the store has them. The buckets are cut
-    // at the same instants, so the others are past the retention too.
+    // at the same instants, so the others are past the retention too. (One
+    // that ends later, should there be any, is not and stays.)
     let names: Vec<String> = match rollups.iter().any(|(_, held)| *held) {
-        true => partitions.into_iter().filter(|p| p.1 == from).map(|p| p.0).collect(),
+        true => partitions.into_iter().filter(|p| p.1 == from && p.2 <= to).map(|p| p.0).collect(),
         false => vec![name.to_string()],
     };
     own.run("BEGIN").await?;
@@ -293,9 +294,9 @@ pub(super) async fn keep(
     // The store has no rows any more of the other partitions of its stretch
     // (`partition_by` buckets). Before the COMMIT: until a look aggregates
     // them they are read as they are.
-    for (r, _) in rollups {
+    for (r, held) in rollups {
         if let Some(mut known) = database.views.rollups.get_mut(&r.store) {
-            known.retain(|_, s| s.from != from);
+            known.retain(|other, s| if *held { !names.contains(other) } else { s.from != from });
         }
     }
     own.run("COMMIT").await
