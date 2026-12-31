@@ -194,6 +194,7 @@ async fn what_is_kept_calls_the_function_it_was_made_with() {
         ("insert into s2 values (4, 2) on conflict ((fs(a::bigint) + a)) do nothing", &[]),
         ("insert into s2 values (5, 2) on conflict ((fs(a::bigint) + a)) do update set id = 50 returning id", &["50"]),
         ("drop function fs(bigint)", &["!2BP01"]),
+        ("select action_condition from information_schema.triggers where trigger_name = 'tw' and action_condition like '%rdb%'", &[]),
         ("create trigger tn before insert on s1 for each row when (fs(new.a) = 105) execute function trg()", &[]),
         ("insert into s1 values (4, 5, 0), (5, 6, 0) returning id, v", &["4,77", "5,0"]),
         ("create table s3(id int primary key, a int, g int generated always as (fs(a)) stored, check (fs(a) > 100))", &[]),

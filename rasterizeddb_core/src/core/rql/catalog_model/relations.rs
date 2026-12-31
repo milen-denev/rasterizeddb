@@ -845,7 +845,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                             ("event_object_schema", t(schema)),
                             ("event_object_table", t(table)),
                             ("action_order", V::I(before.count() as i64 + 1)),
-                            ("action_condition", if trigger.when.is_empty() { V::N } else { t(format!("({})", trigger.when)) }),
+                            ("action_condition", if trigger.when.is_empty() { V::N } else { t(format!("({})", crate::core::rql::overloads::uncoded(&trigger.when))) }),
                             ("action_statement", t(objects::trigger_action(trigger, false))),
                             ("action_orientation", t(if trigger.row_level { "ROW" } else { "STATEMENT" })),
                             ("action_timing", t(objects::timing_word(trigger))),
