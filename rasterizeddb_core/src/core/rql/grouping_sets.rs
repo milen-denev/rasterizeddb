@@ -167,7 +167,7 @@ fn element_sets(element: &str, most: usize) -> Result<Vec<Vec<String>>, Refusal>
 /// Whether two grouping expressions are the same key: the same text, however
 /// it is spaced and bracketed, or one column written with its relation and
 /// without it.
-fn same_key(a: &str, b: &str) -> bool {
+pub(super) fn same_key(a: &str, b: &str) -> bool {
     let clean = |t: &str| {
         let t = super::distinct_on::norm(t);
         // `"k"` is `k`; a name that needs its quotes for its case is not.
@@ -700,6 +700,9 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
     .min()
     .unwrap_or(after_group.len());
     let spec = after_group[..group_end].trim();
+    // `GROUP BY DISTINCT …`: each set once.
+    let once = super::distinct_on::strip_word(spec, "DISTINCT");
+    let spec = once.unwrap_or(spec);
     // The select list, for a key that is an output name or position.
     let from = match find_keyword(t, "FROM", 0) {
         Some(f) if f < group => f,
@@ -745,6 +748,17 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
             }
         }
         sets = next;
+    }
+    if once.is_some() {
+        let mut kept: Vec<Vec<String>> = Vec::with_capacity(sets.len());
+        let within = |a: &[String], b: &[String]| a.iter().all(|k| b.iter().any(|other| same_key(k, other)));
+        for set in sets {
+            crate::core::cancel::text_read(kept.len() * 64);
+            if !kept.iter().any(|other| within(other, &set) && within(&set, other)) {
+                kept.push(set);
+            }
+        }
+        sets = kept;
     }
     // Every key any set names.
     let mut keys: Vec<String> = Vec::new();
@@ -847,7 +861,7 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
         crate::core::cancel::text_read(body.len());
         let branch = if !set.is_empty() {
             format!("SELECT {list} {body} GROUP BY {}{having}", set.join(", "))
-        } else if super::distinct_on::calls_an_aggregate(&list) {
+        } else if super::empty_group::own_aggregate(&list) {
             format!("SELECT {list} {body}{having}")
         } else {
             // The empty set is one group, and nothing in the list says so:

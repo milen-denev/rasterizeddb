@@ -389,14 +389,79 @@ pub(crate) async fn with_told_calls(
 /// An expression is the index's when it is spelled as the index's is
 /// ([`column_name`]), or reads as the same one (`lower("name")`).
 pub fn conflict_target(database: &Database, sql: &str) -> Option<String> {
+    let mut edits = Vec::new();
+    for (table, list) in targeted(sql) {
+        if let Some(columns) = target_columns(database, &table, &sql[list.open + 1..list.close], &sql[list.close + 1..], false) {
+            edits.push((list.open + 1..list.close, columns));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
+}
+
+/// [`conflict_target`] of the lists that call one of several functions of a
+/// name: which is told by the types of the table's columns, and no index over
+/// a call of another is meant.
+pub(crate) async fn told_conflict_target(
+    database: &rclite::Arc<Database>,
+    sql: &str,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> Result<Option<String>, (&'static str, String)> {
+    use super::stored_calls::{self, Columns};
+    let targets = targeted(sql);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let as_seen = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+    if let Some(wait) = super::functions::ready(database, as_seen) {
+        wait.await;
+    }
+    let mut edits = Vec::new();
+    for (table, list) in targets {
+        let columns = match database.schema_view(&table) {
+            Some(view) => Columns::of_a_table(view.schema()),
+            None => match database.partitioned_table(&table) {
+                Some(parent) => Columns::of_a_table(&parent.shell().schema),
+                None => continue,
+            },
+        };
+        let mut items: Vec<String> = Vec::new();
+        let mut told = false;
+        for item in crate::core::rql::unique_key::split_items(&sql[list.open + 1..list.close]) {
+            let expression = unwrapped(without_modifiers(item));
+            let kept = match is_expression(item) {
+                true => Box::pin(stored_calls::declared(database, expression, &columns, as_seen)).await,
+                false => Ok(None),
+            };
+            match kept {
+                Ok(Some((kept, _))) if kept != expression => {
+                    items.push(format!("({kept})"));
+                    told = true;
+                }
+                _ => items.push(item.to_string()),
+            }
+        }
+        match target_columns(database, &table, &items.join(", "), &sql[list.close + 1..], true) {
+            Some(columns) => edits.push((list.open + 1..list.close, columns)),
+            None if !told => {}
+            None => {
+                let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+                return Err(("42P10", message.to_string()));
+            }
+        }
+    }
+    Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits)))
+}
+
+/// The `ON CONFLICT (…)` lists of `sql` with an expression in them, each with
+/// the table its `INSERT` writes.
+fn targeted(sql: &str) -> Vec<(String, TargetList)> {
     use crate::core::rql::lock_set::{is_kw, relation_span_at, tokens_spanned, Tok};
     let lists = expression_targets(sql);
     if lists.is_empty() {
-        return None;
+        return Vec::new();
     }
     let (toks, spans) = tokens_spanned(sql);
-    let mut out = String::new();
-    let mut copied = 0usize;
+    let mut out = Vec::new();
     for list in lists {
         // The word itself, which a literal may hold too.
         let Ok(at) = spans.binary_search_by_key(&list.word, |span| span.start) else { continue };
@@ -422,18 +487,9 @@ pub fn conflict_target(database: &Database, sql: &str) -> Option<String> {
         let Some((table, last, _)) = into.and_then(|i| relation_span_at(&toks, i + 1)) else { continue };
         let quoted = matches!(toks.get(last), Some(Tok::Word { quoted: true, .. }));
         let table = if quoted { table } else { table.to_ascii_lowercase() };
-        let Some(columns) = target_columns(database, &table, &sql[list.open + 1..list.close], &sql[list.close + 1..]) else {
-            continue;
-        };
-        out.push_str(&sql[copied..=list.open]);
-        out.push_str(&columns);
-        copied = list.close;
+        out.push((table, list));
     }
-    if copied == 0 {
-        return None;
-    }
-    out.push_str(&sql[copied..]);
-    Some(out)
+    out
 }
 
 /// An `ON CONFLICT (…)` list: where its `CONFLICT`, its `(` and its `)` are.
@@ -482,8 +538,9 @@ fn expression_targets(sql: &str) -> Vec<TargetList> {
 
 /// The key columns of `table` that `list`, a conflict target with an
 /// expression, stands for; `after` is what follows it. `None` when no unique
-/// index has them, or only a partial one and the clause has no predicate.
-fn target_columns(database: &Database, table: &str, list: &str, after: &str) -> Option<String> {
+/// index has them, or only a partial one and the clause has no predicate; nor,
+/// but where `told`, for a call that [`told_conflict_target`] reads.
+fn target_columns(database: &Database, table: &str, list: &str, after: &str, told: bool) -> Option<String> {
     let schema = match database.schema_view(table) {
         Some(view) => view.schema().clone(),
         None => database.partitioned_table(table)?.shell().schema.clone(),
@@ -502,14 +559,32 @@ fn target_columns(database: &Database, table: &str, list: &str, after: &str) -> 
             continue;
         }
         let expression = unwrapped(without_modifiers(item));
+        if !told
+            && super::functions::has_functions(database)
+            && super::functions::called_routines(database, expression).iter().any(|name| super::functions::may_be_told_by_type(database, name))
+        {
+            return None;
+        }
         let mut kept = schema.generated.iter().filter(|g| !g.is_deleted && is_column(&g.column));
         let hashed = column_name(expression);
-        let column = match kept.clone().find(|g| g.column.eq_ignore_ascii_case(&hashed)) {
+        // One that says which of several functions it calls, as one kept since
+        // there was but the one says it now.
+        let several = super::stored_calls::one_of_several(expression);
+        let as_kept = |g: &GeneratedColumn| super::stored_calls::as_kept(database.id, g.written.as_deref().unwrap_or(&g.expression));
+        let plain = |text: &str| column_name(&super::stored_calls::without_given_casts(text));
+        let same_name = |g: &&GeneratedColumn| match several.is_empty() {
+            true => g.column.eq_ignore_ascii_case(&hashed),
+            false => plain(&as_kept(g)) == plain(expression),
+        };
+        let column = match kept.clone().find(same_name) {
             Some(g) => g.column.clone(),
             None => {
                 let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression)).ok()?;
                 let wanted = read(&resolved)?;
                 kept.find(|g| {
+                    if !several.is_empty() && super::stored_calls::one_of_several(&as_kept(g)) != several {
+                        return false;
+                    }
                     g.current(Some(database.id)).ok().and_then(|text| read(&text)).is_some_and(|have| have == wanted)
                 })?
                 .column

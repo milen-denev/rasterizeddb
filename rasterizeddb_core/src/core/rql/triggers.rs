@@ -586,6 +586,7 @@ pub async fn users_of(database: &Arc<Database>, function: &str, tx: Option<TxId>
 
 pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    database.may_keep_calls(&trigger.when)?;
     if !database.has_table(TRIGGER_TABLE) {
         crate::core::rql::user_types::there_now(database, TRIGGER_TABLE, run(database, TRIGGER_TABLE_DDL, None).await)?;
     }
@@ -617,6 +618,25 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
     run(database, &sql, tx).await?;
     database.triggers.tables.insert(trigger.table.clone(), ());
     Ok(())
+}
+
+/// Keeps the calls in the trigger's `WHEN` as those of the functions they
+/// mean now; with `of`, those of that name among these functions.
+pub(crate) async fn keep_calls(
+    database: &Arc<Database>,
+    trigger: &mut TriggerDef,
+    of: Option<(&str, &[crate::core::rql::functions::Routine])>,
+    tx: Option<TxId>,
+) -> bool {
+    if !trigger.when.contains('(') {
+        return false;
+    }
+    let table = crate::core::rql::views::quote_ident(&trigger.table);
+    let from = format!("{table} AS new, {table} AS old");
+    let kept = crate::core::rql::overloads::kept_over(database, &trigger.when, &from, of, tx).await;
+    let changed = kept.is_some();
+    trigger.when = kept.unwrap_or_else(|| std::mem::take(&mut trigger.when));
+    changed
 }
 
 /// Gives the triggers of the view `from` to `to`, its new name.

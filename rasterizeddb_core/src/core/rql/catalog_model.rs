@@ -5168,7 +5168,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(trigger.args.len() as i64),
                     V::A(columns),
                     t(args),
-                    if trigger.when.is_empty() { V::N } else { t(format!("({})", trigger.when)) },
+                    if trigger.when.is_empty() { V::N } else { t(format!("({})", crate::core::rql::overloads::uncoded(&trigger.when))) },
                     trigger.old_table.as_ref().map_or(V::N, |name| t(name)),
                     trigger.new_table.as_ref().map_or(V::N, |name| t(name)),
                 ])

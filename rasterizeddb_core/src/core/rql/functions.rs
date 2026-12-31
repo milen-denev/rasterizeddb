@@ -5086,8 +5086,11 @@ async fn inline_calls_of(
     let mut cache: std::collections::HashMap<(String, usize), Vec<Routine>> = std::collections::HashMap::new();
     let marked = Box::pin(marked_for(database, sql, writers, tx)).await.map_err(|e| ("XX000", e))?;
     let told = marked.as_deref().unwrap_or(sql);
+    // A declaration's calls are told by the types of its table's columns,
+    // which are at hand where it is kept (`stored_calls::declared`).
+    let declares = super::stored_calls::is_declaration(sql);
     // (Boxed: few statements have one, and all would carry its state.)
-    let named = if may_complete_calls(database, told) { Box::pin(full_calls(database, told, tx, true, true)).await? } else { None };
+    let named = if may_complete_calls(database, told) { Box::pin(full_calls(database, told, tx, !declares, true)).await? } else { None };
     let mut changed = marked.is_some() || named.is_some();
     let mut text = named.or(marked).unwrap_or_else(|| sql.to_string());
     // Two calls in a body of a function whose body has two calls …: a short
@@ -5098,7 +5101,7 @@ async fn inline_calls_of(
     let mut queries: std::collections::HashMap<String, ViewDef> = std::collections::HashMap::new();
     // (An `ALTER … USING` is run as this gives it, but where it is asked only
     // what its functions read, `policy_paths::kept_values_refusal`.)
-    let of_a_table = super::stored_calls::is_declaration(sql)
+    let of_a_table = declares
         || (bodies.is_some_and(|bodies| bodies.callers)
             && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER"));
     'pass: for _ in 0..MAX_DEPTH {
@@ -5175,6 +5178,26 @@ async fn inline_calls_of(
                 cache.insert(kept.clone(), found);
             }
             let routines = &cache[&kept];
+            if declares && super::overloads::told_by_type(routines) {
+                // Whichever it is, the role may run it, and those it is given
+                // the values of.
+                if let Some(role) = role {
+                    if acl.is_none() {
+                        acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
+                    }
+                    let inner = outermost_or_nested_calls(&text[call.span.clone()], &known);
+                    for inner in inner {
+                        let found = load(database, Some(&inner.name), tx).await.map_err(|e| ("XX000", e))?;
+                        for routine in found.iter().filter(|r| r.kind == RoutineKind::Function && r.takes(inner.args.len())) {
+                            let key = super::routine_rights::key(routine);
+                            if !crate::core::rql::privileges::may_execute(acl.as_deref().map(Vec::as_slice).unwrap_or_default(), role, &key) {
+                                return Err(("42501", format!("permission denied for function {}", routine.name)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(routine) = routines
                 .iter()
                 .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
@@ -5378,7 +5401,7 @@ async fn inline_calls_of(
         changed = true;
         // The calls in the bodies put in.
         if may_complete_calls(database, &text)
-            && let Some(full) = Box::pin(full_calls(database, &text, tx, true, true)).await?
+            && let Some(full) = Box::pin(full_calls(database, &text, tx, !declares, true)).await?
         {
             text = full;
         }

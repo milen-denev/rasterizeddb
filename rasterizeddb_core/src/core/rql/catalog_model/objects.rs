@@ -979,7 +979,7 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
         if pretty { "" } else { schema },
         quote_ident(table),
         if t.row_level { "ROW" } else { "STATEMENT" },
-        if t.when.is_empty() { String::new() } else { format!(" WHEN ({})", crate::core::sql_scan::in_own_parentheses(&t.when)) },
+        if t.when.is_empty() { String::new() } else { format!(" WHEN ({})", crate::core::sql_scan::in_own_parentheses(&crate::core::rql::overloads::uncoded(&t.when))) },
         trigger_action(t, qualified)
     )
 }

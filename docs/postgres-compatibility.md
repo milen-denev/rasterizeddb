@@ -2841,9 +2841,12 @@ Refused by name rather than run in part:
   view or a policy calls is not renamed (0A000): they keep their query as
   text. `ALTER SCHEMA … RENAME TO` is refused, as there is one schema.
 - **Functions in what is kept**: a `DEFAULT`, a `CHECK`, a generated column,
-  a unique index on an expression, a view and a policy go on calling the
-  function that their call meant when it was written, whatever others of the
-  name are made later, and `DROP FUNCTION` knows which one that is. Refused
+  an index on an expression or with a condition, the `WHEN` of a trigger, a
+  view and a policy go on calling the function that their call meant when it
+  was written, whatever others of the name are made later, and `DROP FUNCTION`
+  knows which one that is. An `ON CONFLICT (f(a))` names the index over the
+  function that is meant when it runs, and is refused (42P10) where the index
+  calls another. Refused
   (0A000): a second function that takes just the arguments a kept call gives
   the first one, whose other parameters have defaults.
   A server older than 1.2.10 does not open a data directory in which such a

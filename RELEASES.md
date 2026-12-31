@@ -100,7 +100,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
 - **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
 - **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
-- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT` and `UNION`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)`, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
+- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `UNION`, and with `FOR UPDATE`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)` or `(max(a), 1) > (SELECT * …)`, `GROUP BY ()` is one group, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
 - **Joins take more**: `USING (id) AS u`, `RIGHT` and `FULL JOIN LATERAL`, a column list over a `*` of several tables. `pg_sleep` works in the select list of a query over rows and waits for each of them.
 - **Assign to elements**: `UPDATE t SET js['k'][0] = …, a[2] = …`. Arrays may start at any index and have slices in every dimension.
 - **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
@@ -117,7 +117,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 
 - **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body. An error in a body names the function, the line and the statement (`CONTEXT`).
 - **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. A 1.2.9 server reads such a function's row, but does not run it.
-- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature, and what a view, a policy or a table keeps goes on calling the function it was made with. A 1.2.9 server refuses to run such functions.
+- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature, and what a view, a policy, a trigger's `WHEN`, an index or a table keeps goes on calling the function it was made with. A 1.2.9 server refuses to run such functions.
 - **Notices of a function reach the client from every run**, also where it is called for each row. A function that raises them is run for each different set of arguments, which is slower than before; take a `RAISE NOTICE` for debugging out of functions that are called for many rows.
 - **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
 - **A quoted parameter is not taken for a column in another case** in a `LANGUAGE sql` function or procedure: with a parameter `"ID"`, `WHERE id = "ID"` compared the column `id` with itself, so a query read, and an `UPDATE` or a `DELETE` wrote, every row.
@@ -129,7 +129,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
-- **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, as in PostgreSQL, which can be much slower.
+- **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, also where rows are alike and beside joins, as in PostgreSQL, which can be much slower.
 - **JavaScript functions (preview) run in worker processes** beside the server. `js.workers` sets how many there may be ([docs/javascript-functions.md](docs/javascript-functions.md#worker-processes)).
 
 ### Faster, with less memory
@@ -139,6 +139,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A large `INSERT … SELECT` or `CREATE TABLE … AS` into such a table stores its rows many at a time** too (`RDB_INSERT_LANE=0` turns it off), and a large `UPDATE` or `DELETE` writes its rows many at a time (`RDB_WRITE_RUNS=0`).
 - **The rows of `INSERT … SELECT` and of an `INSERT` of many rows are also stored together** in partitioned tables, beside foreign keys and generated columns, and with `RETURNING` or `ON CONFLICT DO NOTHING`. `UPDATE … FROM` and `MERGE` write their rows in batches.
 - **Correlated subqueries that look rows up by a key ask for many at once**, also by text and by keys of several columns.
+- **`k = ANY (ARRAY[5, 7])` and `k <> ALL (ARRAY[5, 7])`** over a whole-number or text column are read as `k IN (5, 7)` and `NOT IN`, by the key or an index, also in an `EXECUTE` with an array parameter.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).

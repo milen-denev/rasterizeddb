@@ -364,6 +364,8 @@ mod x1_locks_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
+mod x1_queries_tests;
+#[cfg(test)]
 mod older_peer_tests;
 #[cfg(test)]
 mod replicated_numbers_tests;
@@ -9139,8 +9141,9 @@ async fn describe_query_text(
     let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     let flat = crate::core::rql::output_names::sort_operators(&flat).ok().flatten().unwrap_or(flat);
+    let flat = crate::core::rql::empty_group::rewrite(&flat).unwrap_or(flat);
     let flat = crate::core::rql::with_ties::rewrite(&flat).ok().flatten().unwrap_or(flat);
-    let flat = crate::core::rql::row_values::rewrite(&flat).ok().flatten().unwrap_or(flat);
+    let flat = crate::core::rql::row_values::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::literal_spellings::cast_calls(&flat).unwrap_or(flat);
     let flat = crate::core::rql::literal_spellings::constant_tests(&flat).unwrap_or(flat);
     let flat = crate::core::rql::item_names::read_as_stored(&flat).unwrap_or(flat);
@@ -15138,10 +15141,14 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::output_names::sort_operators(&stmt).map_err(|e| ("42809", e))? {
         stmt = Cow::Owned(text);
     }
+    // `GROUP BY ()` (`rql::empty_group`).
+    if let Some(text) = crate::core::rql::empty_group::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     if let Some(text) = crate::core::rql::with_ties::rewrite(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
-    if let Some(text) = crate::core::rql::row_values::rewrite(&stmt).map_err(|e| ("42601", e))? {
+    if let Some(text) = crate::core::rql::row_values::rewrite_in(database, &stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
     if !crate::core::statement_clock::front_end()
@@ -18075,7 +18082,22 @@ where
     };
     // A function's arguments given by name, or left out, in their places.
     let named_calls;
-    let ordered = if crate::core::rql::functions::may_complete_calls(database, stmt) {
+    let told_target;
+    let completes = crate::core::rql::functions::may_complete_calls(database, stmt);
+    // `ON CONFLICT (f(a))`, before its call is put in as a value's is.
+    let stmt = match completes {
+        true => match Box::pin(crate::core::rql::expression_key::told_conflict_target(database, stmt, state.current_tx())).await {
+            Ok(None) => stmt,
+            Ok(Some(text)) => {
+                crate::core::rql::prepared::note_rewritten();
+                told_target = text;
+                told_target.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+        false => stmt,
+    };
+    let ordered = if completes {
         Box::pin(crate::core::rql::functions::named_calls(database, stmt, state.current_tx())).await
     } else {
         Ok(None)

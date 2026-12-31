@@ -685,6 +685,54 @@ pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a
     }
 }
 
+/// `text`, a declaration as it is kept, with the function of several that
+/// each plain call means named ([`settled`]); as it is where there is none.
+pub(crate) fn as_kept(database: u64, text: &str) -> String {
+    known(Some(database)).and_then(|known| settled(&known.routines, text)).unwrap_or_else(|| text.to_string())
+}
+
+/// The calls in `text` that mean one function of several, by the names they
+/// are kept under.
+pub(crate) fn one_of_several(text: &str) -> Vec<String> {
+    functions::outermost_or_nested_calls(text, &|name: &str| name.contains(overloads::OF)).into_iter().map(|call| call.name).collect()
+}
+
+/// `text` without the casts in its calls of one function of several that are
+/// to the parameter's own type (`f__rdb_of_14(a::bigint)`): what is given is
+/// that already.
+pub(crate) fn without_given_casts(text: &str) -> String {
+    let one = |name: &str| name.contains(overloads::OF);
+    let mut now = text.to_string();
+    // From the last: those before it stay where they are.
+    let mut left = functions::outermost_or_nested_calls(&now, &one).len();
+    while left > 0 {
+        left -= 1;
+        let Some(call) = functions::outermost_or_nested_calls(&now, &one).into_iter().nth(left) else { break };
+        let (Some((_, types)), Some(name)) = (overloads::signature_of(&call.name), overloads::name_span(&now, &call)) else { continue };
+        if call.variadic || types.len() != call.args.len() {
+            continue;
+        }
+        let args: Vec<&str> = call.args.iter().zip(&types).map(|(arg, ty)| cast_to(arg, ty).unwrap_or(arg.trim())).collect();
+        let written = format!("{}({})", &now[name], args.join(", "));
+        now.replace_range(call.span.clone(), &written);
+    }
+    now
+}
+
+/// What `arg` casts to `ty`, where that is all it is.
+fn cast_to<'a>(arg: &'a str, ty: &str) -> Option<&'a str> {
+    let arg = arg.trim();
+    let is_ty = |given: &str| overloads::printed(&[given.trim().to_string()]).first().is_some_and(|given| given == ty);
+    if arg.get(..5).is_some_and(|word| word.eq_ignore_ascii_case("CAST(")) && crate::core::sql_scan::matching_close(arg, 4) == Some(arg.len() - 1) {
+        let inner = &arg[5..arg.len() - 1];
+        let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
+        return is_ty(&inner[at + 2..]).then(|| inner[..at].trim());
+    }
+    let (value, given) = arg.rsplit_once("::")?;
+    let plain = !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"');
+    (plain && is_ty(given)).then_some(value)
+}
+
 /// Whether `text`, a declaration as it is kept, calls `routine`, one of
 /// `beside`, the routines of its name: a call that has the types of one is of
 /// that, and any other of the first made with its number of arguments
@@ -1111,6 +1159,20 @@ pub(crate) fn place_of_call(sql: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cast_to_the_parameters_own_type_is_nothing() {
+        // (0x14: bigint, 0x17: integer.)
+        for (text, plain) in [
+            ("f__rdb_of_14(a::bigint) + a", "f__rdb_of_14(a) + a"),
+            ("f__rdb_of_14(CAST(a AS bigint))", "f__rdb_of_14(a)"),
+            ("f__rdb_of_17(a::bigint)", "f__rdb_of_17(a::bigint)"),
+            ("f__rdb_of_14(a+1::bigint)", "f__rdb_of_14(a+1::bigint)"),
+            ("f(a::bigint)", "f(a::bigint)"),
+        ] {
+            assert_eq!(without_given_casts(text), plain);
+        }
+    }
 
     #[test]
     fn what_of_a_declaration_makes_a_call() {

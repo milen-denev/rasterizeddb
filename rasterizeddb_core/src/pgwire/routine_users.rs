@@ -50,7 +50,7 @@ pub(super) fn as_query(policy: &policies::Policy, expression: &str) -> String {
     format!("SELECT ({expression}) FROM {}", quote_ident(&policy.table))
 }
 
-/// Keeps what the views and the policies call by the name `name` as it is:
+/// Keeps what the views, the policies, the triggers and the indexes call by the name `name` as it is:
 /// another function of the name is about to be made, and a call says nothing
 /// of which it means but the types it is given (`overloads::pinned`).
 pub(super) async fn pin(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), Failure> {
@@ -89,7 +89,12 @@ pub(super) async fn pin(database: &Arc<Database>, name: &str, tx: Option<TxId>) 
             policies::store(database, &policy, tx).await.map_err(failed)?;
         }
     }
-    Ok(())
+    for mut trigger in triggers::load(database, None, tx).await.map_err(failed)? {
+        if named(&trigger.when) && triggers::keep_calls(database, &mut trigger, Some((name, found.as_slice())), tx).await {
+            triggers::store(database, &trigger, true, tx).await.map_err(failed)?;
+        }
+    }
+    declared_indexes::pin(database, name, &found, tx).await.map_err(failed)
 }
 
 /// `routine` and what calls it, dropped with a type it is declared with.
@@ -238,7 +243,7 @@ async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine)
             declared.push(user.clone());
         }
     }
-    let indexes = declared_indexes::try_load(database, tx).await?;
+    let indexes = declared_indexes::try_load_kept(database, tx).await?;
     let indexes = indexes.into_iter().filter(|d| calls(&d.items) || d.predicate.as_deref().is_some_and(calls));
     let indexes = indexes.filter(|d| !going.iter().any(|t| t.eq_ignore_ascii_case(&d.table))).map(|d| d.name).collect();
     let mut policies = Vec::new();
