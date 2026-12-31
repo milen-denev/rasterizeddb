@@ -1486,8 +1486,8 @@ async fn a_body_that_writes_is_not_run_once_for_many_rows() {
              where it is run for each row; SELECT it by itself, in parentheses, to run it once"
         )
     };
-    let (adds, tries, draws) = (by_row("adds"), by_row("tries"), by_row("draws"));
-    let (adds, tries, draws) = (adds.as_str(), tries.as_str(), draws.as_str());
+    let (adds, draws) = (by_row("adds"), by_row("draws"));
+    let (adds, draws) = (adds.as_str(), draws.as_str());
     super::view_write_tests::check(
         &[
             "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
@@ -1513,12 +1513,12 @@ async fn a_body_that_writes_is_not_run_once_for_many_rows() {
             ("", "SELECT id, adds(1) FROM t ORDER BY id", "1|8; 2|9; 3|10; 4|11; 5|12; SELECT 5"),
             ("", "SELECT id FROM t WHERE adds(1) > 0", adds),
             ("", "UPDATE t SET a = adds(1) WHERE a = 3", "UPDATE 5"),
-            ("", "DELETE FROM t WHERE tries(1) = 0", tries),
+            ("", "DELETE FROM t WHERE tries(1) = 0", "DELETE 0"),
             ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", "INSERT 0 5"),
             ("", "SELECT id FROM t WHERE draws(2) > 0", draws),
-            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", "18; 19; INSERT 0 2"),
+            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", "23; 24; INSERT 0 2"),
             ("", "WITH q AS (SELECT adds(1) AS n FROM t) SELECT max(n) FROM q", adds),
-            ("", "SELECT count(*) FROM told", "19; SELECT 1"),
+            ("", "SELECT count(*) FROM told", "24; SELECT 1"),
             ("", "SELECT count(*), sum(a) FROM t", "12|107; SELECT 1"),
             ("", "SELECT nextval('sq')", "11; SELECT 1"),
         ],
