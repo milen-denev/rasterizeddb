@@ -4936,7 +4936,7 @@ async fn fire_write(
         let unnamed = one_of
             || (schema.unique_keys.iter().all(|k| k.is_deleted || k.columns.iter().any(|c| null(c)))
                 && fields.iter().all(|f| !f.is_unique || null(&f.name)));
-        let limited = copies.filter(|_| !lockable && unnamed && (one_of || !schema.special.is_column_only()));
+        let limited = copies.filter(|_| !lockable && unnamed);
         if limited.is_some() && let Some(was) = &old && !unwritten.is_empty() {
             unwritten.remove(&held(was));
         }

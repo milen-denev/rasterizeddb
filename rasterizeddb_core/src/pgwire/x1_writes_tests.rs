@@ -452,3 +452,25 @@ async fn a_function_beside_quoted_names() {
     ])
     .await;
 }
+
+/// Rows alike in a table kept by column alone become what another row of it
+/// is still, and two rows take each other's values.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_of_a_column_only_table_become_one_another() {
+    answers(&[
+        ("create sequence sq", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin perform nextval('sq'); return currval('sq'); end $$", &[]),
+        ("create function same() returns trigger language plpgsql as $$ begin return new; end $$", &[]),
+        ("create table k (a int, v bigint) using column_only", &[]),
+        ("insert into k values (1, 1), (1, 1), (1, 2)", &[]),
+        ("update k set v = v + w(v)", &[]),
+        ("select sum(v), count(*) from k", &["10,3"]),
+        ("truncate k", &[]),
+        ("insert into k values (1, 1), (1, 2)", &[]),
+        ("create trigger same before update on k for each row execute function same()", &[]),
+        ("update k set v = 3 - v", &[]),
+        ("select a, v from k order by 1, 2", &["1,1", "1,2"]),
+    ])
+    .await;
+}
