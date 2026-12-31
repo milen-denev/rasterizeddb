@@ -1891,7 +1891,8 @@ pub async fn mark_out(
     };
     let hits = match named {
         Some(named) if written.is_some() => only_named(&**table, hits, named).await?,
-        None if written.is_some() => no_more_than_may(hits),
+        // (Rows that are yet to be asked are all brought.)
+        None if written.is_some() && exact => no_more_than_may(hits),
         _ => hits,
     };
     // Every column of a row is written again: one that a group of before 1.2.10

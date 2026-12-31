@@ -301,3 +301,47 @@ async fn a_function_in_a_conflict_through_a_parent() {
     ])
     .await;
 }
+
+/// A `MERGE` gives each of several equal rows of a table without a key the
+/// value worked out for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_gives_rows_alike_values_of_their_own() {
+    answers(&[
+        ("create sequence sq", &[]),
+        ("create table k (a int, v bigint)", &[]),
+        ("create table src (a int, c int)", &[]),
+        ("insert into k values (1, 0), (1, 0), (2, 0)", &[]),
+        ("insert into src values (1, 7), (2, 8)", &[]),
+        ("merge into k using src on k.a = src.a when matched then update set v = nextval('sq') returning k.a, k.v, src.c, old.v", &["1,1,7,0", "1,2,7,0", "2,3,8,0"]),
+        ("select a, v from k order by 1, 2", &["1,1", "1,2", "2,3"]),
+        ("update k set v = 0", &[]),
+        ("merge into k using src on k.a = src.a when matched and src.c = 7 then update set v = nextval('sq'), a = 3 when matched then delete", &[]),
+        ("select a, v from k order by 1, 2", &["3,4", "3,5"]),
+        ("insert into k values (5, 0), (5, 0), (6, 0), (6, 0)", &[]),
+        ("merge into k using src on k.a = src.a when not matched by source and k.a = 5 then update set v = nextval('sq') - 5, a = 6 when not matched by source and k.a = 6 then update set v = 9", &[]),
+        ("select a, v from k order by 1, 2", &["3,4", "3,5", "6,1", "6,2", "6,9", "6,9"]),
+    ])
+    .await;
+}
+
+/// The same in a table that is kept by column alone.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_gives_rows_alike_of_a_column_only_table_values() {
+    answers(&[
+        ("create sequence sq", &[]),
+        ("create table k (a int, v bigint) using column_only", &[]),
+        ("create table src (a int, c int)", &[]),
+        ("insert into k values (1, 0), (1, 0), (2, 0)", &[]),
+        ("insert into src values (1, 7), (2, 8)", &[]),
+        ("merge into k using src on k.a = src.a when matched then update set v = nextval('sq') returning k.a, k.v, src.c, old.v", &["1,1,7,0", "1,2,7,0", "2,3,8,0"]),
+        ("select a, v from k order by 1, 2", &["1,1", "1,2", "2,3"]),
+        ("update k set v = 0", &[]),
+        ("merge into k using src on k.a = src.a when matched and src.c = 7 then update set v = nextval('sq'), a = 3 when matched then delete", &[]),
+        ("select a, v from k order by 1, 2", &["3,4", "3,5"]),
+        ("insert into k values (5, 0), (5, 0), (6, 0), (6, 0)", &[]),
+        ("merge into k using src on k.a = src.a when not matched by source and k.a = 5 then update set v = nextval('sq') - 5, a = 6 when not matched by source and k.a = 6 then update set v = 9", &[]),
+        ("select a, v from k order by 1, 2", &["3,4", "3,5", "6,1", "6,2", "6,9", "6,9"]),
+    ])
+    .await;
+}
