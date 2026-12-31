@@ -386,14 +386,15 @@ async fn mysql_driver_end_to_end() {
         .await
         .unwrap();
     assert_eq!(db, "shop");
-    // A write that names a table of another database is refused: it wrote
-    // this one's table of that name. So is a name that is no database's.
+    // A write that names a table of another database is made there, where no
+    // such table is: it wrote this one's table of that name. A name that is no
+    // database's is refused.
     c.execute("INSERT INTO shop.t VALUES (1)").await.unwrap();
     assert!(c.execute("UPDATE nosuch.t SET a = 2").await.is_err());
     assert_eq!(code(&c.execute("CREATE DATABASE third").await.unwrap_err()).0, Some(1142));
     for sql in ["UPDATE other.t SET a = 3", "DELETE FROM other.t", "INSERT INTO other.t VALUES (4)", "DROP TABLE other.t"] {
         let e = c.execute(sql).await.unwrap_err();
-        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+        assert_eq!(code(&e).0, Some(if sql.starts_with("DROP") { 1051 } else { 1146 }), "{sql}: {e}");
     }
     let kept: Vec<i32> = sqlx::query_scalar("SELECT a FROM t").fetch_all(&mut c).await.unwrap();
     assert_eq!(kept, [1]);
@@ -2426,6 +2427,9 @@ async fn mysql_insert_select_without_from_stores_whole_items() {
     ] {
         c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+    // The unit is no name of the column; what follows it is.
+    let row = c.fetch_one("SELECT DATE('2027-01-01') + INTERVAL 1 DAY, DATE('2027-01-01') + INTERVAL 1 DAY day").await.unwrap();
+    assert_eq!(row.columns().iter().map(|c| c.name()).last(), Some("day"));
     let row = c.fetch_one("SELECT SUM(at > NOW() + INTERVAL 23 HOUR), MAX(CHAR_LENGTH(t)) FROM due").await.unwrap();
     assert_eq!([cell(&row, 0), cell(&row, 1)], ["2", "39"]);
 }

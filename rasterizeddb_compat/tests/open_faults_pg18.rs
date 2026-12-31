@@ -708,6 +708,9 @@ async fn small_statements_answer_as_postgresql_does() {
             ("SELECT count(*) FROM sa GROUP BY 'k'::text", &["3"]),
             ("SELECT count(*) FROM sa WHERE false GROUP BY 'k'::text", &[]),
             ("SELECT \"n\"::\"varchar\" FROM sa ORDER BY id", &["x", "y", "NULL"]),
+            // A function's column that is called as the table around it.
+            ("SELECT id, (SELECT count(*) FROM generate_series(1, 5) z(sa) WHERE sa <= 2) FROM sa ORDER BY id", &["1|2", "2|2", "3|2"]),
+            ("SELECT id FROM sa, LATERAL (SELECT max(sa) FROM unnest(ARRAY[1, 2]) z(sa)) q ORDER BY id", &["1", "2", "3"]),
         ],
     )
     .await;

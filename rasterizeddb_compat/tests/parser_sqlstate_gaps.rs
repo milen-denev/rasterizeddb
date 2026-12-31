@@ -173,7 +173,7 @@ async fn syntax_errors_stay_42601() {
         ("SELECT id FROM t GROUP BY id HAVNG id > 1", "42601"),
         ("SELECT id FROM t WHERE id = 1 ANDD v = 2", "42601"),
         ("SELECT id FROM t LIMT 5", "42601"),
-        ("SELECT 0x10 FROM t", "42601"),
+        ("SELECT 0x1g FROM t", "42601"),
         ("SELECT id::nosuchtype FROM t", "42704"),
         ("SELECT id FROM t WHERE v::nosuchtype = 1", "42704"),
         // And the names that are no column are still 42703.

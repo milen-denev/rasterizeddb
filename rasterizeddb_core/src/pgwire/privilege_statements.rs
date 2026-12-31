@@ -3311,7 +3311,8 @@ fn proposed_row(stmt: &str) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     if !(kw(set, "DO") && kw(set + 1, "UPDATE")) {
         return None;
     }
-    if !(set..toks.len()).any(|i| ["SELECT", "TABLE", "FROM"].iter().any(|w| kw(i, w))) {
+    // (`a IS DISTINCT FROM b` is in a value.)
+    if !(set..toks.len()).any(|i| ["SELECT", "TABLE"].iter().any(|w| kw(i, w)) || kw(i, "FROM") && !kw(i - 1, "DISTINCT")) {
         let end = (set..toks.len()).find(|&i| kw(i, "RETURNING")).unwrap_or(toks.len());
         for i in set..end {
             let excluded = matches!(toks[i], Tok::Word { text, .. } if text.eq_ignore_ascii_case("excluded"));

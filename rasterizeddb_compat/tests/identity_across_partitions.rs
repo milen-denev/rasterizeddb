@@ -23,6 +23,10 @@ async fn rows(c: &Client, sql: &str) -> Vec<String> {
         .collect()
 }
 
+/// One test at a time: a restart of a counter in one server may cost another
+/// server of the process a value, and the answers here have no gap.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const STATEMENTS: &str = r#"
 CREATE TABLE g (id BIGINT GENERATED ALWAYS AS IDENTITY, d INT, v TEXT) PARTITION BY RANGE (d);
 CREATE TABLE g1 PARTITION OF g FOR VALUES FROM (0) TO (10);
@@ -85,6 +89,7 @@ o|2|1
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_partition_counts_with_the_parent() {
+    let _alone = ALONE.lock().await;
     let server = TestServer::start().await.expect("server");
     let c = client(&server).await;
     let mut got = Vec::new();
@@ -100,6 +105,7 @@ async fn every_partition_counts_with_the_parent() {
 /// `ALTER TABLE` of the parent, has it count with the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partition_that_counted_alone_joins_the_others() {
+    let _alone = ALONE.lock().await;
     for change in ["CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3)", "ALTER TABLE p ALTER COLUMN id SET GENERATED ALWAYS"] {
         for kind in ["", " USING column_only"] {
             let server = TestServer::start().await.expect("server");
@@ -129,6 +135,7 @@ async fn a_partition_that_counted_alone_joins_the_others() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_count_goes_on_after_a_restart() {
+    let _alone = ALONE.lock().await;
     let root = std::env::temp_dir().join(format!("identity_across_partitions_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let path = root.to_string_lossy().to_string();

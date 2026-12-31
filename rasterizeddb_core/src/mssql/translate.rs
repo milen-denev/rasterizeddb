@@ -8813,6 +8813,37 @@ pub(crate) fn with_ticks(
     (cols, rows)
 }
 
+/// The query of an `INSERT … SELECT` without a FROM, which writes the one row
+/// its list gives, with each value split as those of `VALUES` are
+/// ([`with_ticks`]): the columns to write and the query. `None` for one that
+/// reads rows, whose digits are not carried.
+fn one_row_with_ticks(select: &[Token], table: &str, columns: &[String], cx: &mut Cx) -> Result<Option<(Vec<String>, Vec<Token>)>, TsqlError> {
+    const NOT_ONE_ROW: &[&str] =
+        &["FROM", "GROUP", "HAVING", "ORDER", "UNION", "EXCEPT", "INTERSECT", "OPTION", "FOR", "OFFSET", "INTO"];
+    if !kw(select, 0, "SELECT")
+        || ["DISTINCT", "ALL", "TOP"].iter().any(|w| kw(select, 1, w))
+        || find_top(select, 1, NOT_ONE_ROW).is_some()
+    {
+        return Ok(None);
+    }
+    let end = find_top(select, 1, &["WHERE"]).unwrap_or(select.len());
+    let items = split_commas(&select[1..end]);
+    if items.len() != columns.len() || items.iter().any(|item| item.last().is_none_or(|t| t.is_op("*"))) {
+        return Ok(None);
+    }
+    let whole = whole_columns(table, columns, columns.len(), cx.env);
+    let (mut values, mut known) = (Vec::new(), Vec::new());
+    for (k, item) in items.iter().enumerate() {
+        let value = split_alias(item).0;
+        known.push(known_text(&value, cx.env));
+        values.push(render_text(&stored_value(value, whole.get(k) == Some(&true), cx)?));
+    }
+    let (columns, rows) = with_ticks(cx.env, table, columns, vec![values], &[known]);
+    let mut out = vec![select[0].clone(), Token::raw(rows.concat().join(", "))];
+    out.extend_from_slice(&select[end..]);
+    Ok(Some((columns, out)))
+}
+
 fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
     let mut i = 1usize;
     if kw(&tokens, i, "TOP") {
@@ -8954,10 +8985,18 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
         let hit = ticks.iter().find(|(c, _)| {
             explicit_columns.is_empty() || explicit_columns.iter().any(|e| e.trim_matches('"').eq_ignore_ascii_case(c))
         });
-        if let Some((c, _)) = hit {
-            return Err(tick_refused(c, "INSERT … SELECT"));
-        }
-        let select = cut_selected(tokens[j..].to_vec(), &table, &explicit_columns, cx);
+        let select = match hit {
+            None => cut_selected(tokens[j..].to_vec(), &table, &explicit_columns, cx),
+            Some((c, _)) => {
+                let Some((columns, select)) = one_row_with_ticks(&tokens[j..], &table, &explicit_columns, cx)? else {
+                    return Err(tick_refused(c, "INSERT … SELECT"));
+                };
+                if let Some(at) = column_list_at {
+                    out[at] = Token::raw(format!("({})", columns.join(", ")));
+                }
+                select
+            }
+        };
         out.extend(rewrite_select(sql, select, cx, false)?);
     }
     let database = cx.env.database().clone();

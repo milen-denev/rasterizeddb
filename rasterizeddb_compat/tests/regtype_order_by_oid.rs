@@ -5,11 +5,9 @@
 //! `text`, a wrong order with no error. `<` and `>=` between two were
 //! "operator does not exist: text < integer".
 //!
-//! Where the key is a query's own (`ORDER BY x::regtype`, its position or
-//! its alias), a window's or an aggregate's, the oid is what is sorted. A
-//! grouped or `DISTINCT` query or a set operation can only sort by what its
-//! result carries, which is the name: that is refused (0A000) rather than
-//! answered in another order.
+//! The oid is what is sorted wherever the key stands: a query's own, a
+//! window's or an aggregate's, a grouped or `DISTINCT` query's or that of a
+//! set operation.
 //!
 //! Every expectation is PostgreSQL 17's answer to the same statement, in the
 //! same order.
@@ -64,20 +62,18 @@ async fn a_regtype_sorts_and_compares_by_its_oid() {
         assert_eq!(rows(&pool, sql).await, expected, "{sql}");
     }
 
-    // PostgreSQL sorts these by oid too. Here the key would have to be in
-    // the result, which carries the name: refused, never the name's order.
-    for sql in [
-        "SELECT t::regtype, count(*) FROM ty GROUP BY t::regtype ORDER BY 1",
-        "SELECT t::regtype, count(*) FROM ty GROUP BY t::regtype ORDER BY t::regtype",
-        "SELECT t::regtype AS n, count(*) FROM ty GROUP BY 1 ORDER BY n DESC",
-        "SELECT t::regtype FROM ty UNION SELECT big::regtype FROM ty ORDER BY 1",
-        "SELECT DISTINCT t::regtype FROM ty ORDER BY 1",
+    for (sql, expected) in [
+        ("SELECT t::regtype, count(*) FROM ty GROUP BY t::regtype ORDER BY 1", "boolean|1 integer|1 text|1 numeric|1 99999|1 NULL|1"),
+        ("SELECT t::regtype, count(*) FROM ty GROUP BY t::regtype ORDER BY t::regtype", "boolean|1 integer|1 text|1 numeric|1 99999|1 NULL|1"),
+        ("SELECT t::regtype AS n, count(*) FROM ty GROUP BY 1 ORDER BY n DESC", "NULL|1 99999|1 numeric|1 text|1 integer|1 boolean|1"),
+        ("SELECT DISTINCT t::regtype FROM ty ORDER BY 1", "boolean integer text numeric 99999 NULL"),
     ] {
-        let e = sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_all(&pool).await.expect_err(sql);
-        let db = e.as_database_error().unwrap_or_else(|| panic!("`{sql}`: {e}"));
-        assert_eq!(db.code().as_deref(), Some("0A000"), "{sql}: {}", db.message());
-        assert!(db.message().contains("regtype"), "{sql}: {}", db.message());
+        assert_eq!(rows(&pool, sql).await.join(" "), expected, "{sql}");
     }
+    assert_eq!(
+        rows(&pool, "SELECT t::regtype FROM ty UNION SELECT big::regtype FROM ty ORDER BY 1").await,
+        ["boolean", "integer", "text", "timestamp with time zone", "numeric", "99999", "NULL"]
+    );
     // Sorted by another column, a grouped regtype answers.
     assert_eq!(
         rows(&pool, "SELECT t::regtype, count(*) AS c, max(id) AS m FROM ty GROUP BY t::regtype ORDER BY m").await,

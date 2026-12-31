@@ -257,10 +257,16 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '/' && at(i + 1) == Some('*') {
-            // To where the engine ends it.
-            let end = rasterizeddb_core::core::sql_scan::block_comment_end(sql.as_bytes(), pos(i));
-            while i < b.len() && b[i].0 < end {
-                i += 1;
+            // To where the engine ends it, which refuses one left open.
+            let mut open = 1;
+            i += 2;
+            while open > 0 {
+                match (at(i), at(i + 1)) {
+                    (None, _) => return Err("42601: a comment is not closed".into()),
+                    (Some('/'), Some('*')) => (open, i) = (open + 1, i + 2),
+                    (Some('*'), Some('/')) => (open, i) = (open - 1, i + 2),
+                    _ => i += 1,
+                }
             }
             continue;
         }
@@ -1226,7 +1232,7 @@ mod tests {
         for ok in [
             "/* a /* b */ don't */ SELECT id FROM patients",
             "SELECT id /* a /* b */ , upper(ssn) */ FROM patients",
-            "/* it's */ SELECT ssn FROM patients /* open",
+            "/* it's */ SELECT ssn FROM patients /* closed /**/ */",
         ] {
             check(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
@@ -1234,6 +1240,7 @@ mod tests {
             "/* /* */ ' */ COPY patients FROM STDIN --'",
             "/* /* */ ' */ SELECT upper(ssn) FROM patients --'",
             "/* /* */ SELECT upper(ssn) FROM patients",
+            "SELECT ssn FROM patients /* open",
             "/* \u{e9} /* */ \u{e9} */ SELECT upper(ssn) FROM patients",
         ] {
             assert!(check(bad).is_err(), "{bad}");

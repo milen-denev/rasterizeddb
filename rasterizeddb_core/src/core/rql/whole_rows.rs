@@ -113,6 +113,10 @@ pub(super) struct Relation {
     missing: bool,
     /// A derived table that always answers one row.
     one_row: bool,
+    /// The names a list gives the columns of a function whose columns are not
+    /// told here (`generate_series(1, 5) z(s)`): `s` is that column, and not
+    /// the row of a table `s` further out.
+    listed: Vec<String>,
 }
 
 pub(super) struct With {
@@ -1159,7 +1163,7 @@ impl<'a> Reader<'a> {
             alias = self.name(i + 2)?;
             self.names.borrow_mut().insert(i + 2);
         }
-        Some(Relation { alias, columns, table, own: None, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
+        Some(Relation { alias, columns, table, own: None, start, open: NONE, lateral: false, function: false, missing: false, one_row: false, listed: Vec::new() })
     }
 
     pub(super) fn joins(&self, i: usize) -> bool {
@@ -1219,7 +1223,7 @@ impl<'a> Reader<'a> {
         // than one: a lone one's row is its value.
         let mut width = None;
         let mut r =
-            Relation { alias: String::new(), columns: None, table: None, own: None, start, open: NONE, lateral, function: false, missing, one_row: false };
+            Relation { alias: String::new(), columns: None, table: None, own: None, start, open: NONE, lateral, function: false, missing, one_row: false, listed: Vec::new() };
         if self.paren(i) {
             let mate = self.t[i].mate;
             if !self.opens_query(i + 1) {
@@ -1301,6 +1305,7 @@ impl<'a> Reader<'a> {
                 } else if defined || width == Some(names.len()) {
                     Some(names.iter().map(|n| Column::new(n, false)).collect())
                 } else {
+                    r.listed = names;
                     None
                 };
                 r.one_row &= !r.function;
@@ -1328,7 +1333,7 @@ impl<'a> Reader<'a> {
                 if column_first {
                     match &r.columns {
                         Some(columns) if columns.iter().any(|c| c.name == name) => return None,
-                        None if !r.function || r.alias == name => return None,
+                        None if !r.function || r.alias == name || r.listed.iter().any(|n| n == name) => return None,
                         _ => {}
                     }
                 }

@@ -550,11 +550,10 @@ async fn a_login_does_not_follow_a_name_to_another_database() {
                 .build()
                 .await
                 .unwrap();
-            client.connect().await.expect("the password is that of the database it began with");
-            client
+            client.connect().await.map(|_| client)
         };
         let read = || b"\x01SIMPLE;SELECT count(*) FROM v".to_vec();
-        let mut idle = bob(PasswordAuthenticator::new("bob", "bobs-password")).await;
+        let mut idle = bob(PasswordAuthenticator::new("bob", "bobs-password")).await.unwrap();
         let held = StdArc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
         let late = bob(PasswordAuthenticator::new("bob", "bobs-password").held(held.clone()));
         let change = async {
@@ -564,12 +563,11 @@ async fn a_login_does_not_follow_a_name_to_another_database() {
             make().await;
             held.1.notify_one();
         };
-        let (mut late, ()) = tokio::join!(late, change);
-        for old in [&mut idle, &mut late] {
-            let answer = simple_text(&old.send(read()).await.unwrap());
-            assert!(answer.contains("57P01"), "{answer}");
-        }
-        let mut new = bob(PasswordAuthenticator::new("bob", "bobs-password")).await;
+        let (late, ()) = tokio::join!(late, change);
+        assert!(late.is_err(), "it was checked against a database that is gone");
+        let answer = simple_text(&idle.send(read()).await.unwrap());
+        assert!(answer.contains("57P01"), "{answer}");
+        let mut new = bob(PasswordAuthenticator::new("bob", "bobs-password")).await.unwrap();
         let answer = simple_text(&new.send(read()).await.unwrap());
         assert!(!answer.contains("57P01") && answer.contains("SELECT 1"), "{answer}");
     })
@@ -605,13 +603,18 @@ async fn a_login_does_not_reach_a_later_database_of_the_same_name() {
     bounded(async {
         let server = Harness::start().await;
         let admin = server.trust_as("rasterized", None).await.unwrap();
-        let unused = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("kopa before the drop");
+        // (A role of its own: the operator's is the same in every database.)
+        let amy = "CREATE ROLE amy LOGIN PASSWORD 'amys-password'";
+        let inside = server.password("rasterized", PASSWORD, Some("kopa")).await.unwrap();
+        inside.simple_query(amy).await.unwrap();
+        drop(inside);
+        let unused = server.password("amy", "amys-password", Some("kopa")).await.expect("kopa before the drop");
         let elsewhere = server.password("rasterized", PASSWORD, Some("other")).await.expect("other");
 
-        admin.execute("DROP DATABASE kopa", &[]).await.expect("dropped");
+        admin.execute("DROP DATABASE kopa WITH (FORCE)", &[]).await.expect("dropped");
         admin.execute("CREATE DATABASE kopa", &[]).await.expect("made again");
         let next = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("the new kopa");
-        next.execute("CREATE TABLE theirs (id INT)", &[]).await.unwrap();
+        next.simple_query(&format!("{amy}; CREATE TABLE theirs (id INT); GRANT SELECT ON theirs TO amy")).await.unwrap();
 
         // (`simple_query` is one request. `count` asks first whether the
         // server knows EXEC, and goes on over a connection of a new login.)

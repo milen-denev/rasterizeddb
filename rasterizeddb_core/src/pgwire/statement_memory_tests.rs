@@ -123,6 +123,7 @@ async fn kept_answers_are_charged_as_they_come() {
         .await;
     assert_eq!(signal.holding(), 0, "given back with the answer");
 
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire", feature = "sharding"))]
     STATEMENT_CANCEL.sync_scope(budget(), || {
         let mut kept = proxied::KeptRows::default();
         let refused = (0..8).find_map(|_| kept.keep(1 << 20, 3).err()).expect("8 MB under a budget of 4 were kept");

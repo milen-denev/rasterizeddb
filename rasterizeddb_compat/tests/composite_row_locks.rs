@@ -543,7 +543,7 @@ async fn the_identifying_key_is_never_a_nullable_unique_when_a_whole_key_exists(
     let stored = sqlx::query("SELECT n FROM ik_null").fetch_all(&mut c).await.unwrap();
     assert_eq!(stored.len(), 4);
     assert!(stored.iter().all(|r| r.get::<i32, _>(0) == 5), "a row was not written");
-    let n = exec(&mut c, "UPDATE ik_null SET n = ik_null_src.v FROM ik_null_src WHERE ik_null.u = 0")
+    let n = exec(&mut c, "UPDATE ik_null SET n = ik_null_src.v + 1 FROM ik_null_src WHERE ik_null.u = 0")
         .await
         .expect("a non-NULL key is named");
     assert_eq!(n, 1);
@@ -554,7 +554,7 @@ async fn the_identifying_key_is_never_a_nullable_unique_when_a_whole_key_exists(
         .iter()
         .map(|r| (r.get::<Option<i64>, _>(0), r.get::<i32, _>(1)))
         .collect();
-    assert_eq!(stored, BTreeSet::from([(None, 0), (Some(0), 5), (Some(1), 0)]));
+    assert_eq!(stored, BTreeSet::from([(None, 5), (Some(0), 6), (Some(1), 5)]));
 }
 
 /// `UPDATE … FROM` reads every relation, and every partition of each, under

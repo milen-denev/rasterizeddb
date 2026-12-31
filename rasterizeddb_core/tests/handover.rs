@@ -159,7 +159,15 @@ impl Server {
             .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
             // Its own group, so nothing of it outlives the test.
             .process_group(0);
-        let first = c.spawn().unwrap();
+        // A copy just written is busy (ETXTBSY) while a process that another
+        // test starts meanwhile still has it open.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let first = loop {
+            match c.spawn() {
+                Err(e) if e.raw_os_error() == Some(26) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                started => break started.unwrap(),
+            }
+        };
         let mut s = Server { dir, first, pg: p("pgwire").parse().unwrap(), ports };
         // Every listener, not the first that answers: a server that cannot
         // have one of its ports serves on the others for a moment, then ends.

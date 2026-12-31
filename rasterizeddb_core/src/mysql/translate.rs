@@ -2480,7 +2480,10 @@ fn split_alias(item: &[Token]) -> (Vec<Token>, Option<String>) {
                 && w != "TRUE"
                 && w != "FALSE"
         });
-        if implicit && operand_before && !before_is_keyword && !before.is_op(".") {
+        // `INTERVAL 1 DAY`: the unit names nothing.
+        let unit = matches!(&last.tok, Tok::Word(w) if interval_unit(w).is_some())
+            && (0..n - 2).any(|i| item[i].is_word("INTERVAL") && operand_end(item, i + 1) == Some(n - 2));
+        if implicit && operand_before && !before_is_keyword && !before.is_op(".") && !unit {
             if let Some(name) = alias_name(last) {
                 return (item[..n - 1].to_vec(), Some(name));
             }
