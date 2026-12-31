@@ -4396,11 +4396,16 @@ pub(crate) fn exists_as_counts(sql: &str) -> Option<String> {
         // does. It was taken for uncorrelated and run on its own ("missing
         // FROM-clause entry for table t").
         let function_over_outer = subquery::from_list_reads_outer(body.inner_sql.trim(), &outer);
+        // One that answers otherwise each time (`random()`) is asked for each
+        // row, not once for all that have the same key.
+        let anew = crate::core::rql::replicated_values::calls_volatile(body.inner_sql.trim())
+            || crate::core::rql::generated::moves_a_sequence(body.inner_sql.trim());
         let goes = bounds.limit != Some(0)
             && bounds.offset == 0
             && (function_over_outer
                 || (subquery::uncorrelated_exists(&body, &outer).is_none()
-                    && (exists_used_as_value(&current, clause.start, clause.end)
+                    && (anew
+                        || exists_used_as_value(&current, clause.start, clause.end)
                         || subquery::exists_to_in(&body, &outer).is_err_and(|e| only_equalities_refusal(&e)))));
         if !goes {
             continue;
@@ -4417,7 +4422,7 @@ pub(crate) fn exists_as_counts(sql: &str) -> Option<String> {
         {
             continue;
         }
-        let counted = match exists_other_than(inner, from_at, &outer, clause.negated) {
+        let counted = match exists_other_than(inner, from_at, &outer, clause.negated).filter(|_| !anew) {
             Some(bounds) => bounds,
             None => format!("((SELECT count(*) {}) {} 0)", &inner[from_at..], if clause.negated { "=" } else { ">" }),
         };
@@ -18195,8 +18200,10 @@ async fn lock_selected_rows(
             // out as well, it waited for this one and this one for it.
             let live = |t: TxId| database.transactions.unfinished(t);
             let owner_live = |o: TxId| database.transactions.owner_live(o) || database.transactions.is_running(o);
-            let shared = crate::core::rql::row_lock::LockStrength::Share;
-            let _ = database.row_locks.acquire_to_read(table_name, RowLockKey::ANY_NULL, tx, shared, &live, &owner_live);
+            // By one reader at a time: of two that held it, each would wait for
+            // the other as it writes its row (40P01).
+            let alone = crate::core::rql::row_lock::LockStrength::Update;
+            let _ = database.row_locks.acquire_to_read(table_name, RowLockKey::ANY_NULL, tx, alone, &live, &owner_live);
         }
 
         let outcome = acquire_row_lock(

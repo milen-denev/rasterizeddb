@@ -12,16 +12,20 @@ pub(super) async fn agree(cases: &[(&str, &[&str])]) {
     let mut s = session(&db);
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
+        let mut told = String::new();
         let given = match q(&db, &mut s, sql).await {
             Ok(rows) => rows
                 .iter()
                 .map(|r| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(","))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Err(e) => format!("!{}", e.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(&e)),
+            Err(e) => {
+                told = e.replace('\0', " ");
+                format!("!{}", e.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(&e))
+            }
         };
         if given != expected.join("\n") {
-            wrong.push(format!("{sql}\n  PostgreSQL {expected:?}\n  here       {given:?}"));
+            wrong.push(format!("{sql}\n  PostgreSQL {expected:?}\n  here       {given:?} {told}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

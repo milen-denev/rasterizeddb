@@ -157,7 +157,7 @@ pub(crate) struct RowLockKey {
 }
 
 impl RowLockKey {
-    /// What a locking read holds, shared, beside the locks of its rows once
+    /// What one locking read holds beside the locks of its rows once
     /// rows whose key is NULL kept changing under it: no such row of the table
     /// is written by another then. Its lock names the values it read, so a
     /// writer that never paused was ahead of it each time. Such a writer marks

@@ -59,7 +59,7 @@ pub(crate) fn own_name(name: &str) -> &str {
 }
 
 /// The name that means `routine` alone, whatever others of its name there are.
-pub(super) fn alone(routine: &Routine) -> String {
+pub(crate) fn alone(routine: &Routine) -> String {
     if routine.called.is_empty() { code_of(routine, &Bound::default()) } else { routine.called.clone() }
 }
 

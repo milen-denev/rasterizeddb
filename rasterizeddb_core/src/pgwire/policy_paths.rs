@@ -204,6 +204,34 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
         }
         Err(refusal) => return Some(refusal),
     }
+    // One of several of a name is left a call there, and told by the types of
+    // the table's columns later on: each that it may be is asked here.
+    if asked.is_some() && crate::core::rql::stored_calls::is_declaration(stmt) {
+        for routine in functions::functions_called(database, stmt, tx).await.unwrap_or_default() {
+            match functions::load(database, Some(&routine.name), tx).await {
+                Ok(found) if crate::core::rql::overloads::told_by_type(&found) => {}
+                _ => continue,
+            }
+            if crate::core::rql::overloads::takes_any_type(&routine) {
+                if let Some(refusal) = privileges::bodies_refusal("", &routine.body) {
+                    return Some(refusal);
+                }
+                continue;
+            }
+            let given: Vec<String> = routine.arg_types.iter().map(|ty| format!("CAST(NULL AS {ty})")).collect();
+            let name = crate::core::rql::views::quote_ident(&crate::core::rql::overloads::alone(&routine));
+            let call = format!("SELECT {name}({})", given.join(", "));
+            match functions::inline_calls_as(database, &call, tx, asked, &bodies).await {
+                Ok(put_in) => {
+                    if let Some(refusal) = put_in.and_then(|text| privileges::bodies_refusal(&call, &text)) {
+                        return Some(refusal);
+                    }
+                }
+                Err(refusal) if refusal.0 == "42501" => return Some(refusal),
+                Err(_) => {}
+            }
+        }
+    }
     let reads = marks.reads();
     if reads.is_empty() {
         return None;
