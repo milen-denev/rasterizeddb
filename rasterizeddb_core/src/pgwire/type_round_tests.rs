@@ -396,7 +396,7 @@ const DOCUMENTS: &[&str] = &[
 ];
 
 /// A `jsonb[]` goes by its documents' values, and a `text[]` column, as one
-/// declared `jsonb[]` before 1.2.10 is, is made one by `ALTER COLUMN … TYPE`.
+/// declared `jsonb[]` before 1.3.0 is, is made one by `ALTER COLUMN … TYPE`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_array_of_documents_goes_by_their_values() {
     // (A table of the columnar store alone takes no such change.)

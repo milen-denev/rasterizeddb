@@ -308,6 +308,7 @@ BACKUP WAL;                       -- point-in-time barrier: archive everything s
 CLUSTER BACKUP MARK 'name';       -- name this point, and archive up to it (§8.1)
 CLUSTER BACKUP DROP MARK 'name';  -- forget it; retention may then remove what it needed
 SHOW CLUSTER MARKS;               -- one row per mark
+SHOW CLUSTER PREPARED;            -- prepared transactions of every database in the backup
 BACKUP PRUNE;                     -- apply the retention policy now
 BACKUP COPY;                      -- bring the second copy up to date now (§10.19)
 BACKUP ROTATE KEY;                -- seal under a new data key from now on (§10.18)
@@ -322,7 +323,7 @@ RESTORE DATABASE FROM COPY TO '/tmp/verify';   -- from the second copy; VERIFY B
 
 `SHOW BACKUPS` answers, per snapshot (`kind` is `snapshot`) and bundle of log
 (`wal`): `id`, `created_at`, `start_lsn`, `end_lsn`, `uncompressed_bytes`,
-`compressed_bytes` and `detail`, and since 1.2.10 also
+`compressed_bytes` and `detail`, and since 1.3.0 also
 
 | Column | What it says |
 |---|---|
@@ -332,7 +333,7 @@ RESTORE DATABASE FROM COPY TO '/tmp/verify';   -- from the second copy; VERIFY B
 | `sealed` | whether all its objects are encrypted before upload (§10.18) |
 | `in_second_copy` | whether the second copy has all of it (§10.19); NULL without one. A copy that does not answer within a second leaves it NULL too, and `detail` says so |
 
-An `rdb-shard` older than 1.2.10 expects the first eight columns alone: use the
+An `rdb-shard` older than 1.3.0 expects the first eight columns alone: use the
 one that came with the server for `backup` and `restore`.
 
 These work over both the rastcp protocol and pgwire, because both route through
@@ -367,7 +368,7 @@ cluster (sharding.md §12).
   renew it every five minutes and delete it at the end. The snapshot and the log
   it needs stay until then. A reader that may not write to the bucket restores
   all the same, with a warning in its log, and is not waited for; neither is one
-  older than 1.2.10.
+  older than 1.3.0.
 - A table moved to another location, a database restored, branched or taken into
   backups: each needs a snapshot at once, whose id ends in `-change`. They do
   not use up `--s3-retain-snapshots`: that many scheduled ones are kept, and the
@@ -380,7 +381,7 @@ cluster (sharding.md §12).
 - A snapshot that a restore on the same server is reading is kept until a prune
   after the restore, also past these numbers.
 - Marks are a list in the catalogue. A catalogue without marks is written as
-  before. A server older than 1.2.10 reads one with marks, but drops them when
+  before. A server older than 1.3.0 reads one with marks, but drops them when
   it writes it, and its pruning does not know them: do not let an older server
   archive to a prefix whose marks you need.
 

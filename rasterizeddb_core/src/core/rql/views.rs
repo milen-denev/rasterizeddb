@@ -1901,7 +1901,7 @@ pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<Tx
     // `t COLLATE rdb_ci`, as a statement's own (`rql::collation_given`).
     let given = crate::core::rql::collation_given::given_in_a_query(query).map_err(|e| refusal("0A000", e))?;
     let query = given.as_deref().unwrap_or(query);
-    // A view made before 1.2.10 may keep an aggregate of its outer query as
+    // A view made before 1.3.0 may keep an aggregate of its outer query as
     // it was written (`rql::outer_aggregates`).
     let of_groups = crate::core::rql::outer_aggregates::rewrite_in(database, query, &|_| None)?;
     let query = of_groups.as_deref().unwrap_or(query);

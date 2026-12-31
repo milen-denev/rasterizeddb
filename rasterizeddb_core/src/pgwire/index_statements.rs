@@ -336,6 +336,7 @@ pub(super) async fn found(
 ) -> Result<Vec<String>, Failure> {
     let tx = state.current_tx();
     let there = every(database, state).await;
+    let gone = super::sequence_statements::dropped_in_block(database, tx);
     let mut out: Vec<String> = Vec::new();
     for (name, quoted) in names {
         // (A temporary table's is before any other.)
@@ -350,7 +351,10 @@ pub(super) async fn found(
             None if one.is_some() => None,
             // One that only a parent's statements know.
             None => match super::privilege_statements::table_of_index(database, name, tx).await {
-                Ok(table) => table.filter(|t| !t.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)).map(|_| name.clone()),
+                // (Nor one of a table that this block has dropped.)
+                Ok(table) => table
+                    .filter(|t| !t.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)))
+                    .map(|_| name.clone()),
                 Err(e) => return Err((sqlstate_for(&e), e)),
             },
         };

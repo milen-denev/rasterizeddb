@@ -3864,7 +3864,8 @@ pub fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     )
 }
 
-/// Index just past the (possibly nested) block comment opening at `start`.
+/// Index just past the (possibly nested) block comment opening at `start`:
+/// the end of the text for one that is never closed.
 pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
     let mut depth = 1usize;
     let mut i = start + 2;
@@ -3879,7 +3880,7 @@ pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
             i += 1;
         }
     }
-    i
+    i.min(bytes.len())
 }
 
 /// If a quoted run — string, escape string, dollar-quoted string or quoted
@@ -10518,6 +10519,7 @@ mod tests {
             ("/* /* */ DROP TABLE t", ""),
             ("/* /* */ DROP */ TABLE t", "TABLE t"),
             ("-- note\rSELECT 2", "SELECT 2"),
+            ("/* a /* b */ c */ DROP TABLE t", "DROP TABLE t"),
             ("-- note\n  /* a */SELECT 1", "SELECT 1"),
             ("/**/x", "x"),
             ("/*/ */x", "x"),

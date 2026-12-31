@@ -3576,6 +3576,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             // A predicate as a value, unparenthesised: a CASE arm's
             // `THEN x != ''` (Directus's schema reader over a join). The CASE
             // it means, as for one in parentheses above.
+            None if crate::core::search::is_companion(bare.trim_matches('"')) => Err(crate::core::search::UNREADABLE.to_string()),
             None => Err(format!("'{}' is neither a column nor a value", text)),
         },
     }
@@ -11615,6 +11616,25 @@ fn concat_values(
     Ok(Value::Data { bytes, db_type: DbType::STRING })
 }
 
+/// `round` or `trunc` (`expr`, over `args`) of a text read as a NUMERIC, from
+/// every place the text has: `trunc('2.9999999999999996'::numeric)` is 2, as
+/// in PostgreSQL. Read first at the engine's nine places, the text was refused
+/// for those past them. `None` for any other argument, and for an answer that
+/// is past 38 digits.
+#[inline(never)]
+fn rounded_text(expr: &Expr, args: &[Expr], row: &Row, schema: &[SchemaField]) -> Result<Option<Value>, String> {
+    use crate::core::rql::wide_numeric::AnyNum;
+    let Some(Expr::Cast(text, DbType::DECIMAL)) = args.first() else { return Ok(None) };
+    if static_type(text) != DbType::STRING {
+        return Ok(None);
+    }
+    Ok(match pg_numeric(expr, row, schema)? {
+        Some(None) => Some(Value::Null),
+        Some(Some(AnyNum::N(v))) => Some(pgnum_as_decimal_value(v)),
+        Some(Some(AnyNum::W(_))) | None => None,
+    })
+}
+
 /// What one step of an expression adds to the count of its statement's turns
 /// (`cancel::turn`): a row of a scan or a join may have thousands of them.
 const A_STEP: usize = 32;
@@ -11685,6 +11705,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
             if let Some(answer) = search_in_place(func, args, row, schema) {
                 return answer;
+            }
+            if matches!(func, TextFunc::Round | TextFunc::Trunc)
+                && let Some(answer) = rounded_text(expr, args, row, schema)?
+            {
+                return Ok(answer);
             }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
@@ -12948,6 +12973,55 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
+    /// What `mssql::translate` writes to cut a value of no known type: every
+    /// digit of a bigint is kept, and a NULL of no type is taken.
+    #[test]
+    fn a_number_is_cut_through_its_text() {
+        let schema = vec![field("n", DbType::I32, 0)];
+        let cut = |value: &str| {
+            let text = format!("CAST(trunc(CAST(replace(replace(CAST(({value}) AS text), 'true', '1'), 'false', '0') AS numeric)) AS bigint)");
+            as_i64(&eval(&parse(&text, &schema).unwrap(), &Row::default(), &[]).unwrap())
+        };
+        for (value, want) in [
+            ("5::numeric / 2", Some(2)),
+            ("(-5)::numeric / 2", Some(-2)),
+            ("'7'::float8 / 2", Some(3)),
+            ("'2.9999999999999996'::float8", Some(2)),
+            ("'7'::float8 / 3", Some(2)),
+            ("'-2'::float8 / 3", Some(0)),
+            ("'1e15'::float8", Some(1_000_000_000_000_000)),
+            ("9007199254740993", Some(9_007_199_254_740_993)),
+            ("'7'", Some(7)),
+            ("true", Some(1)),
+            ("NULL", None),
+        ] {
+            assert_eq!(cut(value), want, "{value}");
+        }
+        // Of a type it does not know the translator asks: a text that holds
+        // a fraction is refused, not cut.
+        let asked = |value: &str| {
+            let text = format!(
+                "CAST(CASE WHEN pg_typeof({value}) IN ('numeric', 'real', 'double precision', 'boolean') THEN \
+                 CAST(trunc(CAST(replace(replace(CAST(({value}) AS text), 'true', '1'), 'false', '0') AS numeric)) AS bigint) \
+                 ELSE CAST(CAST(({value}) AS text) AS bigint) END AS bigint)"
+            );
+            parse(&text, &schema).and_then(|e| eval(&e, &Row::default(), &[])).map(|v| as_i64(&v))
+        };
+        for (value, want) in [
+            ("5::numeric / 2", Some(2)),
+            ("'-7'::float8 / 2", Some(-3)),
+            ("9007199254740993", Some(9_007_199_254_740_993)),
+            ("'7'::text", Some(7)),
+            ("true", Some(1)),
+            ("NULL", None),
+        ] {
+            assert_eq!(asked(value), Ok(want), "{value}");
+        }
+        for value in ["'2.7'::text", "'true'::text"] {
+            assert!(asked(value).is_err(), "{value}");
+        }
+    }
+
     /// A chain read in one pass is the tree that splitting it operator by
     /// operator makes: written with its grouping in parentheses, it is split
     /// so.
@@ -14108,6 +14182,15 @@ mod tests {
         // Mixed categories are refused.
         let err = parse("CASE WHEN id = 1 THEN id ELSE 'x'::text END", &schema).unwrap_err();
         assert!(err.ends_with("cannot be matched"), "{err}");
+    }
+
+    /// A client writes a decimal with its type: `j - 1::numeric` is `j - 1`,
+    /// not `j - '1'`, which removes nothing from an array.
+    #[test]
+    fn a_whole_decimal_is_an_index_into_a_json_array() {
+        let value = |text: &str| format!("{:?}", eval(&parse(text, &[]).unwrap(), &Row::default(), &[]).unwrap());
+        assert_eq!(value("'[1,2,3]'::jsonb - 1::numeric"), value("'[1,2,3]'::jsonb - 1"));
+        assert_ne!(value("'[1,2,3]'::jsonb - 1::numeric"), value("'[1,2,3]'::jsonb - '1'"));
     }
 
     #[test]

@@ -180,7 +180,7 @@ impl Marks {
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a `DELETE` notes the rows it takes out of a row group, or writes
-/// the group again without them, as before 1.2.10 (`analytics.delete_marks`,
+/// the group again without them, as before 1.3.0 (`analytics.delete_marks`,
 /// `RDB_COLUMN_ONLY_DELETE_MARKS=0` at start). Rows noted so are left out of
 /// every read either way.
 pub fn enabled() -> bool {

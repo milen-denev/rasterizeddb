@@ -313,10 +313,27 @@ fn queries() -> &'static QueryCache {
     &CACHE
 }
 
+/// The vectors tests give texts of their own ([`give_query`]).
+#[cfg(test)]
+static GIVEN: Mutex<Vec<(String, Vec<f32>)>> = Mutex::new(Vec::new());
+
+/// Makes `vector` the vector of `text`, for this process: a test of what a
+/// search does with vectors needs no model to make them.
+#[cfg(test)]
+pub(crate) fn give_query(text: &str, vector: Vec<f32>) {
+    let mut given = GIVEN.lock();
+    given.retain(|(t, _)| t != text);
+    given.push((text.to_string(), vector));
+}
+
 /// The vector of a search box's text. Kept: the next page and the next
 /// keystroke's repeat ask again.
 pub fn embed_query(text: &str) -> Result<Vec<f32>, String> {
     let text = text.trim();
+    #[cfg(test)]
+    if let Some((_, vector)) = GIVEN.lock().iter().find(|(t, _)| t == text) {
+        return Ok(vector.clone());
+    }
     {
         let mut cache = queries().lock();
         if let Some(at) = cache.iter().position(|(t, _)| t == text) {

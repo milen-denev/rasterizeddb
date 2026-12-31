@@ -3641,8 +3641,7 @@ impl<S: StorageIO> Table<S> {
     /// derived table's), read by that statement alone. Not a session's
     /// temporary table, which shares the prefix and outlives the statement.
     pub(crate) fn is_statement_relation(&self) -> bool {
-        self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
-            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+        crate::core::rql::cte::is_statement_relation(&self.schema.name)
     }
 
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
@@ -3662,9 +3661,7 @@ impl<S: StorageIO> Table<S> {
         };
         // A session's temporary table is read as any table: it outlives the
         // statement, and the transaction that last wrote it.
-        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
-            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
-        {
+        if self.is_statement_relation() {
             // It holds this statement's rows and no others, so it is read as
             // the transaction that filled it: the reader's id may be another
             // of the statement's (none at all for a subquery, a savepoint
@@ -6758,6 +6755,7 @@ impl<S: StorageIO> Table<S> {
                 keep.cap,
                 keep.top_factor,
                 keep.ties,
+                keep.alone,
             )
         {
             if top.cut {
@@ -6771,9 +6769,14 @@ impl<S: StorageIO> Table<S> {
         let json = if indexes.gin.is_empty() {
             None
         } else {
-            crate::core::index::gin::parse_json_where(tokens)
+            crate::core::index::gin::parse_json_where(tokens, crate::core::vector::nearest_in_scope().is_some_and(|keep| keep.every))
         };
-        let from_gin = json.as_ref().and_then(|e| indexes.plan_json(e, cap));
+        // A key index that leaves few rows (a small tenant's) is all a
+        // search by meaning needs: they are read and scored, where the
+        // other side of the intersection compares every vector there is.
+        let read_all = from_keys.as_ref().is_some_and(|rows| crate::core::index::gin::few_rows(rows.len()))
+            && json.as_ref().is_some_and(|e| e.compares_every_vector());
+        let from_gin = json.as_ref().filter(|_| !read_all).and_then(|e| indexes.plan_json(e, cap));
         // Both are supersets of the matches, so where both narrow, so does
         // their intersection.
         let mut slots = match (from_keys, from_gin) {
@@ -7728,7 +7731,7 @@ impl<S: StorageIO> Table<S> {
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
         let generation = self.cache_generation();
-        let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
+        let cache_generation = (cache && self.caches_queries() && !crate::core::vector::proposed_in_scope()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
         // Read from an index in the statement's order when one holds it
         // (`ordered_window_rows`). Boxed: taken by few statements, and held
@@ -8204,7 +8207,7 @@ impl<S: StorageIO> Table<S> {
             .await;
         }
         let generation = self.cache_generation();
-        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
+        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries() && !crate::core::vector::proposed_in_scope());
 
         // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
         // An ordered read is row mode's either way (`process_into_bytes`),

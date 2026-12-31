@@ -434,9 +434,13 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
                 // Nor is the `FROM` of a call one: `extract(year FROM (SELECT …))`.
+                // Nor is what follows `LATERAL`, a derived table that reads
+                // the items before it: taken for a value of the row a DELETE
+                // writes, the one in `id IN (SELECT … JOIN LATERAL (SELECT
+                // …) x …)` was moved out of its query.
                 // Asked for a SELECT alone: a tuple of a long VALUES list is
                 // none, and the look back is as long as the list.
-                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
+                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING" | "LATERAL")
                     && word_before_previous != "DISTINCT"
                     && !(previous_word == "FROM" && in_a_from_call(sql, open)))
                     || after_comma_in_from_list(sql, open);
@@ -3191,9 +3195,12 @@ mod tests {
             ("SELECT (1), (SELECT 1)", true),
             ("SELECT a FROM t, (SELECT 1) AS x", false),
             ("SELECT a FROM t, u WHERE a IN (1, (SELECT 1))", true),
+            ("SELECT a FROM t CROSS JOIN LATERAL (SELECT 1) AS x", false),
         ] {
             assert_eq!(find_scalar_subquery(sql).is_some(), value, "{sql}");
         }
+        let joined = "DELETE FROM t WHERE a IN (SELECT u.a FROM u CROSS JOIN LATERAL (SELECT v.b FROM v WHERE v.b = u.a) x)";
+        assert!(find_correlated_scalar_subquery(joined).is_none());
     }
 
     #[test]

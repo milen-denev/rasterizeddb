@@ -466,7 +466,8 @@ COMMIT;
   when it starts again. The batch carries the row's id where a producer's id
   goes (its top bit set), so one that had reached the log is found there and
   is not sent twice.
-- `COMMIT PREPARED` sends its transaction's messages in the same way.
+- `COMMIT PREPARED` sends its transaction's messages in the same way: like
+  `COMMIT`, after the wait for the replication peers.
 - A topic deleted between the statement and the commit takes the message with
   it (a warning in the log).
 - Under replication each row names the node that wrote it, and only that node
@@ -479,7 +480,7 @@ COMMIT;
 - A read-only transaction refuses both statements.
 
 `SET broker.publish_in_transaction = 'immediate'` sends at the statement,
-whatever becomes of the block, as releases before 1.2.10 did. The default is
+whatever becomes of the block, as releases before 1.3.0 did. The default is
 `commit`.
 
 ### Reading a topic

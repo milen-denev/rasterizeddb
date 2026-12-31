@@ -269,6 +269,49 @@ async fn a_table_that_is_not_open_is_dropped_with_force() {
     close(&[&dir], db);
 }
 
+/// A table that a peer has dropped goes here too when it is not open, and is
+/// taken as gone when the record failed after that and comes again. Refused as
+/// a table that does not exist, the peer's stream stood still.
+///
+/// Mutation: `replication::server::keep_aside` without `unopened_drop_refusal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_that_is_not_open_goes_when_a_peer_dropped_it() {
+    use crate::replication::protocol::{ApplyStatus, TxnRecord};
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = open(&dir).await;
+    exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    close(&[&dir], db);
+    std::fs::remove_file(dir.join("far_schema.db")).unwrap();
+
+    let db = open(&dir).await;
+    assert!(db.is_unopened("far"));
+    let replication = db.replication.clone();
+    replication.set_config(crate::replication::ReplicationConfig { node_id: 1, ..Default::default() }).unwrap();
+    replication.open_storage(None).unwrap();
+    let apply = async || {
+        let record = TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc: 1000,
+            flags: 0,
+            statements: vec!["DROP TABLE \"far\"".to_string(), "INSERT INTO nowhere (id) VALUES (1)".to_string()],
+            tables: Vec::new(),
+        };
+        crate::replication::server::apply_batch(&db, &replication, vec![record], 0).await.remove(0)
+    };
+    let outcome = apply().await;
+    assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
+    assert!(outcome.message.contains("nowhere"), "{}", outcome.message);
+    assert!(!db.is_unopened("far"));
+    exec(&db, "CREATE TABLE nowhere (id BIGINT)").await;
+    let outcome = apply().await;
+    assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+    assert_eq!(ids(&db, "nowhere").await, vec![1]);
+    drop(replication);
+    close(&[&dir], db);
+}
+
 /// Files that the next start puts back over a table hold the horizon as a
 /// table that is not open does, but are none: dropped, there would be nothing
 /// to put back.
@@ -406,4 +449,32 @@ async fn a_table_in_an_unconfirmed_location_holds_until_the_location_is_dropped(
     exec(&db, "CREATE TABLE far (id BIGINT)").await;
     assert!(ids(&db, "far").await.is_empty());
     close(&[&dir], db);
+}
+
+/// A catalogue row with no rows on disk holds nothing back: there is no stamp
+/// whose outcome could be asked for, and nothing would ever end the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_whose_files_are_gone_holds_nothing_back() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = open(&dir).await;
+    exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    let x = fill(&db, "far").await;
+    close(&[&dir], db);
+
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "far.db" || name == "far.db.tmp" || name.starts_with("far_") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    // Twice: the first start makes the files again, empty.
+    for _ in 0..2 {
+        let db = open(&dir).await;
+        assert!(!db.has_table("far"));
+        assert!(held(&db).is_empty(), "{:?}", held(&db));
+        let forgotten = forget(&db).await;
+        assert!(forgotten > x, "forgotten below {forgotten} only: something still holds the horizon at {x}");
+        close(&[&dir], db);
+    }
 }

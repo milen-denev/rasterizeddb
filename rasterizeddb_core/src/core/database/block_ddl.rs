@@ -82,6 +82,7 @@ use super::rewrite::FileSet;
 use super::{Database, RENAMED_SUFFIXES, copy_files_between, discard_files_in};
 use crate::core::mvcc::TxId;
 use crate::core::mvcc::transaction::ForgetPause;
+use crate::core::row::schema::TableSchema;
 use crate::core::storage_providers::traits::StorageIO;
 
 /// Whether `name`, held among the tables that are not open, is no table but
@@ -173,6 +174,42 @@ fn renames(steps: &[Step]) -> Vec<(String, String)> {
 /// creates a table of its name: `__txd_<tx>_<seq>`, which the catalogue views
 /// do not list (a `__` name is the engine's own).
 pub(crate) const ASIDE_PREFIX: &str = "__txd_";
+
+tokio::task_local! {
+    /// The temporary tables of the session whose `DROP INDEX` runs.
+    static OWN_TEMPORARIES: Vec<String>;
+}
+
+/// Runs a session's `DROP INDEX`, whose temporary tables are `own`: an index
+/// it names is one of theirs before another table's
+/// ([`Database::index_table`]).
+pub(crate) async fn with_own_temporaries<F: std::future::Future>(own: Vec<String>, run: F) -> F::Output {
+    OWN_TEMPORARIES.scope(own, run).await
+}
+
+/// Which table's index a `DROP INDEX` drops ([`Database::index_drop`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IndexDrop {
+    /// No temporary table's. With the text the other members run, when that
+    /// is not the statement as written.
+    Written(Option<String>),
+    /// Temporary table `table`'s; `sent` names the table before the index.
+    OfTemporary { table: String, sent: String },
+    /// A member's statement of a temporary table that has no such index here.
+    NotHere,
+}
+
+/// Whether `table` is a session's temporary table, or a statement's.
+pub(crate) fn is_temporary(table: &str) -> bool {
+    table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+}
+
+/// Whether `schema` has an index `name` that a `DROP INDEX` takes.
+fn declares_index(schema: &TableSchema, name: &str) -> bool {
+    schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
+        || schema.path_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(name))
+}
 
 /// A deferred drop taken out of its block to run ([`Database::block_drops_take`]).
 pub(crate) struct TakenDrop {
@@ -411,7 +448,9 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 return None;
             }
             // `USING partition` is a conversion, which moves every row.
-            if emptied.to_ascii_uppercase().contains(" USING PARTITION") {
+            // (Asked of what runs it: a line break before `USING` hid it from a
+            // look at the text, and the peer it came to again did not know it.)
+            if crate::core::partition::reshape::parse_partition_index(sql).is_some() {
                 return None;
             }
             let on = words.iter().position(|w| w.eq_ignore_ascii_case("ON"))?;
@@ -475,8 +514,23 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
                     .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));
             let mut existing = vec![(name, if leaves { FileSet::All } else { FileSet::Whole })];
-            if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
+            // A conversion, or a change of the partitions: rows move. (Not a
+            // column called `partition`.)
+            let mut after = up.split_whitespace().skip(i + 1);
+            let moves = match (after.next(), after.next()) {
+                (Some("PARTITION"), Some("BY")) => true,
+                (Some("ATTACH" | "DETACH" | "SPLIT" | "MERGE"), Some("PARTITION")) => true,
+                _ => false,
+            };
+            if up.contains(" RENAME TO ") || moves {
                 return None;
+            }
+            // Taken, and nothing done: no copy is made for it.
+            if up.contains(" SET TABLESPACE") {
+                use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+                if parse_alter_table_actions(sql).is_ok_and(|all| all.iter().all(|a| matches!(a.action, AlterAction::NoOp { .. }))) {
+                    return Some((Vec::new(), Vec::new()));
+                }
             }
             // A foreign key's referenced table holds its side of the key.
             for (n, w) in words.iter().enumerate() {
@@ -521,6 +575,85 @@ fn declares_alone(sql: &str, rows: bool) -> bool {
         && parse_alter_table_actions(sql).is_ok_and(|plans| !plans.is_empty() && plans.iter().all(|p| declares(&p.action)))
 }
 
+/// Whether `sql`, all that a peer's transaction does, is whole by itself and
+/// is found done by its name when it comes again: one column added or
+/// dropped, or a unique index with a name. A copy of the rows, which may be
+/// most of the disk, is not taken for one of these.
+pub(crate) fn found_done_by_name(database: &Database, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions_tagged};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let words: Vec<String> = sql.split_whitespace().take(8).map(str::to_ascii_uppercase).collect();
+    let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w == word);
+    if is(0, "CREATE") && is(1, "UNIQUE") && is(2, "INDEX") {
+        let mut i = 3;
+        if is(i, "CONCURRENTLY") {
+            i += 1;
+        }
+        if is(i, "IF") {
+            i += 3;
+        }
+        return !is(i, "ON");
+    }
+    // These become several changes, and the first stayed when a later failed.
+    let becomes_several = ["search_text", "COLLATE"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !is(0, "ALTER") || becomes_several {
+        return false;
+    }
+    let Ok(changes) = parse_alter_table_actions_tagged(sql) else { return false };
+    // (A constraint written on the column goes with it when it fails.)
+    let mut own = changes.iter().filter(|(_, inline)| !inline);
+    let (Some((change, _)), None) = (own.next(), own.next()) else { return false };
+    let Some(view) = database.schema_view(&change.table_name) else { return false };
+    // (What is computed from a dropped column goes with it, one by one.)
+    !view.schema().special.is_column_only()
+        && match &change.action {
+            AlterAction::AddColumn { json: false, generated: None, .. } => true,
+            AlterAction::DropColumn { cascade: false, .. } => view.schema().generated.iter().all(|g| g.is_deleted),
+            _ => false,
+        }
+}
+
+/// The table that `sql` converts to a partitioned one, when that is what it
+/// is already, by the same key: the conversion was made before. (How many
+/// partitions is each node's own.)
+pub(crate) fn stands_converted(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::partition::reshape::{parse_partition_by, parse_partition_index};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let asked = parse_partition_by(sql).or_else(|| parse_partition_index(sql))?.ok()?;
+    let key = database.partitioned_table(&asked.table)?.key_columns().ok()?;
+    let same = key.len() == asked.key.len() && key.iter().zip(&asked.key).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    same.then_some(asked.table)
+}
+
+/// Whether `sql`, a schema change made before the conversion of `table` in
+/// its transaction, is one of that table: the conversion put it beyond any
+/// undo ([`Database::block_ddl_table_moved`]). So is the drop of an index
+/// that is not here, which no longer says whose it was.
+pub(crate) fn stays_with_conversion(database: &Database, sql: &str, table: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    targets(database, sql).is_some_and(|(existing, _)| match existing.as_slice() {
+        [] => crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DROP"),
+        some => some.iter().any(|(changed, _)| changed.eq_ignore_ascii_case(table)),
+    })
+}
+
+/// Of `sql`, for which [`Database::block_ddl_prepare`] kept nothing: whether
+/// that is because the table it changes is not here (or is renamed to its own
+/// name), not because it is made at once. It is refused then, and makes
+/// nothing.
+pub(crate) fn has_nothing_to_change(database: &Database, sql: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    rename_target(sql).is_some()
+        || targets(database, sql)
+            .is_some_and(|(existing, _)| existing.first().is_some_and(|(table, _)| database.relation(table).is_none()))
+}
+
 impl Database {
     /// Whether `table` is one a block can hold aside and put back: a plain
     /// table on any backend (a key/value store's objects are copied through
@@ -536,20 +669,87 @@ impl Database {
     /// `CREATE INDEX` over columns or a path, or a unique key `CREATE UNIQUE
     /// INDEX` made, partial or not (`UniqueKey::is_index`).
     pub(crate) fn index_owner(&self, name: &str) -> Option<String> {
-        let mut owner: Option<String> = None;
+        self.index_table(name, |schema| declares_index(schema, name))
+    }
+
+    /// The table whose index `name` a statement means, of those `has` finds
+    /// it on. For a session's `DROP INDEX` ([`with_own_temporaries`]): its own
+    /// temporary table's when one has an index of the name, whatever its
+    /// kind, and never another session's temporary table's. For any other
+    /// statement, a member's of a group among them: a temporary table's only
+    /// when no other table has one.
+    pub(crate) fn index_table(&self, name: &str, has: impl Fn(&TableSchema) -> bool) -> Option<String> {
+        let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
+        let mine = own.as_ref().and_then(|own| self.own_index_table(name, |table| own.iter().any(|o| o == table)));
+        let temporaries = own.is_none() && {
+            let mut held = false;
+            self.each_schema(|table, schema| held |= !is_temporary(table) && declares_index(schema, name));
+            !held
+        };
+        let mut found: Option<String> = None;
         self.each_schema(|table, schema| {
-            if owner.is_none()
-                && (schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
-                    || schema.path_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
-                    || schema
-                        .unique_keys
-                        .iter()
-                        .any(|k| !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(name)))
-            {
-                owner = Some(table.to_string());
+            let asked = match &mine {
+                Some(mine) => table == mine,
+                None => temporaries || !is_temporary(table),
+            };
+            if found.is_none() && asked && has(schema) {
+                found = Some(table.to_string());
             }
         });
-        owner
+        found
+    }
+
+    /// What `sql`, a `DROP INDEX`, drops, and what the other members of a
+    /// group are told of it. An index's name alone does not say that it is a
+    /// temporary table's: a member without that table took it for its own
+    /// table's index of the name. So the table is written before the name,
+    /// where every release reads a schema and passes over it. A Raft group is
+    /// not sent such a statement at all (`shard::capture`).
+    pub(crate) fn index_drop(&self, sql: &str) -> IndexDrop {
+        use crate::core::rql::path_index;
+        let Some((name, if_exists)) = path_index::parse_drop(sql) else {
+            return IndexDrop::Written(None);
+        };
+        let named = path_index::drop_qualifier(sql).filter(|table| is_temporary(table));
+        let text = |table: Option<&str>| {
+            use crate::core::value_codec::double_quoted;
+            format!(
+                "DROP INDEX {}{}{}{}",
+                if if_exists { "IF EXISTS " } else { "" },
+                table.map_or_else(String::new, |table| format!("{}.", double_quoted(table))),
+                double_quoted(&name),
+                if path_index::drop_cascades(sql) { " CASCADE" } else { "" }
+            )
+        };
+        let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
+        let table = match (&own, &named) {
+            (Some(own), _) => self.own_index_table(&name, |table| own.iter().any(|o| o == table)),
+            (None, Some(named)) => match self.own_index_table(&name, |table| table == named) {
+                None => return IndexDrop::NotHere,
+                found => found,
+            },
+            (None, None) => self.index_owner(&name).filter(|table| is_temporary(table)),
+        };
+        match table {
+            Some(table) => IndexDrop::OfTemporary { sent: text(Some(&table)), table },
+            // (A client's: what it wrote before the name means nothing here.)
+            None => IndexDrop::Written(named.map(|_| text(None))),
+        }
+    }
+
+    /// The temporary table with an index `name` that is `own`.
+    pub(crate) fn own_index_table(&self, name: &str, own: impl Fn(&str) -> bool) -> Option<String> {
+        let mut mine: Option<String> = None;
+        self.each_schema(|table, schema| {
+            if is_temporary(table)
+                && own(table)
+                && declares_index(schema, name)
+                && mine.as_deref().is_none_or(|held| table < held)
+            {
+                mine = Some(table.to_string());
+            }
+        });
+        mine
     }
 
     /// Drops a table a block created and then rolled back: the block (or, at
@@ -607,7 +807,6 @@ impl Database {
     /// [`Self::block_ddl_prepare`] for a statement that is all its block has:
     /// of one that writes nothing but the schema ([`declares_alone`]) no row
     /// file is copied.
-    #[cfg(feature = "sharding_raft")]
     pub(crate) async fn block_ddl_prepare_alone(&self, root: TxId, sql: &str) -> Result<bool, String> {
         self.ddl_prepare(root, sql, true).await
     }
@@ -682,9 +881,27 @@ impl Database {
             self.hold_aside(root, table, *set).await?;
         }
         for table in created {
-            self.register(root, Undo::Drop { table }, true)?;
+            // (One in memory is not there after a crash.)
+            let lasting = !table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+            self.register(root, Undo::Drop { table }, lasting)?;
         }
         Ok(true)
+    }
+
+    /// Whether all that the open block `root` did to the schema of `table` is
+    /// to make it.
+    pub(crate) fn block_only_created(&self, root: TxId, table: &str) -> bool {
+        let Some(steps) = self.block_ddl.get(&root) else { return false };
+        let mut created = false;
+        for step in steps.iter() {
+            match &step.undo {
+                Undo::Drop { table: t } if t.eq_ignore_ascii_case(table) => created = true,
+                Undo::Restore { table: t, .. } | Undo::Swapped { table: t, .. } if t.eq_ignore_ascii_case(table) => return false,
+                Undo::Renamed { from, to } if from.eq_ignore_ascii_case(table) || to.eq_ignore_ascii_case(table) => return false,
+                _ => {}
+            }
+        }
+        created
     }
 
     /// Keeps that block `root` was to make `name` and found it there: no undo
@@ -1978,9 +2195,30 @@ mod tests {
             assert_eq!(existing.into_iter().map(|(t, _)| t).collect::<Vec<_>>(), ["t"], "{sql}");
             assert!(created.is_empty());
         }
-        for sql in ["ALTER TABLE t RENAME TO u", "ALTER TABLE t MERGE PARTITION a"] {
+        for sql in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t MERGE PARTITION a",
+            "ALTER TABLE t PARTITION BY HASH (id)",
+            "ALTER TABLE ONLY t ATTACH PARTITION a DEFAULT",
+            "ALTER TABLE \"t\" DETACH PARTITION a",
+            "ALTER TABLE t\n  PARTITION BY HASH (id)",
+            "ALTER TABLE t\tPARTITION  BY\nHASH(id)",
+            "CREATE INDEX i ON t USING partition (id)",
+            "CREATE INDEX i ON t\nUSING partition (id)",
+            "CREATE INDEX ON t USING\t partition(id)",
+        ] {
             assert!(targets(&db, sql).is_none(), "{sql}");
         }
+        // A column of the name, and what is done beside a tablespace: each was
+        // made at once, and stayed when its block was rolled back.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN partition INT",
+            "ALTER TABLE t ADD PRIMARY KEY ( partition )",
+            "ALTER TABLE t ADD COLUMN c INT, SET TABLESPACE pg_default",
+        ] {
+            assert_eq!(targets(&db, sql).map(|(existing, _)| existing.len()), Some(1), "{sql}");
+        }
+        assert!(targets(&db, "ALTER TABLE t SET TABLESPACE pg_default").is_some_and(|(e, c)| e.is_empty() && c.is_empty()));
         assert_eq!(emptied_quotes("é 'a' \"b\" $1 $$c$$ d", false), "é '' \"b\" $1 '' d");
     }
 

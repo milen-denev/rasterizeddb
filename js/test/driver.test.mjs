@@ -73,6 +73,11 @@ test('values survive the trip', { skip }, async () => {
   assert.deepEqual(r.tarr, values.tarr);
 });
 
+test('a bigint is 64 bits wide in arithmetic', { skip }, async () => {
+  assert.deepEqual((await db.query(sql`SELECT ${5000000n} * 100000 AS x`)).rows, [{ x: 500000000000n }]);
+  assert.deepEqual((await db.query(sql`SELECT ${1n} << 40 AS x`)).rows, [{ x: 1099511627776n }]);
+});
+
 test('a value that looks like SQL stays a value', { skip }, async () => {
   const evil = "'); DROP TABLE kinds; --";
   const r = await db.query(sql`SELECT ${evil} AS v, ${'$1'} AS w`);
@@ -146,7 +151,7 @@ test('a client names its application', { skip }, async () => {
   const c = connect({ socket: (await trustServer()).socket, applicationName: 'billing' });
   try {
     const r = await c.query(sql`SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()`);
-    // A server before 1.2.10 refuses the name and goes on.
+    // A server before 1.3.0 refuses the name and goes on.
     assert.ok(['billing', 'rastcp'].includes(r.rows[0].application_name), JSON.stringify(r.rows));
   } finally {
     await c.close();

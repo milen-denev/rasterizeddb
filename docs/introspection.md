@@ -23,6 +23,7 @@ RESET QUERY STATS            -- forget both
 
 SHOW DATABASE QUOTA          -- what the database holds, and its limit if it has one
 SHOW CLUSTER MARKS           -- named points in the backup archive
+SHOW CLUSTER PREPARED        -- prepared transactions of every database in the backup
 SHOW SHARD CLOCK             -- a shard's commit timestamps
 SHOW SHARD MEMBERS           -- a shard's Raft group
 SHOW SHARD SPLIT             -- a clone split under way
@@ -132,7 +133,9 @@ be read, a hash-partitioned table that was refused) and therefore hold it where
 it was when they were left: until such a table opens or is dropped the
 transaction status log grows (2 bits per transaction), and the server also logs
 a warning naming it every ten minutes. A table that is lost for good is dropped
-with `DROP TABLE <name> FORCE` ([storage-pools.md](storage-pools.md#a-table-that-is-not-open)). `partition_compaction_held_by` names the hash-partitioned
+with `DROP TABLE <name> FORCE` ([storage-pools.md](storage-pools.md#a-table-that-is-not-open)).
+One whose row and pointer files are gone from the database's own directory, or
+empty, holds nothing. `partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first
@@ -144,11 +147,11 @@ statements outside one, and prepared transactions. `oldest_transaction_seconds`
 is how long the oldest of a session has been open, and its `detail` names the
 session's `pid`, which `pg_stat_activity` and `SHOW SESSIONS` list and
 `pg_terminate_backend` ends. A block left open holds back what `VACUUM` can
-return, so an age that only grows is worth a look (1.2.10).
+return, so an age that only grows is worth a look (1.3.0).
 
 In `SHOW COLUMNS`, `is_indexed` says whether an index has the column, as a key
 or in an expression. `filter_indexed` says whether the scan filters are built
-for it, which `SET FILTER` decides; until 1.2.10 `is_indexed` said that.
+for it, which `SET FILTER` decides; until 1.3.0 `is_indexed` said that.
 
 ## What `SHOW DATABASE STATS` does not report
 
@@ -304,7 +307,7 @@ All of it describes this process. After a restart every attempt reads `none`
 until the first one runs. The catalogue rows above still say what was last
 achieved.
 
-## `SHOW DATABASE QUOTA` (1.2.10)
+## `SHOW DATABASE QUOTA` (1.3.0)
 
 One row for the session's database, measured when asked: `database`,
 `used_bytes`, `limit_bytes` (NULL without a limit), `state` (`ok`, `full` or
@@ -373,11 +376,11 @@ These are relations, so they filter, sort and join as tables do.
 | `range_from`, `range_to` | where the first partition begins and the last one ends |
 | `rows_in_columns`, `rows_outside` | rows in column groups, and places in the row files that are not in a group yet, those of deleted rows included, over all partitions |
 | `columnar_bytes`, `total_bytes` | bytes of the column files, and of the row files with their indexes. The space on disk is the sum of the two |
-| `column_only_after` | as set, NULL without one (1.2.10) |
-| `partition_by`, `buckets` | the column that splits each time partition, and into how many parts; NULL for a table partitioned by time alone (1.2.10) |
-| `row_group_size` | as set, NULL for the default (1.2.10) |
-| `store`, `store_after` | the store old partitions move to, and when (1.2.10) |
-| `time_unit` | `seconds`, `milliseconds` or `microseconds` for a `bigint` time column, NULL for a date or a timestamp (1.2.10) |
+| `column_only_after` | as set, NULL without one (1.3.0) |
+| `partition_by`, `buckets` | the column that splits each time partition, and into how many parts; NULL for a table partitioned by time alone (1.3.0) |
+| `row_group_size` | as set, NULL for the default (1.3.0) |
+| `store`, `store_after` | the store old partitions move to, and when (1.3.0) |
+| `time_unit` | `seconds`, `milliseconds` or `microseconds` for a `bigint` time column, NULL for a date or a timestamp (1.3.0) |
 
 `pg_rdb_settling_tables` has one row for each settling table: `table_name`,
 `rule`, `settled_table`, `whole_view`, `rows_settled`, `held`, `last_run` and
@@ -573,7 +576,7 @@ statement costs is an `Instant` and an `Arc`.
 ### What it costs, and what it keeps
 
 A ring of 256 statements and a map of at most 5,000 shapes, both in memory.
-Since 1.2.10 the shapes' totals are kept over a clean stop: each database's are
+Since 1.3.0 the shapes' totals are kept over a clean stop: each database's are
 written to `stats.warm` in its directory as the server ends, and the next start
 reads them, once. A crash loses them, and the ring always starts empty.
 `--stats-warm-restart off` starts the totals empty as well. The file holds

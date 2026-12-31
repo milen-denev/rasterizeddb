@@ -69,7 +69,7 @@ transaction, from its start.
 | 40001 (serialization failure), 40P01 (deadlock) | true |
 | no connection could be opened, or it closed before the statement was sent | true |
 | a transaction's connection lost before its `COMMIT` was sent (`TransactionLost`, `CommitOutcomeUnknown` false) | true |
-| 57P03 from a gateway that says its refusals are exact (1.2.10 and later) | true |
+| 57P03 from a gateway that says its refusals are exact (1.3.0 and later) | true |
 | 57P03 from anything else | false |
 | 57P01, 08006, 08007, a timeout, a connection lost after a statement outside a transaction was sent | false |
 | a `COMMIT` that was sent and not answered (`CommitOutcomeUnknown`) | false |
@@ -118,6 +118,16 @@ rules: text is single-quoted with `'` doubled, bytes are a `'\x…'` literal, a 
 parenthesised, a NUL is refused. A value can never become syntax, and a placeholder inside a string, a
 quoted name or a comment is left alone. Where the server knows the form, a statement's text and its
 values travel apart, so the text is the same bytes every time.
+
+A number keeps its type where no column says it: a whole `decimal` is written `5::numeric` in arithmetic, in a
+call, in a `CASE` branch and as a select item, so `@p / 2` with `5m` is 2.5, and a `long` is `5::bigint` in
+arithmetic, beside a bit operator and in a select list, so `@p * 100000` does not overflow an `integer` and
+`@p << 40` is not computed in 32 bits. In a comparison, an `IN` list, an `INSERT`'s row, `LIMIT`, the places of
+`round`, beside a date written out (`'2026-01-01'::date + @p`) and in `SET n = n + @p` it stays the bare number an
+index lookup reads. A `long` stays bare in a `SUM` too, whose result over a `bigint` would be a `numeric`. An integer
+value whose `DbType` is `Decimal`, `Double` or `Int64` counts as one.
+
+In EF Core a whole `decimal` constant is written `5.0`, in a query, a column default and seeded data.
 
 `RasterizedDbParameter<T>` holds its value unboxed.
 

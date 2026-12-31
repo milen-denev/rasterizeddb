@@ -747,6 +747,85 @@ impl Context<'_> {
         self.seen.lock().views = views;
     }
 
+    /// The columns of the relation a statement calls `name`.
+    fn columns_of(&self, name: &str) -> Option<Vec<String>> {
+        let seen = self.seen.lock();
+        let real = seen.temporaries.iter().find(|(temporary, _)| temporary == name).map_or(name, |(_, real)| real.as_str());
+        crate::core::rql::functions::columns_of(self.database, &seen.views, real)
+    }
+
+    /// `text` with the variables, rows and blocks it reads by a quoted name
+    /// (`"My Var"`, `"My Row".a`) under names that need no quotes; `None`
+    /// where it reads none. One that is a column's too stays the column's.
+    fn unquoted(&self, text: &str, vars: &[(String, String, Option<String>)]) -> Option<Unquoted> {
+        use plpgsql_statements::{LABEL, is_called};
+        // (A name in a schema change is what it makes or drops.)
+        const NAMES_ITS_OWN: &[&str] = &["CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "COMMENT"];
+        if !text.contains('"') || NAMES_ITS_OWN.iter().any(|w| first_word(text.trim_start()).eq_ignore_ascii_case(w)) {
+            return None;
+        }
+        let variable = |word: &str| {
+            (0..vars.len()).rev().find(|at| !vars[*at].0.starts_with(['#', '$', '\0']) && !vars[*at].0.contains('.') && is_called(vars, *at, word))
+        };
+        let is_label = |word: &str| vars.iter().any(|(name, label, _)| name == LABEL && label == word);
+        let named = |word: &str, qualifies: bool| match variable(word) {
+            Some(at) if !qualifies || vars[at].1 == RECORD => true,
+            _ => qualifies && is_label(word),
+        };
+        // Asked first: most quoted names are columns no variable is called as.
+        let bytes = text.as_bytes();
+        let (mut i, mut any) = (0, false);
+        while i < bytes.len() && !any {
+            let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) else {
+                i += 1;
+                continue;
+            };
+            let end = end.clamp(i + 1, bytes.len());
+            any = bytes[i] == b'"' && named(&triggers::name_of(&text[i..end]), text[end..].trim_start().starts_with('.'));
+            i = end;
+        }
+        if !any {
+            return None;
+        }
+        let found = crate::core::rql::call_scope::quoted_beside(text, &named, &|name| self.columns_of(name));
+        let mut places = found.free;
+        if self.conflict == triggers::Conflict::Variable {
+            places.extend(found.either);
+        }
+        if places.is_empty() {
+            return None;
+        }
+        let mut stem = "rdb_quoted".to_string();
+        while crate::core::sql_scan::contains_ignore_ascii_case(text, stem.as_bytes()) {
+            stem.push('_');
+        }
+        let mut names: Vec<(String, String)> = Vec::new();
+        let mut known = vars.to_vec();
+        let mut edits = Vec::with_capacity(places.len());
+        for (at, name) in places {
+            if let Some((plain, _)) = names.iter().find(|(_, quoted)| *quoted == name) {
+                edits.push((at, plain.clone()));
+                continue;
+            }
+            let plain = format!("{stem}_{}_", names.len());
+            // A block goes by both, and a variable is there twice.
+            if let Some(label) = known.iter().rposition(|(n, label, _)| n == LABEL && *label == name) {
+                known.insert(label + 1, (LABEL.to_string(), plain.clone(), None));
+            }
+            if let Some(var) = variable(&name) {
+                let (kept, ty, value) = &vars[var];
+                known.push((plain.clone(), ty.clone(), value.clone()));
+                if ty == RECORD {
+                    let fields = vars.iter().filter_map(|(n, ty, value)| Some((n.strip_prefix(kept.as_str())?.strip_prefix('.')?, ty, value)));
+                    known.extend(fields.map(|(field, ty, value)| (format!("{plain}.{field}"), ty.clone(), value.clone())));
+                }
+            }
+            edits.push((at, plain.clone()));
+            names.push((plain, name));
+        }
+        Some(Unquoted { text: crate::core::sql_scan::put_in(text, edits), vars: known, names })
+    }
+
     /// `text` with its names that are a variable and a column told apart as
     /// the body's `#variable_conflict` says: a column's is quoted, which
     /// keeps the variable out of it.
@@ -756,24 +835,21 @@ impl Context<'_> {
             return Ok(None);
         }
         let is_variable = |word: &str| vars.iter().any(|(name, _, _)| name == word && is_plain_variable(name));
-        let columns = |name: &str| {
-            let seen = self.seen.lock();
-            let real = seen.temporaries.iter().find(|(temporary, _)| temporary == name).map_or(name, |(_, real)| real.as_str());
-            crate::core::rql::functions::columns_of(self.database, &seen.views, real)
-        };
-        let found = crate::core::rql::call_scope::beside_columns(text, &is_variable, &columns);
+        let found = crate::core::rql::call_scope::beside_columns(text, &is_variable, &|name| self.columns_of(name));
         let mut quoted = found.columns;
+        let (columns, either): (Vec<_>, Vec<_>) = found.either.into_iter().partition(|(_, name)| plpgsql_statements::is_folded(vars, name));
+        quoted.extend(columns);
         match self.conflict {
             Conflict::Error => {
                 // (Of a table that is not known, what the statement assigns.)
                 let assigned = || crate::core::rql::plpgsql_statements::written_names(text).assigned;
                 let unsure = || found.unsure.iter().find(|(_, name)| assigned().contains(name));
-                if let Some((_, name)) = found.either.first().or_else(unsure) {
+                if let Some((_, name)) = either.first().or_else(unsure) {
                     return Err(ambiguous(name));
                 }
             }
             Conflict::Column => {
-                quoted.extend(found.either);
+                quoted.extend(either);
                 quoted.extend(found.unsure);
             }
             Conflict::Variable => {}
@@ -805,9 +881,57 @@ fn ambiguous(name: &str) -> Failure {
     plpgsql_statements::refused_with("42702", &format!("column reference \"{name}\" is ambiguous"), (b'D', detail))
 }
 
+/// What [`Context::unquoted`] makes of a statement: its text, the variables
+/// it reads, and each name put in with the quoted one it is for.
+struct Unquoted {
+    text: String,
+    vars: Vec<(String, String, Option<String>)>,
+    names: Vec<(String, String)>,
+}
+
+impl Unquoted {
+    /// `text`, made of the statement, with the names no value took the place
+    /// of in their quotes again.
+    fn quoted_again(&self, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut edits = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let start = i;
+            i += bytes[i..].iter().take_while(|b| crate::core::sql_scan::is_identifier_byte(**b)).count();
+            if let Some((_, name)) = self.names.iter().find(|(plain, _)| plain.as_bytes() == &bytes[start..i]) {
+                edits.push((start..i, quote_ident(name)));
+            }
+            i = i.max(start + 1);
+        }
+        crate::core::sql_scan::put_in(text, edits)
+    }
+}
+
 /// `text` with `NEW.col`, `OLD.col`, the `TG_` variables and the function's
-/// own variables written as literals, outside quotes.
+/// own variables written as literals, outside strings.
 fn substitute(
+    text: &str,
+    ctx: &Context<'_>,
+    new: Option<&Values>,
+    old: Option<&Values>,
+    vars: &[(String, String, Option<String>)],
+) -> Result<String, Failure> {
+    let Some(unquoted) = ctx.unquoted(text, vars) else { return substitute_plain(text, ctx, new, old, vars) };
+    match substitute_plain(&unquoted.text, ctx, new, old, &unquoted.vars) {
+        Ok(text) => Ok(unquoted.quoted_again(&text)),
+        Err((code, message)) => {
+            Err((code, unquoted.names.iter().fold(message, |message, (plain, name)| message.replace(plain.as_str(), name))))
+        }
+    }
+}
+
+/// [`substitute`] of the names that need no quotes.
+fn substitute_plain(
     text: &str,
     ctx: &Context<'_>,
     new: Option<&Values>,
@@ -2714,7 +2838,7 @@ pub(super) async fn run_function(
             return Ok(Ok(one_row.then(|| "[{}]".to_string())));
         }
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
-            vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
+            plpgsql_statements::push_parameter(&mut vars, name, ty.clone(), value.clone());
         }
         vars.push((format!("${}", routine.declared_place(n) + 1), ty, value));
     }
@@ -2775,15 +2899,23 @@ async fn run_function_body(
     depth: (u32, u32),
 ) -> io::Result<Result<Option<String>, Failure>> {
     let outputs = routine.out_variables();
-    let declared: Vec<(String, String, Option<String>)> = outputs
-        .iter()
-        .filter(|(name, _)| !routine.arg_names.contains(name))
-        .map(|(name, ty)| (name.clone(), ty.clone(), None))
-        .collect();
-    if !declared.is_empty()
-        && let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &declared, (None, None), &mut vars)).await?
-    {
-        return Ok(Err(e));
+    // Each with the place it is declared at, `$n`.
+    let places = routine.declared.iter().enumerate().filter(|(_, p)| matches!(p.mode, 'o' | 'b' | 'r')).map(|(at, _)| at + 1);
+    for ((mode, name, ty), place) in routine.out_columns().into_iter().zip(places) {
+        if mode == 'r' || routine.arg_names.contains(&name) {
+            continue;
+        }
+        let declared = [(name, ty, None)];
+        if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &declared, (None, None), &mut vars)).await? {
+            return Ok(Err(e));
+        }
+        if let Some((name, ty, None)) = vars.last()
+            && *name == declared[0].0
+            && ty != RECORD
+        {
+            let ty = ty.clone();
+            vars.push((format!("${place}"), ty, None));
+        }
     }
     if let Err(e) = Box::pin(plpgsql_statements::declare(database, state, ctx, &block.declarations, (None, None), &mut vars)).await? {
         plpgsql_context::of_body(state, ctx, plpgsql_context::DECLARING);
@@ -2806,8 +2938,7 @@ async fn run_function_body(
         }
         // The value of its one `OUT` parameter.
         Ok(_) if let [(name, _)] = outputs.as_slice() => {
-            let value = vars.iter().skip(plpgsql_statements::COUNTERS).find(|(n, _, _)| n.eq_ignore_ascii_case(name));
-            Ok(Ok(value.and_then(|v| v.2.clone())))
+            Ok(Ok(plpgsql_statements::output_of(&vars, name).and_then(|at| vars[at].2.clone())))
         }
         // (Whether it returned a row it owes is asked by its caller.)
         Ok(_) if void || ctx.returned.is_some() => Ok(Ok(None)),

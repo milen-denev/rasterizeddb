@@ -148,17 +148,17 @@ Then the running service **hands over** to the new version where it can: it
 passes on its listening sockets, so no connection is refused
 ([zero downtime](../../docs/zero-downtime.md)). Where it cannot, the service is
 restarted. That is so when the running version is too
-old (a gateway before 1.2.7, a shard before 1.2.10) and when the start script,
+old (a gateway before 1.2.7, a shard before 1.3.0) and when the start script,
 the `.env` file or a shard's secrets changed. `--restart` always restarts.
 
 - **The check first.** The new gateway reads the config before anything is
-  replaced (`--check-config`, from 1.2.10 on), with `--force-config` the one
+  replaced (`--check-config`, from 1.3.0 on), with `--force-config` the one
   the script has just made. If it refuses it, the script
   ends and the old version goes on as installed, with the config it had.
 - **A hand-over that fails** leaves the old version serving. The script puts
   its program back in place, and with `--force-config` its config, so that a
   crash does not start the new one, prints the log and exits 1.
-- **Sessions stay** on the gateway they are on: from 1.2.10 on both sides the old
+- **Sessions stay** on the gateway they are on: from 1.3.0 on both sides the old
   process goes on for up to an hour with the sessions it has, then closes the
   idle ones over five minutes (`handover_linger_secs`,
   `handover_linger_spread_secs`). The host needs the memory for both. A second

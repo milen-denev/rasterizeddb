@@ -193,6 +193,52 @@ async fn a_column_only_tables_rows_follow_the_outcome_over_a_restart() {
     .await;
 }
 
+/// Breaks when a write skew passes because one of its two halves was
+/// prepared before a restart: that half read `x` and wrote `y`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serializable_one_counts_for_others_after_a_restart() {
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await;
+        let mut s = session(&db);
+        all(
+            &db,
+            &mut s,
+            &[
+                "CREATE TABLE x (v INT)",
+                "CREATE TABLE y (v INT)",
+                "CREATE TABLE z (v INT)",
+                "INSERT INTO x VALUES (1)",
+                "INSERT INTO y VALUES (1)",
+                BEGIN,
+                "SELECT v FROM x",
+                "UPDATE y SET v = 2",
+                "PREPARE TRANSACTION 'g'",
+            ],
+        )
+        .await;
+        drop(s);
+        let (db, dir) = next_start(db, dir, crash).await;
+        let mut s = session(&db);
+        for sql in ["SELECT v FROM y", "UPDATE x SET v = 2"] {
+            ok(&db, &mut s, BEGIN).await;
+            let e = send(&db, &mut s, sql).await.expect_err(sql);
+            assert!(e.contains("40001"), "{sql}: {e}");
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        // Tables it did not touch are free, and so is every lower level.
+        all(&db, &mut s, &[BEGIN, "INSERT INTO z VALUES (1)", "SELECT v FROM z", "COMMIT"]).await;
+        all(&db, &mut s, &["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT v FROM y", "COMMIT"]).await;
+        ok(&db, &mut s, "COMMIT PREPARED 'g'").await;
+        assert_eq!(db.transactions.ssi.recorded(), 0);
+        all(&db, &mut s, &[BEGIN, "SELECT v FROM y", "UPDATE x SET v = 2", "COMMIT"]).await;
+        assert_eq!(text(&db, "SELECT x.v, y.v FROM x, y").await, "2|2");
+        drop(s);
+        close(db, &dir);
+    }
+}
+
 /// What an open block's locks hold off, a prepared one's do, whichever
 /// session or start gives the outcome; and nothing of them is left after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -311,6 +357,86 @@ async fn a_block_that_changed_the_schema_is_refused() {
     assert_eq!(text(&db, "SELECT id FROM y ORDER BY id").await, "1;2");
     drop(s);
     close(db, &dir);
+}
+
+/// The peers are told what a PREPARE does to the session's temporary tables
+/// with the statements that wait for the outcome, not before them; and of one
+/// that is gone when the outcome comes, whichever that is.
+///
+/// Mutation: `note_temporaries` or `temporaries_sent` answering nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peers_drop_the_temporaries_of_a_prepared_block() {
+    fn replicating(db: &Database) {
+        let config = crate::replication::ReplicationConfig { node_id: 1, ..Default::default() };
+        db.replication.set_config(config).unwrap();
+        db.open_replication_storage().unwrap();
+        db.replication.set_active(true);
+    }
+    // The records after `from`, each as its statements' first two words and
+    // the temporary table they are about.
+    fn sent(db: &Database, from: u64) -> Vec<Vec<String>> {
+        let short = |sql: &String| {
+            let (sql, _, _) = crate::core::session_zone::unmarked(sql);
+            let words: Vec<&str> = sql.split_whitespace().take(2).collect();
+            let table = ["dropped", "emptied", "short"].into_iter().find(|t| sql.contains(&format!("_{t}\"")));
+            format!("{} {}", words.join(" "), table.unwrap_or("-"))
+        };
+        let records = db.replication.log().unwrap().read_after(1, from, 100, 1 << 20).unwrap().0;
+        records.iter().map(|r| r.statements.iter().map(short).collect()).collect()
+    }
+    for (commit, restart) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await;
+        replicating(&db);
+        let mut s = session(&db);
+        all(
+            &db,
+            &mut s,
+            &[
+                "CREATE TABLE y (id INT PRIMARY KEY)",
+                "CREATE TEMP TABLE dropped (id INT)",
+                "CREATE TEMP TABLE emptied (id INT PRIMARY KEY) ON COMMIT DELETE ROWS",
+                "BEGIN",
+                "CREATE TEMP TABLE short (id INT) ON COMMIT DROP",
+                "INSERT INTO y (id) VALUES (1)",
+                "INSERT INTO emptied (id) VALUES (1)",
+                "DROP TABLE dropped",
+            ],
+        )
+        .await;
+        let before = db.replication.local_seq();
+        ok(&db, &mut s, "PREPARE TRANSACTION 'g'").await;
+        let early = sent(&db, before);
+        assert!(early.iter().flatten().all(|sql| !sql.contains("dropped")), "{early:?}");
+        let (db, dir) = if restart {
+            drop(s);
+            let (db, dir) = next_start(db, dir, true).await;
+            replicating(&db);
+            (db, dir)
+        } else {
+            drop(s);
+            (db, dir)
+        };
+        let before = db.replication.local_seq();
+        let mut s = session(&db);
+        ok(&db, &mut s, if commit { "COMMIT PREPARED 'g'" } else { "ROLLBACK PREPARED 'g'" }).await;
+        let mut told = sent(&db, before);
+        let last = told.pop().expect("the peers are told");
+        assert!(last.iter().any(|sql| sql == "DROP TABLE short") && last.iter().any(|sql| sql == "DROP TABLE dropped"), "{last:?}");
+        assert!(last.iter().all(|sql| sql.starts_with("DROP TABLE")), "{last:?}");
+        match commit {
+            true => {
+                assert_eq!(told.len(), 1, "{told:?}");
+                let of = |sql: &str| told[0].iter().position(|s| s == sql);
+                assert!(of("DELETE FROM emptied").is_some() && of("DROP TABLE dropped").is_some(), "{told:?}");
+                assert!(of("CREATE TABLE short").is_some(), "{told:?}");
+            }
+            false => assert!(told.is_empty(), "{told:?}"),
+        }
+        assert_eq!(db.replication.open_captures(), 0);
+        drop(s);
+        close(db, &dir);
+    }
 }
 
 /// A `RESTART` of a serial column's counter is known to the server's memory

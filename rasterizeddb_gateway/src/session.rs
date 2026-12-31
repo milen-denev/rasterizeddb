@@ -215,22 +215,39 @@ impl Settings {
 
     /// The messages, to be said to a session that opens now.
     pub(crate) fn messages(&self) -> Vec<u8> {
-        let mut all: Vec<&(u64, Vec<u8>)> = self.by_name.values().collect();
+        self.messages_of(|_| true)
+    }
+
+    fn messages_of(&self, wanted: impl Fn(&str) -> bool) -> Vec<u8> {
+        let mut all: Vec<&(u64, Vec<u8>)> = self.by_name.iter().filter(|(name, _)| wanted(name)).map(|(_, m)| m).collect();
         all.sort_by_key(|(at, _)| *at);
         all.iter().flat_map(|(_, m)| m.iter().copied()).collect()
     }
 }
 
+/// The messages that give a new session `settings` and the statements
+/// `prepared`. How strings are read is said last: the others were taken as
+/// they are read at first.
+pub(crate) fn replayed(settings: &Settings, prepared: Option<&Settings>) -> Vec<u8> {
+    let mut msgs = settings.messages_of(|name| name != crate::strings::NAME);
+    if let Some(prepared) = prepared {
+        msgs.extend_from_slice(&prepared.messages());
+    }
+    msgs.extend_from_slice(&settings.messages_of(|name| name == crate::strings::NAME));
+    msgs
+}
+
 /// The setting a `SET` or `RESET` is about, in lower case.
 fn setting_name(text: &str) -> String {
-    let t = text.trim().trim_end_matches(';').trim();
+    let one = crate::split::one(text);
+    let t = one.as_deref().unwrap_or_else(|| past_comments(text).trim_end());
     let rest = t.split_once(char::is_whitespace).map_or("", |(_, r)| r).trim_start();
     let rest = match rest.get(..8) {
         Some(w) if w.eq_ignore_ascii_case("session ") => rest[8..].trim_start(),
         _ => rest,
     };
     let end = rest.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(rest.len());
-    match rest[..end].to_ascii_lowercase().as_str() {
+    match rest[..end].replace('"', "").to_ascii_lowercase().as_str() {
         "time" => "timezone".to_string(),
         // Several modes, each of its own.
         "characteristics" => rest.to_ascii_lowercase(),
@@ -264,10 +281,11 @@ pub(crate) fn reported_setting(report: &str) -> Option<Result<(&str, Vec<u8>), &
 
 /// What a `DEALLOCATE` ends: a name, or every statement (`Some(None)`).
 fn deallocated(text: &str) -> Option<Option<String>> {
-    if !begins_with_word(text, &["deallocate"]) {
+    if !begins_with_word(past_comments(text), &["deallocate"]) {
         return None;
     }
-    let mut words = text.trim().trim_end_matches(';').split_whitespace().skip(1);
+    let one = crate::split::one(text)?;
+    let mut words = one.split_whitespace().skip(1);
     let mut name = words.next()?;
     if name.eq_ignore_ascii_case("prepare")
         && let Some(next) = words.next()
@@ -552,6 +570,8 @@ pub struct Session {
     /// Session-level `SET`s, replayed to every virtual session that opens
     /// later.
     pub(crate) session_sets: Settings,
+    /// How the client's strings are read.
+    pub(crate) strings: crate::strings::Strings,
     /// Each shard's SQL `PREPARE`d statements of this client, as Query
     /// messages by name: given again to a session that replaces the one
     /// there.
@@ -602,7 +622,7 @@ pub struct Session {
     /// The shard holding statements of this client that no Sync has ended
     /// yet: what they did is not committed, and what follows up to the Sync
     /// belongs on the same shard.
-    part: Option<u32>,
+    pub(crate) part: Option<u32>,
     /// The COPY under way was started by an Execute: its end is part of the
     /// batch that follows it, as nothing answers it before the next Sync.
     copy_extended: bool,
@@ -710,22 +730,9 @@ pub(crate) fn begins_with_word(text: &str, words: &[&str]) -> bool {
 }
 
 /// `text` from its first word: past the white space and comments a tool puts
-/// before a statement. (A comment in a comment ends with the inner one, as
-/// `rasterizeddb_core`'s classifier reads it.)
+/// before a statement.
 pub(crate) fn past_comments(text: &str) -> &str {
-    let mut t = text.trim_start();
-    loop {
-        let end = if t.starts_with(';') {
-            Some(1)
-        } else if t.starts_with("--") {
-            t.find('\n').map(|i| i + 1)
-        } else if t.starts_with("/*") {
-            t[2..].find("*/").map(|i| i + 4)
-        } else {
-            return t;
-        };
-        t = end.map_or("", |i| &t[i..]).trim_start();
-    }
+    crate::split::past(text)
 }
 
 /// The first words of every statement [`local_of`] tells apart.
@@ -753,9 +760,13 @@ pub(crate) fn simple_query(sql: &str) -> Vec<u8> {
     q
 }
 
-/// Whether `text` says CHAIN, in any case.
+/// Whether `text` says CHAIN, in any case, and not NO CHAIN.
 pub(crate) fn says_chain(text: &str) -> bool {
-    text.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"chain"))
+    let mut no = false;
+    sql_words(text).any(|w| {
+        let after_no = std::mem::replace(&mut no, w.eq_ignore_ascii_case("no"));
+        !after_no && w.eq_ignore_ascii_case("chain")
+    })
 }
 
 pub(crate) fn local_of(text: &str) -> Local {
@@ -765,11 +776,11 @@ pub(crate) fn local_of(text: &str) -> Local {
     if !begins_with_word(text, LOCAL_HEADS) {
         return Local::Routed;
     }
-    let t = text.trim().trim_end_matches(';').trim();
-    // One statement only: anything with another `;` is forwarded whole.
-    if t.contains(';') {
+    // One statement only: anything with another behind it is forwarded whole.
+    let Some(one) = crate::split::one(text) else {
         return Local::Routed;
-    }
+    };
+    let t = &*one;
     let words = first_words(t, 4);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -793,7 +804,7 @@ pub(crate) fn local_of(text: &str) -> Local {
         _ => {}
     }
     if let ["reset", name] = words.as_slice() {
-        return match *name {
+        return match name.replace('"', "").as_str() {
             "rdb.route_key" => Local::SetRouteKey { local: false, value: None },
             "rdb.shard_named" => Local::ShardMark,
             "rdb.unrouted" => Local::SetUnrouted(String::new()),
@@ -815,12 +826,12 @@ pub(crate) fn local_of(text: &str) -> Local {
         }
         let rest = rest.trim_start();
         let name_end = rest.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(rest.len());
-        let name = if name_end <= 64 { rest[..name_end].to_ascii_lowercase() } else { "?".to_string() };
+        let name = if name_end <= 64 { rest[..name_end].replace('"', "").to_ascii_lowercase() } else { "?".to_string() };
         let after = rest[name_end..].trim_start();
         // Copied for the gateway's own settings alone.
         let value = after
             .strip_prefix('=')
-            .or_else(|| after.get(..3).filter(|w| w.eq_ignore_ascii_case("to ")).map(|_| &after[3..]))
+            .or_else(|| begins_with_word(after, &["to"]).then(|| &after[2..]))
             .filter(|_| name.starts_with("rdb."))
             .map(|v| v.trim().to_string());
         match name.as_str() {
@@ -877,6 +888,7 @@ impl Session {
                 refused: false,
             },
             session_sets: Settings::default(),
+            strings: Default::default(),
             sql_prepared: HashMap::new(),
             bound: HashMap::new(),
             with_state: None,
@@ -1079,6 +1091,11 @@ impl Session {
 
     /// The value a setting has now, whatever statement gave it that.
     fn setting_reported(&mut self, report: &str) {
+        // (In a block it is what the session began with there.)
+        let (name, value) = report.split_once('=').unwrap_or((report, ""));
+        if name == crate::strings::NAME && self.txn.status == b'I' && self.part.is_none() {
+            self.strings_ran(true, b'I', Some(value));
+        }
         match reported_setting(report) {
             // An older shard's word on the gateway's own mark
             // ([`Self::tell_named`]), which is no setting of the client's.
@@ -1163,10 +1180,7 @@ impl Session {
         if !again {
             self.been_on.push(shard);
         }
-        let mut msgs = self.session_sets.messages();
-        if let Some(prepared) = self.sql_prepared.get(&shard) {
-            msgs.extend_from_slice(&prepared.messages());
-        }
+        let msgs = replayed(&self.session_sets, self.sql_prepared.get(&shard));
         if msgs.is_empty() {
             return Ok(());
         }
@@ -1539,6 +1553,8 @@ impl Session {
             Ok(false) => None,
             Ok(true) => {
                 self.note_ran(&["ROLLBACK"], b'E', true, true);
+                self.strings.ask("ROLLBACK", true);
+                self.strings_settled(&Outcome::Done { error: false });
                 Some(Outcome::Done { error: false })
             }
             Err(e) => {
@@ -2161,10 +2177,23 @@ impl Session {
         if was == b'I' && self.part.is_none() {
             self.look_again();
         }
-        let outcome = self.run_query(conn, msg).await?;
-        if let Some(text) = pg::parse_query(msg) {
+        let text = pg::parse_query(msg);
+        let outcome = match self.unread_escape(text) {
+            Ok(()) => {
+                if let Some(text) = text {
+                    self.strings.ask(text, was == b'E');
+                }
+                self.run_query(conn, msg).await?
+            }
+            Err((code, message)) => {
+                self.error_ready(code, &message);
+                Outcome::Done { error: true }
+            }
+        };
+        if let Some(text) = text {
             self.note_ran(&[text], was, matches!(outcome, Outcome::Done { error: false }), true);
         }
+        self.strings_settled(&outcome);
         Ok(outcome)
     }
 
@@ -2498,7 +2527,7 @@ impl Session {
         if let Some(outcome) = self.name_no_more().await {
             return Ok(outcome);
         }
-        if self.login.pinned.is_none() && past_comments(text).get(..5).is_some_and(|w| w.eq_ignore_ascii_case("COPY ")) {
+        if self.login.pinned.is_none() && begins_with_word(past_comments(text), &["copy"]) {
             while let Some(outcome) = self.copy_split_start(conn, text).await? {
                 match self.schema_round().await {
                     Some(None) => continue,
@@ -2633,7 +2662,9 @@ impl Session {
         if shard == own || self.txn.status == b'E' || !names_a_table(text) {
             return Ok(own);
         }
-        if is_plain_read(text) {
+        // (What a string holds may be run too, and a write is not to run
+        // outside the block unseen.)
+        if reads_alone(|| crate::split::words_in_quotes_too(text)) {
             return Ok(shard);
         }
         Err((
@@ -3422,6 +3453,10 @@ impl Session {
                         };
                         continue;
                     }
+                    if !outside && (error || status != 0) {
+                        let said = if status == b'I' { self.vs.get(&shard).and_then(|vs| vs.told.setting(crate::strings::NAME)) } else { None };
+                        self.strings_ran(!error, status, said.as_deref());
+                    }
                     self.flush(conn).await?;
                     // Done: the bookkeeping that follows the reply.
                     // A re-Parse the shard skipped, as after a COPY that
@@ -3703,9 +3738,17 @@ impl Session {
         let work: Vec<(u32, String)> = prepared.iter().map(|s| (*s, format!("COMMIT PREPARED '{gid}'{at}"))).collect();
         let mut finished = true;
         for (s, r) in self.quiet_each(&work).await {
-            if !matches!(r, Ok(None)) {
-                finished = false;
-                log::warn!("transaction {gid} is decided commit but shard {s} did not finish it ({r:?}); rdb-shard resolve completes it");
+            match r {
+                Ok(None) => {}
+                // Committed there, and nothing is left to resolve: under strict
+                // replication its peers were too slow.
+                Ok(Some((code, said))) if code == "08007" && said.contains("committed on this node, but only") => {
+                    log::warn!("transaction {gid} is committed on shard {s}, whose replication peers have not all acknowledged it yet: {said}");
+                }
+                r => {
+                    finished = false;
+                    log::warn!("transaction {gid} is decided commit but shard {s} did not finish it ({r:?}); rdb-shard resolve completes it");
+                }
             }
         }
         crate::fanout::committing::end(&gid);
@@ -3791,7 +3834,12 @@ impl Session {
         }
         // A COMMIT ends the transaction as a Sync does.
         let ends = noted.last().is_some_and(|text| matches!(local_of(text), Local::End { .. }));
+        let failed = self.txn.status == b'E';
+        for text in &noted {
+            self.strings.ask(text, failed);
+        }
         let outcome = self.batch_from(conn, batch, noted, sync).await?;
+        self.strings_settled(&outcome);
         // (The Sync behind the start of a COPY ends nothing.)
         let over = ends || (sync && self.copy_shard.is_none() && self.copy_split.is_none());
         self.settle_key_at_sync(matches!(outcome, Outcome::Done { error: false }), over);
@@ -3809,6 +3857,7 @@ impl Session {
             && noted.iter().any(|text| matches!(local_of(text), Local::SetRouteKey { .. }))
             && self.one_statement(batch).is_none()
             && self.room_to_keep(named_cost(batch)).is_ok()
+            && self.unread_escape(parsed_texts(batch)).is_ok()
         {
             if let Some((ahead, failed)) = self.answer_ahead(batch) {
                 let rest = &mut batch[ahead..];
@@ -3842,7 +3891,8 @@ impl Session {
         let new = named_cost(batch);
         let was = self.txn.status;
         let start = self.out.len();
-        let own = if self.part.is_some() || self.room_to_keep(new).is_err() {
+        let fits = self.room_to_keep(new).and_then(|()| self.unread_escape(parsed_texts(batch)));
+        let own = if self.part.is_some() || fits.is_err() {
             None
         } else if noted.len() == 1 {
             self.own_setting_prepared(batch)
@@ -3850,7 +3900,7 @@ impl Session {
             self.own_setting_parsed(batch).or_else(|| self.unsent_closed(batch))
         };
         let answered = own.is_some();
-        let outcome = match self.room_to_keep(new) {
+        let outcome = match fits {
             Ok(()) if answered => {
                 if !sync {
                     self.take_back_ready(start);
@@ -4444,6 +4494,11 @@ fn fenced_for_a_move(reply: &[u8]) -> bool {
     error
 }
 
+/// The texts that `batch` prepares.
+fn parsed_texts(batch: &[u8]) -> impl Iterator<Item = &str> {
+    pg::messages(batch).filter(|(t, _)| *t == b'P').filter_map(|(_, m)| pg::parse_parse(m)).map(|(_, text)| text)
+}
+
 /// What the named statements that `batch` prepares take of what a session
 /// keeps.
 fn named_cost(batch: &[u8]) -> usize {
@@ -4484,15 +4539,17 @@ fn refuted_before_effect(reply: &[u8]) -> bool {
 }
 
 /// Whether `text` names a table (reads or writes one): a word FROM, INTO,
-/// UPDATE, JOIN or TABLE outside quotes. `SAVEPOINT a`, `SELECT 1` and
-/// `SELECT now()` do not.
+/// UPDATE, JOIN or TABLE outside comments. `SAVEPOINT a`, `SELECT 1` and
+/// `SELECT now()` do not. One in quotes counts: a `DO` body is a string, behind
+/// another statement too, and so is a query given to a function.
 fn names_a_table(text: &str) -> bool {
-    sql_words(text).any(|w| is_one_of(w, &["from", "into", "update", "join", "table"]))
+    crate::split::words_in_quotes_too(text).any(|w| is_one_of(w, &["from", "into", "update", "join", "table"]))
 }
 
-/// The words of `text`, read one at a time: a statement can be very long.
+/// The words of `text` outside its quotes and comments, read one at a time: a
+/// statement can be very long.
 fn sql_words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+    crate::split::words(text).map(|(_, w)| w)
 }
 
 fn is_one_of(word: &str, words: &[&str]) -> bool {
@@ -4502,11 +4559,16 @@ fn is_one_of(word: &str, words: &[&str]) -> bool {
 /// A read that takes no lock and changes nothing: SELECT, WITH, TABLE,
 /// VALUES or SHOW, with no FOR UPDATE/SHARE and no data-changing word.
 fn is_plain_read(text: &str) -> bool {
-    if !sql_words(text).next().is_some_and(|w| is_one_of(w, &["select", "with", "table", "values", "show"])) {
+    reads_alone(|| sql_words(text))
+}
+
+/// [`is_plain_read`] of a statement's `words`.
+fn reads_alone<'a, W: Iterator<Item = &'a str>>(words: impl Fn() -> W) -> bool {
+    if !words().next().is_some_and(|w| is_one_of(w, &["select", "with", "table", "values", "show"])) {
         return false;
     }
     let mut after_for = false;
-    for w in sql_words(text) {
+    for w in words() {
         let locks = after_for && is_one_of(w, &["update", "share", "no", "key"]);
         if locks || is_one_of(w, &["insert", "update", "delete", "merge", "truncate"]) {
             return false;
@@ -4696,7 +4758,29 @@ pub(crate) mod tests {
             assert!(!is_plain_read(not), "{not}");
         }
         assert!(names_a_table("SELECT * FROM t") && names_a_table("INSERT INTO t VALUES (1)") && names_a_table("update t set a = 1"));
+        assert!(is_plain_read("-- update\rSELECT 'delete', \"insert\" FROM t /* /* */ for update */"));
+        assert!(!is_plain_read("SELECT * FROM t -- a\rFOR /* b */ UPDATE"));
+        assert!(names_a_table("DO $$ BEGIN UPDATE t SET a = 1; END $$") && !names_a_table("SAVEPOINT a /* from b */"));
         assert!(!names_a_table("SAVEPOINT a") && !names_a_table("SELECT 1") && !names_a_table("SELECT now()"));
+    }
+
+    /// Without two-phase commit, what a block on shard 2 does with a statement
+    /// for the home shard.
+    #[test]
+    fn a_write_in_a_string_does_not_leave_its_block_unseen() {
+        let mut s = session_of(crate::config::Config { two_phase: false, ..Default::default() }, None);
+        (s.txn.status, s.txn.shard) = (b'T', Some(2));
+        for sql in [
+            "SELECT 1; DO $$ BEGIN UPDATE plans SET n = 1; END $$",
+            "DO $$ BEGIN UPDATE plans SET n = 1; END $$",
+            "SELECT run('UPDATE plans SET n = 1')",
+            "UPDATE plans SET n = 1",
+        ] {
+            assert_eq!(s.within_block(0, sql).unwrap_err().0, "0A000", "{sql}");
+        }
+        for (sql, on) in [("SELECT n FROM plans -- update\r", 0), ("SELECT count_of('SELECT 1 FROM plans')", 0), ("SAVEPOINT a -- from", 2), ("SELECT 1", 2)] {
+            assert_eq!(s.within_block(0, sql).unwrap(), on, "{sql}");
+        }
     }
 
     #[test]
@@ -4741,6 +4825,18 @@ pub(crate) mod tests {
         assert!(matches!(local_of("LISTEN \"Ch\""), Local::Listen(ref c) if c == "Ch"));
         assert!(matches!(local_of("UNLISTEN *"), Local::Unlisten(None)));
         assert!(matches!(local_of("NOTIFY ch, 'x'"), Local::Routed), "NOTIFY runs on a shard");
+        // Comments, quotes and line ends are read as a shard reads them.
+        assert!(matches!(local_of("-- a\rCOMMIT/* /* */ b */; -- c"), Local::End { commit: true }));
+        assert!(matches!(local_of("ROLLBACK -- to a"), Local::End { commit: false }));
+        assert!(matches!(local_of("-- a COMMIT"), Local::Routed));
+        assert!(matches!(local_of("/* /* */ COMMIT */ SELECT 1"), Local::Routed));
+        assert!(matches!(local_of("COMMIT /* a"), Local::Routed));
+        assert!(matches!(local_of("BEGIN -- a\r; SELECT 1"), Local::Routed));
+        assert!(matches!(local_of("SET app.x = 'a;b'"), Local::SessionSet));
+        assert!(matches!(local_of("SET LOCAL\tapp.x = 1"), Local::SetLocal));
+        assert!(matches!(local_of("SET rdb.route_key = 42 -- it"), Local::SetRouteKey { local: false, value: Some(ref v) } if v == "42"));
+        assert!(matches!(local_of("SET \"rdb.route_key\" TO'a;b'"), Local::SetRouteKey { local: false, value: Some(ref v) } if v == "'a;b'"));
+        assert_eq!(setting_name("/* a */ SET/**/SESSION\n\"Work_mem\" = 1"), "work_mem");
         // Two statements are forwarded whole, never half answered here.
         assert!(matches!(local_of("BEGIN; SELECT 1"), Local::Routed));
         assert!(matches!(local_of("SELECT 1"), Local::Routed));
@@ -4759,6 +4855,7 @@ pub(crate) mod tests {
         assert!(words.len() == 4 && words.capacity() <= 8, "no more is read than asked for");
         assert_eq!(first_words(&format!("SHOW {}", "z".repeat(1000)), 4), ["show", "?"]);
         assert!(says_chain("COMMIT AND Chain") && !says_chain("COMMIT"));
+        assert!(!says_chain("COMMIT AND NO CHAIN") && !says_chain("COMMIT -- chain") && says_chain("COMMIT AND -- no\r CHAIN"));
     }
 
     #[test]
@@ -4779,6 +4876,14 @@ pub(crate) mod tests {
         let all = s.messages();
         let said: Vec<_> = pg::messages(&all).filter_map(|(_, m)| pg::parse_query(m)).collect();
         assert_eq!(said, ["SET search_path = s0999", "SET TIME ZONE '0999'", "RESET work_mem;"]);
+        // How strings are read is said behind all that was read before it.
+        let mut prepared = Settings::default();
+        prepared.put("q".into(), &msg("PREPARE q AS SELECT 'a\\b'"));
+        s.put(crate::strings::NAME.into(), &msg("SET standard_conforming_strings = off"));
+        s.put(setting_name("SET app.a = 1"), &msg("SET app.a = 1"));
+        let all = replayed(&s, Some(&prepared));
+        let said: Vec<_> = pg::messages(&all).filter_map(|(_, m)| pg::parse_query(m)).skip(3).collect();
+        assert_eq!(said, ["SET app.a = 1", "PREPARE q AS SELECT 'a\\b'", "SET standard_conforming_strings = off"]);
         s.clear();
         assert!(s.is_empty() && s.bytes == 0);
     }
@@ -4799,6 +4904,7 @@ pub(crate) mod tests {
         assert_eq!(deallocated("deallocate prepare \"S 1\""), None, "not one word: kept, which costs memory alone");
         assert_eq!(deallocated("deallocate PREPARE \"S1\""), Some(Some("S1".into())));
         assert_eq!(deallocated("DEALLOCATE ALL"), Some(None));
+        assert_eq!(deallocated("-- a\rDEALLOCATE/* b */s1 -- c"), Some(Some("s1".into())));
         assert_eq!(deallocated("SELECT 1"), None);
     }
 
@@ -4934,6 +5040,34 @@ pub(crate) mod tests {
         on_shard(&mut s, &[set("app.org")]);
         assert_eq!(s.kept_bytes(), 0);
         s.vs.clear();
+    }
+
+    /// What a shard says of `standard_conforming_strings` is kept for the
+    /// next session there, and passed on to the client.
+    #[tokio::test]
+    async fn how_strings_are_read_is_kept_and_told() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_SET, "standard_conforming_strings=off".to_string())]);
+        assert_eq!(said(&s.session_sets), ["SET standard_conforming_strings = 'off'"]);
+        assert_eq!(s.vs[&0].told.setting(crate::strings::NAME), None, "taken");
+        s.core.tell(1, &[(rshard::SESSION_SET, "standard_conforming_strings".to_string())]);
+        assert_eq!(s.vs[&0].told.setting(crate::strings::NAME).as_deref(), Some(""));
+        s.vs.clear();
+        let types = |s: &Session| pg::messages(&s.out).map(|(t, _)| t).collect::<Vec<u8>>();
+        assert_eq!(types(&s), [b'S']);
+        s.out.clear();
+        let mut client = tokio::io::sink();
+        // Refused before anything of it runs, in a batch too.
+        let asked = "SET rdb.unrouted = 'a\\'; DELETE FROM t WHERE a = '";
+        assert!(matches!(s.query(&mut client, &query_message(asked)).await.unwrap(), Outcome::Done { error: true }));
+        let (_, e) = pg::messages(&s.out).next().unwrap();
+        assert_eq!(pg::error_sqlstate(e), Some("0A000"));
+        s.out.clear();
+        let mut batch = Vec::new();
+        pg::encode_parse(&mut batch, "", "SELECT 'a\\'", &[]);
+        pg::put(&mut batch, b'S', &[]);
+        assert!(matches!(s.batch(&mut client, &mut batch, true).await.unwrap(), Outcome::Done { error: true }));
+        assert_eq!(types(&s), [b'E', b'Z']);
     }
 
     #[test]

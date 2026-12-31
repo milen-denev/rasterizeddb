@@ -414,6 +414,9 @@ async fn make_them(
         if let Err(e) = privileges::put(database, &row, state.current_tx()).await {
             return Ok(Err(engine(e)));
         }
+        if let Err(e) = privileges::mark_asked(database, &partition, &owner, state.current_tx()).await {
+            return Ok(Err(engine(e)));
+        }
         // As of now, as above: the partitions found there stay.
         *loaded = match load_now(database, state, &name).await {
             Ok(Some(again)) => again,

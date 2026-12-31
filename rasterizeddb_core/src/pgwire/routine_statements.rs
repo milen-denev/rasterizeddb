@@ -226,6 +226,13 @@ where
             {
                 return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
+            // Asked when it was read, too (`privilege_statements::check`): it
+            // may have been committed by another session since.
+            if let Some(existing) = &existing
+                && let Some((code, message)) = Box::pin(replaced_refusal(database, state, existing)).await
+            {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
+            }
             let stored = match functions::store(database, &routine, existing.is_some(), tx).await {
                 Ok(()) if routine.several => functions::note_several(database, &routine.name, tx).await,
                 stored => stored,
@@ -236,6 +243,14 @@ where
             // SECURITY DEFINER as a marker beside its owner; a replacement
             // without it runs as its callers again.
             let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
+            // (Another session may have made one of the name meanwhile.)
+            let is_new = match is_new {
+                false => false,
+                true => match functions::load(database, Some(&routine.name), tx).await {
+                    Ok(now) => !now.iter().any(|r| r.kind == routine.kind && !r.same_types(&routine)),
+                    Err(e) => return fail_statement(state, stream, "XX000", &e).await.map(|()| None),
+                },
+            };
             // A second one of the name has rights of its own.
             let beside = existing.is_none() && !is_new;
             let rights = async {
@@ -340,6 +355,20 @@ where
             Ok(Some("CALL"))
         }
     }
+}
+
+/// The refusal of a `CREATE OR REPLACE` of `existing`, which is another role's.
+async fn replaced_refusal(database: &Arc<Database>, state: &SessionState, existing: &functions::Routine) -> Option<(&'static str, String)> {
+    use crate::core::rql::{privileges, routine_rights};
+    if !state.role_rights() || state.principal.may_administer() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e)),
+    };
+    let owned = privileges::owns(&rows, &state.principal.name, &routine_rights::key(existing));
+    (!owned).then(|| ("42501", format!("must be owner of {} {}", existing.kind.noun(), existing.name)))
 }
 
 /// What PostgreSQL finds in the parameters of `routine` by its types: a

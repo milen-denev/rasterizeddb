@@ -89,7 +89,7 @@ fn the_rarer_states_draw() {
     studio.db_stats = vec![
         stat("name", "warehouse", ""),
         stat("location", "/var/lib/rdb/warehouse", ""),
-        stat("server_version", "1.2.10", ""),
+        stat("server_version", "1.3.0", ""),
         stat("tables", "14", ""),
         stat("total_bytes", "21474836480", ""),
         stat("data_bytes", "17179869184", ""),
@@ -250,7 +250,7 @@ async fn every_page_draws() {
     }
 }
 
-/// The pages 1.2.10 adds to, on a full database, a shard and an older server.
+/// The pages 1.3.0 adds to, on a full database, a shard and an older server.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_servers_of_live_points_draw() {
     for (variable, prefix) in [

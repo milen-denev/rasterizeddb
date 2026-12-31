@@ -413,6 +413,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
         return None;
     }
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     // A temporary table is not the table whose name it hides.
     let renamed = temp_tables::rewrite(&state.temp_tables, sql);
     let sql = renamed.as_deref().unwrap_or(sql);
@@ -442,6 +444,8 @@ pub(super) async fn run_client_statement(
     // What it is is read from its first word, and a `SELECT … INTO t` makes
     // a table.
     let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     let into_table = crate::core::sql_scan::select_into(sql);
     let sql = crate::core::sql_scan::after_leading_comments(into_table.as_deref().unwrap_or(sql));
     let temporary = temp_tables::of_pg_temp(database, state, sql);
@@ -471,12 +475,24 @@ pub(super) async fn run_client_statement(
         state.statement_sqlstate = Some(code.to_string());
         return Ok(Err(message));
     }
-    let mut creating = None;
-    if held_role(state) {
-        if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {
-            return Ok(Err(message));
+    if held_role(state)
+        && let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await
+    {
+        return Ok(Err(message));
+    }
+    // (A superuser's too: a table without an owner is closed to every role it
+    // is granted to, or open to all, by its name.)
+    let mut creating = match state.role_rights() {
+        true => Box::pin(privilege_statements::about_to_create(database, state, sql)).await,
+        false => None,
+    };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, sql, name)).await {
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
+            Err(e) => return Ok(Err(e)),
         }
-        creating = privilege_statements::about_to_create(database, state, sql).await;
     }
     let ran = match state.transaction.as_ref().map(|t| t.id) {
         Some(root) if super::schema_verb(sql) || first_word_is(sql, "TRUNCATE") => {
@@ -484,10 +500,12 @@ pub(super) async fn run_client_statement(
         }
         _ => view_statements::run_as_caller(database, state, sql).await?,
     };
-    if let Some(name) = creating
-        && ran.is_ok()
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() {
+            Box::pin(privilege_statements::record_owner(database, state, &name)).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     Ok(ran)
 }

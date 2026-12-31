@@ -249,6 +249,53 @@ pub(super) fn plain_row_write(sql: &str) -> bool {
         || word.eq_ignore_ascii_case("DELETE")
 }
 
+/// Whether `sql` writes rows of a table alone, a `TRUNCATE` among them, and
+/// not rows of the engine's catalogues, which go with a schema change (whose
+/// the table is).
+pub(super) fn writes_table_rows(sql: &str) -> bool {
+    const BEFORE_THE_NAME: [&str; 8] = ["INSERT", "INTO", "DELETE", "FROM", "UPDATE", "ONLY", "TRUNCATE", "TABLE"];
+    let mut words = sql.split(|c: char| c.is_whitespace() || matches!(c, '(' | '"' | ';')).filter(|word| !word.is_empty());
+    (plain_row_write(sql) || crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "TRUNCATE"))
+        && words.find(|word| !BEFORE_THE_NAME.iter().any(|w| word.eq_ignore_ascii_case(w))).is_some_and(|name| !of_the_engine(name))
+}
+
+fn of_the_engine(table: &str) -> bool {
+    table.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("__rdb_"))
+}
+
+/// Of a record's statements: the statement temporaries (a `WITH`'s, a
+/// catalogue view's) it makes and drops again. `None` when it leaves more than
+/// rows behind, a schema change of any other kind.
+fn rows_alone(statements: &[String]) -> Option<Vec<&str>> {
+    use crate::core::rql::{catalog_views, cte, sequence_catalog};
+    // (The engine's own text: its words in capitals, the name bare.)
+    let temporary = |sql: &str, verb: &str| -> Option<usize> {
+        let name = sql.strip_prefix(verb)?;
+        let of_a_statement = name.starts_with(cte::TEMP_TABLE_PREFIX) || name.starts_with(catalog_views::TEMP_PREFIX);
+        of_a_statement.then(|| name.find([' ', '(', ';']).unwrap_or(name.len()))
+    };
+    let (mut own, mut there): (Vec<&str>, Vec<&str>) = Default::default();
+    for sql in statements {
+        let sql = sql.trim_start();
+        if plain_row_write(sql)
+            || crate::core::sql_scan::starts_with_keyword(sql, "TRUNCATE")
+            || sequence_catalog::is_a_counters(sql)
+        {
+            continue;
+        }
+        if let Some(len) = temporary(sql, "CREATE TABLE ") {
+            let name = &sql["CREATE TABLE ".len()..][..len];
+            own.push(name);
+            there.push(name);
+            continue;
+        }
+        let name = &sql["DROP TABLE ".len()..][..temporary(sql, "DROP TABLE ")?];
+        // (One it did not make is another's.)
+        there.swap_remove(there.iter().position(|made| *made == name)?);
+    }
+    there.is_empty().then_some(own)
+}
+
 /// Raw effect bytes a key/value record is cut at. A burst coalesces into
 /// records of about this size, a few hundred kilobytes of base64 each, rather
 /// than one per command; a single larger effect gets a record of its own.
@@ -279,6 +326,9 @@ tokio::task_local! {
     /// Set around work that is this node's own business: see
     /// [`Replication::local_only`].
     static LOCAL_ONLY: ();
+    /// Set around what the server writes for itself as it starts: see
+    /// [`Replication::at_start`].
+    static AT_START: ();
 }
 
 /// A node's replication state.
@@ -339,6 +389,12 @@ pub struct Replication {
     log: ArcSwapOption<ReplicationLog>,
     applied: ArcSwap<AppliedState>,
     capture: DashMap<TxId, Capture, ahash::RandomState>,
+    /// The first transaction that began after this node was told to gather
+    /// statements: of an older one, some may be missing ([`Self::gathered_whole`]).
+    gathers_from: AtomicU64,
+    /// Asked for the next transaction's id. Weak: a link's task may outlive
+    /// the database, whose files must not stay open for it.
+    ids: std::sync::OnceLock<std::sync::Weak<crate::core::mvcc::TransactionManager>>,
     /// Whether `capture` has ever held anything; see [`Self::nothing_captured`].
     ever_captured: AtomicBool,
     /// Transactions currently applying a remote record, and which origin they
@@ -488,6 +544,8 @@ impl Replication {
             log: ArcSwapOption::empty(),
             applied: ArcSwap::from_pointee(AppliedState::in_memory()),
             capture: DashMap::with_hasher(ahash::RandomState::new()),
+            gathers_from: AtomicU64::new(0),
+            ids: std::sync::OnceLock::new(),
             ever_captured: AtomicBool::new(false),
             applying: DashMap::with_hasher(ahash::RandomState::new()),
             applying_now: std::sync::atomic::AtomicUsize::new(0),
@@ -521,7 +579,7 @@ impl Replication {
     /// and a link to each configured peer starts. Its storage is still open
     /// from the first start.
     pub fn resume(self: &Arc<Self>) {
-        self.set_active(true);
+        self.gather();
         let config = self.config();
         for peer_config in &config.peers {
             if self.peer(&peer_config.name).is_none() {
@@ -674,12 +732,41 @@ impl Replication {
         }
     }
 
+    /// Turns the gathering of statements on. `ids` gives the transactions of
+    /// this database their ids.
+    pub fn start_gathering(&self, ids: &Arc<crate::core::mvcc::TransactionManager>) {
+        let _ = self.ids.set(Arc::downgrade(ids));
+        self.gather();
+    }
+
+    fn gather(&self) {
+        if self.is_active() {
+            return;
+        }
+        // None is whole until the first id is known: one that begins between
+        // the two lines below is taken for an older one.
+        self.gathers_from.store(u64::MAX, Ordering::SeqCst);
+        self.set_active(true);
+        let first = self.ids.get().and_then(std::sync::Weak::upgrade).map_or(0, |ids| ids.next_id());
+        self.gathers_from.store(first, Ordering::SeqCst);
+    }
+
+    /// Whether `tx`, a transaction and no savepoint, began while this node
+    /// was gathering statements, and it has done so since.
+    pub fn gathered_whole(&self, tx: TxId) -> bool {
+        tx >= self.gathers_from.load(Ordering::SeqCst)
+    }
+
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
     pub fn set_active(&self, active: bool) {
+        if active {
+            // Its peers are to know of what a `setval` does.
+            crate::core::rql::sequence::others_count();
+        }
         self.active.store(active, Ordering::Relaxed);
         info!(
             "Replication {}",
@@ -905,14 +992,14 @@ impl Replication {
             .collect()
     }
 
-    /// Whether every peer takes the statements that 1.2.10 has and 1.2.9 has
+    /// Whether every peer takes the statements that 1.3.0 has and 1.2.9 has
     /// not; else which one may not. One that has not been reached since this
     /// node started may be of any version, and takes this node's statements
     /// as they are logged now, whatever it is by then.
     pub fn peers_know_1_2_10(&self) -> Result<(), String> {
         let not = |peer: &Arc<PeerHandle>| !peer.knows_1_2_10();
         match self.peers().into_iter().filter(not).map(|peer| peer.name.clone()).min() {
-            Some(name) => Err(format!("replication peer \"{name}\" has not said that it runs 1.2.10 or later")),
+            Some(name) => Err(format!("replication peer \"{name}\" has not said that it runs 1.3.0 or later")),
             None => Ok(()),
         }
     }
@@ -928,11 +1015,11 @@ impl Replication {
     }
 
     /// Whether no peer has answered this node since it started without saying
-    /// that it runs 1.2.10; else which one has.
+    /// that it runs 1.3.0; else which one has.
     pub fn no_peer_is_older(&self) -> Result<(), String> {
         let older = |peer: &Arc<PeerHandle>| peer.remote_node() != 0 && !peer.knows_1_2_10();
         match self.peers().into_iter().filter(older).map(|peer| peer.name.clone()).min() {
-            Some(name) => Err(format!("replication peer \"{name}\" runs a release before 1.2.10")),
+            Some(name) => Err(format!("replication peer \"{name}\" runs a release before 1.3.0")),
             None => Ok(()),
         }
     }
@@ -1022,6 +1109,11 @@ impl Replication {
     /// Records that `node` wrote `tables` at `hlc`, for last-writer-wins.
     pub fn stamp_tables(&self, tables: &[String], hlc: Hlc, node: NodeId) {
         for table in tables {
+            // A statement's own relation, under a name no other will have: a
+            // stamp for each stayed for good.
+            if table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+                continue;
+            }
             self.table_stamps
                 .entry(table.clone())
                 .and_modify(|stamp| {
@@ -1042,19 +1134,43 @@ impl Replication {
     ///
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
-    /// carries information, so it applies.
+    /// carries information, so it applies. So does one with a schema change,
+    /// which no later row stands for ([`Self::carries_older_rows`]: without
+    /// its rows). (Where a serial counter was put is none:
+    /// a block that truncated, loaded its table again and set the counter
+    /// emptied the peer of newer rows.)
+    ///
+    /// What a `WITH` feeds a write with is no table it writes: the relations
+    /// made and dropped in the record ([`rows_alone`]). No node has a stamp
+    /// for one, so such a record was never superseded, and an old write went
+    /// over newer rows.
     ///
     /// The tie — two nodes committing at the same hybrid timestamp — is broken
     /// by node id, so both ends of a link reach the same verdict rather than
     /// each keeping its own write.
     pub fn is_superseded(&self, record: &TxnRecord) -> bool {
-        if record.tables.is_empty() {
-            return false;
-        }
-        record
-            .tables
-            .iter()
-            .all(|table| match self.table_stamp(table) {
+        let Some(own) = rows_alone(&record.statements) else { return false };
+        self.all_written_later(record, |table| own.contains(&table))
+    }
+
+    /// Whether `record` has a schema change and beside it writes that
+    /// [`Self::is_superseded`] would drop: the change is made, and of its
+    /// statements those that write rows are passed over
+    /// ([`writes_table_rows`]). Run with it, they went over newer rows, which
+    /// the node that made them has.
+    pub fn carries_older_rows(&self, record: &TxnRecord) -> bool {
+        use crate::core::rql::{catalog_views, cte};
+        let of_a_statement = |table: &str| table.starts_with(cte::TEMP_TABLE_PREFIX) || table.starts_with(catalog_views::TEMP_PREFIX);
+        rows_alone(&record.statements).is_none()
+            && self.all_written_later(record, |table| of_the_engine(table) || of_a_statement(table))
+    }
+
+    /// Whether every table of `record` that is not `apart` was written here
+    /// later than it, and there is one.
+    fn all_written_later(&self, record: &TxnRecord, apart: impl Fn(&str) -> bool) -> bool {
+        let mut written = record.tables.iter().filter(|table| !apart(table)).peekable();
+        written.peek().is_some()
+            && written.all(|table| match self.table_stamp(table) {
                 None => false,
                 Some(stamp) => {
                     stamp.hlc > record.commit_hlc
@@ -1079,6 +1195,22 @@ impl Replication {
     /// replication's capture skips it too.
     pub fn is_local_only() -> bool {
         LOCAL_ONLY.try_with(|_| ()).is_ok()
+    }
+
+    /// Runs `work`, the server's own writes before it serves anyone: its role
+    /// catalogue, its first role, and who owns what. No strict replication is
+    /// asked for them and no peer waited for: a fresh node has none yet, whose
+    /// own start may be waiting for this one, and it stopped at its first role
+    /// (25006). They are the same rows on every node, or its own alone
+    /// ([`Self::local_only`]). Never around what a client asks for, which is
+    /// why it is not the same as that one.
+    pub(crate) async fn at_start<F: std::future::Future>(work: F) -> F::Output {
+        AT_START.scope((), work).await
+    }
+
+    /// Whether the current task runs under [`Self::at_start`].
+    pub(crate) fn is_at_start() -> bool {
+        AT_START.try_with(|_| ()).is_ok()
     }
 
     /// A write statement succeeded inside `tx`.
@@ -1210,6 +1342,23 @@ impl Replication {
         }
     }
 
+    /// Forgets what `tx` ran after its record was made, which holds that
+    /// already.
+    pub(crate) fn forget_capture(&self, tx: TxId) {
+        if !self.nothing_captured() {
+            self.capture.remove(&tx);
+        }
+    }
+
+    /// The statements buffered under `tx` itself that are `wanted`.
+    pub(crate) fn captured(&self, tx: TxId, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.nothing_captured() {
+            return Vec::new();
+        }
+        let Some(capture) = self.capture.get(&tx) else { return Vec::new() };
+        capture.statements.iter().map(|(_, sql)| sql).filter(|sql| wanted(sql)).cloned().collect()
+    }
+
     /// Turns `tx`'s buffer into a record and hands it straight to the peers:
     /// [`Replication::prepare_family`] and [`Replication::publish_prepared`]
     /// in one step, for a caller with no commit in between.
@@ -1307,21 +1456,7 @@ impl Replication {
         // row here has nothing on this node a peer could be missing.
         let sync_now = !wrote && !statements.iter().all(|sql| plain_row_write(sql));
 
-        // One transaction is one record, and a record travels whole. Refused
-        // here, before the commit, it is a transaction that does not happen;
-        // let through, it would be one no peer could ever be sent.
-        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
-        if size > super::protocol::MAX_PAYLOAD / 2 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the transaction's statements come to {} bytes, more than the {} a replicated \
-                     transaction may hold; commit it in smaller transactions",
-                    size,
-                    super::protocol::MAX_PAYLOAD / 2
-                ),
-            ));
-        }
+        Self::fits(&statements)?;
 
         let log = self.log.load_full();
         let record = {
@@ -1366,6 +1501,25 @@ impl Replication {
         );
 
         Ok(Some(Prepared { record }))
+    }
+
+    /// One transaction is one record, and a record travels whole. Refused
+    /// before the commit, it is a transaction that does not happen; let
+    /// through, it would be one no peer could ever be sent.
+    pub fn fits(statements: &[String]) -> std::io::Result<()> {
+        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
+        if size <= super::protocol::MAX_PAYLOAD / 2 {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the transaction's statements come to {} bytes, more than the {} a replicated \
+                 transaction may hold; commit it in smaller transactions",
+                size,
+                super::protocol::MAX_PAYLOAD / 2
+            ),
+        ))
     }
 
     /// Notes that a statement ran and could not be recorded.
@@ -1522,7 +1676,20 @@ impl Replication {
         let Some(seq) = self.release(root) else {
             return Ok(());
         };
+        if Self::is_at_start() {
+            return Ok(());
+        }
         self.wait_for_peers(seq).await
+    }
+
+    /// [`Replication::publish_prepared`] for a transaction an earlier call
+    /// committed and handed over: its place in the stream is not known any
+    /// more, so for every one given so far.
+    pub async fn wait_for_earlier(&self) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.wait_for_peers(self.local_seq()).await
     }
 
     /// Under `strict` and a synchronous mode, whether this node may commit a
@@ -1532,7 +1699,7 @@ impl Replication {
     /// driver's failover logic reads as "not a writable node".
     pub fn admit_write(&self) -> Result<(), String> {
         let config = self.config.load();
-        if !config.strict {
+        if !config.strict || Self::is_at_start() {
             return Ok(());
         }
         let peers = self.peers();
@@ -1600,6 +1767,8 @@ impl Replication {
             if tokio::time::timeout_at(deadline, moved).await.is_err() {
                 self.stats.ack_timeouts.fetch_add(1, Ordering::Relaxed);
                 if strict {
+                    // `rdb-shard resolve` and the gateway know it by "committed
+                    // on this node, but only".
                     return Err(format!(
                         "08007: transaction {}:{} committed on this node, but only {} of the {} \
                          peer acknowledgement(s) replication mode {} requires arrived within {:?}; \
@@ -1891,6 +2060,24 @@ mod tests {
         assert_eq!(Replication::new().copy_capture(&members), None);
     }
 
+    /// Breaks when a transaction that wrote before replication was turned on
+    /// passes for one whose statements are all here.
+    #[test]
+    fn a_transaction_older_than_the_gathering_is_not_whole() {
+        let ids = Arc::new(crate::core::mvcc::TransactionManager::in_memory());
+        let replication = Replication::new();
+        let before = ids.begin();
+        replication.start_gathering(&ids);
+        let during = ids.begin();
+        assert!(!replication.gathered_whole(before) && replication.gathered_whole(during));
+        // Told again while it gathers, nothing was missed.
+        replication.start_gathering(&ids);
+        assert!(replication.gathered_whole(during));
+        replication.set_active(false);
+        replication.start_gathering(&ids);
+        assert!(!replication.gathered_whole(during) && replication.gathered_whole(ids.begin()));
+    }
+
     #[test]
     fn a_rolled_back_transaction_ships_nothing() {
         let replication = configured();
@@ -2170,6 +2357,107 @@ mod tests {
         };
 
         assert!(!replication.is_superseded(&record));
+    }
+
+    /// A block's `DROP TABLE` comes with its rows: dropped with them, the peer
+    /// kept the table. What says where a counter stands only looks like one.
+    ///
+    /// Mutation: `is_superseded` without `is_a_counters`.
+    #[test]
+    fn a_record_with_a_schema_change_is_never_superseded() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string()], 5_000, 1);
+        for (last, superseded) in [
+            ("DELETE FROM t", true),
+            ("TRUNCATE t", true),
+            ("DROP TABLE IF EXISTS \"__rdb_counter_100_t_745f69645f736571\"", true),
+            ("DROP TABLE \"u\"", false),
+        ] {
+            let record = TxnRecord {
+                origin: 2,
+                seq: 1,
+                commit_hlc: 4_000,
+                flags: 0,
+                statements: vec!["UPDATE t SET x = 1".to_string(), last.to_string()],
+                tables: vec!["t".to_string()],
+            };
+            assert_eq!(replication.is_superseded(&record), superseded, "{last}");
+        }
+    }
+
+    /// A write fed by a `WITH` comes with the relation that fed it, which is
+    /// no table of this node: an old one went over newer rows. One that does
+    /// not go with its record, or was there before it, is a schema change.
+    ///
+    /// Mutations: `is_superseded` over every table of the record; `rows_alone`
+    /// without `there`.
+    #[test]
+    fn what_fed_a_write_is_no_table_it_writes() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string(), "__cte_w_0_ab".to_string()], 5_000, 1);
+        assert!(replication.table_stamp("__cte_w_0_ab").is_none(), "a stamp nothing will ask for");
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let fed = [
+            "CREATE TABLE __cte_w_0_ab (\"id\" INTEGER) /*rdb:zone=Europe/Sofia*/",
+            "INSERT INTO __cte_w_0_ab (\"id\") VALUES (1)",
+            "INSERT INTO t (id) SELECT id FROM __cte_w_0_ab",
+            "DROP TABLE __cte_w_0_ab /*rdb:zone=Europe/Sofia*/",
+        ];
+        let tables = ["__cte_w_0_ab", "t"];
+        assert!(replication.is_superseded(&of(&fed, &tables, 4_000)));
+        assert!(!replication.is_superseded(&of(&fed, &tables, 6_000)), "the remote write is later");
+        assert!(!replication.is_superseded(&of(&fed, &["__cte_w_0_ab", "t", "u"], 4_000)), "u has no later write");
+        assert!(!replication.is_superseded(&of(&fed[..2], &tables[..1], 4_000)), "it stays behind the record");
+        assert!(!replication.is_superseded(&of(&fed[2..], &tables, 4_000)), "it was there before the record");
+        let with_another = [&fed[..], &["CREATE TABLE u (id INTEGER)"]].concat();
+        assert!(!replication.is_superseded(&of(&with_another, &tables, 4_000)), "a schema change");
+        // A read's alone: no table is written.
+        let read = [fed[0], fed[1], fed[3]];
+        assert!(!replication.is_superseded(&of(&read, &tables[..1], 4_000)));
+    }
+
+    /// A block's old row write does not run for the schema change beside it:
+    /// run, it went over a newer row here, and the node that made it had the
+    /// newer one. The change is made.
+    #[test]
+    fn a_schema_change_does_not_carry_an_old_write_over_a_newer_one() {
+        let replication = configured();
+        for table in ["t", "__rdb_acl"] {
+            replication.stamp_tables(&[table.to_string()], 5_000, 1);
+        }
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let both = ["UPDATE t SET n = 1 WHERE id = 1", "CREATE INDEX i ON t (n)"];
+        assert!(replication.carries_older_rows(&of(&both, &["t"], 4_000)));
+        assert!(replication.carries_older_rows(&of(&both, &["t", "__cte_w_0_ab"], 4_000)));
+        assert!(!replication.is_superseded(&of(&both, &["t"], 4_000)), "the index is made");
+        assert!(!replication.carries_older_rows(&of(&both, &["t"], 6_000)), "the remote write is later");
+        let made = ["CREATE TABLE u (id INT)", "INSERT INTO u (id) VALUES (1)", both[0]];
+        assert!(!replication.carries_older_rows(&of(&made, &["u", "t"], 4_000)), "u has no later write");
+        assert!(!replication.carries_older_rows(&of(&both[1..], &[], 4_000)));
+        assert!(!replication.carries_older_rows(&of(&both[..1], &["t"], 4_000)), "rows alone are dropped whole");
+        let owned = ["CREATE TABLE u (id INT)", "INSERT INTO __rdb_acl (relation) VALUES ('u')"];
+        assert!(!replication.carries_older_rows(&of(&owned, &["__rdb_acl"], 4_000)), "whose u is goes with it");
+
+        for sql in ["INSERT INTO t VALUES (1)", " update \"t\" SET n = 1", "DELETE FROM ONLY t", "TRUNCATE TABLE t"] {
+            assert!(writes_table_rows(sql), "{sql}");
+        }
+        for sql in ["INSERT INTO __rdb_acl (relation) VALUES ('t')", "DELETE FROM \"__rdb_acl\"", both[1], "CREATE TABLE x AS SELECT 1"] {
+            assert!(!writes_table_rows(sql), "{sql}");
+        }
     }
 
     #[test]

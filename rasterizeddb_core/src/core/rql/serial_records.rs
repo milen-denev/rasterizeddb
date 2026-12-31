@@ -385,7 +385,7 @@ fn unrecorded(name: &str) -> String {
 /// where that is, as after a `setval` there, and the next leader goes on with
 /// the next value in place of the end of what was recorded ahead. And of those
 /// that a hash-partitioned table keeps a reservation of here: a member that
-/// has not applied a row of it with 1.2.10 knows none of its deleted ids.
+/// has not applied a row of it with 1.3.0 knows none of its deleted ids.
 ///
 /// Only of a counter this member has raised above the rows, as its first
 /// insert does. Any other may come of one row that arrived, and the members

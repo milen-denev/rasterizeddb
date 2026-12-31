@@ -6,7 +6,7 @@
 //! dialog, and the message panel shows what `READ` (which takes nothing),
 //! `POP` (which takes and acknowledges) and `SHOW PARTITIONS` answered.
 //!
-//! # Transactions and `SELECT` (1.2.10)
+//! # Transactions and `SELECT` (1.3.0)
 //!
 //! Both go through the editor, whose session keeps a block open and whose grid
 //! filters and exports: SELECT puts a `broker_read` of the topic in a tab, and

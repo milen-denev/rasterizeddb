@@ -50,6 +50,9 @@ use crate::pgwire::ConnectionLimits;
 /// number to decide what the server can do.
 pub(crate) const SERVER_VERSION: &str = "8.0.36-rasterizeddb";
 
+/// The same as a versioned comment (`/*!80036 … */`) writes it.
+pub(crate) const SERVER_VERSION_ID: u32 = 80036;
+
 /// How a MySQL client proves who it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MyAuth {
@@ -259,12 +262,12 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         || config.socket.as_ref().and_then(|s| s.auth) == Some(MyAuth::Password)
     {
         for database in catalog.all() {
-            crate::auth::ensure_role_catalogue(
+            crate::replication::Replication::at_start(crate::auth::ensure_role_catalogue(
                 &database,
                 &config.bootstrap_user,
                 config.bootstrap_password.as_deref(),
                 crate::auth::AuthMethod::ScramSha256,
-            )
+            ))
             .await
             .map_err(io::Error::other)?;
         }

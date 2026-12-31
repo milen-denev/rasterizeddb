@@ -21,8 +21,10 @@ use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::row::schema::TableSchema;
 use crate::core::rql::column_default::{IdentityKind, declared_for, value_for_row};
+use crate::core::rql::executor::constraint_columns;
 use crate::core::rql::lexer_ir;
 use crate::core::rql::lexer_s1::InsertRowData;
+use crate::core::rql::unique_key::primary_key_of_named;
 use crate::core::sql_scan::{contains_ignore_ascii_case, dollar_tag_len, is_identifier_byte, put_in, skip_comment, skip_quoted};
 
 /// Whether the statements of `tx` are sent to peers as they ran; not those a
@@ -146,6 +148,45 @@ pub(crate) fn of_insert(database: u64, row_data: &InsertRowData, schema: &TableS
         on_conflict_update: row_data.on_conflict_update.clone(),
         on_conflict_target: row_data.on_conflict_target.clone(),
     }))
+}
+
+/// Whether the `ON CONFLICT` of the one-row `INSERT` `row_data` asks after a
+/// column that takes the next number of a sequence. A row that was inserted
+/// here under such a one is new, and is sent without the clause: a peer that
+/// has the number has it in another row, of its own, for which it took the
+/// same at the same moment. With the clause it updated or kept that one, and
+/// the nodes had two rows under one key with nothing said.
+///
+/// One that names no key asks after all: such a number is to be in each. (A
+/// row that another key holds back on a peer is not for its number.)
+pub(crate) fn conflicts_by_a_number(database: u64, row_data: &InsertRowData, schema: &TableSchema) -> bool {
+    let (columns, constraint) = match &row_data.on_conflict_update {
+        Some(update) => (&update.arbiter, &update.constraint),
+        None if row_data.on_conflict_do_nothing => (&row_data.on_conflict_target.columns, &row_data.on_conflict_target.constraint),
+        None => return false,
+    };
+    let keys: Vec<Vec<String>> = match constraint {
+        _ if !columns.is_empty() => vec![columns.clone()],
+        Some(name) => constraint_columns(schema, &row_data.table_name, name.trim_matches('"')).into_iter().collect(),
+        None => {
+            let whole = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.columns.clone());
+            let inline = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| vec![f.name.clone()]);
+            let primary = primary_key_of_named(schema, &row_data.table_name).map(|k| k.columns);
+            whole.chain(inline).chain(primary).collect()
+        }
+    };
+    let Some(assignments) = lexer_ir::assignments_of_insert(&row_data.query) else { return false };
+    let draws = |text: &str| calls(text).iter().any(|(_, moves)| *moves);
+    let drawn = |column: &String| {
+        let given = assignments
+            .iter()
+            .find(|(name, value)| name.eq_ignore_ascii_case(column) && !value.trim().eq_ignore_ascii_case("DEFAULT"));
+        match given {
+            Some((_, value)) => draws(value),
+            None => declared_for(column, &schema.defaults).is_some_and(|d| d.current(database).is_ok_and(|text| draws(&text))),
+        }
+    };
+    !keys.is_empty() && keys.iter().all(|key| key.iter().any(&drawn))
 }
 
 /// `text`, an `INSERT` of one row that ran here, as the peers may run it: with

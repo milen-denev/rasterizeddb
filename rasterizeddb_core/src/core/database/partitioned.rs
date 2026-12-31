@@ -705,6 +705,25 @@ impl Database {
             .await;
     }
 
+    /// What of [`Database::record_clean_shutdown`] can be done without
+    /// waiting, for a catalogue dropped with no clean stop: the plain tables.
+    /// A partitioned one resumes past its reservation, as after a crash.
+    /// `false` once `until` has passed.
+    pub(super) fn record_at_drop(&self, until: std::time::Instant) -> bool {
+        crate::core::rql::executor::settle_restarts(self);
+        for name in self.relation_names() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            if let Some(super::Relation::Plain(t)) = self.relation(&name)
+                && let Err(e) = t.record_serials_at_drop()
+            {
+                warn!("the exact SERIAL high-water of \"{name}\" was not recorded: {e}");
+            }
+        }
+        true
+    }
+
     /// The scheduler this database's partitions are maintained by (§7.3).
     pub fn partition_maintenance(&self) -> &StdArc<crate::core::partition::maintenance::Scheduler> {
         &self.partition_maintenance
@@ -1620,7 +1639,7 @@ impl Database {
         let key = old.key_columns().map_err(|e| e.to_string())?;
         let partitions = old.declared_for_rewrite().ok_or("the partition count is unknown")?;
         let root = self.partition_root().map_err(|e| e.to_string())?;
-        let _snapshot_gate = self.uid_deletion_permit().await;
+        let snapshot_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();
         let changed = super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1762,6 +1781,8 @@ impl Database {
         info!("Rewrote partitioned table {name}: uid {old_uid:016x} -> {new_uid:016x}");
         // The old uid's files are gone: a block's copies of them can no
         // longer go back (`block_ddl_table_moved`), and its client is told.
+        // (Their deletion takes the gate: not asked for with it held.)
+        drop(snapshot_gate);
         Box::pin(self.block_ddl_table_moved(name)).await;
         Ok(wrote_family)
     }

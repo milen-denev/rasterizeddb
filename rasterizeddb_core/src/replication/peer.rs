@@ -200,7 +200,7 @@ impl PeerHandle {
         let _ = self.knows.compare_exchange(0, there.knows.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    /// Whether it has said that it knows the statements of 1.2.10.
+    /// Whether it has said that it knows the statements of 1.3.0.
     pub fn knows_1_2_10(&self) -> bool {
         self.knows.load(Ordering::Relaxed) & u64::from(super::protocol::KNOWS_1_2_10) != 0
     }

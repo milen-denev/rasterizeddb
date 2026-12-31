@@ -162,6 +162,8 @@ mod column_right_tests;
 mod literal_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
+#[cfg(all(test, feature = "search", not(feature = "enable_long_row")))]
+mod search_held_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -876,7 +878,7 @@ async fn prepare_socket(
     // Peer needs the role catalogue even when the TCP side runs under trust
     // and so never made one.
     for database in catalog.all() {
-        if let Err(e) = seed_roles(&database, &socket_auth).await {
+        if let Err(e) = crate::replication::Replication::at_start(seed_roles(&database, &socket_auth)).await {
             return Err(io::Error::new(io::ErrorKind::Other, e));
         }
     }
@@ -1097,7 +1099,7 @@ pub async fn seed_catalogue_roles(
             let (database, auth) = (databases.get(&name), auth.clone());
             Box::pin(async move {
                 match database {
-                    Some(database) => seed_roles(&database, &auth).await,
+                    Some(database) => crate::replication::Replication::at_start(seed_roles(&database, &auth)).await,
                     // Dropped, or closed by its customer, meanwhile.
                     None => Ok(()),
                 }
@@ -5013,6 +5015,11 @@ struct SessionTransaction {
     /// (`broker_outbox`).
     #[cfg(feature = "broker")]
     outbox: broker_outbox::Outbox,
+    /// The roles this block renamed (to the second name) or dropped, each
+    /// with the transaction or savepoint that did: what they prepared
+    /// follows once the block has committed (`auth::prepared_role_changed`).
+    #[cfg(feature = "sharding_2pc")]
+    role_changes: Vec<(TxId, String, Option<String>)>,
     /// What the statements of an implicit block read of replication slots,
     /// confirmed when it commits (`rql::slot_changes`).
     #[cfg(feature = "logical_replication")]
@@ -6954,8 +6961,47 @@ async fn describe_in_session(
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
     let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
-    let described = Box::pin(describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)));
+    let query = sequences_named.as_deref().unwrap_or(query);
+    let unread = privilege_statements::unread_versions(database, state, query).await;
+    let described = Box::pin(describe_versioned(database, query, &unread, state.transaction.as_ref().map(|t| t.id)));
     crate::core::rql::own_temporaries::of_session(temp_tables::with_routines(database, state), described).await
+}
+
+/// [`describe_for_wire`], once the tables `query` reads `xmin` of have the
+/// column it is read from. `unread` are those the role may not read
+/// (`privilege_statements::unread_versions`): those are left as they are, and
+/// where no table has an `xmin` then nothing is described. `block` is the
+/// block the connection is in, whose locks are its own to pass.
+async fn describe_versioned(
+    database: &Arc<Database>,
+    query: &str,
+    unread: &[String],
+    block: Option<TxId>,
+) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    use crate::core::rql::row_version;
+    // (One that fails is the statement's to report.)
+    let missing = row_version::unversioned(database, query);
+    if missing.iter().any(|table| !unread.contains(table)) {
+        match block {
+            Some(root) => {
+                let ddl = crate::core::rql::executor::BlockDdl::begin(database, root, "ALTER TABLE");
+                let transactions = database.transactions.clone();
+                let kind = crate::core::mvcc::owner::OwnerKind::Block;
+                let added = row_version::ensure(database, query, unread);
+                let _ = Box::pin(crate::core::mvcc::owner::under(&transactions, root, kind, added)).await;
+                if let Some(ddl) = ddl {
+                    ddl.end(database);
+                }
+            }
+            None => {
+                let _ = Box::pin(row_version::ensure(database, query, unread)).await;
+            }
+        }
+    }
+    if !unread.is_empty() && !row_version::readable(database, query) {
+        return Ok(None);
+    }
+    describe_for_wire(database, query).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -7338,8 +7384,10 @@ fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, St
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let parsed = parse_alter_table(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    // (Under the name it is kept by.)
+    let table = database.resolve_key(&parsed.table_name).unwrap_or(parsed.table_name);
     match parsed.action {
-        AlterAction::RenameColumn { from, to } => Some((parsed.table_name, from, to)),
+        AlterAction::RenameColumn { from, to } => Some((table, from, to)),
         _ => None,
     }
 }
@@ -7784,13 +7832,10 @@ async fn describe_for_wire(
     if let Some(joined) = crate::core::rql::subquery::comma_derived_tables(query) {
         return Box::pin(describe_for_wire(database, &joined)).await;
     }
-    // `xmin` (`rql::row_version`), as the statement will run.
-    if crate::core::rql::row_version::mentions_xmin(query) {
-        if crate::core::rql::row_version::ensure(database, query).await.is_ok()
-            && let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query)
-        {
-            return Box::pin(describe_for_wire(database, &read)).await;
-        }
+    // `xmin` (`rql::row_version`), as the statement will run: whoever asks
+    // gave the tables their column (`describe_versioned`).
+    if let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query) {
+        return Box::pin(describe_for_wire(database, &read)).await;
     }
     // `ctid IN (SELECT ctid …)` (`rql::row_address`), as the statement will run.
     if let Some(keyed) = crate::core::rql::row_address::rewrite(database, query) {
@@ -8897,6 +8942,8 @@ async fn describe_query_text(
     let flat = crate::core::rql::item_names::read_as_stored(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    // A label `from`, the same way.
+    let flat = crate::core::rql::lock_set::quoted_from_labels(&flat).unwrap_or(flat);
     let flat = Box::pin(returned_rows(database, &[], &flat, None)).await.unwrap_or(flat);
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
@@ -12500,7 +12547,8 @@ where
                                         if let Some((code, message)) = in_use {
                                             return fail_statement(state, stream, code, &message).await;
                                         }
-                                        if let Err(e) = database.block_drop_defer(root, drops).await {
+                                        let tx = state.current_tx().unwrap_or(root);
+                                        if let Err(e) = defer_drops(database, root, tx, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }
                                         database.release_absent(&held_before);
@@ -13346,6 +13394,16 @@ fn watch_step(
     }
 }
 
+/// `query` as the text path has it when it looks at its names: without its
+/// comments.
+fn without_comments(query: &str) -> std::borrow::Cow<'_, str> {
+    if query.contains("--") || query.contains("/*") {
+        std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query))
+    } else {
+        std::borrow::Cow::Borrowed(query)
+    }
+}
+
 async fn execute_watched<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -13373,17 +13431,23 @@ where
         .as_ref()
         .and_then(|l| l.iter().map(|x| pr::literal_class(x)).collect());
 
+    // What is asked below of the statement's names is asked of the text the
+    // text path reads: its comments out (the names in it are as they are kept
+    // since it arrived, `Database::stored_names_in`).
+    let asked = without_comments(query);
+    let asked = asked.as_ref();
+
     // A temporary table hides the table of its name for this session
     // (`temp_tables`), and only the text path's rewrite knows it: a parse
     // learned before the temporary table was made names the real one. Such a
     // statement runs as text, and nothing is learned or forgotten for it.
-    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, query).is_some();
+    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, asked).is_some();
     // Nor a statement naming a catalogue: the text path guards and masks
     // it, and a learned parse would do neither.
-    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(query);
+    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(asked);
     // Nor one naming a table with an encrypted column: only the text path
     // is guarded against computing on its ciphertext.
-    let names_encrypted = crate::core::column_crypto::touches(database, query);
+    let names_encrypted = crate::core::column_crypto::touches(database, asked);
     let step = match watched_slot(state, database, &key, true) {
         _ if names_a_temporary || names_a_catalogue || names_encrypted => WatchStep::Text,
         None => WatchStep::Text,
@@ -13395,7 +13459,7 @@ where
     // parse learned before it lost the privilege. A refusal runs the text,
     // which answers it.
     let step = match step {
-        WatchStep::Run(_) if privilege_statements::check(database, state, query).await.is_some() => WatchStep::Text,
+        WatchStep::Run(_) if privilege_statements::check(database, state, asked).await.is_some() => WatchStep::Text,
         // Row-level security (R3) puts its predicates in on the text path
         // too: a parse learned without them would read every row.
         WatchStep::Run(_)
@@ -13403,7 +13467,7 @@ where
                 && !matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
@@ -13485,19 +13549,19 @@ where
             && !crate::core::write_floor::is_low()
             && !crate::core::tenant_quota::is_over(database)
             && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
-            && privilege_statements::check(database, state, query).await.is_none()
+            && privilege_statements::check(database, state, asked).await.is_none()
             && (state.principal.may_administer()
                 || matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
                     .await,
                     Ok(None)
                 ))
-            && trigger_exec::triggered_write(database, state, query).await.is_none();
+            && trigger_exec::triggered_write(database, state, asked).await.is_none();
         match write {
             Write::Run(kind, text) if plain => {
                 state.learned_write = Some((query.to_string(), kind, text));
@@ -14739,6 +14803,12 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT 1 AS from, a FROM t`: a `FROM` that is a label in quotes, so
+    // that what looks for the word below finds the clause
+    // (`rql::lock_set::quoted_from_labels`).
+    if let Some(text) = crate::core::rql::lock_set::quoted_from_labels(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `RETURNING WITH (OLD AS o) o.a` as `RETURNING old.a`
     // (`rql::returning_rows`).
     if let Some(text) = crate::core::rql::returning_rows::renamed(&stmt, &|table, column| has_column(database, table, column))? {
@@ -15327,6 +15397,8 @@ where
     let Some(ddl) = crate::core::rql::views::table_ddl(stmt) else {
         return Ok(false);
     };
+    // Its rows in the catalogues below are under the names it is kept by.
+    let ddl = under_kept_names(database, ddl);
     // A table's DDL is its owner's (`rql::privileges`).
     if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
         fail_statement(state, stream, code, &message).await?;
@@ -15430,8 +15502,7 @@ where
             .flat_map(|name| crate::core::rql::sequence_catalog::of_table(database, name))
             .collect();
         for name in names.iter().chain(&sequences) {
-            let filter = format!("relation = {}", crate::auth::quote(name));
-            if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
+            if let Err(e) = crate::core::rql::privileges::forget_relation(database, name, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(true);
             }
@@ -15597,6 +15668,15 @@ fn ships_its_text(database: &Database, stmt: &str) -> bool {
 /// place of a function keeps its own room there for as long as it runs.
 type OnTheHeap<F> = std::pin::Pin<Box<F>>;
 
+/// The future `make` gives, made on the heap ([`OnTheHeap`]) for a caller
+/// that keeps no room for it: `made_apart(|| f(…))` where `Box::pin(f(…))`,
+/// or `f(…).await`, is written in a function that statements inside one
+/// another each run.
+#[inline(never)]
+fn made_apart<F: std::future::Future>(make: impl FnOnce() -> F) -> OnTheHeap<F> {
+    Box::pin(make())
+}
+
 /// A statement's work, an unwind out of it (`stack_limit::said`) as `Err` of
 /// what it says. A real panic goes on.
 struct Unwinding<F>(F);
@@ -15750,6 +15830,8 @@ where
         // A session of the engine's own, before any client's.
         Box::pin(Database::read_kept_names(database)).await;
     }
+    let plain = crate::core::sql_scan::plain_schema_change(stmt);
+    let stmt = plain.as_deref().unwrap_or(stmt);
     let stored = database.stored_names_in(stmt);
     let stmt = stored.as_deref().unwrap_or(stmt);
     let temporary = temp_tables::of_pg_temp(database, state, stmt);
@@ -15800,14 +15882,35 @@ where
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
     // A relation this statement creates is owned by its creator.
-    let creating = if state.view_internal {
+    let mut creating = if state.view_internal {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
     };
+    let mut marked = false;
+    if let Some(name) = &creating {
+        match Box::pin(privilege_statements::before_create(database, state, stmt, name)).await {
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
+            Err(e) => {
+                state.names_resolved = false;
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+        }
+    }
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => Vec::new(),
+    };
+    // The table it changes, by the names it is kept under: read now, as it
+    // may be gone afterwards.
+    let ddl = {
+        let text = temp_named.as_deref().unwrap_or(stmt);
+        crate::core::rql::views::table_ddl(text).map(|ddl| {
+            // (A routine's body comes here as written.)
+            let stored = stored_ddl(text);
+            under_kept_names(database, stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl))
+        })
     };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
@@ -15870,19 +15973,17 @@ where
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
-    if let Some(name) = creating
-        && ran.is_ok()
-        && !state.statement_failed
-    {
-        privilege_statements::record_owner(database, state, &name).await;
+    if let Some(name) = creating {
+        if ran.is_ok() && !state.statement_failed {
+            privilege_statements::record_owner(database, state, &name).await;
+        } else if marked {
+            Box::pin(privilege_statements::not_made(database, state, &name)).await;
+        }
     }
     if ran.is_ok()
         && !state.statement_failed
-        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+        && let Some(ddl) = ddl
     {
-        // (A routine's body comes here as written.)
-        let stored = stored_ddl(temp_named.as_deref().unwrap_or(stmt));
-        let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         // (Before the grants on a renamed column take its new name.)
         if !ungranted.is_empty()
             && let Err(e) = Box::pin(crate::core::rql::privileges::forget_grants(database, &ungranted, state.current_tx())).await
@@ -15950,8 +16051,7 @@ async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: 
     match scope.scope(unasked(), Box::pin(view_statements::run_internal_ddl(database, state, &drop))).await? {
         Ok(_) => {
             if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
-                let filter = format!("relation = {}", crate::auth::quote(name));
-                let forget = Box::pin(crate::core::rql::privileges::delete_where(database, &filter, None));
+                let forget = Box::pin(crate::core::rql::privileges::forget_relation(database, name, None));
                 if let Err(e) = scope.scope(unasked(), forget).await {
                     log::warn!("the owner of \"{name}\", which was not made, stays recorded: {e}");
                 }
@@ -15968,6 +16068,20 @@ async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: 
 fn stored_ddl(stmt: &str) -> Option<String> {
     crate::core::rql::views::table_ddl(stmt)?;
     crate::core::sql_scan::spaced_identifiers(stmt)
+}
+
+/// `ddl` with the names its tables are kept by: one is found in another case
+/// too.
+fn under_kept_names(database: &Database, ddl: crate::core::rql::views::TableDdl) -> crate::core::rql::views::TableDdl {
+    use crate::core::rql::views::TableDdl;
+    let kept = |name: String| database.resolve_key(&name).unwrap_or(name);
+    match ddl {
+        TableDdl::Drop { names, if_exists, cascade } => {
+            TableDdl::Drop { names: names.into_iter().map(kept).collect(), if_exists, cascade }
+        }
+        TableDdl::Alter { name, rename_to } => TableDdl::Alter { name: kept(name), rename_to },
+        made => made,
+    }
 }
 
 /// A statement's work, in the session as it is.
@@ -16103,7 +16217,7 @@ where
     if pg_dump::is_dump_session(state)
         && let Some(kind) = pg_dump::recognize(stmt)
     {
-        return pg_dump::answer(database, state, stream, stmt, kind, omit_description).await;
+        return made_apart(|| pg_dump::answer(database, state, stream, stmt, kind, omit_description)).await;
     }
     // Its lock of the list of imported files, which is no table.
     #[cfg(feature = "columnar")]
@@ -16139,7 +16253,7 @@ where
     let stmt: &str = &made;
     #[cfg(feature = "columnar")]
     let listed_files = match pg_dump::is_dump_session(state) {
-        true => match Box::pin(pg_dump::select_imported_files(database, state, stmt)).await {
+        true => match made_apart(|| pg_dump::select_imported_files(database, state, stmt)).await {
             Ok(text) => text,
             Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         },
@@ -16173,7 +16287,7 @@ where
     // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
     // the query is run as a statement of its own.
     if let Some(parsed) = cursors::parse(stmt) {
-        return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
+        return made_apart(|| cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
     }
     // An index built or dropped `CONCURRENTLY`, in a client's block or after
     // another statement of its implicit one. A body's is refused before
@@ -16216,7 +16330,7 @@ where
             Ok(parts) => parts,
             Err(message) => return fail_statement(state, stream, "42601", &message).await,
         };
-        let (from, to, temporary) = match Box::pin(index_statements::renamed(database, state, from, to)).await {
+        let (from, to, temporary) = match made_apart(|| index_statements::renamed(database, state, from, to)).await {
             Ok(names) => names,
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         };
@@ -16311,7 +16425,7 @@ where
     }
     let stmt = configured.as_deref().unwrap_or(stmt);
     // `pg_cancel_backend` and `pg_terminate_backend` (`signal`).
-    match Box::pin(signal::run(database, state, stmt)).await? {
+    match made_apart(|| signal::run(database, state, stmt)).await? {
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
@@ -16410,7 +16524,7 @@ where
             let (columns, nulls) = match found {
                 Some((_, true, _)) => return fail_statement(state, stream, "42809", &format!("\"{shown}\" is a partial index {unfit}")).await,
                 Some((columns, false, nulls)) => (columns, if nulls && *kind == "UNIQUE" { " NULLS NOT DISTINCT" } else { "" }),
-                None if index_statements::is_there(database, state, index).await => {
+                None if made_apart(|| index_statements::is_there(database, state, index)).await => {
                     return fail_statement(state, stream, "42809", &format!("\"{shown}\" is not a unique index {unfit}")).await;
                 }
                 None => return fail_statement(state, stream, "42704", &format!("index \"{shown}\" does not exist")).await,
@@ -16488,16 +16602,17 @@ where
     // Row-level security (R3): a condition that closes a parenthesis it did
     // not open ends the one the passes below put it in, and what follows it
     // is held to nothing. Refused before the first of them, as PostgreSQL
-    // refuses it; the text of a role exempt from policies is not read.
+    // refuses it; the text of a role exempt from policies is not read. Of a
+    // statement with a space that is not ASCII, whatever it begins with: such
+    // a space is part of a word to some of its readers.
     if !state.principal.may_administer()
-        && database.has_table(crate::core::rql::privileges::ACL_TABLE)
-        && {
+        && (!stmt.is_ascii() || database.has_table(crate::core::rql::privileges::ACL_TABLE) && {
             let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
             head.starts_with('(')
                 || ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "COPY", "EXPLAIN", "CREATE", "VALUES", "TABLE"]
                     .iter()
                     .any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
-        }
+        })
         && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
     {
         return fail_statement(state, stream, "42601", &problem).await;
@@ -16513,13 +16628,16 @@ where
     let stmt = keyed.as_deref().unwrap_or(stmt);
     // `xmin` (`rql::row_version`): the tables read get their hidden version
     // column, `xmin` reads it, and each UPDATE of such a table moves it.
-    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {
+    // Only tables this role may read: a statement that is refused leaves them
+    // as they are.
+    let unread = Box::pin(privilege_statements::unread_versions(database, state, stmt)).await;
+    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt, &unread).await {
         return fail_statement(state, stream, "XX000", &e).await;
     }
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
-    let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     if let Some((code, message)) = view_locks::named(database, stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
@@ -16884,10 +17002,10 @@ where
         match words.as_slice() {
             ["discard", "all"] if state.transaction.is_none() => {
                 state.advisory.unlock_all();
-                temp_tables::drop_all(database, state).await;
+                made_apart(|| temp_tables::drop_all(database, state)).await;
                 *state.sequence_values.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             }
-            ["discard", "temp" | "temporary"] => temp_tables::drop_all(database, state).await,
+            ["discard", "temp" | "temporary"] => made_apart(|| temp_tables::drop_all(database, state)).await,
             ["discard", "sequences"] => {
                 *state.sequence_values.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             }
@@ -16970,11 +17088,11 @@ where
     // A function's or a trigger's rename and owner, `REINDEX`
     // (`alter_objects`): before the `OWNER TO` of a relation is read.
     if let Some(parsed) = alter_objects::parse(stmt) {
-        return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
+        return made_apart(|| alter_objects::run(database, state, stream, parsed)).await;
     }
     // What was taken with no look at it, or is run as other statements.
-    if let Some(meant) = Box::pin(alter_forms::read(database, state, stmt)).await {
-        return Box::pin(alter_forms::run(database, state, stream, meant)).await;
+    if let Some(meant) = made_apart(|| alter_forms::read(database, state, stmt)).await {
+        return made_apart(|| alter_forms::run(database, state, stream, meant)).await;
     }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
@@ -16993,6 +17111,16 @@ where
         && let Some(done) = Box::pin(declared_partition_statements::crdb::statement(database, state, stream, stmt)).await?
     {
         return Ok(done);
+    }
+    // The queries it holds, with the role's rights: a settling table's and a
+    // partitioned one's statement is run below as statements of the engine's,
+    // which are asked for nothing.
+    if !state.partition_internal
+        && state.role_rights()
+        && crate::core::rql::lock_set::is_table_ddl(stmt)
+        && let Some((code, message)) = Box::pin(privilege_statements::ddl_reads_refusal(database, state, resolved, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     // A settling table made, changed, settled now or dropped.
     #[cfg(feature = "columnar")]
@@ -17017,7 +17145,7 @@ where
             other => other,
         };
         return match parsed {
-            Ok(statement) => Box::pin(declared_partition_statements::handle_statement(database, state, stream, statement)).await,
+            Ok(statement) => made_apart(|| declared_partition_statements::handle_statement(database, state, stream, statement)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -17027,7 +17155,7 @@ where
         || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
         && let Some(parsed) = crate::core::rql::policies::parse_policy_statement(stmt)
     {
-        return privilege_statements::handle_policy_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_policy_statement(database, state, stream, parsed)).await;
     }
     // A column a policy names in a way its text does not tell apart cannot be
     // renamed under it: refused before any part of the table is changed.
@@ -17035,7 +17163,7 @@ where
         && let Some((table, from, to)) = renamed_column(database, stmt)
         && privilege_statements::check(database, state, stmt).await.is_none()
         && let Err((code, message)) =
-            crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
+            made_apart(|| crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false)).await
     {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -17065,7 +17193,7 @@ where
         } else {
             stmt
         };
-        if let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await {
+        if let Some((code, message)) = made_apart(|| policy_paths::kept_values_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
         }
         // An `ALTER … USING` that calls a function reading a table over a
@@ -17093,7 +17221,7 @@ where
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && alters_only_one_table(stmt)
-        && Box::pin(declared_partition_statements::restored_partition_key(database, state, stream, stmt)).await?
+        && made_apart(|| declared_partition_statements::restored_partition_key(database, state, stream, stmt)).await?
     {
         return Ok(());
     }
@@ -17101,7 +17229,7 @@ where
     // before a parent's is carried to its partitions.
     let index_named;
     let stmt = if index_statements::is_create(stmt) {
-        match Box::pin(index_statements::as_meant(database, state, stmt)).await {
+        match made_apart(|| index_statements::as_meant(database, state, stmt)).await {
             Ok(Some(text)) => {
                 index_named = text;
                 index_named.as_str()
@@ -17119,7 +17247,7 @@ where
     {
         return Ok(());
     }
-    if Box::pin(alter_objects::drop_indexes(database, state, stream, stmt)).await? {
+    if made_apart(|| alter_objects::drop_indexes(database, state, stream, stmt)).await? {
         return Ok(());
     }
     // `DROP INDEX` names an index, not its table: one a parent made is
@@ -17127,7 +17255,7 @@ where
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::dropped_indexes(stmt).is_some()
-        && Box::pin(declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
+        && made_apart(|| declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
     {
         return Ok(());
     }
@@ -17139,7 +17267,7 @@ where
         }
         && let Some(parsed) = crate::core::rql::privileges::parse_privilege_statement(stmt)
     {
-        return privilege_statements::handle_privilege_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_privilege_statement(database, state, stream, parsed)).await;
     }
     // Views (`core::rql::views`): their own statements are answered here,
     // table DDL is checked against them, and a statement reading one is
@@ -17184,30 +17312,30 @@ where
         return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::collations::parse(stmt) {
-        return Box::pin(type_statements::handle_collation_statement(database, state, stream, parsed)).await;
+        return made_apart(|| type_statements::handle_collation_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        return routine_statements::handle_routine_statement(database, state, stream, parsed, result_formats, omit_description).await;
+        return made_apart(|| routine_statements::handle_routine_statement(database, state, stream, parsed, result_formats, omit_description)).await;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
-        return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;
+        return made_apart(|| trigger_exec::handle_trigger_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::privileges::parse_privilege_statement(stmt) {
-        return privilege_statements::handle_privilege_statement(database, state, stream, parsed).await;
+        return made_apart(|| privilege_statements::handle_privilege_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::merge::parse_merge(stmt) {
         return match parsed {
-            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description).await,
+            Ok(merge) => made_apart(|| merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
     if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
-        return Box::pin(merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
+        return made_apart(|| merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
     }
     // `EXPLAIN [ANALYZE] …` (`explain`).
     if let Some(parsed) = explain::parse_explain(stmt) {
         return match parsed {
-            Ok(statement) => explain::run_explain(database, state, stream, statement, omit_description).await,
+            Ok(statement) => made_apart(|| explain::run_explain(database, state, stream, statement, omit_description)).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
@@ -17256,7 +17384,7 @@ where
                 }
                 if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
                     && let Err((code, message)) =
-                        declared_partition_statements::copy_of_parent(database, state, &mut statement).await
+                        made_apart(|| declared_partition_statements::copy_of_parent(database, state, &mut statement)).await
                 {
                     return fail_statement(state, stream, &code, &message).await;
                 }
@@ -17373,7 +17501,7 @@ where
     let run_by_item;
     let _kept_items;
     let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
-        match Box::pin(trigger_exec::run_by_item(database, state, stmt)).await? {
+        match made_apart(|| trigger_exec::run_by_item(database, state, stmt)).await? {
             Ok(None) => stmt,
             Ok(Some((text, values, own_block))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17418,7 +17546,7 @@ where
     let run_by_row;
     let _kept_rows;
     let stmt = if !declares && crate::core::rql::functions::may_call_for_rows(database, stmt) {
-        match Box::pin(trigger_exec::run_by_row(database, state, stmt, None)).await? {
+        match made_apart(|| trigger_exec::run_by_row(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, rows))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17436,7 +17564,7 @@ where
     let run_by_value;
     let _kept_values;
     let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
-        match Box::pin(trigger_exec::run_by_value(database, state, stmt, None)).await? {
+        match made_apart(|| trigger_exec::run_by_value(database, state, stmt, None)).await? {
             Ok(None) => stmt,
             Ok(Some((text, values))) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -17510,7 +17638,7 @@ where
     };
     let stmt = over_temporaries.as_deref().unwrap_or(stmt);
     let put_in = match sequence_role {
-        Some(role) if makes_table => put_in_view_calls(database, state, stmt, Some(role), &view_marks).await,
+        Some(role) if makes_table => made_apart(|| put_in_view_calls(database, state, stmt, Some(role), &view_marks)).await,
         Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,
         None => inline_as_owners(database, state, stmt, &view_marks).await,
     };
@@ -17563,15 +17691,39 @@ where
             return Ok(());
         }
     };
+    // The queries a schema change holds, which the check below reads none of
+    // (a table's were asked above as it was written).
+    if sequence_role.is_some()
+        && let Some((code, message)) = Box::pin(privilege_statements::ddl_reads_refusal(database, state, resolved, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    if sequence_role.is_some()
+        && let Some(share) = Box::pin(privilege_statements::vacuum_share(database, state, stmt)).await
+    {
+        for sql in &share.run {
+            if let Err(message) = Box::pin(view_statements::run_internal(database, state, sql)).await? {
+                return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+            }
+        }
+        // (After those, each of which sends off the notices before it.)
+        for table in &share.skipped {
+            crate::core::notice::push("WARNING", "01000", format!("permission denied to vacuum \"{table}\", skipping it"));
+        }
+        return send_command_complete(stream, "VACUUM").await;
+    }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     let asks_rights = crate::core::rql::views::table_ddl(stmt).is_none() && !state.partition_internal;
     // What was asked, and as of when: asked again below if the locks taken
     // since were waited for and a grant went meanwhile.
-    let asked = (asks_rights && sequence_role.is_some()).then_some(stmt);
+    // (Not for the versions its writes set: the engine's, `rql::row_version`.)
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
+    let plain_text = crate::core::rql::row_version::without_added(stmt, versions_set);
+    let asked = (asks_rights && sequence_role.is_some()).then_some(plain_text.as_ref());
     let mut rights_at = asked.map_or(0, |_| crate::core::rql::privileges::settled_generation(database));
     if asks_rights
-        && let Some((code, message)) = match privilege_statements::check(database, state, stmt).await {
+        && let Some((code, message)) = match privilege_statements::check(database, state, &plain_text).await {
             None => privilege_statements::view_owners_refusal(database, state, stmt).await,
             refusal => refusal,
         }
@@ -17601,11 +17753,11 @@ where
     let inlined_definers;
     let mut views_checked = false;
     let stmt = if sequence_role.is_some() {
-        if let Some((code, message)) = privilege_statements::definer_refusal(database, state, stmt).await {
+        if let Some((code, message)) = made_apart(|| privilege_statements::definer_refusal(database, state, stmt)).await {
             fail_statement(state, stream, code, &message).await?;
             return Ok(());
         }
-        match inline_as_owners(database, state, stmt, &view_marks).await {
+        match made_apart(|| inline_as_owners(database, state, stmt, &view_marks)).await {
             Ok(None) => stmt,
             Ok(Some(_)) if declares => stmt,
             Ok(Some(text)) => match with_values_of_bodies(database, state, text)
@@ -17617,7 +17769,7 @@ where
                     // The views the statement itself reads are asked for
                     // their functions here: those a SECURITY DEFINER body
                     // reads are read as its owner.
-                    if let Some((code, message)) = view_calls_refusal(database, state, stmt, reader.as_deref()).await {
+                    if let Some((code, message)) = made_apart(|| view_calls_refusal(database, state, stmt, reader.as_deref())).await {
                         fail_statement(state, stream, code, &message).await?;
                         return Ok(());
                     }
@@ -17798,7 +17950,7 @@ where
                         Ok(moved) => moved.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
+                    match made_apart(|| trigger_exec::run_by_row(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_rows, rows))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
@@ -17816,7 +17968,7 @@ where
                         Ok(full) => full.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
-                    match Box::pin(trigger_exec::run_by_value(database, state, &text, of_views.as_ref())).await? {
+                    match made_apart(|| trigger_exec::run_by_value(database, state, &text, of_views.as_ref())).await? {
                         Ok(None) => text,
                         Ok(Some((with_values, values))) => {
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
@@ -17833,7 +17985,7 @@ where
                 // when the statement's own were put in. EXECUTE is asked of
                 // the role that reads the view, as in PostgreSQL, which asks
                 // the view's owner for the tables only.
-                let text = match put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked), &view_marks).await {
+                let text = match made_apart(|| put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked), &view_marks)).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -17990,7 +18142,7 @@ where
         if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "INSERT") {
             state.later_calls = later_calls.take();
         }
-        let made = Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await;
+        let made = made_apart(|| declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await;
         state.as_it_goes = Default::default();
         later_calls = state.later_calls.take().or(later_calls);
         match made? {
@@ -18203,7 +18355,7 @@ where
         state.later_calls = later_calls;
         state.parts_later = parts_later;
         let ran =
-            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
+            made_apart(|| trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source)).await;
         state.later_calls = None;
         state.parts_later.clear();
         state.partition_internal = was_partition;
@@ -18218,7 +18370,7 @@ where
     let read_text;
     let stmt = if reads_later {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
+        match made_apart(|| declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 if let Some(capture) = state.write_capture.as_mut() {
@@ -18481,13 +18633,7 @@ where
     // a derived table (Npgsql's, as it connects), which ran before the
     // relation existed ("Table not found"). Nothing is built for a statement
     // that names none, which is every ordinary one.
-    let catalog = match crate::core::rql::catalog_views::materialize(
-        stmt,
-        database,
-        effective_tx,
-        Some(&state.catalog),
-    )
-    .await
+    let catalog = match made_apart(|| crate::core::rql::catalog_views::materialize(stmt, database, effective_tx, Some(&state.catalog))).await
     {
         Ok(c) => c,
         Err(e) => {
@@ -18550,7 +18696,7 @@ where
     let stmt = match refused {
         Some(e) => {
             let why = e.rsplit_once("does not run it (").map_or("it does not parse it", |(_, w)| w.trim_end_matches(')'));
-            match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
+            match made_apart(|| crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
                 Some(Ok(text)) => {
                     answer = None;
                     log::debug!("column-only copy for the row executor ({why}): {text}");
@@ -18709,7 +18855,7 @@ where
     }
 
     crate::core::row::late_error::own(stmt);
-    let source_read = Box::pin(crate::core::rql::cte::materialize(stmt, database, effective_tx));
+    let source_read = made_apart(|| crate::core::rql::cte::materialize(stmt, database, effective_tx));
     let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
         Err(e) => {
@@ -18732,7 +18878,7 @@ where
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
     crate::core::row::late_error::own(after_cte);
-    let source_read = Box::pin(crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
+    let source_read = made_apart(|| crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx));
     let derived =
         match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
             Ok(d) => d,
@@ -18776,15 +18922,17 @@ where
     }
     // One parse memo per statement: its describe, its scales and its run
     // read the same SELECT (`lexer_query::parse_memo_scope`).
-    let ran = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
-        database,
-        state,
-        stream,
-        effective,
-        result_formats,
-        omit_description,
-        unique_index,
-    )));
+    let ran = made_apart(|| {
+        crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
+            database,
+            state,
+            stream,
+            effective,
+            result_formats,
+            omit_description,
+            unique_index,
+        ))
+    });
     let ran = crate::core::rql::ctas::TOLD.scope(told, ran);
     let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
@@ -19208,12 +19356,24 @@ where
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
                 let tx = state.current_tx();
+                #[cfg(feature = "sharding_2pc")]
+                let changed: Vec<(String, Option<String>)> = match &statement {
+                    crate::auth::RoleStatement::Rename { name, to } => vec![(name.clone(), Some(to.clone()))],
+                    crate::auth::RoleStatement::Drop { names, .. } => names.iter().map(|name| (name.clone(), None)).collect(),
+                    _ => Vec::new(),
+                };
                 let session_user = state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone();
                 let kept = crate::auth::keep_session_user_on_first_role(database, &statement, &session_user, state.auth.method, tx).await;
                 let done = match kept {
                     Ok(()) => crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx).await,
                     Err(e) => Err(e),
                 };
+                #[cfg(feature = "sharding_2pc")]
+                if done.is_ok()
+                    && let (Some(id), Some(t)) = (tx, state.transaction.as_mut())
+                {
+                    t.role_changes.extend(changed.into_iter().map(|(from, to)| (id, from, to)));
+                }
                 match done
                 {
                     Ok(()) => send_command_complete(stream, tag).await?,
@@ -21288,7 +21448,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // `reserved_name`: a table created under, or renamed to, the statement
     // temporaries' prefix (`cte::reserved_name_refusal`). Early: the message
     // quotes the name, and the name is the client's.
-    if has("is reserved for the temporary tables a statement materialises") {
+    if has("is reserved for the temporary tables a statement materialises")
+        // (`privilege_statements::key_name_refusal`.)
+        || has("is reserved for the privilege catalogue")
+    {
         return "42939";
     }
     // Collations (`core::rql::collation`), in PostgreSQL's words and codes.
@@ -22057,9 +22220,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i = crate::core::sql_scan::line_comment_end(bytes, i);
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = crate::core::sql_scan::block_comment_end(bytes, i);
-            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = crate::core::sql_scan::block_comment_end(bytes, i),
             b';' if open == 0 => {
                 out.push(query[start..i].to_string());
                 i += 1;
@@ -22182,6 +22343,8 @@ fn open_block(
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
         outbox: broker_outbox::Outbox::default(),
+        #[cfg(feature = "sharding_2pc")]
+        role_changes: Vec::new(),
         #[cfg(feature = "logical_replication")]
         slot_reads: None,
         #[cfg(feature = "columnar")]
@@ -22345,6 +22508,11 @@ async fn commit_block(
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
     let outbox = std::mem::take(&mut t.outbox);
+    // (Without those a savepoint took back, which only now can be told.)
+    #[cfg(feature = "sharding_2pc")]
+    let mut role_changes = std::mem::take(&mut t.role_changes);
+    #[cfg(feature = "sharding_2pc")]
+    role_changes.retain(|(id, ..)| database.transactions.outcome(*id) != crate::core::mvcc::TxOutcome::Aborted);
     #[cfg(feature = "logical_replication")]
     let slot_reads = t.slot_reads.take();
     #[cfg(feature = "columnar")]
@@ -22380,6 +22548,10 @@ async fn commit_block(
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
         state.cursors.committed(block);
+        #[cfg(feature = "sharding_2pc")]
+        for (_, from, to) in &role_changes {
+            crate::auth::prepared_role_changed(database, from, to.as_deref());
+        }
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
@@ -22685,28 +22857,57 @@ where
     }
 }
 
-/// A committed block's writes go to the other instances, and after them
-/// the drops that ran at its commit. Those run once the block's record is
-/// made, so they travel as a record of their own: left in the block's
-/// buffer, no peer ever dropped a table a block had dropped.
+/// A committed block's writes go to the other instances. `dropped`: its drops
+/// ran after its record was made, which has them ([`defer_drops`]).
 async fn publish_block(
     database: &Arc<Database>,
     family: crate::core::database::TransactionFamily,
     root: crate::core::mvcc::TxId,
     dropped: bool,
 ) -> Result<(), String> {
-    let sent = database.publish_transaction(family).await;
     if dropped {
-        let _ = database.replication.commit_record(root);
+        database.replication.forget_capture(root);
     }
-    sent
+    database.publish_transaction(family).await
+}
+
+/// Puts off the drops of a block's `DROP TABLE` to its commit
+/// (`Database::block_drop_defer`), and notes them for the peers where the
+/// statement stands. Told of after the commit, a peer still had the table when
+/// a `CREATE TABLE` of its name came, and stopped there; and a crash between
+/// the two left it with a table that this node drops at its next start. `tx`:
+/// the savepoint it runs in, whose rollback takes the note back too.
+async fn defer_drops(
+    database: &Arc<Database>,
+    root: crate::core::mvcc::TxId,
+    tx: crate::core::mvcc::TxId,
+    drops: Vec<(String, String)>,
+) -> Result<(), String> {
+    let told: Vec<String> = match database.replication.is_active() {
+        false => Vec::new(),
+        true => drops
+            .iter()
+            .map(|(table, sql)| {
+                let name = crate::core::rql::views::quote_ident(table);
+                // (A peer that was started again has a session's no more.)
+                match table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+                    true => format!("DROP TABLE IF EXISTS {name} CASCADE"),
+                    false if sql.ends_with(" CASCADE") => format!("DROP TABLE {name} CASCADE"),
+                    false => format!("DROP TABLE {name}"),
+                }
+            })
+            .collect(),
+    };
+    database.block_drop_defer(root, drops).await?;
+    told.iter().for_each(|sql| database.replication.note_statement(tx, sql, None));
+    Ok(())
 }
 
 /// A committed block's deferred drops, each run under its locks. The
 /// commit is durable already, so one that fails cannot fail it: it is
 /// logged, and its intent stays for the next open to finish
 /// (`block_ddl::Recovered::DropCommitted`), as one a crash cut short is.
-async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
+pub(crate) async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
     let mut any = false;
     for drop in database.block_drops_take(root, None) {
         any = true;
@@ -22743,7 +22944,7 @@ async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::T
 ///
 /// Dropped at once, a rolled-back `DROP TABLE` destroyed the table and its
 /// rows; the only warning went to the server log.
-fn deferred_drops(
+pub(crate) fn deferred_drops(
     database: &Database,
     root: crate::core::mvcc::TxId,
     stmt: &str,
@@ -22814,7 +23015,7 @@ fn deferred_drops(
 
 /// The table a block's `CREATE TABLE` creates, when the block has a drop of
 /// that name pending.
-fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
+pub(crate) fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
     let words: Vec<&str> = stmt.split_whitespace().take(7).collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     // `CREATE TABLE`, `CREATE LEDGER TABLE`, `CREATE VAULT`: each makes a
@@ -23268,7 +23469,8 @@ where
                 .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
         };
         t.owner.settle();
-        let clock = match database.prepare_transaction(t.id, &gid, keep) {
+        database.note_temporaries(t.id, &temp_tables::emptied_at_the_end(state));
+        let clock = match database.prepare_transaction_as(t.id, &gid, Some(&state.principal.name), keep) {
             Ok(clock) => clock,
             Err(e) => {
                 let (code, msg) = fail(e);
@@ -23277,8 +23479,13 @@ where
             }
         };
         // Only temporary tables' steps are left (`block_ddl_unprepared`),
-        // which no outcome changes: they end here, their drops included.
-        Box::pin(run_deferred_drops(database, t.id)).await;
+        // which no outcome changes: they end here, their drops included. (The
+        // peers have been told of those, `note_temporaries`.)
+        let drops = Box::pin(run_deferred_drops(database, t.id));
+        match database.replication.is_active() {
+            true => crate::replication::Replication::local_only(drops).await,
+            false => drops.await,
+        };
         database.block_ddl_commit(t.id).await;
         // Its locks stay to the outcome (`Database::finish_prepared`): with
         // them gone, a parent could be deleted under a prepared child, a row
@@ -23304,10 +23511,12 @@ where
         return Ok(Some(true));
     }
     let mut held = None;
-    let finished = database.finish_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
+    // Its own role's to end, or a superuser's (`rdb-shard resolve`).
+    let by = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
+    let finished = database.end_prepared_as(&gid, by, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
-        Ok(tx) => {
-            advisory::prepared::release(database, tx);
+        Ok(ended) => {
+            advisory::prepared::release(database, ended.tx);
             if kind == 1
                 && let Some((pid, notes)) = held
             {
@@ -23315,10 +23524,21 @@ where
                     notify::publish(database.id, pid, channel, payload);
                 }
             }
+            // Its locks let go: the peers may take their time. One they
+            // missed (08007) is committed here, and its identifier is gone,
+            // as after a COMMIT.
+            let told = Box::pin(database.publish_ended(ended)).await;
             // Its messages: no session holds their rows (`broker_outbox`).
+            // Not before: the statement that deletes those waits for the
+            // peers, which get nothing past a record that is not let go.
             #[cfg(feature = "broker")]
             if kind == 1 {
                 broker_outbox::drain(database).await;
+            }
+            if let Err(e) = told {
+                let (code, msg) = fail(e);
+                fail_statement(state, stream, &code, &msg).await?;
+                return Ok(Some(true));
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }

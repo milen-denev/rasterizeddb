@@ -470,15 +470,9 @@ pub async fn may_commit_prepared() -> Result<(), String> {
     if super::certified::enabled() {
         return Ok(());
     }
-    let deadline = tokio::time::Instant::now() + READ_BARRIER;
-    while group.reads().serves() {
-        if group.reads().caught_up() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    just_elected(group).await?;
+    if group.reads().caught_up() {
+        return Ok(());
     }
     Err(format!(
         "25006: cannot run COMMIT PREPARED on a follower of this shard's Raft group (leader: {}); it stays prepared here",
@@ -529,17 +523,65 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     confirm_read(group).await
 }
 
+/// How long [`just_elected`] waits for an apply that does not move. What it
+/// is at may wait for a lock of the very transaction that waits here.
+#[cfg(not(test))]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Waits while this node leads and still applies what earlier leaders
-/// committed.
+/// committed, for as long as that takes. A member that restarts with a long
+/// log leads, and takes sessions, well before it is through.
 async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + READ_BARRIER;
-    while group.reads().serves() && !group.reads().caught_up() {
-        if tokio::time::Instant::now() >= deadline {
-            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+    let view = group.reads();
+    while_applying(|| group.status().applied, || !view.serves() || view.caught_up()).await
+}
+
+/// Waits until `through` says so, for as long as `applied` moves.
+async fn while_applying(applied: impl Fn() -> Index, through: impl Fn() -> bool) -> Result<(), String> {
+    if through() {
+        return Ok(());
+    }
+    let mut at = applied();
+    let mut moved = tokio::time::Instant::now();
+    while !through() {
+        let now = applied();
+        if now != at {
+            at = now;
+            moved = tokio::time::Instant::now();
+        } else if moved.elapsed() >= APPLY_STALL {
+            return Err(format!(
+                "57P03: this shard replica was just elected and still applies its log, which has stood at entry {at} for {} s; \
+                 nothing was committed; retry",
+                APPLY_STALL.as_secs()
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     Ok(())
+}
+
+/// Before anything of the commit of `tx`: the wait of [`propose_commit`],
+/// which may be long, while the commit holds nothing yet.
+pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    if super::certified::enabled() || group.reads().caught_up() {
+        return Ok(());
+    }
+    let members: Vec<(TxId, bool)> = database.transactions.family_of(tx).into_iter().map(|id| (id, true)).collect();
+    // (An apply's transaction has nothing captured, and must not wait.)
+    if !capture::holds_any(database.id, &members) {
+        return Ok(());
+    }
+    run_block(just_elected(group)).map_err(std::io::Error::other)
+}
+
+/// Whether another member of this replica's group keeps the data: a witness
+/// keeps the log alone.
+#[cfg(feature = "sharding_2pc")]
+pub fn others_hold_data() -> bool {
+    RAFT.get().is_some_and(|(group, _, _)| group.status().others_hold_data)
 }
 
 /// Why a statement of block `tx` does not run, if an entry of another
@@ -1129,7 +1171,11 @@ async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, alone: bool, a
         };
         let kept = owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
         match exec(db, sql, Some(tx)).await {
-            Err(e) if again && (ours || !kept) && was_made(sql, &e) => {
+            Err(e)
+                if again
+                    && (ours || !kept)
+                    && (was_made(sql, &e) || crate::core::database::block_ddl::stands_converted(db, sql).is_some()) =>
+            {
                 log::info!("raft apply: made before the server stopped: {sql} ({e})");
                 Ok(vec![0])
             }
@@ -1293,7 +1339,43 @@ fn key_predicate(
     key.predicate(&refs)
 }
 
+/// The privilege `img`, a row of `privileges::ACL_TABLE`, is.
+pub(super) fn acl_row(db: &Database, img: &Image) -> Option<crate::core::rql::privileges::AclRow> {
+    let relation = db.relation(crate::core::rql::privileges::ACL_TABLE)?;
+    let fields = &relation.schema().fields;
+    let text = |name: &str| {
+        let order = fields.iter().find(|f| !f.is_deleted && f.name == name)?.write_order;
+        let (_, _, bytes) = img.iter().find(|(wo, _, _)| *wo as u64 == order)?;
+        String::from_utf8(bytes.clone()).ok()
+    };
+    Some(crate::core::rql::privileges::AclRow {
+        relation: text("relation")?,
+        grantee: text("grantee")?,
+        privilege: text("privilege")?,
+        grantor: text("grantor")?,
+        grantable: false,
+    })
+}
+
+/// Before the privilege `img` is written: this member may hold it already,
+/// derived when it started, or another owner of the same relation.
+async fn make_way(db: &Arc<Database>, img: &Image, tx: TxId) -> Result<(), String> {
+    use crate::core::rql::privileges::ACL_TABLE;
+    let owned = acl_row(db, img).filter(|row| row.privilege == "OWNER").map(|row| row.relation);
+    match owned {
+        Some(relation) => {
+            let quoted = crate::auth::quote(&relation);
+            exec(db, &format!("DELETE FROM {ACL_TABLE} WHERE relation = {quoted} AND privilege = 'OWNER'"), Some(tx)).await?;
+            Ok(())
+        }
+        None => delete(db, ACL_TABLE, img, tx).await,
+    }
+}
+
 pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
+    if table == crate::core::rql::privileges::ACL_TABLE {
+        make_way(db, img, tx).await?;
+    }
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
@@ -1338,7 +1420,9 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
         .await
         .map_err(|e| format!("{table}: {e}"))?,
     };
-    if n != 1 {
+    // (A privilege may be one the leader derived for itself: gone is what is
+    // wanted.)
+    if n != 1 && !(n == 0 && table == crate::core::rql::privileges::ACL_TABLE) {
         return Err(format!("{table}: the row {filter} the leader changed is not here ({n} found): the replica diverged"));
     }
     Ok(())

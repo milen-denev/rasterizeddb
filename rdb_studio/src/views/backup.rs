@@ -26,7 +26,7 @@
 //! from the destination and the recovery target already chosen — because the
 //! moment someone needs that is the worst moment to be reading documentation.
 //!
-//! # Marks, sealing and reuse (1.2.10)
+//! # Marks, sealing and reuse (1.3.0)
 //!
 //! A mark names a point of every database's log at once; the panel under the
 //! catalogue lists them, and a press on one aims the restore at it. It is

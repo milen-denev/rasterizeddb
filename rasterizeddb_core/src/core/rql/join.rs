@@ -4882,6 +4882,20 @@ pub fn split_qualified(name: &str) -> (Option<String>, String) {
     (Some(clean(qualifier)), clean(&name[dot + 1..]))
 }
 
+/// The column `name` as PostgreSQL's errors name it, after the table that
+/// `written` gives it: in lower case, unless that is quoted.
+fn named_with_table(written: &str, name: &str) -> String {
+    let written = written.trim();
+    let (Some(table), _) = split_qualified(written) else {
+        return name.to_string();
+    };
+    let quoted = last_dot(written).is_some_and(|dot| written[..dot].trim_end().ends_with('"'));
+    let table = if quoted { table } else { table.to_ascii_lowercase() };
+    // A copy the statement made of it (a column-only table's rows).
+    let table = crate::core::rql::cte::name_in_statement(&table).unwrap_or(&table);
+    format!("{table}.{name}")
+}
+
 /// The last dot outside double quotes. In a text whose quotes are not those
 /// of a name (one end was cut off: `c"."state`), the last dot.
 fn last_dot(name: &str) -> Option<usize> {
@@ -8893,9 +8907,11 @@ fn build_aggregate_stage(
                 .iter()
                 .any(|g| g.write_order == synthetic.write_order)
             {
+                // With the table it is written with: beside a merged key
+                // `id`, it is `a.id` that is no key.
                 return Err(format!(
                     "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                    label
+                    named_with_table(expr, &synthetic.name)
                 ));
             }
             fold_items.push(SelectItem::Column {
@@ -12209,6 +12225,13 @@ mod replace_qualified_tests {
 #[cfg(test)]
 mod column_name_tests {
     use super::pg_column_name;
+
+    #[test]
+    fn a_refused_column_is_named_after_its_table_in_lower_case() {
+        for (written, told) in [("X", "x"), ("A.X", "a.x"), ("A.\"x\"", "a.x"), ("\"Q r\".X", "Q r.x"), ("public.A.X", "a.x"), ("__cte_a_0_6b93394e905b8a9d.X", "a.x")] {
+            assert_eq!(super::named_with_table(written, "x"), told, "{written}");
+        }
+    }
 
     /// PostgreSQL 18's names for select items without an alias.
     #[test]

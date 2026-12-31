@@ -136,7 +136,7 @@ fn engine_made(field: &SchemaField, fields: &[SchemaField]) -> bool {
 }
 
 /// The first of `fields` whose values are not in one of `groups`, though
-/// rows were written with them: before 1.2.10 a row group left out every
+/// rows were written with them: before 1.3.0 a row group left out every
 /// column whose name begins with `__`, a user's too. A column added after
 /// the group was written is not in it either, and reads NULL there; the two
 /// cannot be told apart, so a column with such a name is never read as NULL.
@@ -157,7 +157,7 @@ fn refuse_left_out(table: &str, field: &SchemaField) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "column \"{0}\" cannot be read: row groups of \"{table}\" were written without it (before 1.2.10 columns whose names begin with \
+            "column \"{0}\" cannot be read: row groups of \"{table}\" were written without it (before 1.3.0 columns whose names begin with \
              \"__\" were left out), and reading it as NULL is not supported; the other columns can be read, and DROP COLUMN \"{0}\" keeps them",
             field.name
         ),
@@ -1893,7 +1893,7 @@ pub async fn mark_out(
         Some(named) if written.is_some() => only_named(&**table, hits, named).await?,
         _ => hits,
     };
-    // Every column of a row is written again: one that a group of before 1.2.10
+    // Every column of a row is written again: one that a group of before 1.3.0
     // was written without would be NULL from now on.
     let live = group_fields(&table.schema.fields);
     if let Some(field) = left_out(live.iter().map(|(f, _)| f), hits.iter().map(|(g, _, _)| g)) {

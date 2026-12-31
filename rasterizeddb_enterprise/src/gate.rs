@@ -436,7 +436,7 @@ impl<'a> Iterator for Words<'a> {
                     }
                 }
                 b'/' if s.get(self.i + 1) == Some(&b'*') => {
-                    // To the first `*/`, as the parser reads it.
+                    // (None is left in one of the `readings`.)
                     let body = self.i + 2;
                     self.i = s[body..].windows(2).position(|w| w == b"*/").map_or(s.len(), |p| body + p + 2);
                 }
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn gate_words_skip_comments_strings_and_wrappers() {
         assert_eq!(words("  /* a */ create -- x\n DATABASE foo;"), ["create", "DATABASE", "foo"]);
-        assert_eq!(words("/* /* */ create DATABASE foo"), ["create", "DATABASE", "foo"], "to the first */, as the parser");
+        assert_eq!(words("/* /* */ create DATABASE foo"), ["create", "DATABASE", "foo"], "not closed: to its first */, as the parser");
         assert_eq!(words("SELECT 1 LIKE'\\' AND pg_notify('c', 'x')"), ["SELECT", "LIKE", "AND", "pg_notify"], "no E string");
         assert_eq!(words("SELECT 'CREATE DATABASE x', E'it\\'s' FROM t"), ["SELECT", "FROM", "t"]);
         assert_eq!(words("SELECT $$DROP DATABASE$$, $q$ x $q$, $1 AS y"), ["SELECT", "AS", "y"]);
@@ -667,7 +667,7 @@ mod tests {
         for refused in [
             "/* /* */ CREATE DATABASE x",
             "/* a /* b */ c */ CREATE DATABASE x",
-            // To a reader that counts them, all before the CREATE is comment.
+            // Closed: all before the CREATE is comment.
             "/* /* */ SELECT 1 */ CREATE DATABASE x",
             "/*/ */ CREATE/**/DATABASE x",
             "CREATE -- /*\n DATABASE x -- */",

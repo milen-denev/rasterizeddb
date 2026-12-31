@@ -171,6 +171,9 @@ struct Prepared {
     /// The original text, for statements run as text.
     sql: StdArc<[u8]>,
     params: usize,
+    /// What `sql_safe_updates` refuses, asked at each execute
+    /// (`translate::keyless_write`).
+    keyless: bool,
     /// The `?`s of an INSERT's AUTO_INCREMENT column
     /// (`translate::auto_increment_parameters`).
     id_params: Vec<usize>,
@@ -1781,6 +1784,7 @@ impl Session {
     /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
     /// value, after an insert that gave the column values itself: MySQL's
     /// counter does; the engine's sequence would hand out a taken one next.
+    /// The value is this front end's to read, whatever the login may.
     async fn advance_auto_increment(&mut self, table: &str, column: &str) {
         let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
         let Ok((_, rows)) = self.fetch(&format!("SELECT pg_get_serial_sequence({}, {})", lit(table), lit(column))).await else {
@@ -1788,7 +1792,7 @@ impl Session {
         };
         let Some(Some(sequence)) = rows.first().and_then(|r| r.first()).cloned() else { return };
         let Ok((_, rows)) = self
-            .fetch(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
+            .fetch_system(&format!("SELECT max({}) FROM {}", crate::sqlcompat::ident_sql(column), crate::sqlcompat::ident_sql(table)))
             .await
         else {
             return;
@@ -1817,7 +1821,8 @@ impl Session {
         self.fetch_as(sql, false).await
     }
 
-    /// [`Self::fetch`] for this front end's own read of its catalogue; see
+    /// [`Self::fetch`] for this front end's own read, of its catalogue or for
+    /// a counter, which no login's rights are asked for; see
     /// [`Self::silent_system`].
     async fn fetch_system(
         &mut self,
@@ -2048,6 +2053,29 @@ impl Session {
         sql
     }
 
+    /// Leaves out the id that an `INSERT … ON DUPLICATE KEY UPDATE` or a
+    /// REPLACE would report, where the login may not read that column: it may
+    /// be the id of a row that was there. MySQL runs the statement with
+    /// INSERT and UPDATE alone.
+    async fn leave_out_id(&mut self, forward: &mut Forward) {
+        let Kind::Insert { auto: Some(column), changes: Some(table), .. } = &forward.kind else { return };
+        // A temporary table is this session's own.
+        if self.temp_tables.values().any(|held| held == table) {
+            return;
+        }
+        let Some((database, user)) =
+            self.bridge.as_ref().filter(|b| !b.login.superuser).map(|b| (b.database.clone(), b.login.user.clone()))
+        else {
+            return;
+        };
+        use crate::sqlcompat::ident_sql;
+        let read = format!("SELECT {} FROM {}", ident_sql(column), ident_sql(table));
+        let refused = crate::pgwire::privilege_statements::check_role(&database, &user, None, &read);
+        if Box::pin(refused).await.is_some() {
+            forward.without_id();
+        }
+    }
+
     /// Runs a translated statement and answers the client. Whether it
     /// succeeded.
     async fn forward(
@@ -2244,11 +2272,10 @@ impl Session {
                     reported_id = id;
                     self.last_insert_id = id;
                 }
-                if let Kind::Insert { auto: Some(column), supplied: Some(table) } = &forward.kind {
-                    if affected > 0 {
-                        let (table, column) = (table.clone(), column.clone());
-                        self.advance_auto_increment(&table, &column).await;
-                    }
+                if let Kind::Insert { supplied: Some((table, column)), .. } = &forward.kind
+                    && affected > 0
+                {
+                    self.advance_auto_increment(table, column).await;
                 }
                 self.row_count = affected as i64;
                 let info = match &forward.kind {
@@ -2577,6 +2604,7 @@ impl Session {
                 let translated = self.translated(sql, tokens, false);
                 match translated {
                     Ok(mut forward) => {
+                        self.leave_out_id(&mut forward).await;
                         // CREATE / DROP TEMPORARY TABLE do not commit what
                         // is open, in MySQL.
                         if temp.created.is_some() || !temp.dropped.is_empty() {
@@ -4296,6 +4324,7 @@ impl Session {
             kind: Kind::Other,
             sql: shared.map_or_else(|| StdArc::from(sql), StdArc::from),
             params,
+            keyless: false,
             id_params: Vec::new(),
             labels: Default::default(),
             param_oids: Vec::new(),
@@ -4350,14 +4379,16 @@ impl Session {
             // translated again at each execute, as MySQL re-prepares.
             let respelled = tokens.iter().any(|t| t.is_op("*"))
                 && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
+            prepared.keyless = translate::keyless_write(&tokens, &*self);
             let id_params = if params > 0 { translate::auto_increment_parameters(&tokens, self) } else { Vec::new() };
-            let forward = match self.translated(sql, tokens, true) {
+            let mut forward = match self.translated(sql, tokens, true) {
                 Ok(f) => f,
                 Err(e) => {
                     self.err(&e);
                     return Ok(());
                 }
             };
+            self.leave_out_id(&mut forward).await;
             prepared.kind = forward.kind.clone();
             prepared.id_params = id_params;
             if forward.statements.len() == 1
@@ -4484,6 +4515,11 @@ impl Session {
         prepared.long_data.clear();
         prepared.long_kept = None;
         self.warnings.clear();
+        if prepared.keyless && translate::safe_updates(&*self) {
+            self.statements.insert(id, prepared);
+            self.err(&translate::unsafe_update());
+            return Ok(());
+        }
         match self.retype_for_numbers(&mut prepared, &values).await {
             Ok(None) => {}
             Ok(Some(ended)) => {
@@ -4564,6 +4600,17 @@ impl Session {
                         self.err(&e);
                         return Ok(());
                     }
+                };
+                // `CREATE TABLE … SELECT ?`: the column has the type bound.
+                let makes = {
+                    use crate::sqlcompat::kw;
+                    kw(&tokens, 0, "CREATE") && (kw(&tokens, 1, "TABLE") || kw(&tokens, 2, "TABLE"))
+                };
+                let tokens = if makes {
+                    let types = &prepared.param_types;
+                    crate::sqlcompat::typed_outputs(tokens, false, |t, given| made_column(t, given, types, &values))
+                } else {
+                    tokens
                 };
                 let tokens: Vec<Token> = tokens
                     .into_iter()
@@ -4931,8 +4978,11 @@ impl Session {
     /// defined for STRING", "COALESCE types text and integer") where the
     /// same statement sent as text ran. Declared `int8` (`numeric` for a
     /// fraction) it is inlined as the bare number, as the text path writes
-    /// it (`num_token`). Once per change of types: the new types are the
-    /// statement's from then on. `Some` is the error the session ended with.
+    /// it (`num_token`). A fraction where the type is a whole number's, a
+    /// column's or an earlier value's, makes it `numeric` too: `? * 2` run
+    /// with 5 and then with 2.5 read the second as `2.5::bigint`, 3. Once per
+    /// change of types: the new types are the statement's from then on.
+    /// `Some` is the error the session ended with.
     async fn retype_for_numbers(
         &mut self,
         prepared: &mut Prepared,
@@ -4945,9 +4995,13 @@ impl Session {
         let mut changed = false;
         for (k, v) in values.iter().enumerate() {
             if let (Some(ParamValue::Num(n)), Some(oid)) = (v, declared.get_mut(k))
-                && matches!(*oid, 0 | 25 | 1042 | 1043)
+                && matches!(*oid, 0 | 20 | 21 | 23 | 25 | 1042 | 1043)
             {
-                *oid = if n.parse::<i64>().is_ok() { 20 } else { 1700 };
+                let whole = n.parse::<i64>().is_ok();
+                if whole && matches!(*oid, 20 | 21 | 23) {
+                    continue;
+                }
+                *oid = if whole { 20 } else { 1700 };
                 changed = true;
             }
         }
@@ -6850,6 +6904,46 @@ fn decode_params(
         out.push(Some(v));
     }
     Ok(out)
+}
+
+/// A `?` that is a column of the table a query makes, with the type it was
+/// bound with; `None` leaves it to its value (a string, an unsigned number
+/// past `bigint`, a NULL bound with no type or as a decimal, whose scale is
+/// not known). As a literal a date or a NULL made a text column.
+fn made_column(
+    t: &Token,
+    given: crate::sqlcompat::Given,
+    types: &[(u8, bool)],
+    values: &[Option<ParamValue>],
+) -> Option<Vec<Token>> {
+    use crate::sqlcompat::Given;
+    use results::*;
+    let Tok::Param(k) = t.tok else { return None };
+    let ty = match (types.get(k)?.0, values.get(k)?) {
+        // `IFNULL(?, name)`: the others say the type of a NULL.
+        (_, None) if given == Given::Part => return None,
+        (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, None) => "SIGNED",
+        (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, Some(ParamValue::Num(n))) if n.parse::<i64>().is_ok() => "SIGNED",
+        (T_FLOAT, _) => "FLOAT",
+        (T_DOUBLE, _) => "DOUBLE",
+        (T_DECIMAL | T_NEWDECIMAL, Some(ParamValue::Text(n))) if crate::pg_params::is_numeric_literal(n) => {
+            return Some(vec![Token::new(num_token(n.trim()))]);
+        }
+        // What an operator means of these is read from the value, and beside
+        // a column (`IFNULL(name, ?)`) they are of the column's type.
+        _ if given != Given::Column => return None,
+        (T_DATE, _) => "DATE",
+        (T_DATETIME | T_TIMESTAMP, _) => "DATETIME",
+        (T_TIME, _) => "TIME",
+        (T_TINY_BLOB | T_BLOB | T_MEDIUM_BLOB | T_LONG_BLOB, None) => "BINARY",
+        (T_TINY_BLOB | T_BLOB | T_MEDIUM_BLOB | T_LONG_BLOB, Some(ParamValue::Bytes(b))) => {
+            return Some(vec![Token::new(Tok::Hex(b.clone()))]);
+        }
+        _ => return None,
+    };
+    let mut open = Token::op("(");
+    open.space = false;
+    Some(vec![Token::word("CAST"), open, t.clone(), Token::word("AS"), Token::word(ty), Token::op(")")])
 }
 
 /// A numeric parameter as a token: a negative one in parentheses, so

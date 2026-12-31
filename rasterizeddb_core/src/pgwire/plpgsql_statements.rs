@@ -24,6 +24,9 @@ pub(super) const NOT_NULL: &str = "#not null";
 /// Before the variables of a block with a label, or of a function: its name
 /// stands for the type.
 pub(super) use crate::core::rql::plpgsql_statements::LABEL;
+/// Before a parameter whose quoted name has a capital letter: that name
+/// stands for the type. (The variable goes by it in lowercase.)
+const WRITTEN: &str = "#written";
 /// The type a function's `RETURN` gives its value.
 pub(super) const RETURNS: &str = "#returns";
 /// In a handler, the error it took.
@@ -145,6 +148,36 @@ async fn told_value(
     }
 }
 
+/// Adds the parameter `name`, its case as it is declared.
+pub(super) fn push_parameter(vars: &mut Vars, name: &str, ty: String, value: Option<String>) {
+    let kept = name.to_ascii_lowercase();
+    if kept != name {
+        vars.push((WRITTEN.to_string(), name.to_string(), None));
+    }
+    vars.push((kept, ty, value));
+}
+
+/// Whether the variable at `at` is the one a body calls `name`, a quoted
+/// name's case kept.
+pub(super) fn is_called(vars: &[(String, String, Option<String>)], at: usize, name: &str) -> bool {
+    let same = |kept: &str| crate::core::sql_scan::same_stored_name(kept, name);
+    same(&vars[at].0) || at.checked_sub(1).is_some_and(|before| vars[before].0 == WRITTEN && same(&vars[before].1))
+}
+
+/// Whether the unquoted `name` is a parameter's only for want of its
+/// capitals: `id` where that is `"ID"`, which a column `id` comes before.
+pub(super) fn is_folded(vars: &[(String, String, Option<String>)], name: &str) -> bool {
+    let at = vars.iter().rposition(|(kept, _, _)| kept == name);
+    at.and_then(|at| at.checked_sub(1)).is_some_and(|before| vars[before].0 == WRITTEN)
+}
+
+/// Where the output `name` of a function is, among its body's variables.
+pub(super) fn output_of(vars: &Vars, name: &str) -> Option<usize> {
+    // (The first: one the body declares with its name hides it.)
+    let mut places = COUNTERS..vars.len();
+    places.find(|at| is_called(vars, *at, name)).or_else(|| (COUNTERS..vars.len()).find(|at| vars[*at].0.eq_ignore_ascii_case(name)))
+}
+
 /// Whether the variable at `at` was declared with `what`.
 pub(super) fn holds(vars: &Vars, at: usize, what: &str) -> bool {
     vars[at + 1..].iter().take_while(|(n, _, _)| is_mark(n)).any(|(n, _, _)| n == what)
@@ -159,12 +192,13 @@ pub(super) fn is_mark(name: &str) -> bool {
 /// a record's field, `f.r.b`, though one inside hides it.
 pub(super) fn of_label(vars: &[(String, String, Option<String>)], label: &str, rest: &str) -> Option<usize> {
     let from = vars.iter().rposition(|(name, of, _)| name == LABEL && of == label)? + 1;
-    let named = |wanted: &str| (from..vars.len()).find(|at| vars[*at].0 == wanted);
+    let named = |wanted: &str| (from..vars.len()).find(|at| is_called(vars, *at, wanted));
     let (row, field) = match rest.split_once('.') {
         None => return named(rest),
         Some(names) => names,
     };
     let at = named(row).filter(|at| vars[*at].1 == RECORD)?;
+    let row = vars[at].0.as_str();
     // Hidden once for each inner one of the row's name.
     let depth = vars[at + 1..].iter().filter(|(name, _, _)| name == row).count();
     let field = format!("{}{row}.{field}", HIDDEN.to_string().repeat(depth));
@@ -692,15 +726,14 @@ pub(super) async fn call(
     };
     let mut targets = Vec::new();
     for n in routine.outputs() {
-        let target = triggers::name_of(&written[n]);
-        let plain = written[n].starts_with('"') || written[n].bytes().all(crate::core::sql_scan::is_identifier_byte);
-        if !plain || place_of(vars, &target).is_err() {
+        let target = triggers::target_name(&written[n]).filter(|target| place_of(vars, target).is_ok());
+        let Some(target) = target else {
             let parameter = Some(&routine.arg_names[n]).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("${}", n + 1));
             return Ok(Err((
                 "42601".into(),
                 format!("procedure parameter \"{parameter}\" is an output parameter but corresponding argument is not writable"),
             )));
-        }
+        };
         targets.push(target);
         if routine.is_out(n) {
             values[n] = "NULL".to_string();
@@ -832,8 +865,8 @@ async fn procedure_body(
             }
         };
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
-            places.push(vars.len());
-            vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
+            push_parameter(&mut vars, name, ty.clone(), value.clone());
+            places.push(vars.len() - 1);
             vars.push((format!("${}", n + 1), ty, value));
         } else {
             places.push(vars.len());
@@ -913,6 +946,21 @@ mod tests {
         undeclare(&mut vars, &inner);
         assert_eq!(vars.len(), 3);
         assert_eq!(vars[place_of(&vars, "x").unwrap()].2.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_quoted_parameter_is_called_by_its_case() {
+        let mut vars = first_variables();
+        push_parameter(&mut vars, "Aa", "int".to_string(), Some("1".to_string()));
+        push_parameter(&mut vars, "b", "int".to_string(), Some("2".to_string()));
+        let value = |name: &str| place_of(&vars, name).ok().and_then(|at| vars[at].2.as_deref());
+        assert_eq!([value("Aa"), value("aa"), value("AA"), value("b"), value("B")], [Some("1"), Some("1"), None, Some("2"), None]);
+        assert_eq!(["aa", "b", "c"].map(|name| is_folded(&vars, name)), [true, false, false]);
+        vars.push(("B".to_string(), "int".to_string(), Some("3".to_string())));
+        let output = |name: &str| output_of(&vars, name).and_then(|at| vars[at].2.as_deref());
+        assert_eq!([output("B"), output("b"), output("Aa"), output("c")], [Some("3"), Some("2"), Some("1"), None]);
+        vars.push(("Aa".to_string(), "int".to_string(), Some("4".to_string())));
+        assert_eq!(output_of(&vars, "Aa").and_then(|at| vars[at].2.as_deref()), Some("1"));
     }
 
     #[test]

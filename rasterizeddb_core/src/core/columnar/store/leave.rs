@@ -116,7 +116,7 @@ pub(crate) async fn write_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::R
 }
 
 /// Writes the manifest of a table that has no row group any more anew, when
-/// it has records a server before 1.2.10 does not read: that one opens the
+/// it has records a server before 1.3.0 does not read: that one opens the
 /// table, whatever kind it is by then.
 pub(super) async fn start_anew<S: StorageIO>(io_schema: &Arc<S>, manifest: &Manifest) -> io::Result<()> {
     let man = io_schema.try_create_new(sidecar_name(&**io_schema, MAN_SUFFIX)).await?;

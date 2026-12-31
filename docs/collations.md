@@ -42,7 +42,7 @@ show. `DROP COLLATION` is refused while a column was given it (2BP01) and drops
 that column with `CASCADE`. `ALTER COLLATION` takes `RENAME TO`, `OWNER TO`,
 `SET SCHEMA public` and `REFRESH VERSION`.
 
-The name is not known of a column made before 1.2.10, or by an older server on
+The name is not known of a column made before 1.3.0, or by an older server on
 the same directory: such a column keeps its order when the collation is
 dropped. Nor of an index or a view that writes `COLLATE name` itself.
 
@@ -58,7 +58,7 @@ dropped. Nor of an index or a view that writes `COLLATE name` itself.
   parent `'ABC'`, with every `ON DELETE` and `ON UPDATE` action;
 - `GROUP BY` (each group shows its least spelling under the collation),
   `SELECT DISTINCT` of columns (beside expressions too, since 1.2.3), `min`/`max`, `count(DISTINCT …)` and
-  the other DISTINCT aggregates, over one table or a join, and, since 1.2.10,
+  the other DISTINCT aggregates, over one table or a join, and, since 1.3.0,
   `min`/`max` as a window function;
 - `UNION`, `INTERSECT` and `EXCEPT`, whose rows are told apart and
   sorted under each column's collation (a branch may be a join or
@@ -68,7 +68,7 @@ dropped. Nor of an index or a view that writes `COLLATE name` itself.
   back in one order;
 - `ALTER TABLE … ADD COLUMN c text COLLATE …` (the rows already there get
   their keys) and `ALTER COLUMN c TYPE` to another text type;
-- `CREATE TABLE … (LIKE t)`, since 1.2.10.
+- `CREATE TABLE … (LIKE t)`, since 1.3.0.
 
 The order is by code point of the folded text (lowercased, canonically
 decomposed, accents removed for `rdb_ci_ai`), the engine's `C` order of it,
@@ -100,7 +100,7 @@ a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 `left`, `right` and `replace` over it (`upper(name) = 'bob'`,
 `COALESCE(name, '') LIKE '%OB'`). So do a comparison in a select list, a
 `CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`, and `= ANY`
-or `<> ALL` over an array (the array's elements are keyed too), and since 1.2.10
+or `<> ALL` over an array (the array's elements are keyed too), and since 1.3.0
 `array_remove`, `array_replace`, `array_position`, a window's `ORDER BY` and
 `PARTITION BY`, a
 `GROUP BY`, a `DISTINCT`, a `count(DISTINCT …)` of such text and an element
@@ -115,7 +115,7 @@ these functions compare by the bytes.
 
 ## A collation a statement gives
 
-`x COLLATE rdb_ci` gives any text the collation, since 1.2.10: in a
+`x COLLATE rdb_ci` gives any text the collation, since 1.3.0: in a
 comparison, `ORDER BY`, `GROUP BY`, `PARTITION BY` and the list of a
 `SELECT DISTINCT`, in a call
 (`strpos(t COLLATE rdb_ci, 'a')`), in `min`, `max`, `count(DISTINCT …)` and

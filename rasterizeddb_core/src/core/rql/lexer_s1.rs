@@ -412,12 +412,14 @@ fn conflict_target(arbiter_text: &str) -> ConflictTarget {
     ConflictTarget { columns, constraint: None, predicate }
 }
 
-/// Finds `needle` in `haystack` outside quotes and parentheses.
+/// Finds `needle`, whole words, in `haystack` outside quotes and parentheses.
 ///
-/// `haystack` must already be upper-cased; `needle` is matched literally.
+/// `haystack` must already be upper-cased; `needle` is matched literally. A
+/// quote or a sign ends a word (`SET"a"`), a letter does not (`SETA`).
 fn find_top_level(haystack: &str, needle: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let needle_bytes = needle.as_bytes();
+    let in_word = |at: Option<usize>| at.and_then(|at| bytes.get(at)).is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b));
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
@@ -434,7 +436,11 @@ fn find_top_level(haystack: &str, needle: &str) -> Option<usize> {
                 b'(' => depth += 1,
                 b')' => depth -= 1,
                 _ => {
-                    if depth == 0 && bytes[i..].starts_with(needle_bytes) {
+                    if depth == 0
+                        && bytes[i..].starts_with(needle_bytes)
+                        && !in_word(i.checked_sub(1))
+                        && !in_word(Some(i + needle_bytes.len()))
+                    {
                         return Some(i);
                     }
                 }
@@ -515,7 +521,8 @@ fn normalize_table_name(raw: &str) -> String {
 /// Removes `--` line comments and `/* … */` block comments.
 ///
 /// Text inside a string literal or a quoted identifier is data, so a `--` there
-/// is left alone.
+/// is left alone. Block comments nest, as PostgreSQL's do
+/// (`sql_scan::block_comment_end`).
 pub fn strip_sql_comments(sql: &str) -> String {
     let bytes = sql.as_bytes();
     // Only a `--` or a `/*` starts what this removes, so text holding neither,
@@ -984,7 +991,8 @@ mod strip_comment_tests {
             "SELECT 1 \nFROM t"
         );
         assert_eq!(strip_sql_comments("SELECT /* mid */ 1"), "SELECT   1");
-        assert_eq!(strip_sql_comments("SELECT /* a /* b */ c */ 1"), "SELECT   1");
+        assert_eq!(strip_sql_comments("SELECT /* a /* b */ c */ 1 /* d */"), "SELECT   1  ");
+        assert_eq!(strip_sql_comments("SELECT 1 /* open"), "SELECT 1  ");
         assert_eq!(strip_sql_comments("SELECT 1 -- note\rFROM t"), "SELECT 1 \rFROM t");
         // A `--` inside a literal is data, not a comment.
         assert_eq!(
@@ -1111,5 +1119,25 @@ mod statement_text_tests {
         assert!(!nothing && update.is_some_and(|u| u.assignments == "n = 2"));
         assert!(conflict_update_at("INSERT INTO t VALUES (1) ON\nCONFLICT (id) DO\nUPDATE SET n = 2").is_some());
         assert!(conflict_update_at("INSERT INTO t VALUES ('do update') ON CONFLICT DO NOTHING").is_none());
+    }
+
+    /// A quote ends a word of the clause; a letter written on to one makes
+    /// another word of it.
+    #[test]
+    fn the_words_of_a_conflict_clause_are_whole() {
+        let of = |tail: &str| split_on_conflict(&format!("INSERT INTO t VALUES (1){tail}")).2;
+        for tail in [" ON CONFLICT (id) DO UPDATE SET\"a\" = 2", "ON CONFLICT(id)DO UPDATE SET\"a\" = 2"] {
+            assert_eq!(of(tail).expect(tail).assignments, "\"a\" = 2", "{tail}");
+        }
+        for tail in [
+            " ON CONFLICT (id) DO UPDATE SETa = 2",
+            " ON CONFLICT (id) DO UPDATEx SET a = 2",
+            " ON CONFLICT (id) xDO UPDATE SET a = 2",
+            " ON CONFLICTx (id) DO UPDATE SET a = 2",
+        ] {
+            assert!(of(tail).is_none(), "{tail}");
+        }
+        let kept = of(" ON CONFLICT (id) DO UPDATE SET n = t.reset, m = nowhere WHERE t.offset_at > 1").unwrap();
+        assert_eq!((kept.assignments.as_str(), kept.where_clause.as_deref()), ("n = t.reset, m = nowhere", Some("t.offset_at > 1")));
     }
 }

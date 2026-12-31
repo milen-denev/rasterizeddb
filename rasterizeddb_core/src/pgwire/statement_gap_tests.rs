@@ -1,5 +1,5 @@
 //! Statements that were refused, or answered otherwise than by PostgreSQL,
-//! until 1.2.10. Every answer is PostgreSQL 18's, written as in
+//! until 1.3.0. Every answer is PostgreSQL 18's, written as in
 //! `type_round_tests`.
 
 use super::feature_round_tests::{db, db_for, q};
@@ -478,6 +478,10 @@ async fn a_key_is_neither_enforced_nor_not_enforced() {
         ("CREATE TABLE nc (a int, CHECK (a > 0) NOT ENFORCED)", ""),
         ("INSERT INTO nc VALUES (-1) RETURNING a", "-1"),
         ("ALTER TABLE nc ALTER CONSTRAINT nc_a_check ENFORCED", "!42809 cannot alter enforceability of constraint \"nc_a_check\" of relation \"nc\""),
+        // A `CHECK` takes it, and is then not asked of a row.
+        ("CREATE TABLE ne (a int, CHECK (a > 0) NOT ENFORCED)", ""),
+        ("INSERT INTO ne VALUES (-1) RETURNING a", "-1"),
+        ("DROP TABLE ne", ""),
         ("CREATE TABLE ne (enforced boolean UNIQUE, a int CONSTRAINT c CHECK (a > 0) ENFORCED, UNIQUE (a, enforced))", ""),
         ("ALTER TABLE ne ADD UNIQUE (a) NOT ENFORCED", "!0A000 UNIQUE constraints cannot be marked NOT ENFORCED"),
         ("ALTER TABLE ne ALTER CONSTRAINT c NOT ENFORCED", "!42809 cannot alter enforceability of constraint \"c\" of relation \"ne\""),

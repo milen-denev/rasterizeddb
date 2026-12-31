@@ -118,7 +118,7 @@ group's range and every group is read, unless the column has a key.
 
 ### Keys
 
-`PRIMARY KEY` and `UNIQUE`, over one column or several, are kept as in a row table (since 1.2.10): a
+`PRIMARY KEY` and `UNIQUE`, over one column or several, are kept as in a row table (since 1.3.0): a
 second row with the same key fails with `23505`, whether it comes by `INSERT`, `COPY`, `UPDATE`, `MERGE`
 or `IMPORT CRDB`. A session that writes a key another session has written or deleted, and not yet
 committed, waits for it to end. `CREATE UNIQUE INDEX` over plain columns and `ALTER TABLE … ADD PRIMARY
@@ -141,7 +141,7 @@ those, the server keeps a small filter in memory, about two bytes a row, made wh
 - `UNIQUE NULLS NOT DISTINCT` works as on every table: a `NULL` equals a `NULL`.
 - Row locks go by all the values of a row, with a key as without one. See [Locking rows](#locking-rows).
 
-A server older than 1.2.10 does not open a data directory in which a column-only table has had a key.
+A server older than 1.3.0 does not open a data directory in which a column-only table has had a key.
 
 ### Changing rows
 
@@ -269,7 +269,7 @@ statement that reads it, `SELECT *` among them, is refused (`0A000`). Name such 
 
 A `DELETE … WHERE` notes which rows of a column group are gone and leaves the group as it is, so
 deleting a few rows spread over a large table writes little. A group that loses all its rows is
-dropped. (Before 1.2.10 every group with a matching row was written again.)
+dropped. (Before 1.3.0 every group with a matching row was written again.)
 
 Transactions that delete different rows do not wait for each other, also in the same group. Two
 that delete the same row do: the second waits for the first, as in a normal table, and then runs its
@@ -288,7 +288,7 @@ or a quarter of its data, whichever is more.
 
 `pg_rdb_columnar_columns` counts the NULLs of deleted rows too, until their group is written again.
 
-**Going back to a server before 1.2.10.** Such a server cannot read a table that has deleted rows
+**Going back to a server before 1.3.0.** Such a server cannot read a table that has deleted rows
 noted in its groups. Before you go back, run `SET CONFIG analytics.delete_marks = off` in the
 `postgres` database and then `VACUUM FULL` of each column-only table rows were deleted from, with no
 transaction open. `VACUUM FULL` says so in a notice when a table is still not readable there. This
@@ -388,7 +388,7 @@ An analytics table may have a primary key; the key must include the time column,
 `partition_by` column if there is one. It holds in every partition, also in those that
 `column_only_after` has made column-only. `column_only_after` is refused (`0A000`) on a table with an index
 that is not unique, and adding one to a table that has `column_only_after` set is refused too. It is also refused on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
-`ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
+`ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.3.0 store their documents
 whole.
 `columnar_after` works with all of them.
 
@@ -407,7 +407,7 @@ INSERT INTO hits VALUES (1767225600123, 1);
   bounds of the partitions are numbers of the unit.
 - A time outside the years 1 to 9999 is refused (`22008`). This also catches many values that were
   written in another unit.
-- Versions before 1.2.10 do not open a data directory that has such a table.
+- Versions before 1.3.0 do not open a data directory that has such a table.
 
 A generated column cannot be the time column or the `partition_by` column (`42P17`).
 
@@ -437,7 +437,7 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
 
 Two things to know about `pg_rdb_columnar_partitions`:
 
-- `storage` is `row`, `columnar` or `column_only`. Before 1.2.10 it said `columnar` for a
+- `storage` is `row`, `columnar` or `column_only`. Before 1.3.0 it said `columnar` for a
   column-only table too.
 - `total_bytes` counts the row files and leaves out the column files, as `pg_total_relation_size`
   does. The space on disk is `total_bytes + columnar_bytes`.
@@ -446,7 +446,7 @@ Two things to know about `pg_rdb_columnar_partitions`:
 deleted rows.
 
 `reltuples` in `pg_class` and `n_live_tup` in `pg_stat_user_tables` count the rows in row groups
-too. Before 1.2.10 both were 0 for a column-only table.
+too. Before 1.3.0 both were 0 for a column-only table.
 
 ## Continuous materialized views
 
@@ -473,7 +473,7 @@ CREATE MATERIALIZED VIEW events_hourly WITH (refresh = 'continuous', refresh_eve
   count a part twice until all parts of that day are dropped.
 - **The query:** one table, with `GROUP BY` or an aggregate, and optional `WHERE` and `HAVING`; or `SELECT DISTINCT` of columns.
 - **Aggregates it takes:** `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `count_if`, `arg_min`, `arg_max`, `min_by`, `max_by`, `first`, `last`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `count(DISTINCT x)`, `sum(DISTINCT x)` and `avg(DISTINCT x)`, each with an optional `FILTER`.
-- **`DISTINCT` values take space:** for `count`, `sum` and `avg` of `DISTINCT` values the view stores each different value of each group once for each partition. A column with very many different values makes the view large. Versions before 1.2.10 do not open a data directory that has such a view.
+- **`DISTINCT` values take space:** for `count`, `sum` and `avg` of `DISTINCT` values the view stores each different value of each group once for each partition. A column with very many different values makes the view large. Versions before 1.3.0 do not open a data directory that has such a view.
 - **Refused:** `DISTINCT ON`, percentiles, `median`, `stddev`, `variance`, `approx_count_distinct`, `string_agg`, `array_agg`, joins, subqueries, `UNION`, `WITH`, `ORDER BY`, `LIMIT`, window functions, and functions whose value changes with time, such as `now()`.
 - **Time zones:** a view that groups by the days of the session's time zone (`date_trunc('day', ts)` or `ts::date` of a `TIMESTAMPTZ`) answers in the days of the reader's zone. In a session whose `TimeZone` is not UTC it is read from its source, which is slower, and it is refused (`0A000`) once `retention` has dropped partitions. Use `time_bucket` or `ts AT TIME ZONE 'UTC'` in the view to read it the same way from every session.
 - **After a restart:** the view reads its source until the background job has brought it up to date. The job's first run is five seconds after the start, whatever `refresh_every` says.
@@ -488,8 +488,8 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 
 | Setup | What happens to a column-only table |
 |---|---|
-| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A write that takes rows of the table by their place is refused (`0A000`) on a node that replicates, because each node has the rows in another order. That is an `UPDATE`, `DELETE` or `MERGE` of the table, or a write to another table that reads it, with `nextval()`, `ctid`, `row_number()` and the like (`ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, a `ROWS` frame), with `LIMIT`, `OFFSET`, `FETCH` or `DISTINCT ON` in a query whose `ORDER BY` does not name every selected column, or with `array_agg`, `string_agg` and the like without an `ORDER BY` of what they collect. Not noticed are a table read through a view or a function, several rows of a `FROM` list that match one row, a `SERIAL` column filled by an `INSERT … SELECT` from the table, and a sum of floats: there the nodes may differ, so write such a statement so that one answer is right. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the rows of a column-only table are not named by a key, also when it has one. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Every node moves its rows into column groups and merges them for itself: the rows are the same on every node, their places are not. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, row locks and `EXPORT CRDB … DRAIN` work: the group is told the deleted rows by what they held, 16 bytes for each, and one transaction may name 16 million of them (`54000` past that). Under a key the deleted rows go before the written ones come, so a transaction may give a key up and take it again, or exchange the keys of two rows. This needs 1.2.10 on every member. Until each one has said so, which takes a few seconds after the last upgrade, a column-only table with a key, `UPDATE`, `DELETE`, row locks, and `ADD COLUMN` and `DROP NOT NULL` on a table with rows are refused (`0A000`), and rows stay in the row files. After the first such change a member cannot go back to 1.2.9: it stops at that entry of the log. |
+| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A write that takes rows of the table by their place is refused (`0A000`) on a node that replicates, because each node has the rows in another order. That is an `UPDATE`, `DELETE` or `MERGE` of the table, or a write to another table that reads it, with `nextval()`, `ctid`, `row_number()` and the like (`ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, a `ROWS` frame), with `LIMIT`, `OFFSET`, `FETCH` or `DISTINCT ON` in a query whose `ORDER BY` does not name every selected column, or with `array_agg`, `string_agg` and the like without an `ORDER BY` of what they collect. Not noticed are a table read through a view or a function, several rows of a `FROM` list that match one row, a `SERIAL` column filled by an `INSERT … SELECT` from the table, and a sum of floats: there the nodes may differ, so write such a statement so that one answer is right. Bring every node to 1.3.0 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the rows of a column-only table are not named by a key, also when it has one. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Every node moves its rows into column groups and merges them for itself: the rows are the same on every node, their places are not. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, row locks and `EXPORT CRDB … DRAIN` work: the group is told the deleted rows by what they held, 16 bytes for each, and one transaction may name 16 million of them (`54000` past that). Under a key the deleted rows go before the written ones come, so a transaction may give a key up and take it again, or exchange the keys of two rows. This needs 1.3.0 on every member. Until each one has said so, which takes a few seconds after the last upgrade, a column-only table with a key, `UPDATE`, `DELETE`, row locks, and `ADD COLUMN` and `DROP NOT NULL` on a table with rows are refused (`0A000`), and rows stay in the row files. After the first such change a member cannot go back to 1.2.9: it stops at that entry of the log. |
 | Certified replication ([certified-replication.md](certified-replication.md)) | As in a Raft group, and every node may write. Two transactions on two nodes that change or delete the same row clash, and the later one fails with `40001`. So do two that each take one of several equal rows, and one that takes more than 4096 rows beside any other that takes rows of the table. Inserts clash only when they write the same key of a `PRIMARY KEY` or `UNIQUE` constraint. |
 | Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes and an `UPDATE` every row it changes, old and new, read back from the column groups; a row lock reports nothing. Loads stay direct. A transaction that changes many rows keeps them in a file for the stream until it commits ([logical-replication.md](logical-replication.md)). |
 
@@ -528,7 +528,7 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_REFREEZE=0` | on | A query that finds rows not yet in the column copy does not start a background refresh of it (a load still does). |
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
-| `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
+| `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.3.0. |
 | `RDB_COLUMN_ONLY_UPDATE_GROUPS=0` | on | An `UPDATE` of many rows takes each through the row files, and does not write them from group to group. |
 | `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 200,000 | The most rows a column-only table may have to be copied into memory for a query the columnar engine does not run; the row executor reads a larger one group by group. `0` refuses such queries. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |

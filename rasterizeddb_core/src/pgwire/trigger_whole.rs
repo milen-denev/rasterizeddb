@@ -885,11 +885,7 @@ fn set_columns(stmt: &str) -> Option<Vec<String>> {
 /// What follows the `SET` of an `INSERT`'s `ON CONFLICT … DO UPDATE`; `None`
 /// when it has none.
 pub(super) fn conflict_set(stmt: &str) -> Option<&str> {
-    use crate::core::rql::join::find_keyword;
-    let conflict = find_keyword(stmt, "CONFLICT", 0)?;
-    let update = find_keyword(stmt, "UPDATE", conflict)?;
-    let set = find_keyword(stmt, "SET", update)?;
-    stmt.get(set + "SET".len()..)
+    stmt.get(crate::core::rql::lock_set::do_update_set(stmt)??..)
 }
 
 /// The columns assigned in `set`, a `SET` list and what follows it; `None`

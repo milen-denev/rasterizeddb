@@ -1,4 +1,4 @@
-//! What 1.2.10 answers and the pages show: backup marks, storage limits, a
+//! What 1.3.0 answers and the pages show: backup marks, storage limits, a
 //! shard's Raft group, topics read with `SELECT` and messages sent at a
 //! commit. And an older server, on which none of it may appear.
 //!

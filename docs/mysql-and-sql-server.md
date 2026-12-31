@@ -80,8 +80,12 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
-| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
+| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right; `ON DUPLICATE KEY UPDATE` too. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `SET sql_safe_updates = 1` | an `UPDATE` or `DELETE` with no `LIMIT` whose `WHERE` and `ON` name no column a key starts with is error 1175 |
+| `/*!80036 … */` | its text; a comment when its version is above the server's |
+| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; a `DELETE` over an outer, `NATURAL` or `USING` join, or from a table after the first, by the table's key; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
+| `CREATE TABLE t [AS] SELECT …` | `CREATE TABLE … AS`; a `?` that is a column has the type it was bound with |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
 | `SQL_CALC_FOUND_ROWS` + `FOUND_ROWS()` | a count of the query without its `LIMIT` |
@@ -242,7 +246,8 @@ protocol.
 **Refused** (an error, never a different answer): stored functions, triggers
 and events (they would run inside the engine's queries), generated columns,
 `UPDATE`/`DELETE … LIMIT` on a table without a primary key, `SPATIAL` indexes,
-full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE/SELECT`,
+full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE`, a
+column list in front of `CREATE TABLE … SELECT`,
 `XOR`, `LOAD DATA … SET`, a `REPLACE` that leaves columns out (MySQL resets
 them to their defaults), `SELECT @v = @v + …` over more than one row (MySQL
 folds it row by row; use `GROUP_CONCAT` or `SUM`), and
@@ -304,7 +309,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 
 | T-SQL | Sent as |
 |---|---|
-| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.` |
+| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database or server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
 | `CROSS APPLY (…) t`, `OUTER APPLY (…) t` | `CROSS JOIN LATERAL`, `LEFT JOIN LATERAL … ON true` |
 | `TOP (n)`, `OFFSET … FETCH` | `LIMIT … OFFSET …`; `UPDATE/DELETE TOP` by primary key |
 | `a + b` with a string side | `\|\|` |
@@ -493,6 +498,8 @@ Server's answer or is refused (0A000), never one to the microsecond:
   …)`, EF Core's form, is exact), `ISNULL`/`COALESCE` and other expressions
   over the column, the column in an `IN (SELECT …)`, INSERT … SELECT into
   one, nanosecond date parts.
+A parameter or variable with a seventh digit that `SELECT … INTO` would make
+a column of is refused as well: the new column would not keep it.
 PostgreSQL clients read the microsecond. Every time column is sent at
 scale 7. Tables made before this build keep microseconds until made again.
 
@@ -502,7 +509,7 @@ cannot be NULL is sent as written, and keeps the scan's own sort.
 
 **TRY_CAST / TRY_CONVERT** are NULL where the value's text does not read as
 the type (`pg_input_is_valid`). A value of another type is judged by its
-text: `TRY_CAST(1.5 AS int)` is NULL, where SQL Server answers 1.
+text, a number after it is cut: `TRY_CAST(1.5 AS int)` is 1.
 
 **Text is case-insensitive by default**, as under SQL Server's default
 collation: a text column a `CREATE TABLE` or `ADD COLUMN` makes without a
@@ -549,6 +556,37 @@ a filtered index that is not unique is built over every row.
   from a table, a subquery, `VALUES` or the CTEs of a `WITH` in front, which
   its conditions may read too: run atomically as statements the
   engine has; a target row matched twice is error 8672.
+- **A parameter or variable that is a column** of `SELECT … INTO`, or of a
+  `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
+  `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
+- **A number's parameter or variable** has its declared type wherever a
+  statement reads it, whatever its value: `@f / 2` over a `float` 5 is 2.5 in
+  a select list, a `WHERE`, a `SET` or a procedure, and `@p + 1` over an
+  `int` is an `int`, and past it error 8115 as in SQL Server (`@p * 100000`;
+  declare it `bigint`, or cast it). A value sent for a parameter that its
+  whole-number type does not hold is a `bigint`; one assigned to a variable is
+  held as the variable is declared (`DECLARE @i int = 2.7` is 2, a `decimal`
+  is rounded to its places) or is an error. A blank string that stands for
+  one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0, but for a
+  `decimal`, which SQL Server refuses too. Arithmetic of a `real` and a whole
+  number is a `float`, where SQL Server's is a `real`; a quotient's scale is
+  the engine's.
+- **A number with a fraction becomes a whole one** by being cut toward zero,
+  as in SQL Server: in `CAST`, `CONVERT` and `TRY_CAST` to a whole-number
+  type, in a value an `INSERT`, `UPDATE` or `MERGE` stores in such a column
+  (`SET n = @d / 2` over 5 stores 2), and where a function takes an `int`
+  (`LEFT(s, @d / 2)`). It is rounded, as PostgreSQL rounds it, in an
+  `INSERT … SELECT *`, and in one that has both a subquery and a `DISTINCT`,
+  `GROUP BY` or `UNION`. The cut is written with `trunc`, so a view, a
+  default or a `CHECK` made this way is read by earlier releases and by
+  PostgreSQL. A value of a type not known when the statement is translated
+  (a view's column, an unknown function's result) is cut where `pg_typeof`
+  says it is a number; a text that holds a fraction, `'2.7'`, is refused, and
+  NULL to `TRY_CAST`, as in SQL Server.
+- **`ROUND` in a view, a default or a `CHECK`** is kept as an internal
+  function that keeps the argument's type and scale, as SQL Server does.
+  Every release of the engine reads it; a `pg_dump` of such a definition is
+  not one PostgreSQL loads.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`
@@ -629,6 +667,8 @@ return NULL.
   `varbinary(max)`.
 - `10e0 % 3` returns a value here, where SQL Server fails with error 402
   (no modulo of a `float`).
+- Arithmetic between two `tinyint` values is a `smallint`: `200 + 100` is
+  300, where SQL Server fails with 8115. `ISNULL(@smallint, 0)` is an `int`.
 - A float-to-integer overflow fails with 8115 here, SQL Server's 232.
 - `1.0/3` comes back at a different scale (the engine's NUMERIC rules, not
   SQL Server's precision-and-scale arithmetic).

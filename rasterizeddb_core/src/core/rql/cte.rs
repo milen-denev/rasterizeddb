@@ -1593,6 +1593,17 @@ pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 /// [`TEMP_TABLE_PREFIX`]'s that lives as long as its session.
 pub const SESSION_TABLE_PREFIX: &str = "__cte_tmp_";
 
+/// Whether `name` is a relation a statement made for itself, read by that
+/// statement alone: not a session's temporary table, which has the same
+/// prefix (`__cte_tmp_<session, 16 digits>_<name>`) and outlives a statement.
+pub(crate) fn is_statement_relation(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(TEMP_TABLE_PREFIX) else { return false };
+    let of_a_session = rest.strip_prefix("tmp_").map(str::as_bytes).is_some_and(|rest| {
+        rest.len() > 16 && rest[..16].iter().all(u8::is_ascii_hexdigit) && rest[16] == b'_'
+    });
+    !of_a_session
+}
+
 tokio::task_local! {
     /// Set while this module creates one of its own temporaries, and while a
     /// replica applies a peer's statements (the peer's temporaries arrive as
@@ -2204,6 +2215,16 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
         .take(24)
         .collect();
     format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
+}
+
+/// The name the statement gives the relation that [`temp_name`] named `temp`;
+/// `None` for any other name.
+pub(crate) fn name_in_statement(temp: &str) -> Option<&str> {
+    let rest = temp.strip_prefix(TEMP_TABLE_PREFIX)?;
+    let mut parts = rest.strip_suffix(IN_ORDER).unwrap_or(rest).rsplitn(3, '_');
+    let (hash, index, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let made = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    (made && !name.is_empty()).then_some(name)
 }
 
 /// How the name of a temporary whose rows stand in an order ends: a series',
@@ -4925,7 +4946,7 @@ async fn build_table_as(
     }
     // (A statement's own relation keeps the numbers.)
     let table = statement.name.trim_start_matches('"');
-    let lasting = !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX);
+    let lasting = !is_statement_relation(table);
     if lasting {
         for name in names.iter_mut().skip(statement.columns.len()) {
             *name = unnumbered(*name);
@@ -5473,6 +5494,19 @@ mod tests {
         }
     }
 
+    /// A CTE called `tmp` is a statement's too.
+    #[test]
+    fn a_sessions_temporary_table_is_no_statements() {
+        for (name, statements) in [
+            ("__cte_x_0_ab12", true),
+            ("__cte_tmp_0_ab12", true),
+            ("__cte_tmp_00000000000000a1_t", false),
+            ("t", false),
+        ] {
+            assert_eq!(is_statement_relation(name), statements, "{name}");
+        }
+    }
+
     #[test]
     fn temp_names_are_prefixed_and_never_shared() {
         let a = temp_name("roles", "WITH roles AS (SELECT 1) SELECT 1", 0);
@@ -5486,6 +5520,18 @@ mod tests {
         // with "Table not found".
         let one = "WITH roles AS (SELECT 1) SELECT 1";
         assert_ne!(temp_name("roles", one, 0), temp_name("roles", one, 0));
+    }
+
+    #[test]
+    fn a_made_relation_is_told_by_the_name_it_was_given() {
+        for name in ["a", "order_items", "a_1_b"] {
+            let made = temp_name(name, "SELECT 1", 12);
+            assert_eq!(name_in_statement(&made), Some(name));
+            assert_eq!(name_in_statement(&(made + IN_ORDER)), Some(name));
+        }
+        for other in ["a", "orders_0_ab", "__cte_a", "__cte__0_ab"] {
+            assert_eq!(name_in_statement(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -5578,6 +5624,8 @@ mod tests {
         assert_eq!((defs[0].body.as_str(), rest.as_str()), ("SELECT 1", "SELECT 1"));
         let (defs, _) = split_with("WITH \"A b\"(\"c\") AS (SELECT 1) SELECT 1").expect("split").expect("a WITH");
         assert_eq!((defs[0].name.as_str(), defs[0].columns.as_deref()), ("A b", Some(&["c".to_string()][..])));
+        let (defs, _) = split_with("WITH \"x\"\"y\" AS (SELECT 1) SELECT 1").expect("split").expect("a WITH");
+        assert_eq!((defs.len(), defs[0].name.as_str()), (1, "x\"y"));
         for sql in [
             "WITH \"x AS (SELECT 1) SELECT 1",
             "WITH \"\" AS (SELECT 1) SELECT 1",
@@ -5650,6 +5698,7 @@ mod tests {
             "WITH q AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT id FROM q",
             "WITH q AS (SELECT 1) UPDATE t SET a = 1",
             "WITH q AS (SELECT 1 AS a) CREATE TABLE n AS SELECT a FROM q",
+            "WITH q AS (SELECT 1 AS a) MERGE INTO t USING q ON t.a = q.a WHEN MATCHED THEN DELETE",
         ] {
             assert!(split_with(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).is_some(), "{sql}");
         }
@@ -5969,6 +6018,13 @@ async fn materialize_derived_inner(
         let inner = crate::core::rql::unread_columns::limited(&inner, "__rdb_item", &reader).unwrap_or(inner);
         // A copy of whole rows carries the hidden columns read by name.
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
+        // And, for a search over its rows, what the search reads beside each
+        // column: its lexemes and its vector. Named by the statement around
+        // it: a search the derived table makes itself needs none out here.
+        let inner = match crate::core::search::sql::named_companions(&current[..start], &current[end..]) {
+            named if named.is_empty() => inner,
+            named => crate::core::search::sql::carrying(&inner, &named, database).unwrap_or(inner),
+        };
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
             let (names, _) = crate::core::rql::count_over_derived::past_column_list(&current[end..]);

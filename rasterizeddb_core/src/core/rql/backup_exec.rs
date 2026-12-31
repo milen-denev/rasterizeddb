@@ -58,6 +58,11 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             // The cluster map the shard served, in text form.
             ("map".to_string(), DbType::STRING),
         ]),
+        BackupStatement::ShowPrepared => Some(vec![
+            ("database".to_string(), DbType::STRING),
+            // NULL in the one row of a database that has none.
+            ("gid".to_string(), DbType::STRING),
+        ]),
         BackupStatement::Restore { .. } => Some(vec![
             ("snapshot_id".to_string(), DbType::STRING),
             ("target_dir".to_string(), DbType::STRING),
@@ -209,6 +214,18 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
             Ok(service) => match service.marks().await {
                 Ok(all) => rows(all.iter().map(|(m, archived, restorable)| mark_row(m, *archived, *restorable)).collect()),
                 Err(e) => failure(&format!("SHOW CLUSTER MARKS: {e}")),
+            },
+        },
+
+        BackupStatement::ShowPrepared => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.prepared_everywhere() {
+                Ok(all) => rows(
+                    all.into_iter()
+                        .map(|(database, gid)| row(&[Cell::Text(database), gid.map_or(Cell::Null, Cell::Text)]))
+                        .collect(),
+                ),
+                Err(e) => failure(&format!("SHOW CLUSTER PREPARED: {e}")),
             },
         },
 

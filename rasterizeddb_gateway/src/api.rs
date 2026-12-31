@@ -26,7 +26,7 @@
 //! | GET | `/v1/shards/{id}/hold` | what the hold waits for: `{"held", "ms_left", "busy", "waiting", "until_restarted", "forwarded", "pinned", "oldest": [{"database", "role", "ms"}]}`. `pinned`: the sessions that end with the shard's restart, for a temporary table, an advisory lock or a cursor there; null when not known (`session_state_lost = keep`) |
 //! | DELETE | `/v1/shards/{id}/hold` | the hold ends |
 //! | POST | `/v1/shards/{id}/end-transactions` | (setting `shard_hold`) `{"older_than_secs": N}`: ends the sessions whose transaction or statement has run that long, `57P01` |
-//! | POST | `/v1/shards/{id}/prepare-stop` | `{"timeout_secs"?: 90}` (1 to 600): `SELECT rdb_prepare_restart()` on the shard: the slow part of its stop, done while it serves; `501` from a shard before 1.2.10, `504` when it is not done in that time (the shard goes on with it) |
+//! | POST | `/v1/shards/{id}/prepare-stop` | `{"timeout_secs"?: 90}` (1 to 600): `SELECT rdb_prepare_restart()` on the shard: the slow part of its stop, done while it serves; `501` from a shard before 1.3.0, `504` when it is not done in that time (the shard goes on with it) |
 //! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune" \| "rollover"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE`, `BACKUP ROLLOVER` (a new generation; the old one deleted) |
 //!
 //! A view's rows come back as objects keyed by column, numbers and booleans
@@ -427,7 +427,7 @@ async fn greeted(shared: &Shared, shard: u32) -> Result<rastcp::mux::MuxClient, 
 /// Which run of its shard answers on `client`.
 enum Run {
     Is(u64),
-    /// The shard does not say (before 1.2.10).
+    /// The shard does not say (before 1.3.0).
     Unknown,
     /// It is stopping: nothing more is sent on this connection.
     Stopping,
@@ -766,7 +766,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             };
             match tokio::time::timeout(limit, shard_view(ctx, id, "", "SELECT rdb_prepare_restart()")).await {
                 Ok((502, v)) if v["error"].as_str().is_some_and(|e| e.contains(": 42883: ")) => {
-                    (501, json!({ "error": format!("shard {id} cannot prepare its stop: it is older than 1.2.10") }))
+                    (501, json!({ "error": format!("shard {id} cannot prepare its stop: it is older than 1.3.0") }))
                 }
                 Ok(r) => r,
                 // The shard goes on with it: its stop does what is left.

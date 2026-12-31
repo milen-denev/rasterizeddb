@@ -52,6 +52,8 @@ impl Site {
         let server = self.server.take().expect("a running server");
         if self.stop == Stop::Clean {
             let _ = server.database().seal_for_shutdown(Duration::from_secs(10)).await;
+        } else {
+            server.catalog().leave_as_killed();
         }
         drop(server);
     }

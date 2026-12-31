@@ -154,17 +154,18 @@ impl NativeAuthConfig {
     }
 }
 
-/// Creates the role catalogue and its bootstrap role if there is none yet.
+/// Creates the role catalogue and its bootstrap role if there is none yet,
+/// before a listener serves anyone.
 pub async fn seed_roles(database: &Arc<Database>, config: &NativeAuthConfig) -> Result<(), String> {
     if config.method == AuthMethod::Trust {
         return Ok(());
     }
-    crate::auth::ensure_role_catalogue(
+    crate::replication::Replication::at_start(crate::auth::ensure_role_catalogue(
         database,
         &config.bootstrap_user,
         config.bootstrap_password.as_deref(),
         config.method,
-    )
+    ))
     .await
 }
 

@@ -141,7 +141,8 @@ client level; make retried writes idempotent (an `ON CONFLICT` key).
   transactions on two nodes are not serialized, and can leave nodes holding
   different rows (§2). `REPLICATION CHECK` compares every table's rows between
   two nodes and reports the differences; it does not repair them.
-- **Strict mode** adds: a commit reported as successful reached N peers.
+- **Strict mode** adds: a commit reported as successful reached N peers. `COMMIT
+  PREPARED` is held to the same.
 - **Certified mode:** every node applies one total order, and no two
   committed transactions overlap in what they wrote. Reads are local
   snapshots and can trail the latest commit by the apply delay.

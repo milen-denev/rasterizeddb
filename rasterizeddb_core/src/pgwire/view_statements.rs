@@ -178,8 +178,9 @@ async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &
     }
     let result = if let Some(drops) = deferred_drops(database, root, sql) {
         transactional = true;
+        let tx = state.current_tx().unwrap_or(root);
         Ok(match drops {
-            Ok(drops) => database.block_drop_defer(root, drops).await.map(|_| "DROP TABLE".to_string()),
+            Ok(drops) => defer_drops(database, root, tx, drops).await.map(|_| "DROP TABLE".to_string()),
             Err((_, message)) => Err(message),
         })
     } else {
@@ -1035,8 +1036,7 @@ where
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
-        let filter = format!("relation = {}", crate::auth::quote(&view.name));
-        if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+        if let Err(e) = crate::core::rql::privileges::forget_relation(database, &view.name, tx).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }

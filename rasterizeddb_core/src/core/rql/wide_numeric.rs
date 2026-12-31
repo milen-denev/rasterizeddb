@@ -427,6 +427,10 @@ pub(crate) fn parse_text(text: &str) -> Option<WideNum> {
     if int.is_empty() && frac.is_empty() || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit() || b == b'_') {
         return None;
     }
+    // One `_` at a time, and between two digits.
+    if [int, frac].iter().any(|d| d.starts_with('_') || d.ends_with('_') || d.contains("__")) {
+        return None;
+    }
     let digits: String = int.chars().chain(frac.chars()).filter(|c| *c != '_').collect();
     // Read a word at a time into a number that grows; four bits a digit.
     worked(digits.len() as u64 * 4, digits.len() as u64 * 4);
@@ -702,6 +706,10 @@ mod tests {
         }
         assert_eq!(w("1.5e3").to_text(), "1500");
         assert_eq!(w("1e-60").s, 60);
+        assert_eq!(w("1_000.2_5").to_text(), "1000.25");
+        for t in ["1__0", "_1", "1_", "1_.5", "1._5", "1.5_"] {
+            assert!(parse_text(t).is_none(), "{t}");
+        }
     }
 
     #[test]

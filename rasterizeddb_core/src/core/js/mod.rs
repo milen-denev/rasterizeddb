@@ -113,13 +113,17 @@ pub fn register(source: &str) {
 }
 
 /// [`register`] for a routine read from the catalogue: also under the
-/// parameter names 1.2.9 gave a quoted name with a space, which a call kept
-/// in a view's text since then carries.
+/// parameter names 1.2.9 gave a quoted name with a space, and with none where
+/// the only parameter has no name, which a call kept in a view's text since
+/// then carries.
 pub fn register_routine(name: &str, arg_names: &[String], body: &str) {
     let source = encode_source(name, arg_names, body);
     register(&source);
     if arg_names.iter().any(|n| crate::core::sql_scan::shown_spaces(n) != n.as_str()) {
         register(&hex_source(name, &parameter_list(arg_names, false), body));
+    }
+    if arg_names.len() == 1 && arg_names[0].is_empty() {
+        register(&hex_source(name, "", body));
     }
 }
 
@@ -1065,6 +1069,11 @@ mod tests {
         assert_eq!(decode_source(encode_source("g", &spaced, "return $1").as_bytes()).unwrap().1, "$1");
         register_routine("g", &spaced, "return my_0x20_arg");
         assert!(REGISTERED.contains(&crate::core::fips::sha256(hex_source("g", "my_0x20_arg", "return my_0x20_arg").as_bytes())));
+        // And so does the one it gave an only parameter without a name.
+        register_routine("one", &[String::new()], "return 1");
+        for params in ["$1", ""] {
+            assert!(REGISTERED.contains(&crate::core::fips::sha256(hex_source("one", params, "return 1").as_bytes())), "{params}");
+        }
     }
 
     #[test]

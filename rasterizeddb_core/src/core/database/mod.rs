@@ -11,6 +11,8 @@ mod opening_tests;
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
 mod prepared_held;
+#[cfg(feature = "sharding_2pc")]
+mod prepared_older;
 pub mod ledger_moment;
 #[cfg(feature = "sharding_2pc")]
 pub(crate) use prepared::{prepared_gate, prepared_held_for_a_mark, prepared_in, prepared_line};
@@ -2162,11 +2164,20 @@ impl Database {
         if !backups.is_empty() {
             status.copy_to(&backups);
         }
+        // What 1.2.10 kept of its prepared transactions, before the savepoints
+        // it names are taken for a crash's.
+        #[cfg(feature = "sharding_2pc")]
+        let (status, brought_over) = {
+            let mut status = status;
+            let on_disk = !in_memory && status.path().is_some();
+            let brought_over = !on_disk || prepared_older::take_over(std::path::Path::new(location), &mut status);
+            (status, brought_over)
+        };
         let transactions = StdArc::new(TransactionManager::new(status));
         // Prepared transactions whole again, with their savepoints, before
         // anything asks how an id ended.
         #[cfg(feature = "sharding_2pc")]
-        if !in_memory {
+        if !in_memory && brought_over {
             prepared::settle_at_open(location, &transactions);
         }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
@@ -2345,6 +2356,7 @@ impl Database {
                 continue;
             }
 
+            let files_in = seed.index_store_dir();
             let mut table = Table::new(&table_name, seed, vec![]).await;
             // Its schema did not load, so every column is missing. Left out of
             // the live map for the same reason an unopenable backend is: a
@@ -2364,7 +2376,11 @@ impl Database {
                     "table '{}' is left unopened: its schema could not be read: {}",
                     table_name, why
                 );
-                not_open.hold(&table_name, &transactions, &partition_maintenance);
+                if unopened::may_hold_rows(location, files_in.as_deref(), &table_name) {
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
+                } else {
+                    not_open.without_rows(&table_name);
+                }
                 continue;
             }
             // A ledger table or vault this process cannot guard stays closed:
@@ -2817,6 +2833,10 @@ impl Database {
         began_here: bool,
     ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            crate::core::shard::raft_apply::before_commit(self, tx)?;
+        }
         self.sync_other_locations()?;
         // Kept until the commit is visible: one that found no slot before it
         // was proposed is in no stream, and a slot made while the group is
@@ -2949,7 +2969,9 @@ impl Database {
         if let Some(streamed) = before {
             return Ok((streamed, own_entry));
         }
-        match self.prepare_streams(tx, family, began_here, true) {
+        // (Strict replication was asked before the group, by `finish_prepared`:
+        // refused now, the entry would halt this replica.)
+        match self.prepare_streams(tx, family, false, true) {
             Ok(streamed) => Ok((streamed, own_entry)),
             Err(e) => {
                 #[cfg(feature = "sharding_raft")]
@@ -2963,7 +2985,6 @@ impl Database {
 
     /// Forgets the DDL steps of `tx`, which stays committed though its log
     /// failed: nobody undoes them, and their intents tell the next start.
-    #[cfg(feature = "sharding_raft")]
     pub(crate) fn block_ddl_left(&self, tx: crate::core::mvcc::TxId) {
         std::mem::forget(self.block_ddl.remove(&tx));
     }
@@ -3186,6 +3207,23 @@ impl Database {
             ));
         }
         self.commit_family(tx, family)
+    }
+
+    /// Sends the peers `statements`, which this node ran outside every
+    /// transaction: what a session's temporary tables came to. As a record of
+    /// its own that nobody waits for, nor strict replication refuses: it is
+    /// done here, and the session may be gone.
+    pub(crate) fn tell_peers(&self, statements: &[String]) {
+        if statements.is_empty() || !self.replication.is_active() {
+            return;
+        }
+        let tx = self.transactions.begin();
+        // (Not marked with a client's zone, which no such statement reads.)
+        crate::core::statement_clock::for_no_client(|| {
+            statements.iter().for_each(|sql| self.replication.note_statement(tx, sql, None));
+        });
+        let _ = self.replication.commit_record(tx);
+        drop(self.commit_transaction(tx));
     }
 
     /// Writes `tx`'s replication record, if it captured anything, and ties it
@@ -3504,7 +3542,7 @@ impl Database {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         database.open_replication_storage()?;
-        replication.set_active(true);
+        replication.start_gathering(&database.transactions);
         // Numbers the key/value cache's writes, on this (the main) runtime.
         replication.ensure_kv_flusher();
 

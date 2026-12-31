@@ -93,7 +93,7 @@ pub struct Options {
     /// What the client calls itself: the `application_name` its connections
     /// are listed under in `pg_stat_activity`. `None` (the default) is
     /// `rastcp`. The server keeps the first 63 bytes. A server older than
-    /// 1.2.10 does not know the request and lists `rastcp` as before.
+    /// 1.3.0 does not know the request and lists `rastcp` as before.
     pub application_name: Option<String>,
 }
 
@@ -630,9 +630,7 @@ impl Client {
     /// [`Rows`] whose [`Rows::rows_affected`] says what it reported.
     pub async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Rows> {
         if self.sends_exec().await {
-            let request = crate::params::exec_request_with(sql, params.len(), |i, out| {
-                crate::params::push_param(out, &params[i])
-            })?;
+            let request = crate::params::exec_request_with(sql, params.len(), |i| params[i])?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
                 let answer = self.send_bytes(&request).await?;
@@ -677,9 +675,7 @@ impl Client {
     /// [`params!`](crate::params) builds them.
     pub async fn query_with(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Rows> {
         if self.sends_exec().await {
-            let request = crate::params::exec_request_with(sql, params.len(), |i, out| {
-                crate::params::push_param(out, &params[i].to_param())
-            })?;
+            let request = crate::params::exec_request_with(sql, params.len(), |i| params[i].to_param())?;
             // `None`: too long to render from a request; sent as text.
             if let Some(request) = request {
                 let answer = self.send_bytes(&request).await?;

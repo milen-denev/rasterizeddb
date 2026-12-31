@@ -48,6 +48,30 @@ Every non-text type also reads from text, so a column selected as
 `col::text` reads back as its own type: `"2026-01-02"` as a `Date`,
 `"{1,2}"` as a `Vec<i64>`.
 
+## Numbers in expressions
+
+A value is sent as a literal, and a bare `5` is an `INTEGER`. Beside a column
+that is what an index lookup reads, and the column says the type. Where no
+column does, the client writes the parameter's own type, so that
+`Numeric::new("5")?` in `SELECT $1 / 2` gives `2.5`:
+
+* a whole [`Numeric`](crate::Numeric) is `5::numeric` in arithmetic, in a
+  call, in a `CASE` branch and as a select item;
+* an `i64` (also `u32`, and a `u64` or `i128` that fits) is `5::bigint` in
+  arithmetic, beside `<<`, `>>`, `&`, `|`, `#` and `~`, and anywhere in a
+  select list, `GROUP BY`, `HAVING` or `ORDER BY`, so `$1 * 100000` does not
+  overflow an `INTEGER` and `$1 << 40` is not computed in 32 bits;
+* an `f64` that is `NaN` or infinite is `'NaN'::float8` in the same places as
+  a `Numeric`.
+
+It stays bare in a comparison, an `IN` list, an `INSERT`'s row, `LIMIT` and
+`OFFSET`, as the places of `round` and `trunc`, beside a date or an interval
+written out (`'2026-01-01'::date + $1`), and in `SET n = n + $1`. An `i64`
+stays bare in a `SUM` too, whose result over a `BIGINT` would be a `NUMERIC`,
+and alone in a call of a `WHERE`. A `date` column takes no `Numeric`:
+`day + $1` needs an integer. A finite `f64` is always the exact decimal
+of its digits. A cast you write (`$1::int`) is left as it is.
+
 ## `jsonb`, arrays, `bytea` and `NUMERIC`
 
 The native protocol sends a cell's bytes and a type tag. The server tags

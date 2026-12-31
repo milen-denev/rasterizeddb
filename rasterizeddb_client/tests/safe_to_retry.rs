@@ -75,7 +75,7 @@ async fn bounded<F: std::future::Future<Output = ()>>(f: F) {
         .expect("the test did not finish within 60 s")
 }
 
-/// Catches a `57P03` of a gateway before 1.2.10, which may stand for a
+/// Catches a `57P03` of a gateway before 1.3.0, which may stand for a
 /// statement that ran, being run a second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn not_now_is_safe_only_from_a_gateway_that_promises_it() {

@@ -82,7 +82,7 @@ export RASTERIZEDDB_PG_PASSWORD=change-me
 docker compose up -d --build
 
 # later, a new version of the server:
-RASTERIZEDDB_VERSION=1.2.10 docker compose up -d --no-deps server
+RASTERIZEDDB_VERSION=1.3.0 docker compose up -d --no-deps server
 ```
 
 - **What waits.** A statement outside a transaction, and a new login, for up to `shard_down_wait_secs` (30 in `gateway.conf`). The time counts from the server's stop. Raise it when your server takes longer to stop and start.

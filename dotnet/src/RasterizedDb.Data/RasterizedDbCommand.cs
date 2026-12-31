@@ -205,7 +205,9 @@ public sealed class RasterizedDbCommand : DbCommand
         foreach (ref readonly var span in parsed.Spans.AsSpan())
         {
             writer.Write(sql[copied..span.Start]);
-            ParameterFor(parsed, span.Parameter, items).WriteLiteral(writer);
+            var parameter = ParameterFor(parsed, span.Parameter, items);
+            parameter.WriteLiteral(writer);
+            writer.Write(parameter.Cast(span.Keeps));
             copied = span.End;
         }
 
@@ -214,7 +216,8 @@ public sealed class RasterizedDbCommand : DbCommand
 
     /// <summary>
     /// The EXEC request: the text with its placeholders, each parameter's literal once, and where each
-    /// placeholder sits. All integers little endian:
+    /// placeholder sits. The cast a value needs in one place is written on the placeholder there: the value
+    /// has one literal. All integers little endian:
     /// <code>
     /// u32 sql_len, sql
     /// u16 n_literals, per literal: u32 len, bytes
@@ -222,7 +225,7 @@ public sealed class RasterizedDbCommand : DbCommand
     /// </code>
     /// </summary>
     /// <returns>False when the statement cannot travel this way (too many parameters, or it renders past what a server reads): send it as text.</returns>
-    private bool TryWriteExec(ByteWriter writer, ParsedSql parsed)
+    internal bool TryWriteExec(ByteWriter writer, ParsedSql parsed)
     {
         var spans = parsed.Spans;
         var count = parsed.ParameterCount;
@@ -233,8 +236,23 @@ public sealed class RasterizedDbCommand : DbCommand
 
         var sql = parsed.Utf8;
         writer.Write("\u0001EXEC;"u8);
-        writer.WriteUInt32((uint)sql.Length);
-        writer.Write(sql);
+        var textAt = writer.Length;
+        writer.WriteUInt32(0);
+        var copied = 0;
+        foreach (ref readonly var span in spans.AsSpan())
+        {
+            var cast = span.Keeps == Keeps.Bare ? default : ParameterFor(parsed, span.Parameter).Cast(span.Keeps);
+            if (!cast.IsEmpty)
+            {
+                writer.Write(sql.AsSpan(copied, span.End - copied));
+                writer.Write(cast);
+                copied = span.End;
+            }
+        }
+
+        writer.Write(sql.AsSpan(copied));
+        var textLength = writer.Length - textAt - 4;
+        writer.PatchUInt32(textAt, (uint)textLength);
         writer.WriteUInt16((ushort)count);
 
         Span<int> lengths = count <= 64 ? stackalloc int[count] : new int[count];
@@ -255,16 +273,18 @@ public sealed class RasterizedDbCommand : DbCommand
             writer.PatchUInt32(lengthAt, (uint)lengths[i]);
         }
 
-        long rendered = sql.Length;
+        long rendered = textLength;
+        var shift = 0;
         writer.WriteUInt16((ushort)spans.Length);
         foreach (ref readonly var span in spans.AsSpan())
         {
             var target = writer.GetSpan(10);
-            BinaryPrimitives.WriteUInt32LittleEndian(target, (uint)span.Start);
-            BinaryPrimitives.WriteUInt32LittleEndian(target[4..], (uint)span.End);
+            BinaryPrimitives.WriteUInt32LittleEndian(target, (uint)(span.Start + shift));
+            BinaryPrimitives.WriteUInt32LittleEndian(target[4..], (uint)(span.End + shift));
             BinaryPrimitives.WriteUInt16LittleEndian(target[8..], (ushort)span.Parameter);
             writer.Advance(10);
             rendered += lengths[span.Parameter] - (span.End - span.Start);
+            shift += span.Keeps == Keeps.Bare ? 0 : ParameterFor(parsed, span.Parameter).Cast(span.Keeps).Length;
         }
 
         return rendered <= MaxRendered;

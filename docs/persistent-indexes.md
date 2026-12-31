@@ -1054,7 +1054,7 @@ v2-trigger signal (§16). Otherwise memory pressure would turn cheap reopens
 into rebuilds just as the system churns.
 
 
-**Several at once (1.2.10).** A server stops every one of its databases
+**Several at once (1.3.0).** A server stops every one of its databases
 first (what a clean stop records, replication, then vacuum, backfills and
 idle watchers everywhere) and then seals all their file sets together
 (`index_checkpoint::seal_stopped`), each as a task of its own, the most
@@ -1069,7 +1069,7 @@ checkpoint then works on up to 8 logs at once and leaves out a log that holds
 no record.
 
 
-**Written as a stream (1.2.10).** Steps 5 and 6 above no longer build the
+**Written as a stream (1.3.0).** Steps 5 and 6 above no longer build the
 snapshot in memory first: `index_store::snapshot_file` writes each section
 into `.ixs.tmp` as its index is read out, 256 KiB at a time, and fills in
 afterwards what is known only then: a section's entry count, and the header,
@@ -1080,7 +1080,7 @@ older release reads the file. What a seal holds is the filter's image, a hash
 index's keys while they are sorted, and one piece. A key/value table's
 snapshot is one value in its store and is still built whole.
 
-**A short tail (1.2.10).** A stop asks each changed file set first whether
+**A short tail (1.3.0).** A stop asks each changed file set first whether
 its last snapshot still stands (`index_store::seal::kept_base`): the word is
 `Dirty`, this instance loaded or published the snapshot, nothing was revoked,
 the marker log ends in the `CLEAN` a crash delta would extend, the files only
@@ -1150,7 +1150,7 @@ instance's shared handles).
   admission, and a session whose read then fails while its server is ending
   terminates; nothing is raced on the statement path, which an earlier
   version paid ~0.7% for), then `shutdown::seal_all` runs per database
-  `Database::seal_for_shutdown` (since 1.2.10 all databases together, see
+  `Database::seal_for_shutdown` (since 1.3.0 all databases together, see
   "Several at once"): replication off, every instance quiesced
   (vacuum, the filter loop, the watcher and the providers' landing stopped,
   vacuum joined), then a mandatory seal of every file set, up to the core
@@ -2253,7 +2253,7 @@ from `feat/secondary-indexes` at `7fc0dd0`, where `reload_table` is
 
 **Modes.** One lock per table name, in the table space `RowLocks` already keeps
 for `LOCK TABLE` (`TableLockMode`, `row_locks.rs:55`; `table_blockers`, `:584`),
-widened to five modes (X since 1.2.10). A PostgreSQL mode with no exact match maps to a
+widened to five modes (X since 1.3.0). A PostgreSQL mode with no exact match maps to a
 stricter one, never a weaker one.
 
 | Mode | Taken by | Conflicts with |

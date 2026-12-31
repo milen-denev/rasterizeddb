@@ -17396,8 +17396,7 @@ fn arbiter_constraint_columns(database: &Database, table_name: &str, name: &str)
 /// among them, named `<table>_pkey`), a single-column `PRIMARY KEY`
 /// (`<table>_pkey`), or an inline `UNIQUE` column (`<table>_<column>_key`).
 /// `None` when no live constraint has that name.
-
-fn constraint_columns(
+pub(crate) fn constraint_columns(
     schema: &crate::core::row::schema::TableSchema,
     table_name: &str,
     name: &str,
@@ -19625,9 +19624,16 @@ fn typed_literal_arithmetic(text: &str) -> bool {
         "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME", "TIMETZ", "INTERVAL", "WITH", "WITHOUT", "ZONE",
         "YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES",
         "SECOND", "SECONDS", "WEEK", "WEEKS", "TO",
+        // `f = '5'::float8 / 2`, a bound float: read as one quoted literal
+        // it was computed for every row, and used no index.
+        "FLOAT8", "REAL", "DOUBLE", "PRECISION",
     ];
+    // Beside a float only (`'5'::float8 * 2::bigint`): without one the other
+    // tests know such arithmetic, and `'1'::int + 1` is left as written.
+    const NUMBERS: &[&str] = &["BIGINT", "INTEGER", "INT", "SMALLINT", "NUMERIC", "DECIMAL"];
     let b = text.as_bytes();
     let (mut i, mut typed, mut operator, mut operands) = (0, false, false, 0usize);
+    let (mut number, mut float) = (false, false);
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() || c == b'(' || c == b')' {
@@ -19656,15 +19662,20 @@ fn typed_literal_arithmetic(text: &str) -> bool {
                 i += 1;
             }
             let word = &text[start..i];
-            if !WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+            let one_of = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+            if one_of(NUMBERS) {
+                number = true;
+            } else if one_of(WORDS) {
+                typed = true;
+                float |= one_of(&["FLOAT8", "REAL", "DOUBLE"]);
+            } else {
                 return false;
             }
-            typed = true;
         } else {
             return false;
         }
     }
-    typed && operator && operands >= 2
+    typed && operator && operands >= 2 && (float || !number)
 }
 
 fn literal_arithmetic(text: &str) -> bool {
@@ -19701,6 +19712,9 @@ mod typed_literal_arithmetic_tests {
             "date('1995-01-01') + interval '1' year",
             "timestamp '2020-01-01 00:00:00' - interval '1 day'",
             "'1997-07-01'::date + interval '3 months'",
+            "'5'::float8 / 2",
+            "'5'::float8 * 2::bigint",
+            "2::numeric * '5'::real",
         ] {
             assert!(typed_literal_arithmetic(yes), "{yes}");
         }
@@ -19712,6 +19726,10 @@ mod typed_literal_arithmetic_tests {
             "'a' || 'b'",
             "'1' :: int + 1",
             "'x'::text + interval '1 day'",
+            "'5'::float8",
+            "'5'::float8 / f",
+            "'5'::float8 * f::bigint",
+            "'1997-07-01'::date + 1::bigint",
         ] {
             assert!(!typed_literal_arithmetic(no), "{no}");
         }
@@ -19726,6 +19744,14 @@ mod typed_literal_arithmetic_tests {
         assert_eq!(c("'1997-07-01'::date + interval '3' month"), "'1997-07-01'::date + '3 month'::interval");
         // `YEAR TO MONTH` is left for the parser to refuse.
         assert_eq!(c("interval '1-2' year to month"), "'1-2'::interval year to month");
+    }
+
+    #[test]
+    fn arithmetic_over_a_typed_number_is_folded() {
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 / 2"), "f = '2.5'::float8");
+        assert_eq!(fold_constants_in_predicate("b = 5000000::bigint * 100000"), "b = 500000000000");
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 * 2::bigint"), "f = '10'::float8");
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 * 2::numeric"), "f = '10'::float8");
     }
 
     #[test]
@@ -31090,7 +31116,7 @@ async fn alter_table_action(
         // A foreign key's rows checked now, as `ADD` would have checked
         // them without `NOT VALID` (23503 for the first orphan, and nothing
         // written); its record says so then. One that does not say it was
-        // added `NOT VALID` is checked all the same: a release before 1.2.10
+        // added `NOT VALID` is checked all the same: a release before 1.3.0
         // kept no mark of it. A CHECK is the same. A UNIQUE or
         // primary key was checked when it was added: a no-op. A name no
         // constraint has is 42704, as in PostgreSQL (P4 round 3): reported as
@@ -33413,7 +33439,7 @@ async fn alter_table_action(
                         if !rows_go_to_groups(database, tx) && row_count > 0 {
                             return ddl_error(&format!(
                                 "0A000: ALTER TABLE … DROP NOT NULL is not supported on column-only table \"{}\" while rows wait in its \
-                                 row files: they are not moved into row groups until every member of the Raft group runs 1.2.10",
+                                 row files: they are not moved into row groups until every member of the Raft group runs 1.3.0",
                                 plan.table_name
                             ));
                         }
@@ -34099,13 +34125,8 @@ async fn execute_drop_index(sql: &str, database: &Arc<Database>) -> Option<Vec<u
     // Index names are database-wide: the table is found by a metadata walk
     // (no lock), then locked ACCESS EXCLUSIVE (a late find, §7) and read
     // again under the lock, which a concurrent DROP INDEX may have beaten.
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.secondary_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)) {
-            found = Some(table.to_string());
-        }
-    });
-    let table_name = found?;
+    let table_name =
+        database.index_table(&name, |schema| schema.secondary_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)))?;
     let table = match database.table_for(&table_name, owner(), TableMode::AccessExclusive).await {
         Ok(table) => table?,
         Err(e) => return Some(ddl_error(&e)),
@@ -34154,13 +34175,7 @@ async fn execute_drop_unique_index(sql: &str, database: &Arc<Database>, tx: TxId
     let is_it = |k: &crate::core::rql::unique_key::UniqueKey| {
         !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(&name)
     };
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.unique_keys.iter().any(is_it) {
-            found = Some(table.to_string());
-        }
-    });
-    let table_name = found?;
+    let table_name = database.index_table(&name, |schema| schema.unique_keys.iter().any(is_it))?;
     let table = match database.table_for(&table_name, owner(), TableMode::AccessExclusive).await {
         Ok(table) => table?,
         Err(e) => return Some(ddl_error(&e)),
@@ -34247,12 +34262,7 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
 
     // Index names are database-wide, so the table holding it is found rather
     // than named.
-    let mut found: Option<String> = None;
-    database.each_schema(|table, schema| {
-        if found.is_none() && schema.path_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)) {
-            found = Some(table.to_string());
-        }
-    });
+    let found = database.index_table(&name, |schema| schema.path_indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&name)));
 
     let Some(table_name) = found else {
         // An index a constraint owns is refused, as PostgreSQL refuses it:
@@ -37010,7 +37020,12 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
             true => crate::core::rql::replicated_values::drawn::without_answer(sql),
             false => sql,
         };
-        database.replication.note_statement(tx, sent, table);
+        // (Outside every transaction nothing takes it from there to a peer:
+        // who runs one so sends it, `Database::tell_peers`. Nor is a client's
+        // sent that reads as a word between the nodes: it drops nothing.)
+        if tx != crate::core::mvcc::transaction::FROZEN_TX && !crate::core::rql::sequence_catalog::is_a_counters(sent) {
+            database.replication.note_statement(tx, sent, table);
+        }
         // A shard's Raft group carries schema changes as statements, in
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]
@@ -37151,6 +37166,10 @@ fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
     };
     if !sql.contains(SESSION_TABLE_PREFIX) {
         return false;
+    }
+    // (The tables a TRUNCATE names are not in its lock set.)
+    if let QueryPurpose::Truncate(sql) = query {
+        return matches!(crate::core::rql::truncate::parse(sql), Some(Ok(t)) if !t.tables.is_empty() && t.tables.iter().all(|name| gone(name)));
     }
     let mut written = crate::core::rql::lock_set::statement_lock_set(sql)
         .into_iter()
@@ -37714,6 +37733,11 @@ async fn insert_row_resolved(
         },
         None => None,
     };
+    // Its conflict, on a peer, could only be with another row's number.
+    let by_its_number = drawn_rewrite.is_some()
+        && target
+            .as_ref()
+            .is_some_and(|t| crate::core::rql::replicated_values::drawn::conflicts_by_a_number(database.id, row_data, t.schema()));
     let (row_data, query) = match drawn_rewrite.as_deref() {
         Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
         _ => (row_data, query),
@@ -38078,7 +38102,7 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            let text = row_data.statement_text_ref();
+            let text = if by_its_number { std::borrow::Cow::Borrowed(row_data.query.as_str()) } else { row_data.statement_text_ref() };
             let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
             note_write(&database, tx, depth, &text, Some(table_name));
             if let Some(row) = returned_row {
@@ -38618,15 +38642,24 @@ async fn execute_with_need_inner(
                     };
                 }
             }
-            let response = match Box::pin(execute_drop_index(sql, &database)).await {
-                Some(response) => response,
-                None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+            use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+            let run = async {
+                match Box::pin(execute_drop_index(sql, &database)).await {
                     Some(response) => response,
-                    None => Box::pin(execute_drop_path_index(sql, &database)).await,
-                },
+                    None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+                        Some(response) => response,
+                        None => Box::pin(execute_drop_path_index(sql, &database)).await,
+                    },
+                }
+            };
+            // The other members are told whose index it was.
+            let (response, sent) = match database.index_drop(sql) {
+                IndexDrop::Written(sent) => (run.await, sent),
+                IndexDrop::OfTemporary { table, sent } => (with_own_temporaries(vec![table], run).await, Some(sent)),
+                IndexDrop::NotHere => (ddl_ok(0), None),
             };
             if response.first() != Some(&3) {
-                note_write(&database, tx, depth, sql, None);
+                note_write(&database, tx, depth, sent.as_deref().unwrap_or(sql), None);
             }
             return response;
         }
@@ -39945,14 +39978,14 @@ async fn execute_with_need_inner(
                                         Ok(left) if left.rows == 0 && left.closed => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",
-                                            format!("a server before 1.2.10 cannot read \"{name}\": what was deleted from its row groups stays on record here"),
+                                            format!("a server before 1.3.0 cannot read \"{name}\": what was deleted from its row groups stays on record here"),
                                         ),
                                         Ok(left) if left.rows > 0 => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",
                                             format!(
                                                 "\"{name}\" keeps {} deleted rows in its row groups that a transaction may still see; \
-                                                 a server before 1.2.10 cannot read the table until VACUUM FULL has run without one",
+                                                 a server before 1.3.0 cannot read the table until VACUUM FULL has run without one",
                                                 left.rows
                                             ),
                                         ),
@@ -42055,21 +42088,22 @@ async fn execute_query_rows_body(
                 .and_then(|limit| usize::try_from(limit.saturating_add(offset)).ok())
                 .filter(|cap| *cap > 0 && *cap <= 100_000)
                 .map(|cap| {
+                    // The indexes propose rows the search finds: every row
+                    // of the answer is one only while the search is a
+                    // condition of the clause that all its rows meet.
+                    let search = if *descending { crate::core::search::sql::search_condition(&query_row.where_clause) } else { None };
                     std::sync::Arc::new(crate::core::vector::NearestKeep {
                         where_clause: query_row.where_clause.as_str().into(),
                         key: key.clone(),
                         schema: slot_schema.to_vec(),
                         cap,
                         ties: !rest.is_empty(),
-                        // The indexes propose rows the search finds: every
-                        // row of the answer is one only while the search is
-                        // a conjunct of the clause, which a clause with no
-                        // `OR` and no `NOT` is known to be.
-                        index_top: *descending
-                            && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
+                        index_top: search.is_some(),
                         // Another condition turns some of them away:
                         // more are asked for at once.
-                        top_factor: if crate::core::search::sql::has_and(&query_row.where_clause) { 16 } else { 4 },
+                        top_factor: if search == Some(true) { 4 } else { 16 },
+                        alone: search == Some(true),
+                        every: false,
                         top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
@@ -42158,6 +42192,8 @@ async fn execute_query_rows_body(
                             ties: k.ties,
                             index_top: false,
                             top_factor: 0,
+                            alone: false,
+                            every: false,
                             top_cut: std::sync::atomic::AtomicBool::new(false),
                         })
                     });
@@ -42178,7 +42214,8 @@ async fn execute_query_rows_body(
             {
                 // Twelve times as many first: another condition that keeps
                 // one row in twenty still fills the page from them. Then
-                // the rows.
+                // every row the search finds and the others keep, each
+                // read and scored: a page is short only when no more match.
                 for factor in [48usize, 0] {
                     if factor == 0 {
                         SEARCH_TOP_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -42193,6 +42230,8 @@ async fn execute_query_rows_body(
                         ties: top.ties,
                         index_top: factor != 0,
                         top_factor: factor,
+                        alone: top.alone,
+                        every: factor == 0,
                         top_cut: std::sync::atomic::AtomicBool::new(false),
                     });
                     scanned = crate::core::vector::nearest_scope(Some(keep.clone()), crate::core::row::shaped::scope(shaped_by_scan.clone(), source.query_bytes_reporting(

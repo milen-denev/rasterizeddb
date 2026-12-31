@@ -199,6 +199,8 @@ await db.close();
 
 Values are never pasted into the SQL text. They travel as separate literals, and the server reuses its parse of the statement text.
 
+A `bigint` keeps its type in arithmetic, beside a bit operator and in a select list: `${5000000n} * 100000` does not overflow an `INTEGER`, and `${1n} << 40` is not computed in 32 bits. In a `SUM` it stays a plain number, because the sum of a `BIGINT` is a `NUMERIC`. JavaScript has one type for 5 and 5.0, so a whole `number` is sent as an integer, and `${5} / 2` is 2. Where a fraction is wanted, write the type: `${5}::numeric / 2` or `${5}::float8 / 2`. A decimal passed as a string needs the cast too.
+
 Outside a transaction, statements share a few multiplexed connections (`rastcp/2`), many in flight on each, so `Promise.all` over thousands of queries does not need a large pool. Transactions take a connection of their own from the pool.
 
 A session statement (`SET`, `SET ROLE`, `PREPARE`, `pg_advisory_lock`) needs a connection of its own, so the server refuses it on a multiplexed one: run it inside a transaction or in a `script`. Settings made in a transaction end with it. A connection whose session was changed is closed when it is given back, so the next caller never finds another's settings.
@@ -240,7 +242,7 @@ A connection that the server closed while it was idle is replaced, and a stateme
 |---|---|
 | `40001` (serialization failure), `40P01` (deadlock) | true |
 | no connection could be opened, or it closed before the statement was sent | true |
-| `57P03` from a gateway that says its refusals are exact (1.2.10 and later) | true |
+| `57P03` from a gateway that says its refusals are exact (1.3.0 and later) | true |
 | `57P03` from anything else | false |
 | `57P01`, `08006`, `08007`, a timeout, a connection lost after the statement was sent, a lost `COMMIT` | false |
 
@@ -291,7 +293,7 @@ const db = connect({
 | `replicas` | read replicas: URLs or configs that inherit this one |
 | `user`, `password` | log in with SCRAM-SHA-256, bound to the TLS session (`tls-exporter`) |
 | `database`, `role` | the database, and the role a trust connection runs as |
-| `applicationName` | what `pg_stat_activity` lists the connections as (in a URL too); `rastcp` by default, and always on servers before 1.2.10 |
+| `applicationName` | what `pg_stat_activity` lists the connections as (in a URL too); `rastcp` by default, and always on servers before 1.3.0 |
 | `tls` | `{ trust: 'system' \| 'ca' \| 'pinned' \| 'any', ca, fingerprints, cert, key, servername }`; TLS 1.3 only |
 | `pool` | `{ max, multiplex, multiplexConnections, multiplexDepth, idleTimeout }` |
 | `bigint` | `'bigint'` (default), `'number'` or `'string'` |

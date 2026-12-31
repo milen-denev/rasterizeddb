@@ -184,7 +184,7 @@ before stamping it (an update already does). In a database that has a slot:
 - A slot is not copied to a standby or a promoted replica: after a
   failover the consumer creates its slot again on the new primary.
 - **Large transactions.** With a durable slot a transaction of any size is
-  captured, committed and sent in bounded memory (before 1.2.10 its changes
+  captured, committed and sent in bounded memory (before 1.3.0 its changes
   were held whole, several times over, and past 1 GiB as text they could be
   missing from the stream). In a database that has only temporary slots, or
   is in memory, the changes of an open transaction still wait in memory until

@@ -43,7 +43,7 @@ the file. A dash in a key means the same as an underscore.
 | `fixed_shard` | off | Send every session to this one shard, with no routing: G0's mux floor. |
 | `relay` | `off` | `tcp:<host:port>`: a pure byte relay to one address, with no parsing at all (G0's floor). |
 | `max_sessions` | `100000` | Above this, a new connection gets `53300`. |
-| `max_in_flight` | `4096` | Requests in flight per mux connection. On a gateway with `user_routing` one database has a quarter of them for statements that start, and half for those inside transactions open on the shard, and for the rows of a running `COPY`. A statement past that waits as for `database_max_in_flight`, then gets `53400`; inside a transaction or a running `COPY` that ends the session. Shards before 1.2.10 run at most 256 at once per connection: keep it at 512 or below with those. |
+| `max_in_flight` | `4096` | Requests in flight per mux connection. On a gateway with `user_routing` one database has a quarter of them for statements that start, and half for those inside transactions open on the shard, and for the rows of a running `COPY`. A statement past that waits as for `database_max_in_flight`, then gets `53400`; inside a transaction or a running `COPY` that ends the session. Shards before 1.3.0 run at most 256 at once per connection: keep it at 512 or below with those. |
 | `max_message_bytes` | 256 MiB | The largest client message, up to 1000 MiB. The statement of a larger one fails with `54000`; the connection lives. Before the login a message may be 64 KiB, and a larger one ends the connection. |
 | `max_batch_bytes` | 256 MiB | Pipelined extended messages without a Sync, up to 1000 MiB. A larger batch fails with `54000` and nothing of it runs; the connection lives. Only when a Flush already sent its first part to a shard is the connection closed, so that the shard rolls that part back. |
 | `large_message_memory` | `0` (1 GiB, or a quarter of what the process may use when that is less) | What the whole gateway holds of client messages and batches over 1 MiB, of answers its clients have not read, and of what sessions keep. What the process may use is its cgroup's limit (`MemoryMax` of its unit), or the machine's memory. Memory for a message is taken as its bytes arrive. A message counts once, but takes up to three times its size while it is sent to its shard: allow for that when you set a value. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. While several databases use this memory, one gets no more than it leaves free, so that there is always some for a database that holds none. |
@@ -63,16 +63,16 @@ the file. A dash in a key means the same as an underscore.
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `consistent_fanout_mode` | `barrier` | What `SET rdb.consistent_fanout = on` means: `barrier` or `hlc` (below). |
-| `commit_clock` | `on` | A two-phase commit gets one timestamp on all its shards. With a shard older than 1.2.10 in it, the transaction commits without one; while many such commits run, `off` spares that shard the prepare of parts that only read. |
+| `commit_clock` | `on` | A two-phase commit gets one timestamp on all its shards. With a shard older than 1.3.0 in it, the transaction commits without one; while many such commits run, `off` spares that shard the prepare of parts that only read. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
 | `template_cache_per_core`, `template_cache_shared` | 4096, 65536 | Sizes of the route-template caches. |
-| `schema_check` | `on` | Statements are refused by a shard whose schema has changed since they were routed, and routed again ([After a schema change](#after-a-schema-change)). `off`: as before 1.2.10, a template is kept until a shard contradicts it with `RDB02`. |
+| `schema_check` | `on` | Statements are refused by a shard whose schema has changed since they were routed, and routed again ([After a schema change](#after-a-schema-change)). `off`: as before 1.3.0, a template is kept until a shard contradicts it with `RDB02`. |
 | `auth_cache_secs` | `60` | How long role keys fetched from a shard are kept. They serve only a login whose shard does not answer within a second: every other login asks the shard. |
 | `admin` | off | `host:port` for `GET /metrics` (Prometheus text) and a plain-text dump of `SHOW GATEWAY`. |
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
 | `drain_secs` | `30` | How long a drain (SIGTERM, or a handover) waits for what is still open: PostgreSQL and native sessions, Redis connections, API requests and, at a handover, forwarded connections. What is left then is closed, sessions with `57P01`. |
-| `handover_store_wait_secs` | `120` | At a handover, how long the new process waits for the running one to close the configuration store, from that one's last sign of life (every 5 s since 1.2.10). |
-| `handover_linger_secs` | `3600` | After a handover, how long the old process keeps the sessions it has (Unix, 1.2.10 on both sides). `0`: it drains at once. |
+| `handover_store_wait_secs` | `120` | At a handover, how long the new process waits for the running one to close the configuration store, from that one's last sign of life (every 5 s since 1.3.0). |
+| `handover_linger_secs` | `3600` | After a handover, how long the old process keeps the sessions it has (Unix, 1.3.0 on both sides). `0`: it drains at once. |
 | `handover_linger_spread_secs` | `300` | Over how long it closes its idle sessions after that, a few at a time. |
 | `shard_timeout_ms` | `0` (none) | A request timeout towards shards. |
 | `shard_statement_timeout_secs` | `900` | How long one statement waits for its shard's answer. Past it the gateway cancels the statement on the shard, closes that session there, frees its turn under `database_max_in_flight` and answers `57014` (inside a transaction the session ends: its outcome is unknown). A native session is closed: a query running there ends, and a write is finished within the shard's own limits (its `statement_timeout`; 60 seconds for a tenant's that has none). `0`: no limit. |
@@ -83,7 +83,7 @@ the file. A dash in a key means the same as an underscore.
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
 | `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
-| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables or sequences, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.2.10. |
+| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables or sequences, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.3.0. |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -155,11 +155,11 @@ does on SIGTERM (`drain_secs`) and exits 0.
 - **From and to 1.2.7 to 1.2.9** the handover passes the SQL listeners only;
   the other listeners refuse connections for a moment.
 - `rasterizeddb_gateway --supports handover` exits 0 on a build that has
-  this (`handover-link`: as of 1.2.10, `check-config`). Ask the *running*
+  this (`handover-link`: as of 1.3.0, `check-config`). Ask the *running*
   binary before signalling: an older one is killed by SIGUSR2. The cloud
   update agent does, and restarts the unit otherwise.
 
-##### Sessions that stay (`handover_linger_secs`, since 1.2.10)
+##### Sessions that stay (`handover_linger_secs`, since 1.3.0)
 
 After a handover both processes run: new connections go to the new one, and
 the old one serves the sessions it had until their clients close them. A
@@ -253,13 +253,13 @@ change) from dropped statements into a pause:
   `busy` counts the sessions locked to the shard (per-user shards,
   `fixed_shard`) and every session routed by statement.
 
-  Since 1.2.10:
+  Since 1.3.0:
 
   - `{"secs": 60, "until_restarted": true}` ends the hold by itself once
     the shard was restarted and answers: it draws a number at each start,
     and a gateway asks for it every 50 ms. A connection that is only lost
     ends no hold. `until_restarted` in the status says whether it is so; a
-    shard before 1.2.10 has no such number, and the hold ends at its time or
+    shard before 1.3.0 has no such number, and the hold ends at its time or
     when it is deleted.
   - `{"secs": 60, "renew": true}` makes the hold in force last that long
     from now, and answers `409` when there is none. (A plain `PUT` places a
@@ -271,7 +271,7 @@ change) from dropped statements into a pause:
     not wait for them: they have a temporary table or sequence, a session advisory lock or
     a `WITH HOLD` cursor on the shard (`session_state_lost`). It is null when
     the gateway does not know: with `session_state_lost = keep`, or while the
-    process it took over from does not answer. A shard before 1.2.10 tells
+    process it took over from does not answer. A shard before 1.3.0 tells
     nothing, and none of its sessions are counted.
   - `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends the
     sessions whose transaction, or single statement, has run that long. A
@@ -325,7 +325,7 @@ seen. A gateway restarted with an older map refuses to start.
 
 Update one at a time, and one kind after the other. Either order is safe:
 in the mixed pairs that were tried, one kind of statement failed that works
-with 1.2.9 on both sides: a 1.2.10 shard refuses a schema change in a `DO`
+with 1.2.9 on both sides: a 1.3.0 shard refuses a schema change in a `DO`
 block or a function from a 1.2.9 gateway, with a route key too (`RDB02`), if
 the map has more than one shard. Run none until both are updated.
 
@@ -415,8 +415,8 @@ The gateway tries these in order (B1a.6):
      there without a route key (`RDB02`). Sent as a statement of its own it
      goes to every shard.
    - The gateway tells the shard that its client named it (`SET
-     rdb.shard_named`, which it takes from no client). One before 1.2.10
-     does not, so until it is updated too, a 1.2.10 shard refuses these in a
+     rdb.shard_named`, which it takes from no client). One before 1.3.0
+     does not, so until it is updated too, a 1.3.0 shard refuses these in a
      `DO` block or a function even with a route key.
 3. **A route template** for the statement's shape:
    - For a prepared statement, the shape is its Parse text. Every Bind is
@@ -469,7 +469,7 @@ this gateway, another one, or their own ports.
   transaction over.
 - `schema_moves` in `SHOW GATEWAY` counts the statements routed again.
 
-Both ends need 1.2.10. An older shard is sent what it was always sent, and an
+Both ends need 1.3.0. An older shard is sent what it was always sent, and an
 older gateway asks for no check.
 
 ### Transactions
@@ -477,6 +477,9 @@ older gateway asks for no check.
 - **BEGIN.** The gateway records `BEGIN` (and any `SET LOCAL` that follows
   it) and answers it itself. It sends them to the shard together with the
   transaction's first routed statement.
+- **`standard_conforming_strings`.** The client is told when it changes, as at
+  a shard's own port. While it is `off`, a backslash in a string without `E`
+  is refused with `0A000`, by the gateway as by the shards.
 - **One shard per transaction.** A statement that would reach another shard
   is refused with `0A000`. This is stricter than the plan's READ COMMITTED
   allowance for read-only statements on other shards.
@@ -565,7 +568,7 @@ point:
 |---|---|
 | `off` (default) | Each shard at its own snapshot. |
 | `barrier` | Commit decisions wait on the anchor shard while the snapshots are taken. |
-| `hlc` | Every shard reads at one timestamp of the shards' clocks. No commit waits; the read costs one more round to the shards, and waits up to 2 s for a transaction prepared there. Needs 1.2.10 shards with `--commit-timestamps` on (the default for a shard without a Raft group). |
+| `hlc` | Every shard reads at one timestamp of the shards' clocks. No commit waits; the read costs one more round to the shards, and waits up to 2 s for a transaction prepared there. Needs 1.3.0 shards with `--commit-timestamps` on (the default for a shard without a Raft group). |
 | `on` | The gateway's `consistent_fanout_mode`. |
 
 - A read that cannot get its point fails with `40001` and can be tried again.
@@ -771,7 +774,7 @@ nothing left to discard. A COPY's rows and a `COMMIT` are never sent again.
 
 At login, and over the native protocol in its answer to the request for
 notices, the gateway reports the parameter `rdb.refusals` as `exact`: its
-`57P03` always means that the statement did not run. Gateways before 1.2.10
+`57P03` always means that the statement did not run. Gateways before 1.3.0
 do not report it, and could answer `57P03` to a `DISCARD ALL` sent ahead of a
 statement that was then stored.
 

@@ -922,8 +922,49 @@ impl Graph {
             nearest = search_layer(&inner, self.metric, &q, &nearest, 1, layer, &mut seen);
         }
         seen.iter_mut().for_each(|w| *w = 0);
-        let found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
+        let mut found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
+        if found.len() < ef {
+            // The walk ended with nodes left that no link leads to: a node
+            // keeps so many links, and rows all about as near to a few of
+            // them push each other out. Every vector is compared then.
+            found = (0..nodes as u32)
+                .filter(|&n| !inner.absent[n as usize])
+                .map(|n| (Dist(inner.distance_to(self.metric, &q, n)), n))
+                .collect();
+            found.sort_unstable();
+            found.truncate(ef);
+        }
         Some(found.into_iter().filter(|(_, n)| !inner.dead[*n as usize]).map(|(_, n)| inner.slots[n as usize]).collect())
+    }
+
+    /// The slots of every row whose vector is more like `query` than
+    /// `least` (their cosine), in no order: each vector the graph holds is
+    /// compared, none found by the walk. A row the graph has not placed yet
+    /// is among them, whatever its vector. `None` for a graph that does not
+    /// measure by cosine, a query it cannot place, or more than `cap`.
+    pub fn alike(&self, query: &[f32], least: f32, cap: usize) -> Option<Vec<u64>> {
+        if self.metric != AnnMetric::Cosine {
+            return None;
+        }
+        let q = self.prepared(query)?;
+        let inner = self.inner.read();
+        let mut out: Vec<u64> = inner.deferred.keys().copied().collect();
+        if !inner.slots.is_empty() && q.len() != inner.dims {
+            return None;
+        }
+        for (id, &slot) in inner.slots.iter().enumerate() {
+            if inner.dead[id] {
+                continue;
+            }
+            // Restored, its vector not read back yet.
+            if inner.absent[id] || 1.0 - inner.distance_to(self.metric, &q, id as u32) > least {
+                out.push(slot);
+                if out.len() > cap {
+                    return None;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// How alike `query` and the row at each of `slots` are (the cosine of
@@ -966,6 +1007,93 @@ mod tests {
         let back = Graph::restore_quantized(AnnMetric::Cosine, &bytes, graph.quantized()).unwrap();
         assert!(back.quantized());
         assert!(!Graph::restore_quantized(AnnMetric::Cosine, &bytes, false).unwrap().quantized());
+    }
+
+    /// What comparing every vector costs, for the number: run by hand,
+    /// `--ignored --nocapture`, in a release build.
+    #[test]
+    #[ignore]
+    fn the_cost_of_comparing_every_vector() {
+        const ROWS: usize = 20_000;
+        let mut rng = Rng(5);
+        let graph = Graph::with_quantized(AnnMetric::Cosine, true);
+        for i in 0..ROWS {
+            assert!(graph.insert(i as u64, &rng.vector(384)));
+        }
+        let q = rng.vector(384);
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            assert!(graph.alike(&q, 0.73, usize::MAX).unwrap().is_empty());
+        }
+        let every = started.elapsed().as_secs_f64() / 50.0;
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            graph.search(&q, 160).unwrap();
+        }
+        let walk = started.elapsed().as_secs_f64() / 50.0;
+        eprintln!("{ROWS} vectors: every one {:.3} ms ({:.1} ms per million), the walk {:.3} ms", every * 1e3, every * 1e3 * 1e6 / ROWS as f64, walk * 1e3);
+    }
+
+    /// Rows about as near to each other as any two are, all near one
+    /// direction: links that lead to most of them are dropped for nearer
+    /// ones, and a search has as many as it asks for all the same.
+    #[test]
+    fn rows_no_link_leads_to_are_found() {
+        const DIMS: usize = 384;
+        let vector = |near: f32, other: usize| {
+            let mut v = vec![0f32; DIMS];
+            v[0] = near;
+            v[1 + other % (DIMS - 1)] = (1.0 - near * near).sqrt();
+            v
+        };
+        let query = vector(1.0, 0);
+        for quantized in [false, true] {
+            let graph = Graph::with_quantized(AnnMetric::Cosine, quantized);
+            for i in 0..600usize {
+                assert!(graph.insert(i as u64, &vector(0.94 - 0.04 * i as f32 / 600.0, i)));
+            }
+            for (i, near) in [(9001usize, 0.88f32), (9002, 0.82), (9003, 0.6), (9004, 0.3), (9005, 0.1)] {
+                assert!(graph.insert(i as u64, &vector(near, i)));
+            }
+            for ef in [100, 400, 605] {
+                let found = graph.search(&query, ef).unwrap();
+                assert_eq!(found.len(), ef, "quantized: {quantized}");
+                if !quantized {
+                    assert_eq!(found[..100], (0..100).collect::<Vec<u64>>()[..], "{ef}");
+                }
+            }
+            graph.remove(0);
+            assert!(!graph.search(&query, 605).unwrap().contains(&0));
+        }
+    }
+
+    /// Every row more alike than asked is found, whatever the walk would
+    /// have found, and no deleted one; past the bound there is no answer.
+    #[test]
+    fn every_alike_row_is_found() {
+        for quantized in [false, true] {
+            let mut rng = Rng(77);
+            let data: Vec<Vec<f32>> = (0..500).map(|_| rng.vector(48)).collect();
+            let graph = Graph::with_quantized(AnnMetric::Cosine, quantized);
+            for (i, v) in data.iter().enumerate() {
+                assert!(graph.insert(i as u64, v));
+            }
+            graph.remove(3);
+            let q = data[3].clone();
+            let cosine = |v: &[f32]| dot(v, &q) / (dot(v, v).sqrt() * dot(&q, &q).sqrt());
+            let wanted: Vec<u64> = (0..500u64).filter(|i| *i != 3 && cosine(&data[*i as usize]) > 0.1).collect();
+            let sorted = |least: f32| {
+                let mut found = graph.alike(&q, least, usize::MAX).unwrap();
+                found.sort_unstable();
+                found
+            };
+            let (tight, loose) = (sorted(0.11), sorted(0.09));
+            assert!(!wanted.is_empty() && wanted.len() < 499);
+            assert!(tight.iter().all(|s| wanted.contains(s)) && wanted.iter().all(|s| loose.contains(s)));
+            assert_eq!(graph.alike(&q, 0.09, loose.len() - 1), None);
+            assert!(graph.alike(&q[..40], 0.1, usize::MAX).is_none());
+        }
+        assert!(Graph::new(AnnMetric::L2).alike(&[1.0], 0.1, 10).is_none());
     }
 
     struct Rng(u64);

@@ -681,8 +681,11 @@ where
         fail_statement(state, stream, "25006", &read_only_message("DROP INDEX")).await?;
         return Ok(true);
     }
+    // Of the indexes found, not of others with the names as written.
+    let stored: Vec<String> = names.iter().map(|name| crate::core::rql::views::quote_ident(name)).collect();
     if state.role_rights()
-        && let Some((code, message)) = Box::pin(super::privilege_statements::check(database, state, stmt)).await
+        && let Some((code, message)) =
+            Box::pin(super::privilege_statements::check(database, state, &format!("DROP INDEX {}", stored.join(", ")))).await
     {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);

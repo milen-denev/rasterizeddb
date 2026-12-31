@@ -8,7 +8,7 @@
 //! without one the tests say so and pass. Build it with `sharding_2pc`, as
 //! the releases are: writes of a reference table through a gateway are only
 //! tested on such a one. `RDB_GATEWAY_BIN` runs another gateway (an older
-//! one, against a newer shard: one before 1.2.10 does not tell the shard that
+//! one, against a newer shard: one before 1.3.0 does not tell the shard that
 //! its client named it, and DDL over a spread table's rows is refused then).
 //!
 //! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE. And
@@ -230,6 +230,12 @@ async fn simple(c: &Client, sql: &str) -> String {
     }
 }
 
+/// Whether the shards' server can prepare a transaction, which a write to
+/// more than one shard needs: one built without `sharding_2pc` answers 42601.
+async fn prepares(shard: u16) -> bool {
+    !simple(&connect(shard).await, "ROLLBACK PREPARED 'none'").await.starts_with("ERROR 42601")
+}
+
 /// The result columns of a statement prepared now, as `name:type`.
 async fn described(c: &Client, sql: &str) -> String {
     match c.prepare(sql).await {
@@ -378,7 +384,7 @@ async fn matrix(way: Way) {
     r.ddl("DROP TABLE to_ref").await;
     r.ddl("CREATE TABLE to_ref (id BIGINT PRIMARY KEY, v BIGINT)").await;
     r.ddl("SHARD REFERENCE TABLE to_ref").await;
-    let prepares = !simple(&connect(r.cluster.shards[0]).await, "ROLLBACK PREPARED 'none'").await.starts_with("ERROR 42601");
+    let prepares = prepares(r.cluster.shards[0]).await;
     for (i, c) in readers.iter().enumerate() {
         let row = format!("INSERT INTO to_ref (id, v) VALUES ({0}, {0})", i + 1);
         let got = simple(c, &row).await;
@@ -752,6 +758,12 @@ async fn no_change_goes_to_one_shard_by_a_side_way() {
         return;
     };
     let mut r = Run::new(Way::Direct, &core).await;
+    assert!(
+        prepares(r.cluster.shards[0]).await,
+        "{} was built without the feature sharding_2pc, which this test's write to a reference table needs: \
+         build rasterizeddb_core with it, or name one that has it in RDB_CORE_BIN",
+        core.display()
+    );
     let c = connect(r.cluster.gateways[0]).await;
     for sql in [
         "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, s TEXT) PARTITION BY HASH (id)",
@@ -1018,7 +1030,9 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
     };
     let mut r = Run::new(Way::Direct, &core).await;
     r.ddl_home("CREATE DATABASE solo").await;
-    r.ddl("CREATE ROLE solo_reader").await;
+    // A role belongs to the database it is made in.
+    let on_home = connect_to(r.cluster.shards[0], "solo").await;
+    on_home.simple_query("CREATE ROLE solo_reader").await.unwrap();
     let gateway = r.cluster.gateways[0];
     let c = connect_to(gateway, "solo").await;
     for (sql, want) in [
@@ -1070,6 +1084,11 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
     }
 
     r.ddl[0].simple_query("CREATE DATABASE solo").await.unwrap();
+    // What the GRANT below names, on this shard as well.
+    let on_other = connect_to(r.cluster.shards[1], "solo").await;
+    for sql in ["CREATE ROLE solo_reader", "CREATE TABLE a (id INT, v INT)"] {
+        on_other.simple_query(sql).await.unwrap();
+    }
     for sql in ["CREATE TABLE i (id INT)", "DO $$ BEGIN CREATE TABLE i (id INT); END $$", "BEGIN; CREATE TABLE i (id INT); COMMIT"] {
         let got = refused(simple(&c, sql).await);
         let _ = c.simple_query("ROLLBACK").await;
@@ -1078,6 +1097,10 @@ async fn a_schema_change_of_a_database_on_one_shard_needs_no_key() {
     // A privilege goes to both, and in a block it is refused.
     let got = simple(&c, "GRANT INSERT ON a TO solo_reader").await;
     r.check("GRANT, on both shards", got, "");
+    for (shard, c) in [("home", &on_home), ("other", &on_other)] {
+        let got = simple(c, "SELECT has_table_privilege('solo_reader', 'a', 'INSERT')").await;
+        r.check(&format!("GRANT, on both shards: the {shard} shard"), got, "t");
+    }
     simple(&c, "BEGIN").await;
     let got = simple(&c, "GRANT DELETE ON a TO solo_reader").await;
     r.check("GRANT in a block, on both shards", got.get(..11).unwrap_or(&got).to_string(), "ERROR 25001");

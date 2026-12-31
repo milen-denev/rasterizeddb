@@ -300,7 +300,7 @@ pub(super) async fn has_rows(database: &Arc<Database>, name: &str, tx: TxId) -> 
 fn not_in_a_group(table: &str) -> String {
     format!(
         "0A000: rewriting the rows of column-only table \"{table}\" is not supported yet: they wait in its row \
-         files until every member of the Raft group runs 1.2.10"
+         files until every member of the Raft group runs 1.3.0"
     )
 }
 

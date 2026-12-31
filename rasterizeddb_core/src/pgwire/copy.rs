@@ -1402,6 +1402,21 @@ where
     } else {
         copy
     };
+    // INSERT on them, before a row is asked of the client, and with none sent
+    // too: each batch asks it for the rows it has.
+    let list: Vec<String> = columns.iter().map(|(n, _)| crate::core::rql::views::quote_ident(n)).collect();
+    let insert = match list.is_empty() {
+        true => format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&table)),
+        false => format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            crate::core::rql::views::quote_ident(&table),
+            list.join(", "),
+            vec!["NULL"; list.len()].join(", ")
+        ),
+    };
+    if let Some(refusal) = Box::pin(super::privilege_statements::check(database, state, &insert)).await {
+        return Ok(Err(refusal));
+    }
     // The rows go to the table in batches of the engine's own, which no
     // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
     let unheld = match into_view {

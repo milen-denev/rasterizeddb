@@ -2830,7 +2830,8 @@ async fn tiberius_tinyint_cast_and_openjson() {
     // The cast's own value and type, at both ends of the range.
     let r = batch(&mut c, "SELECT CAST(0 AS tinyint), CAST(255 AS tinyint), CAST(N'7' AS tinyint), CAST(1.6 AS tinyint), CAST(NULL AS tinyint)").await.unwrap();
     let got: Vec<Option<u8>> = (0..5).map(|k| r[0][0].get::<u8, _>(k)).collect();
-    assert_eq!(got, [Some(0), Some(255), Some(7), Some(2), None]);
+    // A fraction is cut, as SQL Server does, not rounded.
+    assert_eq!(got, [Some(0), Some(255), Some(7), Some(1), None]);
     // Past it: an overflow, never the low byte.
     for sql in ["SELECT CAST(256 AS tinyint)", "SELECT CAST(-1 AS tinyint)", "SELECT CAST(N'300' AS tinyint)", "SELECT [Id] FROM [State] WHERE [Watermark] = CAST(999 AS tinyint)"] {
         let e = batch(&mut c, sql).await.expect_err(sql);
@@ -5735,14 +5736,19 @@ async fn tiberius_a_recursion_stops_at_its_limit() {
         let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
         assert_eq!(number(&e), Some(530), "{e}");
     }
-    let merge = "MERGE INTO rec_row AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
-                 WHEN MATCHED THEN UPDATE SET a = t.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.i)";
+    // (A MERGE sets no column its ON reads: another one.)
+    batch(&mut c, "CREATE TABLE rec_merge (a INT, b INT); INSERT INTO rec_merge VALUES (1, 0), (2, 0)").await.unwrap();
+    let merge = "MERGE INTO rec_merge AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
+                 WHEN MATCHED THEN UPDATE SET b = s.i WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.i, 0)";
     let e = batch(&mut c, &format!("{merge};")).await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
-    let count = "SELECT count(*) FROM rec_row";
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 2);
+    // Its rows, and what it set of the two that were there.
+    let held = "SELECT count(*), sum(b) FROM rec_merge";
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (2, 0));
     batch(&mut c, &format!("{merge} OPTION (MAXRECURSION 149);")).await.unwrap();
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 150);
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (150, 3));
     let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
 
@@ -6071,6 +6077,363 @@ async fn tiberius_with_in_front_of_a_merge() {
     assert_eq!(number(&e), Some(40000), "{e}");
 }
 
+/// A parameter or a variable that is a column of the table a query makes has
+/// its declared type there, a NULL too: a MERGE's sources and CTEs, each a
+/// table filled first, and SELECT INTO. It was text (`s.k + 1`: 50000).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_parameter_keeps_its_type_in_a_made_table() {
+    let s = start();
+    let pg = postgres(&s).await;
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Mp (Id int PRIMARY KEY, V int); INSERT INTO Mp VALUES (1, 10), (2, 20)").await.unwrap();
+    let mut want = 20;
+    for source in [
+        "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (VALUES (@P1)) AS s(k) ON t.Id = s.k + 1",
+        "MERGE Mp AS t USING (SELECT @P1 AS k UNION ALL SELECT @P1 + 40) AS s ON t.Id = s.k + 1",
+        "WITH n AS (SELECT @P1 AS i) MERGE Mp AS t USING (SELECT i + 1 AS k FROM n) AS s ON t.Id = s.k",
+    ] {
+        let sql = format!("{source} WHEN MATCHED THEN UPDATE SET V = V + @P2;");
+        let n = c.execute(sql.as_str(), &[&1i32, &5i32]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(n.total(), 1, "{sql}");
+        want += 5;
+        let r = batch(&mut c, "SELECT V FROM Mp WHERE Id = 2").await.unwrap();
+        assert_eq!(int(&r[0]), [want], "{sql}");
+    }
+    // A NULL is one of its type: it matches nothing, and fails nothing.
+    let n = c
+        .execute(
+            "MERGE Mp AS t USING (SELECT @P1 AS k) AS s ON t.Id = s.k + 1 WHEN MATCHED THEN UPDATE SET V = 0;",
+            &[&Option::<i32>::None],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n.total(), 0);
+
+    let names = ["i", "b", "s", "d", "n", "t", "u", "vb", "bi"];
+    let types = "@i int, @b bigint, @s smallint, @d decimal(9, 2), @n nvarchar(20), @t datetime2, @u uniqueidentifier, @vb varbinary(8), @bi bit";
+    let values = [
+        ("5", "6", "7", "1.50", "N'007'", "'2024-01-02 03:04:05.5'", "'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "0x0102", "1"),
+        ("NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"),
+    ];
+    let list = names.map(|n| format!("@{n} AS {n}")).join(", ");
+    let made = [
+        "integer",
+        "bigint",
+        "smallint",
+        "numeric(9,2)",
+        "character varying(20)",
+        "timestamp without time zone",
+        "uuid",
+        "bytea",
+        "boolean",
+    ];
+    for (k, v) in values.iter().enumerate() {
+        let v = [v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8];
+        let given = names.iter().zip(v).map(|(n, v)| format!("@{n} = {v}")).collect::<Vec<_>>().join(", ");
+        let declared = types
+            .split(", @")
+            .zip(v)
+            .map(|(d, v)| format!("DECLARE @{} = {v};", d.trim_start_matches('@')))
+            .collect::<String>();
+        for (table, sql) in [
+            (format!("mp_param{k}"), format!("EXEC sp_executesql N'SELECT {list} INTO mp_param{k}', N'{types}', {given}")),
+            (format!("mp_var{k}"), format!("{declared} SELECT {list} INTO mp_var{k}")),
+        ] {
+            batch(&mut c, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let columns = format!(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute \
+                 WHERE attnum > 0 AND NOT attisdropped AND attrelid = '{table}'::regclass ORDER BY attnum"
+            );
+            let got: Vec<String> = pg.query(columns.as_str(), &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+            assert_eq!(got, made, "{table}");
+        }
+    }
+    let r = batch(&mut c, "SELECT n FROM mp_param0; SELECT COUNT(*) FROM mp_param1 WHERE i IS NULL AND t IS NULL AND vb IS NULL").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("007".to_string())]);
+    assert_eq!(int(&r[1]), [1]);
+
+    // A seventh digit: kept by a MERGE, and refused where the new table's
+    // column would not have it.
+    let finer = "DECLARE @t datetime2 = '2024-01-01 10:00:00.1234567';";
+    batch(&mut c, "CREATE TABLE Mt (Id int PRIMARY KEY, T datetime2)").await.unwrap();
+    let sql = format!("{finer} MERGE Mt AS m USING (SELECT 1 AS k, @t AS t) AS s ON m.Id = s.k WHEN NOT MATCHED THEN INSERT (Id, T) VALUES (s.k, s.t);");
+    batch(&mut c, &sql).await.unwrap();
+    let r = batch(&mut c, "SELECT CONVERT(varchar(30), T, 121) FROM Mt").await.unwrap();
+    assert_eq!(texts(&r[0]), [Some("2024-01-01 10:00:00.1234567".to_string())]);
+    let e = batch(&mut c, &format!("{finer} SELECT @t AS t INTO mp_finer")).await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
+}
+
+/// A whole-number parameter has its declared type in what a query answers:
+/// `@P1 + 1` over an int is an int (it was a bigint, which GetInt32
+/// refuses), and overflows as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_whole_number_parameter_keeps_its_type() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Wp (Id int PRIMARY KEY, B bigint); INSERT INTO Wp VALUES (1, 5), (2, 3000000000)").await.unwrap();
+    for (sql, want) in [
+        ("SELECT @P1", 5),
+        ("SELECT @P1 + 1", 6),
+        ("SELECT 10-@P1", 5),
+        ("SELECT -@P1", -5),
+        ("SELECT @P1 / 2", 2),
+        ("SELECT @P1 + @P1", 10),
+        ("SELECT ISNULL(@P1, 0)", 5),
+        ("SELECT COALESCE(@P1, 0) * 2", 10),
+        ("SELECT CASE WHEN @P1 > 3 THEN @P1 ELSE 0 END", 5),
+        ("SELECT SUM(@P1) FROM Wp", 10),
+        ("SELECT AVG(@P1) FROM Wp", 5),
+        ("SELECT MAX(@P1) FROM Wp", 5),
+        ("SELECT Id + @P1 FROM Wp WHERE Id = 1", 6),
+    ] {
+        let r = c.query(sql, &[&5i32]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r[0].try_get::<i32, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}")), Some(want), "{sql}");
+    }
+    // The same statement with other values: negative, and a NULL.
+    for v in [Some(-7i32), None, Some(i32::MIN), Some(3)] {
+        let r = c.query("SELECT @P1, @P1 + 1, ISNULL(@P1, 0)", &[&v]).await.unwrap().into_first_result().await.unwrap();
+        let got: Vec<Option<i32>> = (0..3).map(|k| r[0].try_get::<i32, _>(k).unwrap()).collect();
+        assert_eq!(got, [v, v.map(|v| v + 1), v.or(Some(0))], "{v:?}");
+    }
+    // The other widths.
+    let r = c.query("SELECT @P1, @P1 + @P1, @P1 + 1", &[&7i16]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<i16, _>(0), r[0].get::<i16, _>(1), r[0].get::<i32, _>(2)), (Some(7), Some(14), Some(8)));
+    let r = c.query("SELECT @P1, @P1 + 1", &[&200u8]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<u8, _>(0), r[0].get::<i32, _>(1)), (Some(200), Some(201)));
+    let r = c.query("SELECT @P1, @P1 * 100000", &[&50000i64]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!((r[0].get::<i64, _>(0), r[0].get::<i64, _>(1)), (Some(50000), Some(5_000_000_000)));
+    let r = c.query("SELECT SUM(@P1) FROM Wp", &[&50000i64]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r[0].get::<i64, _>(0), Some(100_000));
+    // Past the type: SQL Server's 8115, not another number.
+    for sql in ["SELECT @P1 * 100000", "SELECT @P1 + 2147483647", "SELECT ISNULL(@P1, 0) * 100000"] {
+        let e = match c.query(sql, &[&50000i32]).await {
+            Ok(rows) => rows.into_first_result().await.expect_err(sql),
+            Err(e) => e,
+        };
+        assert_eq!(number(&e), Some(8115), "{sql}: {e}");
+    }
+    // Beside a bigint column, compared or added, a bigint.
+    let r = c.query("SELECT B + @P1 FROM Wp WHERE B > @P1 ORDER BY B", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r.iter().map(|r| r.get::<i64, _>(0)).collect::<Vec<_>>(), [Some(3_000_000_005)]);
+    // Beside a variable of a wider type.
+    for (sql, by, want) in [
+        ("DECLARE @big bigint = 100000; SELECT @big * @P1", 50000i32, 5_000_000_000i64),
+        ("DECLARE @big bigint = 1; SELECT @big + @P1", 5, 6),
+        ("DECLARE @big bigint = 1; SELECT ISNULL(@P1, 0) + @big", 5, 6),
+    ] {
+        let r = c.query(sql, &[&by]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r[0].try_get::<i64, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}")), Some(want), "{sql}");
+    }
+    let r = c.query("DECLARE @i int = 1; SELECT @i + @P1", &[&5i32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(r[0].get::<i32, _>(0), Some(6));
+    // A blank string beside it is 0, whether it is chosen or not.
+    for sql in ["SELECT ISNULL(@P1, '')", "SELECT COALESCE(@P1, '')", "SELECT CASE WHEN Id = 1 THEN @P1 ELSE '' END FROM Wp ORDER BY Id"] {
+        for v in [Some(5i32), None] {
+            let r = c.query(sql, &[&v]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let got: Vec<Option<i32>> = r.iter().map(|r| r.try_get::<i32, _>(0).unwrap_or_else(|e| panic!("{sql}: {e}"))).collect();
+            let want = if r.len() == 1 { vec![v.or(Some(0))] } else { vec![v, Some(0)] };
+            assert_eq!(got, want, "{sql} {v:?}");
+        }
+    }
+    // sp_executesql's own declarations.
+    let r = batch(&mut c, "EXEC sp_executesql N'SELECT @a + 1', N'@a INTEGER', @a = 4").await.unwrap();
+    assert_eq!(int(&r[0]), [5]);
+}
+
+/// A float, real, decimal or bigint has its declared type wherever it is
+/// read: a whole value was written as an int, and `SET F = @f / 2` over 5
+/// stored 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_number_keeps_its_declared_type_everywhere() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Ft (Id int PRIMARY KEY, B bigint, F float, D decimal(10, 2)); \
+         INSERT INTO Ft VALUES (1, 500000000000, 2.5, 2.5), (2, 5, 5, 5), (3, -7, -7, -7)",
+    )
+    .await
+    .unwrap();
+    let float = |r: &tiberius::Row| r.try_get::<f64, _>(0).unwrap();
+    for (sql, by, want) in [
+        ("SELECT @P1 / 2", Some(5f64), Some(2.5)),
+        ("SELECT @P1 / 2", Some(-5.0), Some(-2.5)),
+        ("SELECT @P1 / 2", Some(1e300), Some(5e299)),
+        ("SELECT @P1 / 2", None, None),
+        ("SELECT @P1", None, None),
+        ("SELECT @P1 / 2 FROM Ft WHERE Id = 1", Some(5.0), Some(2.5)),
+        ("SELECT CASE WHEN Id = 1 THEN @P1 ELSE 0 END / 2 FROM Ft WHERE Id = 1", Some(5.0), Some(2.5)),
+        ("SELECT ISNULL(@P1, 0) / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE F = @P1 / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE F = @P1", Some(5.0), Some(5.0)),
+        ("SELECT F FROM Ft WHERE D = @P1 / 2", Some(5.0), Some(2.5)),
+        ("SELECT F FROM Ft WHERE B = @P1", Some(5.0), Some(5.0)),
+        ("SELECT F FROM Ft WHERE F IN (99, @P1)", Some(-7.0), Some(-7.0)),
+        ("DECLARE @x float = 5; SELECT @x / 2 + @P1", Some(0.0), Some(2.5)),
+    ] {
+        let r = c.query(sql, &[&by]).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_first_result().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(r.iter().map(float).collect::<Vec<_>>(), [want], "{sql} {by:?}");
+    }
+    // (A real and a whole number make a float here, a real in SQL Server.)
+    let r = c.query("SELECT @P1 / 2", &[&5f32]).await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(float(&r[0]), Some(2.5));
+
+    // Each is 1 where the value has its type.
+    for sql in [
+        "DECLARE @x float = 5; SELECT CASE WHEN @x / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x real = 5; SELECT CASE WHEN @x / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @y decimal(10, 0) = 5; SELECT CASE WHEN @y / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @y decimal(10, 0) = 4.6; SELECT CASE WHEN @y = 5 THEN 1 ELSE 0 END",
+        "DECLARE @m money = 5; SELECT CASE WHEN @m / 2 = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x float = 5; DECLARE @y float; SET @y = @x / 2; SELECT CASE WHEN @y = 2.5 THEN 1 ELSE 0 END",
+        "DECLARE @x float = 5; IF @x / 2 > 2.4 SELECT 1 ELSE SELECT 0",
+        "DECLARE @i int = 5; SELECT @i / 5",
+        "DECLARE @i int = 1.9; SELECT @i",
+        "EXEC sp_executesql N'SELECT CASE WHEN @a / 2 = 2.5 THEN 1 ELSE 0 END', N'@a float', @a = 5",
+        "EXEC sp_executesql N'SELECT CASE WHEN @a / 2 = 2.5 THEN 1 ELSE 0 END', N'@a decimal(10, 0)', @a = 5",
+        "DECLARE @b bigint = 5000000; SELECT Id FROM Ft WHERE B = @b * 100000",
+        "DECLARE @x float = 5; SELECT Id FROM Ft WHERE F = @x / 2",
+        "DECLARE @n bigint = 1; SELECT TOP (@n) Id FROM Ft ORDER BY Id",
+        "DECLARE @n bigint = 1; SELECT Id FROM Ft ORDER BY Id OFFSET @n - 1 ROWS FETCH NEXT @n ROWS ONLY",
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(int(r.last().unwrap()), [1], "{sql}");
+    }
+    let e = batch(&mut c, "DECLARE @t tinyint = 300; SELECT @t").await.unwrap_err();
+    assert_eq!(number(&e), Some(8115), "{e}");
+
+    // What is stored: by a statement, a MERGE and a procedure.
+    batch(&mut c, "CREATE PROCEDURE HalfOf @id int, @f float AS UPDATE Ft SET F = @f / 2 WHERE Id = @id").await.unwrap();
+    batch(&mut c, "EXEC HalfOf @id = 3, @f = 9").await.unwrap();
+    c.execute("UPDATE Ft SET F = @P1 / 2, D = @P1 / 4 WHERE Id = 1", &[&5f64]).await.unwrap();
+    c.execute("INSERT INTO Ft (Id, F, D) VALUES (4, @P1 / 2, @P1)", &[&7f64]).await.unwrap();
+    c.execute("UPDATE Ft SET B = @P1 * 100000 WHERE Id = 2", &[&5_000_000i64]).await.unwrap();
+    batch(
+        &mut c,
+        "DECLARE @x float = 5; MERGE Ft AS t USING (SELECT 2 AS k) AS s ON t.Id = s.k WHEN MATCHED THEN UPDATE SET F = @x / 2;",
+    )
+    .await
+    .unwrap();
+    let r = batch(&mut c, "SELECT F FROM Ft ORDER BY Id; SELECT CAST(D AS float) FROM Ft WHERE Id IN (1, 4) ORDER BY Id; SELECT B FROM Ft WHERE Id = 2")
+        .await
+        .unwrap();
+    assert_eq!(r[0].iter().map(float).collect::<Vec<_>>(), [Some(2.5), Some(2.5), Some(4.5), Some(3.5)]);
+    assert_eq!(r[1].iter().map(float).collect::<Vec<_>>(), [Some(1.25), Some(7.0)]);
+    assert_eq!(r[2][0].get::<i64, _>(0), Some(500_000_000_000));
+}
+
+/// A number that becomes a whole one is cut toward zero, not rounded: cast,
+/// stored in an int column, or given where a function takes an int.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_fraction_is_cut_to_an_int() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Cq (Id int PRIMARY KEY, N int, B bigint, D decimal(10, 2), F float); \
+         INSERT INTO Cq VALUES (1, 0, 0, 2.5, 3.5), (2, 0, 0, -2.5, -3.5)",
+    )
+    .await
+    .unwrap();
+    batch(
+        &mut c,
+        "CREATE VIEW Cqv AS SELECT Id, D AS x, CAST(F / 2 AS int) AS half, CAST(1 AS bit) AS flag, \
+         CAST(9007199254740993 AS bigint) AS big, 'abc' AS word, '1.5' AS part FROM Cq",
+    )
+    .await
+    .unwrap();
+    const VARS: &str = "DECLARE @d decimal(10, 0) = 5; DECLARE @f float = 7; DECLARE @m decimal(10, 0) = -5; DECLARE @g float = -7; ";
+    for (sql, want) in [
+        ("SELECT CAST(@d / 2 AS int)", 2),
+        ("SELECT CAST(@f / 2 AS int)", 3),
+        ("SELECT CAST(@m / 2 AS int)", -2),
+        ("SELECT CONVERT(int, @g / 2)", -3),
+        ("SELECT TRY_CAST(@d / 2 AS int)", 2),
+        ("SELECT CAST(D AS int) FROM Cq WHERE Id = 1", 2),
+        ("SELECT CAST(x AS int) FROM (SELECT @f / 2 AS x) q", 3),
+        ("SELECT CAST(SUM(F) / 2 AS int) FROM Cq WHERE Id = 1", 1),
+        ("SELECT CAST(N'7' AS int)", 7),
+        // Through a CTE, a view (whose columns are not known), and with no
+        // digit or bit lost there.
+        ("WITH a AS (SELECT D AS x FROM Cq WHERE Id = 1), b AS (SELECT * FROM a) SELECT CAST(x AS int) FROM b", 2),
+        ("SELECT CAST(x AS int) FROM Cqv WHERE Id = 2", -2),
+        ("SELECT CAST(half AS int) FROM Cqv WHERE Id = 1", 1),
+        ("SELECT CAST(flag AS int) FROM Cqv WHERE Id = 1", 1),
+        ("SELECT CASE WHEN CAST(big AS bigint) = 9007199254740993 THEN 1 ELSE 0 END FROM Cqv WHERE Id = 1", 1),
+        ("SELECT ISNULL(TRY_CAST(word AS int), -1) FROM Cqv WHERE Id = 1", -1),
+        ("SELECT COUNT(*) FROM Cqv WHERE CAST(x AS int) = 2", 1),
+        // A text with a fraction is no int, wherever it is read of.
+        ("SELECT ISNULL(TRY_CAST(part AS int), -1) FROM Cqv WHERE Id = 1", -1),
+        ("SELECT ISNULL(TRY_CAST(x AS int), -1) FROM Cqv WHERE Id = 1", 2),
+        ("SELECT ISNULL(SUM(TRY_CAST(value AS int)), -1) FROM OPENJSON('[\"1.5\",\"2\"]')", 2),
+        ("SELECT CAST(MAX(x) AS int) FROM Cqv", 2),
+        // The engine's SUM of a bigint is a numeric.
+        ("SELECT CAST(SUM(q.B) / COUNT(*) AS int) FROM (SELECT B + Id + 1 AS B FROM Cq) q", 2),
+        ("SELECT CAST(SUM(B + Id + 1) / COUNT(*) AS int) FROM Cq", 2),
+        ("SELECT Id FROM Cq WHERE Id = CAST(@d / 2 AS int)", 2),
+        ("SELECT LEN(LEFT('abcde', @d / 2))", 2),
+        ("SELECT LEN(SUBSTRING('abcde', 1, @f / 2))", 3),
+        ("SELECT LEN(REPLICATE('a', @d / 2))", 2),
+        ("SELECT DATEDIFF(hour, '2026-01-01', DATEADD(day, @d / 2, '2026-01-01'))", 48),
+        ("SELECT CASE WHEN ROUND(1.23456, @d - 1) = 1.2346 THEN 1 ELSE 0 END", 1),
+    ] {
+        let r = batch(&mut c, &format!("{VARS}{sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(int(r.last().unwrap()), [want], "{sql}");
+    }
+    batch(&mut c, "SELECT CAST(part AS int) FROM Cqv").await.unwrap_err();
+    batch(&mut c, "UPDATE t SET N = v.part FROM Cq t JOIN Cqv v ON v.Id = t.Id").await.unwrap_err();
+    batch(&mut c, "CREATE TABLE Cqc (Code varchar(9), CHECK (TRY_CAST(Code AS int) IS NOT NULL)); INSERT INTO Cqc VALUES ('2')")
+        .await
+        .unwrap();
+    batch(&mut c, "INSERT INTO Cqc VALUES ('1.5')").await.unwrap_err();
+    for (sql, want) in [
+        ("UPDATE Cq SET N = @d / 2", [2, 2]),
+        ("UPDATE Cq SET N = @g / 2", [-3, -3]),
+        ("UPDATE Cq SET N = D", [2, -2]),
+        ("UPDATE Cq SET N = 1; UPDATE Cq SET N += @d / 2", [3, 3]),
+        ("UPDATE q SET N = s.x FROM Cq q JOIN (SELECT 1 AS k, @f / 2 AS x) s ON q.Id >= s.k", [3, 3]),
+        ("MERGE Cq AS t USING (SELECT 1 AS k, @d / 2 AS x) AS s ON t.Id >= s.k WHEN MATCHED THEN UPDATE SET N = s.x;", [2, 2]),
+        ("UPDATE t SET N = v.x FROM Cq t JOIN Cqv v ON v.Id = t.Id", [2, -2]),
+        ("WITH s AS (SELECT Id AS k, F AS x FROM Cq) UPDATE t SET N = s.x FROM Cq t JOIN s ON s.k = t.Id", [3, -3]),
+        ("DELETE FROM Cq; INSERT INTO Cq (Id, N) VALUES (1, @d / 2), (2, @g / 2)", [2, -3]),
+        ("DELETE FROM Cq; INSERT INTO Cq (Id, N) SELECT 1, @d / 2 UNION ALL SELECT 2, @m / 2", [2, -2]),
+        ("DELETE FROM Cq; INSERT INTO Cq (Id, N) SELECT value, @f / 2 FROM GENERATE_SERIES(1, 2)", [3, 3]),
+    ] {
+        batch(&mut c, &format!("{VARS}{sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let r = batch(&mut c, "SELECT N FROM Cq ORDER BY Id").await.unwrap();
+        assert_eq!(int(&r[0]), want, "{sql}");
+    }
+    c.execute("UPDATE Cq SET N = @P1 / 2, B = @P1", &[&7.9f64]).await.unwrap();
+    let r = batch(&mut c, "SELECT CAST(N AS int) FROM Cq; SELECT CAST(B AS int) FROM Cq").await.unwrap();
+    assert_eq!((int(&r[0]), int(&r[1])), (vec![3, 3], vec![7, 7]));
+    c.execute("UPDATE Cq SET N = @P1 / 2", &[&None::<f64>]).await.unwrap();
+    let r = batch(&mut c, "SELECT COUNT(*) FROM Cq WHERE N IS NULL").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// A variable beside a column of the list and its GROUP BY, in a window
+/// function, and money as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_typed_variable_is_taken_where_a_bare_one_was() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Gv (Id int PRIMARY KEY, F float); INSERT INTO Gv VALUES (1, 2), (2, 2), (3, 7)").await.unwrap();
+    for (sql, want) in [
+        ("DECLARE @x float; SELECT COUNT(*), ISNULL(@x, F) AS v FROM Gv GROUP BY ISNULL(@x, F) ORDER BY ISNULL(@x, F)", vec![2, 1]),
+        ("DECLARE @x float; SELECT COUNT(*), COALESCE(F, @x) AS v FROM Gv GROUP BY COALESCE(F, @x) HAVING COALESCE(F, @x) > 5", vec![1]),
+        ("DECLARE @n bigint = 3; SELECT NTILE(@n) OVER (ORDER BY Id) FROM Gv ORDER BY Id", vec![1, 2, 3]),
+        ("DECLARE @n bigint = 1; SELECT LAG(Id, @n, @n) OVER (ORDER BY Id) FROM Gv ORDER BY Id", vec![1, 1, 2]),
+        ("DECLARE @n decimal(9, 0) = 1; SELECT LEAD(Id, @n, 0) OVER (ORDER BY Id) FROM Gv ORDER BY Id", vec![2, 3, 0]),
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(int(r.last().unwrap()), want, "{sql}");
+    }
+    let r = batch(&mut c, "DECLARE @m money = 5.25; SELECT 'Total: ' + CAST(@m AS varchar(20))").await.unwrap();
+    assert_eq!(r[0][0].get::<&str, _>(0), Some("Total: 5.25"));
+}
+
 /// What drivers and tools SET at connect is taken; a name that is no option
 /// is 195 and a value the engine does not work by is refused, where both
 /// were passed over.
@@ -6108,4 +6471,175 @@ async fn tiberius_set_options_are_answered_honestly() {
         assert_eq!(number(&e), Some(102), "{sql}: {e}");
     }
     assert_eq!(batch(&mut c, "SELECT 1").await.unwrap()[0][0].get::<i32, _>(0), Some(1));
+}
+
+/// UPDATE and DELETE over a join write the joined rows alone, however the
+/// FROM is written; one that cannot be written so is refused and writes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Pj (Id int PRIMARY KEY, V int); INSERT INTO Pj VALUES (1, 1), (2, 2), (3, 3), (4, 4); \
+         CREATE TABLE Pn (I int PRIMARY KEY); INSERT INTO Pn VALUES (2)",
+    )
+    .await
+    .unwrap();
+    for (sql, values) in [
+        ("UPDATE Pj SET V = 30 FROM Pn JOIN Pj ON Pj.Id = Pn.I", [1, 30, 3, 4]),
+        ("UPDATE a SET V = 40 FROM Pn CROSS JOIN dbo.Pj a WHERE a.Id = Pn.I", [1, 40, 3, 4]),
+        ("UPDATE Pj SET V = 50 FROM Pj JOIN (SELECT I FROM Pn) x ON Pj.Id = x.I", [1, 50, 3, 4]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), values, "{sql}");
+    }
+    for (sql, expected) in [
+        ("UPDATE a SET V = 0 FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I", 40000),
+        ("UPDATE Pj SET Pn.V = 0 FROM Pj JOIN Pn ON Pj.Id = Pn.I", 4104),
+        ("DELETE FROM Pj JOIN Pn ON Pj.Id = Pn.I", 102),
+        ("DELETE FROM Pj, Pn WHERE Pj.Id = Pn.I", 102),
+        ("DELETE FROM Pj WHER Id = 1", 102),
+        ("DELETE a FROM Pj a TABLESAMPLE (1 PERCENT)", 40000),
+        ("DELETE TOP (1) Pj FROM Pj JOIN Pn ON Pj.Id = Pn.I", 40000),
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(expected), "{sql}: {e}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Pj ORDER BY Id").await.unwrap()[0]), [1, 50, 3, 4], "{sql}");
+    }
+    for (sql, ids) in [
+        ("DELETE a FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I WHERE Pn.I IS NULL AND a.Id = 3", vec![1, 2, 4]),
+        ("DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I)", vec![1, 4]),
+        ("DELETE dbo.Pj FROM Pn JOIN dbo.Pj ON Pj.Id = Pn.I + 2", vec![1]),
+        ("DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = a.Id) x", vec![1]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), ids, "{sql}");
+    }
+    // The rows an OPENJSON answers: none for an empty array.
+    batch(
+        &mut c,
+        "CREATE TABLE Po (Id int PRIMARY KEY, J nvarchar(max)); INSERT INTO Po VALUES (1, N'[1, 2]'), (2, N'[]'), (3, N'[3]')",
+    )
+    .await
+    .unwrap();
+    batch(&mut c, "DELETE o FROM Po o CROSS APPLY OPENJSON(o.J) j").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT Id FROM Po").await.unwrap()[0]), [2]);
+    // By a key of two columns.
+    batch(
+        &mut c,
+        "CREATE TABLE Pl (O int NOT NULL, N int NOT NULL, PRIMARY KEY (O, N)); INSERT INTO Pl VALUES (1, 1), (1, 2), (2, 1), (3, 1); \
+         INSERT INTO Pn VALUES (1)",
+    )
+    .await
+    .unwrap();
+    for (sql, left) in [
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 2", vec![11, 12, 31]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I IS NULL", vec![11, 12]),
+        ("DELETE l FROM Pl l LEFT JOIN Pn ON l.O = Pn.I WHERE Pn.I = 1 AND l.N = 2", vec![11]),
+    ] {
+        batch(&mut c, sql).await.unwrap();
+        assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), left, "{sql}");
+    }
+    // An outer join beside a join in parentheses.
+    batch(&mut c, "INSERT INTO Pl VALUES (2, 1), (2, 2), (3, 1)").await.unwrap();
+    batch(&mut c, "DELETE l FROM (Pl l JOIN Pn ON l.O = Pn.I) LEFT JOIN Pj ON Pj.Id = Pn.I WHERE Pj.Id IS NULL").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), [11, 31]);
+}
+
+/// A write that names a table of another database is refused: it wrote this
+/// one's table of that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_stays_in_its_database() {
+    let s = start();
+    let mut c = connect(&s).await;
+    let rows = "CREATE TABLE Od (Id int PRIMARY KEY, V int); INSERT INTO Od VALUES (1, 1), (2, 2)";
+    batch(&mut c, rows).await.unwrap();
+    batch(&mut c, "CREATE DATABASE [OtherDb]").await.unwrap();
+    batch(&mut c, "USE [OtherDb]").await.unwrap();
+    batch(&mut c, rows).await.unwrap();
+    batch(&mut c, "USE [postgres]").await.unwrap();
+    for (sql, expected) in [
+        ("UPDATE OtherDb.dbo.Od SET V = 9", 40000),
+        ("DELETE FROM [otherdb]..Od", 40000),
+        ("INSERT INTO OtherDb.dbo.Od VALUES (3, 3)", 40000),
+        ("INSERT INTO Od SELECT Id + 5, V FROM OtherDb.dbo.Od", 40000),
+        ("MERGE Od USING OtherDb.dbo.Od AS x ON Od.Id = x.Id WHEN MATCHED THEN DELETE;", 40000),
+        ("TRUNCATE TABLE OtherDb.dbo.Od", 40000),
+        ("DROP TABLE OtherDb.dbo.Od", 40000),
+        ("CREATE TABLE OtherDb.dbo.Fresh (Id int)", 40000),
+        ("DELETE FROM NoSuchDb.dbo.Od", 208),
+        ("DELETE FROM srv.OtherDb.dbo.Od", 7202),
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(expected), "{sql}: {e}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Od ORDER BY Id").await.unwrap()[0]), [1, 2], "{sql}");
+    }
+    // Its own database's name, `master` for the default one, and a #table.
+    batch(&mut c, "UPDATE postgres.dbo.Od SET V = 5 WHERE Id = 1; UPDATE master..Od SET V = 6 WHERE Id = 2").await.unwrap();
+    batch(&mut c, "CREATE TABLE #o (I int); INSERT INTO tempdb..#o VALUES (1); DELETE FROM Od WHERE Id IN (SELECT I FROM tempdb..#o)").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT V FROM Od").await.unwrap()[0]), [6]);
+    batch(&mut c, "USE [OtherDb]").await.unwrap();
+    batch(&mut c, "UPDATE OTHERDB.dbo.Od SET V = 7 WHERE Id = 1").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT V FROM Od ORDER BY Id").await.unwrap()[0]), [7, 2]);
+    // `master` is a database that is there, and a view is no more another's.
+    batch(&mut c, "CREATE VIEW Ov AS SELECT V FROM Od").await.unwrap();
+    for sql in ["UPDATE master.dbo.Od SET V = 1", "ALTER VIEW postgres.dbo.Ov AS SELECT 1 AS V", "DROP VIEW postgres.dbo.Ov"] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(40000), "{sql}: {e}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Ov ORDER BY V").await.unwrap()[0]), [2, 7], "{sql}");
+    }
+}
+
+/// A decimal's or a float's parameter or variable that holds a whole value
+/// divides as one, and a fraction is cut where a whole number is made of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_number_keeps_its_declared_type_in_a_division() {
+    let s = start();
+    let mut c = connect(&s).await;
+    // Sent as an int or a bigint.
+    let whole = |rows: &[tiberius::Row]| -> Vec<i64> {
+        rows.iter()
+            .map(|r| match r.try_get::<i32, _>(0) {
+                Ok(v) => i64::from(v.unwrap()),
+                Err(_) => r.get::<i64, _>(0).unwrap(),
+            })
+            .collect()
+    };
+    batch(
+        &mut c,
+        "CREATE TABLE Fr (Id int PRIMARY KEY, N int, B bigint, D decimal(9, 2)); INSERT INTO Fr VALUES (1, 0, 0, 5.40), (2, 0, 0, 5.60)",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "SELECT CASE WHEN @P1 / 2 = 2.5 THEN 1 ELSE 0 END",
+        "SELECT CASE WHEN ISNULL(@P1, 0) / 2 = 2.5 THEN 1 ELSE 0 END",
+        "SELECT COUNT(*) FROM Fr WHERE Id = 1 AND 2.4 < @P1 / 2",
+        "SELECT CASE WHEN CAST(@P1 / 2 AS int) = 2 THEN 1 ELSE 0 END",
+    ] {
+        let r = c.query(sql, &[&5f64]).await.unwrap().into_first_result().await.unwrap();
+        assert_eq!(whole(&r), [1], "{sql}");
+    }
+    for (sql, want) in [
+        ("DECLARE @d decimal(9, 2) = 5; SELECT CASE WHEN @d / 2 = 2.5 THEN 1 ELSE 0 END", vec![1]),
+        ("DECLARE @f float = 5; UPDATE Fr SET D = @f / 2 WHERE Id = 1; SELECT CASE WHEN D = 2.5 THEN 1 ELSE 0 END FROM Fr WHERE Id = 1", vec![1]),
+        ("DECLARE @i int = 2.7; SELECT @i", vec![2]),
+        ("DECLARE @i int; SELECT @i = D FROM Fr WHERE Id = 2; SELECT @i", vec![5]),
+        ("DECLARE @d decimal(9, 2) = 5; UPDATE Fr SET N = @d / 2; SELECT N FROM Fr ORDER BY Id", vec![2, 2]),
+        ("UPDATE Fr SET N = D WHERE Id = 2; SELECT N FROM Fr WHERE Id = 2", vec![5]),
+        ("UPDATE Fr SET N += 1.7 WHERE Id = 2; SELECT N FROM Fr WHERE Id = 2", vec![6]),
+        ("INSERT INTO Fr (Id, N, D) VALUES (3, 2.7, 2.7), (4, -2.7, 1); SELECT N FROM Fr WHERE Id > 2 ORDER BY Id", vec![2, -2]),
+        ("INSERT INTO Fr (Id, N) SELECT Id + 10, D FROM Fr WHERE Id = 2; SELECT N FROM Fr WHERE Id = 12", vec![5]),
+        ("SELECT CAST(D AS int) FROM Fr WHERE Id = 2", vec![5]),
+        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY CAST(D AS int)", vec![5]),
+        ("SELECT TRY_CAST(1.5 AS int)", vec![1]),
+        // As before: a whole number in, a whole number out.
+        ("DECLARE @i int = 5; SELECT @i / 2", vec![2]),
+        ("DECLARE @d decimal(9, 2) = 5; SELECT LEN(LEFT('abcdef', @d / 2))", vec![2]),
+        ("DECLARE @d decimal(9, 0) = 2; SELECT TOP (@d) Id FROM Fr ORDER BY Id", vec![1, 2]),
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(whole(r.last().unwrap()), want, "{sql}");
+    }
 }

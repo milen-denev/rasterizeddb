@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.10 (not released)
+## 1.3.0 (not released)
 
 ### Changed behaviour: check before you update
 
@@ -8,7 +8,7 @@
 
 - **A session's time zone takes effect.** A `TIMESTAMPTZ` written without an offset is read and shown in the zone of `SET TIME ZONE` or the one the client sends when it connects, as in PostgreSQL. Many drivers send the zone of their machine (the PostgreSQL JDBC driver does): to go on in UTC, have the client send `UTC` or write the offset.
 - **A value or a `DEFAULT` of another type is refused** (`42804`): a boolean for a number, a written `0` or `1` for a boolean, `text` for an enum, an array of another element type. Write a cast, and change a default such as `int DEFAULT true` before you dump the table.
-- **Digits in quotes are a date**: `'20240101'` is that day for a `date` or a `timestamp`. Drop and create again a `CHECK`, a generated column or a partial index with such a constant, and do not let nodes of 1.2.9 and 1.2.10 run statements with one side by side.
+- **Digits in quotes are a date**: `'20240101'` is that day for a `date` or a `timestamp`. Drop and create again a `CHECK`, a generated column or a partial index with such a constant, and do not let nodes of 1.2.9 and 1.3.0 run statements with one side by side.
 - **A quoted name is exactly the column it spells**, and a name without quotes is lower case everywhere: `"A"` is no column of a table that has `a` (`42703`). A plain view that an earlier version made as `CREATE VIEW Mv` is named `"Mv"`, with its quotes.
 - **`json` columns are refused in `GROUP BY`, `DISTINCT`, `ORDER BY` and `UNION`** (`42883`), as in PostgreSQL. Use `jsonb`, or cast: `GROUP BY js::jsonb`.
 - **More is refused as in PostgreSQL**: a `UNION`, `INTERSECT` or `EXCEPT` of queries with different numbers of columns (`42601`), a number added to a timestamp, and `sum` or `avg` of dates, timestamps, UUIDs or bytes (`42883`). Look for such expressions in your views.
@@ -44,9 +44,21 @@
 - **Changes of policies, views and triggers wait for the statements that use the table.** Set a `lock_timeout` in migrations; one that ends with `55P03` can be run again.
 - **`FOR UPDATE` on a row table without a key locks the whole table**, and is refused there with `SKIP LOCKED` or under `REPEATABLE READ` (`0A000`). Give a table that serves as a queue a primary key.
 - **Some statements ask for a privilege** (`42501`): a foreign key for `REFERENCES` on the table it names, `LOCK TABLE` for one that fits its mode, `MERGE` for all that its clauses do. Roles that run migrations may need a `GRANT` first.
+- **A role needs `SELECT` on the columns that its `UPDATE`, `DELETE` or `INSERT … ON CONFLICT DO UPDATE` reads**, in `WHERE`, `SET` or `RETURNING`, and `UPDATE` for `ON CONFLICT DO UPDATE`, as in PostgreSQL. An `INSERT … RETURNING` reads the columns it returns, and `ON CONFLICT (id) DO NOTHING` those it names. Grant them to roles that only write, also behind an ORM that adds `RETURNING`.
+- **`VACUUM t` is for the owner of the table or a role with `MAINTAIN` on it.** For another role it warns and passes over the table, as in PostgreSQL, and `VACUUM FULL` without a table rewrites the tables that the role may maintain. Indexes, triggers, functions, types and sequences are changed and dropped by their owners.
+- **A table whose name begins with `__` has an owner like any other**, and other roles need a `GRANT` to use it. One made by an earlier release stays open to every role until a superuser or its owner closes it: `REVOKE ALL ON __t FROM PUBLIC`.
+- **The sequence of an `ADD COLUMN … SERIAL` belongs to the owner of its table** after the update. Not where the column was dropped, or the table dropped or renamed, on 1.2.9: whose it was is not recorded there, so run `ALTER SEQUENCE … OWNER TO …` as a superuser.
+- **A `COPY … FROM` needs `INSERT` on the table also when no rows are sent** (`42501`), and a query in parentheses is no type of a `CREATE DOMAIN` (`42601`).
+- **A `WITH` holds queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE` only** (`42601`). Run other statements on their own.
+- **`COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared the transaction or a superuser** (`42501`), as in PostgreSQL. A transaction prepared before the upgrade is ended by a superuser.
+- **A table, view or function whose name holds a tab, a line break or a no-break space is refused** (`0A000`) for roles that are not superusers. Columns and aliases may have such names.
+- **A no-break space or another space outside ASCII between the words of a statement is a syntax error** (`42601`) for roles that are not superusers.
+- **Over the MySQL protocol, an account without `SELECT` on the `AUTO_INCREMENT` column gets no insert id from `ON DUPLICATE KEY UPDATE` or `REPLACE`.** Grant `SELECT` on that column where a program reads the id.
 - **A view reads its tables under the row-level security policies of its owner**, as in PostgreSQL. Check views over such tables, and use `ALTER VIEW v SET (security_invoker = true)` where the reader's policies should hold.
 - **On a replicated shard, `08007` says that the outcome of a commit is not known.** A program that repeats a transaction on `40001` must look for its rows first when it gets `08007`.
 - **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.
+- **SQL Server: a write that names another database is refused**, whether it writes or reads that database's table: `UPDATE other.dbo.t`, `INSERT INTO t SELECT … FROM other.dbo.t`, `DROP TABLE other.dbo.t` (40000; 208 where there is no such database, 7202 for another server). Such names were taken for the session's own tables. Send `USE other` first, and look for old database names in scripts.
+- **MySQL: a `DELETE` of joined tables names its target as the `FROM` or `USING` list does** (1109), as in MySQL: `DELETE z FROM a z JOIN b …`, not `DELETE a FROM a z JOIN b …`, and `DELETE FROM a USING a JOIN b …`, not `DELETE FROM a USING b …`.
 - **Options that had no effect are refused over the SQL Server and MySQL protocols**: `SET` of a name that is no option (195), `CONCAT_NULL_YIELDS_NULL OFF`, another `DATEFIRST` or `LANGUAGE` (40000), `OPTION (…)` in a view (156), and `DEFERRABLE` on a key or an index (102, 1064). Look at connection strings and start scripts.
 - **The calls of a replication slot are read whole**: an option `pg_logical_slot_get_changes` does not know is an error, `upto_nchanges` of 0 is no limit, and `pg_create_logical_replication_slot` and `pg_drop_replication_slot` stand alone in their statement, with constant arguments.
 - **Logical replication sends some values differently**: `character(n)` with its trailing blanks and `timestamptz` in UTC. A consumer that stored such keys from an earlier version compares them as `character(n)` or cuts the blanks.
@@ -66,9 +78,12 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Before: name the key providers of your vaults.** Put a line `vault_key <name> <provider URI>` into the enterprise configuration for each; until a provider is named there or approved by the operator, statements on its vault are refused (`42501`).
 - **Before: look at the limits of your tenants** with `SHOW TENANTS`. `storage` limits hold (`53100` for writes past them), `connections` counts every protocol and idle clients of the gateway, and `statement_timeout` is an upper bound, for a `pg_dump` too.
 - **Before: check the roles' passwords.** On every server a role needs a password to log in over the MySQL and SQL Server ports, and with a tenancy policy one brought from elsewhere may have at most 100,000 SCRAM iterations.
+- **After: set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`).
 - **After: confirm the storage locations of customers' databases** with `STORAGE ADD LOCATION '<path>' FOR DATABASE name`. Tables already there go on working; new ones are placed there once it is confirmed ([docs/storage-pools.md](docs/storage-pools.md#locations-the-operator-has-confirmed)).
 - **After: take a snapshot of every server, and approve ledger anchors.** A customer's `CREATE BRANCH … AS OF` takes backups made since the update; `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` by the operator approves an anchor.
 - **`ALTER TENANT … SET LIMITS` changes only the limits it names.** To take one away write `storage = default`, or `null` in the gateway's `PATCH`; update the shards before you use it through a gateway.
+- **One tenant's long computation does not hold up the others' logins and cancel requests**, also while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
 
 ### New SQL
 
@@ -101,6 +116,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature, and what a view, a policy or a table keeps goes on calling the function it was made with. A 1.2.9 server refuses to run such functions.
 - **Notices of a function reach the client from every run**, also where it is called for each row. A function that raises them is run for each different set of arguments, which is slower than before; take a `RAISE NOTICE` for debugging out of functions that are called for many rows.
 - **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
+- **A quoted parameter is not taken for a column in another case** in a `LANGUAGE sql` function or procedure: with a parameter `"ID"`, `WHERE id = "ID"` compared the column `id` with itself, so a query read, and an `UPDATE` or a `DELETE` wrote, every row.
 - **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
 - **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, however many there are. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
@@ -129,7 +145,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **They have primary keys, unique constraints and foreign keys**, and `ON CONFLICT` works with them. A lookup by the whole key reads only the row groups that may hold it.
 - **They take most of `ALTER TABLE`**: columns with defaults, generated and identity columns, new types, `DROP COLUMN` and `ADD CHECK`. Some of these write the table again and need free disk space for a second copy.
 - **More queries**: `time`, `interval`, arrays, `JSONB` and ranges in conditions, joins without an equality, and `SERIALIZABLE` transactions. What the column engine does not compute is read row group by row group, at any size.
-- **Analytics tables take a `bigint` as their time column** (`time_unit`), and continuous views `count`, `sum` and `avg` of `DISTINCT` values. Settling tables can be altered, and `UNSETTLE TABLE name WHERE (condition)` takes settled rows back so that they can be changed.
+- **Analytics tables take a `bigint` as their time column** (`time_unit`), and continuous views `count`, `sum` and `avg` of `DISTINCT` values. Settling tables can be altered, `SETTLE TABLE` works in a transaction and is undone by `ROLLBACK`, and `UNSETTLE TABLE name WHERE (condition)` takes settled rows back so that they can be changed.
 - **`.crdb` files**: `COPY … (FORMAT crdb)` takes a column list and the options of `EXPORT CRDB` and `IMPORT CRDB`. An import is held to constraints, triggers and partition bounds.
 - **Large queries use temporary files** (`RDB_COLUMNAR_TEMP_BYTES`), and one that holds far more than its share of memory is refused with `53200`.
 
@@ -143,27 +159,31 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 ### Replication, shards and the gateway
 
 - **A whole cluster is backed up and restored at one point** with `rdb-shard backup --mark NAME` and `rdb-shard restore --mark NAME` ([docs/s3-backup.md](docs/s3-backup.md#81-marks)). A mark goes with the last snapshot it can be restored from (`--s3-retain-snapshots`).
-- **A shard that runs a Raft group, of one member or more, can be split by cloning it**: `rdb-shard split --clone` stops writes of the moved half for a few seconds, whatever its size. Every member must run 1.2.10.
+- **A shard that runs a Raft group, of one member or more, can be split by cloning it**: `rdb-shard split --clone` stops writes of the moved half for a few seconds, whatever its size. Every member must run 1.3.0.
 - **Schema changes, `TRUNCATE` and `VACUUM` work on tables spread over shards**, sent to each shard by `rdb-shard ddl`. Through a gateway each needs a route key and runs on that shard alone, and so does one inside a `DO` block, a function or a request of several statements (`RDB02` without it). A database that only the home shard has needs no route key.
-- **Transactions over several shards have one commit timestamp**, and `SET rdb.consistent_fanout = hlc` reads all shards at one timestamp without holding up commits. In a shard with a Raft group, start every member with `--commit-timestamps on` for this, once all of them run 1.2.10: an older member stops at the first such commit. The leader of a replicated shard answers reads under a lease; use `--raft-reads quorum` on machines whose clock may stop.
+- **Transactions over several shards have one commit timestamp**, and `SET rdb.consistent_fanout = hlc` reads all shards at one timestamp without holding up commits. In a shard with a Raft group, start every member with `--commit-timestamps on` for this, once all of them run 1.3.0: an older member stops at the first such commit. The leader of a replicated shard answers reads under a lease; use `--raft-reads quorum` on machines whose clock may stop.
 - **The gateway checks each statement against the shard's schema** and routes it again after a change. New settings limit logins and memory; where many clients come through one address, look at `max_logins_per_address` ([docs/gateway.md](docs/gateway.md)).
 - **Changes in what a gateway answers**: an address refused by a firewall rule gets the answer of a wrong password, not `28000`, and the operator's role needs `operator_logins = on` to log in to customers' databases with `user_routing = require`. After a restart of its shard, a session that had a temporary table, a session advisory lock or a `WITH HOLD` cursor is ended with `57P01`; `session_state_lost = keep` lets it go on without them, as before.
 - **Transactions of any size can be committed beside a durable replication slot.** Creating a slot waits for the transactions that have written, and a consumer that stops reading is disconnected after 60 seconds.
 - **`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` work in any `FROM`**, with `WHERE`, `LIMIT`, joins and `INSERT … SELECT`, and `upto_lsn` is honoured. The changes are consumed once the statement has succeeded ([docs/logical-replication.md](docs/logical-replication.md)).
 - **Nodes that replicate send the numbers of `SERIAL` and identity columns and of `nextval` with the row.** An `UPDATE` that calls `nextval` or `setval` is refused there unless it names one row by its primary key.
-- **While a peer runs 1.2.9, `UPDATE`, `INSERT … ON CONFLICT` and most forms of `ALTER TABLE` are refused for column-only tables**, and so are keys and `REPLICA IDENTITY` until every peer has said that it runs 1.2.10.
+- **While a peer runs 1.2.9, `UPDATE`, `INSERT … ON CONFLICT` and most forms of `ALTER TABLE` are refused for column-only tables**, and so are keys and `REPLICA IDENTITY` until every peer has said that it runs 1.3.0.
 - **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
-- **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.2.10.
+- **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.3.0.
 
 ### Backups and updates
 
 - **Backups on S3 can be sealed and copied to a second bucket**: `--s3-encryption-key` and `--s3-copy-bucket`. A sealed backup cannot be restored without its key, so keep the key away from the server ([docs/s3-backup.md](docs/s3-backup.md)). Tables on S3 can be held to one writer (`LEASE_SECS`) and have a cache on local disk ([docs/kv-storage.md](docs/kv-storage.md)).
-- **From 1.2.10 on, a single server updates without refusing a connection**: on `SIGUSR2` it hands its sockets to the new version. The running server must already be 1.2.10, so this update is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)). A gateway that hands over keeps the sessions it has for up to an hour (`handover_linger_secs`; 0 drains at once), and `POST /v1/handover/drain` ends them earlier.
+- **From 1.3.0 on, a single server updates without refusing a connection**: on `SIGUSR2` it hands its sockets to the new version. The running server must already be 1.3.0, so this update is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)). A gateway that hands over keeps the sessions it has for up to an hour (`handover_linger_secs`; 0 drains at once), and `POST /v1/handover/drain` ends them earlier.
 
 ### Studio, search and other clients
 
 - **Studio has pages for analytics, sessions, functions and search**, and a new query screen with tabs, completion and plans. It asks before a `DROP`, a `TRUNCATE` or an `UPDATE` without `WHERE`.
 - **A search for `c++`, `c#` or `.net` finds those words** ([docs/search.md](docs/search.md)), and `SELECT … FROM broker_read('topic')` reads a topic of the message broker.
+- **`search(...)` works for a role held to row-level security policies**, where it was an error, and finds the rows the policies let the role see. Its scores weigh every word the same, without the figures of the whole table. Index the column a policy compares ([docs/search.md](docs/search.md#row-level-security)).
+- **A search by meaning beside another condition finds every row that matches both.** Only the nearest 100 or so rows of the table were looked at before, so `search(body, 'change password') AND tenant_id = 2` could miss rows. Without an index on the other column every vector is compared. A search by meaning alone and without a `LIMIT` still gives the nearest 100, and `count(*)` counts no more.
+- **Partitioned tables can be searched**, and views and derived tables that are the rows of one table. A search over rows without search data (a `WITH` query, a view that groups or renames) is refused with `0A000`.
+- With `--enable-cache true`, a page of a search is no longer kept as the answer of the whole search. `search(, 'text')`, without a column, is an error and does not end the connection.
 - **MySQL's `SHOW PROCESSLIST` and `KILL` reach the sessions of every protocol**, `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
 - **SQL Server: a `WITH` stands before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, and may be what an `UPDATE` or a `DELETE` writes (`WITH c AS (SELECT *, ROW_NUMBER() OVER (…) AS rn FROM t) DELETE FROM c WHERE rn > 1`) where its table has a key. A write that keeps meeting changes of other sessions ends with error 1205.
 - **SQL Server: `UPDATE` and `DELETE` over a join write the joined rows and no others**, also with an outer join, a join in parentheses or a target that is not first in the `FROM`. `DELETE t FROM (t JOIN n ON …)` deleted every row of the table before.
@@ -189,12 +209,93 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **A table partitioned by a case-insensitive column goes on working**, but spellings such as `x` and `X` may lie in different partitions, so a unique key of the table does not compare them. Move such a table to another key.
 - **Numbers that an earlier version stored stay as they are**: a column added with a default such as `numeric(40,5) DEFAULT 1.5` shows `1.5` in the rows it had then, and `1.50000` in rows from now on. `UPDATE t SET v = v` stores them again.
 - **End prepared transactions before you update, and before you go back**: `SHOW PREPARED TRANSACTIONS`, then `COMMIT PREPARED` or `ROLLBACK PREPARED`, or `rdb-shard resolve`.
-- **Update gateways and shards one kind after the other**, in either order; with clients that use pipelines, the shards first. Go back in the opposite order, and take new settings out of the gateway's file and stored settings first: a 1.2.9 gateway does not start with them ([docs/gateway.md](docs/gateway.md#gateways-and-shards-of-different-versions)). Run no schema changes in `DO` blocks or functions through a gateway until both kinds are updated: a 1.2.10 shard refuses them from a 1.2.9 gateway, with a route key too (`RDB02`).
-- **Update `rdb-shard` together with the shards**: `backup` and `restore` of an older one do not read a 1.2.10 shard's list of backups.
+- **Update gateways and shards one kind after the other**, in either order; with clients that use pipelines, the shards first. Go back in the opposite order, and take new settings out of the gateway's file and stored settings first: a 1.2.9 gateway does not start with them ([docs/gateway.md](docs/gateway.md#gateways-and-shards-of-different-versions)). Run no schema changes in `DO` blocks or functions through a gateway until both kinds are updated: a 1.3.0 shard refuses them from a 1.2.9 gateway, with a route key too (`RDB02`).
+- **Update `rdb-shard` together with the shards**: `backup` and `restore` of an older one do not read a 1.3.0 shard's list of backups.
 - **Update every member of a replicated group before you use what is new or run migrations.** Until then a Raft group refuses many new statements (`0A000`). Replication by statements refuses most schema changes that a 1.2.9 node does not know, but its stream can stop at an `UPDATE` of a column-only table, and such a node reads times without an offset as UTC ([docs/replication.md](docs/replication.md#97-nodes-of-different-releases)).
 - **1.2.9 does not open a data directory that has had** a view, policy, default, check or index that calls one of several functions of a name, an `EXCLUDE` constraint, `UNIQUE NULLS NOT DISTINCT`, a key on a column-only table, a `time_unit`, a continuous view with `DISTINCT` aggregates, or a partition key of a new type. Nor does a member of a Raft group go back after the first `UPDATE` or `DELETE` of a column-only table.
 - **Before you go back to 1.2.9**, ask with `rasterizeddb --data-dir-oldest DIR` which version opens the directory ([docs/zero-downtime.md](docs/zero-downtime.md#going-back-to-an-older-version)). Drop defaults whose function reads a table, and take the settings off functions with `ALTER FUNCTION f(int) RESET ALL`. 1.2.9 fires a trigger that is switched off, and checks a `DEFERRABLE` key at once.
 - **Column-only tables, before you go back**: run `SET CONFIG analytics.delete_marks = off` in the `postgres` database, and then `VACUUM FULL` of each that has changed or deleted rows or was given a column with a `DEFAULT` ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
+
+## 1.2.10 (not released yet)
+
+### Servers and gateways shared by several customers: read this before you update
+
+This release keeps the databases of different customers on one server further apart. A server without a tenancy policy (`tenant_mode strict` in the enterprise configuration) keeps its behaviour, except where it is said below.
+
+**Before the update**
+
+- **Name the key providers of existing vaults.** On a server with a tenancy policy, a vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust, before the update: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator afterwards. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
+- **Look at your connection limits.** A tenant's `connections` limit counts its MySQL, SQL Server, Redis and broker connections too, together with its PostgreSQL ones. Raise it for a tenant that is near it.
+- **Reset passwords whose stored form has more than 100,000 SCRAM iterations**, on a server with a tenancy policy. Such a role can no longer log in through a gateway or with the password sent as text, and a statement that sets one is refused (22023). RasterizedDB's own have far fewer; one brought from elsewhere (`PASSWORD 'SCRAM-SHA-256$…'`) may have more.
+- **Give a password to roles that have none.** A role without a password can no longer log in over the MySQL and SQL Server ports. This holds on every server.
+
+**The update**
+
+- **Update the shards first and the gateways last.** This is the reverse of the usual order: a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway passes on. Gateways and shards of 1.2.9 and 1.2.10 otherwise work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+
+**After the update**
+
+- **Take a snapshot of every server.** A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
+- **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
+- **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
+- **Confirm the storage locations of customers' databases**, on a server that several customers share. Run `STORAGE ADD LOCATION '<path>' FOR DATABASE name` again for each; the log names them at start, and `SHOW STORAGE FOR DATABASE name` marks them. Until then the tables already there go on working, no new ones are placed there, and a backup location is not mirrored into. See [Locations the operator has confirmed](docs/storage-pools.md#locations-the-operator-has-confirmed).
+
+### Gateway
+
+- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `database_reply_memory`, `database_session_memory`, `session_memory` (64 MiB), `listener_queue_memory` (8 MiB), `max_logins_kept` (2500), `login_salt_secret_file` and `operator_logins`. `large_message_memory` is a quarter of what the process may use when that is under 4 GiB and it is not set. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
+- **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
+- **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
+- **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
+- **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
+- **A query ends when its client disconnects**, behind the gateway too. A write is finished, as at the server's own port, and the session's place is given back when it is over.
+- **Answers of the native protocol count in `database_reply_memory`** until the client has read them. One that finds no memory is answered with 53200, after its statement ran.
+- **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
+- **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
+- **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
+
+### Tenants
+
+- **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
+- **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
+- **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it.
+- **A tenant's limits hold on every port.** Connections over the native protocol, MySQL, SQL Server, Redis and the broker ports count towards its `connections` (53300 past it). Whatever that limit is, a tenant may hold at most three quarters of what a port takes. The last fifth of a port's places is for databases with fewer than 5 connections there, and the last two are for the operator. Redis and the broker ports, which had no number of their own, take what the server's open-file limit allows, up to 10,000 each.
+- **Past its storage limit a tenant's writes are refused** with 53100, `COPY` and `IMPORT CRDB` included. Reads, `DELETE`, `DROP TABLE`, `TRUNCATE` and `VACUUM` still run. What it holds is measured every 5 to 60 seconds: its files, less what a `VACUUM` freed in them for new rows. So `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller.
+- **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
+- **When memory runs out, the tenant that holds the most loses its statements first.**
+- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls (54001). A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected.
+- **A query ends when its client leaves**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, as in PostgreSQL, within its `statement_timeout`; a tenant's that has none goes on for 60 seconds at most.
+- **A session's settings are bounded**: 1 MB for a value (54000) and 4 MB for all of them (53400). A MySQL session's `@variables` may take 16 MB together.
+- **A session's prepared statements are bounded**: 64 MB together (53400; 1461 for MySQL, 701 for SQL Server), a statement counting as about 1 KB and four times its text, and one tenant's sessions share a total. Closing a statement, `DEALLOCATE` and `DISCARD ALL` give it back; `DEALLOCATE` now also ends statements prepared through the protocol, as in PostgreSQL.
+- **Connections that have not logged in are counted by address**: 256 at a time, with 10 seconds to log in. They no longer use up the server's connections.
+- **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
+- **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
+- **The engine's internal search functions (`__rdb_search_…`) are refused in a tenant's SQL** (42501).
+- **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
+- **Table names with control characters are refused.**
+- **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
+- **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. See [docs/s3-backup.md](docs/s3-backup.md).
+
+### Every server
+
+- **A rename that cannot record where the table is stored is an error.** It was only logged.
+- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
+- **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.
+- **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
+- **Password checks run off the network threads**, a few at a time.
+- **A long statement asks for the memory that reading it takes**, by what is in it, and fails with 53200 when there is none. A long value in quotes takes a few times its size, a long list of items hundreds of times.
+- **A long chain of operators takes time by its length** and no longer by its square: 5,000 parts took tens of seconds.
+- **An empty statement in the extended protocol** is answered with EmptyQueryResponse, as in PostgreSQL. It was an error (26000).
+- **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
+- **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
+- **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
+- **A sequence that 1.2.9 renamed has no owner under its new name**, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. The log names the owners whose relation is not there at the start.
+- **`VACUUM` of a table that is another role's warns and passes over it**, as in PostgreSQL.
+
+### Going back to 1.2.9
+
+A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings first.
 
 ## 1.2.9 (2026-12-22)
 

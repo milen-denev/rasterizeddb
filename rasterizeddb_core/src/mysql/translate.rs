@@ -31,6 +31,7 @@ use super::lex::{Mode, Tok, Token, matching_paren, split_commas};
 pub(crate) use crate::sqlcompat::{
     call, find_top, ident_sql, kw, literal_str, quote_ident, string_sql, wrap,
 };
+use crate::sqlcompat::{key_columns, key_items, key_operand};
 
 /// Tokens back to text. Never fails today; kept fallible so a rewrite that
 /// leaves something unrenderable can say so.
@@ -335,17 +336,32 @@ pub(crate) enum Kind {
     Query,
     /// An INSERT or REPLACE. `auto` is the auto-increment column a
     /// `RETURNING` was added for, whose first value is the insert id;
-    /// `supplied` (the table) when the statement may give that column a
-    /// value itself (named in its column list, or no list), after which the
-    /// counter moves past the column's largest value, as MySQL's
-    /// AUTO_INCREMENT does.
-    Insert { auto: Option<String>, supplied: Option<String> },
+    /// `supplied` (the table and that column) when the statement may give the
+    /// column a value itself (named in its column list, or no list), after
+    /// which the counter moves past the column's largest value, as MySQL's
+    /// AUTO_INCREMENT does, whether or not the id is reported. `changes` is the table of one that changes a
+    /// row already there (`ON DUPLICATE KEY UPDATE`, REPLACE).
+    Insert { auto: Option<String>, supplied: Option<(String, String)>, changes: Option<String> },
     /// An UPDATE, DELETE or anything else answered with a count.
     Write,
     /// DDL: commits an open transaction first, as MySQL does.
     Ddl,
     /// Anything else answered with OK.
     Other,
+}
+
+impl Forward {
+    /// Takes back the `RETURNING` added for the insert id.
+    pub(crate) fn without_id(&mut self) {
+        let Kind::Insert { auto, .. } = &mut self.kind else { return };
+        let Some(column) = auto.take() else { return };
+        let added = format!("RETURNING {}", ident_sql(&column));
+        if let Some(sql) = self.statements.last_mut()
+            && let Some(rest) = sql.trim_end().strip_suffix(added.as_str())
+        {
+            *sql = rest.trim_end().to_string();
+        }
+    }
 }
 
 /// A statement in the engine's dialect, ready to run.
@@ -2071,6 +2087,10 @@ pub(crate) fn written_text(sql: &[u8], item: &[Token]) -> String {
     String::from_utf8_lossy(&sql[first.span.0..last.span.1]).into_owned()
 }
 
+/// The words that follow a relation's name and are no alias of it.
+const NOT_AN_ALIAS: &[&str] =
+    &["ON", "USING", "JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "USE", "FORCE", "IGNORE", "PARTITION"];
+
 /// Rewrites a SELECT (or the SELECT of an INSERT … SELECT / UNION branch).
 /// `name_items` names unaliased items as MySQL would (the outermost select).
 /// The relations a SELECT's FROM names, in order: (the label a column is
@@ -2088,8 +2108,6 @@ pub(crate) fn from_relations(tokens: &[Token], at: usize) -> Vec<(String, Option
     .unwrap_or(tokens.len());
     let from = &tokens[at + 1..end];
     const JOINING: &[&str] = &["JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "LATERAL"];
-    const NOT_AN_ALIAS: &[&str] =
-        &["ON", "USING", "JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "USE", "FORCE", "IGNORE", "PARTITION"];
     let mut out = Vec::new();
     let mut k = 0usize;
     while k < from.len() {
@@ -2106,7 +2124,9 @@ pub(crate) fn from_relations(tokens: &[Token], at: usize) -> Vec<(String, Option
                     j = matching_paren(from, j).map_or(from.len(), |c| c + 1);
                     continue;
                 }
-                if from[j].is_op(",") || from[j].upper().is_some_and(|w| JOINING.contains(&w.as_str())) {
+                // `LEFT(a, 1)` is a call.
+                let called = (from[j].is_word("LEFT") || from[j].is_word("RIGHT")) && from.get(j + 1).is_some_and(|p| p.is_op("("));
+                if from[j].is_op(",") || !called && from[j].upper().is_some_and(|w| JOINING.contains(&w.as_str())) {
                     break;
                 }
                 j += 1;
@@ -2984,6 +3004,11 @@ fn rewrite_insert(
             assignments.push(t.clone());
             k += 1;
         }
+        // From left to right here too: `a = a + 1, b = a` gives `b` the new
+        // `a`.
+        if reads_assigned(&assignments) {
+            assignments = read_as_assigned(&assignments, &table, &table, tokens.len(), cx.env)?;
+        }
         // Targets are bare names in the engine's SET: `t.a = …` → `a = …`.
         let mut parts = Vec::new();
         let mut assigned = Vec::new();
@@ -3031,14 +3056,15 @@ fn rewrite_insert(
     // counter stayed at 1 and the next category collided with it.
     let supplied = auto
         .as_ref()
-        .is_some_and(|a| !id_drawn && columns.as_ref().is_none_or(|c| c.iter().any(|x| x == a)))
-        .then(|| table.clone());
+        .filter(|a| !id_drawn && columns.as_ref().is_none_or(|c| c.iter().any(|x| x == *a)))
+        .map(|a| (table.clone(), a.clone()));
     Ok(Forward {
         statements: vec![render(&out)?],
         kind: if returning_at.is_some() {
             Kind::Query
         } else {
-            Kind::Insert { auto, supplied }
+            let changes = (replace || dup_at.is_some()).then(|| table.clone());
+            Kind::Insert { auto, supplied, changes }
         },
         found_rows: None,
         params: 0,
@@ -3118,9 +3144,12 @@ fn no_table(table: &str) -> MyError {
 }
 
 /// `… ORDER BY … LIMIT n` on an UPDATE or DELETE, which the engine has no
-/// form of: the rows are chosen by primary key in a subquery.
+/// form of: the rows are chosen by primary key in a subquery. The subquery
+/// calls the table what `relation` (`t AS x`) does: read without it, `x.a`
+/// was the outer row's, and any row was taken for the first.
 fn limited_by_key(
     tokens: &[Token],
+    relation: &[Token],
     table: &str,
     where_at: Option<usize>,
     tail_at: usize,
@@ -3132,9 +3161,16 @@ fn limited_by_key(
             "UPDATE or DELETE with LIMIT on a table without a primary key",
         ));
     };
-    let key = ident_sql(&key);
+    let (key, named) = match label_of(relation).filter(|label| *label != *table) {
+        Some(label) => (format!("{}.{}", ident_sql(&label), ident_sql(&key)), format!(" AS {}", ident_sql(&label))),
+        None => (ident_sql(&key), String::new()),
+    };
+    // `LIMIT 1 WHERE a = 1`
+    if where_at.is_some_and(|w| w > tail_at) {
+        return Err(MyError::syntax("WHERE stands before ORDER BY and LIMIT"));
+    }
     let mut sub = vec![Token::raw(format!(
-        "{key} IN (SELECT {key} FROM {}",
+        "{key} IN (SELECT {key} FROM {}{named}",
         ident_sql(table)
     ))];
     // `where_at` is the condition's first token, past its WHERE: the keyword
@@ -3164,7 +3200,27 @@ fn limited_by_key(
 fn label_of(relation: &[Token]) -> Option<String> {
     let (name, after) = table_name_at(relation, 0)?;
     let at = after + usize::from(kw(relation, after, "AS"));
-    Some(relation.get(at).and_then(|t| t.ident()).map_or(name, str::to_lowercase))
+    let alias = relation.get(at).filter(|t| !NOT_AN_ALIAS.iter().any(|w| t.is_word(w))).and_then(|t| t.ident());
+    Some(alias.map_or(name, str::to_lowercase))
+}
+
+/// Where a join of `words` (LEFT, RIGHT) stands at the top of `tokens`:
+/// `LEFT(a, 1)` is a call.
+fn outer_join_at(tokens: &[Token], words: &[&str]) -> Option<usize> {
+    let mut at = find_top(tokens, 0, words)?;
+    while tokens.get(at + 1).is_some_and(|t| t.is_op("(")) {
+        at = find_top(tokens, at + 1, words)?;
+    }
+    Some(at)
+}
+
+/// Refuses `t PARTITION (p0)` among the tables a statement writes: the engine
+/// would read the word as an alias, and write every partition.
+fn no_partition(relations: &[Token]) -> Result<(), MyError> {
+    match find_top(relations, 0, &["PARTITION"]) {
+        Some(_) => Err(MyError::unsupported("UPDATE or DELETE … PARTITION")),
+        None => Ok(()),
+    }
 }
 
 /// How many of a SET list's assignments are to a column of `label`, and how
@@ -3191,6 +3247,305 @@ fn refuse_cte(relation: &[Token], verb: &str, cx: &Cx) -> Result<(), MyError> {
     }
 }
 
+/// `UPDATE t SET x = x + 1, y = x`: MySQL assigns a single table's columns
+/// from left to right, and `y` is the new `x`; the engine reads every value
+/// off the old row. A column assigned before is written as what it was
+/// assigned, cut to its type. Refused where that cannot be said: a value that
+/// differs each time it is read, a DEFAULT, a read inside a subquery that has
+/// no column of that name. The order of an UPDATE over joined tables is not
+/// defined.
+fn assigned_in_order(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, MyError> {
+    let at = match kw(&tokens, 0, "UPDATE") {
+        true => 0,
+        false => match write_behind_with(&tokens) {
+            Some(at) if tokens[at].is_word("UPDATE") => at,
+            _ => return Ok(tokens),
+        },
+    };
+    let mut i = at + 1;
+    while kw(&tokens, i, "LOW_PRIORITY") || kw(&tokens, i, "IGNORE") {
+        i += 1;
+    }
+    let Some(set_at) = find_top(&tokens, i, &["SET"]) else { return Ok(tokens) };
+    let end = find_top(&tokens, set_at, &["WHERE", "ORDER", "LIMIT"]).unwrap_or(tokens.len());
+    if !reads_assigned(&tokens[set_at + 1..end]) {
+        return Ok(tokens);
+    }
+    let target = &tokens[i..set_at];
+    if split_commas(target).len() > 1 || find_top(target, 0, &["JOIN", "STRAIGHT_JOIN"]).is_some() {
+        return Ok(tokens);
+    }
+    let (Some((table, _)), Some(label)) = (table_name_at(target, 0), label_of(target)) else { return Ok(tokens) };
+    let mut out = tokens[..=set_at].to_vec();
+    out.extend(read_as_assigned(&tokens[set_at + 1..end], &table, &label, tokens.len(), env)?);
+    out.extend(tokens[end..].iter().cloned());
+    Ok(out)
+}
+
+/// The SET list `assignments` of `table`, called `label`, with each column
+/// assigned before as what it was assigned ([`assigned_in_order`]); `length`
+/// is the statement's, in tokens.
+fn read_as_assigned(assignments: &[Token], table: &str, label: &str, length: usize, env: &dyn Env) -> Result<Vec<Token>, MyError> {
+    // `a = a + a, b = a + a, c = b + b`: twice the text at each.
+    let most = crate::core::stack_limit::most_text(length * 8);
+    let mut written = 0usize;
+    let mut out = Vec::with_capacity(assignments.len());
+    let mut earlier: HashMap<String, Vec<Token>> = HashMap::new();
+    for (n, part) in split_commas(assignments).into_iter().enumerate() {
+        if n > 0 {
+            out.push(Token::op(","));
+        }
+        let named = part.iter().position(|t| t.is_op("=")).filter(|&eq| eq > 0);
+        // Not an assignment: refused where it is read.
+        let Some((eq, name)) = named.and_then(|eq| Some((eq, part[eq - 1].ident()?.to_lowercase()))) else {
+            out.extend(part);
+            continue;
+        };
+        let value = with_assigned(&part[eq + 1..], label, &earlier, env, &mut |tokens| {
+            written += tokens * 8;
+            crate::core::stack_limit::must_fit_text(most, written);
+        })?;
+        out.extend(part[..=eq].iter().cloned());
+        out.extend(value.iter().cloned());
+        let default = matches!(value.as_slice(), [d] if d.is_word("DEFAULT"));
+        let held = match column_cast(env.database(), table, &name) {
+            _ if default => value,
+            Some(ty) => {
+                let mut cast = wrap(value);
+                cast.push(Token::raw(format!("::{ty}")));
+                wrap(cast)
+            }
+            None => wrap(value),
+        };
+        earlier.insert(name, held);
+    }
+    Ok(out)
+}
+
+/// Whether a SET list's value may name a column assigned before it.
+fn reads_assigned(assignments: &[Token]) -> bool {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b) || !a.is_ascii() && a.to_lowercase() == b.to_lowercase();
+    let mut assigned: Vec<&str> = Vec::new();
+    let mut own = None;
+    let mut value = false;
+    let mut depth = 0i32;
+    for (k, t) in assignments.iter().enumerate() {
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is_op(",") {
+            assigned.extend(own.take());
+            value = false;
+        } else if !value {
+            if t.is_op("=") {
+                value = true;
+                own = k.checked_sub(1).and_then(|k| assignments[k].ident());
+            }
+        } else if t.ident().is_some_and(|w| assigned.iter().any(|a| same(a, w))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The type a value of `column` is cut to, by its name for a cast. `None` for
+/// a column that is not known, and for a TINYINT(1): it is a boolean here and
+/// a number in MySQL's expressions.
+fn column_cast(database: &Database, table: &str, column: &str) -> Option<String> {
+    let view = database.schema_view(&stored_key(table))?;
+    let schema = view.schema();
+    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+    (field.db_type != crate::core::db_type::DbType::BOOL).then(|| crate::core::introspect::declared_type(field, schema))
+}
+
+/// `value` with each column of `earlier` (the table is called `label`) as the
+/// value it was given ([`assigned_in_order`]). `writes` is told how many
+/// tokens stand for a column before they are written.
+fn with_assigned(
+    value: &[Token],
+    label: &str,
+    earlier: &HashMap<String, Vec<Token>>,
+    env: &dyn Env,
+    writes: &mut dyn FnMut(usize),
+) -> Result<Vec<Token>, MyError> {
+    const UNITS: &[&str] = &[
+        "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR", "DATE", "TIME", "DATETIME",
+    ];
+    // Another value each time it is asked.
+    const VOLATILE: &[&str] = &["RAND", "UUID", "UUID_SHORT", "RANDOM_BYTES", "SYSDATE"];
+    // Reserved: without quotes, a word of the syntax.
+    const RESERVED: &[&str] = &[
+        "AND", "OR", "XOR", "NOT", "NULL", "IN", "IS", "LIKE", "BETWEEN", "DIV", "MOD", "REGEXP", "RLIKE", "CASE", "WHEN", "THEN", "ELSE",
+        "TRUE", "FALSE", "INTERVAL", "DEFAULT", "BINARY", "DISTINCT", "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "LIMIT", "AS",
+    ];
+    let case = value.iter().any(|t| t.is_word("CASE"));
+    /// What a parenthesis is of.
+    struct Open {
+        function: String,
+        argument: usize,
+        /// The relations of the SELECT in it.
+        query: Option<Vec<(String, Option<String>)>>,
+    }
+    let mut open: Vec<Open> = Vec::new();
+    let mut unit = None;
+    let mut out = Vec::with_capacity(value.len());
+    let mut j = 0;
+    while j < value.len() {
+        let t = &value[j];
+        let before = j.checked_sub(1).map(|k| &value[k]);
+        if t.is_op("(") {
+            let query = (kw(value, j + 1, "SELECT") || kw(value, j + 1, "WITH")).then(|| {
+                let query = &value[j + 1..matching_paren(value, j).unwrap_or(value.len())];
+                find_top(query, 0, &["FROM"]).map(|f| from_relations(query, f)).unwrap_or_default()
+            });
+            open.push(Open { function: before.and_then(|b| b.upper()).unwrap_or_default(), argument: 0, query });
+        } else if t.is_op(")") {
+            open.pop();
+        } else if t.is_op(",") {
+            if let Some(o) = open.last_mut() {
+                o.argument += 1;
+            }
+        } else if t.is_word("INTERVAL") {
+            // `INTERVAL day DAY`: the second is the unit.
+            let mut depth = 0i32;
+            unit = (j + 1..value.len())
+                .take_while(|&k| {
+                    if value[k].is_op("(") {
+                        depth += 1;
+                    } else if value[k].is_op(")") {
+                        depth -= 1;
+                    }
+                    depth >= 0
+                })
+                .find(|&k| {
+                    let operand = matches!(&value[k - 1].tok, Tok::Op(o) if o != ")");
+                    k > j + 1 && !operand && value[k].upper().is_some_and(|w| UNITS.contains(&w.as_str()))
+                });
+        }
+        let Some(name) = t.ident().filter(|_| !before.is_some_and(|b| b.is_op("."))) else {
+            out.push(t.clone());
+            j += 1;
+            continue;
+        };
+        let dotted = names_column_of(value, j, label);
+        let column = if dotted { value[j + 2].ident().unwrap_or(name) } else { name };
+        let follows = |op: &str| value.get(j + 1).is_some_and(|n| n.is_op(op));
+        // A word of the syntax: a type, a unit, a function.
+        let within = open.last();
+        let syntax = !dotted
+            && (follows("(")
+                || follows(".")
+                || matches!(t.tok, Tok::Word(_))
+                    && (unit == Some(j)
+                        || t.upper().is_some_and(|w| RESERVED.contains(&w.as_str()) || case && w == "END")
+                        || matches!(value.get(j + 1).map(|n| &n.tok), Some(Tok::Str(_)))
+                        || before.is_some_and(|b| ["AS", "USING", "COLLATE", "IS", "SET"].iter().any(|w| b.is_word(w)))
+                        || within.is_some_and(|o| match o.function.as_str() {
+                            "EXTRACT" | "TIMESTAMPDIFF" | "TIMESTAMPADD" | "GET_FORMAT" => o.argument == 0,
+                            "CONVERT" => o.argument == 1,
+                            _ => false,
+                        })))
+            // `VALUES(a)` is the row proposed, not the one being written.
+            || within.is_some_and(|o| matches!(o.function.as_str(), "DEFAULT" | "VALUES"));
+        let Some(held) = earlier.get(&column.to_lowercase()).filter(|_| !syntax) else {
+            out.push(t.clone());
+            j += 1;
+            continue;
+        };
+        if open.iter().any(|o| o.query.is_some()) {
+            // The subquery's own column: of a table it reads, or of a relation
+            // whose columns are not known here.
+            let mut read = open.iter().filter_map(|o| o.query.as_ref()).flatten();
+            let own = match dotted {
+                true => read.any(|(l, _)| l == label),
+                false => read.any(|(_, table)| {
+                    let view = table.as_ref().and_then(|table| env.database().schema_view(&stored_key(table)));
+                    view.is_none_or(|view| view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
+                }),
+            };
+            if !own {
+                return Err(MyError::unsupported("an UPDATE with a subquery that reads a column assigned before it"));
+            }
+            out.push(t.clone());
+            j += 1;
+            continue;
+        }
+        let volatile = (0..held.len()).any(|k| {
+            held[k].upper().is_some_and(|w| VOLATILE.contains(&w.as_str())) && held.get(k + 1).is_some_and(|p| p.is_op("("))
+        });
+        if volatile || matches!(held.as_slice(), [d] if d.is_word("DEFAULT")) {
+            return Err(MyError::unsupported("an UPDATE that reads a column it has just given a DEFAULT or a random value"));
+        }
+        writes(held.len());
+        out.extend(held.iter().cloned());
+        j += if dotted { 3 } else { 1 };
+    }
+    Ok(out)
+}
+
+/// Whether the session has `sql_safe_updates` on.
+pub(crate) fn safe_updates(env: &dyn Env) -> bool {
+    env.system_variable("sql_safe_updates").and_then(|v| v.text()).is_some_and(|v| v == "1")
+}
+
+/// What `sql_safe_updates` refuses a [`keyless_write`] with.
+pub(crate) fn unsafe_update() -> MyError {
+    MyError::new(
+        1175,
+        "HY000",
+        "You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column.",
+    )
+}
+
+/// Whether `tokens` are an UPDATE or a DELETE with no LIMIT whose conditions
+/// name no column a key of its tables starts with. MySQL asks its plan
+/// whether the key is used; here its name is enough.
+pub(crate) fn keyless_write(tokens: &[Token], env: &dyn Env) -> bool {
+    let at = match kw(tokens, 0, "UPDATE") || kw(tokens, 0, "DELETE") {
+        true => 0,
+        false => match write_behind_with(tokens) {
+            Some(at) => at,
+            None => return false,
+        },
+    };
+    let main = &tokens[at..];
+    if find_top(main, 1, &["LIMIT"]).is_some() {
+        return false;
+    }
+    let where_at = find_top(main, 1, &["WHERE"]);
+    let relations = &main[1..find_top(main, 1, &["SET"]).or(where_at).unwrap_or(main.len())];
+    if find_top(relations, 0, &["NATURAL"]).is_some() {
+        return false;
+    }
+    let on = find_top(relations, 0, &["ON", "USING"]);
+    if where_at.is_none() && on.is_none() {
+        return true;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut known = false;
+    for name in relations.iter().filter_map(|t| t.ident()) {
+        let Some(view) = env.database().schema_view(&stored_key(name)) else { continue };
+        let schema = view.schema();
+        known = true;
+        keys.extend(schema.primary_key.clone());
+        keys.extend(schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| f.name.clone()));
+        keys.extend(schema.unique_keys.iter().filter(|k| !k.is_deleted).filter_map(|k| k.columns.first().cloned()));
+        // MySQL makes an index for a foreign key.
+        keys.extend(schema.foreign_keys.iter().filter_map(|k| k.columns.first().cloned()));
+        let first = |order: u32| schema.fields.iter().find(|f| f.write_order as u32 == order && !f.is_deleted);
+        let indexes = schema.secondary_indexes.iter().filter(|x| !x.is_deleted);
+        keys.extend(indexes.filter_map(|x| first(*x.columns.first()?)).map(|f| f.name.clone()));
+    }
+    // A case-insensitive column's key is kept on its companion.
+    let is_key = |name: &str| {
+        keys.iter().any(|k| crate::core::rql::collation::companion_of(k).map_or(k.as_str(), |(base, _)| base).eq_ignore_ascii_case(name))
+    };
+    let conditions = relations[on.unwrap_or(relations.len())..].iter().chain(&main[where_at.unwrap_or(main.len())..]);
+    // A table that is not there is the engine's to report.
+    known && !conditions.filter_map(|t| t.ident()).any(is_key)
+}
+
 fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let mut i = 1usize;
     while tokens
@@ -3209,20 +3564,28 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     // `UPDATE a LEFT JOIN b ON c SET … WHERE w` (Grafana's star migration):
     // the rows with a match as the inner join updates them, and those
     // without, with b's columns NULL. `LEFT` was read as a's alias.
-    if let Some(left) = find_top(target, 0, &["LEFT"]) {
+    if let Some(left) = outer_join_at(target, &["LEFT"]) {
         return update_left_join(&tokens, i, set_at, left, cx);
+    }
+    no_partition(target)?;
+    // Each would be read as an alias, or not at all.
+    if split_commas(target).len() > 1
+        || find_top(target, 0, &["STRAIGHT_JOIN", "NATURAL"]).is_some()
+        || outer_join_at(target, &["RIGHT"]).is_some()
+    {
+        return Err(MyError::unsupported("this form of multi-table UPDATE"));
     }
 
     // `UPDATE a JOIN b ON c SET …`: the engine's `UPDATE a SET … FROM b
     // WHERE c`.
-    let join_at = find_top(target, 0, &["JOIN", "INNER"]);
+    let join_at = find_top(target, 0, &["JOIN", "INNER", "CROSS"]);
     let mut out = vec![Token::word("UPDATE")];
     let (table, mut from_clause, mut join_condition) = if let Some(jat) = join_at {
         let main = target[..jat].to_vec();
         let (table, _) =
             table_name_at(&main, 0).ok_or_else(|| MyError::syntax("UPDATE needs a table"))?;
         let mut k = jat;
-        if target[k].is_word("INNER") {
+        if target[k].is_word("INNER") || target[k].is_word("CROSS") {
             k += 1;
         }
         if !target.get(k).is_some_and(|t| t.is_word("JOIN")) {
@@ -3268,6 +3631,8 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         (table, None, None)
     };
     out.push(Token::word("SET"));
+    // Of joined tables this one is written, and no other.
+    let written = join_at.and_then(|jat| label_of(&target[..jat]));
     let mut assigned = Vec::new();
     for (n, part) in split_commas(&tokens[set_at + 1..assign_end])
         .into_iter()
@@ -3281,6 +3646,12 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
             .last()
             .and_then(|t| t.ident())
             .ok_or_else(|| MyError::syntax("a column name was expected"))?;
+        let of = (eq >= 3 && part[eq - 2].is_op(".")).then(|| part[eq - 3].ident()).flatten();
+        if let (Some(of), Some(label)) = (of, &written)
+            && of.to_lowercase() != *label
+        {
+            return Err(MyError::unsupported("a multi-table UPDATE that assigns a column of another table than it writes"));
+        }
         if n > 0 {
             out.push(Token::op(","));
         }
@@ -3292,20 +3663,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     }
     // ON UPDATE CURRENT_TIMESTAMP columns: qualified by the target's alias
     // when other tables are in the statement.
-    let qualifier = if from_clause.is_some() {
-        let main = &target[..join_at.unwrap_or(target.len())];
-        let (_, after) = table_name_at(main, 0).unwrap_or((table.clone(), main.len()));
-        let mut a = after;
-        if kw(main, a, "AS") {
-            a += 1;
-        }
-        main.get(a)
-            .and_then(|t| t.ident())
-            .map(str::to_lowercase)
-            .unwrap_or_else(|| table.clone())
-    } else {
-        String::new()
-    };
+    let qualifier = if from_clause.is_some() { written.unwrap_or_else(|| table.clone()) } else { String::new() };
     let extra = on_update_assignments(cx, &table, &qualifier, &assigned);
     if !extra.is_empty() {
         out.push(Token::raw(extra));
@@ -3326,6 +3684,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         }
         conditions.push(limited_by_key(
             &tokens,
+            target,
             &table,
             where_at.map(|w| w + 1),
             t,
@@ -3408,6 +3767,7 @@ fn rewrite_with_write(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErro
 /// match has no row of b to write.
 fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: &mut Cx) -> Result<Forward, MyError> {
     let target = &tokens[i..set_at];
+    no_partition(target)?;
     let mut k = left + 1;
     if target.get(k).is_some_and(|t| t.is_word("OUTER")) {
         k += 1;
@@ -3422,12 +3782,7 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     let main = &target[..left];
     let joined = &target[k + 1..on_at];
     let condition = &target[on_at + 1..];
-    let (joined_table, after) = table_name_at(joined, 0).ok_or_else(|| MyError::syntax("JOIN needs a table"))?;
-    let mut a = after;
-    if kw(joined, a, "AS") {
-        a += 1;
-    }
-    let label = joined.get(a).and_then(|t| t.ident()).map(str::to_string).unwrap_or(joined_table);
+    let label = label_of(joined).ok_or_else(|| MyError::syntax("JOIN needs a table"))?;
     let where_at = find_top(tokens, set_at, &["WHERE"]);
     if find_top(tokens, set_at, &["ORDER", "LIMIT"]).is_some() {
         return Err(MyError::unsupported("ORDER BY or LIMIT on a multi-table UPDATE"));
@@ -3453,32 +3808,12 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
             return Err(MyError::unsupported("a LEFT JOIN UPDATE that assigns a column its ON condition reads"));
         }
     }
-    // The joined relation's columns, as NULL.
-    let nulled = |part: &[Token]| -> Vec<Token> {
-        let mut out = Vec::with_capacity(part.len());
-        let mut j = 0;
-        while j < part.len() {
-            if part[j].ident().is_some_and(|w| w.eq_ignore_ascii_case(&label))
-                && part.get(j + 1).is_some_and(|d| d.is_op("."))
-                && part.get(j + 2).is_some_and(|c| c.ident().is_some())
-            {
-                let mut null = Token::word("NULL");
-                null.space = part[j].space;
-                out.push(null);
-                j += 3;
-                continue;
-            }
-            out.push(part[j].clone());
-            j += 1;
-        }
-        out
-    };
     let matched = rewrite_update(inner, cx)?;
     // The rows without one.
     let mut alone: Vec<Token> = tokens[..i].to_vec();
     alone.extend(main.iter().cloned());
     alone.push(Token::word("SET"));
-    alone.extend(nulled(assignments));
+    alone.extend(without_its_row(assignments, &label)?);
     alone.push(Token::word("WHERE"));
     alone.push(Token::word("NOT"));
     alone.push(Token::word("EXISTS"));
@@ -3493,13 +3828,124 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     if let Some(w) = where_at {
         alone.push(Token::word("AND"));
         alone.push(Token::op("("));
-        alone.extend(nulled(&tokens[w + 1..]));
+        alone.extend(without_its_row(&tokens[w + 1..], &label)?);
         alone.push(Token::op(")"));
     }
     let unmatched = rewrite_update(alone, cx)?;
     let mut forward = matched;
     forward.statements.extend(unmatched.statements);
     Ok(forward)
+}
+
+/// `part` with every column of the joined relation called `label` as NULL. A
+/// subquery that reads a relation of that name reads its own.
+fn without_its_row(part: &[Token], label: &str) -> Result<Vec<Token>, MyError> {
+    crate::core::stack_limit::must();
+    let mut out = Vec::with_capacity(part.len());
+    let mut j = 0;
+    while j < part.len() {
+        if part[j].is_op("(")
+            && (kw(part, j + 1, "SELECT") || kw(part, j + 1, "WITH"))
+            && let Some(close) = matching_paren(part, j)
+        {
+            out.push(part[j].clone());
+            // Each SELECT of a UNION has a FROM of its own.
+            let query = &part[j + 1..close];
+            let mut start = 0;
+            while start < query.len() {
+                let end = find_top(query, start + 1, &["UNION", "EXCEPT", "INTERSECT"]).unwrap_or(query.len());
+                let select = &query[start..end];
+                let relations = find_top(select, 0, &["FROM"]).map(|f| from_relations(select, f)).unwrap_or_default();
+                if relations.iter().any(|(l, _)| l == label) {
+                    out.extend(select.iter().cloned());
+                } else if relations.iter().any(|(l, _)| l.is_empty()) && names_columns_of(select, label) {
+                    return Err(MyError::unsupported("a LEFT JOIN UPDATE with a subquery over a join in parentheses"));
+                } else {
+                    out.extend(without_its_row(select, label)?);
+                }
+                start = end;
+            }
+            out.push(part[close].clone());
+            j = close + 1;
+            continue;
+        }
+        if names_column_of(part, j, label) {
+            let mut null = Token::word("NULL");
+            null.space = part[j].space;
+            out.push(null);
+            j += 3;
+            continue;
+        }
+        out.push(part[j].clone());
+        j += 1;
+    }
+    Ok(out)
+}
+
+/// Whether `label.c` stands at `j`.
+fn names_column_of(tokens: &[Token], j: usize, label: &str) -> bool {
+    tokens.get(j).and_then(|t| t.ident()).is_some_and(|w| w.to_lowercase() == label)
+        && tokens.get(j + 1).is_some_and(|d| d.is_op("."))
+        && tokens.get(j + 2).is_some_and(|c| c.ident().is_some())
+}
+
+fn names_columns_of(tokens: &[Token], label: &str) -> bool {
+    (0..tokens.len()).any(|j| names_column_of(tokens, j, label))
+}
+
+/// The label a multi-table DELETE names a target by (`a`, `db.a`, `a.*`).
+fn target_label(target: &[Token]) -> String {
+    let name = match target {
+        [name @ .., dot, star] if dot.is_op(".") && star.is_op("*") => name,
+        name => name,
+    };
+    name.last().and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or_default()
+}
+
+/// Which of a DELETE's `relations` ([`from_relations`]) `target` names: the
+/// one called so. Of `c x JOIN c`, `c` is the second, and of `c x JOIN b`
+/// none, as in MySQL.
+fn target_of(relations: &[(String, Option<String>)], target: &[Token]) -> Result<usize, MyError> {
+    let name = target_label(target);
+    if name.is_empty() {
+        return Err(MyError::syntax("DELETE needs a table"));
+    }
+    let at: Vec<usize> = (0..relations.len()).filter(|&k| relations[k].0 == name).collect();
+    match at[..] {
+        [k] => Ok(k),
+        [] if relations.iter().any(|(label, _)| label.is_empty()) => {
+            Err(MyError::unsupported("a multi-table DELETE over a join in parentheses"))
+        }
+        [] => Err(MyError::new(1109, "42S02", format!("Unknown table '{name}' in MULTI DELETE"))),
+        _ => Err(MyError::unsupported("a multi-table DELETE whose target is the name of two of its tables")),
+    }
+}
+
+/// `DELETE a FROM t a LEFT JOIN u b ON … WHERE …`: the rows of `own` (what
+/// the FROM clause at `from_at` calls it, and its table) whose key is among
+/// those the join answers, in one statement.
+fn delete_by_key(tokens: &[Token], own: &(String, Option<String>), from_at: usize, cx: &mut Cx) -> Result<Forward, MyError> {
+    let (label, table) = own;
+    let Some(table) = table.as_ref().filter(|t| !cx.ctes.contains(t)) else {
+        return Err(MyError::new(1288, "HY000", format!("The target table {label} of the DELETE is not updatable")));
+    };
+    let view = cx.env.database().schema_view(&stored_key(table));
+    let keys = view
+        .and_then(|view| key_columns(view.schema(), |_| false))
+        .ok_or_else(|| MyError::unsupported("a multi-table DELETE of a table without a key"))?;
+    let mut select = vec![Token::word("SELECT")];
+    select.extend(key_items(label, &keys));
+    select.extend(tokens[from_at..].iter().cloned());
+    let mut found = false;
+    let rows = render(&rewrite_select(b"", select, cx, false, &mut found)?)?;
+    Ok(Forward {
+        statements: vec![format!("DELETE FROM {} WHERE {} IN ({rows})", ident_sql(table), key_operand(&keys))],
+        kind: Kind::Write,
+        found_rows: None,
+        params: 0,
+        deferred: Vec::new(),
+        system: Vec::new(),
+    })
 }
 
 /// Numbers the key tables of [`delete_several`], unique in the process.
@@ -3513,7 +3959,6 @@ static MULTI_DELETE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// loses the rows its keys name. The session runs the statements as one
 /// transaction (`Session::forward`).
 fn delete_several(tokens: &[Token], targets: &[Vec<Token>], from_at: usize, cx: &mut Cx) -> Result<Forward, MyError> {
-    let where_at = find_top(tokens, from_at, &["WHERE"]);
     if find_top(tokens, from_at, &["ORDER", "LIMIT"]).is_some() {
         return Err(MyError::syntax("Incorrect usage of DELETE and ORDER BY or LIMIT"));
     }
@@ -3521,43 +3966,12 @@ fn delete_several(tokens: &[Token], targets: &[Vec<Token>], from_at: usize, cx: 
     if tokens.iter().any(|t| matches!(t.tok, Tok::Param(_))) {
         return Err(MyError::unsupported("a prepared DELETE from more than one table"));
     }
-    let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
-    // Each relation of the FROM list: (table, the label it is read by).
-    let mut starts = vec![0usize];
-    let mut depth = 0usize;
-    for (k, t) in sources.iter().enumerate() {
-        if t.is_op("(") {
-            depth += 1;
-        } else if t.is_op(")") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && (t.is_op(",") || t.is_word("JOIN") || t.is_word("STRAIGHT_JOIN")) {
-            starts.push(k + 1);
-        }
-    }
-    const NOT_A_LABEL: &[&str] = &["ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN", "OUTER"];
-    let mut relations: Vec<(String, String)> = Vec::new();
-    for start in starts {
-        let Some((table, mut after)) = table_name_at(sources, start) else { continue };
-        if kw(sources, after, "AS") {
-            after += 1;
-        }
-        let label = sources
-            .get(after)
-            .filter(|t| !NOT_A_LABEL.iter().any(|w| t.is_word(w)))
-            .and_then(|t| t.ident())
-            .map(str::to_lowercase)
-            .unwrap_or_else(|| table.clone());
-        relations.push((table, label));
-    }
+    let relations = from_relations(tokens, from_at);
     let database = cx.env.database().clone();
     let mut picked: Vec<(String, String, String)> = Vec::new();
     for target in targets {
-        let mut name: &[Token] = target;
-        if name.len() >= 2 && name[name.len() - 1].is_op("*") && name[name.len() - 2].is_op(".") {
-            name = &name[..name.len() - 2];
-        }
-        let label = name.last().and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or_default();
-        let Some((table, label)) = relations.iter().find(|(_, l)| *l == label).cloned() else {
+        let label = target_label(target);
+        let Some((label, Some(table))) = relations.iter().find(|(l, _)| *l == label).cloned() else {
             return Err(MyError::new(1109, "42S02", format!("Unknown table '{label}' in MULTI DELETE")));
         };
         let Some(key) = primary_key(&database, &table) else {
@@ -3627,21 +4041,19 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         let from_at =
             find_top(&tokens, i, &["FROM"]).ok_or_else(|| MyError::syntax("DELETE needs FROM"))?;
         let targets = split_commas(&tokens[i..from_at]);
+        let where_at = find_top(&tokens, from_at, &["WHERE"]);
+        let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
+        no_partition(sources)?;
         if targets.len() > 1 {
             return delete_several(&tokens, &targets, from_at, cx);
         }
-        let where_at = find_top(&tokens, from_at, &["WHERE"]);
-        let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
+        let relations = from_relations(&tokens, from_at);
+        let own = target_of(&relations, &tokens[i..from_at])?;
         // `DELETE a FROM t a WHERE …` (and `DELETE t FROM t WHERE …`): one
         // table under the multi-table syntax, Hibernate 6's form for every
         // bulk delete on MySQL (Keycloak's user update and delete). The plain
         // DELETE of that table.
-        if find_top(sources, 0, &["JOIN", "INNER"]).is_none() && split_commas(sources).len() == 1 {
-            let target = targets[0].last().and_then(|t| t.ident()).unwrap_or("").to_lowercase();
-            let names: Vec<String> = sources.iter().filter_map(|t| t.ident().map(|s| s.to_lowercase())).collect();
-            if !names.contains(&target) {
-                return Err(MyError::unsupported("a multi-table DELETE whose target is not the table it reads"));
-            }
+        if relations.len() == 1 && find_top(sources, 0, &["JOIN", "INNER"]).is_none() && split_commas(sources).len() == 1 {
             let mut plain = vec![tokens[0].clone(), Token::word("FROM")];
             plain.extend(sources.iter().cloned());
             if let Some(w) = where_at {
@@ -3649,61 +4061,54 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
             }
             return rewrite_delete(plain, cx);
         }
-        let join_at = find_top(sources, 0, &["JOIN", "INNER"])
-            .ok_or_else(|| MyError::unsupported("this form of multi-table DELETE"))?;
-        // Each inner join after the first table: its relation and its ON (a
-        // JOIN without ON is a cross join, its condition in the WHERE:
+        if find_top(&tokens, from_at, &["ORDER", "LIMIT"]).is_some() {
+            return Err(MyError::syntax("Incorrect usage of DELETE and ORDER BY or LIMIT"));
+        }
+        // An outer or a NATURAL join, a USING: no condition of the DELETE
+        // says what they join. Nor is a table after the first one the
+        // engine's target. The rows by the keys the join answers. A list
+        // with commas goes so too, unless its table has no key.
+        let inner = own == 0
+            && relations.iter().all(|(label, _)| !label.is_empty())
+            && outer_join_at(sources, &["LEFT", "RIGHT"]).is_none()
+            && find_top(sources, 0, &["NATURAL", "USING", "STRAIGHT_JOIN", "LATERAL"]).is_none();
+        let listed = split_commas(sources);
+        let keyed = || {
+            let table = relations[own].1.as_ref()?;
+            key_columns(cx.env.database().schema_view(&stored_key(table))?.schema(), |_| false)
+        };
+        if !inner || listed.len() > 1 && keyed().is_some() {
+            return delete_by_key(&tokens, &relations[own], from_at, cx);
+        }
+        // Each inner or CROSS join after the first table: its relation and its
+        // ON (a JOIN without ON is a cross join, its condition in the WHERE:
         // Hibernate 6's form, `delete cc from a cc join b uc join c u where
         // …`, Keycloak's realm delete). `DELETE FROM first USING the others
         // WHERE every ON AND the WHERE`.
         let mut joined: Vec<Vec<Token>> = Vec::new();
         let mut conditions: Vec<Vec<Token>> = Vec::new();
-        let mut at = join_at;
-        loop {
-            let mut k = at;
-            if sources[k].is_word("INNER") {
-                k += 1;
-            }
-            if !sources.get(k).is_some_and(|t| t.is_word("JOIN")) {
-                return Err(MyError::unsupported("this form of multi-table DELETE"));
-            }
-            let next = find_top(sources, k + 1, &["JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"]);
-            if next.is_some_and(|n| ["LEFT", "RIGHT", "CROSS", "STRAIGHT_JOIN"].iter().any(|w| sources[n].is_word(w))) {
-                return Err(MyError::unsupported("an outer join in a multi-table DELETE"));
-            }
-            let end = next.unwrap_or(sources.len());
-            let on_at = find_top(&sources[..end], k + 1, &["ON"]);
-            // Read as no condition, it would delete every row.
-            if on_at.is_none() && find_top(&sources[..end], k + 1, &["USING"]).is_some() {
-                return Err(MyError::unsupported("JOIN … USING in a multi-table DELETE"));
-            }
-            joined.push(sources[k + 1..on_at.unwrap_or(end)].to_vec());
-            if let Some(on) = on_at {
-                conditions.push(sources[on + 1..end].to_vec());
-            }
-            match next {
-                Some(n) => at = n,
-                None => break,
+        for item in &listed {
+            const JOINS: &[&str] = &["JOIN", "INNER", "CROSS"];
+            let mut next = find_top(item, 0, JOINS);
+            joined.push(item[..next.unwrap_or(item.len())].to_vec());
+            while let Some(at) = next {
+                let k = at + usize::from(!item[at].is_word("JOIN"));
+                if !item.get(k).is_some_and(|t| t.is_word("JOIN")) {
+                    return Err(MyError::unsupported("this form of multi-table DELETE"));
+                }
+                next = find_top(item, k + 1, JOINS);
+                let end = next.unwrap_or(item.len());
+                let on_at = find_top(&item[..end], k + 1, &["ON"]);
+                joined.push(item[k + 1..on_at.unwrap_or(end)].to_vec());
+                if let Some(on) = on_at {
+                    conditions.push(item[on + 1..end].to_vec());
+                }
             }
         }
-        let main = &sources[..join_at];
-        let target = targets[0]
-            .last()
-            .and_then(|t| t.ident())
-            .unwrap_or("")
-            .to_lowercase();
-        let main_names: Vec<String> = main
-            .iter()
-            .filter_map(|t| t.ident().map(|s| s.to_lowercase()))
-            .collect();
-        if !main_names.contains(&target) {
-            return Err(MyError::unsupported(
-                "a multi-table DELETE whose target is not the first table",
-            ));
-        }
-        refuse_cte(main, "DELETE", cx)?;
+        let main = joined.remove(0);
+        refuse_cte(&main, "DELETE", cx)?;
         out.push(Token::word("FROM"));
-        out.extend(rewrite_expr(main.to_vec(), cx)?);
+        out.extend(rewrite_expr(main, cx)?);
         out.push(Token::word("USING"));
         for (n, relation) in joined.into_iter().enumerate() {
             if n > 0 {
@@ -3742,12 +4147,14 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let where_at = find_top(&tokens, after, &["WHERE"]);
     let tail_at = find_top(&tokens, after, &["ORDER", "LIMIT"]);
     let head_end = where_at.or(tail_at).unwrap_or(tokens.len());
+    no_partition(&tokens[i + 1..head_end])?;
     refuse_cte(&tokens[i + 1..head_end], "DELETE", cx)?;
     out.extend(rewrite_expr(tokens[i..head_end].to_vec(), cx)?);
     if let Some(t) = tail_at {
         out.push(Token::word("WHERE"));
         out.extend(limited_by_key(
             &tokens,
+            &tokens[i + 1..head_end],
             &table,
             where_at.map(|w| w + 1),
             t,
@@ -5976,6 +6383,14 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = current_database_unqualified(tokens, env.database_name());
+    if !placeholders && safe_updates(env) && keyless_write(&tokens, env) {
+        return Err(unsafe_update());
+    }
+    // A `?` written twice is still one parameter.
+    let placeholders_in = |tokens: &[Token]| tokens.iter().filter(|t| matches!(t.tok, Tok::Param(_))).count();
+    let given = placeholders_in(&tokens);
+    let tokens = assigned_in_order(tokens, env)?;
+    let repeated = placeholders_in(&tokens) - given;
     let tokens = plain_value_rows(tokens);
     let tokens = having_as_filter(tokens);
     let tokens = aggregate_order_dropped(tokens);
@@ -5986,10 +6401,7 @@ pub(crate) fn translate(
     let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
     let tokens = mysql_null_order(tokens);
-    let params = tokens
-        .iter()
-        .filter(|t| matches!(t.tok, Tok::Param(_)))
-        .count();
+    let params = placeholders_in(&tokens) - repeated;
     let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
     // `sql_select_limit`: a cap on a top-level SELECT with no LIMIT (or FOR
     // UPDATE / INTO, after which a LIMIT may not follow) of its own.
@@ -6100,8 +6512,11 @@ pub(crate) fn translate(
         "DROP" => rewrite_drop(tokens, &mut cx)?,
         "TRUNCATE" => {
             let i = if kw(&tokens, 1, "TABLE") { 2 } else { 1 };
-            let (table, _) = table_name_at(&tokens, i)
+            let (table, end) = table_name_at(&tokens, i)
                 .ok_or_else(|| MyError::syntax("TRUNCATE needs a table"))?;
+            if end < tokens.len() {
+                return Err(MyError::syntax("TRUNCATE takes one table and nothing after it"));
+            }
             Forward {
                 statements: vec![format!("TRUNCATE TABLE {}", ident_sql(&table))],
                 kind: Kind::Ddl,
@@ -6223,6 +6638,8 @@ mod tests {
 
     struct TestEnv {
         database: Arc<Database>,
+        /// `sql_safe_updates`.
+        safe: bool,
         /// [`Env::declared_columns`], by table.
         names: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     }
@@ -6232,6 +6649,7 @@ mod tests {
             match name {
                 "version_comment" => Some(Value::Str("RasterizedDB".into())),
                 "autocommit" => Some(Value::Int(1)),
+                "sql_safe_updates" => Some(Value::Int(i64::from(self.safe))),
                 _ => None,
             }
         }
@@ -6282,6 +6700,7 @@ mod tests {
             .unwrap();
         TestEnv {
             database: catalog.get("app").unwrap(),
+            safe: false,
             names: Default::default(),
         }
     }
@@ -6618,6 +7037,23 @@ mod tests {
     }
 
     #[test]
+    fn the_returning_of_an_insert_id_is_taken_back() {
+        let mut f = Forward {
+            statements: vec![format!("INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 RETURNING {}", ident_sql("Id"))],
+            kind: Kind::Insert { auto: Some("Id".into()), supplied: Some(("t".into(), "Id".into())), changes: Some("t".into()) },
+            found_rows: None,
+            params: 0,
+            deferred: Vec::new(),
+            system: Vec::new(),
+        };
+        for _ in 0..2 {
+            f.without_id();
+            assert_eq!(f.statements, ["INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1"]);
+            assert!(matches!(&f.kind, Kind::Insert { auto: None, supplied: Some((_, column)), .. } if column == "Id"));
+        }
+    }
+
+    #[test]
     fn inserts() {
         let e = env();
         assert_eq!(
@@ -6720,6 +7156,251 @@ mod tests {
         // Mutation: the rows without a match were written a's column.
         assert_eq!(tr(&e, "UPDATE a LEFT JOIN b ON a.id = b.id SET b.x = 5"), "UPDATE b SET x = 5 FROM a WHERE (a.id = b.id)");
         assert_eq!(err(&e, "DELETE a FROM a JOIN b USING (id)").code, 1235);
+    }
+
+    fn env_with_tables() -> TestEnv {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for sql in [
+            "CREATE TABLE a (id INT PRIMARY KEY, x INT)",
+            "CREATE TABLE b (id INT PRIMARY KEY, x INT)",
+            "CREATE TABLE line (o INT, n INT, PRIMARY KEY (o, n))",
+            "CREATE TABLE uni (k INT NOT NULL, x INT, UNIQUE (k))",
+            "CREATE TABLE heap (id INT, x INT)",
+        ] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+            let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+            assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        }
+        e
+    }
+
+    /// Mutation: a subquery that calls the table by its name alone reads
+    /// `x.a` off the row outside it, and takes whichever row comes first.
+    #[test]
+    fn a_limited_write_keeps_its_alias() {
+        let e = env_with_tables();
+        for (sql, expected) in [
+            (
+                "UPDATE a AS z SET z.x = 9 WHERE z.x = 1 ORDER BY z.id DESC LIMIT 1",
+                "UPDATE a AS z SET x = 9 WHERE (z.id IN (SELECT z.id FROM a AS z WHERE z.x = 1 ORDER BY z.id DESC",
+            ),
+            ("UPDATE a z SET x = 9 LIMIT 2", "UPDATE a z SET x = 9 WHERE (z.id IN (SELECT z.id FROM a AS z LIMIT 2"),
+            ("DELETE FROM a AS z ORDER BY z.id DESC LIMIT 1", "DELETE FROM a AS z WHERE z.id IN (SELECT z.id FROM a AS z ORDER BY z.id DESC"),
+            ("DELETE z FROM a z WHERE z.x = 1 LIMIT 1", "DELETE FROM a z WHERE z.id IN (SELECT z.id FROM a AS z WHERE z.x = 1 LIMIT 1"),
+            ("DELETE FROM a WHERE a.x = 1 LIMIT 1", "DELETE FROM a WHERE id IN (SELECT id FROM a WHERE a.x = 1 LIMIT 1"),
+        ] {
+            let got = tr(&e, sql);
+            assert!(got.starts_with(expected), "{sql}: {got}");
+        }
+    }
+
+    /// Mutation: every `b.` of a subquery over its own `b` as NULL, which
+    /// passed over the rows without a match.
+    #[test]
+    fn the_rows_without_a_match_keep_their_subqueries() {
+        let e = env();
+        let second = |rest: &str| {
+            let all = tr(&e, &format!("UPDATE a LEFT JOIN b ON a.id = b.aid SET {rest}"));
+            all.split_once("; ").unwrap().1.to_string()
+        };
+        for (rest, kept) in [
+            ("a.x = 1 WHERE EXISTS (SELECT 1 FROM b WHERE b.flag = 1)", "b.flag = 1"),
+            ("a.x = 1 WHERE a.id < (SELECT MAX(b.aid) FROM b)", "MAX(b.aid)"),
+            ("a.x = (SELECT MAX(b.id) FROM b)", "MAX(b.id)"),
+            ("a.x = 1 WHERE a.id IN (SELECT c.id FROM c UNION SELECT b.id FROM b)", "SELECT b.id"),
+        ] {
+            let got = second(rest);
+            assert!(got.contains(kept) && !got.contains("NULL"), "{rest}: {got}");
+        }
+        for (rest, gone) in [
+            ("a.x = b.v WHERE b.flag IS NULL", "b.v"),
+            ("a.x = 1 WHERE EXISTS (SELECT 1 FROM c WHERE c.id = b.id)", "b.id"),
+            ("a.x = 1 WHERE a.id IN (SELECT b.id FROM b UNION SELECT c.id FROM c WHERE c.v = b.v)", "b.v"),
+        ] {
+            let got = second(rest);
+            assert!(!got.contains(gone) && got.contains("NULL"), "{rest}: {got}");
+        }
+        let hidden = "UPDATE a LEFT JOIN b ON a.id = b.aid SET a.x = 1 WHERE EXISTS (SELECT 1 FROM (b JOIN c ON b.id = c.id) WHERE b.v = 1)";
+        assert_eq!(err(&e, hidden).code, 1235);
+    }
+
+    /// Mutation: each value sent on as written, which the engine reads off
+    /// the old row.
+    #[test]
+    fn a_set_list_is_assigned_from_left_to_right() {
+        let e = env_with_tables();
+        for (sql, expected) in [
+            ("UPDATE uni SET x = x + 1, k = x", "UPDATE uni SET x = x + 1, k = ((x + 1)::INTEGER)"),
+            ("UPDATE uni AS u SET u.x = ?, k = u.x * 2", "UPDATE uni AS u SET x = $1, k = (($1)::INTEGER) * 2"),
+            // No such table: its type is not known.
+            ("UPDATE t SET p = p + 1, q = p, r = q", "UPDATE t SET p = p + 1, q = (p + 1), r = ((p + 1))"),
+            // Read before it is assigned, by another name, as a word.
+            ("UPDATE t SET p = q, q = 1", "UPDATE t SET p = q, q = 1"),
+            ("UPDATE t SET p = 1, q = p(2)", "UPDATE t SET p = 1, q = p(2)"),
+        ] {
+            assert_eq!(tr(&e, sql), expected, "{sql}");
+        }
+        let params = |sql: &str| translate(sql.as_bytes(), lex(sql.as_bytes(), Mode::default()).unwrap(), &e, true).unwrap().params;
+        assert_eq!(params("UPDATE uni SET x = ?, k = x WHERE k = ?"), 2);
+        // ON DUPLICATE KEY UPDATE is assigned so too; the row proposed is
+        // read as it was written.
+        for (list, expected) in [
+            ("x = x + 1, k = x", "x = x + 1, k = ((x + 1)::INTEGER)"),
+            ("uni.x = VALUES(x), k = uni.x + 1", "x = excluded.x, k = ((excluded.x)::INTEGER) + 1"),
+            ("x = 7, k = VALUES(x)", "x = 7, k = excluded.x"),
+            ("k = x, x = 7", "k = x, x = 7"),
+        ] {
+            let got = tr(&e, &format!("INSERT INTO uni (k, x) VALUES (1, 5) ON DUPLICATE KEY UPDATE {list}"));
+            assert_eq!(got.split_once(" DO UPDATE SET ").unwrap().1, expected, "{list}");
+        }
+        let proposed = tr(&e, "INSERT INTO uni (k, x) VALUES (1, 5) AS new ON DUPLICATE KEY UPDATE x = 7, k = new.x");
+        assert!(proposed.ends_with(" DO UPDATE SET x = 7, k = excluded.x"), "{proposed}");
+        assert_eq!(params("INSERT INTO uni (k, x) VALUES (?, ?) ON DUPLICATE KEY UPDATE x = ?, k = x"), 3);
+        assert_eq!(err(&e, "INSERT INTO uni (k, x) VALUES (1, 5) ON DUPLICATE KEY UPDATE x = RAND(), k = x").code, 1235);
+        let read = |sql: &str| {
+            let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
+            assigned_in_order(tokens, &e).map(|t| render(&t).unwrap())
+        };
+        for sql in [
+            "UPDATE t SET day = 5, d = DATE_ADD(d, INTERVAL 1 DAY)",
+            "UPDATE t SET date = d, n = CAST(d AS DATE), m = CONVERT(d, DATE)",
+            "UPDATE t SET year = 1, n = EXTRACT(YEAR FROM d), m = TIMESTAMPDIFF(YEAR, d, d)",
+            // The subquery's own column; a joined UPDATE has no order.
+            "UPDATE t SET x = 1, y = (SELECT MAX(x) FROM b)",
+            "UPDATE a JOIN b ON a.id = b.id SET a.x = 1, a.id = a.x",
+            "UPDATE t SET x = 1, y = (SELECT MAX(x) FROM (SELECT id AS x FROM b) q)",
+            // Words, not columns.
+            "UPDATE t SET end = 1, n = CASE WHEN d THEN 1 END",
+            "UPDATE t SET `and` = 1, n = d AND m",
+        ] {
+            assert_eq!(read(sql).unwrap(), render(&lex(sql.as_bytes(), Mode::default()).unwrap()).unwrap(), "{sql}");
+        }
+        assert!(read("UPDATE t SET day = 5, d = DATE_ADD(d, INTERVAL day DAY)").unwrap().contains("INTERVAL (5) DAY"));
+        for sql in [
+            "UPDATE t SET p = RAND(), q = p",
+            "UPDATE t SET p = DEFAULT, q = p",
+            "UPDATE t SET p = 1, q = (SELECT MAX(x) FROM b WHERE b.id = t.p)",
+        ] {
+            assert_eq!(err(&e, sql).code, 1235, "{sql}");
+        }
+    }
+
+    /// Mutation: the setting kept and shown, and no write refused.
+    #[test]
+    fn safe_updates_want_a_key() {
+        let e = TestEnv { safe: true, ..env_with_tables() };
+        let code = |sql: &str, prepared: bool| {
+            let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
+            translate(sql.as_bytes(), tokens, &e, prepared).err().map(|e| e.code)
+        };
+        for sql in [
+            "UPDATE a SET x = 1",
+            "UPDATE a SET x = 1 WHERE x = 2",
+            "DELETE FROM a",
+            "DELETE FROM a WHERE 1 = 1",
+            "DELETE FROM line WHERE n = 1",
+            "UPDATE heap SET x = 1 WHERE id = 1",
+        ] {
+            assert_eq!(code(sql, false), Some(1175), "{sql}");
+            // Asked as it is executed (`Prepared::keyless`).
+            assert_eq!(code(sql, true), None, "{sql}");
+        }
+        for sql in [
+            "UPDATE a SET x = 1 WHERE id = 2",
+            "UPDATE a SET x = 1 LIMIT 5",
+            "DELETE FROM line WHERE o = 1",
+            "DELETE FROM uni WHERE k IN (1, 2)",
+            "DELETE a FROM a JOIN b ON a.id = b.id",
+            "SELECT x FROM a",
+            "INSERT INTO a VALUES (1, 2)",
+        ] {
+            assert_eq!(code(sql, false), None, "{sql}");
+        }
+        let off = TestEnv { safe: false, ..e };
+        assert_eq!(tr(&off, "DELETE FROM a"), "DELETE FROM a");
+    }
+
+    /// Mutation: `rewrite_delete` finds its target by any identifier of the
+    /// FROM, and joins by USING where no ON stands: other rows, or all.
+    #[test]
+    fn a_joined_write_keeps_its_conditions() {
+        let e = env_with_tables();
+        for from in [
+            "a LEFT JOIN b ON a.id = b.id WHERE b.id IS NULL",
+            "a RIGHT JOIN b ON a.id = b.id",
+            "a LEFT JOIN b ON a.id = b.id WHERE b.x = ?",
+            "a NATURAL JOIN b",
+            "a JOIN b USING (id)",
+            "a, b JOIN heap ON b.id = heap.id WHERE a.id = b.id",
+        ] {
+            for sql in [format!("DELETE a FROM {from}"), format!("DELETE FROM a USING {from}")] {
+                // One statement: its reads and its write are of one moment.
+                let got = tr(&e, &sql);
+                assert!(got.starts_with("DELETE FROM a WHERE id IN (SELECT a.id FROM a") && !got.contains("; "), "{sql}: {got}");
+                assert_eq!(got.contains("$1"), sql.contains('?'), "{sql}: {got}");
+            }
+        }
+        for (sql, start) in [
+            (
+                "DELETE l FROM line l LEFT JOIN b ON l.o = b.id WHERE b.x = 1",
+                "DELETE FROM line WHERE (o, n) IN (SELECT l.o, l.n FROM line l LEFT JOIN ",
+            ),
+            ("DELETE uni FROM uni LEFT JOIN b ON uni.k = b.id", "DELETE FROM uni WHERE k IN (SELECT uni.k FROM uni LEFT JOIN "),
+            // The one called `a`, not the table `a` that is called `z`.
+            ("DELETE a FROM a z JOIN a ON z.x = a.x AND z.id < a.id", "DELETE FROM a WHERE id IN (SELECT a.id FROM a z JOIN a ON "),
+            ("DELETE FROM a USING a z JOIN a ON z.x = a.x AND z.id < a.id", "DELETE FROM a WHERE id IN (SELECT a.id FROM a z JOIN a ON "),
+            ("DELETE b FROM a JOIN b ON a.id = b.id", "DELETE FROM b WHERE id IN (SELECT b.id FROM a JOIN b ON "),
+        ] {
+            let got = tr(&e, sql);
+            assert!(got.starts_with(start), "{sql}: {got}");
+        }
+        for (sql, expected) in [
+            ("DELETE FROM a USING a JOIN b ON a.id = b.id", "DELETE FROM a USING b WHERE (a.id = b.id)"),
+            ("DELETE a FROM a CROSS JOIN b WHERE a.id = b.id", "DELETE FROM a USING b WHERE (a.id = b.id)"),
+            ("DELETE z FROM a z CROSS JOIN b WHERE z.id = b.id AND b.x = ?", "DELETE FROM a z USING b WHERE (z.id = b.id AND b.x = $1)"),
+            ("DELETE z FROM a z JOIN a ON z.x = a.x AND z.id > a.id", "DELETE FROM a z USING a WHERE (z.x = a.x AND z.id > a.id)"),
+            // No key: the list as the engine's own form.
+            (
+                "DELETE h FROM heap h JOIN b, a WHERE h.id = b.id AND b.id = a.id",
+                "DELETE FROM heap h USING b, a WHERE (h.id = b.id AND b.id = a.id)",
+            ),
+            (
+                "DELETE heap FROM heap, b JOIN a ON a.id = b.id WHERE heap.id = b.id",
+                "DELETE FROM heap USING b, a WHERE (a.id = b.id) AND (heap.id = b.id)",
+            ),
+            ("UPDATE a z JOIN b ON z.id = b.id SET z.x = b.x", "UPDATE a z SET x = b.x FROM b WHERE (z.id = b.id)"),
+            ("UPDATE a JOIN b ON a.id = b.id SET b.x = 1", "UPDATE b SET x = 1 FROM a WHERE (a.id = b.id)"),
+        ] {
+            assert_eq!(tr(&e, sql), expected, "{sql}");
+        }
+        for (sql, code) in [
+            ("UPDATE a JOIN b ON a.id = b.id SET a.x = 1, b.x = 1", 1235),
+            ("UPDATE a STRAIGHT_JOIN b ON a.id = b.id SET a.x = 1", 1235),
+            ("UPDATE a NATURAL JOIN b SET a.x = 1", 1235),
+            ("UPDATE a RIGHT JOIN b ON a.id = b.id SET a.x = 1", 1235),
+            ("UPDATE a, b SET a.x = 1 WHERE a.id = b.id", 1235),
+            ("UPDATE a PARTITION (p0) SET x = 1", 1235),
+            ("DELETE FROM a PARTITION (p0) WHERE id = 1", 1235),
+            ("DELETE a FROM a PARTITION (p0) JOIN b ON a.id = b.id", 1235),
+            // A table with an alias is called by it alone.
+            ("DELETE a FROM a y JOIN a z ON y.x = z.x AND y.id < z.id", 1109),
+            ("DELETE FROM a USING a z JOIN b ON z.id = b.id", 1109),
+            ("DELETE a FROM a z WHERE z.id = 1", 1109),
+            ("DELETE a FROM a z JOIN b ON z.id = b.id", 1109),
+            // The USING list names the target too.
+            ("DELETE FROM a USING b WHERE a.id = b.id", 1109),
+            ("DELETE b FROM b z JOIN (a JOIN b ON a.id = b.id) ON z.id = a.id", 1235),
+            ("DELETE b FROM heap JOIN (a JOIN b ON a.id = b.id) ON heap.id = a.id", 1235),
+            ("DELETE heap FROM heap LEFT JOIN b ON heap.id = b.id", 1235),
+            ("DELETE nosuch FROM a JOIN b ON a.id = b.id", 1109),
+            ("DELETE x FROM a JOIN b ON a.id = b.id AND b.x = 1", 1109),
+            ("DELETE a FROM a JOIN b ON a.id = b.id LIMIT 1", 1064),
+            ("DELETE FROM a LIMIT 1 WHERE id = 1", 1064),
+            ("TRUNCATE TABLE a, b", 1064),
+        ] {
+            assert_eq!(err(&e, sql).code, code, "{sql}");
+        }
     }
 
     /// A key's DEFERRABLE is refused in every place a key is declared, never

@@ -265,16 +265,96 @@ async fn a_transaction_ended_under_its_name_is_never_said_to_be_committed() {
     assert_eq!(outcomes(&db, &ids), [Aborted; 4]);
 }
 
+fn replicating(db: &Database) {
+    let config = crate::replication::ReplicationConfig { node_id: 1, ..Default::default() };
+    db.replication.set_config(config).unwrap();
+    db.open_replication_storage().unwrap();
+    db.replication.start_gathering(&db.transactions);
+}
+
+/// Breaks when a transaction is committed whose statements no peer is ever
+/// sent: they were not gathered, or not all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_the_peers_would_miss_is_not_committed_while_this_node_replicates() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).await;
+        let ids = block(&db);
+        db.prepare_transaction(ids.root, "g", || Ok(())).unwrap();
+        let begun = block(&db);
+        if restart {
+            db = reopened(db, dir.path()).await;
+        }
+        replicating(&db);
+        let before = db.replication.local_seq();
+        for _ in 0..2 {
+            let e = db.finish_prepared("g", true, None, || panic!("it did not end")).unwrap_err();
+            assert!(e.starts_with("55000") && e.contains("REPLICATION DISABLE"), "{e}");
+            assert_eq!(outcomes(&db, &ids), [InProgress, InProgress, InProgress, Aborted], "still prepared");
+        }
+        if !restart {
+            // Its first statements ran before any was gathered.
+            let e = db.prepare_transaction(begun.root, "h", || Ok(())).unwrap_err();
+            assert!(e.starts_with("55000"), "{e}");
+            db.abort_transaction(begun.root);
+        }
+        // On this node alone, as asked for.
+        db.replication.set_active(false);
+        db.finish_prepared("g", true, None, || {}).unwrap();
+        assert_eq!(outcomes(&db, &ids), [Committed, Committed, Committed, Aborted]);
+        assert_eq!(db.replication.local_seq(), before);
+    }
+}
+
+/// Breaks when a transaction that only locked rows cannot be committed after
+/// a restart, though the peers miss nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_only_locked_rows_is_committed_while_this_node_replicates() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).await;
+        let root = db.transactions.begin();
+        let savepoint = db.transactions.begin_savepoint(root);
+        db.transactions.release_savepoint(savepoint);
+        let taken = db.row_locks.acquire("t", b"1", root, LockStrength::Update, &|_: TxId| true);
+        assert_eq!(taken, Acquired::Yes);
+        db.prepare_transaction(root, "g", || Ok(())).unwrap();
+        if restart {
+            db = reopened(db, dir.path()).await;
+        }
+        replicating(&db);
+        let before = db.replication.local_seq();
+        assert!(db.row_locks.txn_holds_rows(root) && !db.transactions.wrote_family(root), "restart {restart}");
+        db.finish_prepared("g", true, None, || {}).unwrap();
+        assert_eq!([root, savepoint].map(|id| db.transactions.outcome(id)), [Committed; 2]);
+        assert!(!db.row_locks.txn_holds_rows(root));
+        assert_eq!(db.replication.local_seq(), before);
+    }
+}
+
+/// Breaks when nothing is said of a statement that the peers run over rows
+/// which came after the PREPARE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_of_others_since_the_prepare_are_told_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path()).await;
+    replicating(&db);
+    let kept = |sql: &str| (vec![sql.to_string()], vec!["t".to_string(), "u".to_string()]);
+    let over_many = kept("UPDATE t SET n = 1 WHERE n < 5");
+    db.replication.stamp_tables(&["t".to_string()], db.replication.clock().now(), 1);
+    let at = db.replication.clock().read();
+    assert!(db.written_since(&over_many, at).is_empty(), "written before it");
+    db.replication.stamp_tables(&["t".to_string()], db.replication.clock().now(), 1);
+    assert_eq!(db.written_since(&over_many, at), ["t"]);
+    assert_eq!(db.written_since(&kept("INSERT INTO t (n) SELECT n FROM u"), at), ["t"]);
+    assert!(db.written_since(&kept("INSERT INTO t (n) VALUES (1)"), at).is_empty(), "the same row everywhere");
+    assert!(db.written_since(&over_many, 0).is_empty(), "nobody knows since when");
+}
+
 /// Its statements reach the peers also when it commits after a restart, or
 /// at a second attempt, once and in their order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn its_statements_are_sent_after_a_restart() {
-    fn replicating(db: &Database) {
-        let config = crate::replication::ReplicationConfig { node_id: 1, ..Default::default() };
-        db.replication.set_config(config).unwrap();
-        db.open_replication_storage().unwrap();
-        db.replication.set_active(true);
-    }
     for restart in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut db = open(dir.path()).await;

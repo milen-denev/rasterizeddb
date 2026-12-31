@@ -25,7 +25,7 @@
 //! sends what it left behind once it leads again ([`follow_leadership`]).
 //!
 //! `SET broker.publish_in_transaction = 'immediate'` sends at the statement,
-//! as every release before 1.2.10 did, whatever becomes of the block.
+//! as every release before 1.3.0 did, whatever becomes of the block.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -635,6 +635,74 @@ mod tests {
         db.broker.shutdown();
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    /// Breaks when the messages go before the transaction's own record is let
+    /// go: the deletion of their rows then waits for a peer that is sent
+    /// neither, for all of `ack_timeout`.
+    #[cfg(feature = "sharding_2pc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prepared_blocks_messages_do_not_hold_up_its_peers() {
+        use crate::replication::test_support::listener;
+        use crate::replication::{PeerConfig, ReplicationConfig, SyncMode};
+        use std::time::{Duration, Instant};
+
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (one, two) = (on_disk(dirs[0].path(), "outbox_peers").await, on_disk(dirs[1].path(), "outbox_peers").await);
+        let ((socket_one, port_one), (socket_two, port_two)) = (listener(), listener());
+        for (db, node_id, socket, port, peer, sync_mode) in [
+            (&one, 1, socket_one, port_one, port_two, SyncMode::Quorum(1)),
+            (&two, 2, socket_two, port_two, port_one, SyncMode::Async),
+        ] {
+            let config = ReplicationConfig {
+                node_id,
+                listen_port: port,
+                listen_addr: "127.0.0.1".to_string(),
+                sync_mode,
+                strict: true,
+                ack_timeout: Duration::from_secs(10),
+                reconnect_base: Duration::from_millis(25),
+                peers: vec![PeerConfig::new("other", format!("127.0.0.1:{peer}"))],
+                ..Default::default()
+            };
+            db.replication.set_config(config).unwrap();
+            db.replication.serve_on(socket);
+            Database::start_replication(db.clone()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while one.replication.admit_write().is_err() {
+            assert!(Instant::now() < deadline, "the peer never streamed");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut s = session(&one);
+        for sql in [
+            "CREATE TABLE o (id int primary key)",
+            "BROKER CREATE TOPIC t",
+            "BEGIN",
+            "INSERT INTO o VALUES (1)",
+            "BROKER PUBLISH t 'a'",
+            "PREPARE TRANSACTION 'g'",
+            "COMMIT PREPARED 'g'",
+        ] {
+            ok(&one, &mut s, sql).await;
+        }
+        assert_eq!(one.replication.stats().ack_timeouts.load(Ordering::Relaxed), 0, "nothing waited in vain");
+        assert_eq!(sent(&one, &mut s, "t").await, "a");
+        emptied(&one).await;
+        // Acknowledged there, the row's deletion included.
+        assert_eq!(dp::rows(&two, "SELECT id::text FROM o", None).await.unwrap(), [["1"]]);
+        emptied(&two).await;
+        drop(s);
+        for db in [&one, &two] {
+            db.replication.peers().iter().for_each(|peer| peer.stop());
+            db.replication.set_active(false);
+            db.broker.shutdown();
+        }
+        drop((one, two));
+        for dir in &dirs {
+            crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

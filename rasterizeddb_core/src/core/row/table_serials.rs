@@ -21,7 +21,8 @@
 //! makes a delete, a cascade, a TRUNCATE and an UPDATE of the column one case.
 //! What is left of the block at a crash is a gap, as PostgreSQL's sequences
 //! leave one; a clean stop writes the counters exactly
-//! ([`Table::record_serials_exact`]).
+//! ([`Table::record_serials_exact`]), and so does a catalogue that is dropped
+//! without one, as far as it can ([`Table::record_serials_at_drop`]).
 //!
 //! It is written in a transaction of its own. In the statement's, a rollback
 //! would take it back while other sessions' values stay covered by it.
@@ -59,6 +60,7 @@ use std::sync::OnceLock;
 use super::*;
 use crate::core::mvcc::TxOutcome;
 use crate::core::rql::sequence;
+use crate::core::storage_providers::backend::DbStorageProvider;
 
 /// Where the record starts: past the row-id reservation.
 const AT: u64 = 8;
@@ -661,6 +663,24 @@ impl<S: StorageIO> Table<S> {
         // Every caller settles first, under `raising`, or found nothing to.
         ids.serials.settled.store(false, AtomicOrdering::Release);
         ids.io.commit_durable(token).await.map_err(failed)
+    }
+}
+
+impl Table<DbStorageProvider> {
+    /// [`Table::record_serials_exact`] where nothing can be waited for: the
+    /// catalogue is being dropped (`DatabaseCatalog`'s `Drop`). A logged file
+    /// is written without waiting. Any other storage, and a table somebody is
+    /// writing to, keeps its reservation: a gap, never a value twice.
+    pub(crate) fn record_serials_at_drop(&self) -> io::Result<()> {
+        let logged = |(d, _): (&TableData<DbStorageProvider>, &[Column])| {
+            matches!(&*d.ids.io, DbStorageProvider::File(file) if file.defers_in_place_writes())
+        };
+        if !self.serials().is_some_and(logged) {
+            return Ok(());
+        }
+        let recorded = tokio::task::unconstrained(self.record_serials_exact());
+        futures::FutureExt::now_or_never(recorded)
+            .unwrap_or_else(|| Err(io::Error::other("the table is being written to")))
     }
 }
 

@@ -98,7 +98,7 @@ transaction, from its start.
 |---|---|
 | `40001` (serialization failure), `40P01` (deadlock) | yes |
 | [`NotSent`](crate::Error::NotSent): no connection could be opened, or it closed before the statement left | yes |
-| [`Refused`](crate::Error::Refused): `57P03` from a gateway that promises that nothing ran (1.2.10 and later), or inside a transaction before its `COMMIT` | yes |
+| [`Refused`](crate::Error::Refused): `57P03` from a gateway that promises that nothing ran (1.3.0 and later), or inside a transaction before its `COMMIT` | yes |
 | [`TransactionLost`](crate::Error::TransactionLost) before the `COMMIT` was sent | yes |
 | `57P03` as [`Server`](crate::Error::Server) | no |
 | `57P01`, `08006`, `08007`, a timeout, a connection lost after a statement outside a transaction was sent | no |

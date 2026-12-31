@@ -13,7 +13,7 @@
 //! the pins again before it deletes. So either the reader sees the snapshot
 //! gone and picks another, or retention sees the pin and puts it back.
 //!
-//! A server from before 1.2.10 neither writes nor reads these and touches
+//! A server from before 1.3.0 neither writes nor reads these and touches
 //! nothing under `readers/`. A reader whose credentials cannot write goes on
 //! without a pin, as it did then.
 
@@ -125,7 +125,7 @@ async fn write(client: &S3Client, key: &str, snapshot: &str) -> io::Result<()> {
 /// The snapshots pinned in the backup at `config`, by any process. Pins that
 /// expired are removed on the way.
 ///
-/// Credentials that may not list find none, as before 1.2.10.
+/// Credentials that may not list find none, as before 1.3.0.
 pub(super) async fn pinned_in(client: &S3Client, config: &BackupConfig) -> io::Result<HashSet<String>> {
     let listed = match client.list_prefix(&config.key(READERS)).await {
         Ok(listed) => listed,

@@ -1,22 +1,35 @@
 //! What a prepared transaction needs again after a restart and only memory
-//! held: its locks, in a Raft group its captured changes, and under statement
-//! replication its statements. One file per
+//! held: its locks, in a Raft group its captured changes, under statement
+//! replication its statements, and of a serializable one what it read and
+//! wrote (`mvcc::ssi`). One file per
 //! transaction beside `rdb_prepared`, `rdb_prepared.<id>`, written and
 //! synced before the transaction's line is, removed after it. Its name
 //! becomes durable with the sync of the directory that ends the write of
 //! `rdb_prepared`, which `PREPARE TRANSACTION` waits for. A server older than
-//! 1.2.10 does not look at it.
+//! 1.3.0 does not look at it.
+//!
+//! The first builds of 1.3.0 wrote it without a word on isolation, or on
+//! whether it wrote ([`OLD_MAGIC`]). Such a transaction is taken for a
+//! serializable one that read every table it locked and wrote those it did not
+//! only read: at worst others are told to try again.
+//!
+//! Its last word is the role that prepared it ([`Kept::by`]), which the file
+//! keeps once the group has ended the transaction, too. An earlier build of
+//! 1.3.0 wrote none, and reads no file that has one.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::mvcc::TxId;
 use crate::core::mvcc::row_locks::{HeldKey, HeldLocks};
+use crate::core::mvcc::ssi::{Access, Key, Touched};
 use crate::core::mvcc::table_locks::TableMode;
 
-const MAGIC: &[u8; 8] = b"RDBPREP1";
-/// In the place of all that, once the Raft group ended the transaction: this
-/// and a byte, 1 for committed ([`note_ended`]).
+const MAGIC: &[u8; 8] = b"RDBPREP2";
+const OLD_MAGIC: &[u8; 8] = b"RDBPREP1";
+/// In the place of all that, once the Raft group ended the transaction: this,
+/// a byte, 1 for committed, and the role that prepared it ([`note_ended`]).
 const ENDED: &[u8; 8] = b"RDBPEND1";
 const PREFIX: &str = "rdb_prepared.";
 
@@ -29,6 +42,16 @@ pub(super) struct Kept {
     /// Its statements and their tables, for the replication peers
     /// (`Replication::copy_capture`); `None` when replication was off.
     pub statements: Option<(Vec<String>, Vec<String>)>,
+    /// The replication clock at its PREPARE; 0 where that is not known.
+    pub at: u64,
+    /// Whether it wrote a row (`TransactionManager::wrote_family`): the peers
+    /// miss nothing of one that only locked some.
+    pub wrote: bool,
+    /// What it read and wrote, of a serializable one (`Ssi::touched`).
+    pub touched: Option<Vec<Touched>>,
+    /// The role that prepared it, which may end it; `None` where that is not
+    /// known.
+    pub by: Option<String>,
 }
 
 pub(super) fn path(dir: &Path, tx: TxId) -> PathBuf {
@@ -45,17 +68,44 @@ pub(super) fn write(dir: &Path, tx: TxId, kept: &Kept) -> io::Result<()> {
 /// Writes down, durable on return, that the Raft group ended `tx`, whose
 /// line stays until it is asked how: its outcome by its id is forgotten in
 /// time. In a file of another name first: until it is there, what it keeps is.
-#[cfg(feature = "sharding_raft")]
 pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()> {
-    let path = path(dir, tx);
+    let _replacing = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+    // (Of one whose file does not read, a superuser's to end.)
+    let by = prepared_by(dir, tx).ok().flatten().unwrap_or_default();
+    replace(dir, tx, &ended_as(committed, &by))
+}
+
+/// Held over a read and replacement of a file that is there: the group may
+/// end a transaction while its role is renamed.
+static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ended_as(committed: bool, by: &str) -> Vec<u8> {
+    [ENDED.as_slice(), &[u8::from(committed)], by.as_bytes()].concat()
+}
+
+/// Puts `bytes` in the place of `tx`'s file, durable on return.
+fn replace(dir: &Path, tx: TxId, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{PREFIX}{tx}.tmp"));
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(ENDED)?;
-    file.write_all(&[u8::from(committed)])?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path(dir, tx))?;
     crate::core::sync_path::sync_dir(dir).map(|_| ())
+}
+
+/// Where role `from` prepared `tx`, it is `to`'s now, or nobody's (`None`).
+pub(super) fn role_changed(dir: &Path, tx: TxId, from: &str, to: Option<&str>) -> io::Result<()> {
+    let _replacing = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+    if prepared_by(dir, tx)?.as_deref() != Some(from) {
+        return Ok(());
+    }
+    if let Some(committed) = ended(dir, tx) {
+        return replace(dir, tx, &ended_as(committed, to.unwrap_or_default()));
+    }
+    let Some(mut kept) = read(dir, tx)? else { return Ok(()) };
+    kept.by = to.map(str::to_string);
+    replace(dir, tx, &encode(&kept))
 }
 
 /// How the Raft group ended `tx` ([`note_ended`]): whether it is committed.
@@ -63,9 +113,20 @@ pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()
 pub(super) fn ended(dir: &Path, tx: TxId) -> Option<bool> {
     let bytes = std::fs::read(path(dir, tx)).ok()?;
     match bytes.strip_prefix(ENDED.as_slice())? {
-        [committed] => Some(*committed != 0),
-        _ => None,
+        [committed, ..] => Some(*committed != 0),
+        [] => None,
     }
+}
+
+/// The role that prepared `tx`; `None` where no file says it: the transaction
+/// is of an older server.
+pub(super) fn prepared_by(dir: &Path, tx: TxId) -> io::Result<Option<String>> {
+    if ended(dir, tx).is_some() {
+        let bytes = std::fs::read(path(dir, tx))?;
+        let by = bytes.get(ENDED.len() + 1..).unwrap_or_default();
+        return Ok(String::from_utf8(by.to_vec()).ok().filter(|by| !by.is_empty()));
+    }
+    Ok(read(dir, tx)?.and_then(|kept| kept.by))
 }
 
 /// `tx`'s file as a backup mark keeps it. The log its changes were certified
@@ -156,7 +217,9 @@ fn encode(kept: &Kept) -> Vec<u8> {
         out.extend_from_slice(&(changes.len() as u64).to_le_bytes());
         out.extend_from_slice(changes);
     }
-    // Last, and only when there are any: a file without them ends here.
+    out.extend_from_slice(&kept.at.to_le_bytes());
+    out.push(u8::from(kept.wrote));
+    out.push(u8::from(kept.statements.is_some()));
     if let Some((statements, tables)) = &kept.statements {
         for list in [statements, tables] {
             count(&mut out, list.len());
@@ -165,9 +228,60 @@ fn encode(kept: &Kept) -> Vec<u8> {
             }
         }
     }
+    out.push(u8::from(kept.touched.is_some()));
+    if let Some(touched) = &kept.touched {
+        count(&mut out, touched.len());
+        for of in touched {
+            put(&mut out, of.table.as_bytes());
+            put_access(&mut out, of.read.as_ref());
+            put_access(&mut out, of.write.as_ref());
+        }
+    }
+    if let Some(by) = &kept.by {
+        put(&mut out, by.as_bytes());
+    }
     let sum = crc32fast::hash(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
+}
+
+fn put_access(out: &mut Vec<u8>, access: Option<&Access>) {
+    match access {
+        None => out.push(0),
+        Some(Access::All) => out.push(1),
+        Some(Access::Keys { column, values }) => {
+            out.push(2);
+            put(out, column.as_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            for key in values {
+                match key {
+                    Key::Int(n) => {
+                        out.push(0);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    Key::Uuid(text) => {
+                        out.push(1);
+                        put(out, text.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a transaction that holds `locks` may have read and written, where
+/// nothing says it was not serializable.
+fn touched_by(locks: &HeldLocks) -> Vec<Touched> {
+    let of = |(table, mode): &(String, TableMode)| Touched {
+        table: crate::core::mvcc::fold_lock_name(table).into_owned(),
+        read: Some(Access::All),
+        write: (*mode != TableMode::AccessShare).then_some(Access::All),
+    };
+    let mut all: Vec<Touched> = locks.tables.iter().map(of).collect();
+    // One table held in two modes is there twice: the one that writes counts.
+    all.sort_by(|a, b| (&a.table, a.write.is_none()).cmp(&(&b.table, b.write.is_none())));
+    all.dedup_by(|a, b| a.table == b.table);
+    all
 }
 
 fn decode(bytes: &[u8]) -> Option<Kept> {
@@ -175,7 +289,9 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
     if crc32fast::hash(body).to_le_bytes() != *sum {
         return None;
     }
-    let mut at = Reader(body.strip_prefix(MAGIC.as_slice())?);
+    let old = body.starts_with(OLD_MAGIC);
+    let magic: &[u8] = if old { OLD_MAGIC } else { MAGIC };
+    let mut at = Reader(body.strip_prefix(magic)?);
     let mut kept = Kept::default();
     for _ in 0..at.count()? {
         let mode = *TableMode::ALL.get(at.byte()? as usize)?;
@@ -201,9 +317,28 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         let len = usize::try_from(at.long()?).ok()?;
         kept.changes = Some((snapshot, at.take(len)?.to_vec()));
     }
+    if old {
+        if !at.0.is_empty() {
+            kept.statements = Some((at.texts()?, at.texts()?));
+        }
+        kept.wrote = true;
+        kept.touched = Some(touched_by(&kept.locks));
+        return at.0.is_empty().then_some(kept);
+    }
+    kept.at = at.long()?;
+    kept.wrote = at.byte()? != 0;
+    if at.byte()? != 0 {
+        kept.statements = Some((at.texts()?, at.texts()?));
+    }
+    if at.byte()? != 0 {
+        let mut touched = Vec::new();
+        for _ in 0..at.count()? {
+            touched.push(Touched { table: at.text()?, read: at.access()?, write: at.access()? });
+        }
+        kept.touched = Some(touched);
+    }
     if !at.0.is_empty() {
-        let mut list = || (0..at.count()?).map(|_| at.text()).collect::<Option<Vec<String>>>();
-        kept.statements = Some((list()?, list()?));
+        kept.by = Some(at.text()?);
     }
     at.0.is_empty().then_some(kept)
 }
@@ -232,6 +367,29 @@ impl<'a> Reader<'a> {
     fn text(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?.to_vec()).ok()
     }
+    fn texts(&mut self) -> Option<Vec<String>> {
+        (0..self.count()?).map(|_| self.text()).collect()
+    }
+    fn access(&mut self) -> Option<Option<Access>> {
+        match self.byte()? {
+            0 => Some(None),
+            1 => Some(Some(Access::All)),
+            2 => {
+                let column = self.text()?.into_boxed_str();
+                let mut values = HashSet::new();
+                for _ in 0..self.count()? {
+                    let key = match self.byte()? {
+                        0 => Key::Int(i128::from_le_bytes(self.take(16)?.try_into().ok()?)),
+                        1 => Key::Uuid(self.text()?.into_boxed_str()),
+                        _ => return None,
+                    };
+                    values.insert(key);
+                }
+                Some(Some(Access::Keys { column, values }))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +409,57 @@ mod tests {
             },
             changes: Some((u64::MAX, vec![9; 300])),
             statements: Some((vec!["INSERT INTO par VALUES (1)".into(), "é".into()], vec!["par".into()])),
+            at: 77 << 16,
+            wrote: true,
+            touched: Some(vec![
+                Touched {
+                    table: "ch".into(),
+                    read: Some(Access::Keys {
+                        column: "id".into(),
+                        values: HashSet::from([Key::Int(-5), Key::Uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())]),
+                    }),
+                    write: None,
+                },
+                Touched { table: "par".into(), read: None, write: Some(Access::All) },
+            ]),
+            by: None,
+        }
+    }
+
+    /// As the first builds of 1.3.0 wrote it.
+    fn encode_old(kept: &Kept) -> Vec<u8> {
+        let bare = Kept { statements: None, at: 0, touched: None, ..kept.clone() };
+        let new = encode(&bare);
+        // Without the magic, the clock, three flags and the sum.
+        let mut out = OLD_MAGIC.to_vec();
+        out.extend_from_slice(&new[MAGIC.len()..new.len() - 15]);
+        if let Some((statements, tables)) = &kept.statements {
+            for list in [statements, tables] {
+                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                list.iter().for_each(|text| put(&mut out, text.as_bytes()));
+            }
+        }
+        let sum = crc32fast::hash(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// Breaks when a transaction an earlier build prepared loses its locks,
+    /// or passes for one that was not serializable.
+    #[test]
+    fn a_file_without_a_word_on_isolation_is_read_as_a_serializable_ones() {
+        let all = Some(Access::All);
+        let touched = Some(vec![
+            Touched { table: "ch".into(), read: all.clone(), write: all.clone() },
+            Touched { table: "par".into(), read: all.clone(), write: all },
+            Touched { table: "seen".into(), read: Some(Access::All), write: None },
+        ]);
+        let mut kept = kept();
+        kept.locks.tables.push(("par".into(), TableMode::AccessShare));
+        kept.locks.tables.push(("Seen".into(), TableMode::AccessShare));
+        for kept in [Kept { statements: None, ..kept.clone() }, kept] {
+            let read = decode(&encode_old(&kept)).unwrap();
+            assert_eq!(read, Kept { at: 0, touched: touched.clone(), ..kept });
         }
     }
 
@@ -258,7 +467,18 @@ mod tests {
     fn what_is_kept_reads_back_and_a_torn_file_does_not() {
         let none = Some((vec![], vec![]));
         let without = Kept { statements: None, ..kept() };
-        for kept in [kept(), Kept::default(), Kept { changes: None, ..kept() }, without, Kept { statements: none, ..Kept::default() }] {
+        let not_serializable = Kept { touched: None, ..kept() };
+        let all = [
+            kept(),
+            Kept::default(),
+            Kept { changes: None, ..kept() },
+            without,
+            not_serializable,
+            Kept { statements: none, ..Kept::default() },
+            Kept { by: Some("ada".into()), ..kept() },
+            Kept { by: Some("é".into()), ..Kept::default() },
+        ];
+        for kept in all {
             let bytes = encode(&kept);
             assert_eq!(decode(&bytes).as_ref(), Some(&kept));
             for cut in 0..bytes.len() {
@@ -273,7 +493,7 @@ mod tests {
     #[test]
     fn how_the_group_ended_one_is_kept_in_the_place_of_its_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let certified = Kept { changes: Some((40, vec![9])), ..kept() };
+        let certified = Kept { changes: Some((40, vec![9])), by: Some("ada".into()), ..kept() };
         write(dir.path(), 7, &certified).unwrap();
         assert_eq!((ended(dir.path(), 7), ended(dir.path(), 8)), (None, None));
         let marked = decode(&for_a_mark(dir.path(), 7).unwrap().unwrap()).unwrap();
@@ -281,6 +501,7 @@ mod tests {
         for committed in [true, false] {
             note_ended(dir.path(), 7, committed).unwrap();
             assert_eq!(ended(dir.path(), 7), Some(committed));
+            assert_eq!(prepared_by(dir.path(), 7).unwrap().as_deref(), Some("ada"));
             assert_eq!(for_a_mark(dir.path(), 7).unwrap(), Some(std::fs::read(path(dir.path(), 7)).unwrap()));
         }
         remove_others(dir.path(), &[7]);

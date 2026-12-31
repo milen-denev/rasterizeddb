@@ -190,6 +190,67 @@ pub(crate) fn name_of(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
+/// The variable that `text` names where one is written, as the body's are
+/// kept: `R . "Col B"` is `r.Col B`. `None` where it is no name.
+pub(crate) fn target_name(text: &str) -> Option<String> {
+    use crate::core::sql_scan::{is_identifier_byte, quoted_end};
+    let bytes = text.as_bytes();
+    let past = |at: usize| at + bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    loop {
+        let start = past(i);
+        if bytes.get(start) == Some(&b'"') {
+            i = quoted_end(bytes, start, b'"').min(bytes.len());
+            if i < start + 3 || bytes[i - 1] != b'"' {
+                return None;
+            }
+        } else {
+            i = start + bytes[start..].iter().take_while(|b| is_identifier_byte(**b) || **b == b'$').count();
+            if i == start {
+                return None;
+            }
+        }
+        out.push_str(&ident(&text[start..i]));
+        i = past(i);
+        match bytes.get(i) {
+            None => return Some(out),
+            Some(b'.') => out.push('.'),
+            Some(_) => return None,
+        }
+        i += 1;
+    }
+}
+
+/// The variables an `INTO` or a loop names in `list`; `None` where one of
+/// them is no name.
+pub(crate) fn target_names(list: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = crate::core::sql_scan::split_top_level(list, b',').into_iter().map(target_name).collect::<Option<_>>()?;
+    (!names.is_empty()).then_some(names)
+}
+
+/// Where the `:=` or `=` of an assignment is, outside quotes and brackets,
+/// and its length.
+pub(crate) fn sign_at(item: &str) -> Option<(usize, usize)> {
+    let bytes = item.as_bytes();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return Some((i, 2)),
+            b'=' if depth == 0 => return Some((i, 1)),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Splits a statement head into words, keeping quoted names, `( … )` groups
 /// and string literals whole.
 pub(crate) fn words(sql: &str) -> Vec<String> {
@@ -1030,20 +1091,41 @@ fn read_body(body: &str, numbered: bool) -> Result<PlBlock, Refusal> {
     if let Some(label) = label.as_ref().filter(|label| qualified_by(&text, label)) {
         declarations.push((plpgsql_statements::LABEL.to_string(), label.clone(), None));
     }
+    // The aliases of the body's own block, each with what it stands for.
+    let mut aliases: Vec<(String, String)> = Vec::new();
     if head(&text) == "DECLARE" {
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
-        let mut aliases: Vec<(String, String)> = statements(&text[7..begin]).iter().filter_map(|decl| plpgsql_statements::alias(decl)).collect();
-        if !aliases.is_empty() {
-            let mut kept: Vec<String> =
-                statements(&text[7..begin]).into_iter().filter(|decl| plpgsql_statements::alias(decl).is_none()).collect();
-            // `$0` is a variable of the type returned: declared by the first
-            // of its names, and the others are that one's.
-            if let Some(first) = aliases.iter().position(|(_, old)| old == plpgsql_statements::RESULT) {
-                let name = super::catalog_views::pg_ident(&aliases.remove(first).0).to_string();
-                kept.insert(0, format!(" {name} {}", plpgsql_statements::RESULT));
-                aliases.iter_mut().filter(|(_, old)| old == plpgsql_statements::RESULT).for_each(|(_, old)| *old = name.clone());
+        let section = statements(&text[7..begin]);
+        if section.iter().any(|decl| plpgsql_statements::alias(decl).is_some()) {
+            // One is there for what follows it: `k int := x; x ALIAS FOR y`
+            // reads another `x`.
+            let (mut kept, mut names) = (Vec::with_capacity(section.len()), Vec::new());
+            // `$0` is a variable of the type returned: declared by the first of
+            // its names, and the others are that one's.
+            let mut result: Option<String> = None;
+            for decl in section {
+                let is_alias = plpgsql_statements::alias(&decl).is_some();
+                if let Some((name, _)) = plpgsql_statements::declared_name(&decl) {
+                    if aliases.iter().any(|(new, _)| *new == name) || is_alias && names.contains(&name) {
+                        return Err(("42601", format!("duplicate declaration at or near \"{name}\"")));
+                    }
+                    names.push(name);
+                }
+                let decl = plpgsql_statements::without_aliases(&decl, &aliases);
+                match plpgsql_statements::alias(&decl) {
+                    Some((new, old)) if old == plpgsql_statements::RESULT => match &result {
+                        Some(first) => aliases.push((new, first.clone())),
+                        None => {
+                            let name = super::catalog_views::pg_ident(&new).to_string();
+                            kept.push(format!(" {name} {}", plpgsql_statements::RESULT));
+                            result = Some(name);
+                        }
+                    },
+                    Some(alias) => aliases.push(alias),
+                    None => kept.push(decl),
+                }
             }
-            text = plpgsql_statements::without_aliases(&format!("DECLARE {};\n{}", kept.join(";"), &text[begin..]), &aliases);
+            text = format!("DECLARE {};\n{}", kept.join(";"), plpgsql_statements::without_aliases(&text[begin..], &aliases));
         }
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
         for decl in statements(&text[7..begin]) {
@@ -1068,6 +1150,13 @@ fn read_body(body: &str, numbered: bool) -> Result<PlBlock, Refusal> {
     };
     if at < flat.len() {
         return Err(("42601", format!("syntax error at or near \"{}\" after the body's END", flat[at])));
+    }
+    // An alias is written as the name it stands for, which one inside of that
+    // name would take for its own.
+    let declared_inside = |name: &str| plpgsql_statements::declares(&body, name) || handlers.iter().any(|(_, run)| plpgsql_statements::declares(run, name));
+    if let Some((new, _)) = aliases.iter().find(|(_, old)| declared_inside(&name_of(old))) {
+        let message = format!("ALIAS FOR a variable that a block or a loop inside the body declares again is not supported: \"{new}\"");
+        return Err(("0A000", message));
     }
     // A body with no handlers is its statements, as it always was; one with
     // an `EXCEPTION` section is the block that owns them.
@@ -1108,6 +1197,7 @@ pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routi
         "FETCH statement cannot return multiple rows",
         "too few parameters specified for RAISE",
         "too many parameters specified for RAISE",
+        "duplicate declaration ",
         "too many arguments for cursor ",
         "not enough arguments for cursor ",
         "cursor FOR loop must ",
@@ -1171,10 +1261,11 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
     // The columns of `RETURNS TABLE (…)` are variables too, and have numbers
     // behind the parameters'.
     let columns = routine.table_columns().ok()?.unwrap_or_default();
-    let numbers = 1..=routine.arg_types.len() + columns.len();
+    let numbers = 1..=if routine.declared.is_empty() { routine.arg_types.len() + columns.len() } else { routine.declared.len() };
     // (PostgreSQL has a `$0` for a polymorphic result alone.)
     let result = super::overloads::is_polymorphic(&routine.return_type) && routine.out_variables().is_empty();
     known.extend(columns.into_iter().map(|(name, _)| name));
+    known.extend(routine.out_variables().into_iter().map(|(name, _)| name));
     for decl in statements(text.get(7..begin)?) {
         let decl = decl.trim();
         if decl.is_empty() {
@@ -1188,7 +1279,7 @@ fn unknown_alias(text: &str, routine: &crate::core::rql::functions::Routine) -> 
         let there = match old.strip_prefix('$') {
             _ if old == plpgsql_statements::RESULT => result,
             Some(number) => number.parse::<usize>().is_ok_and(|n| numbers.contains(&n)),
-            None => old.contains('.') || known.iter().any(|name| name.eq_ignore_ascii_case(&named)),
+            None => old.contains('.') || known.iter().any(|name| crate::core::sql_scan::same_stored_name(name, &named)),
         };
         if !there {
             return Some(("42704", format!("variable \"{}\" does not exist", if old.starts_with('$') { &old } else { &named })));
@@ -1435,11 +1526,7 @@ fn for_loop(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Refusal
     let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOR without LOOP: {item}")))?;
     let header = &item[3..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOR without IN: {item}")))?;
-    let targets: Vec<String> =
-        header[..in_at].split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-    if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
-        return Err(("42601", format!("FOR names no loop variable: {item}")));
-    }
+    let targets = target_names(&header[..in_at]).ok_or_else(|| ("42601", format!("FOR names no loop variable: {item}")))?;
     let source = header[in_at + 2..].trim();
     let body_tail = item[loop_at + 4..].trim();
     // `a .. b` outside quotes and parentheses is the integer form.
@@ -1486,11 +1573,9 @@ fn foreach_loop(item: &str, items: &Items, at: &mut usize) -> Result<PlStmt, Ref
         slice = n.parse::<i32>().ok().filter(|n| *n >= 0).ok_or_else(|| ("42601", format!("SLICE needs an integer constant: {item}")))?;
         target = target[..slice_at].trim();
     }
-    let targets: Vec<String> =
-        target.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-    if targets.len() != 1 || targets[0].contains(char::is_whitespace) {
-        return Err(("42601", format!("FOREACH names one loop variable: {item}")));
-    }
+    let targets = target_names(target)
+        .filter(|targets| targets.len() == 1)
+        .ok_or_else(|| ("42601", format!("FOREACH names one loop variable: {item}")))?;
     let source = header[in_at + 2..].trim();
     if head(source) != "ARRAY" || source[5..].trim().is_empty() {
         return Err(("42601", format!("FOREACH needs IN ARRAY: {item}")));
@@ -1662,11 +1747,7 @@ fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
         .filter_map(|k| keyword_at(after, k))
         .min()
         .unwrap_or(after.len());
-    let targets: Vec<String> =
-        after[..end].split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-    if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
-        return Err(("42601", format!("SELECT … INTO names no variable: {item}")));
-    }
+    let targets = target_names(&after[..end]).ok_or_else(|| ("42601", format!("SELECT … INTO names no variable: {item}")))?;
     Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]), strict })
 }
 
@@ -1751,11 +1832,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
             {
                 let (after, strict) = after_strict(&item[into + 4..]);
-                let targets: Vec<String> =
-                    after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-                if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
-                    return Err(("42601", format!("RETURNING … INTO names no variable: {item}")));
-                }
+                let targets = target_names(after).ok_or_else(|| ("42601", format!("RETURNING … INTO names no variable: {item}")))?;
                 return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string(), strict });
             }
             PlStmt::Sql(item.to_string())
@@ -1809,19 +1886,13 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
 
 /// `target := expression`, or with `=`.
 fn assignment(item: &str) -> Result<PlStmt, Refusal> {
-    let (at, len) = match item.find(":=") {
-        Some(at) => (at, 2),
-        None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
-    };
+    let syntax = || ("42601", format!("syntax error in PL/pgSQL: {item}"));
+    let (at, len) = sign_at(item).ok_or_else(syntax)?;
     // (`js['Key'] := 1`: what a subscript holds is an expression.)
     let written = item[..at].trim();
     let name = subscripts_at(written).unwrap_or(written.len());
     let subscripts = &written[name..];
-    let target = written[..name].trim_end().to_ascii_lowercase();
-    // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
-    if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
-        return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
-    }
+    let target = target_name(&written[..name]).ok_or_else(syntax)?;
     Ok(PlStmt::Assign { target: format!("{target}{subscripts}"), expr: item[at + len..].trim().to_string() })
 }
 
@@ -1952,6 +2023,24 @@ mod tests {
         for text in ["FOO BAR", "TABLE s", "ROLLBACK TO a", "COMMIT PREPARED 'x'"] {
             assert_eq!(one(text).unwrap_err().0, "42601", "{text}");
         }
+    }
+
+    #[test]
+    fn a_written_name_keeps_the_case_it_is_quoted_in() {
+        let name = |text: &str| target_name(text);
+        for (text, kept) in [("A", "a"), ("\"C d\"", "C d"), (" R . \"Col B\" ", "r.Col B"), ("$1", "$1"), ("\"a\"\"b\"", "a\"b")] {
+            assert_eq!(name(text).as_deref(), Some(kept), "{text}");
+        }
+        for text in ["", "a b", "\"\"", "\"a", "a.", "a[1]", "f(x)", "\"a\"b"] {
+            assert_eq!(name(text), None, "{text}");
+        }
+        assert_eq!(target_names("a, \"B, c\",r.X").unwrap(), ["a", "B, c", "r.x"]);
+        assert_eq!((target_names(""), target_names("a, b c")), (None, None));
+        let assigned = |text: &str| simple(text).unwrap();
+        let to = |target: &str, expr: &str| PlStmt::Assign { target: target.into(), expr: expr.into() };
+        assert_eq!(assigned("\"C d\" := 7"), to("C d", "7"));
+        assert_eq!(assigned("\"a=b\"['K=v'] = f(x := 1)"), to("a=b['K=v']", "f(x := 1)"));
+        assert_eq!(simple("a b := 1").unwrap_err().0, "42601");
     }
 
     #[test]
