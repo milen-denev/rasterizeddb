@@ -375,3 +375,34 @@ async fn a_merge_finds_rows_by_a_character_key_of_two_columns() {
     ])
     .await;
 }
+
+/// An `ON CONFLICT` behind arms that read nothing is the statement's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conflict_behind_union_all_arms() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select count(*) into x from t; return x; end $$", &[]),
+        ("insert into t select 1, g() union all select 2, g() on conflict (id) do update set n = g() * 100 returning id, n", &["1,0", "2,1"]),
+        ("insert into t select 1, g() union all select 3, g() on conflict (id) do update set n = g() * 100 returning id, n", &["1,200", "3,2"]),
+        ("insert into t select 1, g() union all select 4, g() on conflict do nothing returning id, n", &["4,3"]),
+        ("insert into t select 2, g() union all select 5, g() where true on conflict (id) do update set n = excluded.n + t.n where g() > 0 returning id, n", &["2,5", "5,4"]),
+    ])
+    .await;
+}
+
+/// Names that need their quotes, and strings that read like clauses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_beside_quoted_names() {
+    answers(&[
+        ("create table \"T q\" (id int primary key, \"Order\" bigint, \"a b\" text)", &[]),
+        ("create table s (id int primary key, c int)", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(\"Order\") into x from \"T q\"; return x; end $$", &[]),
+        ("insert into s values (1, 10), (2, 20)", &[]),
+        ("insert into \"T q\" values (1, 1, 'WHERE x'), (2, 1, 'it''s'), (3, 1, ' AND ')", &[]),
+        ("update \"T q\" set \"Order\" = g() + \"Order\" where g() < 5 and \"a b\" <> ' AND ' returning *", &["1,4,WHERE x"]),
+        ("update \"T q\" as \"X\" set \"Order\" = g() + \"X\".\"Order\" from s \"S 1\" where \"S 1\".id = \"X\".id and \"S 1\".c = 20 and g() < 100 and \"X\".\"a b\" <> ' AND ' returning \"X\".id, \"X\".\"Order\", \"S 1\".c", &["2,7,20"]),
+        ("insert into \"T q\" as x values (1, 1, 'q'), (4, 4, 'z''z') on conflict (id) do update set \"Order\" = g() + excluded.\"Order\" + x.\"Order\", \"a b\" = excluded.\"a b\" || ' SET ' where g() < 1000 returning *", &["1,17,q SET ", "4,4,z'z"]),
+        ("insert into \"T q\" as x values (1, 1, 'q'), (4, 4, 'z''z') on conflict (id) do update set \"Order\" = g() + excluded.\"Order\" + x.\"Order\", \"a b\" = excluded.\"a b\" || ' SET ' where g() < 1000 returning *", &["1,47,q SET ", "4,67,z'z SET "]),
+    ])
+    .await;
+}

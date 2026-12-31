@@ -293,11 +293,27 @@ fn plain_arm<'a>(arm: &'a str, arms: usize) -> Option<(&'a str, &'a str, &'a str
     Some((&arm[list_at..end], "", &arm[end..]))
 }
 
+/// `source`, the query of an `INSERT`, without the `ON CONFLICT` behind it,
+/// which would be of the last item of a list that has no `FROM`.
+fn before_conflict(source: &str) -> &str {
+    let mut from = 0;
+    while let Some(at) = crate::core::rql::join::find_phrase(source, &["ON", "CONFLICT"], from) {
+        let word = at + find_keyword(&source[at..], "CONFLICT", 0).unwrap_or(0) + "CONFLICT".len();
+        let after = source[word..].trim_start();
+        // (Not a column of that name in a join's `ON`.)
+        if after.starts_with('(') || ["DO", "ON"].iter().any(|word| starts_with_keyword(after, word)) {
+            return source[..at].trim_end();
+        }
+        from = word;
+    }
+    source
+}
+
 /// The list of each query that gives rows of the `INSERT` `head`, where those
 /// are plain ones with no aggregate, which makes one row of all.
 pub(super) fn lists_of_insert(head: &str) -> Option<Vec<&str>> {
     let (_, source) = crate::core::rql::lexer_ir::insert_select_source(head)?;
-    let arms = arms_of(source)?;
+    let arms = arms_of(before_conflict(source))?;
     let mut lists = Vec::with_capacity(arms.len());
     for &arm in &arms {
         let (list, ..) = plain_arm(arm, arms.len())?;
