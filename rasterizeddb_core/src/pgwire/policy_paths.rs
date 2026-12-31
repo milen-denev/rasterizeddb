@@ -193,7 +193,11 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     };
     let asked = held_role(state).then_some(role.as_str());
     match functions::inline_calls_as(database, stmt, tx, asked, &bodies).await {
-        Ok(_) => {}
+        Ok(put_in) => {
+            if let Some(refusal) = put_in.and_then(|text| privileges::bodies_refusal(stmt, &text)) {
+                return Some(refusal);
+            }
+        }
         // Said better where the index is made, which cannot be either.
         Err(("0A000", message)) if message.starts_with("PL/pgSQL function ") && crate::core::rql::stored_calls::is_declaration(stmt) => {
             return None;

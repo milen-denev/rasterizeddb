@@ -1627,6 +1627,8 @@ async fn resolved(
     if !expr.contains('(') {
         return condition(&text);
     }
+    // (The statement was asked for the engine's catalogues without this text.)
+    let refuse = |refusal: Option<Refusal>| refusal.map_or(Ok(()), Err);
     let mut changed = false;
     let same = reader.who == *who;
     let read = std::sync::atomic::AtomicUsize::new(0);
@@ -1638,6 +1640,7 @@ async fn resolved(
         && let Some(role) = caller
         && let Some(inlined) = functions::inline_apart(database, &text, tx, role).await?
     {
+        refuse(privileges::bodies_refusal(&text, &inlined))?;
         text = inlined;
         changed = true;
     }
@@ -1661,6 +1664,7 @@ async fn resolved(
         return Err(refusal);
     }
     if let Some(inlined) = functions::inline_calls_as(database, &text, tx, caller, &bodies).await? {
+        refuse(privileges::bodies_refusal(&text, &inlined))?;
         text = inlined;
         changed = true;
     }
@@ -1672,7 +1676,13 @@ async fn resolved(
             return Err(refusal);
         }
         let bodies = read_as::Bodies { callers: true, ..bodies };
-        text = functions::inline_calls_as(database, &expanded, tx, caller, &bodies).await?.unwrap_or(expanded);
+        text = match functions::inline_calls_as(database, &expanded, tx, caller, &bodies).await? {
+            Some(inlined) => {
+                refuse(privileges::bodies_refusal(&expanded, &inlined))?;
+                inlined
+            }
+            None => expanded,
+        };
         changed = true;
     }
     if changed {

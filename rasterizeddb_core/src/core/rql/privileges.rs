@@ -1171,6 +1171,35 @@ pub(crate) fn kept_expression_refusal(expression: &str) -> Option<Refusal> {
     catalog_refusal(&sql)
 }
 
+/// The refusal of `after`, which is `before` with the functions it calls put
+/// in, where a body names a catalogue of the engine's. The guard asked the
+/// client's own text; this one no client's statement had. What `before` names
+/// itself (a catalogue view's query) is not the bodies', and `rdb_roles` is
+/// refused as in [`kept_expression_refusal`].
+pub(crate) fn bodies_refusal(before: &str, after: &str) -> Option<Refusal> {
+    if !may_name_catalog(after) {
+        return None;
+    }
+    let mut named = std::collections::HashMap::<String, usize>::new();
+    let of = |sql: &str| -> Vec<String> {
+        crate::core::rql::lock_set::named_words(sql)
+            .into_iter()
+            .filter(|w| !w.qualifier && !w.alias && is_protected_catalog(&w.name))
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect()
+    };
+    for name in of(before) {
+        *named.entry(name).or_default() += 1;
+    }
+    of(after).into_iter().find_map(|name| match named.get_mut(&name).filter(|left| **left > 0) {
+        Some(left) => {
+            *left -= 1;
+            None
+        }
+        None => Some(catalog_denied(&name)),
+    })
+}
+
 /// Whether the read of `rdb_roles` at `span` is the mask's own: the whole
 /// of `(SELECT name, can_login, is_superuser FROM rdb_roles)`, or a
 /// statement that is exactly that. Nothing can be added to either (no
