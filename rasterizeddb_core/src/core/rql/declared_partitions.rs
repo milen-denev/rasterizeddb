@@ -2114,10 +2114,10 @@ fn partitions_are_known(database: &Database) -> bool {
     now_ms().saturating_sub(read_at) < RELOAD_AFTER_MS && Settled::mark(database).0.is_none()
 }
 
-async fn read_partitions(database: &Arc<Database>) -> Result<(), String> {
+async fn read_partitions(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
     let registry = &database.declared_partitions;
     let mark = Settled::mark(database);
-    let found = rows(database, &format!("SELECT name, parent FROM {PART_TABLE} WHERE parent <> ''"), None).await?;
+    let found = rows(database, &format!("SELECT name, parent FROM {PART_TABLE} WHERE parent <> ''"), tx).await?;
     for row in found {
         // (Not `note_partition`: nothing changed.)
         if let [name, parent] = row.as_slice() {
@@ -2240,7 +2240,7 @@ pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx
         return Ok(None);
     }
     if !partitions_are_known(database) {
-        read_partitions(database).await?;
+        read_partitions(database, None).await?;
         if !database.declared_partitions.holds_partition(name) {
             return Ok(None);
         }
@@ -2346,7 +2346,21 @@ pub(crate) fn know_partitions(database: &Arc<Database>) -> Boxed<'_, Result<(), 
         if !partitions_are_unread(database) {
             return Ok(());
         }
-        crate::core::rql::statement_snapshot::apart(read_partitions(database)).await
+        crate::core::rql::statement_snapshot::apart(read_partitions(database, None)).await
+    })
+}
+
+/// [`know_partitions`] for a statement of `tx`. One that applies another
+/// member's entry reads them as itself: the entry that makes the first
+/// partitioned table makes their catalogue too and holds it exclusively until
+/// its commit, and the apply waited for itself, on every follower.
+pub(crate) fn know_partitions_in(database: &Arc<Database>, tx: TxId) -> Boxed<'_, Result<(), String>> {
+    Box::pin(async move {
+        if !partitions_are_unread(database) {
+            return Ok(());
+        }
+        let within = Some(tx).filter(|tx| crate::core::rql::executor::applied_here(database, *tx));
+        crate::core::rql::statement_snapshot::apart(read_partitions(database, within)).await
     })
 }
 
@@ -2370,7 +2384,7 @@ pub(crate) fn noted_parent(database: &Database, name: &str) -> Option<String> {
 /// The parent whose partition the table `name` is now, lowercased.
 pub(crate) fn partition_of<'a>(database: &'a Arc<Database>, name: &'a str, tx: TxId) -> Boxed<'a, Result<Option<String>, String>> {
     Box::pin(async move {
-        know_partitions(database).await?;
+        know_partitions_in(database, tx).await?;
         if noted_parent(database, name).is_none() {
             return Ok(None);
         }
@@ -2408,7 +2422,7 @@ pub(crate) fn referencing_now<'a>(
     tx: TxId,
 ) -> Boxed<'a, Result<(Vec<(String, ForeignKey)>, Option<String>), String>> {
     Box::pin(async move {
-        know_partitions(database).await?;
+        know_partitions_in(database, tx).await?;
         let mut own = database.referencing_keys(table);
         let named = noted_parent(database, table).is_some_and(|parent| !database.referencing_keys(&parent).is_empty());
         if !named {

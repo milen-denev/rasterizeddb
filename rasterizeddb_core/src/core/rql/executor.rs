@@ -40569,7 +40569,7 @@ async fn execute_with_need_inner(
             }
 
             if crate::core::rql::declared_partitions::partitions_are_unread(&database)
-                && let Err(e) = crate::core::rql::declared_partitions::know_partitions(&database).await
+                && let Err(e) = crate::core::rql::declared_partitions::know_partitions_in(&database, tx).await
             {
                 return ddl_error(&e);
             }
@@ -41236,7 +41236,7 @@ async fn execute_with_need_inner(
             // (Never put off to the write lock for a column-only table: its
             // row groups and its row files are read one after the other.)
             if crate::core::rql::declared_partitions::partitions_are_unread(&database)
-                && let Err(e) = crate::core::rql::declared_partitions::know_partitions(&database).await
+                && let Err(e) = crate::core::rql::declared_partitions::know_partitions_in(&database, tx).await
             {
                 return ddl_error(&e);
             }
