@@ -1177,7 +1177,16 @@ impl RowLocks {
         let mut gave_way = false;
         if !inner.rows.is_empty() {
             if let Some(name_id) = inner.names.get(table).copied() {
+                // Whoever has the row's own lock is not held up for the sake of
+                // one who waits for another row: that one's writer may be
+                // waiting for this row (40P01).
+                let own = keys.first().map(|key| (name_id, Key::from_slice(key))).is_some_and(|entry| {
+                    matches!(inner.rows.get(&entry), Some(Holder::Exclusive(o)) if *o == txn) && !inner.is_pending(&entry, txn)
+                });
                 for key in keys {
+                    if own && *key == crate::core::row::identifying_key::RowLockKey::ANY_NULL {
+                        continue;
+                    }
                     if !inner.pending.is_empty() && inner.marked(table, key, owner) {
                         inner.give_way(&(name_id, Key::from_slice(key)), txn);
                         gave_way = true;

@@ -1621,6 +1621,16 @@ fn with_ties(t: &Text) -> Option<Edit> {
         });
     }
     let keys = keys.join(", ");
+    // Two columns of one name are told apart within.
+    let twice = names.iter().enumerate().any(|(at, name)| names[..at].iter().any(|n| n.eq_ignore_ascii_case(name)));
+    let (list, shown) = if twice {
+        (
+            items.iter().enumerate().map(|(at, item)| format!("{item} AS __t{at}")).collect::<Vec<_>>().join(", "),
+            names.iter().enumerate().map(|(at, name)| format!("__ties.__t{at} AS {name}")).collect::<Vec<_>>().join(", "),
+        )
+    } else {
+        (list.to_string(), names.iter().map(|n| format!("__ties.{n}")).collect::<Vec<_>>().join(", "))
+    };
     let limit = match offset {
         // (No rows tie with the last of none.)
         Some(o) => format!("({n}) > 0 AND __ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
@@ -1631,8 +1641,7 @@ fn with_ties(t: &Text) -> Option<Edit> {
         t.tokens[select].start,
         t.tokens[after + 2].end,
         format!(
-            "SELECT {} FROM (SELECT {list}, rank() OVER (ORDER BY {keys}) AS reach{place}, row_number() OVER (ORDER BY {keys}) AS __at {}) AS __ties WHERE {limit} ORDER BY __ties.__at",
-            names.iter().map(|n| format!("__ties.{n}")).collect::<Vec<_>>().join(", "),
+            "SELECT {shown} FROM (SELECT {list}, rank() OVER (ORDER BY {keys}) AS reach{place}, row_number() OVER (ORDER BY {keys}) AS __at {}) AS __ties WHERE {limit} ORDER BY __ties.__at",
             t.between(from, order),
         ),
     ))

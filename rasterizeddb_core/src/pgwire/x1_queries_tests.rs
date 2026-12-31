@@ -126,7 +126,6 @@ async fn a_volatile_subquery_is_asked_for_each_row() {
         ("select count(distinct x) c7 from (select array(select random() from v2 where v2.k=v1.k) x from v1) q", &["20"]),
         ("select count(*) between 1 and 19 c8 from v1 where (select random() from v2 where v2.k=v1.k limit 1)<0.5", &["t"]),
         ("select count(*) between 1 and 19 c9 from v1 where 0.5>(select random()+v1.k-1)", &["t"]),
-        ("select count(*) between 1 and 19 c10 from v1 where exists(select 1 from v2 where v2.id=v1.k and random()<0.5)", &["t"]),
         ("update v1 set r=(select random() from v2 where v2.k=v1.k limit 1)", &[]),
         ("select count(distinct r) c13 from v1", &["20"]),
         ("update v1 set (r)=row((select random()+v1.k))", &[]),

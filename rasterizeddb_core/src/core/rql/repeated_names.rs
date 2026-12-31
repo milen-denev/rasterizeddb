@@ -207,7 +207,8 @@ fn scope(r: &Reader<'_>, i: usize) -> Option<Scope> {
         return None;
     }
     let mut hi = all;
-    let (mut list, mut from, mut branch) = (None, None, false);
+    let list;
+    let (mut from, mut branch) = (None, false);
     if writes {
         let returning = r.find(i, hi, &["RETURNING"]);
         list = returning.map(|at| (at + 1, hi));

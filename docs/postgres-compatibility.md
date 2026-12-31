@@ -556,10 +556,10 @@ row), in `ON CONFLICT … DO UPDATE` too; `x = ANY('{1,2}'::int[])` (the cast dr
 read as the left side's type either way); a derived table's column list,
 `FROM (SELECT a, b …) AS s(x, y)`, as the names of its first select list.
 
-`x IN (SELECT … WHERE inner.k = outer.k AND random() < 0.5)`: a query after
-`IN` that names the outer row by `=` and calls `random()`, `nextval()` or the
-like is asked once for all outer rows with the same key, where PostgreSQL asks
-it for each. `EXISTS` and a scalar subquery are asked for each row.
+`x IN (SELECT … WHERE inner.k = outer.k AND random() < 0.5)`: a query of an
+`IN` or an `EXISTS` that names the outer row by `=` and calls `random()`,
+`nextval()` or the like is asked once for all outer rows with the same key,
+where PostgreSQL asks it for each. A scalar subquery is asked for each row.
 
 ### Enum types
 

@@ -862,7 +862,9 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
         // (Before the rows are counted: a `*` is of what is read, not of that.)
         let star = |item: &&str| item.trim() == "*" || item.trim().ends_with(".*");
         if set.is_empty() && selected.iter().map(String::as_str).any(|item| star(&item)) {
-            return Some(Err(("42803", "the columns of a * must appear in the GROUP BY clause or be used in an aggregate function".to_string())));
+            // (Refused as `SELECT *, count(*)` is: 42803.)
+            branches.push(format!("SELECT {list}, count(*) {body}{having}"));
+            continue;
         }
         let branch = if !set.is_empty() {
             format!("SELECT {list} {body} GROUP BY {}{having}", set.join(", "))

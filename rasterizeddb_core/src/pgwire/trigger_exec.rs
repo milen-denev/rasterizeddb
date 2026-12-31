@@ -7024,7 +7024,12 @@ fn project(
             let before = out.trim_end();
             let after_as = before.to_ascii_uppercase().ends_with(" AS") || before.eq_ignore_ascii_case("AS");
             // An alias, a type, a field of a composite, a function.
-            if after_as || before.ends_with("::") || out.ends_with('.') || bytes.get(i) == Some(&b'(') {
+            // What follows a value and ends the item is its name.
+            let labels = names.len() == 1
+                && !star
+                && item[i..].trim().is_empty()
+                && before.ends_with(|c: char| matches!(c, ')' | ']' | '\'' | '"') || c.is_ascii_digit());
+            if after_as || labels || before.ends_with("::") || out.ends_with('.') || bytes.get(i) == Some(&b'(') {
                 out.push_str(written);
                 continue;
             }

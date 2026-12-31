@@ -15819,7 +15819,7 @@ where
         return Ok(true);
     }
     // Nor give a column of its own the sequence of another role's table.
-    if let Some((code, message)) = Box::pin(sequence_statements::numbers_of_another(database, state, stmt, &ddl)).await {
+    if let Some((code, message)) = Box::pin(sequence_statements::numbers_of_another(database, state, &ddl)).await {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }

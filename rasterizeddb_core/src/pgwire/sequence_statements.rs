@@ -61,7 +61,6 @@ pub(super) async fn taken_for_a_table(database: &Arc<Database>, state: &SessionS
 pub(super) async fn numbers_of_another(
     database: &Arc<Database>,
     state: &SessionState,
-    stmt: &str,
     ddl: &crate::core::rql::views::TableDdl,
 ) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
