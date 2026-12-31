@@ -2283,6 +2283,13 @@ impl TransactionManager {
         self.snapshot_now_locked(&inner, own)
     }
 
+    /// One moment as `tx` sees it, and as everyone sees it without what `tx`
+    /// has written: what differs between the two is `tx`'s own work.
+    pub(crate) fn snapshots_with_and_without(&self, tx: TxId) -> (Snapshot, Snapshot) {
+        let inner = self.inner.read();
+        (self.snapshot_now_locked(&inner, tx), self.snapshot_now_locked(&inner, FROZEN_TX))
+    }
+
     /// Registered while `inner` is still held, so no transaction can retire —
     /// and move `oldest_active` past this snapshot's `xmin` — before the
     /// registry covers it. With the order `VersionHorizon::sample` reads the

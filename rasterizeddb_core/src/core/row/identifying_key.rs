@@ -149,13 +149,20 @@ fn keyed_bytes(field: &crate::core::row::schema::SchemaField, scale: u32, bytes:
 /// other without need, and no conflict is missed.
 pub(crate) struct RowLockKey {
     pub(crate) key: IdentifyingKey,
-    /// The columns a row is told by where its key is NULL. None in a table
-    /// whose key is never NULL.
+    /// The columns a row is told by where its key is NULL, by name: a
+    /// partition may have them in another order than its parent. None in a
+    /// table whose key is never NULL.
     pub(crate) others: Vec<crate::core::row::schema::SchemaField>,
     scales: Vec<u32>,
 }
 
 impl RowLockKey {
+    /// What a locking read holds, shared, beside the locks of its rows once
+    /// rows whose key is NULL kept changing under it: no such row of the table
+    /// is written by another then. Its lock names the values it read, so a
+    /// writer that never paused was ahead of it each time.
+    pub(crate) const ANY_NULL: &'static [u8] = b"\0any\0null\0";
+
     /// `None` for a table without a key: its rows are not locked one by one.
     pub(crate) fn of(schema: &crate::core::row::schema::TableSchema) -> Option<RowLockKey> {
         let key = identifying_key(schema)?;
@@ -163,6 +170,7 @@ impl RowLockKey {
         if !key.names_every_row(schema) {
             others = own_fields(schema);
             others.retain(|f| compares_as_stored(f) && !key.names().any(|k| k.eq_ignore_ascii_case(&f.name)));
+            others.sort_by_cached_key(|f| f.name.to_ascii_lowercase());
         }
         let scales = others
             .iter()
@@ -176,6 +184,12 @@ impl RowLockKey {
     pub(crate) fn of_row(&self, cells: &[&crate::core::row::row::Column]) -> Vec<u8> {
         let (key, others) = cells.split_at(cells.len().min(self.key.fields.len()));
         self.key.row_key(key).unwrap_or_else(|_| self.of_null(others))
+    }
+
+    /// Whether the row with these cells ([`Self::of_row`]) has a NULL in its
+    /// key.
+    pub(crate) fn is_of_null(&self, cells: &[&crate::core::row::row::Column]) -> bool {
+        cells.iter().take(self.key.fields.len()).any(|c| c.column_type == crate::core::db_type::DbType::NULL)
     }
 
     /// [`Self::of_row`] of a row whose key holds a NULL. Of one length however

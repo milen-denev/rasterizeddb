@@ -17525,6 +17525,8 @@ async fn lock_selected_rows(
     // two rows of it.
     wanted: Option<usize>,
     since: Option<&crate::core::mvcc::Visibility>,
+    // Whether the rows kept changing under the rounds before this one.
+    kept_changing: bool,
     tx: TxId,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
     use crate::core::mvcc::row_locks::Acquired;
@@ -17565,6 +17567,12 @@ async fn lock_selected_rows(
         let cells: Vec<&crate::core::row::row::Column> = cells.iter().collect();
         let row_key = key.of_row(&cells);
         let held = database.row_locks.holds(table_name, &row_key, tx);
+        if kept_changing && !held && key.is_of_null(&cells) {
+            // Shared, and only writers ask for it: there is nothing to wait for.
+            let live = |t: TxId| database.transactions.unfinished(t);
+            let shared = crate::core::rql::row_lock::LockStrength::Share;
+            let _ = database.row_locks.acquire(table_name, RowLockKey::ANY_NULL, tx, shared, &live);
+        }
 
         let outcome = acquire_row_lock(
             database,
@@ -17743,7 +17751,6 @@ async fn acquire_row_lock(
     // row marks it, a lock holder's included, so the mark is what is asked;
     // a holder that wrote nothing changed nothing a locker could read stale.
     let owner_live = |o: TxId| database.transactions.owner_live(o) || database.transactions.is_running(o);
-    let already = locker && database.row_locks.holds(table_name, key, tx);
     // The lock and the fast-path writers in one, as `mark_row_writes` relies
     // on. Held by the writer's owner until it ends.
     let acquire = || match locker {
@@ -17751,6 +17758,9 @@ async fn acquire_row_lock(
         false => database.row_locks.acquire_to_write(table_name, key, tx, &live, &owner_live),
     };
     let mut outcome = acquire();
+    // However the wait ends, a place that was not come to goes: in a block
+    // that goes on after it (ROLLBACK TO), it kept other writers out.
+    let _place = (locker && matches!(outcome, Acquired::Held(_))).then(|| WaitingPlace { database, table_name, key, tx });
     let mut asked = None;
     if let (Acquired::Held(_), Some((by, cells))) = (&outcome, read)
         && Box::pin(free_beside_writer(database, table_name, by, cells, key, tx, &mut asked)).await?
@@ -17758,11 +17768,6 @@ async fn acquire_row_lock(
         return Ok(Acquired::Yes);
     }
     if !wait {
-        // Not waiting, so not keeping a lock taken on a row a fast-path
-        // writer may yet change.
-        if locker && !already && matches!(outcome, Acquired::Held(_)) {
-            database.row_locks.release_row(table_name, key, tx);
-        }
         return Ok(outcome);
     }
     let started = std::time::Instant::now();
@@ -17820,6 +17825,22 @@ async fn acquire_row_lock(
     Ok(outcome)
 }
 
+/// The place of a locking read in front of a row's next writers
+/// (`RowLocks::stop_waiting_for_row`), given back when the wait ends without
+/// the row, also when it is dropped.
+struct WaitingPlace<'a> {
+    database: &'a Arc<Database>,
+    table_name: &'a str,
+    key: &'a [u8],
+    tx: TxId,
+}
+
+impl Drop for WaitingPlace<'_> {
+    fn drop(&mut self) {
+        self.database.row_locks.stop_waiting_for_row(self.table_name, self.key, self.tx);
+    }
+}
+
 /// Whether a locking read that waits for the writer of many rows of the table
 /// has the row after all: that writer has not written it. It is known by one
 /// mark for the whole table (`RowLocks::mark_row_writes`), and whoever asked
@@ -17827,9 +17848,13 @@ async fn acquire_row_lock(
 /// row of theirs, one of the two failed with 40P01 and PostgreSQL's go on.
 ///
 /// Asked while none of its statements is at its writes, and once for each that
-/// has been (`asked`): what they wrote, a snapshot of the writer's own shows,
-/// and the lock is taken only if none has begun meanwhile
-/// (`RowLocks::take_beside`). One that begins later meets the lock.
+/// has been (`asked`): what they wrote is the difference between the writer's
+/// view of the row and everybody's, and the lock is taken only if none has
+/// begun meanwhile (`RowLocks::take_beside`). One that begins later meets the
+/// lock. (Not the reader's own view: it may have written the row itself.)
+///
+/// Not of an autocommit statement: it may write a row over in place, which
+/// leaves no other version to tell by, and it ends with its writes.
 async fn free_beside_writer(
     database: &Arc<Database>,
     table_name: &str,
@@ -17848,11 +17873,12 @@ async fn free_beside_writer(
     *asked = Some(writer);
     let unfinished = |t: TxId| database.transactions.unfinished(t);
     let Some(acting) = database.row_locks.acting_for(writer.0, &unfinished) else { return Ok(false) };
-    let now = |of: TxId| {
-        crate::core::mvcc::Visibility::for_snapshot(database.transactions.snapshot_now(of), database.transactions.clone())
-    };
-    let (its, mine) = (now(acting), now(tx));
-    if versions_differ(database, table_name, by, cells, key, its, mine, tx).await? {
+    if database.transactions.is_statement_scoped(acting) {
+        return Ok(false);
+    }
+    let seen = |snapshot| crate::core::mvcc::Visibility::for_snapshot(snapshot, database.transactions.clone());
+    let (its, everyones) = database.transactions.snapshots_with_and_without(acting);
+    if versions_differ(database, table_name, by, cells, key, seen(its), seen(everyones), tx).await? {
         return Ok(false);
     }
     Ok(database.row_locks.take_beside(table_name, key, tx, writer, &owner_live))
@@ -35677,6 +35703,15 @@ impl RowMarker {
         } else {
             self.key.of_row(&cells)
         };
+        let locked = |holder: TxId| {
+            (
+                format!(
+                    "row of '{}' is locked by transaction {}; the statement that locked it must finish first",
+                    self.table, holder
+                ),
+                holder,
+            )
+        };
         // By outcome alone, unlike a locker's checks (`acquire_row_lock`): a
         // holder whose commit is recorded and not yet retired may be passed
         // here. If it wrote this row, the version this writer is stamping
@@ -35690,6 +35725,12 @@ impl RowMarker {
                 crate::core::mvcc::transaction::TxOutcome::InProgress
             )
         };
+        if null {
+            let any = crate::core::rql::row_lock::LockStrength::Update;
+            if let Some(holder) = self.locks.conflict(&self.table, RowLockKey::ANY_NULL, tx, any, &live) {
+                return Err(locked(holder));
+            }
+        }
         let begins = !self.table_marked.load(std::sync::atomic::Ordering::Relaxed);
         match self.locks.mark_statement_writes(&self.table, &[&key], tx, &live, begins) {
             Ok(crate::core::mvcc::row_locks::Marked::Rows) => Ok(()),
@@ -35698,17 +35739,10 @@ impl RowMarker {
                 self.table_marked.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
-            Err(holder) => Err((
-                format!(
-                    "row of '{}' is locked by transaction {}; the statement that locked it must finish first",
-                    self.table, holder
-                ),
-                holder,
-            )),
+            Err(holder) => Err(locked(holder)),
         }
     }
 }
-
 
 /// [`identifying_key`] as the columns (by write order) and scales a row
 /// lock's key is framed from: what must not change under a transaction's
@@ -41121,7 +41155,7 @@ pub(crate) async fn execute_query_rows(
     tx: TxId,
 ) -> Vec<u8> {
     if query_row.row_lock.is_none() || query_row.aggregate.is_some() {
-        return execute_query_rows_once(query_row, source, database, tx, None).await;
+        return execute_query_rows_once(query_row, source, database, tx, None, false).await;
     }
     if let Some(lock) = &query_row.row_lock
         && crate::core::rql::sequence::session::is_read_only()
@@ -41140,7 +41174,7 @@ pub(crate) async fn execute_query_rows(
     // are taken fresh.
     let own_rounds = crate::core::rql::statement_snapshot::in_write_scope();
     let mut source = (!own_rounds).then_some(source);
-    for _ in 0..MAX_LOCKING_ROUNDS {
+    for turn in 0..MAX_LOCKING_ROUNDS {
         let round = async {
             let source = match source.take() {
                 Some(source) => source,
@@ -41160,7 +41194,7 @@ pub(crate) async fn execute_query_rows(
             let since = source.planned_visibility().unwrap_or_else(|| {
                 crate::core::mvcc::Visibility::for_snapshot(database.transactions.snapshot(tx), database.transactions.clone())
             });
-            execute_query_rows_once(query_row.clone(), source, database, tx, Some(&since)).await
+            execute_query_rows_once(query_row.clone(), source, database, tx, Some(&since), turn >= PATIENT_ROUNDS).await
         };
         let out = if own_rounds {
             crate::core::rql::statement_snapshot::scope(round).await
@@ -41183,6 +41217,11 @@ pub(crate) async fn execute_query_rows(
 /// never gives up: at four, one claim in fifty of eight workers on one queue
 /// failed with 40001. What a round locked stays locked, so they come to an end.
 const MAX_LOCKING_ROUNDS: usize = 64;
+
+/// After how many of them the writers of rows whose key is NULL are kept out
+/// ([`RowLockKey::ANY_NULL`]): what a round locked of those is no lock on them
+/// once they have changed.
+const PATIENT_ROUNDS: usize = 4;
 
 /// How many times a `SKIP LOCKED` reads again after another transaction took
 /// a row between its read and its lock ([`lock_columns`]).
@@ -41603,8 +41642,10 @@ fn execute_query_rows_once<'a>(
     tx: TxId,
     // A locking read's round: the snapshot its scan reads no later than.
     since: Option<&'a crate::core::mvcc::Visibility>,
+    // Whether the rounds before it found the rows changing each time.
+    kept_changing: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>> {
-    Box::pin(execute_query_rows_body(query_row, source, database, tx, since))
+    Box::pin(execute_query_rows_body(query_row, source, database, tx, since, kept_changing))
 }
 
 async fn execute_query_rows_body(
@@ -41613,6 +41654,7 @@ async fn execute_query_rows_body(
     database: &Arc<Database>,
     tx: TxId,
     since: Option<&crate::core::mvcc::Visibility>,
+    kept_changing: bool,
 ) -> Vec<u8> {
     // Taken whether or not it can be used: a read made on the way to this
     // one's rows is not the statement's.
@@ -43158,6 +43200,7 @@ async fn execute_query_rows_body(
                                     // discards ahead of it.
                                     written_limit.map(|l| l as usize + offset as usize),
                                     since,
+                                    kept_changing,
                                     tx,
                                 ))
                                 .await

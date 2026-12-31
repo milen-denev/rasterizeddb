@@ -1245,10 +1245,11 @@ impl RowLocks {
         }
     }
 
-    /// The one writer `tx` waits for on this row, where that is only for its
-    /// mark on the whole table and none of its statements is at its writes:
-    /// with a number that changes when one begins. What it has written is
-    /// there to be read then, and what it writes from now on it asks for.
+    /// The one writer `tx` waits for on this row with its lock in place
+    /// ([`Self::acquire_to_read`]), where that is only for its mark on the
+    /// whole table and none of its statements is at its writes: with a number
+    /// that changes when one begins. What it has written is there to be read
+    /// then, and what it writes from now on it asks for.
     pub fn idle_table_writer(
         &self,
         table: &str,
@@ -1258,7 +1259,12 @@ impl RowLocks {
     ) -> Option<(TxId, u64)> {
         let table = &*crate::core::mvcc::fold_lock_name(table);
         let (me, txn) = (self.owner_of(tx), self.txn_of(tx));
-        self.lock().idle_table_writer(table, key, &|o| o != me && o != txn && is_live_owner(o))
+        let inner = self.lock();
+        let name_id = *inner.names.get(table)?;
+        if !inner.is_pending(&(name_id, Key::from_slice(key)), txn) {
+            return None;
+        }
+        inner.idle_table_writer(table, key, &|o| o != me && o != txn && is_live_owner(o))
     }
 
     /// Gives `tx` the row it waits for, the lock of which is in place
@@ -1348,6 +1354,21 @@ impl RowLocks {
             }
         }
         self.publish_counts(&inner);
+    }
+
+    /// Gives back the place of `tx`'s that still waits for a writer of the row
+    /// ([`Self::acquire_to_read`]), if there is one: whoever waited has given
+    /// up. A lock it has stays.
+    pub fn stop_waiting_for_row(&self, table: &str, key: &[u8], tx: TxId) {
+        let folded = &*crate::core::mvcc::fold_lock_name(table);
+        let txn = self.txn_of(tx);
+        let waits = {
+            let inner = self.lock();
+            inner.names.get(folded).is_some_and(|id| inner.is_pending(&(*id, Key::from_slice(key)), txn))
+        };
+        if waits {
+            self.release_row(table, key, tx);
+        }
     }
 
     /// Releases everything `owner` holds: its table locks, anything its own
@@ -1859,6 +1880,41 @@ mod tests {
         assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], writer, LIVE), Err(reader));
         locks.release_all(reader);
         assert!(locks.lock().pending.is_empty() && locks.is_empty());
+    }
+
+    /// Mutation: the place is left behind: the next writer waits for one that
+    /// waits no more. Or a lock that was had goes with it.
+    #[test]
+    fn who_gives_up_waiting_for_a_row_leaves_no_lock() {
+        let locks = RowLocks::default();
+        let (writer, reader, third) = (10, 20, 30);
+        let read = |key: u8| locks.acquire_to_read("t", &[key], reader, LockStrength::Update, LIVE, LIVE);
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], writer, LIVE), Ok(Marked::Rows));
+        assert_eq!((read(1), read(2)), (Acquired::Held(writer), Acquired::Yes));
+        locks.stop_waiting_for_row("T", &[1], reader);
+        locks.stop_waiting_for_row("t", &[2], reader);
+        locks.release_all(writer);
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], third, LIVE), Ok(Marked::Rows));
+        assert_eq!(locks.mark_row_writes("t", &[&[2u8][..]], third, LIVE), Err(reader));
+    }
+
+    /// Mutation: whether the lock is in place is not asked: a row somebody
+    /// else holds is taken for one that only the writer of many keeps.
+    #[test]
+    fn a_row_that_another_holds_is_not_asked_of_the_writer_of_the_table() {
+        let locks = RowLocks::default();
+        let (writer, holder, reader) = (10, 20, 30);
+        let read = |tx| locks.acquire_to_read("t", &[1], tx, LockStrength::Update, LIVE, LIVE);
+        assert_eq!(read(holder), Acquired::Yes);
+        let keys: Vec<Vec<u8>> = (0..=ROW_MARKS_PER_TABLE as u32).map(|i| (i + 100).to_le_bytes().to_vec()).collect();
+        let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        assert_eq!(locks.mark_statement_writes("t", &keys, writer, LIVE, true), Ok(Marked::Table));
+        locks.table_write_done("t", writer);
+        assert_eq!(read(reader), Acquired::Held(holder));
+        assert_eq!(locks.idle_table_writer("t", &[1], reader, LIVE), None);
+        locks.release_all(holder);
+        assert_eq!(read(reader), Acquired::Held(writer));
+        assert_eq!(locks.idle_table_writer("t", &[1], reader, LIVE), Some((writer, 1)));
     }
 
     /// Mutation: `had` left out: a row that was read under its lock goes to
