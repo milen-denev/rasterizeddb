@@ -1612,9 +1612,11 @@ async fn a_function_that_is_run_sees_the_rows_of_other_partitions_and_parts() {
             "WITH a AS (SELECT g FROM generate_series(1, 2) g) UPDATE w SET n = rw() WHERE id IN (SELECT g FROM a) RETURNING id, n",
             Some(&["1,3896", "2,7728"]),
         ),
+        // Ordered, so that the DELETE has ended before the first row is
+        // written. Without it PostgreSQL deletes and inserts in turns.
         (
-            "WITH a AS (DELETE FROM w WHERE id > 4 RETURNING id) INSERT INTO w SELECT id + 10, rw() FROM a RETURNING id, n",
-            Some(&["15,14339", "16,26714"]),
+            "WITH a AS (DELETE FROM w WHERE id > 4 RETURNING id) INSERT INTO w SELECT id + 10, rw() FROM a ORDER BY id RETURNING id, n",
+            Some(&["15,12375", "16,24750"]),
         ),
     ])
     .await;

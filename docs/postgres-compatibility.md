@@ -2673,6 +2673,10 @@ source) all run now and are no longer gaps. What is still missing:
   condition of an `UPDATE` that changes the partition key; use a trigger or a
   loop in PL/pgSQL where that matters. Such a write is made a row at a time:
   declare a function `STABLE` where it is not to see the rows written.
+  In `WITH a AS (DELETE FROM t … RETURNING id) INSERT INTO t SELECT id, f() FROM a`
+  the `DELETE` ends before the first row is written, so `f` finds all of its rows
+  gone. PostgreSQL leaves that order open and may delete and insert in turns; with
+  an `ORDER BY` in the reading query both give the same answer.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
