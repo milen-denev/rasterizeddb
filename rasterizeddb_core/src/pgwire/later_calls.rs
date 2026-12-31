@@ -505,58 +505,70 @@ impl LaterCalls {
         if is("INSERT") {
             // (What only acts is run for each row by `run_by_item`; and what a
             // role may read of the row's source is not asked here.)
-            if !policy_paths::held_role(state) {
-                made = Self::of_insert(database, state, head, &table, part, &mut later).await;
-            }
-            // (Each row of `VALUES` is a statement to a partition, where the
-            // rest is to read as of this one's start.)
-            if parent && lists_of_insert(head).is_none() && (asks(&made) || !functions::called_routines(database, &made).is_empty()) {
-                made = head.trim_end().to_string();
-                later.values.clear();
-            }
-            // What its `DO UPDATE` sets, and asks, of the row there.
-            if let Some(at) = find_keyword(&made, "CONFLICT", 0)
-                && !functions::called_routines(database, &made[at..]).is_empty()
-                && let (_, _, Some(update), _) = crate::core::rql::lexer_s1::split_on_conflict(&made)
-                && let Some(mut at) = made[at..].find(&update.assignments).map(|set| at + set)
-            {
-                let labels = [known_as(head, &table).to_ascii_lowercase(), "excluded".to_string()];
-                let waits = |turn: Turn, text: &str| {
-                    turn != Turn::Start && typed(text) && !names_of(text, &labels).1 && !(turn == Turn::Acts && may_skip_a_call(text))
-                };
-                let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-                let assignments = lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", update.assignments)).unwrap_or_default();
-                let by_row = assignments.iter().any(|(column, _)| column.starts_with('('));
-                for (column, value) in assignments.into_iter().filter(|_| !by_row) {
-                    let Some(found) = made[at..].find(&value).map(|n| at + n) else { break };
-                    at = found + value.len();
-                    if !keys.iter().any(|key| key.eq_ignore_ascii_case(&column))
-                        && waits(turn_of(database, state, &value, &table).await, &value)
-                        && let Some(own) = without_its_name(&value)
-                    {
-                        taken.push((found..at, "NULL".to_string()));
-                        later.conflict_set.push((column, own));
-                    }
+            let mut of_values = !policy_paths::held_role(state);
+            loop {
+                if of_values {
+                    made = Self::of_insert(database, state, head, &table, part, &mut later).await;
                 }
-                if let Some(condition) = &update.where_clause
-                    && !condition.contains("--")
-                    && !condition.contains("/*")
-                    && let Some(found) = made[at..].find(condition.as_str()).map(|n| at + n)
+                // What its `DO UPDATE` sets, and asks, of the row there.
+                if let Some(at) = find_keyword(&made, "CONFLICT", 0)
+                    && !functions::called_routines(database, &made[at..]).is_empty()
+                    && let (_, _, Some(update), _) = crate::core::rql::lexer_s1::split_on_conflict(&made)
+                    && let Some(mut at) = made[at..].find(&update.assignments).map(|set| at + set)
                 {
-                    let mut stay: Vec<String> = Vec::new();
-                    for term in terms_of(condition) {
-                        let turn = turn_of(database, state, &term, &table).await;
-                        match without_its_name(&term).filter(|_| waits(turn, &term)) {
-                            Some(own) => later.conflict_condition.push(own),
-                            None => stay.push(term),
+                    let name = known_as(head, &table);
+                    let labels = [name.to_ascii_lowercase(), name, "excluded".to_string()];
+                    let waits = |turn: Turn, text: &str| {
+                        turn != Turn::Start && typed(text) && !names_of(text, &labels).1 && !(turn == Turn::Acts && may_skip_a_call(text))
+                    };
+                    let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                    let set_end = at + update.assignments.len();
+                    let assignments = lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", update.assignments)).unwrap_or_default();
+                    let by_row = assignments.iter().any(|(column, _)| column.starts_with('('));
+                    for (column, value) in assignments.into_iter().filter(|_| !by_row) {
+                        let Some(found) = made[at..].find(&value).map(|n| at + n) else { break };
+                        at = found + value.len();
+                        if !keys.iter().any(|key| key.eq_ignore_ascii_case(&column))
+                            && waits(turn_of(database, state, &value, &table).await, &value)
+                            && let Some(own) = without_its_name(&value)
+                        {
+                            taken.push((found..at, "NULL".to_string()));
+                            later.conflict_set.push((column, own));
                         }
                     }
-                    if !later.conflict_condition.is_empty() {
-                        let stays = if stay.is_empty() { "TRUE".to_string() } else { stay.join(" AND ") };
-                        taken.push((found..found + condition.len(), stays));
+                    if let Some(condition) = &update.where_clause
+                        && !condition.contains("--")
+                        && !condition.contains("/*")
+                        && let Some(found) = made[set_end..].find(condition.as_str()).map(|n| set_end + n)
+                    {
+                        let mut stay: Vec<String> = Vec::new();
+                        for term in terms_of(condition) {
+                            let turn = turn_of(database, state, &term, &table).await;
+                            match without_its_name(&term).filter(|_| waits(turn, &term)) {
+                                Some(own) => later.conflict_condition.push(own),
+                                None => stay.push(term),
+                            }
+                        }
+                        if !later.conflict_condition.is_empty() {
+                            let stays = if stay.is_empty() { "TRUE".to_string() } else { stay.join(" AND ") };
+                            taken.push((found..found + condition.len(), stays));
+                        }
                     }
+                    made = with_taken(&made, &taken);
                 }
-                made = with_taken(&made, &taken);
+                // (Each row of `VALUES` is a statement to a partition, where the
+                // rest is to read as of this one's start.)
+                if parent
+                    && !later.values.is_empty()
+                    && lists_of_insert(head).is_none()
+                    && (asks(&made) || !functions::called_routines(database, &made).is_empty())
+                {
+                    made = head.trim_end().to_string();
+                    later = LaterCalls::default();
+                    of_values = false;
+                    continue;
+                }
+                break;
             }
         } else {
             let Some(target) = policies::write_target(head) else { return Ok(None) };

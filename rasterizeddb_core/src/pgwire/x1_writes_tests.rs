@@ -246,3 +246,58 @@ async fn a_condition_of_a_write_through_a_parent() {
     ])
     .await;
 }
+
+/// What an `ON CONFLICT … DO UPDATE` sets, and asks, by a function is of the
+/// rows written before each; one that writes is run once for each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_in_what_a_conflict_sets() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create table l (id serial primary key, x bigint)", &[]),
+        ("create function f() returns bigint language sql as 'select sum(n) from t'", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from t; return x; end $$", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin insert into l(x) values (x); return x; end $$", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1)", &[]),
+        ("insert into t values (1, 5), (2, 5), (7, 5) on conflict (id) do update set n = f() + excluded.n returning id, n", &["1,8", "2,15", "7,5"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1)", &[]),
+        ("insert into t as x values (1, 5), (2, 5), (7, 5) on conflict (id) do update set n = g() + excluded.n + x.n", &[]),
+        ("select id, n from t order by id", &["1,9", "2,17", "3,1", "7,5"]),
+        ("insert into t values (1, 100), (9, 9), (2, 3) on conflict (id) do update set n = w(excluded.n)", &[]),
+        ("select id, n from t order by id", &["1,100", "2,3", "3,1", "7,5", "9,9"]),
+        ("select x from l order by id", &["100", "3"]),
+        ("truncate l", &[]),
+        ("insert into t values (1, 100), (9, 10) on conflict (id) do update set n = 5 where t.id > 0 and w(excluded.n + t.n) > 50", &[]),
+        ("select id, n from t order by id", &["1,5", "2,3", "3,1", "7,5", "9,9"]),
+        ("select x from l order by id", &["200", "19"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1)", &[]),
+        ("insert into t select a, a from generate_series(1, 4) a on conflict (id) do update set n = t.n + 1 where g() < 5 returning id, n", &["1,2", "2,2", "4,4"]),
+        ("insert into t values (1, 1), (1, 2) on conflict (id) do update set n = w(excluded.n)", &["!21000"]),
+        ("insert into t values (1, 0) on conflict (id) do update set n = w(excluded.n) / excluded.n", &["!22012"]),
+        ("select count(*) from t", &["4"]),
+    ])
+    .await;
+}
+
+/// The same through the parent of partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_in_a_conflict_through_a_parent() {
+    answers(&[
+        ("create table p (id int primary key, n bigint) partition by range (id)", &[]),
+        ("create table p1 partition of p for values from (0) to (10)", &[]),
+        ("create table p2 partition of p for values from (10) to (20)", &[]),
+        ("create table l (id serial primary key, x bigint)", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from p; return x; end $$", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin insert into l(x) values (x); return x; end $$", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1)", &[]),
+        ("insert into p values (11, 5), (1, 5), (12, 5), (2, 6) on conflict (id) do update set n = g() + excluded.n + p.n", &[]),
+        ("select id, n from p order by id", &["1,17", "2,39", "11,9", "12,5"]),
+        ("insert into p values (12, 50), (1, 60), (3, 70) on conflict (id) do update set n = w(excluded.n)", &[]),
+        ("select id, n from p order by id", &["1,60", "2,39", "3,70", "11,9", "12,50"]),
+        ("insert into p select a, a from generate_series(1, 2) a on conflict (id) do update set n = 0 where w(p.n) > 60", &[]),
+        ("select id, n from p order by id", &["1,60", "2,39", "3,70", "11,9", "12,50"]),
+        ("select x from l order by id", &["50", "60", "60", "39"]),
+    ])
+    .await;
+}

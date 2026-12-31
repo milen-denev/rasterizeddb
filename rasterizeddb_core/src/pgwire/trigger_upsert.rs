@@ -9,6 +9,9 @@ use super::*;
 use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::join::find_keyword;
 
+/// The rows a row there is joined to: an `INSERT` has none.
+const ALONE: (&[Beside], &[Option<String>]) = (&[], &[]);
+
 /// An `INSERT`'s `ON CONFLICT` clause.
 pub(super) struct Upsert<'a> {
     /// What each row's own `INSERT` ends with: `DO NOTHING` under the
@@ -302,8 +305,8 @@ impl DoUpdate<'_> {
                 Err(e) => return Ok(Err(e)),
             };
             let own = later_calls::Own::new(database, state, with, "", &term, true).await;
-            let mut given = Vec::new();
-            match own.value(database, state, with, known_as, old, fields, (&[][..], &[][..]), None, &mut given).await? {
+            let mut given = later_calls::RowsGiven::new();
+            match Box::pin(own.value(database, state, with, known_as, old, fields, ALONE, None, &mut given)).await? {
                 Ok((_, met)) if met.as_deref() == Some("t") => {}
                 Ok(_) => return Ok(Ok(false)),
                 Err(e) => return Ok(Err(e)),
@@ -394,9 +397,9 @@ impl DoUpdate<'_> {
 
     /// What the `SET` list makes of the row `old`; `None` when the clause's
     /// `WHERE` is not true of it. `from` is the table as the statement knows
-    /// it, by the name `known_as`, `with` the clause its queries read, and `began` the snapshot they
-    /// read under; `from` is then the row itself, as the table's is another
-    /// there.
+    /// it, by the name `known_as`, `with` the clause its queries read, and
+    /// `began` the snapshot they read under; `from` is then the row itself, as
+    /// the table's is another there.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn updated(
         &self,
@@ -473,7 +476,7 @@ impl DoUpdate<'_> {
                 cell.1 = value;
             }
         }
-        let mut given = Vec::new();
+        let mut given = later_calls::RowsGiven::new();
         for (column, value) in &self.then {
             let Some(f) = field(fields, column) else { continue };
             let value = match self.over(value, fields, proposed) {
@@ -481,7 +484,7 @@ impl DoUpdate<'_> {
                 Err(e) => return Ok(Err(e)),
             };
             let own = later_calls::Own::new(database, state, with, column, &value, true).await;
-            let made = Box::pin(own.value(database, state, with, known_as, old, fields, (&[][..], &[][..]), None, &mut given));
+            let made = Box::pin(own.value(database, state, with, known_as, old, fields, ALONE, None, &mut given));
             let (oid, value) = match made.await? {
                 Ok(made) => made,
                 Err(e) => return Ok(Err(e)),
