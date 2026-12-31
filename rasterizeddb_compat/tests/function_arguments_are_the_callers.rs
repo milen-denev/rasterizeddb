@@ -292,11 +292,10 @@ async fn what_cannot_be_told_is_refused() {
         ("CREATE TABLE x(xid int, z int)", &[]),
         ("INSERT INTO x VALUES (1, 1)", &[]),
         ("SELECT (SELECT g_s(z) FROM u s LIMIT 1) FROM x s", &["ERROR 0A000"]),
-        // What a table keeps is evaluated beside no table: PostgreSQL takes
-        // the first two.
-        ("CREATE TABLE ck(id int, CHECK (g_s(id) > 0))", &["ERROR 0A000"]),
-        ("CREATE TABLE gn(id int, g int GENERATED ALWAYS AS (g_s(id)) STORED)", &["ERROR 0A000"]),
-        ("CREATE INDEX ix ON u (g_s(id))", &["ERROR 0A000"]),
+        // What a table keeps is evaluated beside no table.
+        ("CREATE TABLE ck(id int, CHECK (g_s(id) > 0))", &[]),
+        ("CREATE TABLE gn(id int, g int GENERATED ALWAYS AS (g_s(id)) STORED)", &[]),
+        ("CREATE INDEX ix ON u (g_s(id))", &[]),
         // A constant names nothing.
         ("CREATE TABLE df(id int, v int DEFAULT g_s(2))", &[]),
         ("INSERT INTO df (id) VALUES (1)", &[]),

@@ -15980,7 +15980,9 @@ where
             // for their rows until then. (Else they go with the tables.)
             if in_block {
                 let quoted = crate::core::rql::views::quote_ident;
-                let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quoted(&child), quoted(&key));
+                // (A member of a group that crashed inside this block's entry
+                // runs it again, over what it left.)
+                let sql = format!("ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}", quoted(&child), quoted(&key));
                 if let Err(e) = Box::pin(view_statements::run_resolved_ddl(database, state, &sql)).await? {
                     fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);

@@ -108,7 +108,7 @@ async fn a_sample_schema_reads_as_postgresql_lists_it() {
     sample(&c).await;
     let trigger = "CREATE TRIGGER orders_touch BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION touch()";
     let function = "CREATE OR REPLACE FUNCTION public.add_vat(x numeric)\n RETURNS numeric\n LANGUAGE sql\n IMMUTABLE\n\
-                    AS $function$SELECT x * 1.2$function$\n";
+                    AS $function$ SELECT x * 1.2 $function$\n";
     let types = "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attnum > 0 AND attrelid = ";
     for (sql, want) in [
         // Triggers.

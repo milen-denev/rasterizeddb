@@ -527,25 +527,22 @@ async fn the_identifying_key_is_never_a_nullable_unique_when_a_whole_key_exists(
     assert_eq!(n, 3);
     assert_eq!(keys(&mut c, "SELECT a, b FROM ik").await.unwrap().len(), 9);
 
-    // Only a nullable key: its non-NULL rows are named; a NULL row is refused,
-    // never written back by the bytes a NULL travels as.
+    // Only a nullable key: the rows whose key is NULL are locked and written
+    // each as itself, never by the bytes a NULL travels as.
     exec(&mut c, "CREATE TABLE ik_null (u BIGINT UNIQUE, n INT)").await.unwrap();
     exec(&mut c, "INSERT INTO ik_null (u, n) VALUES (1, 0), (NULL, 0), (0, 0), (NULL, 0)").await.unwrap();
     exec(&mut c, "CREATE TABLE ik_null_src (v INT)").await.unwrap();
     exec(&mut c, "INSERT INTO ik_null_src VALUES (5)").await.unwrap();
     exec(&mut c, "BEGIN").await.unwrap();
-    let e = sqlx::query("SELECT u FROM ik_null WHERE n = 0 FOR UPDATE")
-        .fetch_all(&mut c)
-        .await
-        .expect_err("FOR UPDATE named a NULL row by its key");
-    assert!(e.to_string().contains("is NULL"), "{e}");
+    let locked = sqlx::query("SELECT u FROM ik_null WHERE n = 0 FOR UPDATE").fetch_all(&mut c).await.unwrap();
+    assert_eq!(locked.len(), 4);
+    assert_eq!(locked.iter().filter(|r| r.get::<Option<i64>, _>(0).is_none()).count(), 2);
     exec(&mut c, "ROLLBACK").await.unwrap();
-    let e = exec(&mut c, "UPDATE ik_null SET n = ik_null_src.v FROM ik_null_src WHERE ik_null.n = 0")
-        .await
-        .expect_err("UPDATE … FROM wrote back a NULL row by its key");
-    assert!(e.to_string().contains("is NULL"), "{e}");
+    let n = exec(&mut c, "UPDATE ik_null SET n = ik_null_src.v FROM ik_null_src WHERE ik_null.n = 0").await.unwrap();
+    assert_eq!(n, 4);
     let stored = sqlx::query("SELECT n FROM ik_null").fetch_all(&mut c).await.unwrap();
-    assert!(stored.iter().all(|r| r.get::<i32, _>(0) == 0), "a refused statement wrote rows");
+    assert_eq!(stored.len(), 4);
+    assert!(stored.iter().all(|r| r.get::<i32, _>(0) == 5), "a row was not written");
     let n = exec(&mut c, "UPDATE ik_null SET n = ik_null_src.v FROM ik_null_src WHERE ik_null.u = 0")
         .await
         .expect("a non-NULL key is named");
@@ -972,10 +969,8 @@ async fn a_locking_read_need_not_select_the_key() {
     exec(&mut setup, "CREATE TABLE hk_null (u BIGINT UNIQUE, n INT)").await.unwrap();
     exec(&mut setup, "INSERT INTO hk_null (u, n) VALUES (1, 0), (NULL, 1), (NULL, 2)").await.unwrap();
     exec(&mut setup, "BEGIN").await.unwrap();
-    let e = exec(&mut setup, "SELECT n FROM hk_null WHERE n = 1 FOR UPDATE")
-        .await
-        .expect_err("a NULL row was keyed by its key");
-    assert!(e.to_string().contains("is NULL"), "{e}");
+    let got = sqlx::query("SELECT n FROM hk_null WHERE n = 1 FOR UPDATE").fetch_all(&mut setup).await.expect("NULL");
+    assert_eq!(got.len(), 1);
     exec(&mut setup, "ROLLBACK").await.unwrap();
     exec(&mut setup, "BEGIN").await.unwrap();
     let got = sqlx::query("SELECT n FROM hk_null WHERE n = 0 FOR UPDATE").fetch_all(&mut setup).await.expect("non-NULL");

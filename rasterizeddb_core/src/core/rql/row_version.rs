@@ -315,6 +315,9 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
             && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
     };
     let mut inserts: Vec<(usize, String)> = Vec::new();
+    // What an earlier pass over this text put in: a statement whose parts are
+    // run one by one comes here again.
+    let mut there: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut last_insert_target: Option<String> = None;
     while i < bytes.len() {
@@ -362,7 +365,10 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
                     j += 1;
                 }
                 if j < bytes.len() {
-                    inserts.push((j + 3, table));
+                    match set_already(&sql[j + 3..]) {
+                        Some(set) => there.push(set.to_string()),
+                        None => inserts.push((j + 3, table)),
+                    }
                 }
             }
             i += 6;
@@ -370,12 +376,12 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
         }
         i += 1;
     }
-    if inserts.is_empty() {
+    if inserts.is_empty() && there.is_empty() {
         return None;
     }
     let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
     let mut copied = 0;
-    let mut added = Vec::with_capacity(inserts.len());
+    let mut added = there;
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
         let set = format!(" {COLUMN} = {},", next_value(database.id));
@@ -385,6 +391,14 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
     }
     out.push_str(&sql[copied..]);
     Some((out, added))
+}
+
+/// The assignment [`rewrite_updates`] puts first in a `SET`, if `list`, what
+/// follows the word, begins with one.
+fn set_already(list: &str) -> Option<&str> {
+    let rest = list.strip_prefix(' ')?.strip_prefix(COLUMN)?.strip_prefix(" = ")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && rest[digits..].starts_with(',')).then(|| &list[..list.len() - rest.len() + digits + 1])
 }
 
 /// `sql` as it was before [`rewrite_updates`] put `added` in, each once: one
@@ -413,6 +427,14 @@ mod tests {
             ["scheduled_task", "scheduled_job"]
         );
         assert_eq!(relations_named("SELECT 1 FROM a x, b y WHERE x.id = y.id"), ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_put_in_is_known_again() {
+        assert_eq!(set_already(" __row_version = 12, v = 1"), Some(" __row_version = 12,"));
+        for other in [" v = 1", " __row_version = v, v = 1", " __row_version = 12", ""] {
+            assert_eq!(set_already(other), None, "{other}");
+        }
     }
 
     #[test]

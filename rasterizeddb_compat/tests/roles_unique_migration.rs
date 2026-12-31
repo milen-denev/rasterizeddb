@@ -105,8 +105,8 @@ async fn a_true_duplicate_is_refused_with_a_named_conflict() {
         .await
         .expect_err("duplicate data must refuse the constraint");
     assert!(
-        err.to_lowercase().contains("admin"),
-        "the refusal must NAME the conflicting values; got: {}",
+        err.contains("could not create unique index \"idx_roles_domain_name\""),
+        "got: {}",
         err
     );
     println!("refusal text: {}", err);

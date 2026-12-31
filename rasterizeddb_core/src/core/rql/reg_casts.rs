@@ -220,7 +220,7 @@ fn function_name(text: &str) -> Option<String> {
 fn pg_catalog_function(name: &str) -> bool {
     static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     NAMES
-        .get_or_init(|| include_str!("../../pgwire/pg17_function_names.txt").lines().collect())
+        .get_or_init(|| include_str!("../../pgwire/pg_function_names.txt").lines().collect())
         .binary_search(&name)
         .is_ok()
 }

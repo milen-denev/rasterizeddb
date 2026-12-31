@@ -153,7 +153,7 @@ async fn shorthands_are_what_they_stand_for() {
         ["1|1", "2|3", "3|3"]
     );
     let e = c.simple_query("SELECT rank() OVER nope FROM sh").await.expect_err("no window");
-    assert_eq!(e.code().map(|s| s.code()), Some("42P20"));
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
     c.batch_execute("UPDATE sh SET (g, v) = (g + 10, upper(v)) WHERE id = 1").await.expect("row assign");
     c.batch_execute("UPDATE sh SET (g, v) = (SELECT 99, 'q') WHERE id = 2").await.expect("row subquery");
     assert_eq!(rows(&c, "SELECT g, v FROM sh WHERE id < 3 ORDER BY id").await, ["11|A", "99|q"]);

@@ -1790,7 +1790,10 @@ async fn dropped_in_blocks_child() {
         let mut command = capture::decode(command).unwrap();
         // (Their owners' rows went with the transaction, and are written anew.)
         command.ops.retain(|op| !matches!(op, Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } | Op::DeleteRows { table, .. } if table.starts_with("__rdb_")));
-        if !command.ops.is_empty() && command.ops.iter().all(|op| matches!(op, Op::Ddl { sql } if super::super::entry_text::dropped_table(sql).is_some())) {
+        // (With the keys on it, which a cascade drops first.)
+        let drops = |op: &Op| matches!(op, Op::Ddl { sql } if super::super::entry_text::dropped_table(sql).is_some());
+        let of_a_key = |op: &Op| matches!(op, Op::Ddl { sql } if sql.to_ascii_uppercase().contains("DROP CONSTRAINT IF EXISTS"));
+        if command.ops.iter().any(drops) && command.ops.iter().all(|op| drops(op) || of_a_key(op)) {
             again += 1;
             member.apply(through + again, &capture::encode(&command)).unwrap();
         }
@@ -2090,6 +2093,7 @@ async fn lone_schema_change_child() {
         "VACUUM t",
     ];
     for sql in lone.map(str::to_string).into_iter().chain(firsts(1)) {
+        eprintln!("{sql}");
         let run = tokio::time::timeout(std::time::Duration::from_secs(30), q(&db, &mut s, &sql)).await;
         run.unwrap_or_else(|_| panic!("{sql}: waits")).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }

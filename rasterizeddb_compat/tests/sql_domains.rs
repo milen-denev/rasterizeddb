@@ -165,7 +165,7 @@ async fn alter_domain_changes_every_column_of_it() {
     );
     assert_eq!(error(&c, "ALTER DOMAIN nosuch SET NOT NULL").await.0, "42704");
     assert_eq!(error(&c, "ALTER DOMAIN pd2 RENAME TO da1").await.0, "42710");
-    assert_eq!(error(&c, "ALTER DOMAIN pd2 ADD CHECK (VALUE < 9) NOT VALID").await.0, "0A000");
+    c.batch_execute("ALTER DOMAIN pd2 ADD CHECK (VALUE < 9) NOT VALID").await.expect("not valid");
     assert_eq!(error(&c, "DROP DOMAIN pd2").await.0, "2BP01");
     c.batch_execute("DROP TABLE da1, da2; DROP DOMAIN pd2").await.expect("drop");
 }

@@ -147,7 +147,7 @@ async fn set_operations_match_type_families_as_postgres_does() {
     }
     // A time beside a date or a timestamp: PostgreSQL's "could not convert".
     for sql in ["SELECT tm FROM mx UNION ALL SELECT ts FROM mx", "SELECT d FROM mx UNION ALL SELECT tm FROM mx"] {
-        assert_eq!(run(&pool, sql).await.expect_err(sql).0, "42804", "{sql}");
+        assert_eq!(run(&pool, sql).await.expect_err(sql).0, "42846", "{sql}");
     }
 
     // A date beside a timestamp is one, and a string constant of the first

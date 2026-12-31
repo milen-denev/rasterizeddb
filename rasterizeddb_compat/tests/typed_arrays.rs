@@ -357,10 +357,7 @@ async fn every_query_shape_sends_a_typed_array_as_described() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // An expression over one has no element type here: described `text[]`
-    // (PostgreSQL says `integer[]`), and sent as `text[]` to match, so a
-    // client asking for integers is refused rather than misled.
+    // An expression over one is an array of the same type.
     let row = sqlx::query("SELECT COALESCE(i, '{}') FROM sh WHERE id = 2").fetch_one(&pool).await.expect("coalesce");
-    assert!(row.try_get::<Vec<i32>, _>(0).is_err());
-    assert_eq!(row.try_get::<Vec<String>, _>(0).expect("as text[]"), ["9"]);
+    assert_eq!(row.try_get::<Vec<i32>, _>(0).expect("as integer[]"), [9]);
 }

@@ -654,7 +654,7 @@ async fn values_cross_whole_and_a_crash_is_one_statement() {
          CREATE FUNCTION millis(a timestamptz) RETURNS double precision LANGUAGE javascript AS 'return new Date(a).getTime()'; \
          CREATE FUNCTION p70() RETURNS double precision LANGUAGE javascript AS 'return 2n ** 70n'; \
          CREATE FUNCTION ints() RETURNS int[] LANGUAGE javascript AS 'return [1, null, 3]'; \
-         CREATE FUNCTION none() RETURNS int[] LANGUAGE javascript AS 'return []'; \
+         CREATE FUNCTION empty_list() RETURNS int[] LANGUAGE javascript AS 'return []'; \
          CREATE FUNCTION bytes() RETURNS bytea LANGUAGE javascript AS 'return new Uint8Array([1, 2, 255])'; \
          CREATE FUNCTION floats() RETURNS SETOF double precision LANGUAGE javascript AS 'return [NaN, Infinity, 1]'; \
          CREATE FUNCTION bigs() RETURNS SETOF bigint LANGUAGE javascript AS 'return [2 ** 60, 9007199254740993n]'; \
@@ -669,7 +669,7 @@ async fn values_cross_whole_and_a_crash_is_one_statement() {
         ("SELECT show_time('12:34:56'), show_inet('10.0.0.1/8')", &["12:34:56|10.0.0.1/8"][..]),
         ("SELECT millis('2024-02-29 10:34:56+00') = 1709202896000", &["t"]),
         ("SELECT p70() = 1180591620717411303424", &["t"]),
-        ("SELECT ints(), none(), bytes()", &["{1,NULL,3}|{}|\\x0102ff"]),
+        ("SELECT ints(), empty_list(), bytes()", &["{1,NULL,3}|{}|\\x0102ff"]),
         ("SELECT * FROM floats()", &["NaN", "Infinity", "1"]),
         ("SELECT * FROM bigs()", &["1152921504606846976", "9007199254740993"]),
         ("SELECT orderid, doc IS NULL FROM cols()", &["3|t"]),

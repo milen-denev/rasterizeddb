@@ -129,10 +129,9 @@ async fn excluded_of_an_unwritten_column_is_its_default_or_null() {
     // name rather than computed again.
     run(&pool, "CREATE TABLE u2 (id SERIAL PRIMARY KEY, k INT UNIQUE, v INT)").await;
     run(&pool, "INSERT INTO u2 (k, v) VALUES (1, 1)").await;
-    assert_eq!(
-        refused(&pool, "INSERT INTO u2 (k, v) VALUES (1, 2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.id").await,
-        "0A000"
-    );
+    run(&pool, "INSERT INTO u2 (k, v) VALUES (1, 2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.id").await;
+    let (id, v): (i32, i32) = sqlx::query_as("SELECT id, v FROM u2").fetch_one(&pool).await.expect("u2");
+    assert_eq!((id, v), (1, 2));
 }
 
 /// A column name with a space in it is a column like any other (it was
@@ -204,10 +203,7 @@ async fn excluded_defaults_and_null_tests() {
     run(&pool, "INSERT INTO ex (id, v) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.c").await;
     let v: String = sqlx::query_scalar("SELECT v FROM ex").fetch_one(&pool).await.expect("v");
     assert_eq!(v, "(none)");
-    assert_eq!(
-        refused(&pool, "INSERT INTO ex (id, v) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.d::text").await,
-        "0A000"
-    );
+    run(&pool, "INSERT INTO ex (id, v) VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.d::text").await;
     run(&pool, "INSERT INTO ex (id, v) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET v = 'was null' WHERE EXCLUDED.v IS NULL").await;
     run(&pool, "INSERT INTO ex (id, v) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET v = 'not reached' WHERE EXCLUDED.v IS NULL").await;
     run(&pool, "INSERT INTO ex (id, v) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET c = 'reached' WHERE EXCLUDED.v IS NOT NULL").await;

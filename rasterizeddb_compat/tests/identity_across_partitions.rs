@@ -109,7 +109,7 @@ async fn a_partition_that_counted_alone_joins_the_others() {
                 if kind.is_empty() {
                     rows(&c, &format!("CREATE TABLE p{n} PARTITION OF p FOR VALUES IN ({n})")).await;
                 } else {
-                    rows(&c, &format!("CREATE TABLE p{n} (id BIGINT GENERATED ALWAYS AS IDENTITY, k INT){kind}")).await;
+                    rows(&c, &format!("CREATE TABLE p{n} (id BIGINT NOT NULL, k INT){kind}")).await;
                     rows(&c, &format!("ALTER TABLE p ATTACH PARTITION p{n} FOR VALUES IN ({n})")).await;
                 }
                 rows(&c, &format!("ALTER TABLE p{n} ALTER COLUMN id SET GENERATED ALWAYS SEQUENCE NAME p{n}_id_seq")).await;

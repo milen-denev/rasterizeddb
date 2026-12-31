@@ -508,16 +508,10 @@ async fn dates_are_read_in_postgresqls_spellings() {
         ],
     )
     .await;
-    // No column stores an infinity: refused, never another date.
-    for sql in [
-        "INSERT INTO dw (id, d) VALUES (4, 'infinity')",
-        "UPDATE dw SET tz = '-infinity' WHERE id = 1",
-        "UPDATE dw SET d = coalesce(NULL::date, 'infinity') WHERE id = 1",
-        "INSERT INTO dw (id, d) SELECT 5, coalesce(d, 'infinity') FROM dw WHERE id = 2",
-    ] {
-        assert!(c.simple_query(sql).await.is_err(), "{sql}");
-    }
     answers(&c, &[("SELECT count(*), max(d) = CURRENT_DATE, max(tz) <= now() FROM dw", &["3|t|t"])]).await;
+    // A column stores an infinity.
+    run(&c, "INSERT INTO dw (id, d, tz) VALUES (4, 'infinity', '-infinity')").await;
+    answers(&c, &[("SELECT d, tz, d > '2024-01-01', isfinite(d) FROM dw WHERE id = 4", &["infinity|-infinity|t|f"])]).await;
 }
 
 /// `'today'` in a DEFAULT or a CHECK is the day the table is made, as in

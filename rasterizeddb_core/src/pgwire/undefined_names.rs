@@ -25,10 +25,10 @@ use crate::core::sql_scan::{
     dollar_quote_end, is_escape_string_quote, is_identifier_byte, quoted_end, skip_comment, string_literal_end,
 };
 
-/// The names of PostgreSQL 17's `pg_catalog` functions, one per line, sorted
+/// The names of PostgreSQL 17's and 18's `pg_catalog` functions, one per line, sorted
 /// bytewise (`SELECT DISTINCT lower(proname) FROM pg_proc WHERE pronamespace
 /// = 'pg_catalog'::regnamespace`).
-const PG17_FUNCTION_NAMES: &str = include_str!("pg17_function_names.txt");
+const PG_FUNCTION_NAMES: &str = include_str!("pg_function_names.txt");
 
 /// The constructs PostgreSQL's grammar spells as calls that are no
 /// `pg_proc` function, and the grouping words written before a list.
@@ -45,7 +45,7 @@ pub(super) fn is_postgres_function(name: &str) -> bool {
     // Sorted, so a binary search over the lines, collected once.
     static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     CALL_CONSTRUCTS.contains(&name)
-        || NAMES.get_or_init(|| PG17_FUNCTION_NAMES.lines().collect()).binary_search(&name).is_ok()
+        || NAMES.get_or_init(|| PG_FUNCTION_NAMES.lines().collect()).binary_search(&name).is_ok()
 }
 
 /// The words that are never a column reference where an expression is read:

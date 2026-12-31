@@ -145,7 +145,7 @@ async fn a_mismatched_row_comparison_says_so() {
     .expect_err("a row comparison with different arities was accepted");
     let text = err.to_string();
     assert!(
-        text.contains("same number") || text.contains("row comparison"),
+        text.contains("unequal number of entries in row expressions"),
         "the error does not name the problem: {text}"
     );
 }
