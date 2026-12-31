@@ -291,7 +291,7 @@ On a server with a tenancy policy:
 - **`UPDATE … FROM` and `DELETE … USING` outside a transaction block are kept or lost as one** in a crash. They write in groups of rows, and the first group could count for the whole.
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
 - **A server starts while a prepared transaction has made or renamed a relation.** The start waited for that transaction without end. The relation now has its owner once the transaction is committed.
-- **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. The sequence goes on past every value given meanwhile, whichever way the transaction ends.
+- **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. Now only a call on that very sequence waits (`lock_timeout`), and the sequence goes on past every value it gave, whichever way the transaction ends.
 - **Privileges that a prepared transaction granted count as soon as it is committed after a restart.** They were read again only after another change of privileges.
 - **A row lock no longer waits for a transaction that a crash cut off.**
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.

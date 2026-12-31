@@ -36,9 +36,9 @@ async fn next(db: &Arc<Database>, s: &mut Session, name: &str) -> i64 {
     first_cell(db, s, &format!("SELECT nextval('{name}')")).await.unwrap().parse().unwrap()
 }
 
-/// A relation that a prepared transaction made or renamed has its owner in
+/// A sequence that a prepared transaction made or renamed has its owner in
 /// that transaction: the start leaves it alone, and it is the role's once
-/// committed.
+/// committed. (One that makes or renames a table is not prepared.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_leaves_a_prepared_transactions_relations_their_owner() {
     use crate::core::rql::privileges::{self, AclRow};
@@ -50,11 +50,11 @@ async fn a_start_leaves_a_prepared_transactions_relations_their_owner() {
     roles(&db, &mut s, &["ada", "bob"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ada").await;
     act_as(&mut s, Some("ada"));
-    ok(&db, &mut s, "CREATE TABLE old (id INT PRIMARY KEY)").await;
-    prepare(&db, &mut s, "made", &["CREATE TABLE made (id INT PRIMARY KEY)", "INSERT INTO made VALUES (1)"]).await;
-    prepare(&db, &mut s, "renamed", &["ALTER TABLE old RENAME TO new"]).await;
+    ok(&db, &mut s, "CREATE SEQUENCE old").await;
+    prepare(&db, &mut s, "made", &["CREATE SEQUENCE made"]).await;
+    prepare(&db, &mut s, "renamed", &["ALTER SEQUENCE old RENAME TO new"]).await;
     act_as(&mut s, None);
-    prepare(&db, &mut s, "mine", &["CREATE TABLE mine (id INT PRIMARY KEY)"]).await;
+    prepare(&db, &mut s, "mine", &["CREATE SEQUENCE mine"]).await;
     drop(s);
     drop(db);
     crate::core::wal::remove_for(&path);
@@ -87,20 +87,21 @@ async fn a_start_leaves_a_prepared_transactions_relations_their_owner() {
         assert_eq!(owners, [owner], "{relation}");
     }
     act_as(&mut s, Some("ada"));
-    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM made").await.as_deref(), Some("1"));
-    ok(&db, &mut s, "ALTER TABLE new ADD COLUMN v INT").await;
+    assert_eq!(next(&db, &mut s, "made").await, 1);
+    ok(&db, &mut s, "ALTER SEQUENCE new INCREMENT BY 2").await;
     act_as(&mut s, Some("bob"));
-    assert!(refused(&db, &mut s, "SELECT * FROM made").await.contains("42501"));
+    assert!(refused(&db, &mut s, "SELECT nextval('made')").await.contains("42501"));
     drop(s);
     drop(db);
     crate::core::wal::remove_for(&path);
 }
 
-/// The sequences whose rows a prepared transaction holds go on counting after
-/// a restart, no statement waits for the transaction, and no value comes a
-/// second time, whichever way it ends.
+/// After a restart, a sequence that a prepared transaction has changed is
+/// still held by it, as in PostgreSQL: `nextval` waits, for `lock_timeout` at
+/// most. Every other statement answers, and no value comes a second time,
+/// whichever way the transaction ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn statements_do_not_wait_for_a_prepared_transactions_sequences() {
+async fn only_nextval_waits_for_a_prepared_transactions_sequences() {
     use crate::core::rql::sequence_catalog;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_string_lossy().into_owned();
@@ -127,32 +128,28 @@ async fn statements_do_not_wait_for_a_prepared_transactions_sequences() {
         let first = "SELECT (SELECT count(*) FROM unseen) FROM (SELECT nextval('plain')) p";
         assert_eq!(first_cell(&db, &mut s, first).await.as_deref(), Some("0"));
         assert!(next(&db, &mut s, "plain").await > 1);
-        // Past what its row has ahead, too.
-        let mut dropped = 1;
-        for _ in 0..40 {
-            let value = next(&db, &mut s, "dropped").await;
-            assert!(value > dropped, "{value} after {dropped}");
-            dropped = value;
+        ok(&db, &mut s, "SET lock_timeout = '300ms'").await;
+        for name in ["altered", "kept", "dropped", "named"] {
+            let e = refused(&db, &mut s, &format!("SELECT nextval('{name}')")).await;
+            assert!(e.contains("55P03"), "{name}: {e}");
         }
-        let altered = next(&db, &mut s, "altered").await;
-        let kept = next(&db, &mut s, "kept").await;
-        let named = next(&db, &mut s, "named").await;
-        assert!(altered > 1 && kept > 1 && named > 1, "{altered} {kept} {named}");
-
-        ok(&db, &mut s, "COMMIT PREPARED 'altered'").await;
-        assert_eq!(next(&db, &mut s, "altered").await, altered + 10);
-        ok(&db, &mut s, "ROLLBACK PREPARED 'kept'").await;
-        assert_eq!(next(&db, &mut s, "kept").await, kept + 1);
-        ok(&db, &mut s, "ROLLBACK PREPARED 'dropped'").await;
-        assert_eq!(next(&db, &mut s, "dropped").await, dropped + 1);
-        ok(&db, &mut s, "COMMIT PREPARED 'named'").await;
-        assert_eq!(next(&db, &mut s, "called").await, named + 1);
-        assert!(refused(&db, &mut s, "SELECT nextval('named')").await.contains("42P01"));
-        // Each has its reservation written, now that its row is free.
-        for (name, last) in [("altered", altered + 10), ("kept", kept + 1), ("dropped", dropped + 1), ("called", named + 1)] {
+        for (end, gid) in [("COMMIT", "altered"), ("ROLLBACK", "kept"), ("ROLLBACK", "dropped"), ("COMMIT", "named")] {
+            ok(&db, &mut s, &format!("{end} PREPARED '{gid}'")).await;
+        }
+        // Past what its row has ahead, too.
+        for (name, step) in [("altered", 10), ("kept", 1), ("dropped", 1), ("called", 1)] {
+            let mut last = next(&db, &mut s, name).await;
+            assert!(last > 1, "{name}: {last}");
+            for _ in 0..40 {
+                let value = next(&db, &mut s, name).await;
+                assert_eq!(value, last + step, "{name}");
+                last = value;
+            }
+            // Its reservation is written, now that its row is free.
             let def = sequence_catalog::load(&db, Some(&[name.to_string()]), None).await.unwrap();
             assert!(def[0].is_called && def[0].last_value >= last, "{name}: {} of {last}", def[0].last_value);
         }
+        assert!(refused(&db, &mut s, "SELECT nextval('named')").await.contains("42P01"));
     };
     tokio::time::timeout(ANSWERS, work).await.expect("a statement waits for a prepared transaction");
     drop(s);
