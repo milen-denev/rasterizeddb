@@ -260,6 +260,8 @@ mod transition_table_tests;
 #[cfg(test)]
 mod write_answers_tests;
 #[cfg(test)]
+mod x1_writes_tests;
+#[cfg(test)]
 mod policy_rules_tests;
 #[cfg(test)]
 mod policy_paths_tests;

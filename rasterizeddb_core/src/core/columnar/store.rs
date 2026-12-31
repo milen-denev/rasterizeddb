@@ -1891,6 +1891,8 @@ pub async fn mark_out(
     };
     let hits = match named {
         Some(named) if written.is_some() => only_named(&**table, hits, named).await?,
+        // (Rows that are yet to be asked are all brought.)
+        None if written.is_some() && exact => no_more_than_may(hits),
         _ => hits,
     };
     // Every column of a row is written again: one that a group of before 1.3.0
@@ -2268,6 +2270,24 @@ fn every_row(groups: Vec<SeenGroup>) -> Vec<super::exec::Hits> {
         .collect()
 }
 
+/// `hits` without those past the most the statement may write
+/// ([`crate::core::row::table::at_most`]).
+fn no_more_than_may(mut hits: Vec<super::exec::Hits>) -> Vec<super::exec::Hits> {
+    let Some(mut left) = crate::core::row::table::most_written() else { return hits };
+    for (_, hit, gone) in &mut hits {
+        for (i, hit) in hit.iter_mut().enumerate().filter(|(_, hit)| **hit) {
+            // (One that is gone is none it writes.)
+            if left == 0 || gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
+                *hit = false;
+            } else {
+                left -= 1;
+            }
+        }
+    }
+    hits.retain(|(_, hit, _)| hit.contains(&true));
+    hits
+}
+
 /// `DELETE … WHERE` of column-only `table`'s row groups, as `tx`: the rows
 /// `where_sql` is true for, of the groups `visibility` (the statement's
 /// snapshot) sees, are noted as deleted by `tx` ([`mark_rows`]). The rows of
@@ -2316,6 +2336,7 @@ pub async fn delete_where(
         }
         Err(e) => return Err(io::Error::other(e)),
     };
+    let hits = no_more_than_may(hits);
     if marked {
         return mark_rows(&**table, &hits, visibility, tx).await;
     }

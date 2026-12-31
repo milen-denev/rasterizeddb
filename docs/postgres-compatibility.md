@@ -2676,19 +2676,31 @@ source) all run now and are no longer gaps. What is still missing:
   run beforehand. One that writes, or calls `random()` or the like, is run
   once for each row, in their order, where its call is a whole item of the
   select list of a `SELECT` or an `INSERT … SELECT` without `DISTINCT`,
-  `OFFSET` or a set operation, and in the `SET` and `RETURNING` of a write to one
-  table; elsewhere it is refused (0A000). Another is
+  `OFFSET` or a set operation, and in the `SET`, `WHERE` and `RETURNING` of an
+  `UPDATE` or a `DELETE` and the `SET` and `WHERE` of an `ON CONFLICT … DO UPDATE`
+  (not within an `AND`, `OR`, `CASE` or `COALESCE` of one value or condition); in a
+  joined write the table written needs a key, and a condition has to name both
+  tables, of which there may be two. Elsewhere it is refused (0A000). Another is
   run once for each different set of arguments, however many there are, also
   for rows that a `LIMIT` leaves out, so an error it raises for one of those
-  is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`,
-  `ON CONFLICT` and a `SET` of several columns, and one that does not write in an
+  is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`
+  and a `SET (a, b) = (…)`, and one that does not write in an
   `UPDATE`, a `DELETE` or an `INSERT … SELECT` on a node that replicates by
   statements. Calls nest at most 400 deep (54001).
   A `VOLATILE` function that reads the table its statement writes sees the rows
-  written before its own in `VALUES`, in the list of an `INSERT … SELECT` and in
-  the `SET` of a write to one table. In a `WHERE`, in `UPDATE … FROM` and in a
-  write to a partitioned parent it may see the table as it was when the
-  statement began; use a trigger or a loop in PL/pgSQL where that matters.
+  written before its own in `VALUES`, in the list of an `INSERT … SELECT` (of
+  each arm of a `UNION ALL` too, when nothing sorts or cuts the whole) and in
+  the `SET` and the `WHERE` of an `UPDATE`, a `DELETE` or an `ON CONFLICT … DO
+  UPDATE`, joined ones and those of a partitioned parent included. It may still see the table as it was when
+  the statement began where it stands beside a query of the statement's own, in
+  a joined write of a table without a key or within a `WITH`, and in the
+  condition of an `UPDATE` that changes the partition key; use a trigger or a
+  loop in PL/pgSQL where that matters. Such a write is made a row at a time:
+  declare a function `STABLE` where it is not to see the rows written.
+  In `WITH a AS (DELETE FROM t … RETURNING id) INSERT INTO t SELECT id, f() FROM a`
+  the `DELETE` ends before the first row is written, so `f` finds all of its rows
+  gone. PostgreSQL leaves that order open and may delete and insert in turns; with
+  an `ORDER BY` in the reading query both give the same answer.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

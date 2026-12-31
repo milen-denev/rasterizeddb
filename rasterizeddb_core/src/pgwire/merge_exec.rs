@@ -1168,6 +1168,7 @@ fn label_text(label: &str) -> String {
 
 /// A target row a clause was chosen for, or an unmatched source row, and
 /// what is to be done to it.
+#[derive(Clone)]
 struct Chosen<'a> {
     clause: &'a WhenClause,
     source: Option<usize>,
@@ -1210,6 +1211,9 @@ struct Run<'a> {
     /// What the queries gave that read nothing of a row and answer otherwise
     /// each time ([`Run::asked_once`]).
     given: parking_lot::Mutex<std::collections::HashMap<(usize, usize), String>>,
+    /// Rows that are alike are given values of their own: a write takes no
+    /// more of those it finds than it is for, whichever they are.
+    counted: bool,
 }
 
 /// How many source rows' matches are read by one query, where
@@ -1561,6 +1565,24 @@ impl Run<'_> {
             && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
     }
 
+    /// Whether as many of the rows that hold the same values can be written
+    /// as a write is for: by the engine itself, with nothing else that is
+    /// written by the same statement, as a trigger or a foreign key would.
+    async fn can_count(&self, state: &SessionState) -> bool {
+        use crate::core::rql::triggers;
+        self.into == MergeInto::Table
+            && triggers::key_columns(self.schema).is_none()
+            && self.schema.unique_keys.iter().all(|k| k.is_deleted)
+            && !self.fields.iter().any(|f| f.is_unique)
+            && !policy_paths::held_role(state)
+            && !crate::core::rql::declared_partitions::may_be_a_parent(self.database, &self.merge.target)
+            && !crate::core::rql::asked::of_table(self.database, &self.merge.target)
+            && (!self.database.has_table(triggers::TRIGGER_TABLE)
+                || triggers::load(self.database, Some(&self.merge.target), state.current_tx())
+                    .await
+                    .is_ok_and(|all| all.iter().all(|trigger| trigger.disabled)))
+    }
+
     /// Whether the rows the clauses update and delete may be written in any
     /// order: no update gives a unique value, which a row deleted or updated
     /// before may have had, or calls what may read the rows.
@@ -1582,18 +1604,16 @@ impl Run<'_> {
     }
 
     /// The columns whose values name a row, each a whole number, a `uuid` or a
-    /// text (no `character(n)`, which is compared without its blanks): rows
-    /// named by a list of them are found by the key.
+    /// text: rows named by a list of them are found by the key.
     fn short_key(&self, state: &SessionState) -> Option<Vec<SchemaField>> {
         use crate::core::db_type::DbType;
-        use crate::core::rql::type_modifier::TextTypmod;
         if policy_paths::held_role(state) || crate::core::rql::declared_partitions::may_be_a_parent(self.database, &self.merge.target) {
             return None;
         }
         let columns = crate::core::rql::triggers::key_columns(self.schema)?;
         let short = |f: &SchemaField| match f.db_type {
             DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID => true,
-            DbType::STRING => !f.json_text && !matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))),
+            DbType::STRING => !f.json_text,
             _ => false,
         };
         let named = |column: &String| self.fields.iter().find(|f| f.name.eq_ignore_ascii_case(column) && short(f)).cloned();
@@ -1612,10 +1632,11 @@ impl Run<'_> {
             for column in key {
                 let value = chosen.target.as_ref().and_then(|row| row.iter().find(|(name, _)| *name == column.name));
                 let Some((_, value @ Some(text))) = value else { return Ok(None) };
-                // (A whole number is written bare, which is read faster.)
+                // (A whole number is written bare, which is read faster; a
+                // `character(n)` with its type, whose blanks do not count.)
                 values.push(match text.parse::<i64>() {
                     Ok(number) if !matches!(column.db_type, DbType::UUID | DbType::STRING) => number.to_string(),
-                    _ => literal(value, cast_of(column)),
+                    _ => literal(value, read_cast_of(column)),
                 });
             }
             keys.push(values.join(", "));
@@ -1765,7 +1786,12 @@ impl Run<'_> {
             Err(e) => return Ok(Err(e)),
         };
         let left_before = super::trigger_exec::rows_left_out();
-        let stored = match query_step(self.database, state, &text, self.asked).await? {
+        let step = Box::pin(query_step(self.database, state, &text, self.asked));
+        let ran = match self.counted && chosen.target.is_some() {
+            true => crate::core::row::table::at_most(chosen.copies as u64, step).await?,
+            false => step.await?,
+        };
+        let stored = match ran {
             Ok(rows) => rows.rows,
             Err(e) => return Ok(Err(failed(state, e))),
         };
@@ -1857,8 +1883,12 @@ impl Run<'_> {
     /// from then on. It is put off until that one has been.
     async fn write_unkeyed(&mut self, state: &mut SessionState, out: &mut Vec<u8>, chosen: Vec<Chosen<'_>>) -> io::Result<Result<(), Failure>> {
         let mut work: std::collections::VecDeque<Chosen<'_>> = chosen.into();
-        let mut unwritten: std::collections::HashSet<Vec<Option<String>>> =
-            work.iter().filter_map(|c| c.target.as_ref()).map(|row| self.held(row)).collect();
+        // (Where the rows written are counted, any that hold the same values
+        // will do, and none waits.)
+        let mut unwritten: std::collections::HashSet<Vec<Option<String>>> = match self.counted {
+            true => std::collections::HashSet::new(),
+            false => work.iter().filter_map(|c| c.target.as_ref()).map(|row| self.held(row)).collect(),
+        };
         let mut inserts = Vec::new();
         let mut put_off = 0usize;
         while let Some(next) = work.pop_front() {
@@ -2197,6 +2227,7 @@ async fn merge_rows(
         count: 0,
         given: Default::default(),
         began: None,
+        counted: false,
     };
     // Rows equal in every value are one entry, with their number.
     let entries = |run: &Run<'_>, rows: Vec<Vec<Option<String>>>| -> Vec<(Values, String, usize)> {
@@ -2360,6 +2391,31 @@ async fn merge_rows(
             Err(e) => return Ok(Err(failed(state, e))),
         }
     }
+    // One value is worked out for rows that are alike: where each is to have
+    // its own, each is written by itself.
+    let own_value = |chosen: &Chosen<'_>| match &chosen.clause.action {
+        Action::Update(set) if !keyed && chosen.copies > 1 => set
+            .iter()
+            .enumerate()
+            .any(|(at, (_, value))| crate::core::sql_scan::may_answer_anew(value) && run.asked_once(chosen, at, value).is_none()),
+        _ => false,
+    };
+    if chosen.iter().any(own_value) {
+        if !run.can_count(state).await {
+            return Ok(Err(needs_a_key(merge)));
+        }
+        let mut apart: Vec<Chosen<'_>> = Vec::with_capacity(chosen.len());
+        for mut next in chosen {
+            let times = if own_value(&next) { std::mem::replace(&mut next.copies, 1) } else { 1 };
+            bytes += next.target.as_ref().map_or(0, size) * (times as u64 - 1);
+            if let Err(e) = room.reach(bytes) {
+                return Ok(Err(failure(e)));
+            }
+            apart.extend(std::iter::repeat_n(next, times));
+        }
+        chosen = apart;
+        run.counted = true;
+    }
     // Computed once the rows are locked: what it calls is called once.
     for next in &mut chosen {
         let computed = match &next.clause.action {
@@ -2367,18 +2423,6 @@ async fn merge_rows(
             Action::Insert { values: Some(values), .. } => values.iter().any(|value| has_a_query(value)),
             Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => false,
         };
-        // One value is worked out for rows that are alike: not where each is
-        // to have its own.
-        if let Action::Update(set) = &next.clause.action
-            && !keyed
-            && next.copies > 1
-            && set
-                .iter()
-                .enumerate()
-                .any(|(at, (_, value))| crate::core::sql_scan::may_answer_anew(value) && run.asked_once(next, at, value).is_none())
-        {
-            return Ok(Err(needs_a_key(merge)));
-        }
         if computed
             && let Err(e) = Box::pin(run.compute(state, next)).await?
         {

@@ -3856,7 +3856,7 @@ async fn route_insert(
     let of_values = goes.values || later.as_ref().is_some_and(|later| !later.values.is_empty());
     // So is one its RETURNING calls, but beside a query in `VALUES`, which
     // reads as of the statement's start.
-    let returns_each = goes.returning || later.as_ref().is_some_and(|later| later.returning.is_some());
+    let returns_each = goes.returning || later.as_ref().is_some_and(|later| later.returning.is_some() || later.of_conflicts());
     let in_turn = of_values
         || returns_each
             && (matches!(shape.source, InsertSource::Query(_))
@@ -4280,10 +4280,7 @@ async fn route_insert(
     }
     // (Each is run with its calls still in it, or its RETURNING list apart.)
     let apart = later.is_some();
-    statements.later = later.and_then(|later| later.returning).map(|list| super::trigger_exec::LaterCalls {
-        returning: Some(list),
-        ..Default::default()
-    });
+    statements.later = later.and_then(super::trigger_exec::LaterCalls::but_values);
     Ok(Ok(match statements.texts.len() {
         1 if !apart => Rewrite::Text(statements.texts.remove(0)),
         counted => Rewrite::Many { statements, verb: "INSERT", counted },

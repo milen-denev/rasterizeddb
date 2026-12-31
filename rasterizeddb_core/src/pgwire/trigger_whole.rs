@@ -1217,10 +1217,11 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
         goes.by_row |= reaches;
     }
     if crate::core::sql_scan::starts_with_keyword(stmt, "INSERT")
-        && let Some(list) = later_calls::list_of_insert(head)
-        && !asks(list)
+        && let Some(lists) = later_calls::lists_of_insert(head)
+        && let list = lists.join(", ")
+        && !asks(&list)
     {
-        let (reads, reaches) = calls_a_reader(database, state, list, written.as_deref()).await;
+        let (reads, reaches) = calls_a_reader(database, state, &list, written.as_deref()).await;
         goes.values = reads;
         goes.by_row |= reaches;
     }

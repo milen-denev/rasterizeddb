@@ -1438,7 +1438,8 @@ async fn all_answer(db: &Arc<Database>, s: &mut Session, cases: &[(&str, Option<
 }
 
 /// Rows that are alike, of a table without a key, are not given one value of a
-/// sequence between them by a `MERGE`: it says that it cannot tell them apart.
+/// sequence between them by a `MERGE`; where a trigger is run for them, it says
+/// that it cannot tell them apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_does_not_give_equal_rows_one_value_of_a_sequence() {
     let db = db().await;
@@ -1452,9 +1453,15 @@ async fn a_merge_does_not_give_equal_rows_one_value_of_a_sequence() {
     ])
     .await;
     let merge = |set: &str| format!("MERGE INTO k USING src ON k.a = src.a WHEN MATCHED THEN UPDATE SET v = {set}");
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER same BEFORE UPDATE ON k FOR EACH ROW EXECUTE FUNCTION same()").await;
     let refused = q(&db, &mut s, &merge("nextval('sq')")).await.unwrap_err();
     assert!(refused.contains("0A000") && refused.contains("primary key"), "{refused}");
+    ok(&db, &mut s, "DROP TRIGGER same ON k").await;
     assert_eq!(cells(&db, &mut s, "SELECT a, v FROM k ORDER BY a, v").await, ["1,0", "1,0", "2,0"]);
+    ok(&db, &mut s, &merge("nextval('sq')")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT a, v FROM k ORDER BY a, v").await, ["1,1", "1,2", "2,0"]);
+    ok(&db, &mut s, "UPDATE k SET v = 0").await;
     // One value for the statement, and one that is the same for both.
     ok(&db, &mut s, &merge("(SELECT nextval('sq') + 100)")).await;
     let given = cells(&db, &mut s, "SELECT count(DISTINCT v), min(v) > 100 FROM k WHERE a = 1").await;
@@ -1605,11 +1612,10 @@ async fn a_function_that_is_run_sees_the_rows_of_other_partitions_and_parts() {
             "WITH a AS (SELECT g FROM generate_series(1, 2) g) UPDATE w SET n = rw() WHERE id IN (SELECT g FROM a) RETURNING id, n",
             Some(&["1,3896", "2,7728"]),
         ),
+        // Ordered, so that the DELETE has ended before the first row is
+        // written. Without it PostgreSQL deletes and inserts in turns.
         (
-            "WITH a AS (DELETE FROM w WHERE id > 4 RETURNING id) INSERT INTO w SELECT id + 10, rw() FROM a RETURNING id, n",
-            // The DELETE is done before the INSERT's first row. PostgreSQL
-            // takes its rows one at a time (15,14339 and 16,26714), and
-            // promises no order between the writes of a WITH.
+            "WITH a AS (DELETE FROM w WHERE id > 4 RETURNING id) INSERT INTO w SELECT id + 10, rw() FROM a ORDER BY id RETURNING id, n",
             Some(&["15,12375", "16,24750"]),
         ),
     ])
