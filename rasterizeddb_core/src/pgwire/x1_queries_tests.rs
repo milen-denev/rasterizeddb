@@ -245,8 +245,9 @@ async fn an_array_of_constants_is_read_as_a_list() {
         ("select count(*) from ks where id = any(cast('{}' as int[]))", &["0"]),
         ("select count(*) from ks where s = any(cast('{s1,\"s2\",null}' as text[])) and k <> all(array[1,2])", &["45"]),
         ("select count(*) from ks where s <> all(cast('{s1,null}' as text[]))", &["0"]),
-        ("update ks set k = 100 where id = any(array[1,2,3]) returning id", &["1", "2", "3"]),
-        ("delete from ks where id = any(array[1,4]) returning k", &["4", "100"]),
+        ("update ks set k = 100 where id = any(array[1,2,3])", &[]),
+        ("delete from ks where id = any(array[1,4])", &[]),
+        ("select id, k from ks where id < 6 order by 1", &["2,100", "3,100", "5,5"]),
     ])
     .await;
 }
