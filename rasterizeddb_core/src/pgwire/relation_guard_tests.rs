@@ -6,7 +6,7 @@
 //! role may do, which the open must not refuse.
 
 use super::owner_tests::{Session, ok, send, session};
-use super::roles_tests::{act_as, refused, roles};
+use super::roles_tests::{act_as, first_cell, refused, roles};
 use super::*;
 use crate::core::rights::test_hooks::pass_over;
 
@@ -359,8 +359,8 @@ async fn a_partition_made_by_the_statement_is_opened() {
 }
 
 /// A view and a function over a partitioned table lend its partitions too,
-/// to read and, by a procedure, to write, whether their owner is a superuser
-/// or not. (Nobody writes through a view.)
+/// to read and to write, by a procedure or through the view, whether their
+/// owner is a superuser or not. A right to read the view is none to write it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lent_parent_opens_its_partitions() {
     let db = db().await;
@@ -376,6 +376,8 @@ async fn a_lent_parent_opens_its_partitions() {
             format!("INSERT INTO {t} VALUES (1, '2025-05-05'), (2, '2026-05-05')"),
             format!("CREATE VIEW {t}_v AS SELECT id, at FROM {t}"),
             format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {t}_v TO app"),
+            format!("CREATE VIEW {t}_r AS SELECT id, at FROM {t}"),
+            format!("GRANT SELECT ON {t}_r TO app"),
             format!("CREATE FUNCTION {t}_f() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM {t}'"),
             format!("CREATE PROCEDURE {t}_ins() LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO {t} VALUES (3, ''2025-06-06'')'"),
             format!("CREATE PROCEDURE {t}_upd() LANGUAGE sql SECURITY DEFINER AS 'UPDATE {t} SET id = 4 WHERE id = 3'"),
@@ -394,18 +396,19 @@ async fn a_lent_parent_opens_its_partitions() {
             (format!("SELECT * FROM {t}_v WHERE id = 4"), 1),
             (format!("CALL {t}_del()"), 0),
             (format!("SELECT * FROM {t}_v"), 2),
+            (format!("INSERT INTO {t}_v VALUES (5, '2025-06-06')"), 0),
+            (format!("SELECT * FROM {t}_v WHERE id = 5"), 1),
+            (format!("UPDATE {t}_v SET id = 6 WHERE id = 5"), 0),
+            (format!("SELECT * FROM {t}_v WHERE id = 6"), 1),
+            (format!("DELETE FROM {t}_v WHERE id = 6"), 0),
+            (format!("SELECT * FROM {t}_r"), 2),
         ] {
             assert_eq!(ok(&db, &mut s, &sql).await, rows, "{sql}");
         }
         for sql in [
-            format!("INSERT INTO {t}_v VALUES (3, '2025-06-06')"),
-            format!("UPDATE {t}_v SET id = 4 WHERE id = 1"),
-            format!("DELETE FROM {t}_v WHERE id = 1"),
-        ] {
-            let e = refused(&db, &mut s, &sql).await;
-            assert!(e.contains("55000"), "{sql}: {e}");
-        }
-        for sql in [
+            format!("INSERT INTO {t}_r VALUES (7, '2025-06-06')"),
+            format!("UPDATE {t}_r SET id = 8 WHERE id = 1"),
+            format!("DELETE FROM {t}_r WHERE id = 1"),
             format!("SELECT * FROM {t}"),
             format!("SELECT * FROM {t}_25"),
             format!("INSERT INTO {t} VALUES (5, '2025-06-06')"),
@@ -548,11 +551,14 @@ async fn a_functions_own_statements_lend_nothing() {
     for sql in [
         format!("SELECT trimmed(0), k.n FROM {K} k"),
         format!("INSERT INTO {K} VALUES (trimmed(0), 1)"),
-        format!("SELECT m.id FROM mine m WHERE m.id > trimmed(0) AND EXISTS (SELECT 1 FROM {K} k WHERE k.id = m.id)"),
+        format!("SELECT m.id FROM mine m WHERE m.id > (SELECT trimmed(0)) AND EXISTS (SELECT 1 FROM {K} k WHERE k.id = m.id)"),
     ] {
         let e = refused(&db, &mut s, &sql).await;
         assert!(e.contains("42501"), "{sql}: {e}");
     }
+    // One that writes is not run for each row of a condition, whoever asks.
+    let e = refused(&db, &mut s, "SELECT m.id FROM mine m WHERE m.id > trimmed(0)").await;
+    assert!(e.contains("0A000"), "{e}");
     ok(&db, &mut s, "SELECT trimmed(2)").await;
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE id = 2")).await, 1);
@@ -682,8 +688,8 @@ async fn a_blocks_drop_is_asked_about_as_it_is_issued() {
     }
 }
 
-/// `LOCK TABLE` asks for the right before it waits, and so do the locks a
-/// statement takes ahead of what it reads.
+/// `LOCK TABLE` asks for the right before it waits, and so do a DDL and the
+/// locks a statement takes ahead of what it reads (`rights_in_force`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lock_is_asked_about_before_it_is_waited_for() {
     const K: &str = "guard_kept_j";
@@ -701,6 +707,16 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
     for sql in [
         format!("LOCK TABLE {K} IN SHARE MODE"),
         format!("LOCK TABLE {K} IN ACCESS SHARE MODE NOWAIT"),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // Nor are its children's. (By itself: a block sets the table aside first.)
+    let e = refused(&db, &mut s, &format!("ALTER TABLE {K} RENAME COLUMN id TO i")).await;
+    assert!(e.contains("42501"), "{e}");
+    let statements = [
         format!("SELECT m.id FROM mine m JOIN {K} k ON k.id = m.id"),
         format!("SELECT id FROM mine WHERE id IN (SELECT id FROM {K})"),
         format!("SELECT (SELECT max(n) FROM {K})"),
@@ -716,16 +732,26 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
         format!("UPDATE mine SET n = 0 WHERE id IN (SELECT id FROM {K})"),
         format!("DELETE FROM mine USING {K} h WHERE h.id = mine.id"),
         format!("DELETE FROM mine WHERE id IN (SELECT id FROM {K})"),
-    ] {
+    ];
+    ok(&db, &mut s, "SET lock_timeout = 100").await;
+    for sql in &statements {
         ok(&db, &mut s, "BEGIN").await;
-        let e = refused(&db, &mut s, &sql).await;
+        let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42501"), "{sql}: {e}");
         ok(&db, &mut s, "ROLLBACK").await;
     }
-    // Nor are its children's. (By itself: a block sets the table aside first.)
-    let e = refused(&db, &mut s, &format!("ALTER TABLE {K} RENAME COLUMN id TO i")).await;
-    assert!(e.contains("42501"), "{e}");
     ok(&db, &mut holder, "ROLLBACK").await;
+    ok(&db, &mut s, "SET lock_timeout = 2000").await;
+    for sql in &statements {
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+        // What it waited for is not kept from others by a block that failed.
+        ok(&db, &mut holder, "BEGIN").await;
+        ok(&db, &mut holder, &format!("LOCK TABLE {K} IN ACCESS EXCLUSIVE MODE NOWAIT")).await;
+        ok(&db, &mut holder, "ROLLBACK").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
     for sql in ["BEGIN", "LOCK TABLE mine", "LOCK TABLE swept IN SHARE MODE", "LOCK TABLE mine, swept IN ACCESS SHARE MODE", "COMMIT"] {
         ok(&db, &mut s, sql).await;
     }
@@ -1452,11 +1478,17 @@ async fn a_triggers_body_is_asked_for_whatever_wrote_the_row() {
                 assert!(copied.as_ref().is_err_and(|e| e.contains("42501")), "{table}: {copied:?}");
             }
         }
-        // Not taken on a table with triggers; were it, it would be asked.
-        let e = refused(&db, &mut s, "INSERT INTO fires VALUES (90, 1) ON CONFLICT (id) DO UPDATE SET n = 7").await;
-        assert!(e.contains("0A000") || !runs && e.contains("42501"), "{e}");
+        // It fires the INSERT's trigger and then the UPDATE's.
+        let upsert = "INSERT INTO fires VALUES (90, 1) ON CONFLICT (id) DO UPDATE SET n = 7";
+        if runs {
+            ok(&db, &mut s, upsert).await;
+        } else {
+            let e = refused(&db, &mut s, upsert).await;
+            assert!(e.contains("42501"), "{e}");
+        }
         act_as(&mut s, None);
-        assert_eq!(ok(&db, &mut s, "SELECT n FROM seen").await, if runs { 2 } else { 0 });
+        assert_eq!(ok(&db, &mut s, "SELECT id FROM fires WHERE n = 7").await, if runs { 1 } else { 0 });
+        assert_eq!(ok(&db, &mut s, "SELECT n FROM seen").await, if runs { 4 } else { 0 });
         for table in ["fires", "pf_1"] {
             ok(&db, &mut s, &format!("DROP TRIGGER g ON {table}")).await;
         }
@@ -1724,10 +1756,15 @@ async fn a_materialized_view_keeps_no_rows_of_a_temporary_table_beside() {
         ok(&db, &mut s, &format!("CREATE TEMP TABLE {name} (z INT)")).await;
         ok(&db, &mut s, &format!("INSERT INTO {name} VALUES (7)")).await;
     }
-    ok(&db, &mut s, "ALTER MATERIALIZED VIEW t0 RENAME TO t0_new").await;
-    ok(&db, &mut s, "DROP MATERIALIZED VIEW t1").await;
+    // Their bare names are the temporary tables', which are no views.
+    for sql in ["ALTER MATERIALIZED VIEW t0 RENAME TO t0_new", "DROP MATERIALIZED VIEW t1"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42809"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "ALTER MATERIALIZED VIEW public.t0 RENAME TO t0_new").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW public.t1").await;
     ok(&db, &mut s, "BEGIN").await;
-    ok(&db, &mut s, "DROP MATERIALIZED VIEW tb").await;
+    ok(&db, &mut s, "DROP MATERIALIZED VIEW public.tb").await;
     ok(&db, &mut s, "COMMIT").await;
     for name in ["t0", "t1", "tb"] {
         assert_eq!(ok(&db, &mut s, &format!("SELECT z FROM {name}")).await, 1, "{name}");
@@ -1837,7 +1874,8 @@ async fn a_function_is_not_run_for_a_statement_that_is_refused() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 6);
+    // (Once for each row, as in PostgreSQL: two of each, but one of 'c'.)
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 9);
 }
 
 /// A table after a function's `WITH ORDINALITY`, or one named by a number,
@@ -1940,6 +1978,7 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "INSERT INTO moved VALUES (1, 'x')",
         "CREATE VIEW stale AS SELECT secret AS x FROM moved",
         "ALTER TABLE moved RENAME COLUMN secret TO other",
+        "CREATE VIEW older AS SELECT other AS x FROM moved",
         // Whose relations may have the column, or have not.
         "CREATE FUNCTION rows_of() RETURNS TABLE(x int) LANGUAGE sql AS 'SELECT 1'",
         "CREATE FUNCTION folded() RETURNS text LANGUAGE sql AS 'SELECT max(secret) FROM (SELECT (id) FROM mine) q'",
@@ -1948,6 +1987,15 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "CREATE FUNCTION most() RETURNS text LANGUAGE sql AS 'SELECT max(v) FROM mine, rows_of()'",
     ] {
         ok(&db, &mut s, sql).await;
+    }
+    // A view follows the column it reads. One that an earlier release kept as
+    // it was written names what is gone.
+    assert_eq!(first_cell(&db, &mut s, "SELECT greet((SELECT max(x) FROM stale))").await.as_deref(), Some("xann"));
+    {
+        use crate::core::rql::views;
+        let mut kept = views::load(&db, Some(&["older".to_string()]), None).await.unwrap();
+        kept[0].definition = "SELECT secret AS x FROM moved".to_string();
+        views::store(&db, &kept[0], true, None).await.unwrap();
     }
     for sql in ["SELECT greet(folded())", "SELECT greet(joined())", "SELECT nested(folded())", "SELECT pl(joined())"] {
         let e = refused(&db, &mut s, sql).await;
@@ -1960,7 +2008,7 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "SELECT greet(said_too())",
         "SELECT nested(said_too())",
         "SELECT k FROM kept",
-        "SELECT greet((SELECT max(x) FROM stale))",
+        "SELECT greet((SELECT max(x) FROM older))",
         "SELECT beside(g.secret)",
         "SELECT lending(secret)",
         "SELECT lending(sal.secret)",

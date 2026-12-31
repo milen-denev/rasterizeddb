@@ -1920,7 +1920,8 @@ async fn settle_sequences(database: &Arc<Database>, rows: &[AclRow]) -> Result<(
             continue;
         }
         let left = || rows.iter().find(|r| r.privilege == LEFT && r.relation == sequence).map(|r| r.grantee.as_str());
-        let to = match sequence_catalog::named_for(&of_columns, &sequence) {
+        // (One that was another's before the column read it stays that one's.)
+        let to = match sequence_catalog::named_for(&of_columns, &sequence).filter(|_| !is_apart(rows, &sequence)) {
             Some(table) => owner_of(rows, table),
             None => left(),
         };
@@ -2347,6 +2348,15 @@ fn granted_to(rows: &[AclRow], acting: &[String], relation: &str, privilege: &st
             && (r.relation == relation || r.relation == *held)
             && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee))
     })
+}
+
+/// Whether `role` has any right on `relation`, of a column too: it is the
+/// owner's, or something of it was granted to who it acts as.
+pub(crate) fn has_a_right(rows: &[AclRow], role: &str, relation: &str) -> bool {
+    let held = held_name(rows, relation);
+    let acting = roles_of(rows, role);
+    rows.iter()
+        .any(|r| (r.relation == relation || r.relation == *held) && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee)))
 }
 
 /// Whether `role` acts as `relation`'s owner. No owner: nobody does.

@@ -42,6 +42,8 @@ async fn hold(database: &Arc<Database>, state: &SessionState, stmt: &str, resolv
         wanted.retain(|(name, _)| !state.temp_tables.iter().any(|t| t.name == *name));
     }
     let mut seen: Vec<String> = Vec::new();
+    // What a view reads is its owner's to lock: only what is named here.
+    let left_out = leave_out_of_no_right(database, state, &mut wanted).await?;
     while !wanted.is_empty() {
         wanted.retain(|(name, _)| database.names_a_view(name) || database.has_table(name));
         // The name of a view is locked before its query is read, and a view
@@ -66,7 +68,36 @@ async fn hold(database: &Arc<Database>, state: &SessionState, stmt: &str, resolv
         }
         seen.extend(names);
     }
-    Ok(())
+    // A grant that came meanwhile lets the statement run, under the locks.
+    match left_out {
+        Some((left_out, asked_at)) if privileges::settled_generation(database) != asked_at => lock_all(database, &left_out).await,
+        _ => Ok(()),
+    }
+}
+
+/// Takes out of `wanted` the tables whose locks would be waited for and on
+/// which the session's role has no right: the statement is refused, and is not
+/// to stand in the queue for them first. Returned with the generation of the
+/// catalogue they were asked at.
+async fn leave_out_of_no_right(
+    database: &Arc<Database>,
+    state: &SessionState,
+    wanted: &mut Vec<(String, TableMode)>,
+) -> Result<Option<(Vec<(String, TableMode)>, u64)>, String> {
+    let Some(owner) = crate::core::mvcc::owner::ensure() else { return Ok(None) };
+    let waits = |(name, mode): &(String, TableMode)| {
+        !name.starts_with("__") && (database.names_a_view(name) || database.has_table(name)) && database.would_wait(name, owner, *mode)
+    };
+    if !policy_paths::held_role(state) || !wanted.iter().any(waits) {
+        return Ok(None);
+    }
+    let asked_at = privileges::settled_generation(database);
+    let rows = privileges::load_settled(database, state.current_tx()).await?;
+    let role = state.principal.name.as_str();
+    let (left_out, kept) =
+        std::mem::take(wanted).into_iter().partition(|entry| waits(entry) && !privileges::has_a_right(&rows, role, &entry.0));
+    *wanted = kept;
+    Ok(Some((left_out, asked_at)))
 }
 
 async fn lock_all(database: &Database, wanted: &[(String, TableMode)]) -> Result<(), String> {

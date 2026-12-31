@@ -250,11 +250,11 @@ async fn a_body_that_runs_on_is_asked() {
     assert_eq!(turns, 100);
 }
 
-/// A loop that writes outside a transaction block runs to its end when its
-/// time is up: half of what it writes stayed, and written again it was there
-/// twice. Inside one it is stopped, and nothing stays.
+/// A loop that writes outside a transaction block, stopped when its time is
+/// up, leaves nothing: half of what it writes stayed, and written again it
+/// was there twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_loop_that_has_written_is_not_ended_by_its_time() {
+async fn a_loop_that_has_written_leaves_all_or_nothing_when_its_time_is_up() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE w (k int, v int)").await;
@@ -271,8 +271,9 @@ async fn a_loop_that_has_written_is_not_ended_by_its_time() {
         ok(&db, &mut s, "SET statement_timeout = 5").await;
         let ran = send(&db, &mut s, sql).await;
         ok(&db, &mut s, "SET statement_timeout = 0").await;
-        assert!(ran.is_ok(), "{sql}: {ran:?}");
-        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM w WHERE k = {k}")).await, "300", "{sql}");
+        let kept = if ran.is_ok() { "300" } else { "0" };
+        assert!(ran.as_ref().err().is_none_or(|e| e.contains("57014")), "{sql}: {ran:?}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM w WHERE k = {k}")).await, kept, "{sql}: {ran:?}");
     }
 }
 

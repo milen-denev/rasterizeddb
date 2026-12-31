@@ -376,14 +376,17 @@ async fn set_companion(
 }
 
 /// [`privileges::may_grant`], and for a column's sequence, which has no owner
-/// of its own here, what its table's owner may.
+/// of its own here, what its table's owner may: the owner of every one, where
+/// the columns of two tables have it.
 fn may_grant(database: &Arc<Database>, rows: &[AclRow], me: &str, key: &str, label: &str, privilege: &str) -> bool {
-    use crate::core::rql::{sequence, sequence_catalog};
+    use crate::core::rql::{sequence, sequence_catalog, sequence_rights};
     privileges::may_grant(rows, me, key, privilege)
         || label == "sequence"
             && sequence::explicit(database.id, key).is_none()
-            && sequence_catalog::table_of(&sequence_catalog::implicit_sequences(database), key)
-                .is_some_and(|table| privileges::owns(rows, me, table))
+            && {
+                let tables = sequence_rights::tables_of(&sequence_catalog::implicit_sequences(database), key);
+                !tables.is_empty() && tables.iter().all(|table| privileges::owns(rows, me, table))
+            }
 }
 
 /// Whether `who` may read the sequence `name`; `None` when it is none.
@@ -1359,8 +1362,8 @@ pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &Sessi
 /// The refusal of what the declaration `stmt`, or any other DDL, reads in its
 /// expressions (`lock_set::declared_queries`), by the rights of the session's
 /// role: those queries are run as the statement is, and their answers become a
-/// part of what it declares. A table whose policies hold the role is refused too:
-/// such a query is not held to them.
+/// part of what it declares. A table whose policies hold the role is refused too,
+/// where such a query is not held to them.
 ///
 /// `before` is the statement before the bodies of the functions it calls
 /// were put in: what it reads was asked then, and only what they brought is
@@ -1382,6 +1385,9 @@ pub(super) async fn declared_reads_refusal(
         return None;
     }
     let mut asked = before.map(|before| declared_queries(before).0).unwrap_or_default();
+    // What a function reads for a value a table keeps (a DEFAULT, a CHECK, a
+    // generated column, USING) is held to the policies as it is worked out.
+    let kept = before.is_some() && crate::core::rql::views::table_ddl(stmt).is_some();
     let temporaries = |query: &str| if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
     let own = own_relations(state);
     let none = std::collections::HashSet::new();
@@ -1412,7 +1418,7 @@ pub(super) async fn declared_reads_refusal(
             continue;
         }
         // (Of a `CREATE TABLE … AS` the policies are put in the query.)
-        if let Some(refusal) = Box::pin(declared_query_refusal(database, state, me, resolved, &named_before, &query, !source)).await {
+        if let Some(refusal) = Box::pin(declared_query_refusal(database, state, me, resolved, &named_before, &query, !source && !kept)).await {
             return Some(refusal);
         }
     }
@@ -1710,11 +1716,14 @@ fn create_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, stmt: &st
 /// The refusal of a statement that gives a relation a name the ACL keeps
 /// something else under ([`privileges::is_key`]).
 fn key_name_refusal(stmt: &str) -> Option<(&'static str, String)> {
-    // (Written with quotes, or it is no name.)
-    if !stmt.contains("\"@") || creates_temp_object(stmt) {
+    // (Written with quotes, or it is no name. It may come as it is stored.)
+    if !(stmt.contains("\"@") || stmt.contains("_0x40_")) || creates_temp_object(stmt) {
         return None;
     }
-    let name = new_relation_name(stmt).filter(|name| privileges::is_key(name))?;
+    let name = crate::core::sql_scan::shown_spaces(&new_relation_name(stmt)?).into_owned();
+    if !privileges::is_key(&name) {
+        return None;
+    }
     Some(("42939", format!("relation name \"{name}\" is reserved for the privilege catalogue")))
 }
 
@@ -4475,7 +4484,7 @@ fn called_refusal<'a>(
 /// `body`, what a call of `routine` puts in, with the session's temporary
 /// views it reads by their real names. One whose `search_path` names `pg_temp`
 /// last reads the permanent.
-fn with_temporaries(
+pub(crate) fn with_temporaries(
     database: &Arc<Database>,
     routine: &crate::core::rql::functions::Routine,
     body: String,
@@ -5892,6 +5901,9 @@ mod ddl_reading_tests {
             "ALTER TABLE IF EXISTS ONLY t RENAME TO \"@attr\"",
             "ALTER MATERIALIZED VIEW v RENAME TO \"@topic:x\"",
             "ALTER SEQUENCE s RENAME /* a */ TO \"@attr\"",
+            // As the engine stores them.
+            "CREATE TABLE \"_0x40_database\" (a int)",
+            "CREATE VIEW _0x40_schema_0x3a_public AS SELECT 1",
         ] {
             assert_eq!(key_name_refusal(sql).map(|r| r.0), Some("42939"), "{sql}");
         }

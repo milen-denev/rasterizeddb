@@ -409,7 +409,7 @@ fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<
             // A hidden column the copy carries (a time column's 100 ns
             // digit, `cte::carried_hidden_columns`) is not a select item by
             // its name: read as a value, and named as it was. (Not a row's
-            // version: `cte::whole_rows_with_hidden`.)
+            // version, which no smallint holds.)
             let mut items: Vec<String> = columns
                 .iter()
                 .filter(|c| *c != crate::core::rql::row_version::COLUMN)

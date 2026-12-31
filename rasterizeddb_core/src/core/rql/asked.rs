@@ -134,8 +134,8 @@ pub(crate) struct Calls {
     /// By the call with its arguments: one answer for the whole statement.
     given: HashMap<String, String>,
     /// The calls, as they are declared, whose function reads nothing a policy
-    /// holds the role on, and which it may call.
-    free: Vec<String>,
+    /// holds the role on, and which it may call; with what was noted of that.
+    free: Vec<(String, table_defaults::Allowed)>,
 }
 
 /// How many answers a statement keeps, and how long a text of one.
@@ -170,15 +170,17 @@ async fn answer(
         is_deleted: false,
         identity: None,
     };
-    let held = if kept.calls.free.iter().any(|c| c == declared) {
-        None
-    } else {
-        let held = table_defaults::held_to_policies(database, &whole, tx).await.map_err(|e| of_this(e, what))?;
-        if held.is_none() {
-            kept.calls.free.push(declared.to_string());
+    let allowed = match kept.calls.free.iter().find(|(c, _)| c == declared) {
+        Some((_, allowed)) => allowed.clone(),
+        None => {
+            let allowed = table_defaults::held_to_policies(database, &whole, tx).await.map_err(|e| of_this(e, what))?;
+            if allowed.held.is_none() {
+                kept.calls.free.push((declared.to_string(), allowed.clone()));
+            }
+            allowed
         }
-        held
     };
+    let table_defaults::Allowed { held, notes } = allowed;
     let run = super::statement_snapshot::apart(async {
         let query = match held {
             Some(held) => held,
@@ -196,7 +198,7 @@ async fn answer(
             ));
         }
         let same = table_defaults::same_for_every_row(database, target, &[], &whole, &query);
-        let constant = executor::substitute_in_subqueries(&query, database, tx)
+        let constant = crate::core::rights::held_apart(notes, &query, executor::substitute_in_subqueries(&query, database, tx))
             .await
             .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
         let constant = constant.trim_start().strip_prefix("SELECT ").unwrap_or(&constant).to_string();

@@ -504,6 +504,12 @@ impl Database {
         Ok(())
     }
 
+    /// Whether another holds a lock on table `name` that `mode`, no strong
+    /// one, would wait for now.
+    pub(crate) fn would_wait(&self, name: &str, owner: StatementOwner, mode: TableMode) -> bool {
+        self.row_locks.table_locks().conflicting_holder(owner.owner, &self.lock_key(name), mode).is_some()
+    }
+
     /// Puts the parents of partitions made by `PARTITION BY RANGE` or `LIST`
     /// before the rest: every statement on one locks it before it knows its
     /// partitions, so a `DROP TABLE` that names both does too.

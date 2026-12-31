@@ -495,6 +495,9 @@ struct Restarted {
     moved: bool,
     /// How far the commit's record says the counter got ([`moved_to`]).
     recorded: Option<i64>,
+    /// The counter the sequence goes on with under the name it took
+    /// ([`rename_explicit`]).
+    renamed: Option<std::sync::Arc<ExplicitSequence>>,
 }
 
 /// How many times a rollback has put an implicit counter back after a `RESTART
@@ -629,6 +632,7 @@ fn begin_again(database: u64, name: &str, tx: u64, block: u64, last: i64, to: Op
         gone: false,
         moved: to.is_some(),
         recorded: None,
+        renamed: None,
     };
     add_changes(at.clone(), [change]);
     count_change(database);
@@ -721,6 +725,51 @@ pub fn change_explicit(database: u64, name: &str, tx: u64, block: u64, sequence:
     count_change(database);
 }
 
+/// [`change_explicit`] for a sequence `was` that takes the name `name`, and
+/// goes on as `sequence` there. A rollback puts the name back and none of the
+/// values given meanwhile, as in PostgreSQL ([`raise_renamed`]).
+pub(crate) fn rename_explicit(database: u64, was: &str, name: &str, tx: u64, block: u64, sequence: ExplicitSequence) {
+    change_explicit(database, was, tx, block, None);
+    change_explicit(database, name, tx, block, Some(sequence));
+    let now = explicit(database, name);
+    if let Some(mut changes) = RESTARTED.get_mut(&key(database, was))
+        && let Some(change) = changes.last_mut()
+    {
+        change.renamed = now;
+    }
+}
+
+/// Before the changes that rolled back are undone: each counter that a rename
+/// put aside goes on after what was given under the other name, or under the
+/// one that name was changed to.
+fn raise_renamed(prefix: &str, ended: &impl Fn(u64) -> Option<bool>) {
+    let mut pairs = Vec::new();
+    for entry in RESTARTED.iter().filter(|e| e.key().starts_with(prefix)) {
+        let changes = entry.value();
+        let Some(first) = changes.iter().position(|c| ended(c.tx) == Some(false)) else { continue };
+        for change in &changes[first..] {
+            if let (Before::Row(Some(before)), Some(renamed)) = (&change.before, &change.renamed) {
+                pairs.push((before.clone(), renamed.clone()));
+            }
+        }
+    }
+    // (Of several renames the last is read first, whatever their order here.)
+    for _ in 0..pairs.len() {
+        for (before, renamed) in pairs.iter().filter(|(before, _)| !before.cycle) {
+            if !renamed.called.load(Ordering::SeqCst) {
+                continue;
+            }
+            let last = renamed.last.load(Ordering::SeqCst);
+            if before.increment > 0 {
+                before.last.fetch_max(last, Ordering::SeqCst);
+            } else {
+                before.last.fetch_min(last, Ordering::SeqCst);
+            }
+            before.called.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Notes that `tx`, `block`'s own or one of its savepoints, is about to put
 /// another sequence with a row of its own, or none, in the place of
 /// `database`'s `name`: a rollback of `tx` puts back what is there now.
@@ -733,7 +782,7 @@ fn note(database: u64, name: &str, tx: u64, block: u64, gone: bool) {
     // meanwhile may put another in the place of the one found here.
     count_change(database);
     let before = Before::Row(explicit(database, name));
-    let change = Restarted { tx, block, owner: asking(), before, uncalled: false, to: None, gone, moved: false, recorded: None };
+    let change = Restarted { tx, block, owner: asking(), before, uncalled: false, to: None, gone, moved: false, recorded: None, renamed: None };
     add_changes(key(database, name), [change]);
     forget_floors(database, name);
     count_change(database);
@@ -866,6 +915,7 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
         return;
     }
     let prefix = key(database, "");
+    raise_renamed(&prefix, &ended);
     retain_changes(|at, changes| {
         if !at.starts_with(&prefix) {
             return true;
@@ -2945,6 +2995,51 @@ mod tests {
         settle_restarts(DB, |tx| (tx == 21).then_some(false));
         assert_eq!(next_checked(DB, name), Ok(101));
         forget_explicit(DB, name);
+    }
+
+    /// The values given under another name stay given when the rename rolls
+    /// back, through a second rename and a savepoint; what is given after
+    /// another change of the sequence is not.
+    ///
+    /// Mutation: `settle_restarts` without `raise_renamed` (4 and 5 come again).
+    #[test]
+    fn a_rolled_back_rename_keeps_the_values_given_meanwhile() {
+        let names = ["renamed_one", "renamed_two", "renamed_three"];
+        let of = |last, called: bool| ExplicitSequence {
+            data_type: "bigint".into(),
+            increment: 1,
+            min: 1,
+            max: i64::MAX,
+            start: 1,
+            cache: 1,
+            cycle: false,
+            last: AtomicI64::new(last),
+            called: called.into(),
+            reserved: AtomicI64::new(last + 32),
+            log_cnt: AtomicI64::new(0),
+            placed: false.into(),
+        };
+        register_explicit(DB, names[0], of(3, true));
+        rename_explicit(DB, names[0], names[1], 61, 61, of(3, true));
+        assert_eq!(next_checked(DB, names[1]), Ok(4));
+        rename_explicit(DB, names[1], names[2], 62, 61, of(4, true));
+        assert_eq!(next_checked(DB, names[2]), Ok(5));
+        settle_restarts(DB, |tx| (tx == 62).then_some(false));
+        assert!(explicit(DB, names[2]).is_none());
+        assert_eq!(next_checked(DB, names[1]), Ok(6));
+        change_explicit(DB, names[1], 61, 61, Some(of(100, true)));
+        assert_eq!(next_checked(DB, names[1]), Ok(101));
+        settle_restarts(DB, |tx| (tx == 61).then_some(false));
+        assert!(explicit(DB, names[1]).is_none());
+        assert_eq!(next_checked(DB, names[0]), Ok(7));
+
+        // No value was taken yet, and none is.
+        register_explicit(DB, names[0], of(1, false));
+        rename_explicit(DB, names[0], names[1], 63, 63, of(1, false));
+        rename_explicit(DB, names[1], names[2], 63, 63, of(1, false));
+        settle_restarts(DB, |tx| (tx == 63).then_some(false));
+        assert_eq!(next_checked(DB, names[0]), Ok(1));
+        forget_explicit(DB, names[0]);
     }
 
     /// A worker's task has no owner scope: whose statement it works for goes

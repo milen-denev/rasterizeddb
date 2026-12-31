@@ -1249,6 +1249,13 @@ impl Context {
             return Vec::new();
         }
         let mut out = governing(&self.rows, &self.parents, &privileges::held_name(&self.rows, table));
+        // By the name it is kept under too: some callers ask of a text whose
+        // quoted names are as the client wrote them.
+        if out.is_empty()
+            && let Some(kept) = self.database.resolve_key(table).filter(|kept| kept != table)
+        {
+            out = governing(&self.rows, &self.parents, &privileges::held_name(&self.rows, &kept));
+        }
         out.retain(|g| held(&self.rows, actor, g));
         out
     }

@@ -101,8 +101,77 @@ pub(super) async fn numbers_of_another(
     Some(("42P07", format!("relation \"{name}\" already exists")))
 }
 
-/// The refusal of an `ALTER` or a `DROP` of the sequences `names` by a role
-/// that owns not every one of them: they were any role's to change.
+/// The refusal of an `ALTER` or a `DROP` of the sequences `names`, each with
+/// a row of its own, by a role that may not change every one of them. One is
+/// its owner's. One that a column was given (`ADD COLUMN … SERIAL`, or a
+/// superuser's for a table it gave away: [`table_of_serial`]) is its table's
+/// owner's too, and so is one that a column of 1.2.10 left to the role
+/// (`privileges::LEFT`), while no other's table reads it.
+async fn change_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
+    use crate::core::rql::privileges;
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let tx = state.current_tx();
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e)),
+    };
+    let me = state.principal.name.as_str();
+    let all_mine = |tables: &[String]| tables.iter().all(|table| privileges::owns(&rows, me, table));
+    // A session's temporary one is its own.
+    for name in names.iter().filter(|name| !sequence_catalog::is_temporary(database.id, name)) {
+        if privileges::owns(&rows, me, name) {
+            continue;
+        }
+        let gone = dropped_in_block(database, tx);
+        let mut tables: Vec<String> = sequence_catalog::implicit_sequences(database)
+            .into_iter()
+            .filter(|(s, table, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(table)))
+            .map(|(_, table, _)| table)
+            .collect();
+        let owner = privileges::owner_of(&rows, name);
+        // (A renamed column reads it still.)
+        if privileges::left_to(&rows, me, name) && all_mine(&tables) {
+            let given = match owner {
+                Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
+                None => true,
+            };
+            if given {
+                continue;
+            }
+        }
+        if owner.is_none() {
+            let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
+            tables.extend(kept.iter().filter_map(|def| sequence_catalog::owner_table(&def.owned_by)).map(str::to_string));
+        } else {
+            tables = table_of_serial(database, &rows, name, tx).await.into_iter().collect();
+        }
+        if tables.is_empty() || !all_mine(&tables) {
+            return Some(("42501", format!("must be owner of sequence {name}")));
+        }
+    }
+    None
+}
+
+/// The refusal of a change to the counter `name`, a column's with no row of
+/// its own, by a role that owns not every table whose it is (`readers`,
+/// `sequence_catalog::implicit_sequences`; `table` where that lists none).
+async fn counter_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    name: &str,
+    table: &str,
+    readers: &[(String, String, String)],
+) -> Option<(&'static str, String)> {
+    let mut tables = sequence_rights::tables_of(readers, name);
+    if tables.is_empty() {
+        tables.push(table.to_string());
+    }
+    Box::pin(owner_refusal(database, state, &tables)).await
+}
+
+/// The refusal of what the owner of every table of `names` alone may do.
 async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     if state.principal.may_administer() || !state.role_rights() {
@@ -116,7 +185,7 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, names: &[
         .iter()
         // A session's temporary one is its own.
         .filter(|name| !sequence_catalog::is_temporary(database.id, name))
-        .find(|name| !privileges::owns(&rows, &state.principal.name, name) && !privileges::left_to(&rows, &state.principal.name, name))
+        .find(|name| !privileges::owns(&rows, &state.principal.name, name))
         .map(|name| ("42501", format!("must be owner of sequence {name}")))
 }
 
@@ -249,7 +318,8 @@ async fn alter_counter(
     renamed: bool,
 ) -> io::Result<Result<(), (&'static str, String)>> {
     let shown = crate::core::sql_scan::shown_spaces(name).into_owned();
-    if let Some((code, _)) = Box::pin(owner_refusal(database, state, &[table.to_string()])).await {
+    let readers = sequence_catalog::implicit_sequences(database);
+    if let Some((code, _)) = Box::pin(counter_refusal(database, state, name, table, &readers)).await {
         return Ok(Err((code, format!("must be owner of sequence {shown}"))));
     }
     let rest = sequence_catalog::beyond_a_counter(options);
@@ -435,7 +505,7 @@ async fn change(
                 }
                 return Ok(Err(("42P01", format!("relation \"{name}\" does not exist"))));
             }
-            let mut refusal = Box::pin(owner_refusal(database, state, std::slice::from_ref(&name))).await;
+            let mut refusal = Box::pin(change_refusal(database, state, std::slice::from_ref(&name))).await;
             if refusal.is_none() {
                 refusal = Box::pin(link_refusal(database, state, Some(&name), options.owned_by.as_deref())).await;
             }
@@ -514,7 +584,7 @@ async fn change(
             }
             // Every one before the first of them goes.
             let there: Vec<String> = names.iter().filter(|n| found.iter().any(|d| d.name == **n)).cloned().collect();
-            if let Some(refusal) = Box::pin(owner_refusal(database, state, &there)).await {
+            if let Some(refusal) = Box::pin(change_refusal(database, state, &there)).await {
                 return Ok(Err(refusal));
             }
             for name in &names {
@@ -522,7 +592,7 @@ async fn change(
                 // A column's counter with no row of its own: its table's owner's.
                 let counter = if kept { None } else { sequence_catalog::table_of(&readers, name).map(str::to_string) };
                 if let Some(table) = &counter
-                    && let Some((code, _)) = Box::pin(owner_refusal(database, state, std::slice::from_ref(table))).await
+                    && let Some((code, _)) = Box::pin(counter_refusal(database, state, name, table, &readers)).await
                 {
                     return Ok(Err((code, format!("must be owner of sequence {name}"))));
                 }
@@ -1161,6 +1231,7 @@ async fn denied_calls(
         }
         // (One `ADD COLUMN … SERIAL` made is a column's too, and read with it.)
         let read_with_its_table = func == "select"
+            && sequence::explicit(database.id, &name).is_some()
             && table_of_serial(database, &rows, &name, tx).await.is_some_and(|table| privileges::allows(&rows, role, &table, "SELECT"));
         if !read_with_its_table && !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
             denied.insert((func, name));

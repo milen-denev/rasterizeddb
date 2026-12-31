@@ -53,8 +53,12 @@ pub(crate) fn rewrite(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
                 }
             })
             .collect();
-        let relation = &sql[r.span.clone()];
-        edits.push((r.span.start, list_close + 1, format!("(SELECT {} FROM {relation}) AS {alias}", items.join(", "))));
+        // `ONLY t` goes with its table: before a derived table it is no SQL.
+        let before = sql[..r.span.start].trim_end();
+        let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+        let start = if before[word..].eq_ignore_ascii_case("ONLY") { word } else { r.span.start };
+        let relation = &sql[start..r.span.end];
+        edits.push((start, list_close + 1, format!("(SELECT {} FROM {relation}) AS {alias}", items.join(", "))));
     }
     let rewritten = if edits.is_empty() {
         None
@@ -553,6 +557,14 @@ mod tests {
             Some(
                 r#"SELECT * FROM (SELECT "id" AS p, "name", "v" FROM ga) AS x JOIN (SELECT "id" AS q, "name" AS r, "v" AS s FROM ga) AS y ON x.p = y.q"#
             )
+        );
+    }
+
+    #[test]
+    fn only_stays_with_its_table() {
+        assert_eq!(
+            rewrite("SELECT x.a FROM ONLY ga AS x(a) WHERE x.a = 1", &columns).as_deref(),
+            Some(r#"SELECT x.a FROM (SELECT "id" AS a, "name", "v" FROM ONLY ga) AS x WHERE x.a = 1"#)
         );
     }
 

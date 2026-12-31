@@ -1538,6 +1538,8 @@ async fn a_table_named_with_underscores_is_its_owners() {
     act_as(&mut s, Some("bob"));
     // Another's session: it holds none of the first one's temporary tables.
     let temps = std::mem::take(&mut s.state.temp_tables);
+    let session = s.state.temp_session;
+    s.state.temp_session = !session;
     for sql in [
         "SELECT * FROM __mine".to_string(),
         "INSERT INTO __mine VALUES (2, 2)".to_string(),
@@ -1553,6 +1555,7 @@ async fn a_table_named_with_underscores_is_its_owners() {
         assert!(e.contains("42501"), "{sql}: {e}");
     }
     s.state.temp_tables = temps;
+    s.state.temp_session = session;
     act_as(&mut s, Some("alice"));
     ok(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob").await;
     let listed = "SELECT count(*) FROM pg_class WHERE relname = '__mine'";
@@ -2209,7 +2212,9 @@ async fn the_drop_of_a_temporary_tables_index_names_the_table() {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     /// `sql` as a member runs it.
     async fn apply(db: &Arc<Database>, sql: &str) {
-        let purpose = recognize_query_purpose(sql).unwrap();
+        // (A unique index is told as the constraint it is kept as.)
+        let sent = crate::core::rql::lexer_alter::unique_index_as_constraint(sql);
+        let purpose = recognize_query_purpose(sent.as_deref().unwrap_or(sql)).unwrap();
         let response = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, db.clone())).await;
         assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
     }
@@ -2646,14 +2651,19 @@ async fn a_views_definers_read_with_their_owners_rights() {
     act_as(&mut s, Some("maker"));
     let e = refused(&db, &mut s, "CREATE TABLE copied AS SELECT * FROM rows_v").await;
     assert!(e.contains("42501"), "{e}");
-    // A superuser reads them all the same, and so does anyone once the
-    // functions' owner may read the table.
+    // A superuser is refused too, as in PostgreSQL: the functions run as
+    // their owner. Anyone reads them once that owner may read the table.
     act_as(&mut s, None);
-    assert_eq!(first_cell(&db, &mut s, "SELECT * FROM rows_v").await.as_deref(), Some("k"));
-    ok(&db, &mut s, "GRANT SELECT ON kept_t TO maker").await;
-    act_as(&mut s, Some("viewer"));
     for read in reads {
-        assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{read}");
+        let e = refused(&db, &mut s, read).await;
+        assert!(e.contains("permission denied for table kept_t"), "a superuser: {read}: {e}");
+    }
+    ok(&db, &mut s, "GRANT SELECT ON kept_t TO maker").await;
+    for role in [None, Some("viewer")] {
+        act_as(&mut s, role);
+        for read in reads {
+            assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{role:?}: {read}");
+        }
     }
 }
 
@@ -2680,6 +2690,13 @@ async fn a_view_is_read_with_execute_on_what_it_calls() {
     ok(&db, &mut s, "CREATE VIEW rows_v AS SELECT * FROM all_of()").await;
     ok(&db, &mut s, "GRANT SELECT ON rows_v TO viewer").await;
     let reads = [("SELECT * FROM rows_v", "all_of"), ("SELECT q FROM super_v", "one_of")];
+    // A function that is no SECURITY DEFINER runs as who reads the view, as
+    // in PostgreSQL: the view lends it nothing.
+    act_as(&mut s, Some("viewer"));
+    let e = refused(&db, &mut s, "SELECT q FROM super_v").await;
+    assert!(e.contains("permission denied for table kept_t"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON kept_t TO viewer").await;
     act_as(&mut s, Some("viewer"));
     for (read, _) in reads {
         assert_eq!(first_cell(&db, &mut s, read).await.as_deref(), Some("k"), "{read}");
@@ -3445,6 +3462,20 @@ async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
         act_as(&mut s, Some("ea"));
         ok(&db, &mut s, &format!("INSERT INTO {table} (v) VALUES (1)")).await;
         ok(&db, &mut s, &format!("ALTER TABLE {table} OWNER TO ea")).await;
+        // An added column's sequence takes the next free name, as in
+        // PostgreSQL: none is shared, and each keeps its own.
+        if n == 3 {
+            for (role, theirs, others) in [("ea", "", "1"), ("ec", "", "1"), ("eb", "1", "")] {
+                act_as(&mut s, Some(role));
+                ok(&db, &mut s, &format!("SELECT nextval('{seq}{theirs}')")).await;
+                for call in ["nextval('{}')", "setval('{}', 1000)"] {
+                    let sql = format!("SELECT {}", call.replace("{}", &format!("{seq}{others}")));
+                    let e = refused(&db, &mut s, &sql).await;
+                    assert!(e.contains(&format!("permission denied for sequence {seq}{others}")), "{role}: {sql}: {e}");
+                }
+            }
+            continue;
+        }
         for role in ["ea", "eb", "ec"] {
             act_as(&mut s, Some(role));
             for sql in &calls {
@@ -4277,8 +4308,22 @@ async fn a_columns_sequence_is_not_shared_with_another_roles_table() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    let e = refused(&db, &mut s, "ALTER TABLE fj_k ADD COLUMN no SERIAL").await;
-    assert!(e.contains("42P07"), "{e}");
+    // An added column's takes the next free name, as in PostgreSQL, and
+    // nothing of the other's is reached.
+    ok(&db, &mut s, "ALTER TABLE fj_k ADD COLUMN no SERIAL").await;
+    let own = first_cell(&db, &mut s, "SELECT pg_get_serial_sequence('fj_k', 'no')").await;
+    assert_eq!(own.as_deref(), Some("public.fj_k_no_seq1"));
+    ok(&db, &mut s, "INSERT INTO fj_k (v) VALUES (2)").await;
+    for sql in [
+        "SELECT nextval('fj_k_no_seq')",
+        "SELECT setval('fj_k_no_seq', 1000)",
+        "SELECT last_value FROM fj_k_no_seq",
+        "ALTER SEQUENCE fj_k_no_seq RESTART WITH 1000",
+        "GRANT USAGE ON SEQUENCE fj_k_no_seq TO app",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
     ok(&db, &mut s, "DROP TABLE fj_k").await;
     let e = refused(&db, &mut s, "ALTER TABLE other RENAME TO fj_k").await;
     assert!(e.contains("42P07"), "{e}");
@@ -4293,12 +4338,12 @@ async fn a_columns_sequence_is_not_shared_with_another_roles_table() {
 
 /// A statement about a function runs nothing of it: `COMMENT ON FUNCTION
 /// purge()` deleted what `purge` deletes, as whoever wrote the comment, and
-/// an `ALTER FUNCTION` that is refused did too.
+/// so did an `ALTER FUNCTION`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_function_is_not_run_by_a_statement_about_it() {
     let db = db().await;
     let mut s = session(&db);
-    roles(&db, &mut s, &["app"]).await;
+    roles(&db, &mut s, &["app", "other"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
     act_as(&mut s, Some("app"));
     for sql in [
@@ -4317,12 +4362,12 @@ async fn a_function_is_not_run_by_a_statement_about_it() {
             "COMMENT ON FUNCTION public.purge() IS NULL",
             "COMMENT ON FUNCTION purge_of(int) IS 'x'",
             "COMMENT ON FUNCTION tf() IS 'x'",
+            "ALTER FUNCTION purge() STABLE",
+            "ALTER ROUTINE purge() SET search_path = public",
         ] {
             ok(&db, &mut s, sql).await;
         }
         for sql in [
-            "ALTER FUNCTION purge() STABLE",
-            "ALTER ROUTINE purge() SET search_path = public",
             "SECURITY LABEL ON FUNCTION purge() IS 'x'",
             "CREATE CAST (int AS text) WITH FUNCTION purge()",
             "CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION purge()",
@@ -4331,7 +4376,16 @@ async fn a_function_is_not_run_by_a_statement_about_it() {
         }
         assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("2"), "{who:?}");
     }
+    // It is its owner's to alter.
+    act_as(&mut s, Some("other"));
+    for sql in ["ALTER FUNCTION purge() VOLATILE", "ALTER ROUTINE purge() SET search_path = public"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner of"), "{sql}: {e}");
+    }
     act_as(&mut s, Some("app"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("2"));
+    // (A STABLE function may not write.)
+    ok(&db, &mut s, "ALTER FUNCTION purge() VOLATILE").await;
     ok(&db, &mut s, "SELECT purge()").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM orders").await.as_deref(), Some("0"));
 }
@@ -5098,8 +5152,17 @@ async fn each_overload_of_a_function_has_its_own_rights() {
     ] {
         assert_eq!(first_cell(&db, &mut s, sql).await.as_deref(), Some(may), "{sql}");
     }
-    let e = refused(&db, &mut s, "GRANT EXECUTE ON FUNCTION ge(int) TO bob").await;
+    // One without the grant option gives nothing: a warning, as in
+    // PostgreSQL. One that may not even call it is refused.
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION ge(int) TO bob").await;
+    let e = refused(&db, &mut s, "GRANT EXECUTE ON FUNCTION ge(int, int) TO bob").await;
     assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("bob"));
+    for sql in ["SELECT ge(1)", "SELECT ge(1, 2)"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for function ge"), "{sql}: {e}");
+    }
+    act_as(&mut s, Some("alice"));
 
     // A superuser's overload of a role's function is the superuser's; the
     // role's stay its own, also when one of them is dropped.
@@ -5457,20 +5520,23 @@ async fn a_repeated_statement_on_a_spaced_name_follows_grants_and_policies() {
     ok(&db, &mut s, "INSERT INTO \"w s\" (id, v) VALUES (1, 1)").await;
     ok(&db, &mut s, "GRANT SELECT, UPDATE ON \"w s\" TO app").await;
     let (read, write) = ("SELECT v FROM \"w s\" WHERE id = 1", "UPDATE \"w s\" SET v = 2 WHERE id = 1");
+    let both = "SELECT v FROM \"w s\" WHERE id = 1 UNION ALL SELECT v FROM \"w s\" WHERE id = 1";
     act_as(&mut s, Some("app"));
     for _ in 0..8 {
         assert_eq!(watched(&db, &mut s, read).await, Ok(1));
         assert_eq!(watched(&db, &mut s, write).await, Ok(0));
+        assert_eq!(watched(&db, &mut s, both).await, Ok(2));
     }
     act_as(&mut s, None);
     ok(&db, &mut s, "ALTER TABLE \"w s\" ENABLE ROW LEVEL SECURITY").await;
     act_as(&mut s, Some("app"));
     assert_eq!(watched(&db, &mut s, read).await, Ok(0));
+    assert_eq!(watched(&db, &mut s, both).await, Ok(0));
     act_as(&mut s, None);
     ok(&db, &mut s, "ALTER TABLE \"w s\" DISABLE ROW LEVEL SECURITY").await;
     ok(&db, &mut s, "REVOKE SELECT, UPDATE ON \"w s\" FROM app").await;
     act_as(&mut s, Some("app"));
-    for sql in [read, write] {
+    for sql in [read, write, both] {
         let e = watched(&db, &mut s, sql).await.unwrap_err();
         assert!(e.contains("42501"), "{sql}: {e}");
     }
@@ -5585,6 +5651,17 @@ async fn the_sequence_a_changed_serial_column_leaves_is_its_tables_owners() {
                 }
             }
             let (alter, drop) = (format!("ALTER SEQUENCE {table}_s_seq RESTART WITH 50"), format!("DROP SEQUENCE {table}_s_seq"));
+            // It went with its column, as in PostgreSQL.
+            if n == 3 || n == 4 {
+                for role in ["bob", "alice"] {
+                    act_as(&mut s, Some(role));
+                    for sql in [&alter, &drop] {
+                        let e = refused(&db, &mut s, sql).await;
+                        assert!(e.contains("42P01"), "{role}: {sql}: {e}");
+                    }
+                }
+                continue;
+            }
             act_as(&mut s, Some("bob"));
             for sql in [&alter, &drop] {
                 let e = refused(&db, &mut s, sql).await;
@@ -5761,10 +5838,12 @@ async fn a_table_with_a_functions_name_is_not_called() {
     ] {
         ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS text {rest}")).await;
         let e = refused(&db, &mut s, &format!("SELECT {name}()")).await;
-        assert!(e.contains("42883"), "{name}: {e}");
+        // (The function is what is called, and it has no column of the table.)
+        assert!(e.contains("42883") || e.contains("42703"), "{name}: {e}");
     }
+    let e = refused(&db, &mut s, "SELECT v FROM \"version\"()").await;
+    assert!(e.contains("42883") || e.contains("42703"), "{e}");
     for from in [
-        "\"version\"()",
         "public.version()",
         "\"unnest\"()",
         "\"json_each\"('{}')",
@@ -6278,7 +6357,7 @@ async fn a_start_gives_the_sequences_of_earlier_releases_their_owners() {
     roles(&db, &mut s, &["alice", "bob"]).await;
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
     act_as(&mut s, Some("alice"));
-    for table in ["t1", "t2", "t3"] {
+    for table in ["t1", "t2", "t3", "t4"] {
         ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
         ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
     }
@@ -6292,12 +6371,15 @@ async fn a_start_gives_the_sequences_of_earlier_releases_their_owners() {
         grantor: grantor.to_string(),
         grantable: false,
     };
-    for name in ["t1_s_seq", "t2_s_seq", "t3_s_seq", "gone_s_seq", "@upgrade:sequences"] {
+    for name in ["t1_s_seq", "t2_s_seq", "t3_s_seq", "t4_s_seq", "gone_s_seq", "@upgrade:sequences"] {
         privileges::delete_where(&db, &format!("relation = '{name}'"), None).await.unwrap();
     }
     for held in [
         row("t2_s_seq", "rasterized", "OWNER", "rasterized"),
         row("t3_s_seq", "bob", "OWNER", "rasterized"),
+        // There as another's before the column read it.
+        row("t4_s_seq", "rasterized", "OWNER", "rasterized"),
+        row("t4_s_seq", "public", privileges::APART, "rasterized"),
         row("gone_s_seq", "rasterized", "OWNER", "rasterized"),
         row("gone_s_seq", "alice", privileges::LEFT, "@table:gone"),
     ] {
@@ -6306,9 +6388,23 @@ async fn a_start_gives_the_sequences_of_earlier_releases_their_owners() {
     for _ in 0..2 {
         privileges::assign_owners(&db, "rasterized").await.unwrap();
         let rows = privileges::load(&db, None).await.unwrap();
-        for (sequence, owner) in [("t1_s_seq", "alice"), ("t2_s_seq", "alice"), ("t3_s_seq", "bob"), ("gone_s_seq", "alice")] {
+        for (sequence, owner) in
+            [("t1_s_seq", "alice"), ("t2_s_seq", "alice"), ("t3_s_seq", "bob"), ("t4_s_seq", "rasterized"), ("gone_s_seq", "alice")]
+        {
             assert_eq!(privileges::owner_of(&rows, sequence), Some(owner), "{sequence}");
         }
         assert!(!rows.iter().any(|r| r.privilege == privileges::LEFT && r.relation == "gone_s_seq"));
+    }
+    // What was left to a role is that role's, and nobody else's.
+    act_as(&mut s, Some("bob"));
+    for sql in ["SELECT nextval('gone_s_seq')", "ALTER SEQUENCE gone_s_seq RESTART WITH 5", "DROP SEQUENCE gone_s_seq"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, Some("alice"));
+    let e = refused(&db, &mut s, "ALTER SEQUENCE t4_s_seq RESTART WITH 5").await;
+    assert!(e.contains("42501"), "{e}");
+    for sql in ["SELECT nextval('gone_s_seq')", "ALTER SEQUENCE gone_s_seq RESTART WITH 5", "DROP SEQUENCE gone_s_seq"] {
+        ok(&db, &mut s, sql).await;
     }
 }

@@ -13701,12 +13701,18 @@ fn watch_step(
 }
 
 /// `query` as the text path has it when it looks at its names: without its
-/// comments.
-fn without_comments(query: &str) -> std::borrow::Cow<'_, str> {
-    if query.contains("--") || query.contains("/*") {
-        std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query))
+/// comments, and with a quoted name's spaces as they are kept
+/// (`rewrite_statement_text`).
+fn as_kept(query: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let plain = if query.contains("--") || query.contains("/*") {
+        Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query))
     } else {
-        std::borrow::Cow::Borrowed(query)
+        Cow::Borrowed(query)
+    };
+    match crate::core::sql_scan::spaced_identifiers(&plain) {
+        Some(text) => Cow::Owned(text),
+        None => plain,
     }
 }
 
@@ -13738,9 +13744,10 @@ where
         .and_then(|l| l.iter().map(|x| pr::literal_class(x)).collect());
 
     // What is asked below of the statement's names is asked of the text the
-    // text path reads: its comments out (the names in it are as they are kept
-    // since it arrived, `Database::stored_names_in`).
-    let asked = without_comments(query);
+    // text path reads: its comments out, and the names as they are kept.
+    // (Its punctuation is since it arrived, `Database::stored_names_in`,
+    // which leaves a name with spaces alone as it was written.)
+    let asked = as_kept(query);
     let asked = asked.as_ref();
 
     // A temporary table hides the table of its name for this session
@@ -17989,7 +17996,8 @@ where
     // Table DDL checked against views, sequences and triggers
     // (`catalog_guards`), a routine body's as the client's own.
     if (!state.view_internal || policy_paths::body_table_ddl(state, stmt))
-        && crate::core::rql::views::table_ddl(stmt).is_some()
+        // (A ledger table and a vault are tables too.)
+        && (crate::core::rql::views::table_ddl(stmt).is_some() || crate::core::rql::ledger_ddl::split(stmt).is_some())
         && catalog_guards(database, state, stream, stmt).await?
     {
         return Ok(());

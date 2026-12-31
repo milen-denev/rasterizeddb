@@ -1204,7 +1204,8 @@ fn lowered(s: &ExplicitSequence) -> (i64, bool) {
 }
 
 /// Puts `def` in the place of the sequence `was` (`None`: a new one) for `tx`,
-/// its row and its counter; a rollback of `tx` puts both back.
+/// its row and its counter; a rollback of `tx` puts both back, but for the
+/// values given meanwhile when it only took another name.
 ///
 /// `placed`: it was told where to go on ([`ExplicitSequence::placed`]), as one
 /// it takes the place of may have been.
@@ -1216,16 +1217,16 @@ pub async fn replace(database: &Arc<Database>, was: Option<&str>, def: &Sequence
     }
     store(database, def, was, Some(tx)).await?;
     let placed = placed || was.is_some_and(|was| sequence::is_placed(database.id, was));
-    if let Some(was) = renamed {
-        sequence::change_explicit(database.id, was, tx, block, None);
-    }
     let counter = counter_of(def);
     counter.placed.store(placed, Ordering::SeqCst);
     if is_temporary(database.id, &def.name) {
         // No row to write ahead: all of it is covered.
         counter.reserved.store(if def.increment > 0 { i64::MAX } else { i64::MIN }, Ordering::SeqCst);
     }
-    sequence::change_explicit(database.id, &def.name, tx, block, Some(counter));
+    match renamed {
+        Some(was) => sequence::rename_explicit(database.id, was, &def.name, tx, block, counter),
+        None => sequence::change_explicit(database.id, &def.name, tx, block, Some(counter)),
+    }
     Ok(())
 }
 

@@ -345,6 +345,7 @@ async fn a_ledger_table_that_is_not_open_is_not_dropped() {
     let dir = base.path().join("db");
     let db = open(&dir).await;
     exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    exec(&db, "INSERT INTO far VALUES (1)").await;
     close(&[&dir], db);
     std::fs::remove_file(dir.join("far_schema.db")).unwrap();
     std::fs::write(dir.join("far_schema_LEDGER.db"), b"a policy").unwrap();
@@ -367,6 +368,7 @@ async fn a_committed_drop_waits_for_the_table_to_open() {
     let dir = base.path().join("db");
     let db = open(&dir).await;
     exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    exec(&db, "INSERT INTO far VALUES (1)").await;
     let incarnation = db.incarnation_of("far");
     assert_ne!(incarnation, 0);
     let tx = db.transactions.begin();

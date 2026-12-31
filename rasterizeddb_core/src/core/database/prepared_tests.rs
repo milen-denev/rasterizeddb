@@ -495,7 +495,7 @@ fn an_outcome_waits_until_no_earlier_entry_can_be_applied() {
 /// outcome leaves it; and no value it took or set comes a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn its_sequences_go_on_after_a_restart() {
-    use std::sync::Arc;
+    use rclite::Arc;
     use crate::pgwire::owner_tests::{ok, send, session};
     for commits in [true, false] {
         let dir = tempfile::tempdir().unwrap();

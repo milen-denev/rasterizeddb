@@ -1117,6 +1117,10 @@ impl NativeSession {
         // A string pgwire's path writes out before it splits a text (`E'…'`,
         // `$$…$$`), which this one leaves as it is, and a comment, a string
         // or a parenthesis left open: not two readings to choose between.
+        // (Its comments first, in the form the run reads them in: one inside
+        // another changes the text, and is no string.)
+        let Ok(settled) = crate::core::sql_scan::settled_comments(stmt) else { return false };
+        let stmt = settled.as_ref();
         if !matches!(crate::core::sql_scan::normalize_string_literals(stmt), Ok(std::borrow::Cow::Borrowed(_)))
             || crate::core::rql::lock_set::unclosed(stmt, false).is_some()
         {

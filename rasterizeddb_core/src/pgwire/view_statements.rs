@@ -737,6 +737,13 @@ where
     // it; a view is kept, for every session and on every node, unless it is
     // temporary too (`temp_views::as_meant`).
     let temporary = views::is_temporary(&name);
+    // Another session's is no one's to name but a superuser's.
+    if !state.principal.may_administer()
+        && let Some(dep) =
+            deps.iter().find(|d| crate::core::rql::cte::temporary_session(d).is_some_and(|session| session != state.temp_session))
+    {
+        return fail_statement(state, stream, "42501", &format!("permission denied for table {dep}")).await;
+    }
     if !(temporary && kind == ViewKind::View)
         && let Some(dep) = deps.iter().find(|d| d.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX))
     {
@@ -1270,6 +1277,9 @@ where
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
     let quoted = views::quote_ident(&name);
+    // It is kept as it was written; a name without quotes is asked about and
+    // read as the relation is kept.
+    let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
         // One made before 1.2.10 may.
@@ -1277,7 +1287,6 @@ where
             return fail_statement(state, stream, "0A000", "materialized views must not use data-modifying statements in WITH").await;
         }
         let columns = view.columns.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
-        let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
         statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({query}) AS __refresh"));
     }
     // Outside a block the two run as one transaction of their own, so no
@@ -1300,9 +1309,9 @@ where
     // `SELECT *` it is stored by, a right to some columns was none.
     let around = state.begin_rights();
     if failure.is_none() && with_data {
-        let mut refusal = Box::pin(privilege_statements::check(database, state, &view.definition)).await;
+        let mut refusal = Box::pin(privilege_statements::check(database, state, &query)).await;
         if refusal.is_none() {
-            refusal = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await;
+            refusal = Box::pin(privilege_statements::called_reads_refusal(database, state, &query)).await;
         }
         failure = refusal.map(|(_, message)| message);
     }

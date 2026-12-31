@@ -335,13 +335,17 @@ async fn dependents(
     };
     let mut out = Dropping::default();
     for name in names {
-        let kind = if every_domain.iter().any(|d| d.name == *name) { "domain" } else { "type" };
-        if (kind == "domain" || enums.iter().any(|t| t.name == *name)) && foreign(kind, name) {
+        let is_enum = enums.iter().any(|t| t.name == *name);
+        // (An older release kept one of each under one name: the verb says
+        // which is meant.)
+        let is_domain = every_domain.iter().any(|d| d.name == *name) && !(is_enum && verb == "DROP TYPE");
+        let kind = if is_domain { "domain" } else { "type" };
+        if (kind == "domain" || is_enum) && foreign(kind, name) {
             return Err(("42501", format!("must be owner of type {name}")));
         }
-        if every_domain.iter().any(|d| d.name == *name) {
+        if is_domain {
             out.domains.push(name.clone());
-        } else if enums.iter().any(|t| t.name == *name) {
+        } else if is_enum {
             if verb == "DROP DOMAIN" {
                 return Err(("42809", format!("\"{name}\" is not a domain")));
             }

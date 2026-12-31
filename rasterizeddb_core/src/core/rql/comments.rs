@@ -441,15 +441,15 @@ impl Words<'_> {
 type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 fn run<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<Vec<u8>, String>> {
+    use crate::core::rights;
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     Box::pin(async move {
-        use crate::core::rights::{Step, engine_step};
         let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => engine_step(Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
+            Some(tx) => rights::engine_step(rights::Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
             None => {
                 let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone());
-                engine_step(Step::Catalogue, work).await
+                rights::engine_step(rights::Step::Catalogue, work).await
             }
         };
         if response.first() == Some(&3) {
