@@ -54,11 +54,18 @@ pub(super) fn is_put_in(routine: &Routine) -> bool {
     }
 }
 
+/// Whether `body`, as its client wrote it, has the name of `table`, which is
+/// kept with stand-ins for its spaces.
+fn names_table(body: &str, table: &str) -> bool {
+    contains_ignore_ascii_case(body, table.as_bytes())
+        || contains_ignore_ascii_case(body, crate::core::sql_scan::shown_spaces(table).as_bytes())
+}
+
 /// Whether `routine` may read `written`: by its name or that of the table it
 /// is a partition of, through a view, or by a function it calls in turn.
 pub(super) fn may_read(database: &Arc<Database>, routine: &Routine, written: Option<&str>) -> bool {
     use crate::core::rql::{call_scope, declared_partitions, functions};
-    let names = |table: &str| contains_ignore_ascii_case(&routine.body, table.as_bytes());
+    let names = |table: &str| names_table(&routine.body, table);
     written.is_none_or(|table| names(table) || declared_partitions::noted_parent(database, table).is_some_and(|parent| names(&parent)))
         || !functions::called_routines(database, &routine.body).is_empty()
         || call_scope::Text::new(&routine.body).relations().iter().any(|n| database.names_a_view(n))
@@ -144,7 +151,7 @@ async fn reaches(database: &Arc<Database>, routine: &Routine, written: &str, tx:
     let mut read: Vec<String> = Vec::new();
     let mut bodies = vec![routine.body.clone()];
     while let Some(body) = bodies.pop() {
-        let names = |table: &str| contains_ignore_ascii_case(&body, table.as_bytes());
+        let names = |table: &str| names_table(&body, table);
         if names(written)
             || parent.as_ref().is_some_and(|parent| names(parent))
             || names("execute")
@@ -646,7 +653,8 @@ impl LaterCalls {
                 !whole && (turn != Turn::Acts || labels.len() == 1 || (labels.len() == 2 && named.iter().all(|named| *named)))
             };
             if is("UPDATE") {
-                let Some(assignments) = lexer_ur::assignments_of_update(head) else { return Ok(None) };
+                // (Without what it joins, which would be of the last value.)
+                let Some(assignments) = lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", target.set)) else { return Ok(None) };
                 let start = target.set.as_ptr() as usize - head.as_ptr() as usize;
                 let mut at = start;
                 for (column, value) in assignments {
@@ -1120,6 +1128,15 @@ impl<'a> Own<'a> {
             Ok(written) => written,
             Err(e) => return Ok(Err(e)),
         };
+        // A function that writes is run for a call given values alone.
+        let given_values = match self.as_caller && self.of_row.is_none() {
+            true => with_values(&written, beside, joined_row),
+            false => None,
+        };
+        let (written, beside) = match given_values {
+            Some(text) => (text, &[][..]),
+            None => (written, beside),
+        };
         let query = written.trim().strip_prefix('(').and_then(|q| q.strip_suffix(')')).filter(|_| self.of_row.is_some());
         let text = match query {
             Some(query) => format!("{with}{query}"),
@@ -1155,6 +1172,45 @@ impl<'a> Own<'a> {
             Err(e) => Err(failure(e)),
         })
     }
+}
+
+/// `text`, which asks no query, with the columns of the relations `beside` as
+/// their `values`; `None` where it names none of them, or one whose type is
+/// not known.
+fn with_values(text: &str, beside: &[Beside], values: &[Option<String>]) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let mut left = values.iter();
+    let columns: Vec<(&str, &str, Option<&str>, &Option<String>)> = beside
+        .iter()
+        .flat_map(|b| b.columns.iter().map(move |(c, cast)| (b.label.as_str(), c.as_str(), cast.as_deref())))
+        .map(|(label, column, cast)| Some((label, column, cast, left.next()?)))
+        .collect::<Option<_>>()?;
+    let (toks, spans) = tokens_spanned(text);
+    let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let at = i;
+        i += 1;
+        let Tok::Word { text: word, quoted } = &toks[at] else { continue };
+        let name = column_key(word, *quoted);
+        if at > 0 && toks[at - 1] == Tok::Punct('.') {
+            continue;
+        }
+        let found = match (toks.get(at + 1), toks.get(at + 2)) {
+            (Some(Tok::Punct('.')), Some(Tok::Word { text: column, quoted })) => {
+                let column = column_key(column, *quoted);
+                i = at + 3;
+                columns.iter().find(|(label, of, ..)| *label == name && *of == column)
+            }
+            // (Not a call, or the type of a cast or a constant.)
+            (Some(Tok::Punct('.' | '(') | Tok::Other), _) => continue,
+            _ if at > 0 && (is_kw(&toks[at - 1], "AS") || matches!(toks[at - 1], Tok::Punct(':'))) => continue,
+            _ => columns.iter().find(|(_, of, ..)| *of == name),
+        };
+        let Some((_, _, cast, value)) = found else { continue };
+        taken.push((spans[at].start..spans[i - 1].end, literal(value, Some((*cast)?))));
+    }
+    (!taken.is_empty()).then(|| with_taken(text, &taken))
 }
 
 /// Whether `text`, part of a write of `target`, holds a query of its own that
