@@ -4549,6 +4549,9 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// The assignments of `row_version::rewrite_updates` in this session's last
+    /// statements, by which it knows its own again.
+    versions_put: std::collections::VecDeque<String>,
     /// What the next statement this session runs is held to as the write of a
     /// view it was made of. Taken by that statement.
     through: Option<StdArc<view_writes::Through>>,
@@ -5341,6 +5344,7 @@ impl SessionState {
             later_calls: None,
             later_next: None,
             names_resolved: false,
+            versions_put: Default::default(),
             through: None,
             merge_target: None,
             reply_held: None,
@@ -17222,14 +17226,22 @@ where
     }
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
-    let mut versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &[]);
+    let mut versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &[], &state.versions_put);
     // (A partitioned parent's rows are its partitions'.)
     if versioned_writes.is_some()
         && !state.partition_internal
         && Box::pin(crate::core::rql::declared_partitions::may_name_a_parent(database, stmt)).await
         && let Ok(parents) = Box::pin(crate::core::rql::declared_partitions::parent_names(database, state.current_tx())).await
     {
-        versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &parents);
+        versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt, &parents, &state.versions_put);
+    }
+    for set in versioned_writes.iter().flat_map(|(_, added)| added) {
+        if !state.versions_put.contains(set) {
+            if state.versions_put.len() >= crate::core::rql::row_version::KEPT {
+                state.versions_put.pop_front();
+            }
+            state.versions_put.push_back(set.clone());
+        }
     }
     let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     if let Some((code, message)) = view_locks::named(database, stmt) {

@@ -32,6 +32,9 @@ use crate::core::database::Database;
 /// The hidden column a table's `xmin` is read from.
 pub const COLUMN: &str = "__row_version";
 
+/// How many of [`rewrite_updates`]'s assignments a session remembers.
+pub(crate) const KEPT: usize = 64;
+
 /// A value no earlier `UPDATE` of the database whose id is `database`
 /// (`Database::id`) wrote: a counter that starts at the clock's microseconds,
 /// so it keeps rising across a restart. One a database: from a counter they
@@ -303,8 +306,9 @@ fn read_as(sql: &str, spans: &[(usize, usize)]) -> String {
 /// when there is none. With it, each text put in: no role is asked for a
 /// right to what the engine sets ([`without_added`]). Not one of `parents`,
 /// the partitioned parents: one has the column when an earlier release gave
-/// it one, its partitions do not.
-pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Option<(String, Vec<String>)> {
+/// it one, its partitions do not. `earlier`: what was put into this session's
+/// statements lately, which one that is run in parts still has.
+pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String], earlier: &std::collections::VecDeque<String>) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -316,7 +320,7 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
     };
     let mut inserts: Vec<(usize, String)> = Vec::new();
     // What an earlier pass over this text put in: a statement whose parts are
-    // run one by one comes here again.
+    // run one by one comes here again. One the client wrote is its own.
     let mut there: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut last_insert_target: Option<String> = None;
@@ -365,7 +369,7 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
                     j += 1;
                 }
                 if j < bytes.len() {
-                    match set_already(&sql[j + 3..]) {
+                    match set_already(&sql[j + 3..]).filter(|set| earlier.iter().any(|e| e == set)) {
                         Some(set) => there.push(set.to_string()),
                         None => inserts.push((j + 3, table)),
                     }
