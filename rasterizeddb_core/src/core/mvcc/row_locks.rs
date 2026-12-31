@@ -138,11 +138,13 @@ impl TableMark {
 }
 
 /// What an owner had marked at some time: how many rows of each table, and
-/// which tables whole ([`RowLocks::marks_so_far`]).
+/// which tables whole; and how many locks its transaction had
+/// ([`RowLocks::marks_so_far`]).
 #[derive(Default)]
 pub struct MarkPoint {
     rows: SmallVec<[(Box<str>, usize); 1]>,
     tables: SmallVec<[Box<str>; 1]>,
+    locks: usize,
 }
 
 /// Who asks for a row's lock, and what the marks of the row's writers
@@ -326,6 +328,36 @@ impl Inner {
             }
         }
         rows_removed
+    }
+
+    /// The locks `tx` took after its first `kept`, gone. True if there were
+    /// any. One it had and took again more strongly stays as it is.
+    fn release_since(&mut self, tx: TxId, kept: usize) -> bool {
+        let Some(list) = self.owned.get_mut(&tx).filter(|list| list.len() > kept) else { return false };
+        let later = list.split_off(kept);
+        if list.is_empty() {
+            self.owned.remove(&tx);
+        }
+        // (Given back by itself and taken again since, one may stand in the
+        // list twice.)
+        let before: std::collections::HashSet<(bool, NameId, Key)> =
+            self.owned.get(&tx).into_iter().flatten().map(|(s, n, k)| (*s == Space::Row, *n, k.clone())).collect();
+        for (space, name, key) in later {
+            if before.contains(&(space == Space::Row, name, key.clone())) {
+                continue;
+            }
+            let entry = (name, key);
+            if space == Space::Row {
+                self.not_pending(&entry, tx);
+            }
+            let map = self.map(space);
+            if let Some(holder) = map.get_mut(&entry)
+                && let (_, true) = Self::drop_holder(holder, tx)
+            {
+                map.remove(&entry);
+            }
+        }
+        true
     }
 
     /// Drops every mark `owner` made ([`RowLocks::mark_row_writes`]).
@@ -1448,6 +1480,7 @@ impl RowLocks {
         MarkPoint {
             rows: inner.marked_by.get(&owner).into_iter().flatten().map(|(t, keys)| (t.clone(), keys.len())).collect(),
             tables: inner.table_marks.get(&owner).into_iter().flatten().map(|m| m.table.clone()).collect(),
+            locks: inner.owned.get(&self.txn_of(tx)).map_or(0, Vec::len),
         }
     }
 
@@ -1456,9 +1489,18 @@ impl RowLocks {
     /// open: those made since `point`. A reader of one of those rows waited
     /// for this statement, with its lock in place, and the other writer for
     /// that reader (40P01).
+    ///
+    /// With them the row locks the attempt took, which it asks for again: two
+    /// upserts, one with the lock of a row and at the wait for the other that
+    /// had written it, waited for each other.
     pub fn forget_marks_since(&self, tx: TxId, point: &MarkPoint) {
-        let owner = self.owner_of(tx);
-        self.lock().forget_marks_since(owner, point);
+        let (owner, txn) = (self.owner_of(tx), self.txn_of(tx));
+        let mut inner = self.lock();
+        inner.forget_marks_since(owner, point);
+        if inner.release_since(txn, point.locks) {
+            *inner.gave_back.entry(owner).or_default() += 1;
+            self.publish_counts(&inner);
+        }
     }
 
     /// How often `tx`'s owner has given marks back. Who met one of them waits
@@ -2158,6 +2200,30 @@ mod tests {
         assert_eq!(locks.row_writer_on("t", &[2], 20, LIVE), None);
         locks.release_owner(LockOwner::block(writer).unwrap());
         assert_eq!(locks.gave_back(writer), 0);
+    }
+
+    /// Mutation: the locks of the attempt kept: an upsert that waited for the
+    /// writer of a row had its lock, and that writer waited for it (40P01).
+    #[test]
+    fn an_attempts_row_locks_go_with_its_marks() {
+        let locks = RowLocks::default();
+        let (tx, other) = (10, 20);
+        let take = |key: &[u8], tx| locks.acquire("t", key, tx, LockStrength::Update, LIVE);
+        assert_eq!(take(&[1], tx), Acquired::Yes);
+        let point = locks.marks_so_far(tx);
+        assert_eq!((take(&[1], tx), take(&[2], tx)), (Acquired::Yes, Acquired::Yes));
+        locks.forget_marks_since(tx, &point);
+        assert_eq!(locks.gave_back(tx), 1);
+        assert_eq!((take(&[1], other), take(&[2], other)), (Acquired::Held(tx), Acquired::Yes));
+        // One it gave back by itself and took again stands there twice.
+        locks.release_row("t", &[1], tx);
+        assert_eq!(take(&[1], tx), Acquired::Yes);
+        locks.forget_marks_since(tx, &point);
+        assert_eq!(take(&[1], other), Acquired::Held(tx));
+        locks.release_all(tx);
+        assert_eq!(take(&[1], other), Acquired::Yes);
+        locks.release_all(other);
+        assert!(locks.is_empty());
     }
 
     /// Mutation: the owner answered before its alias: a wait for a row a `DO`

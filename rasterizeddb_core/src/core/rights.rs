@@ -269,13 +269,6 @@ impl Rights {
         self.lent(sql, false, false);
     }
 
-    /// As [`Rights::lend`], for a query another role wrote, whose own
-    /// relations are that role's to allow too; `whole` when it is a
-    /// superuser's.
-    pub(crate) fn lend_query(&self, sql: &str, whole: bool) {
-        self.lent(sql, true, whole);
-    }
-
     fn lent(&self, sql: &str, itself: bool, whole: bool) {
         let mut noted = self.noted.lock();
         if !noted.lent.iter().any(|l| *l.sql == *sql && l.itself == itself) {

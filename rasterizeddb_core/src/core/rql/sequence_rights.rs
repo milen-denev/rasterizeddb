@@ -202,12 +202,6 @@ impl Asked {
         lender_at(&self.held(), mark).is_some()
     }
 
-    /// Whether `mark` is for the calls of a function that runs as `role`.
-    pub(crate) fn lent_by(&self, mark: &str, role: &str) -> bool {
-        let held = self.held();
-        lender_at(&held, mark).is_some_and(|at| held.lenders[at].as_deref() == Some(role))
-    }
-
     /// The refusal when `text`, a declaration with its functions written out,
     /// names a sequence in an expression it keeps that the role, or the owner
     /// of the `SECURITY DEFINER` function the call is in, has no right to.

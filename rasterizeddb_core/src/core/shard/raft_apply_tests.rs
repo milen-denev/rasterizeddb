@@ -1599,6 +1599,9 @@ async fn certified_order_child() {
     // committed, and is undone. Its entry, which passed, then makes the table
     // here too, and writes its rows.
     let mut s = session(&db);
+    // (The first table a session makes makes the table of rights too, by an
+    // entry of its own that would refuse the block's.)
+    ok(&db, &mut s, "CREATE TABLE early (id INT PRIMARY KEY)").await;
     for sql in [
         "BEGIN",
         "CREATE TABLE late (id INT PRIMARY KEY)",
@@ -2142,13 +2145,13 @@ async fn lone_schema_changes() {
     for sql in [
         "BEGIN",
         "-- a note\nCREATE TABLE noted (id INT PRIMARY KEY)",
-        "/* a note */ CREATE INDEX noted ON t (n)",
+        "/* a note */ CREATE INDEX noted_n ON t (n)",
         "-- a note\nDROP INDEX j",
         "ROLLBACK",
     ] {
         q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    assert!(!db.has_table("noted") && db.index_owner("noted").is_none());
+    assert!(!db.has_table("noted") && db.index_owner("noted_n").is_none());
     assert_eq!(db.index_owner("j").as_deref(), Some("t"));
 
     let mut member = ShardMachine::new(other_catalog.clone(), 2, 0).unwrap();

@@ -835,22 +835,6 @@ fn routine_name(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
-/// A routine as `GRANT`, `REVOKE` and the privilege functions name it, with
-/// its argument types or without: its name, and how many of them there are.
-pub(crate) fn named_with_arguments(text: &str) -> (String, Option<usize>) {
-    let text = text.trim();
-    // (A quoted name may have a `(` in it.)
-    let from = if text.starts_with('"') { crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'"') } else { 0 };
-    match text.get(from..).and_then(|rest| rest.find('(')).map(|at| from + at) {
-        Some(open) => {
-            let end = crate::core::sql_scan::matching_close(text, open).unwrap_or(text.len());
-            let args = crate::core::sql_scan::split_top_level(&text[open + 1..end], b',');
-            (routine_name(&text[..open]), Some(args.into_iter().filter(|a| !a.trim().is_empty()).count()))
-        }
-        None => (routine_name(text), None),
-    }
-}
-
 /// A type as written, or a list of columns with theirs, normalised for
 /// comparison: lowercase, single spaces. A quoted name is kept to the letter.
 fn type_text(text: &str) -> String {
@@ -4982,18 +4966,6 @@ pub(crate) async fn inline_as_owners(
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
     inline_to_read(database, sql, tx, caller, asked, writers, false).await
-}
-
-/// [`inline_as_owners`] of a text with its views written out, as
-/// [`inline_in_views_as`] has it.
-pub(crate) async fn inline_in_views(
-    database: &Arc<Database>,
-    sql: &str,
-    tx: Option<TxId>,
-    caller: Option<&str>,
-    asked: Option<&crate::core::rql::sequence_rights::Asked>,
-) -> Result<Option<String>, Refusal> {
-    inline_to_read(database, sql, tx, caller, asked, &[], true).await
 }
 
 async fn inline_to_read(

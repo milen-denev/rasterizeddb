@@ -5271,27 +5271,6 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
         && [&b"DROP"[..], b"ADD", b"RENAME"].iter().any(|word| contains_ignore_ascii_case(stmt, word))
 }
 
-/// The columns `stmt`, an `ALTER TABLE`, drops, renames or gives another
-/// default or none: what their defaults read may be read by none after it, or
-/// by a column of another name.
-pub(super) fn columns_letting_go(stmt: &str) -> Vec<String> {
-    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
-    if ![&b"DROP"[..], b"RENAME", b"DEFAULT"].iter().any(|word| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word)) {
-        return Vec::new();
-    }
-    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
-    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).unwrap_or_default();
-    actions
-        .into_iter()
-        .filter_map(|a| match a.action {
-            AlterAction::DropColumn { name, .. } | AlterAction::SetDefault { name, .. } => Some(name),
-            AlterAction::RenameColumn { from, .. } => Some(from),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The column grants that go when `stmt`, an `ALTER TABLE`, has run: those on
 /// a column it drops, and those on one the table has not, which a column it
 /// adds or renames may be called.
