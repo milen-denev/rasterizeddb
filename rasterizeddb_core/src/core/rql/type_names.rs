@@ -18,7 +18,8 @@ pub(crate) fn one_word(sql: &str) -> Option<String> {
         return None;
     }
     const SECOND: [&[u8]; 5] = [b"precision", b"varying", b"national", b"time zone", b"interval"];
-    if !SECOND.iter().any(|w| contains_ignore_ascii_case(sql, w)) || !runs(sql) {
+    let quoted = sql.contains("::\"") || sql.contains(":: \"");
+    if !quoted && !SECOND.iter().any(|w| contains_ignore_ascii_case(sql, w)) || !runs(sql) {
         return None;
     }
     let bytes = sql.as_bytes();
@@ -36,7 +37,7 @@ pub(crate) fn one_word(sql: &str) -> Option<String> {
         }
         if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
             let at = i + 2 + blanks(&sql[i + 2..]);
-            if let Some((name, len)) = in_one_word(&sql[at..]) {
+            if let Some((name, len)) = in_quotes(&sql[at..]).or_else(|| in_one_word(&sql[at..])) {
                 out.push_str(&sql[copied..at]);
                 out.push_str(&name);
                 copied = at + len;
@@ -68,6 +69,18 @@ pub(crate) fn one_word(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// `"varchar"`, as Prisma and others write a type: its name without the
+/// quotes, and how far it goes. Not `"char"`, which is another type than
+/// `char`, nor the words that only SQL's grammar has (`"integer"`).
+fn in_quotes(text: &str) -> Option<(String, usize)> {
+    const NAMES: [&str; 24] = [
+        "int2", "int4", "int8", "float4", "float8", "numeric", "text", "varchar", "bpchar", "bool", "date", "time", "timetz",
+        "timestamp", "timestamptz", "interval", "uuid", "json", "jsonb", "bytea", "oid", "name", "regclass", "inet",
+    ];
+    let name = text.strip_prefix('"')?.split_once('"')?.0;
+    NAMES.contains(&name).then(|| (name.to_string(), name.len() + 2))
 }
 
 /// Whether `sql` is run and not kept: a query, a write, `CREATE TABLE … AS`.
@@ -238,12 +251,14 @@ mod tests {
             ("SELECT '3:04'::interval minute to second", "SELECT '00:03:04'::interval minute to second"),
             ("SELECT '1 2'::interval day to hour", "SELECT '1 day 02:00:00'::interval day to hour"),
             ("CREATE TABLE a AS SELECT 1::double precision", "CREATE TABLE a AS SELECT 1::float8"),
+            ("SELECT \"r\"::\"varchar\" AS \"int4\", $1:: \"int4\"", "SELECT \"r\"::varchar AS \"int4\", $1:: int4"),
         ] {
             assert_eq!(one_word(sql).as_deref(), Some(expected), "{sql}");
             assert_eq!(one_word(expected), None, "{expected}");
         }
         for same in [
             "SELECT 'x::double precision'",
+            "SELECT r::\"char\", r::\"mood\", r::\"integer\"",
             "SELECT CAST(w AS double precision)",
             "SELECT t::time zone FROM t",
             "SELECT '1 day'::interval day to second, '3'::interval",

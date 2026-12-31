@@ -707,8 +707,14 @@ async fn small_statements_answer_as_postgresql_does() {
             ("SELECT any_value(n ORDER BY v DESC) FROM sa", &["y"]),
             ("SELECT count(*) FROM sa GROUP BY 'k'::text", &["3"]),
             ("SELECT count(*) FROM sa WHERE false GROUP BY 'k'::text", &[]),
+            ("SELECT \"n\"::\"varchar\" FROM sa ORDER BY id", &["x", "y", "NULL"]),
         ],
     )
     .await;
+    // A default that computes with the sequence's number.
+    run(&c, "CREATE SEQUENCE q").await;
+    run(&c, "CREATE TABLE dn (a INT DEFAULT nextval('q') + 100, b INT DEFAULT 100 + nextval('q'), v INT)").await;
+    run(&c, "INSERT INTO dn (v) VALUES (1), (2)").await;
+    answers(&c, &[("SELECT * FROM dn ORDER BY v", &["101|102|1", "103|104|2"])]).await;
     refusals(&c, &[("SELECT id FROM sa WHERE v betwen 1 AND 30", "42601")]).await;
 }

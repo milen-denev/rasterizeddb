@@ -193,8 +193,12 @@ fn nextval_name(expression: &str) -> Option<(String, bool)> {
     if !trimmed[..open].trim().eq_ignore_ascii_case("nextval") {
         return None;
     }
-    let close = trimmed.rfind(')')?;
-    if close < open {
+    let close = call_end(trimmed, open)?;
+    // `nextval('q') + 100` is computed, as `100 + nextval('q')` is: taken for
+    // the sequence alone, it gave the number without the 100. A cast of the
+    // number leaves it what it is.
+    let after = trimmed[close + 1..].trim();
+    if !after.is_empty() && !after.strip_prefix("::").is_some_and(is_one_type) {
         return None;
     }
     let inner = trimmed[open + 1..close].trim();
@@ -211,6 +215,35 @@ fn nextval_name(expression: &str) -> Option<(String, bool)> {
     let quoted = inner.starts_with('"');
     let name = inner.trim_matches('"').replace("\"\"", "\"");
     Some((crate::core::sql_scan::stored_identifier(&name).into_owned(), quoted))
+}
+
+/// Where the `)` of the `(` at `open` is.
+fn call_end(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut i, mut depth) = (open, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'"' | b'\'') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, quote).max(i + 1);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `text` is the name of a whole number's type and nothing else.
+fn is_one_type(text: &str) -> bool {
+    ["int", "integer", "int2", "int4", "int8", "smallint", "bigint"].iter().any(|t| text.trim().eq_ignore_ascii_case(t))
 }
 
 /// `argument` without the cast that follows it (`'s'::regclass`): cut at
@@ -2448,6 +2481,10 @@ mod tests {
         assert_eq!(read_by_default("nextval('T_id_seq'::regclass)").as_deref(), Some("t_id_seq"));
         assert_eq!(read_by_default("nextval('public.\"T_id_seq\"'::regclass)").as_deref(), Some("T_id_seq"));
         assert_eq!(read_by_default("nextval('\"T id\"')").as_deref(), Some("T_0x20_id"));
+        assert_eq!(parse_nextval("nextval('a)b')::int").as_deref(), parse_nextval("nextval('a)b')").as_deref());
+        for computed in ["nextval('q') + 100", "nextval('q') * (1 + 1)", "nextval('q')::int + 1", "nextval('q')::text", "nextval('q') || nextval('q')"] {
+            assert!(parse_nextval(computed).is_none(), "{computed}");
+        }
         assert!(parse_nextval("CURRENT_TIMESTAMP").is_none());
         assert!(parse_nextval("gen_random_uuid()").is_none());
     }
