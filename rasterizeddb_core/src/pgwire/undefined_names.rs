@@ -58,7 +58,7 @@ const KEYWORDS: &[&str] = &[
     "current_date", "current_role", "current_schema", "current_time", "current_timestamp", "current_user", "date",
     "day", "dec", "decimal", "default", "desc", "distinct", "do", "double", "else", "end", "escape", "except",
     "exclude", "exists", "false", "fetch", "filter", "first", "float", "following", "for", "from", "full", "group",
-    "groups", "having", "hour", "ilike", "in", "inner", "int", "integer", "intersect", "interval", "into", "is",
+    "grouping", "groups", "having", "hour", "ilike", "in", "inner", "int", "integer", "intersect", "interval", "into", "is",
     "isnull", "join", "key", "last", "lateral", "leading", "left", "like", "limit", "localtime", "localtimestamp",
     "minute", "month", "natural", "next", "no", "not", "notnull", "nowait", "null", "nulls", "numeric", "of",
     "offset", "on", "only", "or", "order", "ordinality", "others", "outer", "over", "overlaps", "partition",
