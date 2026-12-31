@@ -19089,7 +19089,18 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                             return ddl_error(&e);
                         }
                     }
+                    let detached = if parent && !applied_here(database, tx) {
+                        match Box::pin(detached_readers(database, &name, tx)).await {
+                            Ok(detached) => detached,
+                            Err(e) => return ddl_error(&e),
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     crate::core::rql::sequence::restart(database.id, &name, tx, database.transactions.top_level(tx));
+                    for table in detached {
+                        crate::core::rql::sequence::keep_read(database.id, &name, &table);
+                    }
                 }
             }
         }
@@ -28525,6 +28536,21 @@ pub(crate) fn settle_restarts(database: &Database) {
             // Unknown is not committed: the counter goes back up, a gap at most.
             .then(|| database.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed))
     });
+}
+
+/// The tables that hold ids of the implicit counter `name`, were read for it
+/// in this process, and are a partition of nothing any more.
+async fn detached_readers(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (read, table, _) in crate::core::rql::sequence_catalog::parents_sequences(database) {
+        if read == name
+            && crate::core::rql::sequence::is_read(database.id, name, &table)
+            && crate::core::rql::declared_partitions::partition_of(database, &table, tx).await?.is_none()
+        {
+            out.push(table);
+        }
+    }
+    Ok(out)
 }
 
 /// Before an insert reads `defaults`: the sequences they read that another

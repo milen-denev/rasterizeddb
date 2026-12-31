@@ -668,3 +668,47 @@ async fn a_temporary_table_orders_its_enums() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_identity_does_not_follow_a_detached_partition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TABLE ig (id BIGINT GENERATED ALWAYS AS IDENTITY, d INT) PARTITION BY RANGE (d)",
+        "CREATE TABLE ig1 PARTITION OF ig FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE ig2 PARTITION OF ig FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO ig (d) VALUES (1), (11), (12)",
+        "ALTER TABLE ig DETACH PARTITION ig2",
+        // Taken back, the numbers go on.
+        "BEGIN",
+        "TRUNCATE ig RESTART IDENTITY",
+        "ROLLBACK",
+        "INSERT INTO ig (d) VALUES (3)",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(&c, &[("SELECT id >= 4 FROM ig WHERE d = 3", &["t"])]).await;
+    for sql in ["TRUNCATE ig RESTART IDENTITY", "INSERT INTO ig (d) VALUES (5)", "INSERT INTO ig (d) VALUES (6)"] {
+        run(&c, sql).await;
+    }
+    answers(&c, &[("SELECT id, d FROM ig ORDER BY id", &["1|5", "2|6"]), ("SELECT id FROM ig2 ORDER BY id", &["2", "3"])]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_statements_answer_as_postgresql_does() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "CREATE TABLE sa (id INT PRIMARY KEY, v INT, n TEXT)").await;
+    run(&c, "INSERT INTO sa VALUES (1, 10, 'x'), (2, 30, 'y'), (3, 20, NULL)").await;
+    answers(
+        &c,
+        &[
+            ("SELECT 1 + CASE WHEN v > 15 THEN abs(v) ELSE abs(0) END FROM sa ORDER BY id", &["1", "31", "21"]),
+            ("SELECT any_value(n ORDER BY v DESC) FROM sa", &["y"]),
+            ("SELECT count(*) FROM sa GROUP BY 'k'::text", &["3"]),
+            ("SELECT count(*) FROM sa WHERE false GROUP BY 'k'::text", &[]),
+        ],
+    )
+    .await;
+    refusals(&c, &[("SELECT id FROM sa WHERE v betwen 1 AND 30", "42601")]).await;
+}

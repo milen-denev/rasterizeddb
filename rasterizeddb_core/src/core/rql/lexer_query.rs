@@ -1566,6 +1566,9 @@ fn split_written_alias(item: &str) -> (&str, Option<String>) {
         {
             (item.trim(), None)
         }
+        // `n + CASE WHEN a THEN abs(n) END`: the block's own `END`, which
+        // names nothing without `AS`.
+        (Some(first), None) if tail_start > 0 && first.eq_ignore_ascii_case("END") => (item.trim(), None),
         // `upper(t) ISNULL` is a test, not `upper(t)` aliased `ISNULL`.
         (Some(first), None) if tail_start > 0 && !is_operator_keyword(first) => {
             // `COUNT(x) total`
@@ -2913,6 +2916,28 @@ fn parse_select_query(
                                 "aggregate functions are not allowed in GROUP BY ('{}')",
                                 item
                             ));
+                        }
+                        // A constant puts every row in one group, and no
+                        // rows in none: it stays a key, so that an empty
+                        // table answers no row. The item gives its own value.
+                        SelectItem::Literal { bytes, db_type, label } => {
+                            use crate::core::{db_type::DbType, rql::expr::Expr};
+                            let (expr, db_type) = match db_type {
+                                DbType::NULL => (Expr::Null, DbType::STRING),
+                                of => (Expr::Literal { bytes: bytes.clone(), db_type: of.clone() }, of.clone()),
+                            };
+                            let size = db_type.get_size();
+                            let field = SchemaField::new(label.clone(), db_type, size, 0, next_virtual, false);
+                            next_virtual += 1;
+                            computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
+                                write_order: field.write_order,
+                                wide: crate::core::rql::expr::output_is_wide(&expr),
+                                expr,
+                                schema: Vec::new(),
+                                item: None,
+                            });
+                            out.push(field);
+                            continue;
                         }
                         _ => {
                             return Err(format!("cannot GROUP BY '{}'", item));
@@ -4272,6 +4297,14 @@ mod tests {
         let (expr, alias) = split_alias("(a + 1)::bigint total");
         assert_eq!(expr, "(a + 1)::bigint");
         assert_eq!(alias.as_deref(), Some("total"));
+    }
+
+    #[test]
+    fn the_end_of_a_case_after_a_call_is_no_alias() {
+        for item in ["v + CASE WHEN a THEN abs(v) END", "v > case when a then (2) end"] {
+            assert_eq!(split_alias(item), (item, None));
+        }
+        assert_eq!(split_alias("v + CASE WHEN a THEN abs(v) END x"), ("v + CASE WHEN a THEN abs(v) END", Some("x".to_string())));
     }
 
     #[test]

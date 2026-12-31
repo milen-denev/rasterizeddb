@@ -1568,8 +1568,16 @@ async fn certified_order_child() {
         ok(&db, &mut s, sql).await;
     }
     *first.lock().unwrap() = Some(foreign(Op::Ddl { sql: "ALTER TABLE held ADD COLUMN n INT".to_string() }));
+    let before = certified::applied();
     let refused = send(&db, &mut s, "COMMIT").await.unwrap_err();
     assert!(refused.contains("40001"), "{refused}");
+    // The block may hear of its end before that entry is written here, and a
+    // row certified from before it would fail against it.
+    let has_n = || db.relation("held").is_some_and(|t| t.schema().fields.iter().any(|f| f.name == "n"));
+    let since = std::time::Instant::now();
+    while !(has_n() && certified::applied() > before) && since.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     group.propose_any(insert(15)).await.unwrap();
     answered.store(true, std::sync::atomic::Ordering::SeqCst);
     let fields = db.relation("held").expect("its drop was undone").schema().fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
@@ -2028,6 +2036,13 @@ fn a_lone_schema_change_ends_with_its_transaction() {
 /// out `members_ddl`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lone_schema_change_child() {
+    // A task of its own, as a session is: in the runtime's `block_on` itself a
+    // wait inside a statement (`run_block`) takes the wake-up of the client's
+    // read, which is of the same thread, and the test stands still.
+    tokio::spawn(lone_schema_changes()).await.unwrap();
+}
+
+async fn lone_schema_changes() {
     use super::super::raft_group::{Group, Options, Transport};
     use crate::pgwire::{certified_ddl, opens_a_block};
     use crate::pgwire::feature_round_tests::q;

@@ -153,6 +153,9 @@ pub(crate) struct Pacing {
     lost: usize,
     /// The replays lock the rows they lost first ([`Pacing::locks_first`]).
     locks_first: bool,
+    /// The blocker that had given marks back when this last tried again for
+    /// it, and how often it had (`RowLocks::gave_back`).
+    gave_back: Option<(TxId, u64)>,
 }
 
 /// How many races in a row an autocommit write may lose before it is refused.
@@ -165,7 +168,7 @@ const LOST_RACES: usize = 200;
 
 impl Pacing {
     pub(crate) fn new(site: Site) -> Pacing {
-        Pacing { site, since: None, blind: 0, ended: None, lost: 0, locks_first: false }
+        Pacing { site, since: None, blind: 0, ended: None, lost: 0, locks_first: false, gave_back: None }
     }
 
     /// The statement's snapshot is not fixed and its next attempts lock the
@@ -212,7 +215,7 @@ impl Pacing {
             // its next blind replay at once (40001 under READ COMMITTED with
             // three or more writers on one row; pms's case loads).
             Some(blocker) if live(blocker) => {
-                let pause = wait_for(database, self.site, waiter, blocker, since).await;
+                let pause = wait_for(database, self.site, waiter, blocker, since, &mut self.gave_back).await;
                 if matches!(pause, Pause::Retry) {
                     self.since = None;
                     self.blind = 0;
@@ -258,9 +261,17 @@ fn blind_backoff(n: usize) -> Duration {
     Duration::from_millis((1u64 << n.min(8)).min(250))
 }
 
-/// Waits for `blocker` to end: see the module comment.
-async fn wait_for(database: &Database, site: Site, waiter: TxId, blocker: TxId, since: Instant) -> Pause {
-    wait_between(&database.transactions, &database.row_locks, site, waiter, blocker, since).await
+/// Waits for `blocker` to end, or to give back what it had marked: see the
+/// module comment.
+async fn wait_for(
+    database: &Database,
+    site: Site,
+    waiter: TxId,
+    blocker: TxId,
+    since: Instant,
+    gave_back: &mut Option<(TxId, u64)>,
+) -> Pause {
+    wait_between(&database.transactions, &database.row_locks, site, waiter, blocker, since, Some(gave_back)).await
 }
 
 /// Waits until `blocker` has ended for a write of `tx` that cannot be run
@@ -276,7 +287,7 @@ pub(crate) async fn wait_out(
         return Err(format!("transaction {blocker} cannot be waited for"));
     };
     let waiter = row_locks.owner_of(tx);
-    match wait_between(transactions, &row_locks, Site::Batch, waiter, blocker, Instant::now()).await {
+    match wait_between(transactions, &row_locks, Site::Batch, waiter, blocker, Instant::now(), None).await {
         Pause::Fail(message) => Err(message),
         Pause::Retry | Pause::GiveUp => Ok(()),
     }
@@ -290,6 +301,7 @@ async fn wait_between(
     waiter: TxId,
     blocker: TxId,
     since: Instant,
+    mut gave_back: Option<&mut Option<(TxId, u64)>>,
 ) -> Pause {
     // As in `Pacing::pause`. `watch_ends` is signalled after retirement
     // (`TransactionManager::commit`), so the wait wakes when this changes.
@@ -319,6 +331,15 @@ async fn wait_between(
         if !live(blocker) {
             row_locks.conflict_waits.woken[site as usize].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Pause::Retry;
+        }
+        // The mark that was met may be gone, and its writer waiting for this
+        // one (40P01). Once for each time it gave marks back.
+        if let Some(tried) = gave_back.as_deref_mut() {
+            let met = (blocker, row_locks.gave_back(blocker));
+            if met.1 > 0 && *tried != Some(met) {
+                *tried = Some(met);
+                return Pause::Retry;
+            }
         }
         if let Some(reason) = crate::core::cancel::tripped() {
             return Pause::Fail(reason.eval_error().as_str().to_string());

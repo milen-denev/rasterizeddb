@@ -3181,11 +3181,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 .iter()
                 .map(|a| crate::core::rql::expr::as_i64(a).ok_or_else(|| "array subscript must have type integer".to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            // `more_syntax`'s `arg_max`: the first value `array_agg` took,
-            // which is a row of the array when the values are arrays.
-            let element = if indexes == [FIRST_COLLECTED] {
-                crate::core::value_codec::array_first(bytes)
-            } else if let [at] = indexes[..]
+            let element = if let [at] = indexes[..]
                 && at >= COUNTED
             {
                 crate::core::value_codec::array_element_counted(bytes, at - COUNTED)
@@ -4128,11 +4124,6 @@ pub(crate) const COUNTED: i64 = 1 << 61;
 
 /// A slice's bound that is not written, which no value a bound computes to is.
 pub(crate) const OPEN_BOUND: &[u8] = b":";
-
-/// The subscript that asks for the first value an `array_agg` collected,
-/// one array of it when they are arrays. PostgreSQL answers NULL for such a
-/// place in any array, so no written statement means it.
-pub(crate) const FIRST_COLLECTED: i64 = -i64::MAX;
 
 /// A JSON value's text for `v`, as `to_json` writes it.
 pub(crate) fn json_of(v: &Value) -> Result<String, String> {

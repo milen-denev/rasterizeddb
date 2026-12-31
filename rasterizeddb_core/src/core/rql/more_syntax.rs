@@ -1015,9 +1015,8 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             done(
                 end,
                 format!(
-                    "(array_agg({x} ORDER BY {y} {order}){})[{}]",
+                    "any_value({x} ORDER BY {y} {order}){}",
                     filtered(&tail, &format!("({x}) IS NOT NULL AND ({y}) IS NOT NULL")),
-                    crate::core::rql::pg_functions::FIRST_COLLECTED
                 ),
             )
         }
@@ -1703,7 +1702,7 @@ mod tests {
         );
         assert_eq!(
             r("SELECT arg_max(name, score) FROM t"),
-            "SELECT (array_agg(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL))[-9223372036854775807] AS arg_max FROM t"
+            "SELECT any_value(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL) AS arg_max FROM t"
         );
         assert_eq!(
             r("SELECT string_agg(s, d || ' ' ORDER BY id) FILTER (WHERE id > 1) FROM t"),

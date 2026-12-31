@@ -150,6 +150,18 @@ impl AggFunc {
         )
     }
 
+    /// Whether an `ORDER BY` inside the call says anything: a collecting
+    /// aggregate's order, or which value `any_value` gives.
+    pub(crate) fn reads_order(&self) -> bool {
+        self.collects() || *self == AggFunc::AnyValue
+    }
+
+    /// Whether this call keeps its values until the group is done:
+    /// `any_value(x ORDER BY y)` does, `any_value(x)` holds one.
+    fn keeps_values(&self, call: Option<&AggCall>) -> bool {
+        self.collects() || *self == AggFunc::AnyValue && call.is_some_and(|c| !c.order.is_empty())
+    }
+
     /// [`Self::check_argument`], of an argument written as `written`: the
     /// `max` that stands for a key a grouping set leaves out reads no value,
     /// and is a NULL of any type (`ROLLUP` over a boolean was refused).
@@ -682,8 +694,8 @@ pub(crate) fn build_call(
                     }
                 }
             }
-            // Only the aggregates that keep their values in order read it.
-            if !func.collects() {
+            // Only the aggregates whose answer it changes read it.
+            if !func.reads_order() {
                 continue;
             }
             let (expr, schema) = match parsed {
@@ -1380,7 +1392,7 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
         },
     };
     // `sum(x ORDER BY y)` is `sum(x)`: its item keeps no order (`build_call`).
-    let order = order.filter(|_| func.collects());
+    let order = order.filter(|_| func.reads_order());
     let none = AggCall::default();
     for under_casts in [false, true] {
         for (at, item) in items.iter().enumerate() {
@@ -1934,7 +1946,9 @@ impl Acc {
     /// The accumulator for one aggregate call: [`Acc::new`], over DISTINCT
     /// values when the call says so, and taking its delimiter or `ORDER BY`.
     pub(crate) fn for_call(func: AggFunc, arg: Option<&SchemaField>, distinct: bool, call: Option<&AggCall>) -> Self {
-        let mut plain = Acc::new(func, arg);
+        // The first value in the order written is known when all are in.
+        let keeps = !distinct && func.keeps_values(call);
+        let mut plain = Acc::new(if keeps && !func.collects() { AggFunc::ArrayAgg } else { func }, arg);
         if let Acc::Collect { order, by_value_descending, delimiter, .. } = &mut plain {
             *delimiter = call.and_then(|c| c.delimiter.clone());
             let keys = call.map(|c| c.order.as_slice()).unwrap_or(&[]);
@@ -2987,6 +3001,8 @@ impl Acc {
                 }
                 Ok(best.map(|(v, _)| v.clone()))
             }
+            // `any_value(x ORDER BY y)`: the first that is not NULL.
+            AggFunc::AnyValue => Ok(values.iter().find_map(|(_, v)| v.clone())),
             // Over the non-NULL values, in the call's order: NULL when there
             // are none, as in PostgreSQL.
             AggFunc::PercentileCont | AggFunc::PercentileDisc => {
@@ -3805,7 +3821,7 @@ fn fold_with(plan: &AggregatePlan, rows: &[Row], byte_table: bool) -> Result<Vec
 /// any other kind than those, a grouping column or a literal is refused.
 fn reads_only_cells(plan: &AggregatePlan, cellwise: &Cellwise) -> bool {
     let plain = |item: &SelectItem| match item {
-        SelectItem::Aggregate { func, .. } => !func.collects(),
+        SelectItem::Aggregate { func, call, .. } => !func.keeps_values(call.as_deref()),
         _ => false,
     };
     // An expression over finished aggregates (`COUNT(*)::integer`, which
@@ -3815,7 +3831,7 @@ fn reads_only_cells(plan: &AggregatePlan, cellwise: &Cellwise) -> bool {
     !cellwise.refused()
         && plan.items.iter().enumerate().all(|(i, item)| match item {
             SelectItem::Aggregate { .. } => plain(item),
-            SelectItem::Computed { inputs, .. } => inputs.iter().all(|input| !input.func.collects()),
+            SelectItem::Computed { inputs, .. } => inputs.iter().all(|input| !input.func.keeps_values(input.call.as_deref())),
             SelectItem::Column { .. } | SelectItem::Literal { .. } => true,
             // The select item a computed key is shown in: echoed from the key.
             SelectItem::RowExpr { .. } => plan.computed_keys.iter().any(|k| k.item == Some(i)),

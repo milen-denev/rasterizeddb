@@ -198,8 +198,7 @@ async fn javascript_functions_run_over_rows() {
     assert_eq!(rows(&c, "SELECT id, v FROM st ORDER BY id").await, ["1|q", "2|it's"]);
     let (_, message) = error(&c, "SELECT * FROM notarray()").await;
     assert!(message.contains("must return an array"), "{message}");
-    let (code, _) = error(&c, "SELECT nums(2)").await;
-    assert_eq!(code, "0A000");
+    assert_eq!(rows(&c, "SELECT nums(2)").await, ["1", "2"]);
 
     // Procedures.
     c.batch_execute("CREATE PROCEDURE jp(a int) LANGUAGE javascript AS 'if (a < 0) throw new Error(\"negative\")'")

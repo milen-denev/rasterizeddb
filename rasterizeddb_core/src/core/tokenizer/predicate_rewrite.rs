@@ -11077,6 +11077,12 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     let negate = out.last().map(|s| s == "\u{1}NOT").unwrap_or(false);
                     // Compared with 1, an integer answered for a truth value.
                     if let Some(said) = not_a_truth_value(&col, schema) {
+                        // `v betwen 1 AND 30`: a misspelt operator.
+                        if let Some(Tok::Word(next)) = toks.get(i + 1)
+                            && !["and", "or"].iter().any(|k| next.eq_ignore_ascii_case(k))
+                        {
+                            return Err(format!("syntax error at or near \"{next}\""));
+                        }
                         let clause = if negate { "NOT" } else { clause_around(&toks, i) };
                         return Err(format!("argument of {clause} must be type boolean, not type {said}"));
                     }

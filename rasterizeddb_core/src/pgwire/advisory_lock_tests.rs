@@ -391,9 +391,9 @@ async fn a_prepared_transaction_holds_its_locks_to_its_outcome() {
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
 
-/// A block that dropped a column, or changed a type so that values are lost,
-/// is not prepared: a ROLLBACK PREPARED has nothing to put them back from.
-/// Other DDL is, as is what a savepoint undid or a table the block made.
+/// A block that changed the schema is not prepared: a ROLLBACK PREPARED has
+/// nothing to undo it from, and a start would undo it before the outcome is
+/// known. One whose change a savepoint undid is.
 #[cfg(feature = "sharding_2pc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
@@ -414,6 +414,11 @@ async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
         &["ALTER TABLE d ALTER COLUMN a TYPE INT USING length(a)"],
         &["ALTER TABLE d ALTER COLUMN b SET DATA TYPE INT"],
         &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(10,1)"],
+        &["ALTER TABLE d ADD COLUMN x INT"],
+        &["ALTER TABLE d ALTER COLUMN n DROP DEFAULT"],
+        &["ALTER TABLE d DROP CONSTRAINT pos"],
+        &["ALTER TABLE d ALTER COLUMN n TYPE BIGINT"],
+        &["CREATE TABLE made (id INT PRIMARY KEY, a TEXT)", "ALTER TABLE made DROP COLUMN a"],
         // What follows does not hide it.
         &["ALTER TABLE d DROP COLUMN a", "ALTER TABLE d RENAME TO e", "SAVEPOINT p", "ALTER TABLE e ADD COLUMN y INT", "ROLLBACK TO p"],
     ] {
@@ -427,15 +432,8 @@ async fn a_block_whose_values_could_not_come_back_is_not_prepared() {
         assert_eq!(cell(&db, &mut s, row).await, "kept|7.125|5", "{}", sqls[0]);
     }
     for sqls in [
-        &["ALTER TABLE d ADD COLUMN x INT"][..],
-        &["ALTER TABLE d DROP COLUMN IF EXISTS nosuch"],
-        &["ALTER TABLE d ALTER COLUMN n DROP DEFAULT"],
-        &["ALTER TABLE d DROP CONSTRAINT pos"],
-        &["ALTER TABLE d ALTER COLUMN n TYPE BIGINT"],
-        &["ALTER TABLE d ALTER COLUMN b TYPE NUMERIC(12,3)"],
-        &["ALTER TABLE d ALTER COLUMN a TYPE VARCHAR(40)"],
-        &["SAVEPOINT p", "ALTER TABLE d DROP COLUMN a", "ROLLBACK TO p"],
-        &["CREATE TABLE made (id INT PRIMARY KEY, a TEXT)", "ALTER TABLE made DROP COLUMN a"],
+        &["SAVEPOINT p", "ALTER TABLE d DROP COLUMN a", "ROLLBACK TO p"][..],
+        &["SAVEPOINT p", "CREATE TABLE made (id INT PRIMARY KEY)", "ROLLBACK TO p"],
     ] {
         ok(&db, &mut s, "BEGIN").await;
         ok(&db, &mut s, "UPDATE d SET a = 'undone' WHERE id = 1").await;

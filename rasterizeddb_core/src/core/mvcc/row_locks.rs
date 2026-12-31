@@ -85,6 +85,9 @@ enum Space {
 
 #[derive(Default)]
 struct Inner {
+    /// How often an owner gave marks back and went on
+    /// ([`RowLocks::forget_marks_since`]), until it ends.
+    gave_back: HashMap<TxId, u64>,
     /// Every name a lock has been taken under, so the maps key on a `u32`
     /// rather than an owned `String` per lock.
     ///
@@ -351,6 +354,11 @@ impl Inner {
     /// Drops the marks `owner` made after `point` ([`RowLocks::marks_so_far`]).
     fn forget_marks_since(&mut self, owner: TxId, point: &MarkPoint) {
         let before = |table: &str| point.rows.iter().find(|(t, _)| **t == *table).map_or(0, |(_, n)| *n);
+        let more_tables = self.table_marks.get(&owner).is_some_and(|marks| marks.iter().any(|m| !point.tables.contains(&m.table)));
+        let more_rows = self.marked_by.get(&owner).is_some_and(|marked| marked.iter().any(|(t, keys)| keys.len() > before(t)));
+        if more_tables || more_rows {
+            *self.gave_back.entry(owner).or_default() += 1;
+        }
         if let Some(marks) = self.table_marks.get_mut(&owner) {
             marks.retain(|m| point.tables.contains(&m.table));
             if marks.is_empty() {
@@ -1453,6 +1461,14 @@ impl RowLocks {
         self.lock().forget_marks_since(owner, point);
     }
 
+    /// How often `tx`'s owner has given marks back. Who met one of them waits
+    /// for the owner's end, and tries again when this has grown: the owner may
+    /// be waiting for it by now.
+    pub fn gave_back(&self, tx: TxId) -> u64 {
+        let owner = self.owner_of(tx);
+        self.lock().gave_back.get(&owner).copied().unwrap_or(0)
+    }
+
     /// Gives back a row lock `tx` took and will not keep (a `SKIP LOCKED` or
     /// `NOWAIT` that met a fast-path writer after taking it).
     pub fn release_row(&self, table: &str, key: &[u8], tx: TxId) {
@@ -1512,6 +1528,7 @@ impl RowLocks {
         self.clear_waiting_owner(id);
         self.table_locks.release_owner(owner);
         let mut inner = self.lock();
+        inner.gave_back.remove(&id);
         inner.forget_marks(id);
         if !inner.owned.contains_key(&id) {
             return;
@@ -2122,6 +2139,25 @@ mod tests {
         assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), Some(owner));
         locks.forget_ended_marks(owner, DEAD);
         assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), None);
+    }
+
+    /// Who waits for a writer is told when it gives marks back, and nothing
+    /// of it is left when the writer ends. Mutation: it is not counted.
+    #[test]
+    fn marks_given_back_are_counted_until_the_owner_ends() {
+        let locks = RowLocks::default();
+        let writer = 10;
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], writer, LIVE), Ok(Marked::Rows));
+        let point = locks.marks_so_far(writer);
+        locks.forget_marks_since(writer, &point);
+        assert_eq!(locks.gave_back(writer), 0, "nothing was given back");
+        assert_eq!(locks.mark_row_writes("t", &[&[2u8][..]], writer, LIVE), Ok(Marked::Rows));
+        locks.forget_marks_since(writer, &point);
+        assert_eq!(locks.gave_back(writer), 1);
+        assert_eq!(locks.row_writer_on("t", &[1], 20, LIVE), Some(writer));
+        assert_eq!(locks.row_writer_on("t", &[2], 20, LIVE), None);
+        locks.release_owner(LockOwner::block(writer).unwrap());
+        assert_eq!(locks.gave_back(writer), 0);
     }
 
     /// Mutation: the owner answered before its alias: a wait for a row a `DO`

@@ -384,6 +384,15 @@ pub(crate) fn mark_read(database: u64, name: &str, table: &str) {
     FLOORED.entry(floor_key(database, name, table)).or_insert(false);
 }
 
+/// Keeps `table` counted as read ([`is_read`]) across a [`restart`] of
+/// `name`: one that was a partition when it got its ids and is none now. A
+/// `RESTART IDENTITY` of the parent begins at 1 whatever it holds. Only for
+/// one that was read before the restart: the counter a rollback puts back is
+/// above its rows then.
+pub(crate) fn keep_read(database: u64, name: &str, table: &str) {
+    FLOORED.entry(floor_key(database, name, table)).or_insert(false);
+}
+
 /// Forgets every floor mark `table` holds in `database`, on any sequence:
 /// for a table dropped or renamed. The marks are by name, so a table that
 /// later takes the name (created, or renamed onto it) would otherwise find

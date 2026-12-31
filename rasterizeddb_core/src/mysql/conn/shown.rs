@@ -391,7 +391,9 @@ impl Session {
                 .iter()
                 .map(|n| {
                     let name = translate::string_sql(crate::sqlcompat::ident_sql(n).as_bytes());
-                    format!("has_any_column_privilege({name}, 'SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER, TRUNCATE')")
+                    format!(
+                        "has_any_column_privilege({name}, 'SELECT, INSERT, UPDATE, REFERENCES') OR has_table_privilege({name}, 'DELETE, TRIGGER, TRUNCATE')"
+                    )
                 })
                 .collect();
             let rows = self.read_guarded(&format!("SELECT {}", calls.join(", ")), false).await?;

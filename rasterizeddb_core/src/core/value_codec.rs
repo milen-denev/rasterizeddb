@@ -2118,18 +2118,6 @@ pub fn array_element_counted(raw: &[u8], n: i64) -> Option<Option<Vec<u8>>> {
     Some(at.and_then(|at| elements.get(at).copied()).flatten().map(<[u8]>::to_vec))
 }
 
-/// The first element of a one-dimensional array, or the first array of an
-/// array of them, as text; `Some(None)` when it is NULL or there is none.
-pub fn array_first(raw: &[u8]) -> Option<Option<Vec<u8>>> {
-    let (oid, dims, elements) = decode_array_dims(raw)?;
-    if dims.len() < 2 {
-        return Some(elements.first().copied().flatten().map(<[u8]>::to_vec));
-    }
-    let each: usize = dims[1..].iter().product();
-    let first = build_array_dims(oid, &dims[1..], elements.iter().take(each).copied());
-    Some(Some(format_array(&first)?.into_bytes()))
-}
-
 /// `raw[lo:hi][lo:hi]…`, clamped to the array, as PostgreSQL slices one:
 /// empty when nothing is left or there are more bounds than dimensions, whole
 /// in the dimensions no bounds are given for. A bound left out is `None`. The
@@ -4658,8 +4646,6 @@ mod tests {
         assert_eq!(joined("{}", "{{3}}").unwrap(), "{{3}}");
         assert!(joined("{{1,2}}", "{{3}}").is_err());
         assert!(joined("{{1,2}}", "{3}").is_err());
-        assert_eq!(super::array_first(&read("{{1,2},{3,4}}")), Some(Some(b"{1,2}".to_vec())));
-        assert_eq!(super::array_first(&read("{7,8}")), Some(Some(b"7".to_vec())));
     }
 
     /// Each against PostgreSQL 17: `INSERT INTO t (v text) VALUES (<raw>)`
