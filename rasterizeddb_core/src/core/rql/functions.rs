@@ -5185,7 +5185,7 @@ async fn inline_calls_of(
                     if acl.is_none() {
                         acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
                     }
-                    let inner = outermost_or_nested_calls(&text[call.span.clone()], &known);
+                    let inner = routine_calls(database, &text[call.span.clone()], tx).await?;
                     for inner in inner {
                         let found = load(database, Some(&inner.name), tx).await.map_err(|e| ("XX000", e))?;
                         for routine in found.iter().filter(|r| r.kind == RoutineKind::Function && r.takes(inner.args.len())) {
