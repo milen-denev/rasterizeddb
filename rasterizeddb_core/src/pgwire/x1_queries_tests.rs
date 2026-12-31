@@ -221,3 +221,32 @@ async fn what_is_kept_calls_the_function_it_was_made_with() {
     ])
     .await;
 }
+
+/// An array of constants is read as a list is: by a key or an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_array_of_constants_is_read_as_a_list() {
+    agree(&[
+        ("create table ks(id int primary key, k bigint, s text, v varchar(5))", &[]),
+        ("insert into ks select g, nullif(g%7,3), 's'||(g%5), 'v'||(g%4) from generate_series(1,200) g", &[]),
+        ("create index ksk on ks(k)", &[]),
+        ("select id from ks where id = any(array[5,7,900,-1]) order by 1", &["5", "7"]),
+        ("select count(*) from ks where k = any(array[1,2])", &["58"]),
+        ("select count(*) from ks where k <> all(array[1,2])", &["113"]),
+        ("select count(*) from ks where not k = any(array[1,2])", &["113"]),
+        ("select count(*) from ks where not (k <> all(array[1,2]))", &["58"]),
+        ("select count(*) from ks where (k = any(array[1,2])) is null", &["29"]),
+        ("select count(*) from ks where k = any(array[1,null])", &["29"]),
+        ("select count(*) from ks where k <> all(array[1,null])", &["0"]),
+        ("select count(*) from ks where s = any(array['s1','s''2','s3']) and v = some(array['v1','v2','vlonger'])", &["40"]),
+        ("select count(*) from ks where id between 1 and 50 and k = any(array[1,2]::int[]) or id = any(array[60,61]::bigint[])", &["17"]),
+        ("select count(*) from ks where id = any(array[1,3000000000])", &["1"]),
+        ("select a.id from ks a join ks b on b.id = a.id + 1 where a.id = any(array[1,2]) and b.k = any(array[2,3]) order by 1", &["1"]),
+        ("select id from ks where id = any(cast('{5,7}' as int[])) order by 1", &["5", "7"]),
+        ("select count(*) from ks where id = any(cast('{}' as int[]))", &["0"]),
+        ("select count(*) from ks where s = any(cast('{s1,\"s2\",null}' as text[])) and k <> all(array[1,2])", &["45"]),
+        ("select count(*) from ks where s <> all(cast('{s1,null}' as text[]))", &["0"]),
+        ("update ks set k = 100 where id = any(array[1,2,3]) returning id", &["1", "2", "3"]),
+        ("delete from ks where id = any(array[1,4]) returning k", &["4", "100"]),
+    ])
+    .await;
+}

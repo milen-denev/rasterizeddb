@@ -3690,6 +3690,7 @@ pub fn rewrite_scan_where(
     // lifted on its own. Expanding again inside `rewrite_where` finds nothing.
     // `s ~ 'x'`, `s ~* 'x'`, `!~`, `!~*`: the `regexp_like` comparison
     // they mean, which the evaluator answers.
+    let clause = &super::array_lists::rewrite(clause, schema);
     let clause = &date_columns_against_stamp_constants(clause, schema);
     let lowered = normalize_where_shapes(clause, schema);
     let lowered = crate::core::rql::check::matches_of_a_where(&lowered)?;

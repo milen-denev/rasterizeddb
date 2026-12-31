@@ -117,6 +117,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A large `INSERT … SELECT` or `CREATE TABLE … AS` into such a table stores its rows many at a time** too (`RDB_INSERT_LANE=0` turns it off), and a large `UPDATE` or `DELETE` writes its rows many at a time (`RDB_WRITE_RUNS=0`).
 - **The rows of `INSERT … SELECT` and of an `INSERT` of many rows are also stored together** in partitioned tables, beside foreign keys and generated columns, and with `RETURNING` or `ON CONFLICT DO NOTHING`. `UPDATE … FROM` and `MERGE` write their rows in batches.
 - **Correlated subqueries that look rows up by a key ask for many at once**, also by text and by keys of several columns.
+- **`k = ANY (ARRAY[5, 7])` and `k <> ALL (ARRAY[5, 7])`** over a whole-number or text column are read as `k IN (5, 7)` and `NOT IN`, by the key or an index, also in an `EXECUTE` with an array parameter.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
