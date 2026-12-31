@@ -2294,7 +2294,8 @@ async fn a_long_computation_ends_with_its_statements_time() {
         assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2", "after {sql}");
     }
     // These may meet a limit on their size first: a statement's error too.
-    let nested = (0..16).fold("'a'".to_string(), |x, _| format!("(({x})::text LIKE ANY ('{{x,y}}'))"));
+    // (Each level doubles the text: fewer where the build is not optimised.)
+    let nested = (0..if cfg!(debug_assertions) { 14 } else { 16 }).fold("'a'".to_string(), |x, _| format!("(({x})::text LIKE ANY ('{{x,y}}'))"));
     let phrase = "SELECT to_tsvector('simple', repeat('a ', 16000)) @@ (repeat('a <-> ', 3000) || 'b')::tsquery";
     for sql in ["SELECT fib(40)".to_string(), format!("SELECT {nested}"), phrase.to_string()] {
         let began = std::time::Instant::now();
