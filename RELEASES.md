@@ -186,6 +186,9 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **MySQL's `SHOW PROCESSLIST` and `KILL` reach the sessions of every protocol**, `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
 - **SQL Server: a `WITH` stands before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, and may be what an `UPDATE` or a `DELETE` writes (`WITH c AS (SELECT *, ROW_NUMBER() OVER (…) AS rn FROM t) DELETE FROM c WHERE rn > 1`) where its table has a key. A write that keeps meeting changes of other sessions ends with error 1205.
 - **SQL Server: `UPDATE` and `DELETE` over a join write the joined rows and no others**, also with an outer join, a join in parentheses or a target that is not first in the `FROM`. `DELETE t FROM (t JOIN n ON …)` deleted every row of the table before.
+- **MySQL: a statement that names a table of another database runs there** (`UPDATE other.t SET …`), where the login may; 1.2.10 refused such a write. A statement over tables of two databases is refused (1235).
+- **MySQL: `INTERVAL 1 DAY` at the end of a selected value** is part of the value; its unit was taken for the column's name and the statement refused.
+- **SQL Server: `INSERT … SELECT` of one row without a `FROM`** writes `datetime2`, `datetimeoffset` and `time` columns with their seventh digit, also with a `WHERE NOT EXISTS (…)`; it was refused.
 - **MySQL: `UPDATE a JOIN b … SET b.x = …` writes `b`**; it wrote a column of `a` with that name. Assigning columns of both tables is refused, as is `USING (col)` in a `DELETE` of several tables. A `WITH` before `UPDATE` and `DELETE` takes joins, `ORDER BY` and `LIMIT`.
 - **Ledger (enterprise)**: `VERIFY LEDGER` runs beside writers and checks the history of versioned tables, and a new branch has the chain of its parent.
 

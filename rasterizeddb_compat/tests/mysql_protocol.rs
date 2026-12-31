@@ -2417,6 +2417,7 @@ async fn mysql_point_reads_take_the_express_lane() {
 /// a FROM is stored for the whole item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mysql_insert_select_without_from_stores_whole_items() {
+    use sqlx::Column;
     let s = start(MyAuth::Password);
     let mut c = mysql(&s).await;
     c.execute("CREATE TABLE due (id INT PRIMARY KEY, at DATETIME, t VARCHAR(80))").await.unwrap();
