@@ -1613,7 +1613,14 @@ async fn certified_order_child() {
     *first.lock().unwrap() = Some(update(2));
     let refused = send(&db, &mut s, "COMMIT").await.unwrap_err();
     assert!(refused.contains("08007"), "{refused}");
-    // (An entry after it is applied once it is.)
+    // (A row certified from before the block's entry would fail against its
+    // schema change.)
+    let since = std::time::Instant::now();
+    while !(db.has_table("late") && settled_through(certified::applied()) && side().await.contains(&4))
+        && since.elapsed() < std::time::Duration::from_secs(20)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     tokio::time::timeout(std::time::Duration::from_secs(60), group.propose_any(insert(16))).await.expect("it is applied").unwrap();
     assert_eq!((side().await, value(&db, 2).await, value(&db, 16).await), (vec![1, 2, 4], Some(20), Some(20)));
     assert!(db.has_table("late"));
