@@ -2668,7 +2668,7 @@ source) all run now and are no longer gaps. What is still missing:
   `OUT`, `INOUT` or `VARIADIC`; a `LANGUAGE javascript` function has no `OUT`
   or `VARIADIC` ones. Functions of one name are told apart by the number
   and the types of their arguments. A domain counts as its base type, and
-  versions before 1.2.10 do not run two functions of one name with as many
+  versions before 1.3.0 do not run two functions of one name with as many
   arguments, nor open a database in which a view, a policy, a default, a check
   or a unique index calls one of them.
   A function that cannot be written into the query (a loop, a write, an
@@ -2834,9 +2834,9 @@ Refused by name rather than run in part:
   name are made later, and `DROP FUNCTION` knows which one that is. Refused
   (0A000): a second function that takes just the arguments a kept call gives
   the first one, whose other parameters have defaults.
-  A server older than 1.2.10 does not open a data directory in which such a
+  A server older than 1.3.0 does not open a data directory in which such a
   call was told by the types of its arguments, and a Raft group takes one
-  once every member runs 1.2.10.
+  once every member runs 1.3.0.
 - **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
   and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
   1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:

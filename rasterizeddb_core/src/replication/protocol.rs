@@ -516,7 +516,7 @@ pub struct HelloAck {
     /// caller uses it to decide what to resend before sending anything new.
     pub applied: Vec<VectorEntry>,
     /// Which statements the answerer knows beside those of 1.2.9: the sum of
-    /// [`KNOWS_1_2_10`] and what later releases add. It is the answer that
+    /// [`KNOWS_1_3_0`] and what later releases add. It is the answer that
     /// says so because the caller is the one that sends statements.
     ///
     /// Written last, and read only when there are bytes left: 1.2.9 neither
@@ -526,7 +526,7 @@ pub struct HelloAck {
 }
 
 /// The statements of 1.3.0, in [`HelloAck::knows`].
-pub const KNOWS_1_2_10: u32 = 1;
+pub const KNOWS_1_3_0: u32 = 1;
 
 impl HelloAck {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -1417,7 +1417,7 @@ mod tests {
             codec: Codec::None,
             clock: 5678,
             applied: vec![VectorEntry { origin: 3, seq: 17 }],
-            knows: KNOWS_1_2_10,
+            knows: KNOWS_1_3_0,
         };
         let mut buf = Vec::new();
         ack.encode(&mut buf);

@@ -202,7 +202,7 @@ impl PeerHandle {
 
     /// Whether it has said that it knows the statements of 1.3.0.
     pub fn knows_1_2_10(&self) -> bool {
-        self.knows.load(Ordering::Relaxed) & u64::from(super::protocol::KNOWS_1_2_10) != 0
+        self.knows.load(Ordering::Relaxed) & u64::from(super::protocol::KNOWS_1_3_0) != 0
     }
 
     pub fn acked_seq(&self) -> u64 {
