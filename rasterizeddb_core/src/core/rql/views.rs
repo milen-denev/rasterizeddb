@@ -1337,7 +1337,7 @@ fn retarget(sql: &str, from: &str, to: &str) -> String {
 pub fn query_deps(query: &str) -> Vec<String> {
     let ctes = cte_names(query);
     let mut out: Vec<String> = Vec::new();
-    for r in crate::core::rql::lock_set::relation_references(query) {
+    for r in crate::core::rql::lock_set::relations_meant(query) {
         let lower = r.name.to_ascii_lowercase();
         if !ctes.contains(&lower) && !out.contains(&lower) {
             out.push(lower);
@@ -2442,5 +2442,6 @@ mod tests {
     fn a_ctes_name_is_no_dependency() {
         assert_eq!(query_deps("WITH v AS (SELECT * FROM t) SELECT * FROM v JOIN u ON true"), vec!["t", "u"]);
         assert_eq!(query_deps("SELECT * FROM (WITH w AS (SELECT 1) SELECT * FROM w) z, s"), vec!["s"]);
+        assert_eq!(query_deps("SELECT * FROM ONLY t JOIN ONLY u ON true"), vec!["t", "u"]);
     }
 }

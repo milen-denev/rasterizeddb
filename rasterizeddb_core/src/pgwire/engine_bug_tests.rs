@@ -2477,9 +2477,9 @@ async fn a_sequence_is_made_and_altered_in_a_block() {
     tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
 }
 
-/// A sequence that a block drops, alters or renames is every other session's
-/// until it commits: they were given its values from 1 again, and after a
-/// rollback those handed out meanwhile were handed out a second time.
+/// Another session's `nextval` of a sequence that a block drops, alters or
+/// renames waits for the block's end, as in PostgreSQL (the locks of the two
+/// conflict), and then gives the next value: none is given a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sequence_changed_in_a_block_repeats_no_value() {
     let db = db().await;
@@ -2492,13 +2492,23 @@ async fn a_sequence_changed_in_a_block_repeats_no_value() {
         for (n, change) in [(2, "DROP SEQUENCE f"), (4, "ALTER SEQUENCE f OWNED BY NONE"), (6, "ALTER SEQUENCE f MAXVALUE 900")] {
             ok(&db, &mut s, "BEGIN").await;
             ok(&db, &mut s, change).await;
-            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
-            ok(&db, &mut s, "ROLLBACK").await;
+            let ending = std::sync::atomic::AtomicBool::new(false);
+            tokio::join!(
+                async {
+                    assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
+                    assert!(ending.load(std::sync::atomic::Ordering::SeqCst), "{change}: did not wait");
+                },
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    ending.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ok(&db, &mut s, "ROLLBACK").await;
+                }
+            );
             assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n + 1), "{change}");
         }
         ok(&db, &mut s, "BEGIN").await;
         ok(&db, &mut s, "ALTER SEQUENCE f RENAME TO g").await;
-        assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(8));
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(8));
         assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(9));
         ok(&db, &mut s, "COMMIT").await;
         assert!(rows(&db, &mut other, "SELECT nextval('f')").await.is_err());

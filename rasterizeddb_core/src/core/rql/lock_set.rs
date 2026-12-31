@@ -1186,6 +1186,14 @@ pub fn relation_references(sql: &str) -> Vec<RelationRef> {
         .collect()
 }
 
+/// [`relation_references`] without the `ONLY` before a relation, which is told
+/// too for a table that may have the name: for who asks what is not there.
+pub(crate) fn relations_meant(sql: &str) -> Vec<RelationRef> {
+    let mut all = relation_references(sql);
+    all.retain(|r| r.name != "only" || !sql[r.span.clone()].eq_ignore_ascii_case("ONLY"));
+    all
+}
+
 /// The tables the `MERGE`s of `sql` write, which [`relation_references`] does
 /// not tell.
 pub(crate) fn merge_targets(sql: &str) -> Vec<String> {

@@ -430,7 +430,7 @@ pub(super) fn foresee(sql: &str, known: &Known<'_>) -> Option<(&'static str, Str
         }
     }
     // The relations, as they are written.
-    for reference in crate::core::rql::lock_set::relation_references(sql) {
+    for reference in crate::core::rql::lock_set::relations_meant(sql) {
         if sql.get(reference.span.clone())?.contains('.') || reference.name.starts_with("__") {
             return None;
         }

@@ -1144,6 +1144,10 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
             !r.is_written() && VALUES.iter().any(|v| sql[r.span.clone()].eq_ignore_ascii_case(v))
         }));
     }
+    // Those of `ROWS FROM (…)` are read there as the calls they are
+    // (`table_functions`).
+    let together = rows_from_items(sql);
+    found.retain(|f| !together.contains(&f.span.start));
     for f in found {
         let call = &sql[f.span.clone()];
         let lower = f.name.to_ascii_lowercase();
@@ -1224,6 +1228,39 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         edits.push((f.span.start, end, format!("{lateral}(SELECT {call} AS {column}{numbered}) {alias}")));
     }
     if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// Where each item of the `ROWS FROM (a(…), b(…))`s of `sql` begins.
+fn rows_from_items(sql: &str) -> Vec<usize> {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    if !contains_ignore_ascii_case(sql, b"rows") {
+        return Vec::new();
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut starts = Vec::new();
+    for i in 0..toks.len() {
+        if !is_kw(&toks[i], "ROWS")
+            || !toks.get(i + 1).is_some_and(|t| is_kw(t, "FROM"))
+            || toks.get(i + 2) != Some(&Tok::Punct('('))
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        for at in i + 2..toks.len() {
+            match toks[at] {
+                Tok::Punct('(' | '[') => depth += 1,
+                Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if depth == 1 && matches!(toks[at], Tok::Punct('(' | ',')) {
+                starts.extend(spans.get(at + 1).map(|span| span.start));
+            }
+        }
+    }
+    starts
 }
 
 /// Whether `text` has a word that may be a column: one that is no call, no
@@ -12681,6 +12718,16 @@ mod tool_spelling_tests {
         assert_eq!(seen("SELECT s FROM string_to_array('a,b', ',') s"), "SELECT s FROM (SELECT string_to_array('a,b', ',') AS s) s");
         assert_eq!(seen("SELECT * FROM upper('a') AS u(x)"), "SELECT * FROM (SELECT upper('a') AS x) u");
         assert_eq!(seen("SELECT * FROM lower('A')"), "SELECT * FROM (SELECT lower('A') AS lower) lower");
+        for whole in [
+            "SELECT * FROM ROWS FROM (abs(-1), upper('x')) AS r(a, b)",
+            "SELECT * FROM t, ROWS FROM (generate_series(1, 3), upper('x'))",
+        ] {
+            assert_eq!(seen(whole), whole);
+        }
+        assert_eq!(
+            seen("SELECT * FROM ROWS FROM (abs(-1), upper('x')) r, lower('A') l"),
+            "SELECT * FROM ROWS FROM (abs(-1), upper('x')) r, (SELECT lower('A') AS l) l"
+        );
         assert_eq!(seen("SELECT x FROM t, nextval('s') x WHERE a"), "SELECT x FROM t, (SELECT nextval('s') AS x) x WHERE a");
         // (A column of the query around it, where it stands first.)
         assert_eq!(seen("SELECT * FROM upper(t.a) u"), "SELECT * FROM (SELECT upper(t.a) AS u) u");
