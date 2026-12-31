@@ -786,6 +786,8 @@ async fn a_policys_and_an_indexs_function_reads_no_catalogue() {
         "CREATE FUNCTION rules(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM public.__rdb_policy)'",
         "CREATE FUNCTION nested(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT acl($1)'",
         "CREATE FUNCTION definer(INT) RETURNS boolean LANGUAGE sql IMMUTABLE SECURITY DEFINER AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
+        "CREATE FUNCTION one(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
+        "CREATE FUNCTION one(TEXT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true'",
         "CREATE VIEW seen AS SELECT acl(1) AS b",
         "CREATE FUNCTION viewed(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT bool_and(b) FROM seen'",
         "CREATE FUNCTION fine(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'",
@@ -796,7 +798,7 @@ async fn a_policys_and_an_indexs_function_reads_no_catalogue() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for f in ["acl", "pw", "bodies", "rules", "nested", "definer", "viewed"] {
+    for f in ["acl", "pw", "bodies", "rules", "nested", "definer", "one", "viewed"] {
         ok(&db, &mut s, &format!("CREATE POLICY p ON kept FOR SELECT USING ({f}(a))")).await;
         for sql in ["SELECT * FROM kept", "SELECT count(*) FROM kept WHERE id = 1"] {
             let e = refused(&db, &mut s, sql).await;
