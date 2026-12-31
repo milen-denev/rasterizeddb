@@ -275,15 +275,17 @@ async fn run_here(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<
 /// the others: all that is kept of its time is written anew, after the `DROP`,
 /// whose row in the partition catalogue the second node waits for. Whoever is
 /// last, the rows are there once.
-async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[(&str, &Rollup)], name: &str, from: i64) -> Result<(), Failure> {
+async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[(&str, &Rollup)], names: &[String], from: i64) -> Result<(), Failure> {
     let stage = |at: usize| format!("rdb_kept_{at}");
     for (at, (view, r)) in rollups.iter().enumerate() {
         let before = format!("CREATE TEMP TABLE {} AS SELECT * FROM {} WHERE part = {from} AND kept", stage(at), quote_ident(&r.store));
         run_here(database, own, &before).await?;
         let staged = Rollup { store: stage(at), ..(*r).clone() };
-        fill(database, own, view, &staged, name, from, true).await?;
+        for name in names {
+            fill(database, own, view, &staged, name, from, true).await?;
+        }
     }
-    own.run(&format!("DROP TABLE {}", quote_ident(name))).await?;
+    drop_them(own, names).await?;
     for (at, (_, r)) in rollups.iter().enumerate() {
         let (store, columns) = (quote_ident(&r.store), r.kept_columns().join(", "));
         own.run(&format!("DELETE FROM {store} WHERE part = {from}")).await?;
@@ -293,8 +295,16 @@ async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[(&str,
     Ok(())
 }
 
+async fn drop_them(own: &mut Own, names: &[String]) -> Result<(), Failure> {
+    for name in names {
+        own.run(&format!("DROP TABLE {}", quote_ident(name))).await?;
+    }
+    Ok(())
+}
+
 /// Drops partition `name` of `table` with its groups kept in `rollups`, in
-/// one transaction of `own`, which the caller ends if this fails.
+/// one transaction of `own`, which the caller ends if this fails. With an
+/// owner that policies hold, its whole stretch of time goes at once.
 pub(super) async fn keep(
     database: &Arc<Database>,
     own: &mut Own,
@@ -305,15 +315,28 @@ pub(super) async fn keep(
     let Some(view) = database.schema_view(table) else { return Ok(()) };
     let fields = visible_fields(view.schema());
     drop(view);
-    let parent = dp::load(database, table, |key| field(&fields, key).and_then(Kind::of), None).await.map_err(engine)?;
-    let partitions = parent.as_ref().and_then(rollups::partitions_of).unwrap_or_default();
-    let Some((_, from, _)) = partitions.into_iter().find(|p| p.0 == name) else { return Ok(()) };
     let mut turns = Vec::new();
     for (_, r, _) in rollups {
         turns.push(making(database.id, &r.store).lock_owned().await);
     }
+    // Looked up once no look can aggregate another one.
+    let parent = dp::load(database, table, |key| field(&fields, key).and_then(Kind::of), None).await.map_err(engine)?;
+    let partitions = parent.as_ref().and_then(rollups::partitions_of).unwrap_or_default();
+    let Some((from, to)) = partitions.iter().find(|p| p.0 == name).map(|p| (p.1, p.2)) else { return Ok(()) };
+    // The store's rows of a stretch do not say which of its partitions (one
+    // for each `partition_by` bucket) they are of. Where they are kept as
+    // they are, one that stayed would be read beside its own rows as soon as
+    // it is not known any more that the store has them. The buckets are cut
+    // at the same instants, so the others are past the retention too. (One
+    // that ends later, should there be any, is not and stays.)
+    let names: Vec<String> = match rollups.iter().any(|(_, _, held)| *held) {
+        true => partitions.into_iter().filter(|p| p.1 == from && p.2 <= to).map(|p| p.0).collect(),
+        false => vec![name.to_string()],
+    };
     own.run("BEGIN").await?;
-    own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
+    for name in &names {
+        own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
+    }
     let mut anew = Vec::new();
     for (view, r, held) in rollups {
         // Not read again for an owner its policies hold (`refresh`): what
@@ -330,18 +353,20 @@ pub(super) async fn keep(
             continue;
         }
         own.run(&forget(r, from)).await?;
-        fill(database, own, view, r, name, from, true).await?;
+        for name in &names {
+            fill(database, own, view, r, name, from, true).await?;
+        }
     }
     match anew.is_empty() {
-        true => own.run(&format!("DROP TABLE {}", quote_ident(name))).await?,
-        false => keep_for_all(database, own, &anew, name, from).await?,
+        true => drop_them(own, &names).await?,
+        false => keep_for_all(database, own, &anew, &names, from).await?,
     }
     // The store has no rows any more of the other partitions of its stretch
     // (`partition_by` buckets), unless all were kept as they are. Before the
     // COMMIT: until a look aggregates them they are read as they are.
     for (_, r, held) in rollups {
         if let Some(mut known) = database.views.rollups.get_mut(&r.store) {
-            known.retain(|other, s| if *held { other != name } else { s.from != from });
+            known.retain(|other, s| if *held { !names.contains(other) } else { s.from != from });
         }
     }
     own.run("COMMIT").await

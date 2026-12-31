@@ -468,9 +468,9 @@ CREATE MATERIALIZED VIEW events_hourly WITH (refresh = 'continuous', refresh_eve
 - **Retention:** when `retention` drops a partition, the view keeps its partials, so the view still covers it. `ALTER TABLE … DROP PARTITIONS OLDER THAN` is different: it takes the partition's rows out of the view as well.
 - **Beside replication peers:** each node aggregates the partitions it has for itself, and what a view keeps of a dropped partition is sent to the peers. Bring every node to 1.2.10, because a 1.2.9 node sends its aggregates too.
 - **Sources:** works on analytics tables partitioned by time alone, and on those that also set `partition_by`. The source cannot be dropped while the view exists. `RENAME COLUMN` on the source rewrites the view, which keeps its own column names. It is refused (`0A000`) when the view already groups by an alias with the new name. `DROP COLUMN` of a column the view reads is refused (`2BP01`); with `CASCADE` the view goes too.
-- **With `partition_by`, under row-level security:** where policies hold the view's owner, a
-  restart or a replication peer while retention drops the parts of one day can make the view
-  count a part twice until all parts of that day are dropped.
+- **With `partition_by`, under row-level security:** where policies hold the view's owner,
+  `retention` drops all parts of one stretch of time together, so a reader of one part delays
+  the others.
 - **The query:** one table, with `GROUP BY` or an aggregate, and optional `WHERE` and `HAVING`; or `SELECT DISTINCT` of columns.
 - **Aggregates it takes:** `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `count_if`, `arg_min`, `arg_max`, `min_by`, `max_by`, `first`, `last`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `count(DISTINCT x)`, `sum(DISTINCT x)` and `avg(DISTINCT x)`, each with an optional `FILTER`.
 - **`DISTINCT` values take space:** for `count`, `sum` and `avg` of `DISTINCT` values the view stores each different value of each group once for each partition. A column with very many different values makes the view large. Versions before 1.3.0 do not open a data directory that has such a view.

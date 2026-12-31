@@ -1187,7 +1187,9 @@ pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routi
     if let Some(refusal) = unknown_alias(&body[options..], routine) {
         return Some(refusal);
     }
-    let (code, message) = parse_plpgsql(&routine.body).err()?;
+    let Err((code, message)) = parse_plpgsql(&routine.body) else {
+        return plpgsql_statements::out_of_shape(&body[options..]).map(|message| ("42601", message));
+    };
     if let Some(message) = left_open(&message) {
         return Some((code, message));
     }
@@ -1206,6 +1208,15 @@ pub(crate) fn refused_where_written(routine: &crate::core::rql::functions::Routi
         || message.starts_with("value for parameter \"") && message.ends_with(" specified more than once")
         || message.ends_with("must be of type cursor or refcursor");
     (of_a_cursor || BEGINNINGS.iter().any(|b| message.starts_with(b))).then_some((code, message))
+}
+
+/// [`plpgsql_statements::out_of_shape`] of a `DO` block's body as written, one
+/// that parses.
+pub(crate) fn out_of_shape(body: &str) -> Option<Refusal> {
+    let body = without_comments(body);
+    let body = crate::core::sql_scan::normalize_string_literals(&body).ok()?;
+    let (options, _) = compile_options(&body).ok()?;
+    plpgsql_statements::out_of_shape(&body[options..]).map(|message| ("42601", message))
 }
 
 /// What PostgreSQL says of a body whose block does not end where the body

@@ -74,6 +74,81 @@ fn closes(text: &str) -> bool {
         && !text[word.len()..].trim_start().starts_with([':', '='])
 }
 
+/// What PostgreSQL refuses of a body that is read here all the same: a `;`
+/// with no statement before it, and a label after an `END` that is not its
+/// block's or loop's. Of a body that parses, without its comments and options.
+pub(crate) fn out_of_shape(body: &str) -> Option<String> {
+    let empty = || Some("syntax error at or near \";\"".to_string());
+    let body = body.trim_end();
+    // The blocks and loops that are open, each with its label.
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut label = None;
+    for piece in between_semicolons(body.strip_suffix(';').unwrap_or(body)) {
+        let mut rest = piece.trim();
+        loop {
+            if rest.is_empty() {
+                return empty();
+            }
+            let Some(length) = opening(rest) else { break };
+            if rest.starts_with("<<") {
+                label = Some(name_of(&rest[2..length - 2]));
+            } else {
+                match head(rest).as_str() {
+                    "BEGIN" | "LOOP" | "WHILE" | "FOR" | "FOREACH" => open.push(label.take()),
+                    // (The label before it is the block's.)
+                    "DECLARE" => {}
+                    _ => label = None,
+                }
+            }
+            rest = rest[length..].trim_start();
+        }
+        if head(rest) != "END" || !closes(rest) {
+            continue;
+        }
+        let after = rest[3..].trim();
+        let named = match head(after).as_str() {
+            "IF" | "CASE" => continue,
+            "LOOP" => after[4..].trim(),
+            _ => after,
+        };
+        let block = open.pop()?;
+        if named.is_empty() {
+            continue;
+        }
+        let named = name_of(named);
+        match block {
+            None => return Some(format!("end label \"{named}\" specified for unlabeled block")),
+            Some(block) if block != named => {
+                return Some(format!("end label \"{named}\" differs from block's label \"{block}\""));
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+/// `text` split at each `;` outside quotes, the empty pieces too.
+fn between_semicolons(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+        } else if let Some(end) = sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+        } else {
+            if bytes[i] == b';' {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// The name of the declaration that marks where the variables of a labelled
 /// block begin, its label standing as the type: no variable is called so.
 pub(crate) const LABEL: &str = "#label";
@@ -526,6 +601,34 @@ pub(crate) fn written_names(text: &str) -> Written {
 mod tests {
     use super::*;
     use crate::core::rql::triggers::parse_plpgsql;
+
+    #[test]
+    fn an_end_label_is_its_blocks_and_no_statement_is_empty() {
+        let near = "syntax error at or near \";\"";
+        for (body, said) in [
+            ("BEGIN PERFORM 1;; END", near),
+            ("BEGIN ; END", near),
+            ("BEGIN NULL; ; NULL; END", near),
+            ("BEGIN IF true THEN ; END IF; END", near),
+            ("DECLARE x int;; BEGIN NULL; END", near),
+            ("BEGIN NULL; END;;", near),
+            ("BEGIN NULL; END;", ""),
+            ("BEGIN PERFORM ';;', \";;\"; END ", ""),
+            ("BEGIN END", ""),
+            ("<<a>> BEGIN NULL; END b", "end label \"b\" differs from block's label \"a\""),
+            ("BEGIN NULL; END b", "end label \"b\" specified for unlabeled block"),
+            ("<<a>> DECLARE x int; BEGIN NULL; END a", ""),
+            ("<<\"A b\">> BEGIN NULL; END \"A b\"", ""),
+            ("BEGIN <<l>> LOOP EXIT l; END LOOP m; END", "end label \"m\" differs from block's label \"l\""),
+            ("BEGIN LOOP EXIT; END LOOP m; END", "end label \"m\" specified for unlabeled block"),
+            ("BEGIN FOR i IN 1..2 LOOP NULL; END LOOP i; END", "end label \"i\" specified for unlabeled block"),
+            ("BEGIN <<L>> WHILE true LOOP IF true THEN EXIT; ELSE NULL; END IF; END LOOP l; END", ""),
+            ("BEGIN BEGIN END x; END", "end label \"x\" specified for unlabeled block"),
+            ("BEGIN CASE 1 WHEN 1 THEN <<b>> BEGIN NULL; END b; ELSE NULL; END CASE; EXCEPTION WHEN others THEN NULL; END", ""),
+        ] {
+            assert_eq!(out_of_shape(body).unwrap_or_default(), said, "{body}");
+        }
+    }
 
     #[test]
     fn an_alias_is_written_out() {

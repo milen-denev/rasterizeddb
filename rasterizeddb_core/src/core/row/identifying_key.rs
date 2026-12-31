@@ -55,17 +55,6 @@ impl IdentifyingKey {
         self.fields.iter().map(|f| f.name.as_str())
     }
 
-    /// What a row is locked by: its key, or for one whose key holds a NULL
-    /// what all such rows are, since nothing tells them apart. More of them are
-    /// held than were asked for, and none is left out.
-    pub(crate) fn lock_key(&self, cells: &[&crate::core::row::row::Column]) -> Vec<u8> {
-        self.row_key(cells).unwrap_or_else(|_| Self::NULLS.to_vec())
-    }
-
-    /// [`Self::lock_key`] of a row whose key holds a NULL. (A key of these
-    /// bytes is locked with them.)
-    pub(crate) const NULLS: &'static [u8] = b"\0key\0of\0null\0";
-
     /// The bytes one row is locked and deduplicated by, from its key cells in
     /// [`Self::fields`] order: one column's stored bytes, exactly what a
     /// one-column key always used, or the framed tuple of several (each
@@ -109,25 +98,7 @@ impl IdentifyingKey {
             return Err(format!("{}{}{}", NULL_KEY.0, field.name, NULL_KEY.1));
         }
         let value = |i: usize, cell: &crate::core::row::row::Column| -> Vec<u8> {
-            let bytes = cell.data.into_slice();
-            if self.fields[i].db_type != crate::core::db_type::DbType::DECIMAL {
-                return bytes.to_vec();
-            }
-            let Some((mut v, own)) = crate::core::value_codec::split_decimal_cell(bytes) else {
-                // Past 38 digits: one form for one value here too.
-                return crate::core::rql::wide_numeric::canonical_wide_cell(bytes).unwrap_or_else(|| bytes.to_vec());
-            };
-            let mut scale = own.unwrap_or(self.scales[i]);
-            while scale > 0 && v % 10 == 0 {
-                v /= 10;
-                scale -= 1;
-            }
-            if v == 0 {
-                scale = 0;
-            }
-            let mut out = v.to_le_bytes().to_vec();
-            out.push(scale as u8);
-            out
+            keyed_bytes(&self.fields[i], self.scales[i], cell.data.into_slice())
         };
         if let [only] = cells {
             return Ok(value(0, only));
@@ -143,6 +114,100 @@ impl IdentifyingKey {
             }
         }
         Ok(out)
+    }
+}
+
+/// The bytes one key cell goes by: as stored, and a decimal by its value.
+fn keyed_bytes(field: &crate::core::row::schema::SchemaField, scale: u32, bytes: &[u8]) -> Vec<u8> {
+    if field.db_type != crate::core::db_type::DbType::DECIMAL {
+        return bytes.to_vec();
+    }
+    let Some((mut v, own)) = crate::core::value_codec::split_decimal_cell(bytes) else {
+        // Past 38 digits: one form for one value here too.
+        return crate::core::rql::wide_numeric::canonical_wide_cell(bytes).unwrap_or_else(|| bytes.to_vec());
+    };
+    let mut scale = own.unwrap_or(scale);
+    while scale > 0 && v % 10 == 0 {
+        v /= 10;
+        scale -= 1;
+    }
+    if v == 0 {
+        scale = 0;
+    }
+    let mut out = v.to_le_bytes().to_vec();
+    out.push(scale as u8);
+    out
+}
+
+/// What the rows of a table are locked by: the key, and for a row whose key
+/// holds a NULL, which names no row, what else it holds.
+///
+/// Those are the values of one version of the row, and that is enough. Whoever
+/// changes the row marks the version it replaces, which is the one everybody
+/// else sees until it commits, and after that a locking read reads again. Rows
+/// that are equal in all of [`Self::others`] share a lock: they wait for each
+/// other without need, and no conflict is missed.
+pub(crate) struct RowLockKey {
+    pub(crate) key: IdentifyingKey,
+    /// The columns a row is told by where its key is NULL, by name: a
+    /// partition may have them in another order than its parent. None in a
+    /// table whose key is never NULL.
+    pub(crate) others: Vec<crate::core::row::schema::SchemaField>,
+    scales: Vec<u32>,
+}
+
+impl RowLockKey {
+    /// What a locking read holds, shared, beside the locks of its rows once
+    /// rows whose key is NULL kept changing under it: no such row of the table
+    /// is written by another then. Its lock names the values it read, so a
+    /// writer that never paused was ahead of it each time. Such a writer marks
+    /// it with the row, and one that had before the reader came goes on.
+    pub(crate) const ANY_NULL: &'static [u8] = b"\0any\0null\0";
+
+    /// `None` for a table without a key: its rows are not locked one by one.
+    pub(crate) fn of(schema: &crate::core::row::schema::TableSchema) -> Option<RowLockKey> {
+        let key = identifying_key(schema)?;
+        let mut others = Vec::new();
+        if !key.names_every_row(schema) {
+            others = own_fields(schema);
+            others.retain(|f| compares_as_stored(f) && !key.names().any(|k| k.eq_ignore_ascii_case(&f.name)));
+            others.sort_by_cached_key(|f| f.name.to_ascii_lowercase());
+        }
+        let scales = others
+            .iter()
+            .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
+            .collect();
+        Some(RowLockKey { key, others, scales })
+    }
+
+    /// The lock key of the row with these cells: those of the key, then those
+    /// of [`Self::others`] as they are stored.
+    pub(crate) fn of_row(&self, cells: &[&crate::core::row::row::Column]) -> Vec<u8> {
+        let (key, others) = cells.split_at(cells.len().min(self.key.fields.len()));
+        self.key.row_key(key).unwrap_or_else(|_| self.of_null(others))
+    }
+
+    /// Whether the row with these cells ([`Self::of_row`]) has a NULL in its
+    /// key.
+    pub(crate) fn is_of_null(&self, cells: &[&crate::core::row::row::Column]) -> bool {
+        cells.iter().take(self.key.fields.len()).any(|c| c.column_type == crate::core::db_type::DbType::NULL)
+    }
+
+    /// [`Self::of_row`] of a row whose key holds a NULL. Of one length however
+    /// long its texts are. (Should a key have these bytes, it is locked with
+    /// the row.)
+    pub(crate) fn of_null(&self, others: &[&crate::core::row::row::Column]) -> Vec<u8> {
+        let mut values = Vec::new();
+        for ((field, scale), cell) in self.others.iter().zip(&self.scales).zip(others) {
+            let bytes = keyed_bytes(field, *scale, cell.data.into_slice());
+            values.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            values.extend_from_slice(&bytes);
+        }
+        let mut out = b"\0null\0".to_vec();
+        for seed in [0, 1] {
+            out.extend_from_slice(&crate::core::hash::xxh64(&values, seed).to_le_bytes());
+        }
+        out
     }
 }
 
