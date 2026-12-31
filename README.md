@@ -108,7 +108,6 @@ default = ["memory_pool_reuse", "replication_compression", "s3_backup",
 | `db_branching` | on | `CREATE BRANCH`, `RESET`/`PROMOTE`/`DROP BRANCH`, `SHOW BRANCH DIFF`, `MERGE BRANCH`, `AS OF`. Implies `s3_backup` |
 | `replication_compression` | on | Zstd on replication links; a node without it still interoperates, uncompressed |
 | `memory_pool_reuse` | on | Thread-local free lists in the buffer pool |
-| `enable_long_row` | off | Rows above the standard width cap |
 | `enable_data_verification` | off | Extra checksums on the read path |
 
 Replication itself needs no feature — it is compiled in and switched on with

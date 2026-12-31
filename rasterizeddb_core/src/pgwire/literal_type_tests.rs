@@ -32,7 +32,7 @@ async fn all(db: &Arc<Database>, s: &mut Session, on: &str, cases: &[(&str, Resu
 /// What follows a table's columns: a plain table, a columnar one, and one
 /// stored by column only.
 fn kinds() -> &'static [&'static str] {
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         &["", " USING columnar", " USING column_only"]
     } else {
         &[""]

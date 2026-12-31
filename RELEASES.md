@@ -31,6 +31,7 @@
 - **`CREATE FUNCTION` refuses what PostgreSQL refuses**: a type that does not exist, an option given twice, and a body whose last query gives other columns than are declared (`42P13`). Identity columns and column constraints are held to PostgreSQL's rules too, such as `NULL` beside `PRIMARY KEY`. Try your migrations on a copy first.
 - **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
 - **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
+- **A `CREATE TABLE` whose `DEFAULT` calls a function that reads a table the role may not read is refused** (`42501`). A view over such tables can be created, as in PostgreSQL: it is refused when it is read.
 
 **Statements and transactions**
 
@@ -43,6 +44,7 @@
 - **An `ON` names only the tables of its own join** (`42P01`): instead of `FROM a, b JOIN c ON c.x = a.x` write `FROM a CROSS JOIN b JOIN c ON …`. A column that two joined tables have needs its table's name, after a `USING` too (`42702`).
 - **Changes of policies, views and triggers wait for the statements that use the table.** Set a `lock_timeout` in migrations; one that ends with `55P03` can be run again.
 - **`FOR UPDATE` on a row table without a key locks the whole table**, and is refused there with `SKIP LOCKED` or under `REPEATABLE READ` (`0A000`). Give a table that serves as a queue a primary key.
+- **`nextval` waits for a transaction that has changed its sequence** with `ALTER SEQUENCE` or `TRUNCATE … RESTART IDENTITY` until it ends, as in PostgreSQL. Keep such transactions short.
 - **Some statements ask for a privilege** (`42501`): a foreign key for `REFERENCES` on the table it names, `LOCK TABLE` for one that fits its mode, `MERGE` for all that its clauses do. Roles that run migrations may need a `GRANT` first.
 - **A role needs `SELECT` on the columns that its `UPDATE`, `DELETE` or `INSERT … ON CONFLICT DO UPDATE` reads**, in `WHERE`, `SET` or `RETURNING`, and `UPDATE` for `ON CONFLICT DO UPDATE`, as in PostgreSQL. An `INSERT … RETURNING` reads the columns it returns, and `ON CONFLICT (id) DO NOTHING` those it names. Grant them to roles that only write, also behind an ORM that adds `RETURNING`.
 - **`VACUUM t` is for the owner of the table or a role with `MAINTAIN` on it.** For another role it warns and passes over the table, as in PostgreSQL, and `VACUUM FULL` without a table rewrites the tables that the role may maintain. Indexes, triggers, functions, types and sequences are changed and dropped by their owners.
@@ -51,6 +53,7 @@
 - **A `COPY … FROM` needs `INSERT` on the table also when no rows are sent** (`42501`), and a query in parentheses is no type of a `CREATE DOMAIN` (`42601`).
 - **A `WITH` holds queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE` only** (`42601`). Run other statements on their own.
 - **`COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared the transaction or a superuser** (`42501`), as in PostgreSQL. A transaction prepared before the upgrade is ended by a superuser.
+- **`PREPARE TRANSACTION` refuses a transaction that changed the schema** (`0A000`): a `ROLLBACK PREPARED` could not take a new or a renamed table back. Run schema changes in a transaction of their own.
 - **A table, view or function whose name holds a tab, a line break or a no-break space is refused** (`0A000`) for roles that are not superusers. Columns and aliases may have such names.
 - **A no-break space or another space outside ASCII between the words of a statement is a syntax error** (`42601`) for roles that are not superusers.
 - **Over the MySQL protocol, an account without `SELECT` on the `AUTO_INCREMENT` column gets no insert id from `ON DUPLICATE KEY UPDATE` or `REPLACE`.** Grant `SELECT` on that column where a program reads the id.
@@ -106,6 +109,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Columns may be `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole` or `regnamespace`.** The `reg` types show the object's name and follow its rename. Arrays may be of `oid` and `name`.
 - **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, the options of an identity column (`INCREMENT`, `START`, `CYCLE` and the rest), `REPLICA IDENTITY` in all its forms, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
 - **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from 1.2.9 that calls a `LANGUAGE sql` function again, so that it follows the function.
+- **`pg_prepared_xacts` lists the prepared transactions** of the database it is read in.
 - **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
 - **`pg_dump` keeps more**: privileges, also those of columns and the default ones, `INCLUDE` columns, `COLLATE "C"`, and `COST`, `ROWS` and `PARALLEL` of functions. Defaults are shown with their type, as PostgreSQL prints them.
 
@@ -118,6 +122,8 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
 - **A quoted parameter is not taken for a column in another case** in a `LANGUAGE sql` function or procedure: with a parameter `"ID"`, `WHERE id = "ID"` compared the column `id` with itself, so a query read, and an `UPDATE` or a `DELETE` wrote, every row.
 - **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
+- **An `INSERT … SELECT` without a `FROM` stores what its items give**, also where the first of them begins with a call such as `now()` or `gen_random_uuid()` and goes on with an operator or a cast.
+- **A `DO` block or a function that a timeout or a cancel request ends leaves nothing behind.**
 - **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, however many there are. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
 - **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
@@ -216,7 +222,6 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Before you go back to 1.2.9**, ask with `rasterizeddb --data-dir-oldest DIR` which version opens the directory ([docs/zero-downtime.md](docs/zero-downtime.md#going-back-to-an-older-version)). Drop defaults whose function reads a table, and take the settings off functions with `ALTER FUNCTION f(int) RESET ALL`. 1.2.9 fires a trigger that is switched off, and checks a `DEFERRABLE` key at once.
 - **Column-only tables, before you go back**: run `SET CONFIG analytics.delete_marks = off` in the `postgres` database, and then `VACUUM FULL` of each that has changed or deleted rows or was given a column with a `DEFAULT` ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
 
-## 1.2.10 (not released yet)
 ## 1.2.10 (2026-12-26)
 
 A release of corrections. It repairs faults that could lose or change stored data, checks the rights of roles in more places, and keeps the customers of a shared server further apart.

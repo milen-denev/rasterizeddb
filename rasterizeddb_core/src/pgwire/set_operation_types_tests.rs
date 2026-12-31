@@ -519,7 +519,7 @@ async fn set_operations_groups_and_windows_answer_as_postgresql() {
     all(&db, &mut s).await;
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_tables_answer_the_same() {
     for using in [" USING columnar", " USING column_only"] {

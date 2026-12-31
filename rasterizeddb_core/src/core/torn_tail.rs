@@ -95,7 +95,7 @@
 //!
 //! | file | stride |
 //! |---|---|
-//! | `<t>_pointers.db` | `ROW_POINTER_RECORD_LEN` (37; 108 with `enable_long_row`) |
+//! | `<t>_pointers.db` | `ROW_POINTER_RECORD_LEN` (37) |
 //! | `<t>_schema_FIELDS.db` | `SCHEMA_FIELD_SIZE` (153) |
 //! | `<t>_schema_FK.db` | `FOREIGN_KEY_SIZE` (519) |
 //! | `<t>_schema_DEF.db` | `COLUMN_DEFAULT_SIZE` (387) |

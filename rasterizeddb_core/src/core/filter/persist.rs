@@ -464,7 +464,7 @@ pub enum LoadReject {
     Version(u16),
     /// `ZONE_ROWS` changed: slot-to-zone arithmetic would differ.
     Geometry,
-    /// `enable_long_row` toggled: `slot = offset / RECORD_LEN` would differ, so
+    /// The pointer record's length changed: `slot = offset / RECORD_LEN` would differ, so
     /// every stored fingerprint describes the wrong row.
     RecordLen,
     /// Written by a different hash seed; every fingerprint would be meaningless.

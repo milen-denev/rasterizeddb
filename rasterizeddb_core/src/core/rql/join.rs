@@ -375,9 +375,6 @@ pub fn fetch_for(fields: &[SchemaField], schema: &SmallVec<[SchemaField; 20]>) -
 /// nothing.
 const NO_ROW: u32 = u32::MAX;
 
-#[cfg(feature = "enable_long_row")]
-const ROW_HEADER: usize = 8;
-#[cfg(not(feature = "enable_long_row"))]
 const ROW_HEADER: usize = 4;
 
 /// One relation's scanned rows.

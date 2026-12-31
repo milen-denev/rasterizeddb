@@ -68,9 +68,6 @@ pub type RowColumns = SmallVec<[Column; ROW_INLINE_COLUMNS]>;
 pub struct Row {
     pub position: u64,
     pub columns: RowColumns,
-    #[cfg(feature = "enable_long_row")]
-    pub length: u64,
-    #[cfg(not(feature = "enable_long_row"))]
     pub length: u32,
 }
 
@@ -137,9 +134,6 @@ impl Row {
     /// the bytes-mode query path so workers can serialize directly into a
     /// per-worker output buffer.
     pub fn extend_serialized(&self, out: &mut Vec<u8>) {
-        #[cfg(feature = "enable_long_row")]
-        const LEN_HEADER: usize = 8;
-        #[cfg(not(feature = "enable_long_row"))]
         const LEN_HEADER: usize = 4;
 
         // Per column: an 8-byte size, an 8-byte schema id, the data, and a
@@ -166,9 +160,6 @@ impl Row {
         unsafe {
             let mut p = out.as_mut_ptr().add(start);
 
-            #[cfg(feature = "enable_long_row")]
-            let header = (payload as u64).to_le_bytes();
-            #[cfg(not(feature = "enable_long_row"))]
             let header = (payload as u32).to_le_bytes();
 
             std::ptr::copy_nonoverlapping(header.as_ptr(), p, LEN_HEADER);
@@ -208,10 +199,6 @@ impl Row {
     pub fn from_vec(bytes: &[u8]) -> std::io::Result<Self> {
         let mut cursor = std::io::Cursor::new(bytes);
 
-        #[cfg(feature = "enable_long_row")]
-        let length = cursor.read_u64::<byteorder::LittleEndian>()?;
-
-        #[cfg(not(feature = "enable_long_row"))]
         let length = cursor.read_u32::<byteorder::LittleEndian>()?;
 
         let mut columns = SmallVec::new();
@@ -301,10 +288,6 @@ pub struct SerializedCells<'a> {
     bytes: &'a [u8],
     position: usize,
     end: usize,
-    /// The row's length header, as `Row::length` carries it.
-    #[cfg(feature = "enable_long_row")]
-    pub length: u64,
-    #[cfg(not(feature = "enable_long_row"))]
     pub length: u32,
 }
 
@@ -317,9 +300,6 @@ pub struct SerializedCells<'a> {
 /// or, with a large enough size, an allocation failure.
 pub fn serialized_cells(bytes: &[u8]) -> std::io::Result<SerializedCells<'_>> {
     let header = bytes.get(..ROW_LEN_HEADER).ok_or_else(truncated_row)?;
-    #[cfg(feature = "enable_long_row")]
-    let length = u64::from_le_bytes(header.try_into().unwrap());
-    #[cfg(not(feature = "enable_long_row"))]
     let length = u32::from_le_bytes(header.try_into().unwrap());
 
     let end = usize::try_from(length)
@@ -376,9 +356,6 @@ impl<'a> Iterator for SerializedCells<'a> {
     }
 }
 
-#[cfg(feature = "enable_long_row")]
-const ROW_LEN_HEADER: usize = 8;
-#[cfg(not(feature = "enable_long_row"))]
 const ROW_LEN_HEADER: usize = 4;
 
 /// Per column: an 8-byte size, an 8-byte schema id and a 1-byte type tag,
@@ -397,9 +374,6 @@ fn truncated_row() -> std::io::Error {
 #[inline]
 fn serialized_row_len(bytes: &[u8]) -> std::io::Result<usize> {
     let header = bytes.get(..ROW_LEN_HEADER).ok_or_else(truncated_row)?;
-    #[cfg(feature = "enable_long_row")]
-    let payload = u64::from_le_bytes(header.try_into().unwrap());
-    #[cfg(not(feature = "enable_long_row"))]
     let payload = u32::from_le_bytes(header.try_into().unwrap()) as u64;
     usize::try_from(payload)
         .ok()
@@ -481,9 +455,6 @@ pub fn extend_retyped(
     let kept_end = if kept == 0 { ROW_LEN_HEADER } else { cells[kept - 1].0 + 1 };
     let payload = kept_end - ROW_LEN_HEADER;
     out.reserve(ROW_LEN_HEADER + payload);
-    #[cfg(feature = "enable_long_row")]
-    out.extend_from_slice(&(payload as u64).to_le_bytes());
-    #[cfg(not(feature = "enable_long_row"))]
     out.extend_from_slice(&(payload as u32).to_le_bytes());
     let base = out.len();
     out.extend_from_slice(&row[ROW_LEN_HEADER..kept_end]);
@@ -502,9 +473,6 @@ pub fn extend_retyped(
 #[inline(always)]
 fn row_end(bytes: &[u8]) -> std::io::Result<usize> {
     let header = bytes.get(..ROW_LEN_HEADER).ok_or_else(truncated_row)?;
-    #[cfg(feature = "enable_long_row")]
-    let length = u64::from_le_bytes(header.try_into().unwrap());
-    #[cfg(not(feature = "enable_long_row"))]
     let length = u32::from_le_bytes(header.try_into().unwrap());
     usize::try_from(length)
         .ok()
@@ -660,18 +628,11 @@ pub fn rows_into_vec(rows: Vec<Row>) -> Vec<u8> {
 /// answers a statistic, and a wrong count is not worth turning into an error
 /// the caller would have to handle on the way out of a statement that worked.
 pub fn count_serialized_rows(bytes: &[u8]) -> u64 {
-    #[cfg(feature = "enable_long_row")]
-    const LEN_HEADER: usize = 8;
-    #[cfg(not(feature = "enable_long_row"))]
     const LEN_HEADER: usize = 4;
 
     let mut position = 0usize;
     let mut rows = 0u64;
     while position + LEN_HEADER <= bytes.len() {
-        #[cfg(feature = "enable_long_row")]
-        let payload =
-            u64::from_le_bytes(bytes[position..position + LEN_HEADER].try_into().unwrap()) as usize;
-        #[cfg(not(feature = "enable_long_row"))]
         let payload =
             u32::from_le_bytes(bytes[position..position + LEN_HEADER].try_into().unwrap()) as usize;
 
@@ -847,13 +808,6 @@ mod row_tests {
         }
     }
 
-    /// Width of `Row::length`, which is the only thing `enable_long_row` changes
-    /// about a row. `columns` is a `SmallVec` either way — the long-row variant
-    /// of this helper used to ask for a `Vec`, which is why every caller failed
-    /// to compile under that feature.
-    #[cfg(feature = "enable_long_row")]
-    type TestRowLen = u64;
-    #[cfg(not(feature = "enable_long_row"))]
     type TestRowLen = u32;
 
     fn make_test_row(position: u64, columns: RowColumns, length: TestRowLen) -> Row {

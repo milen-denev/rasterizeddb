@@ -66,9 +66,6 @@ pub(crate) fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
-#[cfg(feature = "enable_long_row")]
-const ROW_LEN_HEADER: usize = 8;
-#[cfg(not(feature = "enable_long_row"))]
 const ROW_LEN_HEADER: usize = 4;
 
 /// Per serialized cell: an 8-byte size, an 8-byte column id, the data, and a

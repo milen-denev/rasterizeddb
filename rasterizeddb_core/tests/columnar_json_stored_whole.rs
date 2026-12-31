@@ -1,7 +1,7 @@
 //! Under `json_shadow_tables` a new JSON column is taken apart into a table
 //! of its own, except in a table whose rows are in row groups or will be:
 //! no document apart from its row is carried there.
-#![cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#![cfg(feature = "columnar")]
 
 mod partition_wire;
 

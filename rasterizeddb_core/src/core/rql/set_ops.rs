@@ -745,11 +745,6 @@ fn integer_bytes(v: i128, ty: &DbType) -> Option<Vec<u8>> {
     })
 }
 
-#[cfg(feature = "enable_long_row")]
-fn push_row_length(out: &mut Vec<u8>, payload: usize) {
-    out.extend_from_slice(&(payload as u64).to_le_bytes());
-}
-#[cfg(not(feature = "enable_long_row"))]
 fn push_row_length(out: &mut Vec<u8>, payload: usize) {
     out.extend_from_slice(&(payload as u32).to_le_bytes());
 }

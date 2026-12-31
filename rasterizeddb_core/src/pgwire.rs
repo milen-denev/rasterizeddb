@@ -109,25 +109,25 @@ mod quiet_login_tests;
 mod prepared_ahead_tests;
 #[cfg(test)]
 pub(crate) mod owner_tests;
-#[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "sharding_2pc"))]
 mod prepared_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod sequence_block_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod temp_name_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod trigger_switch_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, feature = "sharding_2pc"))]
 mod prepared_restart_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod relation_guard_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod set_config_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod advisory_lock_tests;
-#[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "sharding_2pc"))]
 mod prepared_tx_tests;
 #[cfg(test)]
 mod schema_view_tests;
@@ -137,7 +137,7 @@ mod table_lock_tests;
 mod ddl_lock_tests;
 #[cfg(test)]
 mod ddl_rewrite_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod ddl_words_tests;
 #[cfg(test)]
 mod temp_relation_tests;
@@ -149,7 +149,7 @@ pub(crate) mod feature_round_tests;
 mod text_refusal_tests;
 #[cfg(test)]
 mod cursors_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod join_subquery_tests;
 #[cfg(test)]
 mod untyped_param_tests;
@@ -167,7 +167,7 @@ mod column_right_tests;
 mod literal_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
-#[cfg(all(test, feature = "search", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "search"))]
 mod search_held_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
@@ -197,7 +197,7 @@ mod quoted_table_name_tests;
 mod catalogue_answers_tests;
 #[cfg(test)]
 mod statement_memory_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod large_write_tests;
 #[cfg(all(test, feature = "logical_replication"))]
 mod durable_slot_tests;
@@ -207,73 +207,73 @@ mod backfill_reclaimed_tests;
 mod debezium_queries_tests;
 #[cfg(test)]
 mod derived_pushdown_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_marks_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_update_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_keys_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_reference_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod unique_nulls_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_scan_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_storage_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_alter_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod r12_snap_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod r14_colupd_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_compare_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_types_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_queries_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_memory_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_parts_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_settle_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_crdb_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod large_copy_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod insert_lane_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod columnar_files_tests;
-#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(all(test, feature = "columnar"))]
 mod partition_concurrency_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod wide_numeric_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod triggered_write_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod transition_table_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod write_answers_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod policy_rules_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod policy_paths_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod rights_in_force_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod r11_rights_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod r12_fnread_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod r13_rights_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod view_write_tests;
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod held_rows_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
@@ -10994,9 +10994,6 @@ fn catalog_row(cells: &[CatalogCell]) -> Row {
     Row {
         position: 0,
         columns,
-        #[cfg(feature = "enable_long_row")]
-        length: length as u64,
-        #[cfg(not(feature = "enable_long_row"))]
         length: length as u32,
     }
 }
@@ -18398,7 +18395,7 @@ where
     let sequence_role = sequence_role.map(|_| ());
     // The rows of a query into a columnar table, written as a COPY's are: not
     // those of which each is to see the ones before it.
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     if !state.partition_internal
         && !as_it_goes.by_row
         && later_calls.is_none()
@@ -20783,9 +20780,6 @@ pub(crate) fn result_description(
 /// `bytea` as text, a NUMERIC with no point.
 pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, scales: Option<&[u32]>) -> Vec<u8> {
     use crate::core::row::row::{serialized_cells, serialized_rows};
-    #[cfg(feature = "enable_long_row")]
-    const LEN_HEADER: usize = 8;
-    #[cfg(not(feature = "enable_long_row"))]
     const LEN_HEADER: usize = 4;
 
     if answer.first() != Some(&2) {
@@ -20905,9 +20899,6 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
             }
         }
         let payload = out.len() - start - LEN_HEADER;
-        #[cfg(feature = "enable_long_row")]
-        let header = (payload as u64).to_le_bytes();
-        #[cfg(not(feature = "enable_long_row"))]
         let header = (payload as u32).to_le_bytes();
         out[start..start + LEN_HEADER].copy_from_slice(&header);
     }
@@ -25599,6 +25590,15 @@ fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core:
 /// `text`, a statement the bodies of functions were put into, with the
 /// values of the session they read: those of whoever calls them. (One that
 /// runs as its owner has that role in it by now, `rql::read_as`.)
+async fn with_values_of_bodies(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: String,
+) -> Result<String, (&'static str, String)> {
+    let rights = rights_asked(database, state, &text).await;
+    Ok(session_rewrite(state, &text, rights.as_ref(), database)?.unwrap_or(text))
+}
+
 /// What `sql`, where it names `pg_prepared_xacts`, reads of it. An error
 /// rather than no rows where the list cannot be read: an empty one says that
 /// nothing is prepared.
@@ -25623,15 +25623,6 @@ fn prepared_xacts(
     Ok(Vec::new())
 }
 
-async fn with_values_of_bodies(
-    database: &Arc<Database>,
-    state: &SessionState,
-    text: String,
-) -> Result<String, (&'static str, String)> {
-    let rights = rights_asked(database, state, &text).await;
-    Ok(session_rewrite(state, &text, rights.as_ref(), database)?.unwrap_or(text))
-}
-
 /// `sql` with this session's values in it (`session_values::rewrite`).
 fn session_rewrite(
     state: &SessionState,
@@ -25642,7 +25633,6 @@ fn session_rewrite(
     let setting = |key: &str| show_parameter(state, key);
     let cursors = || {
         // They are put in as they are now: no parse of the text is kept.
-    let prepared_xacts = prepared_xacts(database, sql)?;
         crate::core::rql::prepared::note_rewritten();
         let mut all = state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
         all.extend(cursors::portals_listed(state));
@@ -25652,6 +25642,7 @@ fn session_rewrite(
         crate::core::rql::prepared::note_rewritten();
         state.prepared_listed.clone()
     };
+    let prepared_xacts = prepared_xacts(database, sql)?;
     session_values::rewrite(
         sql,
         &session_values::Session {
@@ -25661,7 +25652,6 @@ fn session_rewrite(
             acl: rights.map(|rights| rights.acl.as_slice()),
             roles: rights.and_then(|rights| rights.roles.as_deref()),
             relation: &|name| match rights {
-            prepared_xacts: &prepared_xacts,
                 Some(rights) => relation_named(database, state, &rights.acl, name),
                 None => session_values::Named::Other,
             },
@@ -25671,6 +25661,7 @@ fn session_rewrite(
             setting: &setting,
             cursors: &cursors,
             prepared: &prepared,
+            prepared_xacts: &prepared_xacts,
             runs: true,
         },
     )
@@ -28422,7 +28413,7 @@ mod serialized_result_tests {
         assert!(validate_serialized_rows(&bytes[..bytes.len() - 2]).is_err());
         // A column length that runs past its row.
         let mut bad = bytes.clone();
-        let header = if cfg!(feature = "enable_long_row") { 8 } else { 4 };
+        let header = 4;
         bad[header..header + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(validate_serialized_rows(&bad).is_err());
     }

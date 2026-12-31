@@ -6000,7 +6000,7 @@ mod tests {
     /// A row that goes into reclaimed room is written as an appended one is:
     /// its statement's one sync covers it. Its commit synced the log each
     /// time, once a row of an INSERT or a COPY.
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rows_in_reclaimed_room_wait_for_no_sync() {
         use crate::core::db_type::DbType;
@@ -6130,8 +6130,6 @@ mod tests {
                 pos,
                 &t.data().unwrap().ids.last_row_id,
                 &t.data().unwrap().len,
-                #[cfg(feature = "enable_long_row")]
-                0,
                 &rw,
                 None,
                 None,

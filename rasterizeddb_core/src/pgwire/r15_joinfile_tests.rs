@@ -48,7 +48,7 @@ async fn agree(cases: &[(&str, &[&str])]) {
 /// The storages the same queries are asked of.
 fn storages() -> Vec<&'static str> {
     let mut kinds = vec!["", " PARTITION BY HASH (id)"];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.extend([" USING columnar", " USING column_only"]);
     }
     kinds

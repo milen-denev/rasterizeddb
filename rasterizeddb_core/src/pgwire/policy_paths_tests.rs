@@ -1432,7 +1432,7 @@ async fn a_column_computed_anew_or_numbered_is_so_in_rows_a_policy_hides() {
     .await;
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alter_of_a_settling_table_asks_for_what_it_calls_and_reads() {
     super::view_write_tests::check(

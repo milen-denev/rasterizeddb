@@ -527,7 +527,7 @@ async fn a_dumps_cursor() {
 async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
     const READ: &str = "SELECT id, 60 / (6 - id) AS x FROM late";
     let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.extend([" USING columnar", " USING column_only"]);
     }
     for kind in kinds {
@@ -614,7 +614,7 @@ async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
     let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.extend([" USING columnar", " USING column_only"]);
     }
     for kind in kinds {

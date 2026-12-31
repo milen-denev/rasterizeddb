@@ -21,7 +21,7 @@ Target: `rasterizeddb_core`, edition 2024, baseline `target-cpu=x86-64-v3` (AVX2
 | Scan integration (`RowPointerIterator`, `Table`) | **Done.** Insert/update/delete maintenance, mask on read, whole-word skip |
 | Persistence lifecycle | **Done.** Load at open, delta backfill, amortised auto-checkpoint |
 | Maintenance service | **Done.** One background task per table owns backfill and checkpointing; no caller ever pays for either |
-| Tests | **384** — 98 in-crate + **286 in `rasterizeddb_filter_tests`**, an external black-box suite across 20 files; green in both the default and `enable_long_row` configurations, and under CPU load at `--test-threads=32` |
+| Tests | **384** — 98 in-crate + **286 in `rasterizeddb_filter_tests`**, an external black-box suite across 20 files; green in the default configuration and under CPU load at `--test-threads=32` |
 | Benchmarks | `benches/filter_benchmarks.rs`, numbers in §11.1 |
 
 **Defaults: everything on.** `FILTER_ENABLED = true`, `FILTER_BACKFILL_ON_OPEN = true`. A table opens by loading its sidecar and delta-scanning only what the checkpoint does not cover; with a valid checkpoint that is near zero work. `FILTER_ENABLED = false` still yields byte-identical results, which the differential tests assert.
@@ -281,7 +281,7 @@ Written through the existing `StorageIO` trait ([traits.rs](rasterizeddb_core/sr
 │ Superblock (4 KiB, page aligned)                             │
 │   magic "RDBFLT01" | format_ver u16 | zone_rows u16          │
 │   hash_seed[4] u64        ← PERSISTED. see §5.1              │
-│   pointer_record_len u8   ← guards against enable_long_row   │
+│   pointer_record_len u8   ← guards against another stride    │
 │   column_count u16 | catalog_offset u64 | catalog_len u32    │
 ├──────────────────────────────────────────────────────────────┤
 │ Column directory (one 64 B entry per indexed column)         │
@@ -474,8 +474,7 @@ Two mechanisms close it, and both are needed:
 
 Everything else the loader checks would make the stored bytes describe something
 other than the current table, and each is a hard rejection: magic, format
-version, `ZONE_ROWS`, `ROW_POINTER_RECORD_LEN` (i.e. the `enable_long_row`
-feature), hash seed, column set and column types. A rejected sidecar costs one
+version, `ZONE_ROWS`, `ROW_POINTER_RECORD_LEN`, hash seed, column set and column types. A rejected sidecar costs one
 rebuild scan; it can never cost an answer.
 
 ---
@@ -777,7 +776,7 @@ if persisted_watermark < actual_slots:
     spawn background backfill of the delta     // reads rows, writes bits, advances watermark
 ```
 
-A torn or truncated sidecar is always recoverable, and a completely deleted sidecar degrades to today's behaviour. `pointer_record_len` in the superblock guards against the `enable_long_row` feature changing the stride out from under a stale file.
+A torn or truncated sidecar is always recoverable, and a completely deleted sidecar degrades to today's behaviour. `pointer_record_len` in the superblock guards against a change of the stride out from under a stale file.
 
 ---
 
@@ -1083,7 +1082,7 @@ Everything else is a performance property. Tests are structured around exactly t
 | **Differential vs. unfiltered** | Same query with filters on and off must return byte-identical result sets. Run the whole existing query test suite in both modes. |
 | **Concurrency** | 16 writer tasks + 16 scanner tasks against one table; assert no scan ever misses a committed row. Watermark lag is allowed, misses are not. |
 | **Crash recovery** | Truncate the sidecar at random offsets, kill mid-seal, delete it entirely; assert correct results in every case and that backfill converges. |
-| **`enable_long_row` guard** | Open a sidecar built with the other `ROW_POINTER_RECORD_LEN`; assert clean rejection + rebuild. |
+| **Record length guard** | Open a sidecar built with another `ROW_POINTER_RECORD_LEN`; assert clean rejection + rebuild. |
 | **FPP calibration** | Measured FPP within 1.5× of `1/(2^f − 2)` for `f ∈ {4,6,8,10,12}`. |
 | **`imm8` derivation** | Exhaustive 8-bit truth-table check of the `vpternlogq` constant against a scalar reference. |
 | **Storage bound** | Assert sidecar size ≤ `f/8 · rows · cols · 1.02`. Catches format bloat regressions. |
@@ -1168,7 +1167,7 @@ What is left is smaller than what is done. **Column demotion and hole punching**
 
 1. **Hash/comparison agreement is the only true correctness risk.** If `perform_comparison_operation` does any coercion the filter doesn't replicate, queries return wrong results silently. Mitigation: phase 1 ships the agreement test *before* anything depends on it. Worth auditing `perform_comparison_operation` for cross-type paths before starting.
 2. **Float equality semantics.** Confirm what the engine intends for `NaN = NaN` and `-0.0 = 0.0`, then make the hash match. Currently unverified.
-3. **`enable_long_row`.** Changes `ROW_POINTER_RECORD_LEN` from 21 to 92, so the slot↔offset map changes. Guarded by the superblock field, but the feature must not be toggled on a live directory.
+3. **Record length.** A change of `ROW_POINTER_RECORD_LEN` changes the slot↔offset map. Guarded by the superblock field.
 4. **Slot density.** The whole design assumes tombstoned pointers keep their slot (they do today — `delete` sets a flag). If compaction is ever added that *removes* pointer records, every slot below the compaction point shifts and the sidecar must be rebuilt or remapped. Worth deciding now, since a compaction design that preserves slots costs nothing extra.
 5. **`ORDER BY` + `LIMIT`.** The early-limit path ([concurrent_processor.rs:357-408](rasterizeddb_core/src/core/processor/concurrent_processor.rs#L357-L408)) already stops early; filters compose fine, but the interaction with `enforce_limit_early` across workers needs a test.
 6. **Write amplification on wide updates.** An update touching `n` indexed columns costs `n × f` bit writes. Bounded and small, but measure it in phase 2's insert benchmark.

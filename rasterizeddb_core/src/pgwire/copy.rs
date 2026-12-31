@@ -30,7 +30,7 @@ use crate::core::cancel;
 use crate::core::database::Database;
 use crate::core::large_memory::{Growth, LARGE};
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 mod bulk;
 mod place;
 mod sent;
@@ -868,7 +868,7 @@ struct Most {
 
 impl Most {
     /// For a caller whose data is a block already.
-    #[cfg_attr(not(all(feature = "columnar", not(feature = "enable_long_row"))), allow(dead_code))]
+    #[cfg_attr(not(feature = "columnar"), allow(dead_code))]
     const ALL: Most = Most { rows: usize::MAX, fields: usize::MAX, header: false };
     /// The fields a header may have.
     const HEADER_FIELDS: usize = 16 << 10;
@@ -1605,7 +1605,7 @@ pub(super) async fn settle(database: &Arc<Database>, table: &str) {
 
 /// Whether a value of the type `from`, written out, is read by a column of
 /// the type `to` as the assignment of the value itself would store it.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 fn reads_as(from: i64, to: i64) -> bool {
     let whole = |t| matches!(t, 20 | 21 | 23);
     // (A `character(n)` value is written out padded, and held to the
@@ -1621,7 +1621,7 @@ fn reads_as(from: i64, to: i64) -> bool {
 /// `INSERT INTO t [(…)] SELECT …` of a columnar table by the lane of a COPY:
 /// the query's rows are written as a COPY's are. `None` when the statement
 /// is not one, or says something a COPY cannot.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 pub(super) fn insert_select<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1635,7 +1635,7 @@ where
 }
 
 /// [`insert_select`]'s work.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 async fn run_insert_select<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1756,7 +1756,7 @@ where
 }
 
 /// The rows of `query` written into `table`, in the session's transaction.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[allow(clippy::too_many_arguments)]
 async fn select_into(
     database: &Arc<Database>,
@@ -1898,9 +1898,9 @@ where
         place: None,
     };
     // The lane of a large load, asked for once, when the first rows are in.
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     let mut lane: Option<bulk::Lane> = None;
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     let mut lane_asked = false;
     loop {
         // Failed: the client may go on sending for as long as it likes, and
@@ -1910,7 +1910,7 @@ where
             incoming.let_go();
             writer.pending = Vec::new();
             writer.copied = None;
-            #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+            #[cfg(feature = "columnar")]
             {
                 lane = None;
             }
@@ -1957,7 +1957,7 @@ where
         if failure.is_none() && crate::core::write_floor::is_low() {
             failure = Some(("53100", crate::core::write_floor::refusal()));
         }
-        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        #[cfg(feature = "columnar")]
         if let Some(lane) = &mut lane
             && failure.is_none()
             && !writer.ended
@@ -1983,7 +1983,7 @@ where
                 Err(e) => failure = Some(e),
             }
         }
-        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        #[cfg(feature = "columnar")]
         if !lane_asked && failure.is_none() && !done && writer.written > 0 {
             lane_asked = true;
             lane = bulk::Lane::open(database, state, table, columns, copy).await;
@@ -2000,7 +2000,7 @@ where
     if failure.is_none() && let Err(e) = writer.flush(database, state).await? {
         failure = Some(e);
     }
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     if failure.is_none()
         && let Some(lane) = &mut lane
         && let Err(e) = lane.finish(database, state).await
@@ -2029,7 +2029,7 @@ where
 }
 
 /// The whole rows of `buf` by the lane, those it hands back as statements.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 async fn lane_blocks(
     database: &Arc<Database>,
     state: &mut SessionState,

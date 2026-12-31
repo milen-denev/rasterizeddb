@@ -5351,11 +5351,7 @@ impl Database {
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
 
         let (last_id, table_length) = match pointer_iterator.read_last().await {
-            // `id` widens to u128 under `enable_long_row` but is allocated from
-            // a u64, so it never exceeds one. The cast is a no-op by default and
-            // a real narrowing under that feature, which is why it stays.
-            #[allow(clippy::unnecessary_cast)]
-            Some(pointer) => (pointer.id as u64, pointer.position),
+            Some(pointer) => (pointer.id, pointer.position),
             None => (0, 0),
         };
 
@@ -5364,8 +5360,6 @@ impl Database {
             self.db_io_rows.clone(),
             &AtomicU64::new(last_id),
             &AtomicU64::new(table_length),
-            #[cfg(feature = "enable_long_row")]
-            0,
             &row_write,
         )
         .await
@@ -5464,8 +5458,6 @@ pub(super) async fn swap_catalogue_uid_in(
             io_rows.clone(),
             &AtomicU64::new(last_id),
             &AtomicU64::new(table_length),
-            #[cfg(feature = "enable_long_row")]
-            0,
             &row_write,
             Some(txn),
             None,

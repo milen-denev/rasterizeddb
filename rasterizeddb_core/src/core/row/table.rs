@@ -4132,10 +4132,6 @@ impl<S: StorageIO> Table<S> {
             // reads them before the flag counts the slot as a live row when
             // the `xmax` rolled back (`VersionHorizon::is_reclaimable`).
             tombstone.xmax = NO_TX;
-            #[cfg(feature = "enable_long_row")]
-            {
-                tombstone.is_active = false;
-            }
             let _ = or_abort!(
                 tombstone
                     .save_at_in_txn(&*d.io_pointers, source, txn)
@@ -4556,12 +4552,6 @@ impl<S: StorageIO> Table<S> {
             return false;
         }
 
-        // The long-row layout stores a checksum over the whole row, which this
-        // path does not have the bytes to recompute. Rewriting the row is what
-        // keeps that field honest, so leave it to the general path.
-        if cfg!(feature = "enable_long_row") {
-            return false;
-        }
         // Nor a table that keeps row checksums: the entry covers the whole
         // row, and the general path writes the row and its entry together.
         if d.checksums.is_some() {
@@ -7308,8 +7298,6 @@ impl<S: StorageIO> Table<S> {
             &d.ids.last_row_id,
             &d.len,
             // Clustering is not implemented; every row goes to cluster 0.
-            #[cfg(feature = "enable_long_row")]
-            0u32,
             &row_write,
             // The columns that store their values compressed (`core::compression`).
             &self.schema.compression,
@@ -7494,8 +7482,6 @@ impl<S: StorageIO> Table<S> {
             d.io_rows.clone(),
             &d.ids.last_row_id,
             &d.len,
-            #[cfg(feature = "enable_long_row")]
-            0u32,
             &row_write,
             // The columns that store their values compressed (`core::compression`).
             &self.schema.compression,
@@ -10736,8 +10722,6 @@ impl<S: StorageIO> Table<S> {
                         &d.ids.last_row_id,
                         &d.len,
                         // Clustering is not implemented; every row goes to cluster 0.
-                        #[cfg(feature = "enable_long_row")]
-                        0u32,
                         &row_write,
                         // The columns that store their values compressed (`core::compression`).
                         &self.schema.compression,
@@ -11559,7 +11543,7 @@ mod candidate_mask_tests {
 #[path = "snapshot_order_tests.rs"]
 mod snapshot_order_tests;
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[path = "table_load.rs"]
 pub(crate) mod load;
 #[cfg(feature = "columnar")]

@@ -50,7 +50,7 @@ impl Lines {
     }
 
     /// Past `rows` rows that were written without being read here.
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     pub(super) fn skip(&mut self, bytes: &[u8], rows: u64, format: Format) {
         self.read += match format {
             Format::Csv => {

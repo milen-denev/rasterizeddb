@@ -6,7 +6,6 @@ use rclite::Arc;
 
 use super::feature_round_tests::{Placed, db_for, ok, q};
 use super::owner_tests::{Session, session};
-#[cfg(not(feature = "enable_long_row"))]
 use super::policy_paths_tests::act_as;
 use crate::core::database::Database;
 
@@ -117,7 +116,6 @@ async fn a_lock_after_the_parentheses_is_taken() {
 
 /// Wherever the clause is written, a role is given the rows that the policies
 /// for `UPDATE` show it.
-#[cfg(not(feature = "enable_long_row"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_row_is_one_the_update_policies_show() {
     let db = db_for("").await;

@@ -62,7 +62,7 @@ async fn types(db: &Arc<Database>, s: &mut Session, cases: &[Types]) {
 /// The statements over a table of each kind.
 async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal], described: &[Types]) {
     let mut kinds = vec![""];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.extend([" USING columnar", " USING column_only"]);
     }
     for kind in kinds {
@@ -393,7 +393,7 @@ const ASSIGNED_REFUSED: &[Refusal] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_assigns_elements_of_documents_and_arrays() {
     let mut kinds = vec![""];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.push(" USING columnar");
     }
     for kind in kinds {
@@ -448,7 +448,7 @@ const UNKEYED: &[Answer] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joined_write_names_the_rows_of_a_table_without_a_key() {
     let mut kinds = vec![""];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.push(" USING columnar");
     }
     for kind in kinds {
@@ -1017,7 +1017,7 @@ async fn a_union_of_point_reads_answers_as_the_reads_do() {
     let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "expression_shape_unions").await);
     let mut s = session(&db);
     let mut kinds = vec![("shape_union_heap", ""), ("shape_union_parts", " PARTITION BY HASH (id)")];
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+    if cfg!(feature = "columnar") {
         kinds.extend([("shape_union_col", " USING columnar"), ("shape_union_only", " USING column_only")]);
     }
     for (table, kind) in kinds {

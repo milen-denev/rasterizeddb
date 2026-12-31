@@ -418,7 +418,7 @@ async fn a_key_may_be_an_expression() {
     }
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_tables_answer_the_same() {
     for using in [" USING columnar", " USING column_only"] {
@@ -554,7 +554,7 @@ async fn a_null_with_a_type_gives_its_column_the_type() {
 /// A bare `NULL` has the type of the other side's column, also where the
 /// rows are written into another table: that was refused on a column-only
 /// table, as a text beside an integer.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bare_null_beside_a_column_of_a_column_table() {
     for using in ["", " USING columnar", " USING column_only"] {

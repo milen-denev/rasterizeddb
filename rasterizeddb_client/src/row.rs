@@ -4,7 +4,7 @@
 //! length, then per column: a `u64` data size, a `u64` schema id (the
 //! column's write order, unused here), the data, and a one-byte type tag.
 //! This mirrors `core/row/row.rs` (`Row::extend_serialized`,
-//! `serialized_cells`) for a server built without `enable_long_row`; the
+//! `serialized_cells`); the
 //! integration tests read real answers through it.
 
 use crate::from_sql::{FromSql, FromSqlOwned};

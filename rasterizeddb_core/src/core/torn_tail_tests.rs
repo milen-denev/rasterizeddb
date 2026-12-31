@@ -91,7 +91,6 @@ fn len(p: &Path) -> u64 {
 /// The strides the module documentation lists, so a record-size change shows
 /// up here and there together.
 #[test]
-#[cfg(not(feature = "enable_long_row"))]
 fn the_strides_are_the_documented_ones() {
     let got: Vec<(&str, u64)> = FIXED_RECORD_SUFFIXES.to_vec();
     assert_eq!(

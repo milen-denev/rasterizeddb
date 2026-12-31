@@ -79,9 +79,8 @@ jobs:
         #               (rasterizeddb_gateway_enterprise), under
         #               LICENSE-POLYFORM-SB
         # Each with every feature that belongs in a release: the defaults
-        # plus sharding_raft and sharding_2pc. Never enable_long_row (a
-        # different on-disk row pointer: existing databases would not open)
-        # or enable_data_verification, nor the test-only test_tokens and
+        # plus sharding_raft and sharding_2pc. Never
+        # enable_data_verification, nor the test-only test_tokens and
         # index_store_failpoints (a server refuses to start with them).
         edition: [gpl, enterprise]
         p:

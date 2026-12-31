@@ -59,7 +59,7 @@ async fn rows_are_counted_tested_and_read_from_functions() {
     }
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_of_a_column_only_table_are_counted_and_tested() {
     let db = db().await;

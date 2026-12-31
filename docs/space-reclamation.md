@@ -201,7 +201,7 @@ rows grew the log without bound. It now breaks on the same condition.
 
 ## 5. Fixed: a relocating `UPDATE` erased the row's history
 
-A relocated row got a brand-new pointer, so under `enable_long_row` its `created_at` was set to the time of the
+A relocated row got a brand-new pointer, so under the long-row layout (removed in 1.3.0) its `created_at` was set to the time of the
 *update* and its `version` restarted at zero. `RowPointer::inherit_metadata` now carries `created_at`,
 `cluster` and `version + 1` across.
 
@@ -224,8 +224,7 @@ either way. A client whose insert failed was told it had landed. It now propagat
 
 Related, and **not** fixed: `RowPointer::new` sums column sizes into a `u32` in the short-row layout, so a row
 whose columns total more than 4 GiB wraps (or panics in debug). Not reachable through SQL — the wire protocol
-gives out long before — and the fix is the `enable_long_row` layout, which already widens that field. Flagged
-here rather than half-addressed.
+gives out long before — and a row past the limit is refused since (`RowPointer::MAX_ROW_BYTES`).
 
 ## 7. Fixed: a leaked loan lost a working set per cycle
 
@@ -373,8 +372,8 @@ same full payload on either path. The fast path needs nothing from it.
 
 It declines, and falls back, whenever it cannot be sure: any assignment to a `STRING` (whose bytes live in the
 variable-length region after the fixed columns, so changing one moves everything behind it), a payload whose
-width does not match its column, a column that would run past the row's end, and the whole `enable_long_row`
-layout, which stores a checksum over the row that this path does not have the bytes to recompute. Declining is
+width does not match its column, a column that would run past the row's end, and a table that keeps row checksums, whose
+entry covers bytes this path does not have. Declining is
 always safe; taking it wrongly is not.
 
 `Table::in_place_column_updates()` counts how often it was taken, which is what
@@ -410,7 +409,7 @@ No bug today, but it is the kind of signature a future mis-wiring hides in; it w
 | `insert_1k_from_free_list` | 1.170 ms | ~1.17 µs |
 | `compact_50k_rows_half_dead` | 53.3 ms | ~2.1 µs per live row |
 
-The same sweep under `enable_long_row`, whose pointer record is 92 bytes against the default 21:
+The same sweep under the long-row layout (removed in 1.3.0), whose pointer record is 92 bytes against the default 21:
 
 | | median |
 |---|---|
@@ -428,7 +427,7 @@ the record from 21 to 37 bytes would cost about **10%**. MVCC then widened it to
 |---|---|
 | 21 bytes (pre-MVCC) | 227 µs |
 | **37 bytes (measured)** | **281 µs** |
-| 92 bytes (`enable_long_row`) | 329 µs |
+| 92 bytes (the long-row layout) | 329 µs |
 
 **+23.8%, not +10%.** Reproducible within 0.5%.
 
@@ -439,7 +438,7 @@ Two things were wrong with the estimate, and the second is the one worth remembe
    end-to-end change, and the width alone accounts for less than that. I cannot separate them from these
    numbers, which is itself a reason not to have quoted a width-only figure.
 
-2. **The two points were not on the same curve.** The 92-byte measurement comes from `enable_long_row`, which
+2. **The two points were not on the same curve.** The 92-byte measurement comes from the long-row layout, which
    is not the same decoder — it reads eleven fields where the short layout reads five. So the "fixed" term I
    derived absorbed decoding work that only exists in one of the two builds, which inflated it and correspondingly
    understated the marginal cost of bytes. Fitting a line through two points from different code paths is not a

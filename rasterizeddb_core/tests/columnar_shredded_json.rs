@@ -1,7 +1,7 @@
 //! A columnar table's JSON column under `json_shadow_tables`: the table holds
 //! the id its document is found by, and the columnar engine, which cannot
 //! find it, leaves a statement that reads the column to the row executor.
-#![cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#![cfg(feature = "columnar")]
 
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,

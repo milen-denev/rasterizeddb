@@ -63,7 +63,7 @@ async fn ids(db: &Arc<Database>, s: &mut Session, sql: &str, values: &[&str]) ->
 }
 
 pub(super) fn kinds() -> &'static [&'static str] {
-    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) { &["", " USING columnar"] } else { &[""] }
+    if cfg!(feature = "columnar") { &["", " USING columnar"] } else { &[""] }
 }
 
 async fn table(db: &Arc<Database>, s: &mut Session, using: &str) {

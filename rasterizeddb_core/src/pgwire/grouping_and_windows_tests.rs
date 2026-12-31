@@ -431,7 +431,7 @@ async fn windows_over_booleans_timestamps_and_computed_arguments() {
     answers(&db, &mut s, &WINDOWS).await;
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_column_table_answers_the_same() {
     let db = memory().await;

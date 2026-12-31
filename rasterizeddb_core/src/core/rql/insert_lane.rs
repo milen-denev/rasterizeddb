@@ -248,18 +248,18 @@ pub(crate) fn holds_batches(schema: &TableSchema) -> bool {
         && !asked::may_ask(schema)
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 fn takes_batches(table: &Table<DbStorageProvider>) -> bool {
     table.takes_batches()
 }
 
-#[cfg(not(all(feature = "columnar", not(feature = "enable_long_row"))))]
+#[cfg(not(feature = "columnar"))]
 fn takes_batches(_: &Table<DbStorageProvider>) -> bool {
     false
 }
 
 /// Stores `rows`; `false`, and none of them is, when one may clash.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 async fn append(table: &Table<DbStorageProvider>, rows: Vec<RowWrite>, tx: TxId) -> Result<bool, String> {
     use crate::core::row::table::load::Appended;
     let Ok(packed) = table.pack(rows) else { return Ok(false) };
@@ -267,14 +267,14 @@ async fn append(table: &Table<DbStorageProvider>, rows: Vec<RowWrite>, tx: TxId)
     Ok(matches!(written, Appended::Written))
 }
 
-#[cfg(not(all(feature = "columnar", not(feature = "enable_long_row"))))]
+#[cfg(not(feature = "columnar"))]
 async fn append(_: &Table<DbStorageProvider>, _: Vec<RowWrite>, _: TxId) -> Result<bool, String> {
     Ok(false)
 }
 
 /// [`append`] of rows of which each was routed to `table`: what is not
 /// written is given back, as far as it was kept.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 pub(crate) async fn append_routed(table: &Table<DbStorageProvider>, rows: Vec<RowWrite>, tx: TxId) -> Result<(), Vec<RowWrite>> {
     use crate::core::row::table::load::Appended;
     if !table.takes_routed_batches() {
@@ -288,7 +288,7 @@ pub(crate) async fn append_routed(table: &Table<DbStorageProvider>, rows: Vec<Ro
     }
 }
 
-#[cfg(not(all(feature = "columnar", not(feature = "enable_long_row"))))]
+#[cfg(not(feature = "columnar"))]
 pub(crate) async fn append_routed(_: &Table<DbStorageProvider>, rows: Vec<RowWrite>, _: TxId) -> Result<(), Vec<RowWrite>> {
     Err(rows)
 }

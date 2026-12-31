@@ -1315,9 +1315,6 @@ pub fn put_rows(out: &mut Vec<u8>, b: &Batch) {
 
 /// Rows `rows` of [`put_rows`].
 pub(super) fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
-    #[cfg(feature = "enable_long_row")]
-    const LEN: usize = 8;
-    #[cfg(not(feature = "enable_long_row"))]
     const LEN: usize = 4;
     for r in rows {
         let start = out.len();
@@ -1326,9 +1323,6 @@ pub(super) fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize
             put_cell(out, c as u64, col, r);
         }
         let payload = out.len() - start - LEN;
-        #[cfg(feature = "enable_long_row")]
-        out[start..start + LEN].copy_from_slice(&(payload as u64).to_le_bytes());
-        #[cfg(not(feature = "enable_long_row"))]
         out[start..start + LEN].copy_from_slice(&(payload as u32).to_le_bytes());
     }
 }

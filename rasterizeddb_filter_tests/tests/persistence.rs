@@ -188,8 +188,7 @@ fn header_corruption_is_rejected() {
     assert_eq!(load(&bad), LoadReject::Geometry);
 
     // Pointer record length: `slot = offset / len`, so every fingerprint would
-    // describe a different row. Perturb rather than hardcode, because 21 and 92
-    // swap roles with `enable_long_row`.
+    // describe a different row.
     let mut bad = good.clone();
     bad[12] = bad[12].wrapping_add(1);
     assert_eq!(load(&bad), LoadReject::RecordLen);

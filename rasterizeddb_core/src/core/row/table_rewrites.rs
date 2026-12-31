@@ -27,8 +27,6 @@ pub(super) fn in_runs(rows: usize, written_by: TxId) -> bool {
     rows > RUN_FROM
         && written_by != FROZEN_TX
         && written_by != NO_TX
-        // The long layout's pointers keep more than a run writes.
-        && cfg!(not(feature = "enable_long_row"))
         && enabled()
 }
 
@@ -214,8 +212,6 @@ impl Rewrites {
             });
             let mut pointer = RowPointer::new(
                 &d.ids.last_row_id,
-                #[cfg(feature = "enable_long_row")]
-                0u32,
                 &nothing,
                 Some(previous),
                 written_by,

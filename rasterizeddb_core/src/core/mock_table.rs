@@ -425,8 +425,6 @@ static LAST_ID: CacheGuard<AtomicU64> = CacheGuard::new(AtomicU64::new(0));
 static TABLE_LENGTH: CacheGuard<AtomicU64> = CacheGuard::new(AtomicU64::new(0));
 
 async fn fill_data<S: StorageIO>(id: u64, io_pointers: Arc<S>, io_rows: Arc<S>, times: u64) {
-    #[cfg(feature = "enable_long_row")]
-    let cluster = 0;
 
     let row_write = if id == times - 1 {
         create_row_write(id, Some("Test row with notes".to_string()))
@@ -439,8 +437,6 @@ async fn fill_data<S: StorageIO>(id: u64, io_pointers: Arc<S>, io_rows: Arc<S>, 
         io_rows,
         &LAST_ID,
         &TABLE_LENGTH,
-        #[cfg(feature = "enable_long_row")]
-        cluster,
         &row_write,
     )
     .await;

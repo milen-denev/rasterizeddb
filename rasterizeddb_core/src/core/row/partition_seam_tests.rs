@@ -272,13 +272,12 @@ async fn a_key_change_on_the_in_place_path_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let _log = logged(dir.path());
     let t = quiet_partition(dir.path()).await;
-    let fast = !cfg!(feature = "enable_long_row");
 
     // The fast path is open on this table: a non-key fixed-width SET takes it.
     let before = t.in_place_column_updates();
     let n = t.update_rows("n = 2", fetch(&t), set(&t, &[("n", &3i32.to_le_bytes())]), None).await.unwrap();
     assert_eq!(n, 1);
-    assert_eq!(t.in_place_column_updates(), before + fast as u64, "the fast path was not open");
+    assert_eq!(t.in_place_column_updates(), before + 1, "the fast path was not open");
 
     let before = t.in_place_column_updates();
     let e = t
@@ -391,7 +390,6 @@ async fn a_refused_key_change_leaves_nothing_after_abort() {
     let t = quiet_partition(dir.path()).await;
     let manager = StdArc::new(TransactionManager::in_memory());
     t.enable_versioning(manager.clone());
-    let fast = !cfg!(feature = "enable_long_row");
 
     // The fast path is open to an autocommit statement here: a same-value
     // non-key SET takes it.
@@ -403,7 +401,7 @@ async fn a_refused_key_change_leaves_nothing_after_abort() {
         .unwrap();
     manager.commit(tx);
     assert_eq!(n, 1);
-    assert_eq!(t.in_place_column_updates(), before + fast as u64, "the fast path was not open");
+    assert_eq!(t.in_place_column_updates(), before + 1, "the fast path was not open");
 
     let tx = manager.begin_autocommit();
     let e = t

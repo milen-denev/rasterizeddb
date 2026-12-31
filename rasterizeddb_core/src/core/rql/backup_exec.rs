@@ -659,9 +659,6 @@ fn row(cells: &[Cell]) -> Row {
     Row {
         position: 0,
         columns,
-        #[cfg(feature = "enable_long_row")]
-        length: length as u64,
-        #[cfg(not(feature = "enable_long_row"))]
         length: length as u32,
     }
 }

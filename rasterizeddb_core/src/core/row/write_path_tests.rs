@@ -886,58 +886,6 @@ async fn concurrent_writes_and_reclamation_keep_rows_consistent() {
     }
 }
 
-/// A row that outgrows its extent is relocated, and a relocated row is still
-/// the same row: an update must not make it look newly created.
-#[cfg(feature = "enable_long_row")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_relocating_update_preserves_the_rows_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_table(dir.path(), "wp_history").await;
-    for i in 0..5u64 {
-        insert(&t, i, i as i32, "s").await;
-    }
-    t.wait_filters_ready().await.unwrap();
-
-    let before = all_pointers(&t).await;
-    let original = before
-        .iter()
-        .find(|p| !p.deleted && p.id == 1)
-        .unwrap()
-        .clone();
-    assert!(original.created_at > 0);
-
-    // Force a relocation: the new label cannot fit the old extent.
-    t.update_rows(
-        "id = 0",
-        full_fetch(&t.schema.fields),
-        upd(&t.schema.fields, "label", b"a-label-far-too-long-to-fit"),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let after = all_pointers(&t).await;
-    let replacement = after.last().unwrap();
-    assert!(!replacement.deleted);
-    assert_eq!(
-        replacement.created_at, original.created_at,
-        "the update rewrote the row's creation time"
-    );
-    assert_eq!(
-        replacement.version,
-        original.version + 1,
-        "the relocation restarted the version counter"
-    );
-    assert!(
-        replacement.updated_at >= original.created_at,
-        "updated_at was not stamped"
-    );
-
-    // The tombstone it replaced records when the old record died, not the row.
-    let tombstone = after.iter().find(|p| p.deleted).unwrap();
-    assert!(tombstone.deleted_at > 0);
-}
-
 /// A table small enough to scan outright must not have a candidate mask built
 /// for it, however selective that mask would be.
 ///
@@ -2506,16 +2454,9 @@ async fn a_fixed_width_update_writes_only_the_columns_it_changes() {
         .unwrap();
     assert_eq!(n, 20);
 
-    // The long-row layout stores a checksum over the whole row, which this path
-    // does not have the bytes to recompute, so it declines there by design.
-    let expected_fast = if cfg!(feature = "enable_long_row") {
-        0
-    } else {
-        20
-    };
     assert_eq!(
         t.in_place_column_updates(),
-        expected_fast,
+        20,
         "the fixed-width path was not taken as expected"
     );
 
@@ -2755,20 +2696,10 @@ async fn a_versioned_table_declines_the_fast_path_while_a_transaction_runs() {
         .unwrap();
     assert_eq!(n, 5);
 
-    // The long-row layout stores a per-row checksum this path cannot recompute
-    // from partial bytes, so it declines there by design and every count below
-    // stays at zero. The *updates* must still land either way, which is what the
-    // row assertions at the end check.
-    let fast: u64 = if cfg!(feature = "enable_long_row") {
-        0
-    } else {
-        1
-    };
-
     let taken_while_quiescent = t.in_place_column_updates();
     assert_eq!(
         taken_while_quiescent,
-        5 * fast,
+        5,
         "the fast path was not available when nothing was running"
     );
 
@@ -2793,7 +2724,7 @@ async fn a_versioned_table_declines_the_fast_path_while_a_transaction_runs() {
     assert_eq!(n, 3);
     assert_eq!(
         t.in_place_column_updates(),
-        taken_while_quiescent + 3 * fast,
+        taken_while_quiescent + 3,
         "the writer's own transaction blocked its own in-place write"
     );
     manager.commit(own);
@@ -4791,7 +4722,6 @@ async fn a_reused_extent_is_lent_with_its_own_record_as_the_floor() {
     assert_eq!(floors, vec![slots], "the loan's floor is not the slot of the record that owns it");
 }
 
-
 fn overlaps(listed: &[crate::core::vacuum::Extent], start: u64, end: u64) -> bool {
     listed.iter().any(|e| e.start < end && start < e.start + e.len)
 }
@@ -5321,7 +5251,7 @@ async fn vacuums_second_pass_waits_for_a_compaction() {
 /// refusal is only the commit's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_the_log_refuses_writes_no_pointer() {
-    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[cfg(feature = "columnar")]
     use crate::core::mvcc::transaction::FROZEN_TX;
     use crate::core::wal::test_hooks::SHORT_WAL_WRITE;
     let row = |id: u64| {
@@ -5355,7 +5285,7 @@ async fn a_row_the_log_refuses_writes_no_pointer() {
         assert_eq!(wal.pending_transactions(), 0, "the refused row's transaction is still open");
 
         // A batch, where the build has them.
-        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        #[cfg(feature = "columnar")]
         {
             let batch = t.pack(vec![row(3), row(4)]).unwrap();
             SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
@@ -5368,7 +5298,7 @@ async fn a_row_the_log_refuses_writes_no_pointer() {
         assert_eq!(ids(&t).await, expected);
         t.insert_row(row(5)).await.unwrap();
         expected.push(5);
-        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        #[cfg(feature = "columnar")]
         {
             assert!(t.append_packed(&t.pack(vec![row(6), row(7)]).unwrap(), FROZEN_TX).await.is_ok());
             expected.extend([6, 7]);

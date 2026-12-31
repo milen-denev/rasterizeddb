@@ -109,7 +109,7 @@ async fn a_whole_row_is_a_json_object() {
     }
 }
 
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_column_only_tables_row() {
     let db = db().await;

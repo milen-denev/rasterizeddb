@@ -1001,8 +1001,6 @@ async fn rows_file_writes_committed_through_the_pointers_file_reach_the_backup()
                     pos,
                     &table.data().unwrap().ids.last_row_id,
                     &table.data().unwrap().len,
-                    #[cfg(feature = "enable_long_row")]
-                    0,
                     &rw,
                     None,
                     None,
