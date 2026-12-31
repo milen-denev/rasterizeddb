@@ -767,6 +767,54 @@ async fn a_declarations_function_reads_no_catalogue() {
     }
 }
 
+/// What a policy, an index or a trigger's `WHEN` calls reads no catalogue of
+/// the engine's either, by itself, through another function, a view or a
+/// `SECURITY DEFINER` body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policys_and_an_indexs_function_reads_no_catalogue() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE TABLE kept (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO kept VALUES (1, 1), (2, 2)",
+        "CREATE FUNCTION acl(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
+        "CREATE FUNCTION pw(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM rdb_roles WHERE length(password) > 1)'",
+        "CREATE FUNCTION nested(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT acl($1)'",
+        "CREATE FUNCTION definer(INT) RETURNS boolean LANGUAGE sql IMMUTABLE SECURITY DEFINER AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
+        "CREATE VIEW seen AS SELECT acl(1) AS b",
+        "CREATE FUNCTION viewed(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT bool_and(b) FROM seen'",
+        "CREATE FUNCTION fine(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'",
+        "CREATE FUNCTION passes() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        "ALTER TABLE kept ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE kept FORCE ROW LEVEL SECURITY",
+        "CREATE POLICY w ON kept FOR INSERT WITH CHECK (true)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for f in ["acl", "pw", "nested", "definer", "viewed"] {
+        ok(&db, &mut s, &format!("CREATE POLICY p ON kept FOR SELECT USING ({f}(a))")).await;
+        for sql in ["SELECT * FROM kept", "SELECT count(*) FROM kept WHERE id = 1"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501"), "{f}: {sql}: {e}");
+        }
+        ok(&db, &mut s, "DROP POLICY p ON kept").await;
+        for sql in [format!("CREATE INDEX i ON kept (({f}(a)))"), format!("CREATE UNIQUE INDEX i ON kept (({f}(a)))"), format!("CREATE INDEX i ON kept (a) WHERE {f}(a)")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("CREATE TRIGGER tr BEFORE INSERT ON kept FOR EACH ROW WHEN ({f}(NEW.a)) EXECUTE FUNCTION passes()")).await;
+        let e = refused(&db, &mut s, "INSERT INTO kept VALUES (3, 3)").await;
+        assert!(e.contains("42501"), "{f} in WHEN: {e}");
+        ok(&db, &mut s, "DROP TRIGGER tr ON kept").await;
+    }
+    ok(&db, &mut s, "CREATE POLICY p ON kept FOR SELECT USING (fine(a) AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user))").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM kept").await, 2);
+    ok(&db, &mut s, "CREATE INDEX i ON kept ((fine(a)))").await;
+}
+
 /// `LOCK TABLE` asks for the right before it waits, and so do a DDL and the
 /// locks a statement takes ahead of what it reads (`rights_in_force`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
