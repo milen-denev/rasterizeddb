@@ -782,6 +782,8 @@ async fn a_policys_and_an_indexs_function_reads_no_catalogue() {
         "INSERT INTO kept VALUES (1, 1), (2, 2)",
         "CREATE FUNCTION acl(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
         "CREATE FUNCTION pw(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM rdb_roles WHERE length(password) > 1)'",
+        "CREATE FUNCTION bodies(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM __rdb_functions)'",
+        "CREATE FUNCTION rules(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT EXISTS (SELECT 1 FROM public.__rdb_policy)'",
         "CREATE FUNCTION nested(INT) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT acl($1)'",
         "CREATE FUNCTION definer(INT) RETURNS boolean LANGUAGE sql IMMUTABLE SECURITY DEFINER AS 'SELECT EXISTS (SELECT 1 FROM __rdb_acl)'",
         "CREATE VIEW seen AS SELECT acl(1) AS b",
@@ -794,7 +796,7 @@ async fn a_policys_and_an_indexs_function_reads_no_catalogue() {
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for f in ["acl", "pw", "nested", "definer", "viewed"] {
+    for f in ["acl", "pw", "bodies", "rules", "nested", "definer", "viewed"] {
         ok(&db, &mut s, &format!("CREATE POLICY p ON kept FOR SELECT USING ({f}(a))")).await;
         for sql in ["SELECT * FROM kept", "SELECT count(*) FROM kept WHERE id = 1"] {
             let e = refused(&db, &mut s, sql).await;
