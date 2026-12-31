@@ -177,7 +177,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
     (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
-    (NAMED_CALLS_V1, "views, policies, defaults, checks and indexes that call one function of several of its name"),
+    (NAMED_CALLS_V1, "views, policies, triggers, defaults, checks and indexes that call one function of several of its name"),
 ];
 
 /// The first released version that opens a directory carrying each flag. A
