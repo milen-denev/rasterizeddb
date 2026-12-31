@@ -2262,7 +2262,7 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
         ("DELETE FROM \"my notes\"", false, true),
         ("SELECT id FROM t UNION ALL TABLE u", false, true),
         ("SELECT id FROM t WHERE id IN (TABLE u)", false, true),
-        ("SELECT id FROM t UNION ALL TABLE t", true, false),
+        ("SELECT id, name FROM t UNION ALL TABLE t", true, false),
     ] {
         crate::pgwire::set_native_role_fast_path(false);
         let before = ask(sql).await;

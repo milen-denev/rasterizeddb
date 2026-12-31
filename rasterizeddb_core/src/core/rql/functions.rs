@@ -4138,7 +4138,13 @@ pub(super) fn stored_call_text(text: &call_scope::Text<'_>, call: &Call, routine
 pub(crate) fn columns_of(database: &Database, views: &ViewColumns, name: &str) -> Option<Vec<String>> {
     match database.schema_view(name) {
         Some(view) => Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()),
-        None => views.get(name).cloned().flatten(),
+        // The catalogue's own are known too, unless a view has the name.
+        None => match views.get(name) {
+            Some(known) => known.clone(),
+            None if database.names_a_view(name) => None,
+            None => crate::core::rql::catalog_views::columns_of(&name.to_ascii_lowercase())
+                .map(|columns| columns.iter().map(|(column, _)| column.to_string()).collect()),
+        },
     }
 }
 

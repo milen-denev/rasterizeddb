@@ -3418,6 +3418,7 @@ async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
 /// afterwards: by its `CREATE`, an identity or a SERIAL column.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
+    use crate::core::rql::privileges;
     let db = db().await;
     db.legacy_shared_sequences.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut s = session(&db);
@@ -3445,8 +3446,16 @@ async fn an_earlier_right_to_a_sequence_is_not_one_to_anothers_table() {
         ] {
             ok(&db, &mut s, &sql).await;
         }
-        act_as(&mut s, None);
-        ok(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO ed")).await;
+        // As a release through 1.2.10 wrote a superuser's grant: in its name,
+        // not the owner's.
+        let earlier = privileges::AclRow {
+            relation: seq.clone(),
+            grantee: "ed".to_string(),
+            privilege: "USAGE".to_string(),
+            grantor: "rasterized".to_string(),
+            grantable: false,
+        };
+        privileges::put(&db, &earlier, None).await.unwrap();
         for role in ["ea", "ec"] {
             act_as(&mut s, Some(role));
             for sql in &calls {

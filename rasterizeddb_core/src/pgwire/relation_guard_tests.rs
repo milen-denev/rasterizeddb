@@ -688,6 +688,41 @@ async fn a_blocks_drop_is_asked_about_as_it_is_issued() {
     }
 }
 
+/// An upsert reads the row it conflicts with: by a role that may write the
+/// table and not read it, it is refused, as in PostgreSQL, also where it moves
+/// the key, whose new value is worked out ahead (`executor::upserted_key_after`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_reads_no_row_its_role_may_not() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["writer"]).await;
+    for sql in [
+        "CREATE TABLE ups (id INT PRIMARY KEY, secret INT, n INT)",
+        "INSERT INTO ups VALUES (1, 42, 0)",
+        "GRANT INSERT, UPDATE ON ups TO writer",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("writer"));
+    for tail in [
+        "SET n = ups.secret",
+        "SET id = ups.secret",
+        "SET id = ups.id + 1",
+        "SET id = (SELECT max(secret) FROM ups)",
+        "SET n = 1 WHERE ups.secret = 42",
+        "SET n = 1 RETURNING secret",
+    ] {
+        for values in ["(1, 0, 0)", "(1, 0, 0), (2, 0, 0)"] {
+            let sql = format!("INSERT INTO ups VALUES {values} ON CONFLICT (id) DO UPDATE {tail}");
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ups WHERE id = 1 AND secret = 42 AND n = 0").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ups").await, 1);
+}
+
 /// `LOCK TABLE` asks for the right before it waits, and so do a DDL and the
 /// locks a statement takes ahead of what it reads (`rights_in_force`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
