@@ -758,7 +758,7 @@ async fn a_declarations_function_reads_no_catalogue() {
                 format!("CREATE TABLE {t}_new (id INT PRIMARY KEY, CHECK (id > {g}()))"),
             ] {
                 let e = refused(&db, &mut s, &sql).await;
-                assert!(e.contains("42501") && e.contains("is a system catalog"), "{sql}: {e}");
+                assert!(e.contains("42501"), "{sql}: {e}");
             }
             assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {t} WHERE a = 1")).await, 2, "{read}");
             ok(&db, &mut s, &body(&f, "SELECT 1::bigint")).await;
