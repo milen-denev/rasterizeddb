@@ -829,7 +829,7 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
     let columns = locks_columns(database, &folded);
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
     let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
-    let ties = crate::core::sql_scan::contains_ignore_ascii_case(&plain, b"ties");
+    let ties = crate::core::rql::with_ties::asked(&plain);
     if !views && !parents && !ties && clauses.len() == 1 && of_one_keyed(database, &plain) {
         return false;
     }
@@ -937,8 +937,8 @@ fn with_ties(toks: &[Tok<'_>], end: usize) -> bool {
 /// Whether a locking clause of `stmt` is of a query that takes `WITH TIES`:
 /// the native protocol hands such a statement to this module.
 pub(super) fn takes_ties(stmt: &str) -> bool {
-    crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ties")
-        && may_lock(stmt)
+    may_lock(stmt)
+        && crate::core::rql::with_ties::asked(stmt)
         && split(&fold_core_statement(stmt)).is_ok_and(|(plain, clauses)| !clauses.is_empty() && with_ties(&lock_set::tokens_spanned(&plain).0, 0))
 }
 
@@ -976,7 +976,7 @@ pub(super) async fn inside(database: &Arc<Database>, stmt: &str, tx: Option<TxId
     let views = views::may_name_a_view(database, &text).await && views::names_a_known_view(database, &text);
     if !views
         && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await
-        && within.iter().all(|q| of_one_keyed(database, &text[q.clone()]))
+        && within.iter().all(|q| of_one_keyed(database, &text[q.clone()]) && !crate::core::rql::with_ties::asked(&text[q.clone()]))
     {
         return None;
     }

@@ -25,10 +25,15 @@ const MOST_PLACES: usize = 1600;
 /// Statements within statements, and a bound on the text they make.
 const ROUNDS: usize = 8;
 
+/// Whether `sql` may have such a clause.
+pub(crate) fn asked(sql: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(sql, b"ties") && has_word(sql, "TIES")
+}
+
 /// `sql` with each such clause as its `LIMIT`; `None` where it has none, or
 /// none this reads. The refusal (42601) for one with no `ORDER BY`.
 pub(crate) fn rewrite(sql: &str) -> Result<Option<String>, String> {
-    if !has_word(sql, "TIES") {
+    if !asked(sql) {
         return Ok(None);
     }
     let mut text: Option<String> = None;

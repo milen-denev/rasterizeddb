@@ -17,28 +17,39 @@
 use super::whole_rows::{Kind, NONE, Text, with_edits};
 
 const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
-const AFTER: &[&str] = &["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+const AFTER: &[&str] =
+    &["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "ON"];
 
-/// `list` without the queries in parentheses in it.
-fn without_queries(list: &str) -> String {
-    let Some(t) = Text::new(list) else { return list.to_string() };
-    let mut out = String::with_capacity(list.len());
-    let (mut i, mut from) = (0, 0);
+/// Whether `list` has a call that `folds` its rows: not one of a subquery in
+/// it, and not a window function, `count(*) OVER ()`, but what that is given.
+fn calls(list: &str, folds: fn(&str) -> bool) -> bool {
+    if !folds(list) {
+        return false;
+    }
+    let Some(t) = Text::new(list) else { return true };
+    let mut i = 0;
     while i < t.t.len() {
         if t.paren(i) && t.is_any(i + 1, &["SELECT", "WITH", "VALUES", "TABLE"]) {
-            out.push_str(&list[from..t.t[i].end]);
             i = t.t[i].mate;
-            from = t.t[i].start;
+        } else if t.kind(i) == Some(Kind::Word) && t.paren(i + 1) && folds(t.span(i, i + 2)) {
+            let mut past = t.t[i + 1].mate + 1;
+            // `FILTER (…)`, `WITHIN GROUP (…)`.
+            while t.is_any(past, &["FILTER", "WITHIN", "GROUP"]) {
+                past += 1;
+                past = if t.paren(past) { t.next(past) } else { past };
+            }
+            if !t.is(past, "OVER") {
+                return true;
+            }
         }
         i += 1;
     }
-    out.push_str(&list[from..]);
-    out
+    false
 }
 
 /// Whether `list` calls an aggregate that is no subquery's of its own.
 pub(super) fn own_aggregate(list: &str) -> bool {
-    super::distinct_on::calls_an_aggregate(list) && super::distinct_on::calls_an_aggregate(&without_queries(list))
+    calls(list, super::distinct_on::calls_an_aggregate)
 }
 
 /// Whether `sql` may have what [`rewrite`] reads: all that others pay.
@@ -97,10 +108,10 @@ fn of_query(t: &Text<'_>, select: usize, edits: &mut Vec<(usize, usize, String)>
     };
     let list_end = t.find(select + 1, end, super::whole_rows::CLAUSES).unwrap_or(end);
     let list = t.span(select + 1, list_end);
-    let read = |calls: fn(&str) -> bool| {
-        calls(&without_queries(list))
-            || having.is_some_and(|at| calls(&without_queries(t.span(at + 1, stop(at + 1)))))
-            || t.find(after, end, &["ORDER"]).is_some_and(|at| calls(&without_queries(t.span(at + 2, end))))
+    let read = |folds: fn(&str) -> bool| {
+        calls(list, folds)
+            || having.is_some_and(|at| calls(t.span(at + 1, stop(at + 1)), folds))
+            || t.find(after, end, &["ORDER"]).is_some_and(|at| calls(t.span(at + 2, end), folds))
     };
     // Whether the list is worked out by the grouping set alone.
     let apart = || (select + 1..list_end).any(|i| t.is_any(i, &["SELECT", "OVER"]));
@@ -172,6 +183,10 @@ mod tests {
             ("SELECT 1 FROM t GROUP BY () HAVING false", "SELECT 1 FROM t HAVING false"),
             ("SELECT (SELECT max(a) FROM u) FROM t GROUP BY ()", "SELECT (SELECT max(a) FROM u) FROM t GROUP BY GROUPING SETS (())"),
             ("SELECT rank() OVER () FROM t GROUP BY ();", "SELECT rank() OVER () FROM t GROUP BY GROUPING SETS (());"),
+            ("SELECT count(*) OVER () FROM t GROUP BY ()", "SELECT count(*) OVER () FROM t GROUP BY GROUPING SETS (())"),
+            ("SELECT max(a), count(*) FILTER (WHERE true) OVER () FROM t GROUP BY ()", "SELECT max(a), count(*) FILTER (WHERE true) OVER () FROM t"),
+            ("SELECT sum(count(*)) OVER () FROM t GROUP BY ()", "SELECT sum(count(*)) OVER () FROM t"),
+            ("INSERT INTO u SELECT 1, count(*) FROM t GROUP BY () RETURNING *", "INSERT INTO u SELECT 1, count(*) FROM t RETURNING *"),
             ("SELECT (SELECT 1) FROM t HAVING true", "SELECT (SELECT 1) FROM t GROUP BY GROUPING SETS (()) HAVING true"),
             ("SELECT 7 WHERE false GROUP BY ()", "SELECT 7"),
             ("SELECT 7 WHERE false HAVING 1 < 2 ORDER BY 1", "SELECT 7 WHERE 1 < 2 ORDER BY 1"),

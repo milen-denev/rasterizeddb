@@ -959,7 +959,6 @@ pub(super) fn without_joined_values(list: &str) -> &str {
 mod tests {
     use super::*;
 
-    /// Breaks when a test beside a window or in a `HAVING` stays as written.
     #[test]
     fn a_writes_own_relation_is_told_from_one_a_subquery_reads() {
         let write = |sql: &str, delete: bool| super::own_names_in_write(sql, delete);
@@ -980,6 +979,7 @@ mod tests {
         }
     }
 
+    /// Breaks when a test beside a window or in a `HAVING` stays as written.
     #[test]
     fn a_window_or_a_having_is_read_of_a_derived_table() {
         assert_eq!(

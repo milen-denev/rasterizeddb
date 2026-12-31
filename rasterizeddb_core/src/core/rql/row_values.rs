@@ -8,8 +8,8 @@
 //!
 //! An aggregate or a window function in the row would be that query's there, so
 //! the row then stays where it is and each of its values has the subquery to
-//! itself. One that may answer otherwise each time is not read twice, and is
-//! refused as before.
+//! itself. One that may answer otherwise each time, or whose `LIMIT` may take
+//! another of equal rows, is not read twice, and is refused as before.
 
 use super::whole_rows::{CLAUSES, Column, ColumnsOf, Kind, Reader, Text, after_quantifier, note_written, with_edits};
 use crate::core::database::Database;
@@ -37,6 +37,10 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
 
 /// [`rewrite_in`]; `columns_of` tells a table's columns, which a `*` counts.
 fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Result<Option<String>, String> {
+    rewrite_within(sql, columns_of, crate::core::stack_limit::most_text(sql.len()))
+}
+
+fn rewrite_within(sql: &str, columns_of: ColumnsOf<'_>, most: usize) -> Result<Option<String>, String> {
     let compares = |at: usize| {
         let before = sql[..at].trim_end();
         before.ends_with(['=', '<', '>']) && before.trim_end_matches(['=', '<', '>', '!']).trim_end().ends_with(')')
@@ -78,7 +82,8 @@ fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Result<Option<String>, Strin
         let Some(given) = given else { continue };
         let own = t.span(open, close + 1);
         let folds = super::distinct_on::may_call_an_aggregate(own) || super::distinct_on::has_word(own, "OVER");
-        if folds && crate::core::sql_scan::may_answer_anew(t.span(query, end + 1)) {
+        let picks = |i: usize| t.is_any(i, &["LIMIT", "OFFSET", "FETCH"]) || t.is(i, "DISTINCT") && t.is(i + 1, "ON");
+        if folds && ((query..end).any(picks) || crate::core::sql_scan::may_answer_anew(t.span(query, end + 1))) {
             continue;
         }
         starred |= star;
@@ -93,13 +98,14 @@ fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Result<Option<String>, Strin
             let asked = t.span(query, end + 1);
             let values: Vec<String> =
                 read.iter().map(|value| format!("(SELECT {value} FROM {asked} AS __row({}))", names.join(", "))).collect();
-            crate::core::cancel::text_read(asked.len() * values.len());
+            // (Each level of such subqueries is written twice or more.)
+            crate::core::stack_limit::must_fit_text(most, sql.len() + asked.len() * values.len());
             // The rest is read again: the subquery may compare rows itself.
             let one = with_edits(sql, vec![(t.t[query].start, t.t[end].end, format!("({})", values.join(", ")))]);
             if starred {
                 note_written();
             }
-            let rest = rewrite(&one, columns_of)?;
+            let rest = rewrite_within(&one, columns_of, most)?;
             return Ok(Some(rest.unwrap_or(one)));
         }
         let compared = format!("(SELECT {} ({}) FROM (", &sql[t.t[start].start..t.t[query - 1].end], read.join(", "));
@@ -183,6 +189,7 @@ mod tests {
             "SELECT id FROM t WHERE f(id, a) = (SELECT 1, 2)",
             "SELECT id FROM t WHERE (id, a) IN (SELECT 1, 2)",
             "SELECT (count(*), 1) = (SELECT nextval('s'), 1) FROM t",
+            "SELECT (count(*), 1) = (SELECT x, y FROM u ORDER BY x LIMIT 1) FROM t",
         ] {
             assert_eq!(rewrite(sql), Ok(None), "{sql}");
         }

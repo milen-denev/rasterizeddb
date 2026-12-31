@@ -24,6 +24,12 @@ async fn ties_go_with_distinct_on_and_with_locks() {
         ("select count(*) from (select * from t1 order by 2 fetch first 1 rows with ties) q", &["6"]),
         ("select * from (select * from t1 order by 2 fetch first 1 rows with ties) q order by id", &["4,0,1,s4", "8,0,2,s3", "12,0,0,s2", "16,0,1,s1", "20,0,2,s0", "24,0,0,s4"]),
         ("select id,a from t1 where b=1 order by a fetch first 1 rows with ties for update skip locked", &["!42601"]),
+        ("select * from (select a from t1 order by a fetch first 2 rows with ties for update) q", &["0", "0", "0", "0", "0", "0"]),
+        ("update t1 set s=s where id in (select id from t1 order by a fetch first 2 rows with ties for update) returning a", &["0", "0", "0", "0", "0", "0"]),
+        ("with q as (select id from t1 order by a fetch first 2 rows with ties for update) select count(*) from q", &["6"]),
+        ("select id from t1 where exists (select x.a from t1 x where x.b=t1.b order by x.a fetch first 1 rows with ties for update) and id<4 order by id", &["1", "2", "3"]),
+        ("select a from t1 order by a offset 1 fetch first 0 rows with ties", &[]),
+        ("select a from t1 order by a offset 5 fetch first 1 rows with ties", &["0"]),
     ])
     .await;
 }
@@ -60,6 +66,11 @@ async fn a_group_by_may_name_nothing() {
         ("select a, count(*) from t1 group by distinct a order by 1", &["0,6", "1,6", "2,6", "3,6"]),
         ("select a, count(*) from t1 group by all a order by 1", &["0,6", "1,6", "2,6", "3,6"]),
         ("select a, b, count(*) from t1 group by distinct rollup(a,b), rollup(a) order by 1,2,3", &["0,0,2", "0,1,2", "0,2,2", "0,NULL,6", "1,0,2", "1,1,2", "1,2,2", "1,NULL,6", "2,0,2", "2,1,2", "2,2,2", "2,NULL,6", "3,0,2", "3,1,2", "3,2,2", "3,NULL,6", "NULL,NULL,24"]),
+        ("select count(*) over () from t1 group by ()", &["1"]),
+        ("select max(id), count(*) over () from t1 group by ()", &["24,1"]),
+        ("select sum(count(*)) over () from t1 group by ()", &["24"]),
+        ("select (select max(b) from t1) from t1 group by ()", &["2"]),
+        ("select (select max(b) from t1) from t1 where false having true", &["2"]),
         ("select 3 having true", &["3"]),
         ("select 3 having false", &[]),
         ("select * from t1 group by grouping sets (())", &["!42803"]),
@@ -148,6 +159,12 @@ async fn a_volatile_subquery_is_asked_for_each_row() {
         ("select count(distinct (select random()+nk.k)) k12 from nk", &["20"]),
         ("select sum((select 1 from v2 where v2.id=nk.k and random()<0.5)) between 1 and 19 k13 from nk", &["t"]),
         ("select count(*),count(distinct x) k14 from (select (select random()+v.k from v2 limit 1) x from v1 v join nk on nk.k=v.k) q", &["800,800"]),
+        // One for each group, of a table with a key and without one.
+        ("select count(*) from (select k,(select random() from v2 where v2.k=nk.k limit 1) from nk group by k) q", &["1"]),
+        ("select count(*) from (select k, count(*), (select random() from v2 where v2.k=v1.k limit 1) from v1 group by k) q", &["1"]),
+        ("select count(*) from (select v1.k,(select random() from v2 where v2.k=v1.k limit 1) x, count(*) from v1 join nk on nk.k=v1.k group by v1.k) q", &["1"]),
+        ("select count(*) from (select k from v1 group by k having (select random() from v2 where v2.k=v1.k limit 1) >= 0) q", &["1"]),
+        ("select max(c) from (select k, count(distinct (select random() from v2 where v2.k=nk.k limit 1)) c from nk group by k) q", &["20"]),
         ("delete from v1 where (select random()+v1.k-1)<0.5", &[]),
         ("select count(*) between 1 and 39 from v1", &["t"]),
     ])

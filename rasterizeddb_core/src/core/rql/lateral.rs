@@ -2600,6 +2600,7 @@ pub(crate) async fn materialize(
             && item.args.is_none()
             && answers_anew(&item.body, database)
             && !super::kept_rows::asks(&item.body)
+            && !of_a_group(&current, &item)
         {
             // Only of the rows a LIMIT keeps, where it can be told.
             if let [(alias, relation, _)] = every.as_slice()
@@ -4803,15 +4804,32 @@ fn key_of_relation(relation: &str, database: &Arc<Database>) -> Option<Vec<Strin
     names.iter().all(|k| k.bytes().all(is_word)).then_some(names)
 }
 
-/// The column that numbers the rows of a copy made to tell them apart
-/// ([`rows_told_apart`]).
-const ROW_NUMBER: &str = "__rdb_rowno";
+/// What the name of the column that numbers the rows of a copy made to tell
+/// them apart begins with ([`rows_told_apart`]). The rest is the copy's, so
+/// that no `NATURAL` join is of two of them.
+const ROW_NUMBER: &str = "__rdb_rowno_";
 
 /// What tells the rows of `relation` apart: the number a copy gives them, or
 /// the key it declares.
 fn row_key(relation: &str, database: &Arc<Database>) -> Option<Vec<String>> {
-    let numbered = crate::core::rql::cte::relation_labels(relation.trim().trim_matches('"'), database)?.iter().any(|c| c == ROW_NUMBER);
-    if numbered { Some(vec![ROW_NUMBER.to_string()]) } else { key_of_relation(relation, database) }
+    let labels = crate::core::rql::cte::relation_labels(relation.trim().trim_matches('"'), database)?;
+    match labels.into_iter().find(|c| c.starts_with(ROW_NUMBER)) {
+        Some(number) => Some(vec![number]),
+        None => key_of_relation(relation, database),
+    }
+}
+
+/// Whether the value of `item`, a scalar subquery's, is one for each group of
+/// the statement: `correlated::group_by_values` has put it among the keys. A
+/// value for each row would make each a group.
+fn of_a_group(current: &str, item: &Item) -> bool {
+    let Some(group) = find_keyword(current, "GROUP", item.end) else { return false };
+    let end = ["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|word| find_keyword(current, word, group))
+        .min()
+        .unwrap_or(current.len());
+    current[group..end].contains(&format!("{}.", item.alias))
 }
 
 /// Whether more than one relation is joined before `item`, the values joined
@@ -4848,6 +4866,7 @@ async fn rows_told_apart(
         !alias.bytes().all(is_word)
             || alias.bytes().any(|b| b.is_ascii_uppercase()) && current[span.clone()].contains('"')
             || relation.starts_with('(')
+            || alias.eq_ignore_ascii_case("TABLESAMPLE")
             || current[span.end..].trim_start().starts_with('(')
     };
     if joined.is_empty() || joined.iter().any(unread) {
@@ -4876,7 +4895,7 @@ async fn rows_told_apart(
         };
         let kept = filter.map(|filter| format!(" WHERE {filter}")).unwrap_or_default();
         let from = current[span.clone()].to_string();
-        let body = format!("SELECT {}, row_number() OVER () AS {ROW_NUMBER} FROM {from}{kept}", columns.join(", "));
+        let body = format!("SELECT {}, row_number() OVER () AS {ROW_NUMBER}{} FROM {from}{kept}", columns.join(", "), alias.to_ascii_lowercase());
         let built = crate::core::rql::cte::materialize_query(&body, &alias, current, database, tx).await?;
         temps.push(built.clone());
         return Ok(RowsTold::Numbered(crate::core::rql::cte::with_relation_at(
@@ -4938,6 +4957,7 @@ fn own_to_each_row(current: &str, item: &Item, outer: &mut (String, String, Vec<
         || item.args.is_some()
         || !answers_anew(&item.body, database)
         || super::kept_rows::asks(&item.body)
+        || of_a_group(current, item)
         || may_be_padded(current, item.start, alias)
     {
         return false;

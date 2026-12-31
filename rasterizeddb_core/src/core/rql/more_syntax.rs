@@ -1546,14 +1546,15 @@ fn with_ties(t: &Text) -> Option<Edit> {
         return None;
     }
     let n = if counted { t.text(fetch + 2) } else { "1" };
+    // The statement's own, whose locks are taken with it
+    // (`pgwire::view_locks`).
     let mut depth = 0;
-    // Its locks are taken with it (`pgwire::view_locks`).
-    for k in after + 3..t.tokens.len() {
+    for k in 0..t.tokens.len() {
         match t.kind(k)? {
             Kind::Open => depth += 1,
-            Kind::Close if depth == 0 => break,
             Kind::Close => depth -= 1,
-            Kind::Word if depth == 0 && t.is(k, "FOR") => return None,
+            _ if k == fetch && depth != 0 => break,
+            Kind::Word if k > fetch && depth == 0 && t.is(k, "FOR") => return None,
             _ => {}
         }
     }
@@ -1621,7 +1622,8 @@ fn with_ties(t: &Text) -> Option<Edit> {
     }
     let keys = keys.join(", ");
     let limit = match offset {
-        Some(o) => format!("__ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
+        // (No rows tie with the last of none.)
+        Some(o) => format!("({n}) > 0 AND __ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
         None => format!("__ties.reach <= ({n})"),
     };
     let place = if offset.is_some() { format!(", row_number() OVER (ORDER BY {keys}) AS place") } else { String::new() };
