@@ -2655,8 +2655,8 @@ source) all run now and are no longer gaps. What is still missing:
   `OFFSET` or a set operation, and in the `SET`, `WHERE` and `RETURNING` of an
   `UPDATE` or a `DELETE` and the `SET` and `WHERE` of an `ON CONFLICT … DO UPDATE`
   (not within an `AND`, `OR`, `CASE` or `COALESCE` of one value or condition); in a
-  joined write its condition and values have to name both tables, and there may be
-  two. Elsewhere it is refused (0A000). Another is
+  joined write the table written needs a key, and a condition has to name both
+  tables, of which there may be two. Elsewhere it is refused (0A000). Another is
   run once for each different set of arguments, however many there are, also
   for rows that a `LIMIT` leaves out, so an error it raises for one of those
   is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`

@@ -4704,6 +4704,8 @@ async fn fire_write(
         pieces_upserted.as_mut().and_then(|pieces| pieces.remove(table)).unwrap_or_default();
     // How often the row a proposed one conflicts with was gone when looked for.
     let mut missed = 0usize;
+    // How often in a row one was another when it was locked.
+    let mut changed_since = 0usize;
     // `excluded` is the row with its defaults, as a trigger sees it.
     let seen_before = event == Event::Insert && (upsert.is_some() || !row_triggers(Timing::Before, event).is_empty());
     // The columns an INSERT names, without the defaults filled for a trigger.
@@ -4740,7 +4742,10 @@ async fn fire_write(
         };
         let RowWrite { mut event, old, mut new, assigned, mut copies, fired: before_ran, mut moved, beside: joined_row, mut one_of } = next;
         if !before_ran && let Some(was) = &old && (!conditions.is_empty() || unlocked.is_some()) {
-            let mut met = true;
+            let (mut met, mut again_changed) = (true, false);
+            // Joined to several rows and written for one of them, it is asked
+            // of the others as it was, and not locked for them.
+            let locks = unlocked.as_ref().filter(|_| !joined_written.contains(&key_match(schema, fields, was)));
             // (Before and after: what an acting function does to the row
             // itself is told from what another transaction did.)
             for judged in [false, true] {
@@ -4756,7 +4761,7 @@ async fn fire_write(
                         }
                     }
                 }
-                let Some(again) = unlocked.as_ref().filter(|_| met && (judged || condition_acts)) else { continue };
+                let Some(again) = locks.filter(|_| met && (judged || condition_acts)) else { continue };
                 match Box::pin(again.lock(database, state, &quoted, schema, fields, was)).await? {
                     Ok(Again::Same) => {}
                     Ok(_) if judged && condition_acts => {
@@ -4765,7 +4770,13 @@ async fn fire_write(
                     }
                     Ok(Again::Gone) => met = false,
                     Ok(Again::Changed(types, rows)) => {
-                        // It is judged again as it is now.
+                        // It is judged again as it is now. (Once locked it does
+                        // not change; what still does would be asked for ever.)
+                        changed_since += 1;
+                        if changed_since > SEARCH_ROUNDS {
+                            return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
+                        }
+                        again_changed = !rows.is_empty();
                         match Box::pin(again.writes(database, state, fields, event, &assigned, &types, rows)).await? {
                             Ok(rows) => rows.into_iter().rev().for_each(|row| work.push_front(row)),
                             Err(e) => return Ok(Err(e)),
@@ -4777,6 +4788,9 @@ async fn fire_write(
                 if !met {
                     break;
                 }
+            }
+            if !again_changed {
+                changed_since = 0;
             }
             if !met {
                 unwritten.remove(&held(was));

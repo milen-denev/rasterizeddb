@@ -376,6 +376,34 @@ async fn a_merge_finds_rows_by_a_character_key_of_two_columns() {
     .await;
 }
 
+/// A row joined to several is written for the first; the function is run for
+/// each of them, over the row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_a_row_joined_to_several() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create table s (id int primary key, tid int, c int)", &[]),
+        ("create table l (id serial primary key, x bigint)", &[]),
+        ("create function w(x bigint) returns bigint language plpgsql as $$ begin insert into l(x) values (x); return x; end $$", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1)", &[]),
+        ("insert into s values (1, 1, 10), (2, 1, 20), (3, 2, 30)", &[]),
+        ("update t set n = 5 from s where s.tid = t.id and w(t.n + s.c) > 0", &[]),
+        ("select id, n from t order by id", &["1,5", "2,5", "3,1"]),
+        ("select x from l order by x", &["11", "21", "31"]),
+        ("truncate l", &[]),
+        ("update t set n = 1", &[]),
+        ("update t set n = w(t.n + s.c) from s where s.tid = t.id", &[]),
+        ("select n in (11, 21), n = 31 from t where id < 3 order by id", &["t,f", "f,t"]),
+        ("select x from l order by x", &["11", "21", "31"]),
+        ("truncate l", &[]),
+        ("update t set n = 1", &[]),
+        ("delete from t using s where s.tid = t.id and w(t.n + s.c) > 0", &[]),
+        ("select id, n from t order by id", &["3,1"]),
+        ("select x from l order by x", &["11", "21", "31"]),
+    ])
+    .await;
+}
+
 /// A column that two of the joined tables have is refused by its name alone,
 /// beside a function too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
