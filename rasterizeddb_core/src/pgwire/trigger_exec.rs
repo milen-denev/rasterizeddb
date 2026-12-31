@@ -2554,7 +2554,8 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    if let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body) {
+    let refused = crate::core::rql::plpgsql_conditions::refused_body(&block.body).or_else(|| triggers::out_of_shape(body));
+    if let Some((code, message)) = refused {
         return Ok(Err((code.to_string(), message)));
     }
     let own_block = state.transaction.is_none() && fits_a_block(&block.body);

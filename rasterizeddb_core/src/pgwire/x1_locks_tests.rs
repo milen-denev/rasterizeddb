@@ -296,6 +296,25 @@ async fn writers_of_many_rows_and_lockers_of_one_lose_nothing() {
     assert_eq!(column(&ok(&db, &mut s, "select v from t where id in (1, 1400) order by id").await), ["10", "50"]);
 }
 
+/// Mutation: the shape of a body is not asked about where it is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_label_of_another_block_and_an_empty_statement_are_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    for body in ["begin perform 1;; end", "<<a>> begin null; end b", "begin loop exit; end loop m; end"] {
+        assert_eq!(code(&q(&db, &mut s, &format!("do $$ {body} $$")).await), "42601", "{body}");
+        let make = format!("create function x1_f() returns void language plpgsql as $$ {body} $$");
+        assert_eq!(code(&q(&db, &mut s, &make).await), "42601", "{body}");
+        // A restore says not to look, and what is there runs.
+        ok(&db, &mut s, "set check_function_bodies = off").await;
+        ok(&db, &mut s, &make).await;
+        ok(&db, &mut s, "select x1_f()").await;
+        ok(&db, &mut s, "drop function x1_f()").await;
+        ok(&db, &mut s, "set check_function_bodies = on").await;
+    }
+    ok(&db, &mut s, "do $$ -- ;;\n<<a>> begin perform ';;'; <<l>> loop exit l; end loop l; end a; $$").await;
+}
+
 /// The buckets of one stretch of time go together where the rows a view keeps
 /// of them do not say whose they are; a reader of one delays both. A view of
 /// another owner over the same table keeps each once too.
