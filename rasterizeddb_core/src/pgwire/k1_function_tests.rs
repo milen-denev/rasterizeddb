@@ -269,11 +269,17 @@ async fn a_body_answers_the_declared_columns() {
 /// A recursion ends by an error, and the server goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recursion_is_bounded() {
+    // (A level takes about half a megabyte of the stack without
+    // optimisation; the server's own build goes to MAX_FUNCTION_DEPTH.)
+    let (deep, reached): (&str, &[&str]) = match cfg!(debug_assertions) {
+        true => ("select deep(40)", &["40"]),
+        false => ("select deep(90)", &["90"]),
+    };
     agree(&[
         ("create function sfact(n int) returns bigint language sql as $$ select case when n <= 1 then 1 else n * sfact(n-1) end $$", &[]),
         ("select sfact(5), sfact(1)", &["120,1"]),
         ("create function deep(n int) returns int language plpgsql as 'begin if n = 0 then return 0; end if; return 1+deep(n-1); end'", &[]),
-        ("select deep(90)", &["90"]),
+        (deep, reached),
         ("create function inf(n int) returns int language sql as 'select inf(n+1)'", &[]),
         ("select inf(1)", &["!54001"]),
         ("create function inf2(n int) returns int language plpgsql as 'begin return inf2(n+1); end'", &[]),

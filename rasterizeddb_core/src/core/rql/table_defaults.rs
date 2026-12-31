@@ -498,6 +498,15 @@ async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Re
     Ok(definer && names)
 }
 
+/// Refuses `text`, a default's query with its views in it, where one of them
+/// reads a catalogue of the engine's. (What a rollup reads its rows from was
+/// put there with its view; no function's body may name it,
+/// `stored_calls::current`.)
+fn reads_no_catalogue(text: &str) -> Result<(), String> {
+    let asked = text.replace(super::rollups::STORE, "rollup_");
+    super::privileges::kept_expression_refusal(&asked).map_or(Ok(()), |refusal| Err(said(refusal)))
+}
+
 /// `query` with the views it reads as their queries.
 pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
     use super::{functions, views};
@@ -510,6 +519,7 @@ pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId
     };
     // A function a view's query calls, as the view's.
     let text = functions::inline_calls(database, &expanded, tx, None, false, &[]).await.map_err(said)?.unwrap_or(expanded);
+    reads_no_catalogue(&text)?;
     // New text: the rewrites every statement's text gets.
     crate::pgwire::rewrite_statement_text(database, &text).map(|text| text.into_owned()).map_err(said)
 }
@@ -685,6 +695,7 @@ async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<Tx
             Err(refusal) => return Err(said(refusal)),
         };
     }
+    reads_no_catalogue(&text)?;
     // A body's `TABLE t` as the SELECT it is.
     let read = crate::core::sql_scan::statement_shorthands(&text);
     let actor = policies::Actor { role: &who.role, superuser: who.superuser };

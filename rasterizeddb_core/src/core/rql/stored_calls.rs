@@ -176,9 +176,15 @@ fn settled(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Option<Strin
 }
 
 /// `text`, a declaration's, with every call of `routines` put in, as deep as
-/// they call each other; `None` when it calls none.
+/// they call each other; `None` when it calls none. Refused where a body
+/// names a catalogue of the engine's, as a statement that calls it is: what
+/// the declaration is worked out with is this text, which no other guard sees.
 fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {
-    put_in_named(routines, text).map_err(|e| overloads::uncoded(&e).into_owned())
+    let put_in = put_in_named(routines, text).map_err(|e| overloads::uncoded(&e).into_owned())?;
+    match put_in.as_deref().and_then(super::privileges::kept_expression_refusal) {
+        Some((_, message)) => Err(message),
+        None => Ok(put_in),
+    }
 }
 
 fn put_in_named(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {

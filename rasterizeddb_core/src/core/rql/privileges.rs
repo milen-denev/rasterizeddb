@@ -1152,6 +1152,25 @@ pub fn catalog_refusal(sql: &str) -> Option<Refusal> {
     None
 }
 
+/// [`catalog_refusal`] for `expression`, what a table's declaration is worked
+/// out with once the functions it calls, or the views they read, are in it:
+/// text no client's statement had, so nothing asked it before. `rdb_roles`
+/// is refused as well, for no mask is put into it.
+pub(crate) fn kept_expression_refusal(expression: &str) -> Option<Refusal> {
+    if !may_name_catalog(expression) {
+        return None;
+    }
+    let sql = format!("SELECT ({expression})");
+    let words = crate::core::rql::lock_set::named_words(&sql);
+    let role = |w: &&crate::core::rql::lock_set::NamedWord| {
+        !w.qualifier && !w.alias && w.name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+    };
+    if words.iter().any(|w| role(&w)) && !reads_masked_roles(&sql) {
+        return Some(catalog_denied(crate::auth::ROLE_TABLE));
+    }
+    catalog_refusal(&sql)
+}
+
 /// Whether the read of `rdb_roles` at `span` is the mask's own: the whole
 /// of `(SELECT name, can_login, is_superuser FROM rdb_roles)`, or a
 /// statement that is exactly that. Nothing can be added to either (no

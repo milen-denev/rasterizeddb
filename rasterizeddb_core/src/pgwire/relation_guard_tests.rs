@@ -723,6 +723,50 @@ async fn an_upsert_reads_no_row_its_role_may_not() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM ups").await, 1);
 }
 
+/// What a table's `DEFAULT` or `CHECK` calls reads no catalogue of the
+/// engine's, whether its function did when it was declared or does since: the
+/// function's text is put into the declaration after the statement was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declarations_function_reads_no_catalogue() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    for (who, n) in [(None, "su"), (Some("maker"), "ma")] {
+        act_as(&mut s, who);
+        for (i, read) in ["SELECT count(*) FROM __rdb_acl", "SELECT max(length(password)) FROM rdb_roles", "SELECT count(*) FROM public.\"rdb_roles\""]
+            .into_iter()
+            .enumerate()
+        {
+            let (f, g, t) = (format!("{n}_f{i}"), format!("{n}_g{i}"), format!("{n}_t{i}"));
+            let body = |of: &str, is: &str| format!("CREATE OR REPLACE FUNCTION {of}() RETURNS bigint LANGUAGE sql AS '{is}'");
+            ok(&db, &mut s, &body(&f, "SELECT 1::bigint")).await;
+            ok(&db, &mut s, &body(&g, &format!("SELECT {f}()"))).await;
+            ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, a BIGINT DEFAULT {g}(), CHECK (id < 90 OR {f}() > 0))")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (1), (95)")).await;
+            // Its function is another since.
+            ok(&db, &mut s, &body(&f, read)).await;
+            for sql in [
+                format!("INSERT INTO {t} (id) VALUES (2)"),
+                format!("INSERT INTO {t} (id) VALUES (3), (4)"),
+                format!("INSERT INTO {t} VALUES (5, DEFAULT)"),
+                format!("INSERT INTO {t} VALUES (96, 1)"),
+                format!("UPDATE {t} SET a = DEFAULT WHERE id = 1"),
+                format!("UPDATE {t} SET id = 97 WHERE id = 1"),
+                format!("ALTER TABLE {t} ADD COLUMN b BIGINT DEFAULT {g}()"),
+                format!("CREATE TABLE {t}_new (id INT PRIMARY KEY, a BIGINT DEFAULT {f}())"),
+                format!("CREATE TABLE {t}_new (id INT PRIMARY KEY, CHECK (id > {g}()))"),
+            ] {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42501") && e.contains("is a system catalog"), "{sql}: {e}");
+            }
+            assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {t} WHERE a = 1")).await, 2, "{read}");
+            ok(&db, &mut s, &body(&f, "SELECT 1::bigint")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (6)")).await;
+        }
+    }
+}
+
 /// `LOCK TABLE` asks for the right before it waits, and so do a DDL and the
 /// locks a statement takes ahead of what it reads (`rights_in_force`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2117,9 +2161,10 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     ] {
         assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
     }
-    // Who may read what the body reads is held to nothing.
+    // Nor for who may read what the body reads.
     act_as(&mut s, None);
-    assert_eq!(ok(&db, &mut s, "SELECT greet(secret)").await, 1);
+    let e = refused(&db, &mut s, "SELECT greet(secret)").await;
+    assert!(e.contains("42703"), "{e}");
 }
 
 /// Any word may be a function's name, one that begins a clause too: what it is
