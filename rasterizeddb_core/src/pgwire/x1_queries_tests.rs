@@ -249,3 +249,26 @@ async fn an_array_of_constants_is_read_as_a_list() {
     ])
     .await;
 }
+
+/// A cast to a type of two words, with no length: the whole value, wherever
+/// the cast stands, and what an `INSERT … SELECT` stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cast_to_character_varying_keeps_the_whole_value() {
+    agree(&[
+        ("create table k(b text, n int)", &[]),
+        ("insert into k values ('abcdef', 1)", &[]),
+        ("select b::character varying from k", &["abcdef"]),
+        ("select b::char varying, b::CHARACTER   VARYING, b::national character varying, b::nchar varying from k", &["abcdef,abcdef,abcdef,abcdef"]),
+        ("select b::character varying as x, n from k where b::character varying = 'abcdef'", &["abcdef,1"]),
+        ("select (b)::character varying, upper(b)::character varying, b::text::character varying, b::character varying||'z' from k", &["abcdef,ABCDEF,abcdef,abcdefz"]),
+        ("select b::character varying(4), b::character, b::char, b::character(3) from k", &["abcd,a,a,abc"]),
+        ("select v.b::character varying from unnest(array['abcdef']::text[]) as v(b)", &["abcdef"]),
+        ("select max(b::character varying) from k group by b::character varying order by b::character varying", &["abcdef"]),
+        ("create table s(x text)", &[]),
+        ("insert into s select b::character varying from k", &[]),
+        ("insert into s select v.b::char varying from unnest(array['ghijkl']::text[]) as v(b)", &[]),
+        ("update s set x = x::character varying", &[]),
+        ("select x from s order by x", &["abcdef", "ghijkl"]),
+    ])
+    .await;
+}
