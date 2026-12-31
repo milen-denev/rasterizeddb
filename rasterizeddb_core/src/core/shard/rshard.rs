@@ -779,7 +779,7 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
 /// one that is no superuser.
 fn listen_allowed(database: &str) -> Result<(), String> {
     let ctx = crate::core::policy_hooks::SessionContext { role: "", database, protocol: "rshard", superuser: false };
-    crate::core::policy_hooks::check_statement(&ctx, "LISTEN c")
+    crate::core::policy_hooks::check_statement(&ctx, "LISTEN c", crate::core::policy_hooks::Standing::Login)
 }
 
 /// The ownership a request routed at map epoch `theirs` is answered under:

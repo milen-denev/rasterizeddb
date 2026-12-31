@@ -22,7 +22,9 @@
 //!   with them here. Any other statement no session is known for is taken
 //!   for a customer's.
 //!
-//! Without a tenancy policy none of this applies.
+//! Without a tenancy policy a new name is a superuser's to give, as a storage
+//! location is; a vault's or a ledger's owner goes on with those it has, and
+//! the rest of the above does not apply.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -30,13 +32,16 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use rasterizeddb_core::core::ledger_hooks;
 use rasterizeddb_core::core::mvcc::owner::{self, OwnerKind};
-use rasterizeddb_core::core::policy_hooks::{self, ProcessSurface, SessionContext};
+use rasterizeddb_core::core::policy_hooks;
 
 use crate::ledger::policy::{LedgerPolicy, operator_mark};
 
 /// The one refusal: it repeats nothing of what was named.
 pub(crate) const REFUSED: &str =
     "42501: key providers and anchors are the operator's to name: this login reaches its own database only";
+
+/// The refusal where no tenancy policy is in force.
+const NOT_A_SUPERUSER: &str = "42501: naming a key provider or an anchor needs a superuser";
 
 /// Who runs the statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,14 +72,11 @@ pub(crate) fn asker() -> Asker {
     if acts_for == Some(OwnerKind::Replication) {
         return Asker::Unknown;
     }
-    let Some((role, superuser)) = ledger_hooks::session() else { return without_session(acts_for) };
-    // The hooks are not told the database. A superuser of any of them is the
-    // operator's (`tenancy::StrictTenancy::admit`), which is all this
-    // surface asks.
-    let ctx = SessionContext { role: &role, database: "", protocol: "", superuser };
-    match policy_hooks::tenancy().may_use(&ctx, ProcessSurface::StoragePaths) {
-        Ok(()) => Asker::Operator,
-        Err(_) => Asker::Customer,
+    // As the front end said it (`policy_hooks::speaks_for_the_operator`).
+    match ledger_hooks::speaks_for_the_operator() {
+        None => without_session(acts_for),
+        Some(true) => Asker::Operator,
+        Some(false) => Asker::Customer,
     }
 }
 
@@ -91,9 +93,16 @@ fn without_session(acts_for: Option<OwnerKind>) -> Asker {
     }
 }
 
-/// `Err` unless this statement may name something of the server's.
+/// `Err` unless this statement may name something of the server's. Without a
+/// tenancy policy only a session that is no superuser's is refused: what no
+/// session runs is the embedding program's own, or another server's statement
+/// being applied.
 pub(crate) fn may_name() -> Result<(), String> {
-    if !tenancy() || asker() == Asker::Operator { Ok(()) } else { Err(REFUSED.to_string()) }
+    match tenancy() {
+        true if asker() != Asker::Operator => Err(REFUSED.to_string()),
+        false if ledger_hooks::speaks_for_the_operator() == Some(false) => Err(NOT_A_SUPERUSER.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// The line a policy record that names a sink for the ledger `id` ends with:
@@ -101,7 +110,7 @@ pub(crate) fn may_name() -> Result<(), String> {
 /// `Err` for a customer's.
 pub(crate) fn record_mark(id: u128) -> Result<String, String> {
     if !tenancy() {
-        return Ok(String::new());
+        return may_name().map(|()| String::new());
     }
     match asker() {
         Asker::Operator => Ok(operator_mark(id)),
@@ -113,7 +122,7 @@ pub(crate) fn record_mark(id: u128) -> Result<String, String> {
 /// Whether what the server names (its paths, its errors) is kept from this
 /// statement.
 pub(crate) fn held() -> bool {
-    may_name().is_err()
+    tenancy() && asker() != Asker::Operator
 }
 
 static PROVIDERS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -201,6 +210,20 @@ mod tests {
         for kind in [OwnerKind::Replication, OwnerKind::Block] {
             assert_eq!(without_session(Some(kind)), Asker::Unknown, "{kind:?}");
         }
+    }
+
+    /// Without a tenancy policy: a superuser names them, and so does what no
+    /// session runs (an embedding program, a statement applied from another
+    /// server). An owner is still shown what its vault or ledger has.
+    #[tokio::test]
+    async fn without_a_policy_a_superuser_names_providers_and_anchors() {
+        let named = |superuser: bool| ledger_hooks::with_session("app".into(), superuser, superuser, async {
+            (may_name(), record_mark(7), held())
+        });
+        assert_eq!(named(true).await, (Ok(()), Ok(String::new()), false));
+        let refused: Result<(), String> = Err(NOT_A_SUPERUSER.to_string());
+        assert_eq!(named(false).await, (refused.clone(), refused.map(|()| String::new()), false));
+        assert_eq!((may_name(), record_mark(7), held()), (Ok(()), Ok(String::new()), false));
     }
 
     #[test]

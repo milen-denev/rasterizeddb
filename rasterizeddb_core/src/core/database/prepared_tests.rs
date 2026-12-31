@@ -482,8 +482,292 @@ fn an_outcome_waits_until_no_earlier_entry_can_be_applied() {
     assert_eq!(one_leader(false, true, false, false), Wait::Log);
     assert_eq!(one_leader(false, false, false, true), Wait::Log, "proposed before the restart, perhaps");
     assert_eq!(one_leader(false, false, false, false), Wait::Nothing, "never proposed");
-    let certified = |commit, lost| what_to_wait_for(true, false, commit, lost, false);
-    assert_eq!(certified(true, true), Wait::Nothing, "the second entry finds out");
-    assert_eq!(certified(false, true), Wait::Lost);
-    assert_eq!(certified(false, false), Wait::Nothing);
+    let certified = |commit, lost, earlier_run| what_to_wait_for(true, false, commit, lost, earlier_run);
+    for commit in [true, false] {
+        assert_eq!(certified(commit, true, false), Wait::Entry, "the group could still commit it");
+        assert_eq!(certified(commit, false, true), Wait::Entry, "proposed before the restart, perhaps");
+        assert_eq!(certified(commit, false, false), Wait::Nothing, "never proposed");
+    }
+}
+
+/// What a prepared transaction did to sequences is there after a restart: one
+/// it altered is its own until it ends, as in PostgreSQL, and is then as the
+/// outcome leaves it; and no value it took or set comes a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn its_sequences_go_on_after_a_restart() {
+    use std::sync::Arc;
+    use crate::pgwire::owner_tests::{ok, send, session};
+    for commits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(open(dir.path()).await);
+        let mut s = session(&db);
+        for sql in [
+            "CREATE SEQUENCE altered",
+            "CREATE SEQUENCE placed",
+            "CREATE SEQUENCE taken",
+            "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, v INT)",
+            "CREATE TABLE of_altered (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE of_placed (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE of_taken (id BIGINT PRIMARY KEY)",
+            "INSERT INTO of_altered VALUES (nextval('altered'))",
+            "BEGIN",
+            "ALTER SEQUENCE altered INCREMENT BY 10",
+            "SELECT setval('placed', 100)",
+            "INSERT INTO of_taken VALUES (nextval('taken')), (nextval('taken'))",
+            "INSERT INTO t (v) VALUES (1), (2), (3)",
+            "PREPARE TRANSACTION 'g'",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+
+        let db = Arc::new(open(dir.path()).await);
+        let mut s = session(&db);
+        // Rows of others come after its own, which nobody sees yet.
+        ok(&db, &mut s, "INSERT INTO t (v) VALUES (4)").await;
+        assert_eq!(ok(&db, &mut s, "SELECT id FROM t WHERE id > 3").await, 1);
+        ok(&db, &mut s, "SET lock_timeout = '200ms'").await;
+        let e = send(&db, &mut s, "INSERT INTO of_altered VALUES (nextval('altered'))").await.expect_err("it is the transaction's");
+        assert!(e.contains("55P03"), "{e}");
+        ok(&db, &mut s, if commits { "COMMIT PREPARED 'g'" } else { "ROLLBACK PREPARED 'g'" }).await;
+
+        for _ in 0..2 {
+            ok(&db, &mut s, "INSERT INTO of_altered VALUES (nextval('altered'))").await;
+        }
+        let apart = if commits { 10 } else { 1 };
+        let next = format!("SELECT a.id FROM of_altered a JOIN of_altered b ON b.id = a.id + {apart} WHERE a.id > 1");
+        assert_eq!(ok(&db, &mut s, &next).await, 1, "commits: {commits}");
+        // (A `setval` is not undone.)
+        ok(&db, &mut s, "INSERT INTO of_placed VALUES (nextval('placed'))").await;
+        assert_eq!(ok(&db, &mut s, "SELECT id FROM of_placed WHERE id > 100").await, 1, "commits: {commits}");
+        ok(&db, &mut s, "INSERT INTO of_taken VALUES (nextval('taken'))").await;
+        assert_eq!(ok(&db, &mut s, "SELECT id FROM of_taken WHERE id > 2").await, 1, "commits: {commits}");
+        assert_eq!(ok(&db, &mut s, "SELECT id FROM t").await, if commits { 4 } else { 1 });
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+}
+
+const CHILD_ENV: &str = "RDB_PREPARED_CHILD";
+
+/// Runs test `child` in a process of its own: a group and a ledger policy are
+/// the whole process's.
+fn in_a_child(child: &str) {
+    let module = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{child}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
+}
+
+#[test]
+fn ledger_rows_are_chained_as_a_prepared_transaction_commits() {
+    if std::env::var(CHILD_ENV).is_err() {
+        in_a_child("ledger_child");
+    }
+}
+
+/// The child half of the test above. Mutation: `commit_prepared` does not put
+/// back what was kept for the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_child() {
+    use crate::core::ledger_hooks::{self, Chained, LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
+    use crate::core::row::schema::{SpecialTable, TableSchema};
+    use std::sync::Mutex;
+    /// Which transactions have rows to chain, and those it chained.
+    #[derive(Default)]
+    struct Ledger {
+        pending: Mutex<Vec<TxId>>,
+        chained: Mutex<Vec<TxId>>,
+    }
+    impl LedgerHooks for Ledger {
+        fn check_open(&self, _: &TableSchema) -> Result<(), String> {
+            Ok(())
+        }
+        fn admit(&self, _: &TableSchema, _: WriteKind<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn admit_row_delete(&self, _: &TableSchema, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_policy(&self, _: SpecialTable, _: &str) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn now_micros(&self) -> i64 {
+            0
+        }
+        fn on_insert(&self, _: &TableSchema, _: TxId, _: i64, _: &[(u32, &[u8])]) {}
+        fn on_delete(&self, _: &TableSchema, _: TxId, _: i64) {}
+        fn admit_row_update(&self, _: &TableSchema, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn on_update(&self, _: &TableSchema, _: TxId, _: i64, _: &[(u32, &[u8])]) {}
+        fn keeps_versions(&self, _: &TableSchema) -> bool {
+            false
+        }
+        fn prepare_commit(&self, _: &str, members: &[(TxId, bool)]) -> Result<(), String> {
+            let mut pending = self.pending.lock().unwrap();
+            self.chained.lock().unwrap().extend(pending.iter().filter(|tx| members.contains(&(**tx, true))));
+            pending.retain(|tx| !members.iter().any(|(id, _)| id == tx));
+            Ok(())
+        }
+        fn copy_pending(&self, _: &str, members: &[(TxId, bool)]) -> Result<Option<Vec<u8>>, String> {
+            let pending = self.pending.lock().unwrap();
+            Ok(pending.iter().find(|tx| members.contains(&(**tx, true))).map(|tx| tx.to_le_bytes().to_vec()))
+        }
+        fn put_pending_back(&self, _: &str, members: &[(TxId, bool)], kept: &[u8]) -> Result<(), String> {
+            let tx = TxId::from_le_bytes(kept.try_into().map_err(|_| "not what was kept")?);
+            assert!(members.contains(&(tx, true)));
+            let mut pending = self.pending.lock().unwrap();
+            if !pending.contains(&tx) {
+                pending.push(tx);
+            }
+            Ok(())
+        }
+        fn discard(&self, tx: TxId) {
+            self.pending.lock().unwrap().retain(|t| *t != tx);
+        }
+        fn has_pending(&self, ids: &[TxId]) -> bool {
+            self.pending.lock().unwrap().iter().any(|tx| ids.contains(tx))
+        }
+        fn statement(&self, _: &str, _: LedgerRequest<'_>) -> Result<LedgerReply, String> {
+            Err("0A000: no ledger statement here".to_string())
+        }
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let ledger: &'static Ledger = Box::leak(Box::new(Ledger::default()));
+    ledger_hooks::install(Box::new(ledger), &[]).unwrap();
+    for commit in [true, false] {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).await;
+            let tx = db.transactions.begin();
+            db.transactions.mark_wrote(tx);
+            ledger.pending.lock().unwrap().push(tx);
+            db.prepare_transaction(tx, "g", || Ok(())).unwrap();
+            if restart {
+                db = reopened(db, dir.path()).await;
+                // As a new process has it.
+                ledger.pending.lock().unwrap().clear();
+            }
+            assert!(ledger.chained.lock().unwrap().is_empty(), "an entry stays for good");
+            assert_eq!(db.ledger_moment().chained(tx), Ok(Chained::Later), "its rows do not count yet");
+            db.finish_prepared("g", commit, None, || {}).unwrap();
+            let stands = if commit { Chained::Committed } else { Chained::NotCommitted };
+            assert_eq!(db.ledger_moment().chained(tx), Ok(stands), "restart {restart}");
+            let chained = std::mem::take(&mut *ledger.chained.lock().unwrap());
+            assert_eq!(chained, if commit { vec![tx] } else { Vec::new() }, "restart {restart}");
+            assert!(ledger.pending.lock().unwrap().is_empty(), "commit {commit}, restart {restart}");
+            drop(db);
+            crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        }
+    }
+}
+
+/// What the group has of a transaction ends it before ROLLBACK PREPARED does;
+/// one the group never got is rolled back.
+#[cfg(feature = "sharding_raft")]
+#[test]
+fn a_rollback_waits_for_what_the_group_has() {
+    if std::env::var(CHILD_ENV).is_err() {
+        in_a_child("certified_rollback_child");
+    }
+}
+
+/// The child half of the test above. Mutation: `what_to_wait_for` does not
+/// wait in certified mode.
+#[cfg(feature = "sharding_raft")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certified_rollback_child() {
+    use crate::core::database::catalog::DatabaseCatalog;
+    use crate::core::shard::raft_group::{Group, Options, StateMachine, Transport};
+    use crate::core::shard::{capture, certified, certify, raft_apply, raft_store};
+    use rasterizeddb_raft::{Index, SnapshotMeta};
+    use std::time::Duration;
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Applies an entry a while after it was committed.
+    struct Late(raft_apply::ShardMachine);
+    impl StateMachine for Late {
+        fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(400));
+            self.0.apply(index, command)
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            self.0.point()
+        }
+        fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+            self.0.checkpoint(at_most)
+        }
+        fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+            self.0.restore(meta, data)
+        }
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+    let guard = catalog.connect("postgres").unwrap();
+    let db = guard.database().clone();
+    let run = async |sql: &str| {
+        let answer = crate::core::database::run_native_query_for_tests(sql, db.clone()).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+        crate::core::row::row::vec_into_rows(answer.get(1..).unwrap_or_default()).map_or(0, |rows| rows.len())
+    };
+    run("CREATE TABLE t (id BIGINT PRIMARY KEY)").await;
+    let id = db.relation("t").unwrap().schema().fields.iter().find(|f| f.name == "id").map(|f| (f.write_order as u32, f.db_type.to_byte())).unwrap();
+    let (store, restored) = raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(Late(raft_apply::ShardMachine::new(catalog.clone(), 1, 0).unwrap()));
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    certified::activate(1, 0);
+    raft_apply::install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let entry = |origin_tx: TxId, snapshot: u64| {
+        let cert = Some(certify::Cert { snapshot, keys: Vec::new() });
+        let ops = vec![capture::Op::Insert { table: "t".to_string(), row: vec![(id.0, id.1, (origin_tx as i64).to_le_bytes().to_vec())] }];
+        capture::encode(&capture::Command { origin_node: 1, origin_tx, database: "postgres".to_string(), ops, cert, clock: 0 })
+    };
+    // As after a COMMIT PREPARED with no answer.
+    let prepared = |gid: &str| {
+        let tx = db.transactions.begin();
+        db.transactions.mark_wrote(tx);
+        db.prepare_transaction(tx, gid, || Ok(())).unwrap();
+        in_set(&UNKNOWN, |u| u.insert((db.id, tx)));
+        tx
+    };
+    let (went, never) = (prepared("went"), prepared("never"));
+    // One that no index passes: where the log is.
+    let first = group.propose_any(entry(0, u64::MAX)).await.unwrap();
+    let (proposer, went_entry) = (group.clone(), entry(went, 0));
+    let answer = tokio::spawn(async move { proposer.propose_any(went_entry).await });
+    while group.status().committed <= first {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(db.transactions.outcome(went), InProgress, "not applied yet, or nothing is shown");
+    let refused = db.finish_prepared("went", false, None, || {}).err().unwrap();
+    assert!(refused.starts_with("55000"), "{refused}");
+    answer.await.unwrap().unwrap();
+    db.finish_prepared("went", true, None, || {}).unwrap();
+    db.finish_prepared("never", false, None, || {}).unwrap();
+    // (What the group has of it is written from its entry.)
+    assert_eq!(run(&format!("SELECT id FROM t WHERE id = {went}")).await, 1);
+    assert_eq!(run(&format!("SELECT id FROM t WHERE id = {never}")).await, 0);
+    assert_eq!(db.transactions.outcome(never), Aborted);
+    assert_eq!(group.reads().halted(), None);
 }

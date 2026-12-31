@@ -108,6 +108,36 @@ async fn a_trigger_reads_a_char_column_without_its_padding() {
     assert_eq!(returned, "ab  |ab  |[ab]");
 }
 
+/// `format`, `concat`, a JSON builder, `octet_length`, `LIKE` and `~` read
+/// the value with its padding, in a trigger and in a MERGE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_char_value_keeps_its_padding_where_it_is_shown() {
+    let (_server, c) = started(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, k CHAR(4))",
+        "CREATE TABLE au (id SERIAL PRIMARY KEY, j JSONB, f text, c text, n INT, m text)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           INSERT INTO au (j, f, c, n, m) VALUES (
+             jsonb_build_object('k', NEW.k, 'c', coalesce(NEW.k, ''), 'z', nullif(NEW.k, 'zz')),
+             format('[%s]', NEW.k), concat('[', NEW.k, ']'), octet_length(NEW.k),
+             CASE WHEN NEW.k ~ 'b$' THEN 'ends' ELSE 'padded' END || CASE WHEN NEW.k LIKE '%b' THEN ' ends' ELSE ' padded' END);
+           RETURN NEW; END $$",
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        "INSERT INTO t VALUES (1, 'ab')",
+        "CREATE TABLE m (id INT PRIMARY KEY, j JSONB, f text, e text)",
+        "INSERT INTO m (id) VALUES (1)",
+    ])
+    .await;
+    let shown = "{\"c\": \"ab  \", \"k\": \"ab  \", \"z\": \"ab  \"}|[ab  ]|[ab  ]|4|padded padded";
+    assert_eq!(rows(&c, "SELECT j, f, c, n, m FROM au").await, shown);
+    rows(
+        &c,
+        "MERGE INTO m USING t s ON m.id = s.id WHEN MATCHED THEN UPDATE
+           SET j = to_jsonb(s.k), f = format('[%s]', s.k), e = '[' || s.k || ']'",
+    )
+    .await;
+    assert_eq!(rows(&c, "SELECT j, f, e FROM m").await, "\"ab  \"|[ab  ]|[ab]");
+}
+
 /// A record's `character(n)` field is written into a statement as a string.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_reads_a_char_column_as_text() {

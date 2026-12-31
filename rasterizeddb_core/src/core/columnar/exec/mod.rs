@@ -409,7 +409,8 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
     let mut catalog = Catalog::new();
     for name in names {
         let mode = crate::core::mvcc::table_locks::TableMode::AccessShare;
-        let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
+        let opened = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode);
+        let relation = crate::core::rights::engine_step(crate::core::rights::Step::Shape, opened).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
         let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false, plain_read(&q))?;
@@ -530,8 +531,10 @@ async fn answer_taken(
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
             Ok(Some(r)) => r,
             Ok(None) => return declined(only, sql, "a table is not found"),
-            // The lock was not given, or a serializable transaction must fail
-            // for this read (`mvcc::ssi`, which records it with the lock).
+            // Refused by the role's rights, a wait for its lock that ended,
+            // or a serializable transaction that must fail for this read
+            // (`mvcc::ssi`, which records it with the lock): the statement's
+            // own error, which no other executor answers otherwise.
             Err(e) => return Some(Err(e)),
         };
         let crate::core::database::Relation::Plain(table) = relation else { return declined(only, sql, "partitioned table") };
@@ -540,7 +543,8 @@ async fn answer_taken(
         // More than a query reads from there: moved first.
         match super::store::waiting(&table).await {
             Some(slots) if slots > super::store::LOOSE_MOST => {
-                if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, &name)).await {
+                let moving = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, &name));
+                if let Err((_, e)) = crate::core::rights::engine_step(crate::core::rights::Step::ColumnarUpkeep, moving).await {
                     log::warn!("columnar: the rows of {name} could not be moved into row groups: {e}");
                 }
             }

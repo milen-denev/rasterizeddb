@@ -1040,8 +1040,13 @@ fn unquote_qualified(sql: &str, mixed: bool) -> String {
         let qualifier_kept = !mixed && bytes[i] == b'"' && !q_unquoted;
         if (q_unquoted || c_unquoted) && !third && !qualifier_kept {
             out.push_str(&sql[copied..i]);
-            out.push_str(&q_text);
-            out.push('.');
+            // (`"pg_catalog".a` is `a`, as `sql_scan::catalog_syntax` has it.
+            // Left bare for the next pass over the text to take off, a name was
+            // read there as another than the one looked up here.)
+            if q_text != "pg_catalog" {
+                out.push_str(&q_text);
+                out.push('.');
+            }
             out.push_str(&c_text);
             copied = c_end;
         }
@@ -4936,6 +4941,33 @@ mod tests {
     }
 
     #[test]
+    fn an_outer_item_a_join_adds_nulls_for_is_told() {
+        let extended = |from: &str, alias: &str| {
+            let sql = format!("SELECT 1 FROM {from} LEFT JOIN LATERAL (SELECT count(*) AS __v FROM z WHERE z.a < {alias}.a) __cs0 ON true");
+            let item = next_item(&sql).unwrap().unwrap();
+            may_be_padded(&sql, item.start, alias)
+        };
+        for (from, alias) in [
+            ("c LEFT JOIN o ON o.c = c.id", "o"),
+            ("c x LEFT OUTER JOIN ord AS o ON o.c = x.id JOIN p ON p.id = x.p", "o"),
+            ("c RIGHT JOIN o ON o.c = c.id", "c"),
+            ("c JOIN p ON p.id = c.p FULL OUTER JOIN o ON o.c = c.id", "p"),
+            ("c FULL JOIN o ON o.c = c.id", "o"),
+        ] {
+            assert!(extended(from, alias), "{alias} in {from}");
+        }
+        for (from, alias) in [
+            ("c", "c"),
+            ("c, o", "o"),
+            ("c JOIN o ON o.c = c.id", "o"),
+            ("c LEFT JOIN o ON o.c = c.id", "c"),
+            ("c LEFT JOIN o ON o.c = c.id JOIN p ON p.id = c.p", "p"),
+        ] {
+            assert!(!extended(from, alias), "{alias} in {from}");
+        }
+    }
+
+    #[test]
     fn a_function_item_knows_its_arguments_span() {
         let sql = "SELECT id, v FROM tl, LATERAL unnest(r) WITH ORDINALITY AS a(v, n)";
         let item = next_item(sql).unwrap().unwrap();
@@ -5236,6 +5268,8 @@ mod unquote_plain_qualified_tests {
         assert_eq!(u(r#"'"d"."id"' || "d"."id""#), r#"'"d"."id"' || d.id"#);
         assert_eq!(u(r#""s"."t"."c" + "denevcloud․erp․x"."c""#), r#""s"."t"."c" + "denevcloud․erp․x".c"#);
         assert_eq!(u("no quotes at all"), "no quotes at all");
+        // The catalogue's qualifier is left out, as it is without quotes.
+        assert_eq!(u(r#""pg_catalog"."id" + "pg_catalog".v + "pg_catalog"."t"."c""#), r#"id + v + "pg_catalog"."t"."c""#);
     }
 }
 

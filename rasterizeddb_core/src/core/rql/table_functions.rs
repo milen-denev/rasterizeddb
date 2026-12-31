@@ -136,6 +136,31 @@ const JSONB_FUNCTIONS: &[(&str, JsonbFn)] = &[
     ("JSON_TO_RECORD", JsonbFn::JsonToRecord),
 ];
 
+/// The other functions a `FROM` list computes rows by.
+const ROW_FUNCTIONS: &[&str] = &[
+    "GENERATE_SERIES", "GENERATE_SUBSCRIPTS", "UNNEST", "REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE",
+    "JSONB_PATH_QUERY", "JSON_TABLE", "TS_STAT", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE",
+];
+
+/// Whether `name`, unquoted, is that of a function the engine computes rows
+/// by in a `FROM` list.
+pub(crate) fn is_row_function(name: &str) -> bool {
+    JSONB_FUNCTIONS.iter().map(|(f, _)| f).chain(ROW_FUNCTIONS).any(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// Whether `call`, a call of an [`is_row_function`] as written, has the
+/// arguments its reader takes: it is computed then, whatever table has the
+/// name. `JSON_TABLE` and `ts_stat` are written out as another item before a
+/// statement runs (`more_syntax`); one that is not is a call of neither.
+pub(crate) fn computes(call: &str) -> bool {
+    let written_out = ["JSON_TABLE", "TS_STAT"].iter().any(|f| crate::core::sql_scan::starts_with_keyword(call, f));
+    match written_out {
+        true => crate::core::rql::more_syntax::rewrite(call)
+            .is_some_and(|text| !["JSON_TABLE", "TS_STAT"].iter().any(|f| crate::core::sql_scan::starts_with_keyword(&text, f))),
+        false => item_at(call, 0, call.len()).is_some(),
+    }
+}
+
 /// A computed relation: its column names and types, and its rows as SQL
 /// literals (`NULL` for a NULL).
 #[derive(Debug, Clone)]
@@ -423,6 +448,18 @@ fn one_kind_of_timestamp<'a>(values: impl Iterator<Item = &'a mut Value>) {
             *db_type = DbType::DATETIME;
         }
     }
+}
+
+/// The type of an argument whose value is NULL, as it is written: `CAST(NULL
+/// AS bigint)` is a bigint. `None` where nothing tells it, or it is text,
+/// which a bare NULL is taken for too.
+fn null_type(text: &str) -> Option<DbType> {
+    let expr = crate::core::rql::expr::parse(text, &[]).ok()?;
+    let ty = match crate::core::rql::expr::static_type(&expr) {
+        DbType::DATETIME if crate::core::rql::zoned::is_wall(&expr) => DbType::TIMESTAMP,
+        ty => ty,
+    };
+    Some(ty).filter(|t| !matches!(t, DbType::STRING | DbType::NULL))
 }
 
 pub(super) fn literal_of(value: &Value) -> Result<String, String> {
@@ -734,9 +771,13 @@ fn generate_series(args: &[String], alias: &str) -> Result<(Column, Series), Str
         };
         values[i] = evaluated(&format!("{text}::{kind}"), "generate_series", true)?.0;
     }
+    // A NULL's type is the one it is written with.
+    let types: Vec<Option<DbType>> =
+        values.iter().zip(args).map(|(v, a)| v.db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(a))).collect();
     // What the column is declared as: `timestamp` for one, `timestamptz` for
     // an instant or a date, which PostgreSQL widens to one.
-    let without_zone = values[0].db_type() == Some(&DbType::TIMESTAMP);
+    let bound = types[..2].iter().flatten().find(|t| matches!(t, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE));
+    let without_zone = bound == Some(&DbType::TIMESTAMP);
     for value in &mut values {
         if let Value::Data { db_type, .. } = value
             && *db_type == DbType::TIMESTAMP
@@ -744,8 +785,19 @@ fn generate_series(args: &[String], alias: &str) -> Result<(Column, Series), Str
             *db_type = DbType::DATETIME;
         }
     }
+    // No rows, and the column the types of the arguments give it.
     if values.iter().any(Value::is_null) {
-        return Ok(((alias.to_string(), DbType::I32, "INTEGER".into()), Series::None));
+        let any = |t: DbType| types.contains(&Some(t));
+        let (ty, sql) = if bound.is_some() {
+            if without_zone { (DbType::TIMESTAMP, "TIMESTAMP") } else { (DbType::DATETIME, "TIMESTAMPTZ") }
+        } else if any(DbType::DECIMAL) {
+            (DbType::DECIMAL, "NUMERIC")
+        } else if any(DbType::I64) {
+            (DbType::I64, "BIGINT")
+        } else {
+            (DbType::I32, "INTEGER")
+        };
+        return Ok(((alias.to_string(), ty, sql.into()), Series::None));
     }
     let ty = |v: &Value| v.db_type().cloned().unwrap_or(DbType::NULL);
     let integer = |t: &DbType| matches!(t, DbType::I16 | DbType::I32 | DbType::I64);
@@ -948,6 +1000,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         }
         let mut elements = Vec::new();
         let mut types: Vec<DbType> = Vec::new();
+        let mut nulls: Vec<DbType> = Vec::new();
         // A bare `'…'` has no type of its own: it takes the others', as in
         // `ARRAY[id, '…']` over a uuid, which was an array of text.
         let mut untyped: Vec<(usize, String)> = Vec::new();
@@ -965,8 +1018,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             let bare = e.starts_with('\'') && crate::core::sql_scan::string_literal_end(e.as_bytes(), 0, false) == e.len();
             if bare {
                 untyped.push((elements.len(), crate::core::rql::expr::as_text(&v)));
-            } else if let Some(t) = v.db_type() {
+            } else if let Some(t) = v.db_type().filter(|t| **t != DbType::NULL) {
                 types.push(t.clone());
+            } else {
+                nulls.extend(null_type(e));
             }
             if let Value::Data { bytes, db_type: DbType::DECIMAL } = &v {
                 scale = scale.max(crate::core::rql::expr::decimal_value_as_pgnum(bytes)?.s);
@@ -976,7 +1031,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
                 _ => Some(literal_of(&v)?),
             });
         }
-        let ty = unify(&types);
+        let ty = unify_with_nulls(types, nulls);
         for (at, text) in untyped {
             if ty == DbType::DECIMAL
                 && let Some((_, digits)) = text.trim().split_once('.')
@@ -1000,12 +1055,13 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
     // expression. Its elements are of the type its cast gave it, which the
     // array's header carries; text when it has none.
     let value = constant(trimmed, "unnest")?;
+    let told = || crate::core::rql::expr::parse(trimmed, &[]).ok().and_then(|e| crate::core::rql::expr::told_array_element(&e));
     let (text, ty) = match &value {
         // A typed NULL (`CAST(NULL AS smallint[])`, what a `LATERAL` item is
         // described with): no elements, of the type the cast names. As text
         // the item's columns were described text, and its real rows'
         // integers then compared as text with an integer column.
-        Value::Null => (None, cast_array_element(trimmed).unwrap_or(DbType::STRING)),
+        Value::Null => (None, cast_array_element(trimmed).or_else(told).unwrap_or(DbType::STRING)),
         // An array with no elements carries no element type: the cast names
         // it (`'{}'::inet[]`). As text, `unnest('{}'::inet[]) AS x WHERE x <<=
         // net` was refused ("operator <<= does not apply to a STRING value"),
@@ -1015,9 +1071,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             Some(crate::core::value_codec::format_array(bytes).unwrap_or_default()),
             crate::core::value_codec::array_element_type(bytes)
                 .or_else(|| cast_array_element(trimmed))
+                .or_else(told)
                 .unwrap_or(DbType::STRING),
         ),
-        other => (Some(crate::core::rql::expr::as_text(other)), DbType::STRING),
+        other => (Some(crate::core::rql::expr::as_text(other)), told().unwrap_or(DbType::STRING)),
     };
     // `false`: a `timestamptz` element is one (`DATETIME`); a `timestamp`
     // one is its own type.
@@ -1096,6 +1153,18 @@ fn unify(types: &[DbType]) -> DbType {
         return distinct[0].clone();
     }
     DbType::STRING
+}
+
+/// [`unify`] over the values' types and those the NULLs' casts name. A
+/// NULL's type may widen the values', and gives the type where no value has
+/// one; it never makes them text: `now()` beside `NULL::date` is a timestamp.
+fn unify_with_nulls(mut types: Vec<DbType>, nulls: Vec<DbType>) -> DbType {
+    let of_values = unify(&types);
+    types.extend(nulls);
+    match unify(&types) {
+        DbType::STRING => of_values,
+        ty => ty,
+    }
 }
 
 fn unnest(args: &[String]) -> Result<Computed, String> {
@@ -1678,8 +1747,14 @@ fn values_of_front_end(rows: &[Vec<String>], width: usize) -> Result<Computed, S
     let mut columns = Vec::new();
     for c in 0..width {
         one_kind_of_timestamp(evaluated.iter_mut().map(|r| &mut r[c]));
-        let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].db_type().cloned()).collect();
-        let ty = unify(&types);
+        let (mut types, mut nulls) = (Vec::new(), Vec::new());
+        for (r, written) in evaluated.iter().zip(rows) {
+            match r[c].db_type().filter(|t| **t != DbType::NULL) {
+                Some(t) => types.push(t.clone()),
+                None => nulls.extend(null_type(&written[c])),
+            }
+        }
+        let ty = unify_with_nulls(types, nulls);
         // A `real` beside a `double precision` is widened as a value: read
         // back from its text, 0.1 was 0.1 and not 0.10000000149011612.
         if ty == DbType::F64 {
@@ -1907,6 +1982,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_call_is_computed_with_the_arguments_its_reader_takes() {
+        for call in [
+            "unnest(ARRAY[1, 2])",
+            "UNNEST (a, b)",
+            "json_each('{}')",
+            "generate_series(1)",
+            "generate_subscripts(a, 1)",
+            "json_table('[]', '$[*]' COLUMNS (a int PATH '$.a'))",
+            "ts_stat('SELECT v FROM t')",
+        ] {
+            assert!(computes(call), "{call}");
+        }
+        for call in ["json_table()", "json_table(1)", "ts_stat()", "TS_STAT(1)", "generate_subscripts(1)", "unnest", "t(1)"] {
+            assert!(!computes(call), "{call}");
+        }
+    }
+
+    #[test]
     fn items_are_found_with_their_alias_and_columns() {
         let sql = "SELECT t.id, g FROM t, generate_series(1, 2) g ORDER BY 1";
         let item = next_item(sql).unwrap();
@@ -1986,6 +2079,23 @@ mod tests {
             let past = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
             let e = on_thread(Some(past), || compute(&item)).err().unwrap_or_else(|| panic!("{sql} went on"));
             assert!(e.contains("statement timeout"), "{sql}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_null_of_another_type_does_not_make_the_values_text() {
+        let ty = |from: &str| columns_of(&next_item(&format!("SELECT x FROM {from}")).unwrap()).unwrap().remove(0).1;
+        for (items, want) in [
+            (["now()", "NULL::date"], DbType::DATETIME),
+            (["NULL::date", "now()"], DbType::DATETIME),
+            (["'10.0.0.1'::inet", "NULL::cidr"], DbType::INET),
+            // A NULL's type still widens the values', and stands alone.
+            (["1", "NULL::bigint"], DbType::I64),
+            (["NULL", "NULL::date"], DbType::DATE),
+        ] {
+            let [a, b] = items;
+            assert_eq!(ty(&format!("(VALUES ({a}), ({b})) AS v(x)")), want, "VALUES {a}, {b}");
+            assert_eq!(ty(&format!("unnest(ARRAY[{a}, {b}]) AS x")), want, "ARRAY {a}, {b}");
         }
     }
 }

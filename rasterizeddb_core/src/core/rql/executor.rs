@@ -288,10 +288,11 @@ async fn execute_join_with(
     // Every relation the join reads, at once and in name order (§7
     // Acquisition), before its schemas plan anything: the plan below reads
     // them through `schema_view`, under these locks.
-    if let Err(e) = database
-        .tables_for(&crate::core::rql::lock_set::statement_lock_set(sql), owner())
-        .await
-    {
+    let mut named = crate::core::rql::lock_set::statement_lock_set(sql);
+    if let Some(asking) = crate::core::rights::leave_out_unasked(&database, &mut named) {
+        asking.await;
+    }
+    if let Err(e) = database.tables_for(&named, owner()).await {
         return error(&e);
     }
     let schema_of = |name: &str| database.schema_view(name).map(|v| v.schema().fields.clone());
@@ -310,11 +311,14 @@ async fn execute_join_with(
     // The relations the plan resolved, which the text scan may have spelled
     // differently: confirmed (a held lock is granted again from the fast
     // path) or taken, at once, before any is scanned.
-    let planned: Vec<(String, TableMode)> = plan
+    let mut planned: Vec<(String, TableMode)> = plan
         .relations
         .iter()
         .map(|r| (r.table.clone(), TableMode::AccessShare))
         .collect();
+    if let Some(asking) = crate::core::rights::leave_out_unasked(&database, &mut planned) {
+        asking.await;
+    }
     if let Err(e) = database.tables_for(&planned, owner()).await {
         return error(&e);
     }
@@ -793,13 +797,13 @@ async fn execute_join_with(
             let reference = crate::core::value_codec::format_uuid(cell.data.into_slice());
             // An unmatched outer-join row, or a NULL document: either way the
             // column is NULL rather than an empty object.
-            let Some(document) = Box::pin(load_json_document(
+            let Some(document) = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(load_json_document(
                 &database,
                 &shadow_table,
                 &reference,
                 0,
                 tx,
-            ))
+            )))
             .await
             else {
                 cell.data = crate::memory_pool::MEMORY_POOL.acquire(0);
@@ -910,6 +914,55 @@ fn in_a_derived_list(sql: &str, start: usize) -> bool {
     let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
     (before.ends_with(',') || ["FROM", "JOIN", "LATERAL"].iter().any(|w| word.eq_ignore_ascii_case(w)))
         && crate::core::rql::join::find_keyword(sql, "FROM", open + 1).is_none_or(|from| from > start)
+}
+
+/// Where in `sql` the `SELECT` begins and ends that the subquery at
+/// `start..end` stands in: the statement's own, or a derived table's.
+fn select_around(sql: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let bytes = sql.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // The last SELECT, and how many parentheses are open at it.
+    let mut at = (0usize, 0usize);
+    let mut outer = Vec::new();
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => outer.push(at),
+            b')' => at = outer.pop().unwrap_or(at),
+            b if word(b) => {
+                let from = i;
+                while i < start && word(bytes[i]) {
+                    i += 1;
+                }
+                if bytes[from..i].eq_ignore_ascii_case(b"SELECT") {
+                    at = (from, outer.len());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut depth = outer.len();
+    let mut i = end;
+    while i < bytes.len() {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth <= at.1 => break,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    at.0..i.min(bytes.len())
 }
 
 /// A scalar subquery's constant in a select list, typed as its value is,
@@ -1142,6 +1195,11 @@ pub(crate) async fn item_subqueries_as_values(
         let current = text.as_deref().unwrap_or(item);
         let Some(found) = subquery::find_scalar_subquery(current) else { break };
         let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        if rows.is_empty() && crate::core::rights::left_unread() {
+            let ty = unread_type(&found.inner_sql, current, database).await?;
+            text = Some(format!("{}{}{}", &current[..found.start], null_of(ty.as_ref()), &current[found.end..]));
+            continue;
+        }
         let document = cte::document_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let exact = !cte::blank_padded_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let zoned = zoned_scalar(&rows, cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten());
@@ -1349,11 +1407,20 @@ async fn run_subquery_for(
     tx: TxId,
     need: SubqueryNeed,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
+    if crate::core::rights::reads_nothing() {
+        crate::core::rights::note_left();
+        return Ok(Vec::new());
+    }
     let grouped = match need {
         SubqueryNeed::Membership => Box::pin(values_by_groups(sql, database)).await,
         _ => None,
     };
-    let (mut rows, _) = run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await?;
+    let mut rows = match run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await {
+        // A statement described for a role that may not read this: the type
+        // is its text's, and the refusal the statement's own.
+        Err(_) if crate::core::rights::left_unread() => return Ok(Vec::new()),
+        ran => ran?.0,
+    };
     if need != SubqueryNeed::Existence {
         let mut told = ToldCells::default();
         cells_as_declared(&mut rows, sql, database, &mut told).await;
@@ -1490,6 +1557,238 @@ async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, d
             cell.column_type = declared.clone();
         }
     }
+}
+
+/// The type of the one column of `query`, a subquery a describe left unread
+/// (`rights::left_unread`), by its text. Boxed as a `dyn`: the describe is
+/// what runs this.
+fn described_type<'a>(
+    query: &'a str,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::core::db_type::DbType>> + Send + 'a>> {
+    Box::pin(async move {
+        let (mut fields, _) = crate::pgwire::describe_query(database, query).await.ok()??;
+        if fields.len() == 1 { fields.pop().map(|(_, ty)| ty) } else { None }
+    })
+}
+
+/// The type of the scalar subquery `inner` of `text`, which a describe left
+/// unread: what its own select list describes, an array with the type of its
+/// elements where it aggregates one. `None` when its text does not tell.
+/// `Err` when it reads a relation there is none of yet, one that `text`'s own
+/// `WITH` makes above all: `describe_query` types it over that one's columns.
+fn unread_type<'a>(
+    inner: &'a str,
+    text: &'a str,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<crate::core::db_type::DbType>, String>> + Send + 'a>> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::{cte, views};
+    Box::pin(async move {
+        let refused = |name: &str| format!("the subquery reads \"{name}\", which is no relation yet");
+        let own = views::cte_names(inner);
+        let reads: Vec<String> = crate::core::rql::lock_set::relation_references(inner)
+            .into_iter()
+            .map(|r| r.name)
+            .filter(|n| !own.contains(&n.to_ascii_lowercase()))
+            .collect();
+        if crate::core::sql_scan::contains_ignore_ascii_case(text, b"with") {
+            let made = views::cte_names(text);
+            if let Some(name) = reads.iter().find(|n| made.contains(&n.to_ascii_lowercase())) {
+                return Err(refused(name));
+            }
+        }
+        let ty = match described_type(inner, database).await {
+            Some(ty) => Some(ty),
+            None => cte::declared_item_types(inner, database).first().cloned().flatten(),
+        };
+        match ty {
+            None => match reads.iter().find(|n| {
+                database.schema_view(n).is_none()
+                    && !database.views.contains(n)
+                    && crate::core::rql::catalog_views::synthetic_schema(n).is_none()
+            }) {
+                Some(name) => Err(refused(name)),
+                None => Ok(None),
+            },
+            Some(DbType::ARRAY) => Ok(Some(match aggregated_argument(inner) {
+                Some(argument) => match described_type(&argument, database).await {
+                    Some(element) if !matches!(element, DbType::ARRAY | DbType::ARRAYOF(_) | DbType::STRING) => {
+                        DbType::ARRAYOF(element.to_byte())
+                    }
+                    _ => DbType::ARRAY,
+                },
+                None => DbType::ARRAY,
+            })),
+            ty => Ok(ty),
+        }
+    })
+}
+
+/// `SELECT array_agg(x …) FROM …` as `SELECT x FROM …`, whose type is that of
+/// the array's elements; `None` for any other query.
+fn aggregated_argument(query: &str) -> Option<String> {
+    use crate::core::rql::lexer_query::{leading_word, split_alias};
+    let from = crate::core::rql::join::find_keyword(query, "FROM", 0)?;
+    let (item, _) = split_alias(crate::core::rql::cte::select_list_of(query)?.trim());
+    let item = item.trim();
+    let open = item.find('(')?;
+    if !item[..open].trim().eq_ignore_ascii_case("array_agg")
+        || crate::core::rql::expr::matching_paren(item, open) != Some(item.len() - 1)
+    {
+        return None;
+    }
+    let (argument, _, _) = crate::core::rql::aggregate::split_call_arguments(&item[open + 1..item.len() - 1]).ok()?;
+    let argument = leading_word(argument, "DISTINCT").unwrap_or(argument);
+    Some(format!("SELECT {argument} {}", &query[from..]))
+}
+
+/// A NULL of the type `ty`, where a cast names it.
+fn null_of(ty: Option<&crate::core::db_type::DbType>) -> String {
+    use crate::core::db_type::DbType;
+    let name = match ty {
+        // The widest integers have no cast; PostgreSQL's type for them does.
+        Some(DbType::I128 | DbType::U128) => Some("NUMERIC".to_string()),
+        Some(ty) => crate::core::rql::lateral::cast_type_name(ty),
+        None => None,
+    };
+    name.map_or_else(|| "NULL".to_string(), |name| format!("CAST(NULL AS {name})"))
+}
+
+/// Some constant of the type `ty`, written as a subquery's value of it is
+/// where the statement runs ([`substitute_in_subqueries`]). The text is one
+/// that a date's field, a document's key and a separator may all be.
+fn constant_of(ty: Option<&crate::core::db_type::DbType>) -> &'static str {
+    use crate::core::db_type::DbType;
+    match ty {
+        Some(
+            DbType::I8
+            | DbType::I16
+            | DbType::I32
+            | DbType::I64
+            | DbType::I128
+            | DbType::U8
+            | DbType::U16
+            | DbType::U32
+            | DbType::U64
+            | DbType::U128,
+        ) => "1",
+        Some(DbType::DECIMAL) => "1.5",
+        Some(DbType::F32) => "'1.5'::real",
+        Some(DbType::F64) => "'1.5'::float8",
+        Some(DbType::BOOL) => "true",
+        Some(DbType::UUID) => "'00000000-0000-0000-0000-000000000000'",
+        Some(DbType::DATETIME) => "'2000-01-01 00:00:00+00'::timestamptz",
+        Some(DbType::TIMESTAMP) => "'2000-01-01 00:00:00'::timestamp",
+        Some(DbType::DATE) => "'2000-01-01'::date",
+        Some(DbType::TIME) => "'00:00:00'::time",
+        Some(DbType::INTERVAL) => "'1 day'::interval",
+        Some(DbType::JSON | DbType::JSONB | DbType::JSONTEXT | DbType::ARRAY | DbType::ARRAYOF(_)) => "'{}'",
+        Some(DbType::STRING | DbType::BPCHAR(_) | DbType::CHAR) => "'day'",
+        _ => "NULL",
+    }
+}
+
+/// Where in its `SELECT` a subquery stands, for what a describe writes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stands {
+    /// In the select list, or a key of `GROUP BY` or `ORDER BY`, which may
+    /// have to be an item of that list.
+    Item,
+    /// An argument of a `FROM` item, whose columns it types.
+    Argument,
+    /// In a condition, which types no column.
+    Condition,
+    /// The count of a `LIMIT`, an `OFFSET` or a `FETCH`.
+    Count,
+}
+
+/// Where the subquery at `at` stands in `select`, the `SELECT` around it.
+fn stands(select: &str, at: usize) -> Stands {
+    use crate::core::rql::join::find_keyword;
+    let mut words = select[..at].trim_end().rsplit(|c: char| c.is_whitespace());
+    let last = words.next().unwrap_or("");
+    let is = |word: &str, of: &[&str]| of.iter().any(|w| word.eq_ignore_ascii_case(w));
+    if is(last, &["LIMIT", "OFFSET"])
+        || is(last, &["FIRST", "NEXT"]) && words.find(|w| !w.is_empty()).is_some_and(|w| is(w, &["FETCH"]))
+    {
+        return Stands::Count;
+    }
+    // The last of `words` before it, at the `SELECT`'s own level.
+    let nearest = |words: &[&'static str]| -> Option<&'static str> {
+        let mut found: Option<(usize, &'static str)> = None;
+        for word in words {
+            let mut from = 0usize;
+            while let Some(p) = find_keyword(select, word, from).filter(|p| *p < at) {
+                found = found.max(Some((p, *word)));
+                from = p + word.len();
+            }
+        }
+        found.map(|(_, word)| word)
+    };
+    match nearest(&["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH"]) {
+        None | Some("GROUP" | "ORDER" | "WINDOW") => Stands::Item,
+        Some("FROM") if nearest(&["FROM", "JOIN", "ON"]) != Some("ON") => Stands::Argument,
+        _ => Stands::Condition,
+    }
+}
+
+/// What a describe writes for the scalar subquery `found` of `text`, which
+/// it did not run: a NULL of the type the subquery's own select list
+/// describes, under the name its item has. A count is 1, as no NULL is one,
+/// and in a condition the NULL is bare, as a typed document's is compared
+/// with nothing there. `Err` as [`unread_type`] says.
+fn unread_scalar<'a>(
+    text: &'a str,
+    found: &'a crate::core::rql::subquery::InSubquery,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    use crate::core::rql::join::find_keyword;
+    Box::pin(async move {
+        let around = select_around(text, found.start, found.end);
+        let (at, past) = (found.start - around.start, found.end - around.start);
+        let around = &text[around];
+        let place = stands(around, at);
+        let constants = crate::core::rights::stands_in();
+        match place {
+            Stands::Count => return Ok("1".to_string()),
+            Stands::Condition if !constants => return Ok("NULL".to_string()),
+            _ => {}
+        }
+        let ty = unread_type(&found.inner_sql, text, database).await?;
+        let null = null_of(ty.as_ref());
+        match place {
+            Stands::Argument => return Ok(null),
+            Stands::Condition => return Ok(constant_of(ty.as_ref()).to_string()),
+            _ => {}
+        }
+        // The branch of a set operation it stands in.
+        let end = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|w| find_keyword(&around[past..], w, 0)).min();
+        let branch = &around[..end.map_or(around.len(), |e| past + e)];
+        // With no FROM, in parentheses: a branch of constants takes a bare
+        // `CAST(NULL AS …)` for a NULL of any type (`set_ops::constant_branch`).
+        let whole = if find_keyword(branch, "FROM", 0).is_none() && null != "NULL" { format!("({null})") } else { null.clone() };
+        let named = |label: &str| format!("{whole} AS \"{}\"", label.replace('"', "\"\""));
+        if let Some(label) = scalar_subquery_label(around, at, past, &found.inner_sql) {
+            return Ok(named(&label));
+        }
+        if aliased_select_item(around, at, past) {
+            return Ok(whole);
+        }
+        // A whole item that no FROM or comma follows: named as the value it
+        // is where the statement runs.
+        let in_list = !["FROM", "WHERE", "GROUP", "ORDER"].iter().any(|w| find_keyword(around, w, 0).is_some_and(|p| p < at));
+        let before = around[..at].trim_end();
+        let opens = before.ends_with(',')
+            || before.rsplit(|c: char| c.is_whitespace()).next().is_some_and(|w| ["SELECT", "DISTINCT", "ALL"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+        let closes = ["UNION", "INTERSECT", "EXCEPT", "WHERE", "ORDER", "LIMIT", "OFFSET"]
+            .iter()
+            .any(|w| crate::core::sql_scan::starts_with_keyword(around[past..].trim_start(), w));
+        if in_list && opens && closes {
+            return Ok(named(&crate::core::rql::join::pg_column_name(constant_of(ty.as_ref()))));
+        }
+        Ok(if constants { constant_of(ty.as_ref()).to_string() } else { whole })
+    })
 }
 
 /// `SELECT c FROM t WHERE …`, asked only which values `c` has, as the same
@@ -2559,6 +2858,10 @@ async fn outer_first_rows(
 ) -> Option<Vec<crate::core::row::row::Row>> {
     use crate::core::db_type::DbType;
     use crate::core::rql::join::find_keyword;
+    // A describe that runs no subquery opens none of its tables either.
+    if crate::core::rights::reads_nothing() {
+        return None;
+    }
     // (A test's tables are small.)
     const LEAST_INNER: u64 = if cfg!(test) { 1_000 } else { 200_000 };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3312,7 +3615,9 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         };
         let equal = probe(format!("({all_equal})"));
         let maybe = probe(format!("({maybe_equal})"));
-        let exists = if decides_the_where(&current, lhs_start, sub.end) {
+        // What follows may read the value too (`(x IN (…)) IS NOT UNKNOWN`):
+        // NULL there for a NULL `x`, which the two-valued form is not.
+        let exists = if decides_the_where(&current, lhs_start, sub.end) && only_truth_read_after(&current, sub.end) {
             // Only its truth matters: the cheaper two-valued forms. NOT IN
             // is true only when every row is definitely unequal.
             if negated { format!("NOT {maybe}") } else { equal }
@@ -3680,6 +3985,189 @@ fn decides_the_where(sql: &str, at: usize, end: usize) -> bool {
         && open.iter().all(|&pos| {
             crate::core::sql_scan::matching_paren_at(sql.as_bytes(), where_at + 5 + pos).is_some_and(|close| ends_a_term(close + 1))
         })
+}
+
+/// Whether nothing after the condition ending at `end` reads more of it than
+/// its truth: it, and every group it stands in, is followed by `AND`, `OR`,
+/// the next clause or the end, and not by `IS UNKNOWN`, `= false` or a cast.
+fn only_truth_read_after(sql: &str, end: usize) -> bool {
+    const GOES_ON: [&str; 23] = [
+        "AND", "OR", "WHERE", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "GROUP", "HAVING",
+        "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING", "UNION", "INTERSECT", "EXCEPT",
+    ];
+    let ends_at = |at: usize| {
+        let rest = sql[at..].trim_start();
+        rest.is_empty()
+            || rest.starts_with([')', ';'])
+            || GOES_ON.iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w))
+    };
+    if !ends_at(end) {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    let (mut depth, mut i) = (0usize, end);
+    while i < bytes.len() {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            // A group the condition stands in closes here.
+            b')' if !ends_at(i + 1) => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether only the truth of the `EXISTS` at `start..end` is read: it is a
+/// term of the statement's `WHERE`, `HAVING` or `ON`, reached through `AND`,
+/// `OR` and grouping parentheses alone. NULL and false leave a row out alike
+/// there, so the `IN` it becomes may be NULL where the `EXISTS` is false,
+/// and is written as the scan, the indexes and the pins read it best.
+/// Anywhere else (under a `NOT`, a select item, a `CASE`, `IS UNKNOWN`, a
+/// comparison) its value is read, and must be the two-valued one. When in
+/// doubt the answer is no, which is right for every place.
+///
+/// [`decides_the_where`] asks the same of an `IN`, and answers no for any
+/// `NOT` or `IS` before it; this one steps over the terms beside it, so that
+/// `a IS NOT NULL AND EXISTS (…)` keeps its plan.
+fn only_truth_of_exists_read(sql: &str, start: usize, end: usize) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let mut clause_at: Option<usize> = None;
+    for word in ["WHERE", "HAVING", "ON"] {
+        let mut from = 0;
+        while let Some(found) = find_keyword(sql, word, from).filter(|found| *found < start) {
+            from = found + word.len();
+            // `SELECT DISTINCT ON (…)` opens no condition.
+            if word != "ON" || !sql[..found].trim_end().to_ascii_uppercase().ends_with("DISTINCT") {
+                clause_at = clause_at.max(Some(from));
+            }
+        }
+    }
+    let Some(clause_at) = clause_at else { return false };
+    // The text before the EXISTS at each level: from the clause's word, or
+    // the parenthesis that opens the level, to the next one or the EXISTS.
+    let bytes = sql.as_bytes();
+    let mut levels: Vec<usize> = vec![clause_at];
+    let mut i = clause_at;
+    while i < start {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => levels.push(i + 1),
+            b')' => {
+                levels.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if levels.is_empty() {
+        return false;
+    }
+    let count = |text: &str, word: &str| {
+        let (mut n, mut from) = (0usize, 0usize);
+        while let Some(found) = find_keyword(text, word, from) {
+            n += 1;
+            from = found + word.len();
+        }
+        n
+    };
+    let opens_a_term = |text: &str| {
+        let text = text.trim_end();
+        if text.is_empty() {
+            return true;
+        }
+        let word_at = text.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |at| {
+            at + text[at..].chars().next().map_or(1, char::len_utf8)
+        });
+        let word = &text[word_at..];
+        if !(word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("OR")) {
+            return false;
+        }
+        // Past the clause, or inside a CASE still open.
+        if ["SELECT", "BY", "RETURNING"].iter().any(|w| find_keyword(text, w, 0).is_some())
+            || count(text, "CASE") != count(text, "END")
+        {
+            return false;
+        }
+        // `x BETWEEN a AND`: the AND is the BETWEEN's.
+        let mut between = None;
+        while let Some(found) = find_keyword(text, "BETWEEN", between.unwrap_or(0)) {
+            between = Some(found + "BETWEEN".len());
+        }
+        between.is_none_or(|b| find_keyword(text, "AND", b) != Some(word_at))
+    };
+    levels.iter().enumerate().all(|(n, &from)| {
+        let to = levels.get(n + 1).map_or(start, |next| next - 1);
+        opens_a_term(&sql[from..to])
+    }) && only_truth_read_after(sql, end)
+}
+
+#[cfg(test)]
+mod exists_value_tests {
+    use super::{only_truth_of_exists_read, top_level_exists};
+
+    const E: &str = "EXISTS (SELECT 1 FROM u WHERE u.k = t.k AND u.v = 'a) IS')";
+
+    fn truth_only(sql: &str) -> bool {
+        let sql = sql.replace("#", E);
+        let clause = top_level_exists(&sql).expect("an EXISTS");
+        only_truth_of_exists_read(&sql, clause.start, clause.end)
+    }
+
+    /// These keep the plain `IN`, and with it their plan.
+    #[test]
+    fn a_condition_of_a_where_is_read_for_its_truth() {
+        for sql in [
+            "SELECT id FROM t WHERE #",
+            "SELECT id FROM t WHERE # AND a IS NULL ORDER BY id LIMIT 3",
+            "SELECT id FROM t WHERE a IS NOT NULL AND NOT b AND # AND c = 1;",
+            "SELECT id FROM t WHERE a = 1 OR (b = 2 AND (c = 3 OR #)) GROUP BY id",
+            "SELECT id FROM t WHERE a BETWEEN 1 AND 5 AND #",
+            "SELECT id FROM t WHERE CASE WHEN a THEN b END = 1 AND #",
+            "SELECT id FROM t WHERE k IN (SELECT k FROM w WHERE NOT x) AND #",
+            "SELECT t.id FROM t JOIN w ON w.k = t.k AND # LEFT JOIN z ON z.k = t.k",
+            "SELECT id FROM t GROUP BY id HAVING count(*) > 1 AND #",
+            "UPDATE t SET a = 1 WHERE a > 0 AND # RETURNING id",
+            "DELETE FROM t WHERE (#)",
+        ] {
+            assert!(truth_only(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_read_is_told() {
+        for sql in [
+            "SELECT id, # FROM t",
+            "SELECT id, a AND # FROM t WHERE a",
+            "SELECT id FROM t WHERE NOT (#)",
+            "SELECT id FROM t WHERE NOT (a = 1 AND #)",
+            "SELECT id FROM t WHERE NOT (a = 1 AND (b = 2 OR #))",
+            "SELECT id FROM t WHERE # IS UNKNOWN",
+            "SELECT id FROM t WHERE (#) IS NOT UNKNOWN",
+            "SELECT id FROM t WHERE (a = 1 AND (#) AND b = 2) IS NULL",
+            "SELECT id FROM t WHERE # = false",
+            "SELECT id FROM t WHERE false = #",
+            "SELECT id FROM t WHERE coalesce(#, true)",
+            "SELECT id FROM t WHERE CASE WHEN a AND # THEN b ELSE c END",
+            "SELECT id FROM t WHERE a BETWEEN false AND #",
+            "SELECT id FROM t WHERE a = 1 ORDER BY a OR #",
+            "SELECT id FROM t WHERE a = 1 UNION SELECT a AND # FROM t",
+            "SELECT DISTINCT ON (a) b OR # FROM t",
+            "UPDATE t SET f = #",
+            "UPDATE t SET a = 1 WHERE NOT (#)",
+            "DELETE FROM t WHERE id > 0 AND NOT (#)",
+        ] {
+            assert!(!truth_only(sql), "{sql}");
+        }
+    }
 }
 
 /// The one relation a statement reads, by the name its columns are
@@ -4219,7 +4707,16 @@ pub async fn substitute_in_subqueries(
             let at = match runs.iter().position(|(row, _)| *row == found.row) {
                 Some(at) => at,
                 None => {
-                    let (rows, _) = Box::pin(run_subquery_scaled(&found.row, database, tx, SubqueryNeed::Scalar, true)).await?;
+                    // (Left unread by a describe, as in `run_subquery_for`.)
+                    let rows = if crate::core::rights::reads_nothing() {
+                        crate::core::rights::note_left();
+                        Vec::new()
+                    } else {
+                        match Box::pin(run_subquery_scaled(&found.row, database, tx, SubqueryNeed::Scalar, true)).await {
+                            Err(_) if crate::core::rights::left_unread() => Vec::new(),
+                            ran => ran?.0,
+                        }
+                    };
                     runs.push((found.row.clone(), rows));
                     runs.len() - 1
                 }
@@ -4334,6 +4831,13 @@ pub async fn substitute_in_subqueries(
             );
         }
 
+        // An EXISTS is true or false, and the `IN` or the equalities it is
+        // answered as are NULL for a NULL outer column: written so that they
+        // are false there, wherever that can be told apart. `NOT (EXISTS
+        // (…))` left such a row out.
+        // (Each of the two says no when in doubt.)
+        let value_read = !only_truth_of_exists_read(&current, clause.start, clause.end)
+            && !subquery::unknown_is_false(&current, clause.start, clause.end);
         if let Some(spec) = subquery::multi_correlated_exists(&clause, &outer) {
             let mut spec = spec?;
             crate::core::rql::collation_given::exists_on_keys(&current, &mut spec, database);
@@ -4349,7 +4853,7 @@ pub async fn substitute_in_subqueries(
                 &spec,
                 &rows,
                 &exact,
-                !subquery::unknown_is_false(&current, clause.start, clause.end),
+                value_read,
             )?;
             let predicate = if exists_compared(&current, clause.start, clause.end) {
                 compared_value(&current, clause.start, clause.end, &predicate)
@@ -4397,15 +4901,7 @@ pub async fn substitute_in_subqueries(
                 literal
             })
         };
-        let mut replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
-        // `EXISTS` is false for an outer NULL, where `NULL IN (…)` is
-        // unknown: kept so under NOT, or as a value, it lost the row or was
-        // NULL (`NOT (EXISTS (…))`, `SELECT EXISTS (…)`).
-        if !clause.negated && !subquery::unknown_is_false(&current, clause.start, clause.end)
-            && let Some((outer_ref, _)) = replacement.split_once(" IN (SELECT ")
-        {
-            replacement = format!("({outer_ref} IS NOT NULL AND {replacement})");
-        }
+        let mut replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin, value_read)?;
         if exists_compared(&current, clause.start, clause.end) {
             replacement = compared_value(&current, clause.start, clause.end, &replacement);
         }
@@ -4465,6 +4961,12 @@ pub async fn substitute_in_subqueries(
             }
             None => run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?,
         };
+        // A describe that left it unread: by its text.
+        if rows.is_empty() && crate::core::rights::left_unread() {
+            let value = unread_scalar(&current, &found, database).await?;
+            current.replace_range(found.start..found.end, &value);
+            continue;
+        }
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
             .first()
             .copied()
@@ -7100,13 +7602,9 @@ async fn on_delete_of_one_column(
     };
 
     // What this deletes or moves of a key referenced in turn joins the queue.
-    let response = execute_with_context_boxed(
-        purpose,
-        database.clone(),
-        depth + 1,
-        tx,
-    )
-    .await;
+    // As the key's, not the role's: it needs no right to the child.
+    let action = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
+    let response = crate::core::rights::engine_step(crate::core::rights::Step::ForeignKey, action).await;
     if response.first() == Some(&3) {
         let message = String::from_utf8_lossy(&response[1..]).to_string();
         // The declared default is itself one of the deleted keys, which the
@@ -8458,8 +8956,8 @@ async fn on_update_of_one_column(
         let Some(purpose) = recognize_query_purpose(&statement) else {
             return Err(format!("could not build the action for \"{}\"", fk.name));
         };
-        let response =
-            execute_with_context_boxed(purpose, database.clone(), depth + 1, tx).await;
+        let action = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
+        let response = crate::core::rights::engine_step(crate::core::rights::Step::ForeignKey, action).await;
         if response.first() == Some(&3) {
             let message = String::from_utf8_lossy(&response[1..]).to_string();
             return Err(format!(
@@ -8673,7 +9171,10 @@ fn rewrite_definition(
         unique_keys: table_schema
             .unique_keys
             .iter()
-            .filter(|k| match k.condition(schema) {
+            .filter(|k| match {
+                let _whole = crate::core::cancel::unbroken();
+                k.condition(schema)
+            } {
                 Ok(_) => true,
                 Err(e) => {
                     info!("unique index {} not carried across the rewrite: {}", k.describe(), e);
@@ -9675,7 +10176,8 @@ async fn rewrite_json_values(
     }
     crate::core::rql::shadow_lock::scoped(parent, true, async {
         for (_, shadow_table, document) in &documents {
-            Box::pin(store_json_document(database, shadow_table, document, 0, tx)).await?;
+            let keys = Box::pin(store_json_document(database, shadow_table, document, 0, tx));
+            crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, keys).await?;
         }
         Ok::<(), String>(())
     })
@@ -9683,7 +10185,8 @@ async fn rewrite_json_values(
     let mut replacements: Vec<(String, String)> = Vec::new();
     crate::core::rql::shadow_lock::scoped(parent, false, async {
         for (literal, shadow_table, document) in &documents {
-            let reference = Box::pin(store_json_document(database, shadow_table, document, 0, tx)).await?;
+            let rows = Box::pin(store_json_document(database, shadow_table, document, 0, tx));
+            let reference = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, rows).await?;
             replacements.push((literal.clone(), reference));
         }
         Ok::<(), String>(())
@@ -11344,6 +11847,7 @@ fn checks_stay_enforced(
     retyped: &crate::core::row::schema::SchemaField,
     declared: &str,
 ) -> Result<(), String> {
+    let _whole = crate::core::cancel::unbroken();
     let after: Vec<crate::core::row::schema::SchemaField> = schema
         .fields
         .iter()
@@ -11537,8 +12041,11 @@ async fn constant_select_insert(
             let name = item[..open].trim();
             // (In a zone other than UTC the VALUES tuple evaluates every one,
             // which converts the clock's instant to the column's kind.)
+            // Only a call that is the whole item: `now() + interval '1 day'`
+            // is the VALUES tuple's to compute.
+            let whole = item[open + 1..].trim().strip_suffix(')').is_some_and(|inside| inside.trim().is_empty());
             match crate::core::rql::aggregate::ScalarFunc::parse(name)
-                .filter(|_| crate::core::session_zone::current().is_utc())
+                .filter(|_| whole && crate::core::session_zone::current().is_utc())
             {
                 Some((func, db_type)) => crate::core::rql::subquery::value_to_literal(&db_type, &func.evaluate())
                     .ok_or_else(|| format!("'{}' produced a value that cannot be written", item))?,
@@ -12334,7 +12841,8 @@ async fn drop_keys_depending_on_constraint(
     // Taken with the statement's set when the text said CASCADE
     // (`alter_lock_set`); asked again here for a key added since.
     for child in &children {
-        database.table_for(child, owner(), TableMode::AccessExclusive).await?;
+        crate::core::rights::engine_step(crate::core::rights::Step::ForeignKeyDdl, database.table_for(child, owner(), TableMode::AccessExclusive))
+            .await?;
     }
     for child in children {
         let names: Vec<String> =
@@ -13278,6 +13786,9 @@ async fn delete_using_join(
             )
         })?
     };
+    if let Some(asking) = crate::core::rights::writes(database, table, crate::core::rights::DELETE) {
+        asking.await?;
+    }
     let width = key.fields.len();
 
     // The source's columns the condition reads are carried out of the join,
@@ -13326,9 +13837,11 @@ async fn delete_using_join(
     // `NUMERIC(20,12)` key, so two rows deduplicated into one written back
     // by a value matching neither (`DELETE 0` where 2 were due).
     let (mut rows, scales) =
-        run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await.map_err(join_read_failed)?;
+        crate::core::rights::finding_rows_of(table, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false))
+            .await
+            .map_err(join_read_failed)?;
     // Which timestamps are instants, for the literals written back.
-    cells_of_kinds(&mut rows, &select, database).await?;
+    crate::core::rights::finding_rows_of(table, cells_of_kinds(&mut rows, &select, database)).await?;
     let rows = rows;
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
@@ -13484,6 +13997,9 @@ async fn update_from_join(
             )
         })?
     };
+    if let Some(asking) = crate::core::rights::writes(database, table, crate::core::rights::UPDATE) {
+        asking.await?;
+    }
     let width = key.fields.len();
 
     let mut assignments: Vec<(String, String)> = Vec::new();
@@ -13638,7 +14154,12 @@ async fn update_from_join(
                 projection.extend(source_refs.iter().cloned());
                 let source_types = source_refs
                     .iter()
-                    .map(|r| joined_returning_types(r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t))
+                    .map(|r| {
+                        joined_returning_types(r, source_clause, database)
+                            .and_then(|t| t.into_iter().next())
+                            .map(|(_, t)| t)
+                            .or_else(|| source_array_type(r, source_clause, database))
+                    })
                     .collect();
                 sources.push(AssignedValue::Computed {
                     text: stripped.clone(),
@@ -13692,9 +14213,11 @@ async fn update_from_join(
     // Unnormalised, as `delete_using_join` reads its join: every carried
     // value is written back at the scale it is stored at (`scales`).
     let (mut rows, scales) =
-        run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await.map_err(join_read_failed)?;
+        crate::core::rights::finding_rows_of(table, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false))
+            .await
+            .map_err(join_read_failed)?;
     // Which timestamps are instants, for the literals written back.
-    cells_of_kinds(&mut rows, &select, database).await?;
+    crate::core::rights::finding_rows_of(table, cells_of_kinds(&mut rows, &select, database)).await?;
     let rows = rows;
     if let Some(keys) = &on_keys {
         for source in sources.iter_mut() {
@@ -13905,7 +14428,7 @@ async fn update_from_join(
                         let at = source_at + offset;
                         let literal = assigned_literal(&row.columns[at], scales.as_deref(), at)
                             .ok_or_else(|| "a joined value cannot be written".to_string())?;
-                        let literal = as_the_columns_type(literal, sql_type.as_deref(), &row.columns[at].column_type);
+                        let literal = as_the_columns_type(literal, sql_type.as_deref(), &row.columns[at]);
                         bindings.push((reference.clone(), literal));
                     }
                     substitute_outer_refs(text, &bindings)
@@ -14495,6 +15018,41 @@ pub(crate) fn joined_returning_types(
         typed.push((reference, sql_type));
     }
     Some(typed)
+}
+
+/// The column `reference` names in one of `relations`.
+fn source_field(
+    reference: &str,
+    relations: &[crate::core::rql::join_write::SourceRelation],
+    database: &Database,
+) -> Option<crate::core::row::schema::SchemaField> {
+    let span = qualified_ref_spans(reference).into_iter().next()?;
+    let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&span.qualifier)).filter(|r| !r.renamed)?;
+    let table = database.schema_view(relation.table.as_deref()?)?;
+    table.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column)).cloned()
+}
+
+/// The type of the array column `reference` names in the source list, as a
+/// cast writes it. `None` for any other column.
+fn source_array_type(reference: &str, source_clause: &str, database: &Database) -> Option<String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{TextTypmod, element_db_type};
+    let field = source_field(reference, &crate::core::rql::join_write::source_relations(source_clause), database)?;
+    if field.db_type != DbType::ARRAY {
+        return None;
+    }
+    let element = match field.text_typmod() {
+        Some(TextTypmod::Element(code)) => {
+            element_db_type(code).and_then(|t| crate::core::value_codec::element_read_type(&t))
+        }
+        _ => None,
+    };
+    let element = match element {
+        Some(element) => array_element_name(&element)?,
+        // `text`, `varchar` and `character`.
+        None => "TEXT",
+    };
+    Some(format!("{element}[]"))
 }
 
 /// Rows a joined write writes back per statement. A statement's storage
@@ -15696,7 +16254,9 @@ async fn refuse_settled(database: &Arc<Database>, table: &str, tx: TxId) -> Resu
             continue;
         }
         let sql = format!("SELECT tbl FROM {rules} WHERE settled = {}", crate::auth::quote(table));
-        let found = run_subquery(&sql, database, tx).await?;
+        // The engine's own catalogue, which the role has no right to.
+        let read = run_subquery(&sql, database, tx);
+        let found = crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, read).await?;
         if let Some(of) = found.first().and_then(|r| r.columns.first()) {
             let of = String::from_utf8_lossy(of.data.into_slice()).into_owned();
             return Err(format!(
@@ -15857,7 +16417,9 @@ fn typed_float_literal(cell: &crate::core::row::row::Column) -> Option<String> {
 /// a key predicate or a recheck compares by value, which no scale changes,
 /// and a CAST there costs a point lookup its literal. The scale is that of
 /// the literal, whose cell may say its own: past the engine's nine places, or
-/// what such a cast holds before the point, it stays bare and is read whole.
+/// what such a cast holds before the point, it stays bare and is read whole. A
+/// whole number says its type too, `CAST(7 AS numeric)`: alone it is an
+/// integer, `7 / 2` is 3, and `trunc` of one past 2^53 is a float's nearest.
 fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, at: usize) -> Option<String> {
     if let Some(typed) = typed_float_literal(cell) {
         return Some(typed);
@@ -15869,17 +16431,46 @@ fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>
         && (1..=crate::core::value_codec::DECIMAL_SCALE as usize).contains(&scale)
         && whole.trim_start_matches('-').len() + crate::core::value_codec::DECIMAL_SCALE as usize <= 38
         && literal.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.');
-    Some(if typed { format!("CAST({literal} AS NUMERIC(38, {scale}))") } else { literal })
+    if typed {
+        return Some(format!("CAST({literal} AS NUMERIC(38, {scale}))"));
+    }
+    // Past 29 digits the engine's own `numeric` holds none.
+    let digits = literal.strip_prefix('-').unwrap_or(&literal);
+    let whole = cell.column_type == crate::core::db_type::DbType::DECIMAL
+        && (1..=29).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    Some(if whole { format!("CAST({literal} AS numeric)") } else { literal })
 }
 
-/// `literal`, a value an assigned expression reads, under the type of its
-/// column when it is written in quotes: `s.d + 1` over a date was a text plus
-/// a number. `sql_type` as the source's schema names it, else what the join
-/// `carried` it as; which kind an unnamed timestamp is that does not tell.
-fn as_the_columns_type(literal: String, sql_type: Option<&str>, carried: &crate::core::db_type::DbType) -> String {
+/// `literal`, the value `cell` an assigned expression reads, under the type
+/// of its column when it is written in quotes: `s.d + 1` over a date was a
+/// text plus a number. `sql_type` as the source's schema names it, else what
+/// the join carried it as; which kind an unnamed timestamp is that does not
+/// tell. An array is written with its elements' type, and the NULL of a
+/// number's column as that number's, which `trunc(NULL)` had no function for.
+/// So is an array's NULL, which `||` reads as no elements and not as unknown.
+fn as_the_columns_type(literal: String, sql_type: Option<&str>, cell: &crate::core::row::row::Column) -> String {
     use crate::core::db_type::DbType;
+    if literal == "NULL" {
+        const NUMBERS: &[&str] = &["SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "NUMERIC"];
+        return match sql_type.filter(|t| NUMBERS.contains(t)) {
+            Some(t) => format!("CAST(NULL AS {t})"),
+            None => match sql_type.filter(|t| t.ends_with("[]")) {
+                Some(t) => format!("(NULL::{t})"),
+                None => literal,
+            },
+        };
+    }
     if !(literal.starts_with('\'') && literal.ends_with('\'')) {
         return literal;
+    }
+    let carried = &cell.column_type;
+    if *carried == DbType::ARRAY {
+        // In parentheses, for the subscript or the `ANY (…)` it may be in.
+        return match array_type_of(cell.data.into_slice()) {
+            Some(t) => format!("({literal}::{t}[])"),
+            None => literal,
+        };
     }
     let own = match (sql_type, carried) {
         (Some(_), _) => None,
@@ -15893,6 +16484,28 @@ fn as_the_columns_type(literal: String, sql_type: Option<&str>, carried: &crate:
             format!("{literal}::{t}")
         }
         _ => literal,
+    }
+}
+
+/// The name of a stored array's element type, for a cast to the array.
+/// `None` for one that has no cast here: the array is its text, as before.
+fn array_type_of(raw: &[u8]) -> Option<&'static str> {
+    use crate::core::value_codec::{array_element_type, decode_array};
+    match array_element_type(raw) {
+        Some(element) => array_element_name(&element),
+        // `text`, `varchar` and `character`.
+        None => matches!(decode_array(raw)?.0, 25 | 1043 | 1042).then_some("TEXT"),
+    }
+}
+
+/// An array's element type as a cast to the array names it, `None` for one
+/// with no such cast here.
+fn array_element_name(element: &crate::core::db_type::DbType) -> Option<&'static str> {
+    use crate::core::db_type::DbType;
+    match element {
+        DbType::F64 => Some("DOUBLE PRECISION"),
+        DbType::BIT | DbType::VARBIT => None,
+        element => crate::core::rql::cte::sql_type_name(element),
     }
 }
 
@@ -16562,7 +17175,8 @@ struct HeldGroup {
 
 /// How many rows of `table` the condition `filter` holds of now.
 async fn rows_there(table: &str, filter: &str, database: &Arc<Database>, tx: TxId) -> Result<usize, String> {
-    let counted = run_subquery(&format!("SELECT count(*) FROM {table} WHERE {filter}"), database, tx).await?;
+    let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
+    let counted = crate::core::rights::finding_rows_of(table, run_subquery(&sql, database, tx)).await?;
     let cell = counted.first().and_then(|row| row.columns.first()).map(|c| c.data.into_slice());
     Ok(cell.and_then(|b| b.try_into().ok()).map_or(0, i64::from_le_bytes) as usize)
 }
@@ -16721,7 +17335,7 @@ async fn upserted_key_after(
         })
         .collect();
     let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
-    let rows = run_subquery(&read, database, tx).await?;
+    let rows = crate::core::rights::finding_rows_of(table_name, run_subquery(&read, database, tx)).await?;
     let Some(row) = rows.first() else { return Ok(*key) };
     let values: Vec<(String, String)> = columns
         .iter()
@@ -16776,6 +17390,12 @@ async fn apply_conflict_update(
         Ok(target) => target,
         Err(e) => return ddl_error(&e),
     };
+    if target.is_some()
+        && let Some(asking) = crate::core::rights::writes(database, table_name, crate::core::rights::UPDATE)
+        && let Err(e) = asking.await
+    {
+        return ddl_error(&e);
+    }
 
     // The proposed row as the column stores it: a key written `1.254` for a
     // NUMERIC(10,2) conflicted as 1.25, and the DO UPDATE then looked the
@@ -17074,7 +17694,7 @@ async fn apply_conflict_update(
             .collect();
         if !legacy.is_empty() {
             let probe = format!("SELECT 1 FROM {} WHERE {} LIMIT 2", table_name, predicates.join(" AND "));
-            match run_subquery(&probe, database, tx).await {
+            match crate::core::rights::finding_rows_of(table_name, run_subquery(&probe, database, tx)).await {
                 Ok(rows) if rows.len() > 1 => {
                     return ddl_error(&format!(
                         "ON CONFLICT DO UPDATE command cannot affect row a second time: more than one row of \
@@ -17816,6 +18436,11 @@ async fn execute_lock_table(
         if !database.has_table(name) && !database.is_partitioned(name) {
             return ddl_error(&format!("relation '{}' does not exist", name));
         }
+        if let Some(asking) = crate::core::rights::locks(database, name, mode)
+            && let Err(e) = asking.await
+        {
+            return ddl_error(&e);
+        }
         if let Err(e) = take_named_lock(database, owner, name, mode, statement.nowait).await {
             return ddl_error(&e);
         }
@@ -17904,6 +18529,8 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     };
     let session = crate::core::ledger_hooks::session();
     let (role, superuser) = session.clone().unwrap_or_default();
+    // (Any superuser, where no tenancy policy says otherwise.)
+    let operator = crate::core::ledger_hooks::speaks_for_the_operator().unwrap_or_default();
     // The privilege each statement needs, checked before anything is read.
     let needs: Option<&str> = match (verb.as_str(), op.as_str()) {
         // A row's history is its values, and a check counts its rows. The
@@ -17916,14 +18543,14 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     if needs.is_some() && session.is_none() {
         return Err("42501: this statement needs a session whose role is known".to_string());
     }
-    if verb == "ACKNOWLEDGE" && !superuser {
+    if verb == "ACKNOWLEDGE" && !operator {
         return Err("42501: ACKNOWLEDGE LEDGER ROLLBACK needs a superuser".to_string());
     }
     // A legal hold is set by the table's owner, and released only by a
     // superuser: the owner is whom a hold may be about, and releasing it
     // needed no more than owning the table.
     if verb == "ALTER"
-        && !superuser
+        && !operator
         && words.windows(3).any(|w| {
             w[0].eq_ignore_ascii_case("RELEASE") && w[1].eq_ignore_ascii_case("LEGAL") && w[2].eq_ignore_ascii_case("HOLD")
         })
@@ -17967,7 +18594,9 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     };
     let mut relations = Vec::new();
     for name in &names {
-        let Some(relation) = database.relation_for(name, crate::core::mvcc::owner::ensure(), mode).await? else { continue };
+        // (Asked for above, by the statement's own rules.)
+        let found = database.relation_for(name, crate::core::mvcc::owner::ensure(), mode);
+        let Some(relation) = crate::core::rights::engine_step(crate::core::rights::Step::Ledger, found).await? else { continue };
         let kind = relation.schema().special;
         if !kind.is_special() || (verb == "VAULT" && kind != crate::core::row::schema::SpecialTable::Vault) {
             return Err(format!(
@@ -18031,13 +18660,8 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     for insert in &reply.inserts {
         let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(insert)
             .ok_or_else(|| "XX000: a vault write could not be read back as an INSERT".to_string())?;
-        let result = crate::core::ledger_hooks::as_vault_write(execute_with_context_boxed(
-            purpose,
-            database.clone(),
-            depth + 1,
-            tx,
-        ))
-        .await;
+        let write = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
+        let result = crate::core::rights::engine_step(crate::core::rights::Step::Ledger, crate::core::ledger_hooks::as_vault_write(write)).await;
         if result.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&result[1..]).into_owned());
         }
@@ -18305,13 +18929,12 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             }
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
-                let Some(name) = crate::core::rql::sequence::parse_nextval(&default.expression) else {
+                let Some(name) = crate::core::rql::sequence::read_by_default(&default.expression) else {
                     continue;
                 };
                 // The table's own sequences only, as PostgreSQL restarts
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
-                let name = name.to_ascii_lowercase();
                 // One with a row of its own was restarted above. (An apply may
                 // not have its counter in memory.)
                 if restarted.contains(&name) || crate::core::rql::sequence::explicit(database.id, &name).is_some() {
@@ -18335,7 +18958,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                         );
                     }
                     for reader in &readers {
-                        let relation = Box::pin(database.relation_for(reader, owner(), TableMode::AccessExclusive)).await;
+                        // (The statement was asked for the table itself.)
+                        let opened = Box::pin(database.relation_for(reader, owner(), TableMode::AccessExclusive));
+                        let relation = crate::core::rights::engine_step(crate::core::rights::Step::EngineDdl, opened).await;
                         let recorded = match relation {
                             Ok(Some(crate::core::database::Relation::Plain(plain))) => {
                                 Box::pin(plain.restart_serial(&name, 0, tx)).await.map_err(|e| e.to_string())
@@ -18740,7 +19365,7 @@ async fn refuse_write_to_locked_rows(
     // Unnormalised, so each key cell is at its declared scale, as the
     // locker's are: normalising rounded a `NUMERIC(20,12)` key to nine places
     // and the writer met no lock.
-    let (rows, _) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (rows, _) = crate::core::rights::finding_rows_of(table_name, run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false)).await?;
 
     // In the order of their keys, not of the rows' places: a row that is
     // written moves, and two statements that write the same rows, each in the
@@ -22402,7 +23027,7 @@ fn default_update_statement(
                     (Some(e), Some(field)) if !per_row(e) => {
                         crate::core::rql::column_default::evaluate(e, &field.db_type, database).unwrap_or_else(|_| e.to_string())
                     }
-                    (Some(e), _) => e.to_string(),
+                    (Some(e), _) => crate::core::rql::sequence_rights::stored_text(e),
                 };
                 format!("{} = {}", written, default)
             } else {
@@ -23481,6 +24106,12 @@ async fn insert_values_tuples(
         Ok(target) => target,
         Err(e) => return Some(ddl_error(&e)),
     };
+    if target.is_some()
+        && let Some(asking) = crate::core::rights::writes(database, &row_data.table_name, crate::core::rights::INSERT)
+        && let Err(e) = asking.await
+    {
+        return Some(ddl_error(&e));
+    }
     let bound = match partition_bound(database, target.as_ref(), tx).await {
         Ok(bound) => bound,
         Err(e) => return Some(ddl_error(&e)),
@@ -24763,14 +25394,10 @@ async fn json_default_reference(
     }
     let shadow = crate::core::rql::json_map::shadow_table_name(table, column);
     // Keys first, then the rows (`shadow_lock`).
-    crate::core::rql::shadow_lock::scoped(table, true, Box::pin(store_json_document(database, &shadow, &document, 0, tx)))
-        .await?;
-    let reference = crate::core::rql::shadow_lock::scoped(
-        table,
-        false,
-        Box::pin(store_json_document(database, &shadow, &document, 0, tx)),
-    )
-    .await?;
+    let keys = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(store_json_document(database, &shadow, &document, 0, tx)));
+    crate::core::rql::shadow_lock::scoped(table, true, keys).await?;
+    let rows = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(store_json_document(database, &shadow, &document, 0, tx)));
+    let reference = crate::core::rql::shadow_lock::scoped(table, false, rows).await?;
     Ok(Some(reference))
 }
 
@@ -25307,13 +25934,13 @@ async fn hydrate_json_columns(
             // select path does — turns `SELECT doc` on a NULL into an empty
             // object, and beside a `GROUP BY` it silently merges the NULL
             // group with the genuinely-empty-object one.
-            let Some(document) = Box::pin(load_json_document(
+            let Some(document) = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(load_json_document(
                 database,
                 &shadow_table,
                 &reference,
                 0,
                 tx,
-            ))
+            )))
             .await
             else {
                 cell.data = crate::memory_pool::MEMORY_POOL.acquire(0);
@@ -25803,6 +26430,24 @@ impl Drop for ModeRelease {
     }
 }
 
+/// How long a `VACUUM FULL` of every table waits for one of the engine's
+/// catalogues ([`waited_for_briefly`]) before it leaves it out.
+const CATALOGUE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a `VACUUM FULL` that names no table waits for `name` only a
+/// moment: a catalogue of the engine's. A block holds it from its first
+/// statement that read it, and what a later statement of the block reads
+/// again under an owner of its own (`triggers::may_have_triggers`) queues
+/// behind the VACUUM, which waits for the block: nobody would go on, and no
+/// cycle of one owner's locks shows it.
+fn waited_for_briefly(name: &str) -> bool {
+    name.starts_with("__rdb_") || name == crate::auth::ROLE_TABLE
+}
+
+fn is_lock_timeout(message: &str) -> bool {
+    message.contains("canceling statement due to lock timeout")
+}
+
 /// One table's own lock owner for a bare autocommit `VACUUM` (finding L6):
 /// begun for the table and ended, its lock released, when the table is done,
 /// as PostgreSQL vacuums each table in a transaction of its own.
@@ -25873,7 +26518,8 @@ async fn vacuum_lock(
                 kind: OwnerKind::Statement,
             },
         };
-        let relation = database.relation_for(name, Some(guard.owner), mode).await?;
+        let found = database.relation_for(name, Some(guard.owner), mode);
+        let relation = crate::core::rights::engine_step(crate::core::rights::Step::Vacuum, found).await?;
         return Ok((relation, Some(VacuumRelease::Owner(guard))));
     }
     let held_before = statement_owner.is_some_and(|o| {
@@ -25883,7 +26529,8 @@ async fn vacuum_lock(
             .holds(o.owner, &database.lock_key(name))
             .contains(mode)
     });
-    let relation = database.relation_for(name, statement_owner, mode).await?;
+    let found = database.relation_for(name, statement_owner, mode);
+    let relation = crate::core::rights::engine_step(crate::core::rights::Step::Vacuum, found).await?;
     let release = ((per_table || full) && !held_before).then(|| {
         VacuumRelease::Mode(ModeRelease {
             database: database.clone(),
@@ -25968,47 +26615,13 @@ async fn sequences_owned_by_dropped(sql: &str, database: &Arc<Database>) -> Resu
 /// It was refused ("dropping several tables in one statement is not
 /// supported yet"); a migration's `DROP TABLE IF EXISTS a, b` failed.
 async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database>, tx: TxId, depth: usize) -> Vec<u8> {
-    use crate::core::rql::lexer_alter::parse_drop_table;
-    let cascade = drop_table_cascades(sql);
-    let mut names: Vec<(String, bool)> = Vec::with_capacity(each.len());
-    for one in each {
-        match parse_drop_table(one) {
-            Ok(parsed) => names.push(parsed),
-            Err(e) => return ddl_error(&e),
-        }
-    }
-    if each.iter().any(|one| crate::core::rql::lexer_alter::drop_is_forced(one)) {
-        return ddl_error("0A000: DROP TABLE ... FORCE names one table");
-    }
     let applied = applied_here(database, tx);
-    let exists =
-        |name: &str| database.has_table(name) || database.is_partitioned(name) || applied && database.is_unopened(name);
-    if !applied && let Some(refusal) = names.iter().find_map(|(name, _)| database.unopened_needs_force(name)) {
-        return ddl_error(&format!("55000: {refusal}"));
-    }
-    let mut present: Vec<String> = Vec::new();
-    for (name, if_exists) in &names {
-        if exists(name) {
-            if !present.iter().any(|p| p.eq_ignore_ascii_case(name)) {
-                present.push(name.clone());
-            }
-        } else if !if_exists {
-            return ddl_error(&format!("table \"{name}\" does not exist"));
-        } else {
-            no_table_notice(name);
-        }
-    }
-    if !cascade {
-        for table in &present {
-            for child in database.fk_children(table) {
-                if !child.eq_ignore_ascii_case(table) && !present.iter().any(|p| p.eq_ignore_ascii_case(&child)) {
-                    return ddl_error(&format!(
-                        "cannot drop desired object(s) because other objects depend on them: a foreign key on table \
-                         {child} references {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
-                    ));
-                }
-            }
-        }
+    let (present, missing) = match several_to_drop(sql, each, database, applied) {
+        Ok(found) => found,
+        Err(e) => return ddl_error(&e),
+    };
+    for name in &missing {
+        no_table_notice(name);
     }
     for table in &present {
         let one = format!("DROP TABLE {} CASCADE", crate::core::rql::ctas::quote_ident(table));
@@ -26025,6 +26638,112 @@ async fn drop_several_tables(sql: &str, each: &[String], database: &Arc<Database
         note_write(database, tx, depth, &one, None);
     }
     ddl_ok(0)
+}
+
+/// The tables a `DROP TABLE` of several takes, each once, and the names `IF
+/// EXISTS` lets it pass over; or why it is refused whole. `applied`: another
+/// node has committed it ([`applied_here`]), and a table that is not open
+/// goes too.
+fn several_to_drop(
+    sql: &str,
+    each: &[String],
+    database: &Database,
+    applied: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut present, mut missing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut names: Vec<(String, bool)> = Vec::with_capacity(each.len());
+    for one in each {
+        names.push(crate::core::rql::lexer_alter::parse_drop_table(one)?);
+    }
+    if each.iter().any(|one| crate::core::rql::lexer_alter::drop_is_forced(one)) {
+        return Err("0A000: DROP TABLE ... FORCE names one table".to_string());
+    }
+    if !applied && let Some(refusal) = names.iter().find_map(|(name, _)| database.unopened_needs_force(name)) {
+        return Err(format!("55000: {refusal}"));
+    }
+    for (name, if_exists) in names {
+        if database.has_table(&name) || database.is_partitioned(&name) || applied && database.is_unopened(&name) {
+            if !present.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                present.push(name);
+            }
+        } else if !if_exists {
+            return Err(format!("table \"{name}\" does not exist"));
+        } else {
+            missing.push(name);
+        }
+    }
+    if !drop_table_cascades(sql) {
+        for table in &present {
+            for child in database.fk_children(table) {
+                if !child.eq_ignore_ascii_case(table) && !present.iter().any(|p| p.eq_ignore_ascii_case(&child)) {
+                    return Err(format!(
+                        "cannot drop desired object(s) because other objects depend on them: a foreign key on table \
+                         {child} references {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok((present, missing))
+}
+
+/// Why the `DROP TABLE` `sql` would be refused as it runs, in the same words;
+/// `None` when it would not. For a caller that holds its locks and takes the
+/// tables' owner, grants, policies and triggers away before it
+/// (`pgwire::guarded_drop`): those are gone for good once the drop is sent. A
+/// table that is not there loses none, and is the drop's own to report.
+pub(crate) fn drop_refusal(sql: &str, database: &Database) -> Option<String> {
+    let present = match crate::core::rql::lexer_alter::expand_multi_drop(sql) {
+        Some(each) => match several_to_drop(sql, &each, database, false) {
+            Ok((present, _)) => present,
+            Err(e) => return Some(e),
+        },
+        None => {
+            let name = match crate::core::rql::lexer_alter::parse_drop_table(sql) {
+                Ok((name, _)) => name,
+                Err(e) => return Some(e),
+            };
+            if !crate::core::rql::lexer_alter::drop_is_forced(sql)
+                && let Some(refusal) = database.unopened_needs_force(&name)
+            {
+                return Some(format!("55000: {refusal}"));
+            }
+            if !drop_table_cascades(sql)
+                && let Some((child, key)) = keys_on_dropped(database, &name).first()
+            {
+                return Some(kept_by_key(&name, child, key));
+            }
+            vec![name]
+        }
+    };
+    // A ledger table or a vault that its policy keeps.
+    present.iter().find_map(|table| {
+        let view = database.schema_view(table)?;
+        crate::core::ledger_hooks::admit(view.schema(), crate::core::ledger_hooks::WriteKind::Drop).err()
+    })
+}
+
+/// The live foreign keys of other tables that name `table_name`, each as its
+/// table and its name. None for a name no table has (`IF EXISTS`): nothing
+/// depends on it, whatever keys a plain table declared on it before it existed.
+fn keys_on_dropped(database: &Database, table_name: &str) -> Vec<(String, String)> {
+    if !database.has_table(table_name) && !database.is_partitioned(table_name) && !database.is_unopened(table_name) {
+        return Vec::new();
+    }
+    database
+        .referencing_keys(table_name)
+        .into_iter()
+        .filter(|(child, fk)| !fk.is_deleted && !child.eq_ignore_ascii_case(table_name))
+        .map(|(child, fk)| (child, fk.name))
+        .collect()
+}
+
+/// The refusal of a `DROP TABLE` without `CASCADE` for key `name` of `child`.
+fn kept_by_key(table_name: &str, child: &str, name: &str) -> String {
+    format!(
+        "cannot drop table {table_name} because other objects depend on it: constraint {name} on table {child} \
+         depends on table {table_name} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
+    )
 }
 
 /// Whether `tx` applies what was committed on another node.
@@ -26137,26 +26856,13 @@ fn drop_table_cascades(sql: &str) -> bool {
 /// `table_name`, so no key naming it can be added meanwhile (an ADD or a
 /// CREATE takes SHARE on its parent).
 async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str, sql: &str) -> Result<(), String> {
-    // A name no table has (`IF EXISTS`) has nothing depending on it, whatever
-    // keys a plain table declared on it before it existed.
-    if !database.has_table(table_name) && !database.is_partitioned(table_name) && !database.is_unopened(table_name) {
-        return Ok(());
-    }
-    let mut dependents: Vec<(String, String)> = database
-        .referencing_keys(table_name)
-        .into_iter()
-        .filter(|(child, fk)| !fk.is_deleted && !child.eq_ignore_ascii_case(table_name))
-        .map(|(child, fk)| (child, fk.name))
-        .collect();
+    let mut dependents = keys_on_dropped(database, table_name);
     if dependents.is_empty() {
         return Ok(());
     }
     if !drop_table_cascades(sql) {
         let (child, name) = &dependents[0];
-        return Err(format!(
-            "cannot drop table {table_name} because other objects depend on it: constraint {name} on table {child} \
-             depends on table {table_name} (HINT: use DROP ... CASCADE to drop the dependent objects too)"
-        ));
+        return Err(kept_by_key(table_name, child, name));
     }
     dependents.sort();
     let mut children: Vec<String> = dependents.into_iter().map(|(child, _)| child).collect();
@@ -26164,7 +26870,8 @@ async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str,
     // Each child is changed, so held as a DDL holds its table (taken with the
     // statement's set when the text said CASCADE: `ddl_lock_extras`).
     for child in &children {
-        database.table_for(child, owner(), TableMode::AccessExclusive).await?;
+        crate::core::rights::engine_step(crate::core::rights::Step::ForeignKeyDdl, database.table_for(child, owner(), TableMode::AccessExclusive))
+            .await?;
     }
     for child in children {
         let parent = table_name.to_string();
@@ -26561,6 +27268,9 @@ fn compile_check_cached(
     }) {
         return Ok(hit);
     }
+    // Read whole: the write goes on without a check that cannot be read, and
+    // what is made of it here is kept.
+    let _whole = crate::core::cancel::unbroken();
     let compiled = std::sync::Arc::new(compile_stored_check(expression, fields)?);
     // `'today'` was read as this statement's day.
     if crate::core::date_input::may_say_today(expression) {
@@ -26643,6 +27353,11 @@ pub(crate) fn compile_check(
                 }
             }
         }
+    }
+    // One whose reading ended with its statement is not a check that cannot
+    // be read, which is kept unenforced below.
+    if let Some(ended) = crate::core::cancel::ended_reading() {
+        return Err(ended.to_string());
     }
     match compiled {
         // What none of the readers takes, around a regular expression, is
@@ -27103,6 +27818,8 @@ impl UpdateRowChecks {
         }
         out.asked_with = crate::core::rql::asked::asked_with(&schema.name);
 
+        // Read whole, as in `compile_check_cached`.
+        let _whole = crate::core::cancel::unbroken();
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
             // One that asks more than the row was given its text for the row
             // there is (`rql::asked`).
@@ -29393,7 +30110,8 @@ async fn retype_numeric(
     // Each foreign key the column is a side of, over the values as the new
     // type converts them (`foreign_keys_hold_after_retype`): 23503 when a
     // child's key no longer names a parent row.
-    foreign_keys_hold_after_retype(database, table_name, schema, &field.name, to, reader).await?;
+    crate::core::rights::engine_step(crate::core::rights::Step::ForeignKeyDdl, foreign_keys_hold_after_retype(database, table_name, schema, &field.name, to, reader))
+        .await?;
     // Into the seventeen-byte slot, the rewrite marks the database first
     // (`create_files`).
     let column = field.name.clone();
@@ -30516,7 +31234,7 @@ async fn store_json_inline(
                 (shadow, sql)
             })
             .collect();
-        database.block_drop_defer(database.transactions.top_level(tx), drops).await?;
+        database.block_drop_defer(database.transactions.top_level(tx), tx, drops).await?;
     } else {
         for shadow in unused {
             // The documents are in the rows: what is left takes room only.
@@ -31405,6 +32123,17 @@ async fn alter_table_action(
                 && name != crate::core::rql::row_version::COLUMN
             {
                 return ddl_error("column names beginning with __null_ are reserved");
+            }
+            if let Some(expression) = &default
+                && let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                    &database,
+                    &plan.table_name,
+                    std::iter::once((name.as_str(), expression.as_str())),
+                    Some(tx),
+                ))
+                .await
+            {
+                return ddl_error(&e);
             }
             // A dropped column keeps its slot in the row layout but is no
             // longer a column, so it must not block one of the same name.
@@ -33284,7 +34013,19 @@ async fn alter_table_action(
             // arm, reported done and doing nothing, so a restored identity
             // column had no default and every insert failed NOT NULL.
             if first == "ADD" {
-                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim()) {
+                let added = add_identity(&plan.table_name, &schema, &field, detail[3..].trim());
+                if let Ok(entry) = &added
+                    && let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                        &database,
+                        &plan.table_name,
+                        std::iter::once((entry.column.as_str(), entry.expression.as_str())),
+                        Some(tx),
+                    ))
+                    .await
+                {
+                    return ddl_error(&e);
+                }
+                return match added {
                     Ok(entry) => match database
                         .reload_with(&plan.table_name, |old| async move {
                             crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
@@ -33984,13 +34725,21 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 /// Whether an index of this name exists anywhere in the database. Index
 /// names are database-wide, as in PostgreSQL.
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
+    // The drop is sent to the replication peers after the block it ends: they
+    // still have the table, and the name, when the new index reaches them.
+    // (The members of a Raft group run it in its place.)
+    let gone = match database.replication.is_active() {
+        true => Vec::new(),
+        false => database.dropped_by_this_block(),
+    };
     let mut taken = None;
     database.each_schema(|table, schema| {
         // A table a block dropped and set aside for a new one of its name
         // (`block_ddl::set_aside`) takes its indexes with it at COMMIT, or
         // back at ROLLBACK, when the new table's are gone: its names are
         // free for the new table (n8n's "re-create a table" migrations).
-        if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) {
+        // So does one it dropped and made no other of.
+        if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) || gone.iter().any(|g| g == table) {
             return;
         }
         if taken.is_none()
@@ -34269,9 +35018,10 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
         // dropping it silently did nothing, so the key it backs stayed
         // enforced while the client was told it was gone. The constraint is
         // what goes, by `ALTER TABLE … DROP CONSTRAINT`.
+        let gone = database.dropped_by_this_block();
         let mut owner: Option<String> = None;
         database.each_schema(|table, schema| {
-            if owner.is_none() && constraint_index(schema, table, &name) {
+            if owner.is_none() && !gone.iter().any(|g| g == table) && constraint_index(schema, table, &name) {
                 owner = Some(table.to_string());
             }
         });
@@ -35016,13 +35766,13 @@ async fn hydrate_json_in_returning(
                 continue;
             }
             let reference = crate::core::value_codec::format_uuid(cell.data.into_slice());
-            let rendered = Box::pin(load_json_document(
+            let rendered = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(load_json_document(
                 database,
                 shadow_table,
                 &reference,
                 0,
                 tx,
-            ))
+            )))
             .await
             .map(|v| v.to_string())
             .unwrap_or_else(|| "{}".to_string());
@@ -35851,6 +36601,13 @@ pub(crate) async fn lock_statement_set(database: &Arc<Database>, sql: &str) -> R
     if refused_on_a_partitioned_table(sql, database) {
         return Ok(());
     }
+    if let Some(asking) = crate::core::rights::leave_out_unasked(database, &mut set) {
+        asking.await;
+    }
+    // Nor what a DDL on a table left out takes with it, its children.
+    if set.is_empty() {
+        return Ok(());
+    }
     let parents: Vec<(String, TableMode)> = set
         .iter()
         .filter(|(_, mode)| *mode == TableMode::RowExclusive)
@@ -35935,19 +36692,19 @@ fn ddl_lock_extras(sql: &str, database: &Database) -> Option<Vec<(String, TableM
     if first.eq_ignore_ascii_case("DROP") {
         // `DROP TABLE p CASCADE` changes every table whose foreign keys name
         // `p` (phase 3 P4): each one, ACCESS EXCLUSIVE, in the one name order.
-        if drop_table_cascades(sql) {
-            if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(sql) {
-                return Some(
-                    database
-                        .fk_children(&name)
-                        .into_iter()
-                        .filter(|child| !child.eq_ignore_ascii_case(&name))
-                        .map(|child| (child, TableMode::AccessExclusive))
-                        .collect(),
-                );
+        // Of several tables, those of each.
+        if !drop_table_cascades(sql) {
+            return Some(Vec::new());
+        }
+        let each = crate::core::rql::lexer_alter::expand_multi_drop(sql).unwrap_or_else(|| vec![sql.to_string()]);
+        let mut children = Vec::new();
+        for one in &each {
+            if let Ok((name, _)) = crate::core::rql::lexer_alter::parse_drop_table(one) {
+                let of_it = database.fk_children(&name).into_iter().filter(|child| !child.eq_ignore_ascii_case(&name));
+                children.extend(of_it.map(|child| (child, TableMode::AccessExclusive)));
             }
         }
-        return Some(Vec::new());
+        return Some(children);
     }
     if !first.eq_ignore_ascii_case("ALTER") {
         return None;
@@ -38860,6 +39617,16 @@ async fn execute_with_need_inner(
                 if there {
                     return ddl_ok(0);
                 }
+                if let Some(e) = Box::pin(crate::core::rql::sequence_catalog::numbers_of_another(
+                    &database,
+                    &create_table.table_name,
+                    create_table.defaults.iter().map(|d| (d.column.as_str(), d.expression.as_str())),
+                    Some(tx),
+                ))
+                .await
+                {
+                    return ddl_error(&e);
+                }
                 let mut create_table = create_table;
                 if let Err(e) = resolve_default_referenced_columns(&database, &mut create_table) {
                     return ddl_error(&e);
@@ -39053,6 +39820,12 @@ async fn execute_with_need_inner(
                 Ok(target) => target,
                 Err(e) => return ddl_error(&e),
             };
+            if target.is_some()
+                && let Some(asking) = crate::core::rights::writes(&database, &row_data.table_name, crate::core::rights::INSERT)
+                && let Err(e) = asking.await
+            {
+                return ddl_error(&e);
+            }
 
             // A column list naming columns in another case (`INSERT INTO t
             // (ID)` for `id`, as PostgreSQL folds it) is re-dispatched spelled
@@ -39415,6 +40188,11 @@ async fn execute_with_need_inner(
                 };
                 entry
             };
+            if let Some(asking) = crate::core::rights::writes(&database, &table_name, crate::core::rights::UPDATE)
+                && let Err(e) = asking.await
+            {
+                return ddl_error(&e);
+            }
 
             // What its checks and generated columns ask beside the row is
             // worked out first, and the statement run with it (`rql::asked`).
@@ -39885,8 +40663,20 @@ async fn execute_with_need_inner(
                     let Some(purpose) = recognize_query_purpose(&sql) else {
                         return ddl_error(&format!("cannot parse {sql}"));
                     };
-                    let response = Box::pin(execute(purpose, database.clone())).await;
+                    let rewrite = Box::pin(execute(purpose, database.clone()));
+                    let rewrite = crate::core::rights::engine_step(crate::core::rights::Step::Vacuum, rewrite);
+                    let brief = request.table_name.is_none() && waited_for_briefly(&name);
+                    let response = if brief {
+                        crate::core::cancel::locks_at_most(CATALOGUE_LOCK_WAIT, rewrite).await
+                    } else {
+                        rewrite.await
+                    };
                     if response.first() == Some(&3u8) {
+                        let message = String::from_utf8_lossy(&response[1..]).into_owned();
+                        if brief && is_lock_timeout(&message) {
+                            crate::core::notice::push("WARNING", "01000", format!("VACUUM skipped table \"{name}\": {message}"));
+                            continue;
+                        }
                         return response;
                     }
                 }
@@ -39905,18 +40695,31 @@ async fn execute_with_need_inner(
                 // it back when it moves on, so it never holds every table at
                 // once.
                 let per_table = request.table_name.is_none();
-                let locked = if request.full {
-                    Box::pin(vacuum_full_lock(&database, &name, per_table))
-                        .await
-                        .map(|(relation, release, permit)| (relation, release, Some(permit)))
+                let full = request.full;
+                let locking = Box::pin(async {
+                    if full {
+                        Box::pin(vacuum_full_lock(&database, &name, per_table))
+                            .await
+                            .map(|(relation, release, permit)| (relation, release, Some(permit)))
+                    } else {
+                        Box::pin(vacuum_lock(&database, &name, false, per_table))
+                            .await
+                            .map(|(relation, release)| (relation, release, None))
+                    }
+                });
+                let brief = full && per_table && waited_for_briefly(&name);
+                let locked = if brief {
+                    crate::core::cancel::locks_at_most(CATALOGUE_LOCK_WAIT, locking).await
                 } else {
-                    Box::pin(vacuum_lock(&database, &name, false, per_table))
-                        .await
-                        .map(|(relation, release)| (relation, release, None))
+                    locking.await
                 };
                 // Dropped in this order's reverse: the permit before the lock.
                 let (relation, _released, permit) = match locked {
                     Ok(locked) => locked,
+                    Err(e) if brief && is_lock_timeout(&e) => {
+                        crate::core::notice::push("WARNING", "01000", format!("VACUUM FULL skipped table \"{name}\": {e}"));
+                        continue;
+                    }
                     Err(e) => {
                         let mut result = vec![3u8];
                         result.extend_from_slice(e.as_bytes());
@@ -40184,6 +40987,12 @@ async fn execute_with_need_inner(
                 Ok(table_ref) => table_ref,
                 Err(e) => return ddl_error(&e),
             };
+            if table_ref.is_some()
+                && let Some(asking) = crate::core::rights::writes(&database, &table_name, crate::core::rights::DELETE)
+                && let Err(e) = asking.await
+            {
+                return ddl_error(&e);
+            }
             let table_clone = table_ref.as_ref().clone();
             let table = if let Some(table) = table_clone {
                 table
@@ -40294,6 +41103,9 @@ async fn execute_with_need_inner(
                 }
             };
             let mut before = crate::core::row::written_rows::WrittenRows::of(&database);
+            if let Some(e) = crate::core::cancel::out_of_memory() {
+                return ddl_error(e);
+            }
 
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
@@ -40991,6 +41803,9 @@ async fn execute_partitioned_delete(
         }
     }
     let mut before = crate::core::row::written_rows::WrittenRows::of(database);
+    if let Some(e) = crate::core::cancel::out_of_memory() {
+        return ddl_error(e);
+    }
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,
@@ -42808,13 +43623,13 @@ async fn execute_query_rows_body(
                                             crate::core::value_codec::format_uuid(
                                                 cell.data.into_slice(),
                                             );
-                                        let rendered = Box::pin(load_json_document(
+                                        let rendered = crate::core::rights::engine_step(crate::core::rights::Step::JsonShadow, Box::pin(load_json_document(
                                             &database,
                                             shadow_table,
                                             &reference,
                                             0,
                                             tx,
-                                        ))
+                                        )))
                                         .await
                                         .map(|v| v.to_string())
                                         .unwrap_or_else(|| "{}".to_string());

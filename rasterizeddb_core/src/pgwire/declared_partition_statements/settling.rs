@@ -46,13 +46,13 @@ use super::*;
 /// The settling tables of a database: each one's name, its rule, and the
 /// names of the table its settled rows are in and of the view of both.
 pub(crate) const TABLE: &str = "__rdb_settling";
-const TABLE_DDL: &str = "CREATE TABLE __rdb_settling (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
+const TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_settling (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
 
 /// The rules that came with a dump and wait for the table's owner ([`TABLE`]'s
 /// columns). In a table of their own: nothing that settles rows reads it, a
 /// server of before there were held rules neither.
 const HELD: &str = "__rdb_settling_held";
-const HELD_DDL: &str = "CREATE TABLE __rdb_settling_held (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
+const HELD_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_settling_held (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
 
 const USAGE: &str = "CREATE SETTLING TABLE name (columns) SETTLE WHEN (condition); ALTER SETTLING TABLE name SETTLE WHEN (condition); \
                      SETTLE TABLE name; UNSETTLE TABLE name WHERE (condition); DROP SETTLING TABLE [IF EXISTS] name";
@@ -360,6 +360,18 @@ fn work<'a>(
             if known && let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 return Ok(Err((code.to_string(), message)));
             }
+            // Its table is made by a step of its own, which asks nothing: of
+            // the defaults its columns' domains bring either.
+            if matches!(statement, Statement::Create { .. } | Statement::Carried { .. }) {
+                let written = match Box::pin(crate::core::rql::user_types::rewrite(database, &probe, state.current_tx())).await {
+                    Ok(written) => written,
+                    Err((code, message)) => return Ok(Err(refuse(code, message))),
+                };
+                let written = written.as_deref().unwrap_or(&probe);
+                if let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), written)).await {
+                    return Ok(Err(refuse(code, message)));
+                }
+            }
             // The move is the engine's, over every row of the table.
             if matches!(statement, Statement::Settle { .. })
                 && known
@@ -493,10 +505,17 @@ async fn entry(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result
     Ok(None)
 }
 
-/// [`entry`] for an `ALTER TABLE`: none of a table that was restored without
-/// its settled side, which is altered as any other.
+/// [`entry`] for an `ALTER TABLE`: none of a table without its settled side,
+/// restored so or since that one was dropped, which is altered as any other.
+/// What another role made under the side's name is not altered with it.
 async fn sided(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<Entry>, Failure> {
-    Ok(entry(database, name, tx).await?.filter(|found| !found.held || database.has_table(&found.settled)))
+    let Some(found) = entry(database, name, tx).await?.filter(|found| database.has_table(&found.settled)) else { return Ok(None) };
+    // (Of a held one, `owns_beside` refuses what is not the session's.)
+    let its = found.held || {
+        let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(engine)?;
+        is_its_side(database, &acl, name, &found, tx).await?
+    };
+    Ok(its.then_some(found))
 }
 
 /// `name` as the settling tables' catalogue has it in `column`. A table made
@@ -521,7 +540,8 @@ async fn as_stored(database: &Arc<Database>, column: &str, name: &str, tx: Optio
     other_case.unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
-/// The settling table whose settled rows `name` holds, if it holds any's.
+/// The settling table whose settled rows `name` holds, if it holds any's: a
+/// table another role made under the name of a side that is gone holds none.
 async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Option<String> {
     let name = &as_stored(database, "settled", name, tx).await;
     for table in [TABLE, HELD] {
@@ -529,8 +549,12 @@ async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> O
             continue;
         }
         let sql = format!("SELECT tbl FROM {table} WHERE settled = {}", crate::auth::quote(name));
-        if let Some(row) = dp::rows(database, &sql, tx).await.ok()?.pop() {
-            return row.into_iter().next();
+        for of in dp::rows(database, &sql, tx).await.ok()?.into_iter().flatten() {
+            let Ok(Some(found)) = entry(database, &of, tx).await else { continue };
+            let acl = crate::core::rql::privileges::load_shared(database, tx).await.ok()?;
+            if is_its_side(database, &acl, &of, &found, tx).await.unwrap_or(true) {
+                return Some(of);
+            }
         }
     }
     None
@@ -544,6 +568,104 @@ pub(in crate::pgwire) async fn is_one(database: &Arc<Database>, name: &str, tx: 
     }
     let name = as_stored(database, "tbl", name, tx).await;
     matches!(sided(database, &name, tx).await, Ok(Some(_))) || settled_of(database, &name, tx).await.is_some()
+}
+
+impl Entry {
+    /// The name the view of both was made under.
+    fn made_whole(&self) -> String {
+        self.settled.strip_suffix("_settled").map_or_else(|| self.whole.clone(), |table| format!("{table}_all"))
+    }
+
+    /// Whether the settled side of `name` was dropped since the two were made
+    /// ([`after_table_ddl`] marks it): a view of both proves nothing then.
+    /// (Another name than [`Entry::made_whole`] is no mark: a view may be
+    /// renamed, and a dump names its own.)
+    fn is_marked(&self, name: &str) -> bool {
+        self.whole == name
+    }
+}
+
+/// Whether `view` is over table `name`.
+fn reads(view: &crate::core::rql::views::ViewDef, name: &str) -> bool {
+    view.deps.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// The view of both of settling table `name`, when there is one. For a marked
+/// entry ([`Entry::is_marked`]), whose view went with its settled side, that
+/// is a view the table's owner has made again under the name.
+async fn view_of_both(
+    database: &Arc<Database>,
+    acl: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    found: &Entry,
+    tx: Option<TxId>,
+) -> Result<Option<crate::core::rql::views::ViewDef>, Failure> {
+    use crate::core::rql::privileges::owner_of;
+    use crate::core::rql::views::{ViewKind, lookup};
+    let marked = found.is_marked(name);
+    let whole = if marked { found.made_whole() } else { found.whole.clone() };
+    let view = lookup(database, &whole, tx).await.map_err(engine)?;
+    Ok(view.filter(|v| reads(v, name) && (!marked || (v.kind == ViewKind::View && owner_of(acl, &whole) == owner_of(acl, name)))))
+}
+
+/// Whether the table named `found.settled` is the settled side of `name`
+/// still, and not one another role made under that name once the side was
+/// dropped: the owner of `name` acts as its owner, or, where one of the two
+/// was given to another role, the view of both reads them. (The side is not
+/// dropped before that view, and [`after_table_ddl`] marks the entry then.)
+async fn is_its_side(
+    database: &Arc<Database>,
+    acl: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    found: &Entry,
+    tx: Option<TxId>,
+) -> Result<bool, Failure> {
+    use crate::core::rql::privileges::{owner_of, owns};
+    let same = match (owner_of(acl, name), owner_of(acl, &found.settled)) {
+        (None, None) => true,
+        (Some(owner), Some(_)) => owns(acl, owner, &found.settled),
+        _ => false,
+    };
+    if same {
+        return Ok(true);
+    }
+    if found.is_marked(name) {
+        return Ok(false);
+    }
+    let view = crate::core::rql::views::lookup(database, &found.whole, tx).await.map_err(engine)?;
+    Ok(view.is_some_and(|v| reads(&v, name) && reads(&v, &found.settled)))
+}
+
+/// Refuses the move of `name`'s rows to a table that is not its settled side
+/// ([`is_its_side`]): they would be another role's. A superuser's may be, who
+/// reads them where they are.
+///
+/// `tx` is the block the move is made in, if it is not the job's own: what
+/// the block did counts, and so does a side dropped since it began.
+async fn check_side(database: &Arc<Database>, name: &str, found: &Entry, tx: Option<TxId>) -> Result<(), Failure> {
+    use crate::core::rql::privileges;
+    if tx.is_some()
+        && !found.is_marked(name)
+        && entry(database, name, None).await?.is_some_and(|now| now.is_marked(name))
+    {
+        return Err(refuse("40001", format!("could not serialize access: the settled side of \"{name}\" was dropped")));
+    }
+    let acl = privileges::load_settled(database, tx).await.map_err(engine)?;
+    if is_its_side(database, &acl, name, found, tx).await? {
+        return Ok(());
+    }
+    if let Some(owner) = privileges::owner_of(&acl, &found.settled)
+        && crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser)
+    {
+        return Ok(());
+    }
+    Err(refuse(
+        "42501",
+        format!(
+            "the rows of \"{name}\" are not settled: \"{}\" is another role's table (ALTER TABLE … OWNER TO gives it to the owner of \"{name}\")",
+            found.settled
+        ),
+    ))
 }
 
 /// The columns of a table, in order.
@@ -634,8 +756,26 @@ impl Runner<'_> {
 
     /// [`Runner::run`] for an `INSERT` or a `DELETE` of a move: as `who`, for
     /// it fires the triggers of either side, whose bodies are a client's.
-    async fn write_as(&mut self, database: &Arc<Database>, who: &Principal, sql: &str) -> Result<(), Failure> {
-        let before = std::mem::replace(&mut self.state().principal, who.clone());
+    /// `allowed` is what was asked for with the move, over every row of the
+    /// tables it names: the settled side may be another's. `job` says the
+    /// move is the engine's, in a client's block too: a superuser's table
+    /// runs its triggers' functions as their owners then.
+    async fn write_as(&mut self, database: &Arc<Database>, who: &Principal, allowed: &[(&str, u8)], job: bool, sql: &str) -> Result<(), Failure> {
+        let state = self.state();
+        let rights = crate::core::rights::Rights::of(&who.name, state.temp_session);
+        for &(table, bits) in allowed {
+            rights.note(table, bits);
+            rights.note_free(table);
+        }
+        let around = std::mem::replace(&mut state.rights, Some(rights));
+        let filled = std::mem::replace(&mut state.fills, job.then(String::new));
+        let was_job = std::mem::replace(&mut state.engines_job, job);
+        let before = std::mem::replace(&mut state.principal, who.clone());
+        // (Who logged in is still who did, to what a trigger runs.)
+        let login = state.session_user.clone();
+        if login.is_none() && !was_job && before.name != who.name {
+            state.session_user = Some(before.clone());
+        }
         let ran = match self {
             Runner::Own(own) => {
                 own.state.system_catalog = false;
@@ -652,7 +792,12 @@ impl Runner<'_> {
                 in_block(state, ran)
             }
         };
-        self.state().principal = before;
+        let state = self.state();
+        state.session_user = login;
+        state.principal = before;
+        state.engines_job = was_job;
+        state.fills = filled;
+        state.rights = around;
         ran
     }
 }
@@ -700,7 +845,9 @@ async fn create(
 ) -> io::Result<Result<String, Failure>> {
     let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to make the table in".to_string()))) };
     let (settled, whole) = (format!("{name}_settled"), format!("{name}_all"));
-    if database.has_table(name) {
+    // (Nor under a view's or a sequence's name: the owner written below would
+    // be that one's.)
+    if database.has_table(name) || tri!(sequence_statements::taken_for_a_table(database, state, name).await.map_err(engine)) {
         return Ok(if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
             Ok("CREATE TABLE".to_string())
@@ -709,23 +856,26 @@ async fn create(
         });
     }
     for beside in [&settled, &whole] {
-        if database.has_table(beside) || database.schema_view(beside).is_some() {
+        if database.has_table(beside)
+            || database.schema_view(beside).is_some()
+            || tri!(sequence_statements::taken_for_a_table(database, state, beside).await.map_err(engine))
+        {
             return Ok(Err(refuse("42P07", format!("relation \"{beside}\" already exists: a settling table \"{name}\" makes one of that name"))));
         }
     }
     let make = format!("CREATE TABLE {} {body}", quote_ident(name));
     // (Its rows go into row groups, which hold a JSON column whole or not at all.)
     tri!(crate::core::rql::json_map::storing_whole(true, run_plain(database, state, &make, true)).await?);
+    // All three are the role's that made them, as a table of its `CREATE
+    // TABLE` is: with no owner, only a superuser could use any of them. Each
+    // table's as it is made: the rule is asked of the one, and the view made
+    // of both, with the role's right to read them.
+    privilege_statements::record_owner(database, state, name).await;
     let Columns { declared, names, .. } = tri!(columns_of(database, name));
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));
     tri!(run_plain(database, state, &make, true).await?);
-    // All three are the role's that made them, as a table of its `CREATE
-    // TABLE` is: with no owner, only a superuser could use any of them. The
-    // tables' first: the view is made with the role's right to read them.
-    for made in [name, &settled] {
-        privilege_statements::record_owner(database, state, made).await;
-    }
+    privilege_statements::record_owner(database, state, &settled).await;
     tri!(run_plain(database, state, &view_of(name, &settled, &whole, &names), true).await?);
     let found = Entry { rule: rule.to_string(), settled, whole, held: false };
     tri!(found.store(database, name, tx).await);
@@ -745,7 +895,7 @@ async fn carry(
     if_not_exists: bool,
 ) -> io::Result<Result<String, Failure>> {
     let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to make the table in".to_string()))) };
-    if database.has_table(name) {
+    if database.has_table(name) || tri!(sequence_statements::taken_for_a_table(database, state, name).await.map_err(engine)) {
         return Ok(if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
             Ok("CREATE TABLE".to_string())
@@ -874,15 +1024,34 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
         });
     };
     tri!(owns_beside(database, state, &found).await);
-    tri!(run_plain(database, state, &format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole)), true).await?);
-    tri!(run_plain(database, state, &format!("DROP TABLE IF EXISTS {}", quote_ident(&found.settled)), true).await?);
-    tri!(run_plain(database, state, &format!("DROP TABLE IF EXISTS {}", quote_ident(name)), true).await?);
+    // Only what is this table's: another role may have made a relation of its
+    // own under a name that was free again, and that one stays, with its
+    // owner, grants and policies. (A view is refused to any but its owner.)
+    let acl = tri!(crate::core::rql::privileges::load_shared(database, Some(tx)).await.map_err(engine));
+    let mut dropped = Vec::new();
+    let view = tri!(view_of_both(database, &acl, name, &found, Some(tx)).await);
+    if let Some(view) = &view {
+        dropped.push(("VIEW", view.name.as_str()));
+    }
+    if database.has_table(&found.settled) {
+        if tri!(is_its_side(database, &acl, name, &found, Some(tx)).await) {
+            dropped.push(("TABLE", found.settled.as_str()));
+        } else {
+            crate::core::notice::push("NOTICE", "00000", format!("table \"{}\" is another role's and is not dropped", found.settled));
+        }
+    }
+    if database.has_table(name) {
+        dropped.push(("TABLE", name));
+    }
+    for (what, gone) in &dropped {
+        tri!(run_plain(database, state, &format!("DROP {what} IF EXISTS {}", quote_ident(gone)), true).await?);
+    }
     let sql = format!("DELETE FROM {} WHERE tbl = {}", found.table(), crate::auth::quote(name));
     tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
     // Their owner, grants and policies go with them (`catalog_guards` does
     // it for a client's own `DROP TABLE`): a table made later under one of
     // the names took them over.
-    for gone in [name, found.settled.as_str(), found.whole.as_str()] {
+    for (_, gone) in dropped {
         tri!(crate::core::rql::privileges::forget_relation(database, gone, Some(tx)).await.map_err(engine));
         if database.has_table(crate::core::rql::policies::POLICY_TABLE) {
             tri!(crate::core::rql::policies::remove(database, gone, None, Some(tx)).await.map_err(engine));
@@ -1284,7 +1453,25 @@ async fn align(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, fo
         // The view names the columns it was made over. In its place, so its
         // owner, its grants and the views over it stay.
         let tx = runner.state().current_tx();
-        match views::lookup(database, &found.whole, tx).await.map_err(engine)? {
+        let marked = found.is_marked(name);
+        let whole = if marked { found.made_whole() } else { found.whole.clone() };
+        let view = views::lookup(database, &whole, tx).await.map_err(engine)?;
+        // (One of the name that is not over the table is not its view. One
+        // its owner made again is when it shows what this one did: another
+        // query of theirs is not written over.)
+        let its = match &view {
+            Some(view) if marked => {
+                let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(engine)?;
+                let plain = |sql: &str| sql.replace(|c: char| c == '"' || c.is_whitespace(), "").to_lowercase();
+                let shown: Vec<String> = view.columns.iter().map(|c| quote_ident(c)).collect();
+                plain(&view.definition) == plain(&both(name, &found.settled, &shown))
+                    && view_of_both(database, &acl, name, found, tx).await?.is_some()
+            }
+            Some(view) => reads(view, name),
+            None => !marked && !database.has_table(&whole) && database.schema_view(&whole).is_none(),
+        };
+        match view {
+            _ if !its => {}
             Some(view) if view.columns == columns.plain => {}
             Some(mut view) => {
                 view.definition = both(name, &found.settled, &columns.names);
@@ -1292,7 +1479,7 @@ async fn align(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, fo
                 view.columns = columns.plain;
                 views::store(database, &view, true, tx).await.map_err(engine)?;
             }
-            None => runner.run(database, &view_of(name, &found.settled, &found.whole, &columns.names)).await?,
+            None => runner.run(database, &view_of(name, &found.settled, &whole, &columns.names)).await?,
         }
     }
     Ok(columns.names)
@@ -1500,7 +1687,16 @@ fn asked<'a, 'r: 'a>(
         let state = runner.state();
         // (A table that references this one may be a partitioned one.)
         let was = std::mem::replace(&mut state.partition_internal, false);
+        // In a client's block too it is the job that asks. (Its functions run
+        // as their owners.)
+        let job = Principal { name: "rdb_analytics".to_string(), superuser: true, authenticated: true };
+        let before = std::mem::replace(&mut state.principal, job);
+        let was_job = std::mem::replace(&mut state.engines_job, true);
+        let filled = std::mem::replace(&mut state.fills, Some(String::new()));
         let ran = query(database, state, sql).await;
+        state.fills = filled;
+        state.engines_job = was_job;
+        state.principal = before;
         state.partition_internal = was;
         Ok(ran.map_err(|e| engine(e.to_string()))?.map_err(engine)?.rows)
     })
@@ -1599,6 +1795,9 @@ async fn writer(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Princi
 async fn move_in(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, found: &Entry) -> Result<Moved, Failure> {
     let Some(tx) = runner.state().current_tx() else { return Err(engine("no transaction to move rows in".to_string())) };
     let (table, settled) = (quote_ident(name), quote_ident(&found.settled));
+    // Before the side is locked, and again once it is and once it is written.
+    let asked_in = matches!(runner, Runner::Block(_)).then_some(tx);
+    check_side(database, name, found, asked_in).await?;
     // The tables that reference this one first, and in one order: no row that
     // references one of these comes while they are chosen and deleted.
     let children = Choice::of(database, name, &found.rule).await?.children;
@@ -1616,6 +1815,7 @@ async fn move_in(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, 
     if choice.children.iter().any(|c| !children.contains(c)) {
         return Err(refuse("40001", format!("could not serialize access: a foreign key onto \"{name}\" was made while its rows were to settle")));
     }
+    check_side(database, name, found, asked_in).await?;
     let names = align(database, runner, name, found, false).await?.join(", ");
     let now = &instant(crate::core::rql::analytics::now());
     let rule = format!("({})", at_instant(&found.rule, now));
@@ -1658,12 +1858,16 @@ async fn move_in(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, 
     let before = format!("SELECT count(*)::text FROM {settled}");
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
     let who = writer(database, name, tx).await?;
+    // The statements were asked for with the move, over every row of the
+    // table: the settled side may be another's.
+    use crate::core::rights::{DELETE, INSERT, READ};
+    let allowed = [(name, READ | DELETE), (found.settled.as_str(), READ | INSERT)];
     for condition in &conditions {
-        runner
-            .write_as(database, &who, &format!("INSERT INTO {settled} ({names}) SELECT {names} FROM {table} WHERE {condition}"))
-            .await?;
-        runner.write_as(database, &who, &format!("DELETE FROM {table} WHERE {condition}")).await?;
+        let insert = format!("INSERT INTO {settled} ({names}) SELECT {names} FROM {table} WHERE {condition}");
+        runner.write_as(database, &who, &allowed, true, &insert).await?;
+        runner.write_as(database, &who, &allowed, true, &format!("DELETE FROM {table} WHERE {condition}")).await?;
     }
+    check_side(database, name, found, asked_in).await?;
     // Each row on one side: as many came as were asked for, and none is left.
     let mut left = 0;
     for condition in &conditions {
@@ -1748,8 +1952,11 @@ async fn unsettle(database: &Arc<Database>, state: &mut SessionState, name: &str
     let before = both_counted(database, &table, &settled, tx).await?;
     let insert =
         format!("INSERT INTO {table} ({names}) OVERRIDING SYSTEM VALUE SELECT {values} FROM {settled} WHERE ({condition})");
-    runner.write_as(database, &who, &insert).await?;
-    runner.write_as(database, &who, &delete).await?;
+    // (Asked for above, for a role: of either side, and of its policies.)
+    use crate::core::rights::{DELETE, INSERT, READ};
+    let allowed = [(name, INSERT), (found.settled.as_str(), READ | DELETE)];
+    runner.write_as(database, &who, &allowed, false, &insert).await?;
+    runner.write_as(database, &who, &allowed, false, &delete).await?;
     let after = both_counted(database, &table, &settled, tx).await?;
     let (came, went) = (after.0.saturating_sub(before.0), before.1.saturating_sub(after.1));
     if came != went {
@@ -1888,7 +2095,13 @@ pub(super) async fn pass(database: &Arc<Database>) {
 
 /// The catalogue after a table was dropped or renamed: a dropped settling
 /// table is one no longer (what was beside it stays, for `DROP TABLE` to
-/// take), a renamed one keeps its rule.
+/// take), a renamed one keeps its rule, and so does one whose settled side is
+/// renamed. One whose settled side was dropped is marked
+/// ([`Entry::is_marked`]): the table's own name stands for that of the view of
+/// both, so that no view made later under the name is taken for it
+/// ([`is_its_side`]). The mark follows the table's name: another role's table
+/// may have the old one. (A name is one table's in any case:
+/// no `"Carts"` is made beside `carts`.)
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
     use crate::auth::quote;
     use crate::core::rql::views::TableDdl;
@@ -1903,15 +2116,22 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
                     let name = as_stored(database, "tbl", name, tx).await;
                     statements.push(format!("DELETE FROM {table} WHERE tbl = {}", quote(&name)));
                 }
+                // (What a held one says is beside it is asked for as it is let go.)
+                for name in names.iter().filter(|_| table == TABLE) {
+                    let name = as_stored(database, "settled", name, tx).await;
+                    statements.push(format!("UPDATE {table} SET whole = tbl WHERE settled = {}", quote(&name)));
+                }
             }
             TableDdl::Alter { name, rename_to: Some(to) } => {
                 // As the table has it now: "Carts" keeps its capital.
                 let now = database.schema_view(to).map(|v| v.schema().name.clone()).filter(|now| now.eq_ignore_ascii_case(to));
                 let to = quote(&now.unwrap_or_else(|| to.to_ascii_lowercase()));
-                for column in ["tbl", "settled"] {
-                    let name = quote(&as_stored(database, column, name, tx).await);
-                    statements.push(format!("UPDATE {table} SET {column} = {to} WHERE {column} = {name}"));
-                }
+                let from = quote(&as_stored(database, "tbl", name, tx).await);
+                statements.push(format!("UPDATE {table} SET whole = {to} WHERE tbl = {from} AND whole = tbl"));
+                statements.push(format!("UPDATE {table} SET tbl = {to} WHERE tbl = {from}"));
+                // (A marked one's side is gone: a table of its name is another.)
+                let from = quote(&as_stored(database, "settled", name, tx).await);
+                statements.push(format!("UPDATE {table} SET settled = {to} WHERE settled = {from} AND whole <> tbl"));
             }
             _ => {}
         }

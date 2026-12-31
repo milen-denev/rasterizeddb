@@ -802,6 +802,7 @@ mod tests {
             read_only: false,
             computed: Default::default(),
             asker: Some(31),
+            asked: None,
         };
         let values = scope.values.clone();
         session::scoped(scope, async {

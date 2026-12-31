@@ -356,7 +356,8 @@ fn strip_prefix_refs(text: &str, prefix: &str) -> String {
 /// `sql` with a copy of each column-only table it reads, for the row
 /// executor; `None` when it reads none, or the row executor is to scan the
 /// tables themselves ([`scans`]): one has too many rows to copy, or the
-/// statement is not one a copy can stand in. (`Some(Err)` is a test's.)
+/// statement is not one a copy can stand in. (`Some(Err)`: a table that could
+/// not be opened, with that error, or a test's.)
 pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option<Result<String, String>> {
     // A query only: a statement that writes would write the copy.
     if !super::may_answer(sql) {
@@ -418,6 +419,12 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         }
         if !scans(t) {
             return Some(Err(format!("{REFUSAL}: the columnar engine does not run it ({why})")));
+        }
+        // Opened before its rows are counted: how many there are is no one's
+        // to learn who may not read it.
+        let mode = crate::core::mvcc::table_locks::TableMode::AccessShare;
+        if let Err(e) = database.relation_for(t, crate::core::mvcc::owner::ensure(), mode).await {
+            return Some(Err(e));
         }
         if rows_of(database, t).await? > most {
             return None;

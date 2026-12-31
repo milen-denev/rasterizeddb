@@ -1522,6 +1522,13 @@ impl Replication {
         ))
     }
 
+    /// The size [`Self::prepare_family`] would refuse, asked while the
+    /// statements stay buffered.
+    #[cfg(feature = "sharding_raft")]
+    pub fn fits_family(&self, members: &[(TxId, bool)]) -> std::io::Result<()> {
+        self.copy_capture(members).map_or(Ok(()), |(statements, _)| Self::fits(&statements))
+    }
+
     /// Notes that a statement ran and could not be recorded.
     pub fn note_capture_failure(&self, what: String) {
         log::error!("{}", what);

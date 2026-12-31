@@ -55,6 +55,13 @@ fn unmarked(text: &str) -> (&str, Option<StatementClock>, Option<Mark>) {
     }
 }
 
+/// The table `text`, a schema change of an entry, drops, if it is a `DROP
+/// TABLE` of one: without what [`marked`] put behind it, which no statement of
+/// a client's has there.
+pub fn dropped_table(text: &str) -> Option<String> {
+    crate::core::rql::lexer_alter::parse_drop_table(unmarked(text).0).ok().map(|(table, _)| table)
+}
+
 tokio::task_local! {
     /// Set over an entry that has the mark.
     static MARKED: ();
@@ -112,6 +119,11 @@ mod tests {
             let text = format!("ALTER TABLE t ADD COLUMN j JSONB{MARK}5,7,1,0{told}*/");
             as_marked(&text, |_| async move { assert_eq!((json_map::takes_apart(), by_the_rows()), (wanted, true), "{told}") }).await;
         }
+        // Mutation: `dropped_table` reading the text with its mark.
+        let drop = statement_clock::scope(StatementClock::starting(None), async { marked("DROP TABLE t") }).await;
+        assert_eq!(dropped_table(&drop).as_deref(), Some("t"), "{drop}");
+        assert_eq!(dropped_table("DROP TABLE IF EXISTS t").as_deref(), Some("t"));
+        assert_eq!(dropped_table("ALTER TABLE t ADD COLUMN a INT"), None);
         // An older leader's.
         as_marked("DROP TABLE t", |given| async move {
             assert_eq!((given, statement_clock::current(), by_the_rows()), ("DROP TABLE t", None, false));

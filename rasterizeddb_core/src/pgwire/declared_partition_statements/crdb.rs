@@ -66,7 +66,7 @@ const PIECES_AT_ONCE: i64 = 8;
 /// `(table, file id)` of every file an `IMPORT` took: under one key with
 /// `ONCE` ([`file_key`]), under another without ([`plain_key`]).
 pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
-const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
+const FILES_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
                                row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
 
 /// The table a dump carries [`FILES_TABLE`] in: an ordinary one, which any
@@ -1062,6 +1062,9 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
     }
     let mut out = match to {
         To::Table(pieces) => {
+            if tri!(sequence_statements::taken_for_a_table(database, state, &pieces).await.map_err(engine)) {
+                return Ok(Err(refuse("42P07", format!("relation \"{pieces}\" already exists"))));
+            }
             let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(&pieces));
             tri!(run_own(database, state, &pieces, &create, true).await?);
             // The role's that ran the statement, as a table it makes itself is.

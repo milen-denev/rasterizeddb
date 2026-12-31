@@ -1,7 +1,7 @@
 //! What a prepared transaction needs again after a restart and only memory
 //! held: its locks, in a Raft group its captured changes, under statement
-//! replication its statements, and of a serializable one what it read and
-//! wrote (`mvcc::ssi`). One file per
+//! replication its statements, of a serializable one what it read and wrote
+//! (`mvcc::ssi`), and what its commit adds to the ledger chain. One file per
 //! transaction beside `rdb_prepared`, `rdb_prepared.<id>`, written and
 //! synced before the transaction's line is, removed after it. Its name
 //! becomes durable with the sync of the directory that ends the write of
@@ -13,9 +13,11 @@
 //! serializable one that read every table it locked and wrote those it did not
 //! only read: at worst others are told to try again.
 //!
-//! Its last word is the role that prepared it ([`Kept::by`]), which the file
-//! keeps once the group has ended the transaction, too. An earlier build of
-//! 1.3.0 wrote none, and reads no file that has one.
+//! After that comes the role that prepared it ([`Kept::by`]), which the file
+//! keeps once the group has ended the transaction, too, and last the ledger's
+//! part ([`Kept::ledger`]), after an empty role where that is not known. A
+//! file ends before what it has none of. Earlier builds of 1.3.0 wrote
+//! neither, and read no file that has one.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -52,6 +54,11 @@ pub(super) struct Kept {
     /// The role that prepared it, which may end it; `None` where that is not
     /// known.
     pub by: Option<String>,
+    /// What its commit adds to the ledger chain, as the ledger hooks write it
+    /// (`LedgerHooks::copy_pending`); `None` when it wrote no such table. Not
+    /// chained at the PREPARE: an entry stays for good, also that of a
+    /// transaction that is rolled back.
+    pub ledger: Option<Vec<u8>>,
 }
 
 pub(super) fn path(dir: &Path, tx: TxId) -> PathBuf {
@@ -237,8 +244,12 @@ fn encode(kept: &Kept) -> Vec<u8> {
             put_access(&mut out, of.write.as_ref());
         }
     }
-    if let Some(by) = &kept.by {
-        put(&mut out, by.as_bytes());
+    if kept.by.is_some() || kept.ledger.is_some() {
+        put(&mut out, kept.by.as_deref().unwrap_or_default().as_bytes());
+    }
+    if let Some(ledger) = &kept.ledger {
+        out.extend_from_slice(&(ledger.len() as u64).to_le_bytes());
+        out.extend_from_slice(ledger);
     }
     let sum = crc32fast::hash(&out);
     out.extend_from_slice(&sum.to_le_bytes());
@@ -338,7 +349,11 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         kept.touched = Some(touched);
     }
     if !at.0.is_empty() {
-        kept.by = Some(at.text()?);
+        kept.by = Some(at.text()?).filter(|by| !by.is_empty());
+    }
+    if !at.0.is_empty() {
+        let len = usize::try_from(at.long()?).ok()?;
+        kept.ledger = Some(at.take(len)?.to_vec());
     }
     at.0.is_empty().then_some(kept)
 }
@@ -423,6 +438,7 @@ mod tests {
                 Touched { table: "par".into(), read: None, write: Some(Access::All) },
             ]),
             by: None,
+            ledger: None,
         }
     }
 
@@ -477,6 +493,8 @@ mod tests {
             Kept { statements: none, ..Kept::default() },
             Kept { by: Some("ada".into()), ..kept() },
             Kept { by: Some("é".into()), ..Kept::default() },
+            Kept { by: Some("ada".into()), ledger: Some(vec![3; 40]), ..kept() },
+            Kept { ledger: Some(vec![]), ..Kept::default() },
         ];
         for kept in all {
             let bytes = encode(&kept);
@@ -493,7 +511,7 @@ mod tests {
     #[test]
     fn how_the_group_ended_one_is_kept_in_the_place_of_its_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let certified = Kept { changes: Some((40, vec![9])), by: Some("ada".into()), ..kept() };
+        let certified = Kept { changes: Some((40, vec![9])), by: Some("ada".into()), ledger: Some(vec![5]), ..kept() };
         write(dir.path(), 7, &certified).unwrap();
         assert_eq!((ended(dir.path(), 7), ended(dir.path(), 8)), (None, None));
         let marked = decode(&for_a_mark(dir.path(), 7).unwrap().unwrap()).unwrap();

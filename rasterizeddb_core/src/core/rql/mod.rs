@@ -110,7 +110,6 @@ pub(crate) mod reg_casts;
 pub(crate) mod reg_columns;
 mod reg_order;
 pub(crate) mod routine_names;
-pub(crate) mod routine_rights;
 pub(crate) mod domains;
 pub(crate) mod collations;
 pub mod user_types;
@@ -171,6 +170,7 @@ pub mod row_lock;
 /// partitions under one snapshot.
 pub(crate) mod row_source;
 pub mod sequence;
+pub mod sequence_rights;
 pub(crate) mod shadow_lock;
 /// Combining the branches of a `UNION`.
 pub mod set_ops;
@@ -219,6 +219,7 @@ pub mod functions;
 pub(crate) mod routine_settings;
 pub(crate) mod run_form;
 pub(crate) mod call_scope;
+pub(crate) mod call_sites;
 pub(crate) mod stored_calls;
 pub(crate) mod plpgsql_inline;
 pub(crate) mod plpgsql_conditions;
@@ -230,6 +231,7 @@ pub mod merge;
 pub mod policies;
 pub(crate) mod zoned;
 pub mod privileges;
+pub mod routine_rights;
 
 #[cfg(test)]
 mod catalogue_mark_tests;

@@ -807,7 +807,11 @@ async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statemen
             Ok(rows) => rows,
             Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
         };
-        let called = match functions::functions_called(database, text, state.current_tx()).await {
+        let marked = match functions::marked_for(database, text, &state.writers(), state.current_tx()).await {
+            Ok(marked) => marked,
+            Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+        };
+        let called = match functions::functions_called(database, marked.as_deref().unwrap_or(text), state.current_tx()).await {
             Ok(called) => called,
             Err(e) => return Some(privileges::unreadable("routine", &e)),
         };
@@ -899,7 +903,8 @@ where
         .get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
     if is_select && !explain.analyze {
-        match Box::pin(super::describe_query(database, &explain.statement)).await {
+        let runs = Box::pin(super::privilege_statements::described_for(database, state, &explain.statement)).await;
+        match crate::core::rights::held(runs, Box::pin(super::describe_query(database, &explain.statement))).await {
             Ok(Some(_)) => {}
             Ok(None) => {}
             Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
@@ -950,7 +955,8 @@ where
     if explain.analyze {
         let started = std::time::Instant::now();
         // The client's own statement: with its rights and row security.
-        let outcome = if is_select {
+        // (`SELECT … INTO` makes a table, its role's as any it makes is.)
+        let outcome = if is_select && super::privilege_statements::select_into(&explain.statement).is_none() {
             query_as_caller(database, state, &explain.statement, &[])
                 .await?
                 .map(|rows| {

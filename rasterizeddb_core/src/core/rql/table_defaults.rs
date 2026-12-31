@@ -497,7 +497,7 @@ pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId
         return Ok(query);
     };
     // A function a view's query calls, as the view's.
-    let text = functions::inline_calls(database, &expanded, tx, None, false).await.map_err(said)?.unwrap_or(expanded);
+    let text = functions::inline_calls(database, &expanded, tx, None, false, &[]).await.map_err(said)?.unwrap_or(expanded);
     // New text: the rewrites every statement's text gets.
     crate::pgwire::rewrite_statement_text(database, &text).map(|text| text.into_owned()).map_err(said)
 }
@@ -601,7 +601,7 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     let asked = (!superuser).then_some(role.as_str());
     let written = default.written.as_deref().unwrap_or(&default.expression);
     let mut text = crate::core::sql_scan::fold_core_statement(&format!("SELECT ({})", written.trim())).into_owned();
-    if let Some(put_in) = functions::inline_calls(database, &text, tx, asked, true).await.map_err(said)? {
+    if let Some(put_in) = functions::inline_calls(database, &text, tx, asked, true, &[]).await.map_err(said)? {
         text = put_in;
     }
     if !superuser
@@ -647,7 +647,8 @@ async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<Tx
     let reader = read_as::Reader { who: who.clone(), apart: false };
     let read = std::sync::atomic::AtomicUsize::new(0);
     let asked = (!who.superuser).then_some(who.role.as_str());
-    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: read_as::Ask::Deeper, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
+    let sequences = super::sequence::session::asked();
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: false, ask: read_as::Ask::Deeper, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read, writers: &[], asked: sequences.as_deref() };
     let mut text = text.to_string();
     match functions::inline_calls_as(database, &text, tx, asked, &bodies).await {
         Ok(None) => {}

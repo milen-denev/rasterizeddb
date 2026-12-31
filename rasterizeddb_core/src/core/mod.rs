@@ -92,6 +92,8 @@ pub mod query_stats;
 /// Cutting statement text at a secret, for every surface that keeps one.
 pub mod redact;
 pub mod row;
+/// What a role's statement may open, asked again where a table is opened.
+pub(crate) mod rights;
 pub mod rql;
 pub mod similar_to;
 /// Dates and timestamps in PostgreSQL's spellings besides ISO.

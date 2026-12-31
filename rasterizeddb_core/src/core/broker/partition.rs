@@ -411,6 +411,11 @@ impl Partition {
         }
         self.next.store(next, Ordering::Release);
         self.trim_chunks(&mut st);
+        // Counted before the flusher can see the bytes: it takes them off
+        // once written, and what it took off too early stayed counted.
+        if !memory {
+            self.pending.fetch_add(len, Ordering::Relaxed);
+        }
         drop(st);
 
         self.appends.fetch_add(1, Ordering::Relaxed);
@@ -420,7 +425,6 @@ impl Partition {
             self.durable_tx.send_replace(next);
         } else {
             self.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            self.pending.fetch_add(len, Ordering::Relaxed);
             if !self.dirty.swap(true, Ordering::AcqRel) {
                 if let Some(f) = &self.flusher {
                     f.mark_dirty(self);

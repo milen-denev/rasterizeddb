@@ -8,6 +8,7 @@
 //! unique keys over it.
 
 use super::*;
+use crate::core::rights;
 use crate::core::mvcc::transaction::NO_TX;
 use crate::core::row::row::{ColumnWritePayload, RowWrite};
 use crate::core::row::schema::{SchemaField, TableSchema};
@@ -184,7 +185,14 @@ async fn keys_hold(
         let mut sides = Vec::with_capacity(2);
         for (of, side) in [(&fk.parent_table, parent), (&child, own)] {
             let sql = read(of, side);
-            let rows = repeated::as_of_now(database, tx, Box::pin(run_over_rows_held_here(of, &sql, database, tx))).await?;
+            let rows = repeated::as_of_now(database, tx, Box::pin(run_over_rows_held_here(of, &sql, database, tx)));
+            // The other table is read as the engine checks a key, whoever may
+            // read it. Not the side with the client's expression: that is
+            // evaluated with the client's own rights.
+            let rows = match of.eq_ignore_ascii_case(&name) {
+                true => rows.await?,
+                false => rights::engine_step(rights::Step::ForeignKeyDdl, rows).await?,
+            };
             let mut texts = Vec::with_capacity(rows.len());
             for row in &rows {
                 let Some(cell) = row.columns.first() else { continue };

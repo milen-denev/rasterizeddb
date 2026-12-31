@@ -670,6 +670,10 @@ impl DumpModel {
         self.model.rels.iter().find(|r| r.oid == oid)
     }
 
+    fn sequence_named(&self, name: &str) -> Option<&Sequence> {
+        self.sequences.iter().find(|q| q.name == name || q.name.eq_ignore_ascii_case(name))
+    }
+
     fn rel_named(&self, name: &str) -> Option<&Rel> {
         self.model
             .rels
@@ -1468,7 +1472,7 @@ fn defaults_of<'a>(dm: &DumpModel, rel: &'a Rel) -> Vec<(i64, &'a str, String)> 
         .collect()
 }
 
-fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
+fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel, told: &dyn Fn(&str) -> bool) -> Rows {
     let mut rows: Vec<Vec<(&'static str, Cell)>> = Vec::new();
     match kind {
         Kind::Empty => {}
@@ -2078,6 +2082,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 sequences
                     .into_iter()
                     .map(|q| {
+                        // (Neither, as `pg_get_sequence_data` answers it.)
+                        let hidden = with_values && !told(&q.name);
                         vec![
                             s(q.oid),
                             s(&q.data_type),
@@ -2087,8 +2093,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                             s(q.min),
                             s(q.cache.max(1)),
                             flag(q.cycle),
-                            if with_values { s(q.last.unwrap_or(q.start)) } else { None },
-                            if with_values { flag(q.last.is_some()) } else { s("f") },
+                            if with_values && !hidden { s(q.last.unwrap_or(q.start)) } else { None },
+                            if hidden { None } else if with_values { flag(q.last.is_some()) } else { s("f") },
                         ]
                     })
                     .collect(),
@@ -2108,7 +2114,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::SequenceData(name) => {
-            if let Some(q) = dm.sequences.iter().find(|q| q.name == *name || q.name.eq_ignore_ascii_case(name)) {
+            if let Some(q) = dm.sequence_named(name) {
                 rows.push(vec![("last_value", s(q.last.unwrap_or(q.start))), ("is_called", flag(q.last.is_some()))]);
             }
         }
@@ -2251,10 +2257,10 @@ fn index_row(
 }
 
 /// The answer to `sql` as text cells, under the statement's own column
-/// names.
-fn answer_rows(kind: &Kind, sql: &str, dm: &DumpModel) -> (Vec<String>, Vec<Vec<Cell>>) {
+/// names. `told`: whether the role may be told the value a sequence is at.
+fn answer_rows(kind: &Kind, sql: &str, dm: &DumpModel, told: &dyn Fn(&str) -> bool) -> (Vec<String>, Vec<Vec<Cell>>) {
     let mut names = select_names(sql);
-    match rows_of(kind, sql, dm) {
+    match rows_of(kind, sql, dm, told) {
         Rows::Named(rows) => {
             let rows = rows
                 .into_iter()
@@ -2307,7 +2313,26 @@ where
             log::warn!("pg_dump of {}: {message}", dm.database);
             super::send_notice(stream, "01000", &message).await?;
         }
-        answer_rows(&kind, sql, &dm)
+        // The value a sequence is at, to who may read it.
+        let asked = if !state.principal.may_administer() && matches!(kind, Kind::Sequences | Kind::SequenceData(_)) {
+            match crate::core::rql::privileges::load_shared(database, state.current_tx()).await {
+                Ok(acl) => Some((acl, crate::core::rql::sequence_catalog::implicit_sequences(database))),
+                Err(e) => return super::fail_statement(state, stream, "42501", &format!("permission denied: {e}")).await,
+            }
+        } else {
+            None
+        };
+        let me = state.principal.name.clone();
+        let told = |name: &str| {
+            asked.as_ref().is_none_or(|(acl, columns)| crate::core::rql::sequence_rights::told(acl, &me, name, columns))
+        };
+        if let Kind::SequenceData(name) = &kind
+            && let Some(q) = dm.sequence_named(name)
+            && !told(&q.name)
+        {
+            return super::fail_statement(state, stream, "42501", &format!("permission denied for sequence {}", q.name)).await;
+        }
+        answer_rows(&kind, sql, &dm, &told)
     };
     if !omit_description {
         let fields: Vec<(String, DbType)> = names.iter().map(|n| (n.clone(), DbType::STRING)).collect();

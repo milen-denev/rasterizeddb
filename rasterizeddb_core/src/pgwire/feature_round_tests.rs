@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt;
 #[cfg(feature = "logical_replication")]
 use tokio::io::AsyncWriteExt;
 
-pub(super) type Rows = Vec<Vec<Option<String>>>;
+pub(crate) type Rows = Vec<Vec<Option<String>>>;
 
 pub(super) async fn db() -> Arc<Database> {
     crate::replication::test_support::in_memory_database().await
@@ -69,7 +69,7 @@ fn data_row(body: &[u8]) -> Vec<Option<String>> {
 /// Runs a simple query and reads its reply to `ReadyForQuery`: the rows, or
 /// the first error (its fields, NUL-separated). Read while the statement runs,
 /// as a client does: a reply longer than the pipe holds waited for ever.
-pub(super) async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
+pub(crate) async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
     let Session { state, server, client } = s;
     let run = async {
         Box::pin(handle_simple_query(db, state, server, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));

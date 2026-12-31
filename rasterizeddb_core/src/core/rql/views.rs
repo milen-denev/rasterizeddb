@@ -47,7 +47,7 @@ pub mod columns;
 /// catalogue relations a client lists (`catalog_views::is_internal`).
 pub const VIEW_TABLE: &str = "__rdb_views";
 
-const VIEW_TABLE_DDL: &str = "CREATE TABLE __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
+const VIEW_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
      definition TEXT NOT NULL, columns TEXT NOT NULL, deps TEXT NOT NULL)";
 
 /// The `kind` of a view `WITH (security_invoker = true)`. A version that does
@@ -806,7 +806,7 @@ pub(crate) fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => {
                 let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
                 tokio::spawn(crate::core::statement_clock::as_the_session(work))
@@ -1976,6 +1976,7 @@ pub async fn expand(
             .into_iter()
             .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
             .filter(|r| database.views.contains(&r.name))
+            .filter(|r| !crate::core::rql::catalog_views::is_the_catalogues(&text[r.span.clone()]))
             .collect();
         if refs.is_empty() {
             if !changed {
@@ -2008,6 +2009,8 @@ pub async fn expand(
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut written = text.len();
         let names = (!ctes.is_empty()).then(|| crate::core::rql::call_scope::Text::new(&text));
+        // The relations read by the queries put in.
+        let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -2058,7 +2061,15 @@ pub async fn expand(
                     if crate::core::rql::cte::writes_in_a_with(query) {
                         return Err(refusal("0A000", crate::core::rql::cte::WITH_BELOW_THE_TOP));
                     }
-                    let query = as_read(database, query, tx).await?;
+                    // Its owner's own functions of the engine's names.
+                    let own = match query.contains('(') {
+                        true => {
+                            let marked = crate::core::rql::functions::marked_for_relation(database, query.clone(), &view.name, tx);
+                            Some(Box::pin(marked).await.map_err(|e| refusal("XX000", e))?)
+                        }
+                        false => None,
+                    };
+                    let query = as_read(database, own.as_deref().unwrap_or(query), tx).await?;
                     // A `WITH` item of the statement is not the table of its
                     // name that the view reads: the item gets another name.
                     if let Some(names) = &names
@@ -2066,6 +2077,9 @@ pub async fn expand(
                     {
                         text = renamed;
                         continue 'pass;
+                    }
+                    if crate::core::sql_scan::contains_ignore_ascii_case(&text, b"WITH") {
+                        brought.extend(crate::core::rql::call_scope::relation_names(&query));
                     }
                     let query = match options.marks {
                         Some(marks) => marked(database, view, query, marks, options, tx).await?,
@@ -2084,6 +2098,14 @@ pub async fn expand(
         }
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
+        }
+        // A view's query names the relations of the catalogue: an item of the
+        // statement's WITH called as one of them would stand in for it, at
+        // whatever depth it is.
+        if let Some(renamed) = crate::core::rql::policies::with_items_renamed(&text, &brought)? {
+            text = renamed;
+            changed = true;
+            continue;
         }
         text = crate::core::sql_scan::put_in(&text, replaced);
         changed = true;

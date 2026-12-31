@@ -890,7 +890,16 @@ async fn procedure_body(
     // A SECURITY DEFINER procedure, or one that sets a setting, ends no
     // transaction, as in PostgreSQL.
     let ends = before.is_none() && settings.is_none() && (own_block || OWNS_BLOCK.try_with(|own| *own).unwrap_or(false));
-    let around = policy_paths::enter_body(state);
+    let writers = match Box::pin(policy_paths::body_writers(database, state, &policy_paths::BodyOf::Routine(&key), before.is_none())).await {
+        Ok(writers) => writers,
+        Err((code, message)) => {
+            super::super::function_settings::leave(state, settings);
+            policy_paths::leave_definer(state, before);
+            return Ok(Err((code.to_string(), message)));
+        }
+    };
+    let around = policy_paths::enter_body(state, Some(writers));
+    let scope = super::super::sequence_statements::body_scope(database, state);
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
     let run = Box::pin(trigger_whole::apart(async {
@@ -902,7 +911,8 @@ async fn procedure_body(
         let mut new_row = None;
         run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars).await
     }));
-    let ran = keeping(FUNCTION_DEPTH.scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(ends, run))).await;
+    let run = FUNCTION_DEPTH.scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(ends, run));
+    let ran = keeping(crate::core::rql::sequence::session::scoped(scope, run)).await;
     if let Ok(Err(_)) = &ran {
         super::plpgsql_context::of_body(named.state, &ctx, "");
     }

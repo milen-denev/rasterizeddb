@@ -2832,6 +2832,10 @@ async fn tiberius_tinyint_cast_and_openjson() {
     let got: Vec<Option<u8>> = (0..5).map(|k| r[0][0].get::<u8, _>(k)).collect();
     // A fraction is cut, as SQL Server does, not rounded.
     assert_eq!(got, [Some(0), Some(255), Some(7), Some(1), None]);
+    for sql in ["SELECT CAST(N'1.6' AS tinyint)", "SELECT CAST(N'1.6' AS int)"] {
+        let e = batch(&mut c, sql).await.expect_err(sql);
+        assert_eq!(number(&e), Some(245), "{sql}: {e}");
+    }
     // Past it: an overflow, never the low byte.
     for sql in ["SELECT CAST(256 AS tinyint)", "SELECT CAST(-1 AS tinyint)", "SELECT CAST(N'300' AS tinyint)", "SELECT [Id] FROM [State] WHERE [Watermark] = CAST(999 AS tinyint)"] {
         let e = batch(&mut c, sql).await.expect_err(sql);
@@ -6547,6 +6551,25 @@ async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
     assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), [11, 31]);
 }
 
+/// Breaks when a call at the head of an item of an `INSERT … SELECT` without
+/// a FROM is stored for the whole item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_insert_select_without_from_stores_whole_items() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Due (Id int PRIMARY KEY, At datetime2, T nvarchar(80))").await.unwrap();
+    for sql in [
+        "INSERT INTO Due (Id, At) SELECT 1, DATEADD(day, 1, SYSUTCDATETIME())",
+        "INSERT INTO Due (Id, At) SELECT 2, DATEADD(day, 1, GETUTCDATE()) WHERE NOT EXISTS (SELECT 1 FROM Due WHERE Id = 2)",
+        "INSERT INTO Due (Id, T) SELECT 3, CAST(NEWID() AS nvarchar(36)) + N'abc'",
+    ] {
+        batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let hours = batch(&mut c, "SELECT DATEDIFF(hour, SYSUTCDATETIME(), At) FROM Due WHERE Id < 3 ORDER BY Id").await.unwrap();
+    assert!(int(&hours[0]).iter().all(|h| (23..=24).contains(h)), "{:?}", int(&hours[0]));
+    assert_eq!(int(&batch(&mut c, "SELECT LEN(T) FROM Due WHERE Id = 3").await.unwrap()[0]), [39]);
+}
+
 /// A write that names a table of another database is refused: it wrote this
 /// one's table of that name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6565,6 +6588,8 @@ async fn tiberius_a_write_stays_in_its_database() {
         ("INSERT INTO OtherDb.dbo.Od VALUES (3, 3)", 40000),
         ("INSERT INTO Od SELECT Id + 5, V FROM OtherDb.dbo.Od", 40000),
         ("MERGE Od USING OtherDb.dbo.Od AS x ON Od.Id = x.Id WHEN MATCHED THEN DELETE;", 40000),
+        ("MERGE OtherDb.dbo.Od AS t USING Od AS x ON t.Id = x.Id + 5 WHEN NOT MATCHED THEN INSERT (Id, V) VALUES (x.Id + 5, 0);", 40000),
+        ("UPDATE x SET V = 9 FROM OtherDb.dbo.Od AS x", 40000),
         ("TRUNCATE TABLE OtherDb.dbo.Od", 40000),
         ("DROP TABLE OtherDb.dbo.Od", 40000),
         ("CREATE TABLE OtherDb.dbo.Fresh (Id int)", 40000),
@@ -6632,7 +6657,7 @@ async fn tiberius_a_number_keeps_its_declared_type_in_a_division() {
         ("INSERT INTO Fr (Id, N, D) VALUES (3, 2.7, 2.7), (4, -2.7, 1); SELECT N FROM Fr WHERE Id > 2 ORDER BY Id", vec![2, -2]),
         ("INSERT INTO Fr (Id, N) SELECT Id + 10, D FROM Fr WHERE Id = 2; SELECT N FROM Fr WHERE Id = 12", vec![5]),
         ("SELECT CAST(D AS int) FROM Fr WHERE Id = 2", vec![5]),
-        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY CAST(D AS int)", vec![5]),
+        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY 1", vec![5]),
         ("SELECT TRY_CAST(1.5 AS int)", vec![1]),
         // As before: a whole number in, a whole number out.
         ("DECLARE @i int = 5; SELECT @i / 2", vec![2]),
@@ -6642,4 +6667,78 @@ async fn tiberius_a_number_keeps_its_declared_type_in_a_division() {
         let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(whole(r.last().unwrap()), want, "{sql}");
     }
+}
+
+/// A procedure is its maker's to alter and to drop: another login's body ran
+/// with the rights of who called it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_procedures_have_an_owner() {
+    let s = start_with(true);
+    let pg = postgres(&s).await;
+    pg.batch_execute("CREATE ROLE maker LOGIN PASSWORD 'pw1234'; CREATE ROLE other LOGIN PASSWORD 'pw1234'; \
+         GRANT CREATE ON SCHEMA public TO maker, other").await.unwrap();
+    let mut root = connect(&s).await;
+    let mut maker = connect_as(&s, "maker", "pw1234", "postgres").await;
+    let mut other = connect_as(&s, "other", "pw1234", "postgres").await;
+    batch(&mut root, "CREATE PROCEDURE Monthly AS SELECT 1").await.unwrap();
+    batch(&mut maker, "CREATE PROCEDURE Mine AS SELECT 2").await.unwrap();
+    for sql in [
+        "ALTER PROCEDURE Monthly AS SELECT 9",
+        "CREATE OR ALTER PROCEDURE Monthly AS SELECT 9",
+        "DROP PROCEDURE Monthly",
+        "ALTER PROCEDURE Mine AS SELECT 9",
+        "DROP PROCEDURE IF EXISTS Mine",
+    ] {
+        let e = batch(&mut other, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(229), "{sql}: {e}");
+    }
+    assert_eq!(int(&batch(&mut other, "EXEC Mine").await.unwrap()[0]), [2]);
+    batch(&mut maker, "CREATE OR ALTER PROCEDURE Mine AS SELECT 3").await.unwrap();
+    batch(&mut maker, "ALTER PROCEDURE Mine AS SELECT 4").await.unwrap();
+    assert_eq!(int(&batch(&mut other, "EXEC Mine").await.unwrap()[0]), [4]);
+    // Made and altered in one transaction.
+    batch(&mut other, "BEGIN TRAN").await.unwrap();
+    batch(&mut other, "CREATE PROCEDURE Two AS SELECT 5").await.unwrap();
+    batch(&mut other, "ALTER PROCEDURE Two AS SELECT 6").await.unwrap();
+    batch(&mut other, "COMMIT").await.unwrap();
+    assert!(batch(&mut maker, "DROP PROCEDURE Two").await.is_err());
+    batch(&mut other, "DROP PROCEDURE Two").await.unwrap();
+    batch(&mut root, "DROP PROCEDURE Mine").await.unwrap();
+    // The names of a table are recorded too, whoever's was the first.
+    batch(&mut root, "CREATE TABLE Kept (Id int)").await.unwrap();
+    batch(&mut maker, "CREATE TABLE Own2 (Id int, Pay int)").await.unwrap();
+    batch(&mut maker, "EXEC sp_rename 'Own2', 'Own3'").await.unwrap();
+    batch(&mut maker, "DROP TABLE Own3").await.unwrap();
+}
+
+/// sp_rdb_record_names writes the names of the login's own tables: another's
+/// recorded a DEFAULT's name over a CHECK's, and the owner's DROP CONSTRAINT
+/// then dropped the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_names_are_recorded_by_the_tables_owner() {
+    let s = start_with(true);
+    let pg = postgres(&s).await;
+    pg.batch_execute(
+        "CREATE ROLE maker LOGIN PASSWORD 'pw1234'; CREATE ROLE other LOGIN PASSWORD 'pw1234'; \
+         CREATE TABLE q6 (id int, pay int DEFAULT 7, CONSTRAINT ck_q6 CHECK (pay > 0)); ALTER TABLE q6 OWNER TO maker",
+    )
+    .await
+    .unwrap();
+    let mut other = connect_as(&s, "other", "pw1234", "postgres").await;
+    for script in ["ALTER TABLE q6 ADD CONSTRAINT ck_q6 DEFAULT 5 FOR pay", "EXEC sp_rename ''q6'', ''nowhere''", "CREATE TABLE Q6 (ID int)"] {
+        let e = batch(&mut other, &format!("EXEC sp_rdb_record_names N'{script}'")).await.unwrap_err();
+        assert_eq!(number(&e), Some(229), "{script}: {e}");
+    }
+    // Nor of one that is not there yet. (No login here may CREATE in public:
+    // the front end's own table is made all the same.)
+    batch(&mut other, "EXEC sp_rdb_record_names N'CREATE TABLE Later (PAY int)'").await.unwrap();
+    let mut maker = connect_as(&s, "maker", "pw1234", "postgres").await;
+    batch(&mut maker, "ALTER TABLE q6 DROP CONSTRAINT ck_q6").await.unwrap();
+    batch(&mut maker, "INSERT INTO q6 (id) VALUES (1); INSERT INTO q6 (id, pay) VALUES (2, -1)").await.unwrap();
+    assert_eq!(int(&batch(&mut maker, "SELECT pay FROM q6 ORDER BY id").await.unwrap()[0]), [7, -1]);
+    // The owner's, through a table's earlier name.
+    batch(&mut maker, "EXEC sp_rdb_record_names N'CREATE TABLE Old6 (ID int, Pay int); EXEC sp_rename ''Old6'', ''q6'''").await.unwrap();
+    let mut q = maker.simple_query("SELECT * FROM q6").await.unwrap();
+    let names: Vec<String> = q.columns().await.unwrap().unwrap_or_default().iter().map(|c| c.name().to_string()).collect();
+    assert_eq!(names, ["ID", "Pay"]);
 }

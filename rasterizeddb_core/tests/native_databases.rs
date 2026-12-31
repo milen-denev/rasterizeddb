@@ -596,3 +596,31 @@ async fn an_ended_session_gives_back_its_place_under_the_limit() {
     })
     .await;
 }
+
+/// A login holds for the database whose roles it was checked against. One
+/// that has run nothing yet looks its database up at its first statement: by
+/// then it may be dropped and the name another's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_does_not_reach_a_later_database_of_the_same_name() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.trust_as("rasterized", None).await.unwrap();
+        let unused = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("kopa before the drop");
+        let elsewhere = server.password("rasterized", PASSWORD, Some("other")).await.expect("other");
+
+        admin.execute("DROP DATABASE kopa", &[]).await.expect("dropped");
+        admin.execute("CREATE DATABASE kopa", &[]).await.expect("made again");
+        let next = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("the new kopa");
+        next.execute("CREATE TABLE theirs (id INT)", &[]).await.unwrap();
+
+        // (`simple_query` is one request. `count` asks first whether the
+        // server knows EXEC, and goes on over a connection of a new login.)
+        let refused = unused.simple_query("SELECT COUNT(*) FROM theirs").await;
+        let refused = refused.expect_err("a login to the dropped kopa read the new one");
+        assert_eq!(refused.sqlstate(), Some("57P01"), "{refused}");
+        // The new one's own login, and another database's, go on.
+        assert_eq!(count(&next, "theirs").await.unwrap(), 0);
+        assert_eq!(current_database(&elsewhere).await, "other");
+    })
+    .await;
+}

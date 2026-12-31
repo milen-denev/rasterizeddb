@@ -626,7 +626,7 @@ async fn a_rewrite_undo_that_fails_at_startup_refuses_the_table_and_retries() {
 async fn block_drop(db: &Arc<Database>, root: crate::core::mvcc::TxId, table: &str, sql: &str) {
     let (db2, table, sql) = (db.clone(), table.to_string(), sql.to_string());
     crate::core::mvcc::owner::under(&db.transactions, root, crate::core::mvcc::owner::OwnerKind::Block, async move {
-        db2.block_drop_defer(root, vec![(table, sql)]).await.expect("defer");
+        db2.block_drop_defer(root, root, vec![(table, sql)]).await.expect("defer");
     })
     .await;
 }
@@ -1039,9 +1039,15 @@ async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
     }
     let forgotten = forget_past(&db, ended[1]).await;
     assert!(ended.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {ended:?}");
+    // The outcomes into the log, as every COMMIT puts its own (`log_committed`),
+    // and the sidecar with the horizon, for the next start.
+    db.transactions.status().set_persist_step(1);
+    db.transactions.flush_deferred().expect("outcomes");
+    db.sync_durable().expect("sync");
     shut(db, dir.path());
 
     let db = Arc::new(open(dir.path()).await);
+    assert_eq!(db.transactions.outcome(ended[0]), crate::core::mvcc::TxOutcome::Committed, "not forgotten, so nothing is shown");
     assert_eq!((db.has_table("undone"), db.has_table("done")), (false, true));
     for tx in ended {
         assert!(!block_ddl::intent_path(&root, tx, 0).exists(), "the journal of {tx} is settled");

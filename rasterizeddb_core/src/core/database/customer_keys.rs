@@ -119,6 +119,11 @@ impl DatabaseCatalog {
         if name == self.default_name {
             return None;
         }
+        // As in `drop_unrecorded`.
+        #[cfg(feature = "sharding_raft")]
+        if let Err(e) = crate::core::shard::raft_apply::note_dropped(root, name) {
+            return Some(Err(format!("could not drop database \"{name}\": {e}")));
+        }
         let dir = root.join(name);
         let _ = crate::core::wal::remove_for(&dir.to_string_lossy());
         crate::core::storage_providers::file_sync::forget_directory_failure(&dir.to_string_lossy());

@@ -894,3 +894,20 @@ async fn a_restart_below_the_rows_is_kept() {
     ])
     .await;
 }
+
+/// Breaks when a call at the head of an item of an `INSERT … SELECT` without
+/// a FROM is stored for the whole item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_select_without_from_stores_whole_items() {
+    in_order(&[
+        ("CREATE TABLE w (id int PRIMARY KEY, e timestamptz, t text)", ""),
+        ("INSERT INTO w (id, e) SELECT 1, now() + interval '1 day'", ""),
+        ("INSERT INTO w (id, e) SELECT 2, now() - interval '30 days' WHERE NOT EXISTS (SELECT 1 FROM w WHERE id = 2)", ""),
+        ("WITH a AS (SELECT 1) INSERT INTO w (id, e) SELECT 3, clock_timestamp() + interval '1 day'", ""),
+        ("INSERT INTO w (id, e) SELECT 4, now( ) AS e", ""),
+        ("INSERT INTO w (id, t) SELECT 5, gen_random_uuid() || 'abc'", ""),
+        ("INSERT INTO w (id, t) SELECT 6, gen_random_uuid()::text || gen_random_uuid()", ""),
+        ("SELECT id, round(extract(epoch FROM e - now()) / 86400), length(t) FROM w ORDER BY id", "1|1|NULL / 2|-30|NULL / 3|1|NULL / 4|0|NULL / 5|NULL|39 / 6|NULL|72"),
+    ])
+    .await;
+}

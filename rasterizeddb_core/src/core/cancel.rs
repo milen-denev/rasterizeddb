@@ -155,6 +155,16 @@ pub struct StatementCancel {
     text_read: AtomicU64,
     /// It adds rows or objects ([`note_adds`]).
     adds: std::sync::atomic::AtomicBool,
+    /// Expressions and conditions its readers were called for
+    /// ([`expression_read`]), and whether they were told to stop.
+    expressions_read: AtomicU64,
+    ended_reading: std::sync::atomic::AtomicBool,
+    /// One of them was read out of all proportion to its text ([`TOO_FAR`]).
+    read_too_far: std::sync::atomic::AtomicBool,
+    /// Bodies and turns of loops its PL/pgSQL ran ([`body_turn`]).
+    turns: AtomicU64,
+    /// How many of them there were when a body last wrote ([`has_written`]).
+    wrote_at: AtomicU64,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
     unbroken: std::sync::atomic::AtomicU32,
     /// A [`turn`] was told to stop ([`stopped_short`]).
@@ -315,6 +325,11 @@ impl StatementCancel {
             held: parking_lot::Mutex::new(Vec::new()),
             text_read: AtomicU64::new(0),
             adds: std::sync::atomic::AtomicBool::new(false),
+            expressions_read: AtomicU64::new(0),
+            ended_reading: std::sync::atomic::AtomicBool::new(false),
+            read_too_far: std::sync::atomic::AtomicBool::new(false),
+            turns: AtomicU64::new(0),
+            wrote_at: AtomicU64::new(0),
             unbroken: std::sync::atomic::AtomicU32::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
             temporaries: parking_lot::Mutex::new(Vec::new()),
@@ -408,10 +423,27 @@ impl StatementCancel {
         self
     }
 
-    /// What the statement is taken to hold: what it charged, and what it was
-    /// given for its text.
+    /// What the statement is taken to hold: what it charged, what it was
+    /// given for its text, and the trees its readers made of expressions.
     pub fn holding(&self) -> u64 {
-        self.charged().saturating_add(self.reserved)
+        // (Counted only past what any statement reads: the guard ends the
+        // oldest of those that hold nothing counted.)
+        let trees = self.expressions_read.load(Ordering::Relaxed).saturating_sub(EXPRESSIONS_FREELY).saturating_mul(EXPRESSION_BYTES);
+        self.charged().saturating_add(self.reserved).saturating_add(trees)
+    }
+
+    /// The error of a statement whose expressions were not read to the end,
+    /// for it was asked to stop ([`expression_read`]). `None` within an
+    /// [`unbroken`] step, whose expressions are read whole.
+    pub(crate) fn ended_reading(&self) -> Option<&'static str> {
+        let too_far = self.read_too_far.load(Ordering::Relaxed);
+        if !(too_far || self.ended_reading.load(Ordering::Relaxed)) || self.unbroken.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        if too_far {
+            return Some(TOO_FAR);
+        }
+        self.tripped().map(|reason| reason.eval_error().as_str())
     }
 
     /// Bytes this statement has charged so far.
@@ -791,6 +823,15 @@ pub(crate) fn temporary_dropped(name: &str) {
     let _ = STATEMENT_CANCEL.try_with(|c| c.temporaries.lock().retain(|t| t.name != name));
 }
 
+/// Whether relation `name` was made for another statement that runs now, a
+/// client's ([`running_statements`]), and not for this one.
+pub(crate) fn is_temporary_of_another(name: &str) -> bool {
+    fn made_it(statement: &StatementCancel, name: &str) -> bool {
+        statement.temporaries.lock().iter().any(|t| t.name.eq_ignore_ascii_case(name))
+    }
+    !STATEMENT_CANCEL.try_with(|c| made_it(c, name)).unwrap_or(false) && running_statements().iter().any(|s| made_it(s, name))
+}
+
 #[cold]
 fn drop_left(left: Vec<Temporary>) {
     let Some(runtime) = left.first().map(|t| t.runtime.clone()) else { return };
@@ -995,8 +1036,62 @@ pub async fn step() -> Result<(), EvalError> {
     if let Some(reason) = tripped() {
         return Err(reason.eval_error());
     }
-    tokio::task::consume_budget().await;
+    give_turn().await;
     Ok(())
+}
+
+/// The half of [`step`] that asks nothing: other tasks get their turn.
+pub(crate) async fn give_turn() {
+    read_afresh();
+    tokio::task::consume_budget().await;
+}
+
+/// What a statement read of expressions before this is done with: only one
+/// reading that goes on is asked ([`expression_read`]).
+fn read_afresh() {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.expressions_read.store(0, Ordering::Relaxed));
+}
+
+/// What a statement's PL/pgSQL may run of bodies and turns of loops before
+/// they ask.
+const TURNS_FREELY: u64 = 100;
+
+/// [`step`] for the body of a function, or a turn of a loop in one or in a
+/// `DO` block, outside a transaction block. What the body wrote is committed
+/// as it goes, so one that has all but ended is not failed for the time its
+/// last write took: only one that runs on, turn after turn, is. And one that
+/// has written is ended by who asks for it (a cancel), not by its time or a
+/// client that left: that would leave half of what it does, and done again
+/// it is there twice. Where customers share the server it still is once it
+/// runs on without writing.
+pub async fn body_turn() -> Result<(), EvalError> {
+    turn_where(crate::core::policy_hooks::installed()).await
+}
+
+pub(crate) async fn turn_where(shared: bool) -> Result<(), EvalError> {
+    let asks = STATEMENT_CANCEL
+        .try_with(|c| {
+            let turns = c.turns.fetch_add(1, Ordering::Relaxed);
+            let wrote_at = c.wrote_at.load(Ordering::Relaxed);
+            let told = || !matches!(c.asked(), None | Some(CancelReason::Timeout | CancelReason::ClientWentAway));
+            turns >= TURNS_FREELY && (wrote_at == 0 || told() || (shared && turns.saturating_sub(wrote_at) >= TURNS_FREELY))
+        })
+        .unwrap_or(false);
+    if asks {
+        return step().await;
+    }
+    give_turn().await;
+    Ok(())
+}
+
+/// A body outside a transaction block has run `sql`: what that wrote stays,
+/// whatever becomes of the body ([`body_turn`]).
+pub(crate) fn has_written(sql: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if writes(sql) {
+            c.wrote_at.store(c.turns.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+        }
+    });
 }
 
 /// The same from inside one long computation of a value (a power of a
@@ -1134,6 +1229,7 @@ pub fn owes_way() -> bool {
 /// Lets the other tasks of this worker run.
 #[cold]
 pub async fn give_way() {
+    read_afresh();
     OWES_WAY.with(|o| o.set(false));
     tokio::task::yield_now().await;
     // The thread that took it up again may be another one.
@@ -1268,13 +1364,152 @@ fn add_text(bytes: usize) {
     }
 }
 
-/// While it lives, [`text_read`] does not end the statement: one that is to
-/// stop does so at its next ordinary check, as an error.
+/// Calls of the expression readers on one thread between two looks at the
+/// statement.
+const EXPRESSION_STEP: u32 = 1024;
+/// What a statement may read of expressions, from one [`step`] to the next,
+/// before it is asked whether it may go on: more than any written one has.
+const EXPRESSIONS_FREELY: u64 = 64 * EXPRESSION_STEP as u64;
+/// How long one hand-over of the worker does for such a reading, in
+/// milliseconds: it most often goes on in the same turn of its task, and a
+/// long list of values, which does not, hardly notices one in a while.
+const READING_ASIDE_AGAIN: u64 = 100;
+/// What one of them is taken to leave in memory ([`StatementCancel::holding`]).
+const EXPRESSION_BYTES: u64 = 300;
+
+/// A reader of expressions was called (`rql::expr::parse`, `parse_cond`). It
+/// calls itself for each part, and for some shapes more than once for the
+/// same part, so that a short text nested a few dozen deep is work without an
+/// end, of texts too short for [`text_read`] to count. Past
+/// [`EXPRESSIONS_FREELY`] the statement gives its worker to the others and is
+/// asked now and then; once it is to stop, every later call fails at once,
+/// for some callers take an error for "not this shape" and try the next.
+/// What they make of it is not the statement's error: that is
+/// [`ended_reading`].
+///
+/// `bytes` is the length of the text to read, and the answer is held for as
+/// long as it is read. An expression that takes more calls than one of its
+/// length has parts for is refused ([`TOO_FAR`]): nobody asks a statement
+/// without a time limit to stop, and its trees would fill the memory.
+#[inline]
+pub(crate) fn expression_read(bytes: usize) -> Result<Reading, String> {
+    let far = READING.with(|r| {
+        let (depth, calls, most) = r.get();
+        let (calls, most) = if depth == 0 { (0, CALLS_FREELY + CALLS_A_BYTE * bytes as u64) } else { (calls, most) };
+        r.set((depth + 1, calls + 1, most));
+        calls >= most
+    });
+    let reading = Reading(());
+    if far {
+        read_too_far()?;
+    }
+    let calls = EXPRESSION_CALLS.with(|calls| {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n
+    });
+    if calls >= EXPRESSION_STEP {
+        count_expressions()?;
+    }
+    Ok(reading)
+}
+
+/// The error of an expression read out of all proportion: 54001, as
+/// PostgreSQL's `statement_too_complex`.
+const TOO_FAR: &str = "stack depth limit exceeded: an expression of the statement is too complex";
+/// The calls of the readers that one expression may take: these, and so many
+/// for each byte of it. One read once at every level takes less than one a
+/// byte.
+const CALLS_FREELY: u64 = 1 << 20;
+const CALLS_A_BYTE: u64 = 64;
+
+/// One expression, or a part of one, is being read ([`expression_read`]).
+#[must_use]
+pub(crate) struct Reading(());
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.with(|r| {
+            let (depth, calls, most) = r.get();
+            r.set((depth.saturating_sub(1), calls, most));
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_too_far() -> Result<(), String> {
+    let whole = STATEMENT_CANCEL
+        .try_with(|c| {
+            let whole = c.unbroken.load(Ordering::Relaxed) != 0;
+            if !whole {
+                c.read_too_far.store(true, Ordering::Relaxed);
+            }
+            whole
+        })
+        .unwrap_or(false);
+    if whole {
+        return Ok(());
+    }
+    // Every later call of the statement looks, and fails.
+    EXPRESSION_CALLS.with(|calls| calls.set(EXPRESSION_STEP - 1));
+    Err(TOO_FAR.to_string())
+}
+
+thread_local! {
+    /// Calls of [`expression_read`] here not counted to a statement yet.
+    static EXPRESSION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How deep the readers are in the expression this thread reads, their
+    /// calls for it so far, and the most it may take.
+    static READING: std::cell::Cell<(u32, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cold]
+#[inline(never)]
+fn count_expressions() -> Result<(), String> {
+    let ended = STATEMENT_CANCEL
+        .try_with(|c| {
+            let read = c.expressions_read.fetch_add(u64::from(EXPRESSION_STEP), Ordering::Relaxed);
+            if c.unbroken.load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            if c.read_too_far.load(Ordering::Relaxed) {
+                return Some(TOO_FAR.to_string());
+            }
+            if read < EXPRESSIONS_FREELY {
+                return None;
+            }
+            let aside = c.aside_at.load(Ordering::Relaxed);
+            if aside == 0 || c.ran_ms() >= aside + READING_ASIDE_AGAIN {
+                c.step_aside.store(true, Ordering::Release);
+            }
+            let reason = c.tripped()?;
+            c.ended_reading.store(true, Ordering::Relaxed);
+            Some(reason.eval_error().as_str().to_string())
+        })
+        .ok()
+        .flatten();
+    // Left one short of the next look when it is to stop: every call looks.
+    EXPRESSION_CALLS.with(|calls| calls.set(if ended.is_some() { EXPRESSION_STEP - 1 } else { 0 }));
+    ended.map_or(Ok(()), Err)
+}
+
+/// [`StatementCancel::ended_reading`] of the current statement.
+#[inline]
+pub(crate) fn ended_reading() -> Option<&'static str> {
+    STATEMENT_CANCEL.try_with(|c| c.ended_reading()).ok().flatten()
+}
+
+/// While it lives, neither [`text_read`] nor [`expression_read`] ends the
+/// statement: one that is to stop does so at its next ordinary check, as an
+/// error.
 #[must_use]
 pub(crate) struct Unbroken(Option<Arc<StatementCancel>>);
 
 /// Held over a step that is finished or undone by hand (a table's files
-/// replaced, a commit): an unwind out of it skipped the undoing.
+/// replaced, a commit): an unwind out of it skipped the undoing. And over the
+/// reading of a stored CHECK for a write, which goes on without one that
+/// cannot be read.
 pub(crate) fn unbroken() -> Unbroken {
     let statement = current();
     if let Some(s) = &statement {
@@ -1344,14 +1579,20 @@ pub(crate) mod unwind_tests {
     }
 }
 
-/// The error of a statement the memory guard ended, if this one was. Asked
-/// between the steps of reading a large text, and before a write: a step that
-/// failed for it may have been taken for a text that is no expression.
+/// The error of a statement the memory guard ended, if this one was, or of
+/// one whose reading was ended ([`expression_read`]). Asked between the steps
+/// of reading a large text, and before a write: a step that failed for it may
+/// have been taken for a text that is no expression.
 pub fn out_of_memory() -> Option<&'static str> {
     STATEMENT_CANCEL
-        .try_with(|c| c.flagged.load(Ordering::Acquire) == 5)
-        .unwrap_or(false)
-        .then_some(crate::core::memory_guard::CANCELLED)
+        .try_with(|c| {
+            if c.flagged.load(Ordering::Acquire) == 5 {
+                return Some(crate::core::memory_guard::CANCELLED);
+            }
+            c.ended_reading()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Waits `span` without holding a runtime worker (`pg_sleep`), and stops
@@ -1480,9 +1721,31 @@ pub fn lock_owners() -> Vec<(i32, String, [crate::core::mvcc::TxId; 2])> {
 
 /// The current statement's `lock_timeout`; no bound outside a statement.
 pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
-    STATEMENT_CANCEL
-        .try_with(|c| c.lock_timeout())
-        .unwrap_or(crate::core::mvcc::table_locks::LockTimeout::Unbounded)
+    use crate::core::mvcc::table_locks::LockTimeout;
+    let own = STATEMENT_CANCEL.try_with(|c| c.lock_timeout()).unwrap_or(LockTimeout::Unbounded);
+    match (LOCKS_AT_MOST.try_with(|most| *most), own) {
+        (Ok(most), LockTimeout::After(own)) => LockTimeout::After(own.min(most)),
+        (Ok(most), LockTimeout::Unbounded) => LockTimeout::After(most),
+        (Err(_), own) => own,
+    }
+}
+
+tokio::task_local! {
+    /// The longest a lock is waited for by a step of the statement
+    /// ([`locks_at_most`]).
+    static LOCKS_AT_MOST: std::time::Duration;
+}
+
+/// Runs `fut`, whose waits for a lock end after `most` as they do at
+/// `lock_timeout`, or at that when it is shorter.
+pub(crate) async fn locks_at_most<F: std::future::Future>(most: std::time::Duration, fut: F) -> F::Output {
+    LOCKS_AT_MOST.scope(most, fut).await
+}
+
+/// The limit of the [`locks_at_most`] this runs under: for a step on a task
+/// of its own, which does not inherit it.
+pub(crate) fn locks_most() -> Option<std::time::Duration> {
+    LOCKS_AT_MOST.try_with(|most| *most).ok()
 }
 
 /// The levels a recursive CTE of the current statement may fill; `None` for

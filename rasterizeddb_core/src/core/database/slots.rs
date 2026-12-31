@@ -848,6 +848,8 @@ impl Database {
     pub(crate) fn install_table(&self, name: String, table: Arc<DbTable>) {
         let name = Self::canonical_key(name);
         self.note_cased(&name);
+        // The statement that makes a table may open it (`core::rights`).
+        crate::core::rights::made(&name);
         let private = super::table_for::lock_exempt(&name);
         let epoch = if private { 0 } else { self.draw_shape_epoch() };
         let name_for_note = catalogue_bit(&name).map(|_| name.clone()).unwrap_or_default();
@@ -915,6 +917,7 @@ impl Database {
     ) {
         let name = Self::canonical_key(name);
         self.note_cased(&name);
+        crate::core::rights::made(&name);
         self.partitioned_tables.insert(name.clone(), table);
         if let Some(shell) = shell {
             self.install_table(name, shell);

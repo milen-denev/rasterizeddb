@@ -62,6 +62,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
+          swap-gb: "12"
 
       - name: Build the server
         run: cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_core --bin rasterizeddb_core

@@ -28,7 +28,7 @@ use crate::core::rql::{plpgsql_cursors, plpgsql_statements};
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
 
-const TRIGGER_TABLE_DDL: &str = "CREATE TABLE __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+const TRIGGER_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_triggers (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
      tbl TEXT NOT NULL, timing TEXT NOT NULL, events TEXT NOT NULL, update_columns TEXT NOT NULL, \
      row_level BOOLEAN NOT NULL, when_condition TEXT NOT NULL, function TEXT NOT NULL, args TEXT NOT NULL)";
 
@@ -499,7 +499,7 @@ pub(super) fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => {
                 let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
                 tokio::spawn(crate::core::statement_clock::as_the_session(work))

@@ -1597,11 +1597,17 @@ pub const SESSION_TABLE_PREFIX: &str = "__cte_tmp_";
 /// statement alone: not a session's temporary table, which has the same
 /// prefix (`__cte_tmp_<session, 16 digits>_<name>`) and outlives a statement.
 pub(crate) fn is_statement_relation(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(TEMP_TABLE_PREFIX) else { return false };
-    let of_a_session = rest.strip_prefix("tmp_").map(str::as_bytes).is_some_and(|rest| {
-        rest.len() > 16 && rest[..16].iter().all(u8::is_ascii_hexdigit) && rest[16] == b'_'
-    });
-    !of_a_session
+    name.starts_with(TEMP_TABLE_PREFIX) && temporary_session(name).is_none()
+}
+
+/// The session whose temporary table `name` is the real name of, in any case
+/// it is written in: a table is found by its name in another case too.
+pub(crate) fn temporary_session(name: &str) -> Option<u64> {
+    let head = name.get(..TEMP_TABLE_PREFIX.len()).filter(|head| head.eq_ignore_ascii_case(TEMP_TABLE_PREFIX))?;
+    let rest = name[head.len()..].as_bytes();
+    let rest = rest.get(4..).filter(|_| rest[..4].eq_ignore_ascii_case(b"tmp_"))?;
+    let digits = rest.get(..16).filter(|digits| rest.get(16) == Some(&b'_') && digits.iter().all(u8::is_ascii_hexdigit))?;
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
 tokio::task_local! {
@@ -1786,7 +1792,11 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
     if !(star == "*" || qualifier.is_some_and(|q| q == alias)) {
         return None;
     }
-    let hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    let mut hidden = carried_hidden_columns(relation.trim().trim_matches('"'), database);
+    // Not a row's version: the copy cannot be declared with a column of that
+    // name, so once one statement had read the table's `xmin`, every other
+    // one that copied its rows failed.
+    hidden.retain(|c| c != crate::core::rql::row_version::COLUMN);
     if hidden.is_empty() {
         return None;
     }
@@ -2214,7 +2224,12 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
         .filter(|c| c.is_alphanumeric() || *c == '_')
         .take(24)
         .collect();
-    format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
+    let name = format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash);
+    // An item a client calls `tmp_<16 digits>_x` is no session's table.
+    if temporary_session(&name).is_some() {
+        return format!("{TEMP_TABLE_PREFIX}x{safe}_{index}_{hash:x}");
+    }
+    name
 }
 
 /// The name the statement gives the relation that [`temp_name`] named `temp`;
@@ -5505,10 +5520,23 @@ mod tests {
         ] {
             assert_eq!(is_statement_relation(name), statements, "{name}");
         }
+        for (name, session) in [
+            ("__cte_tmp_00000000000000a1_t", Some(0xa1)),
+            ("__CTE_Tmp_00000000000000A1_t", Some(0xa1)),
+            ("__cte_tmp_0_ab12", None),
+            ("__cte_tmp_00000000000000a1", None),
+            ("__cte_x_0_ab12", None),
+            ("__cte_t", None),
+            ("t", None),
+        ] {
+            assert_eq!(temporary_session(name), session, "{name}");
+        }
     }
 
     #[test]
     fn temp_names_are_prefixed_and_never_shared() {
+        let named_as_a_table = temp_name("tmp_00000000000000a1_t", "WITH tmp_00000000000000a1_t AS (SELECT 1) SELECT 1", 0);
+        assert!(is_statement_relation(&named_as_a_table), "{named_as_a_table}");
         let a = temp_name("roles", "WITH roles AS (SELECT 1) SELECT 1", 0);
         let b = temp_name("roles", "WITH roles AS (SELECT 2) SELECT 2", 0);
         assert!(a.starts_with("__cte_roles_0_"));

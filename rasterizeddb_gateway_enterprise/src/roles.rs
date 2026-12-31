@@ -342,13 +342,14 @@ pub struct Catalogue {
 }
 
 /// The statements a [`Catalogue`] is read with, each on a session of its
-/// own in the tenant's database, in [`Catalogue::read`]'s order.
+/// own in the tenant's database, in [`Catalogue::read`]'s order. They call
+/// nothing, and name the catalogue by its schema.
 pub const CATALOGUE_QUERIES: [&str; 5] = [
-    "SELECT rolname, oid, rolsuper, rolcreaterole, rolcanlogin, rolconnlimit, rolvaliduntil FROM pg_roles",
-    "SELECT relname, relkind, relowner FROM pg_class WHERE relkind IN ('r', 'p', 'v', 'm')",
+    "SELECT rolname, oid, rolsuper, rolcreaterole, rolcanlogin, rolconnlimit, rolvaliduntil FROM pg_catalog.pg_roles",
+    "SELECT relname, relkind, relowner FROM pg_catalog.pg_class WHERE relkind = 'r' OR relkind = 'p' OR relkind = 'v' OR relkind = 'm'",
     "SELECT grantee, grantor, table_name, privilege_type FROM information_schema.table_privileges",
-    "SELECT roleid, member FROM pg_auth_members",
-    "SELECT defaclrole, defaclobjtype, defaclacl FROM pg_default_acl",
+    "SELECT roleid, member FROM pg_catalog.pg_auth_members",
+    "SELECT defaclrole, defaclobjtype, defaclacl FROM pg_catalog.pg_default_acl",
 ];
 
 /// A text array's elements (`{a,"b \"c\""}`), unquoted.
@@ -910,6 +911,15 @@ mod tests {
             names.iter().map(|n| n.to_string()).collect(),
             data.iter().map(|r| r.iter().map(|c| if *c == "\0" { None } else { Some(c.to_string()) }).collect()).collect(),
         )
+    }
+
+    /// The catalogue is read with plain comparisons, no parenthesis.
+    #[test]
+    fn the_catalogue_queries_call_nothing() {
+        for q in CATALOGUE_QUERIES {
+            assert!(!q.contains('('), "{q}");
+            assert!(q.contains(" FROM pg_catalog.") || q.contains(" FROM information_schema."), "{q}");
+        }
     }
 
     /// A database owned by `acme_owner` (oid 2), with tables `notes`,

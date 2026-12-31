@@ -1187,6 +1187,7 @@ impl StandbyService {
                 ));
             }
         }
+        catalog.admits_new(name, "STANDBY PROMOTE")?;
         let outcome = self.round_locked(&follower, &mut slot).await;
         self.settle(&follower, &slot, &outcome);
         if let Err(e) = outcome {

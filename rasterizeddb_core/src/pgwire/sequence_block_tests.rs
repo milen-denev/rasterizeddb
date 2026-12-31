@@ -153,6 +153,7 @@ async fn alone(db: &Arc<Database>, sql: &str) {
         read_only: false,
         computed: Default::default(),
         asker: None,
+        asked: None,
     };
     let statement = recognize_query_purpose(sql).unwrap();
     let run = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, statement, db.clone());

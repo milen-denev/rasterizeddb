@@ -216,6 +216,7 @@ fn inline_params_where(
     let mut copied = 0usize;
     let mut i = 0usize;
     let mut places = Places::of(sql);
+    let mut around = Surroundings::of(sql);
 
     while i < bytes.len() {
         match bytes[i..].iter().position(|&b| SQL_SPECIAL[b as usize]) {
@@ -365,8 +366,13 @@ fn inline_params_where(
                 // A value cast to a float is a float wherever it stands, as
                 // one the client declared so is: `$1::float8 / 2` bound to 7
                 // was `7 / 2`, a division of integers, and answered (or
-                // stored) 3.
-                if let Some(ty) = consumed_cast.and_then(float_type)
+                // stored) 3. Where the engine reads a constant, a `LIMIT` or
+                // `percentile_cont`'s fraction, it is the bare number.
+                let constant = is_float_literal(&out[value_at..], consumed_cast) && around.takes_a_constant(placeholder_at, i);
+                if constant && let Some(number) = float_constant(&out[value_at..]) {
+                    out.truncate(value_at);
+                    out.push_str(&number);
+                } else if let Some(ty) = consumed_cast.and_then(float_type)
                     && param.oid != OID_BOOL
                     && !out[value_at..].contains("::")
                     && (is_numeric_literal(&out[value_at..]) || out[value_at..].starts_with('\''))
@@ -390,8 +396,9 @@ fn inline_params_where(
                 if numeric
                     && is_whole_number(&out[value_at..])
                     && !sql[i..].trim_start().starts_with("::")
-                    && memchr::memchr(b'/', bytes).is_some()
-                    && feeds_an_expression(&sql[..placeholder_at], &sql[i..])
+                    && around.has_a_division()
+                    && around.feeds_an_expression(placeholder_at, i)
+                    && !around.takes_a_constant(placeholder_at, i)
                 {
                     if out[value_at..].starts_with('-') {
                         out.insert(value_at, '(');
@@ -436,7 +443,7 @@ fn inline_params_where(
                 if bytea
                     && out[value_at..].starts_with('\'')
                     && !sql[i..].trim_start().starts_with("::")
-                    && (is_a_call_argument(&sql[..placeholder_at])
+                    && (around.call_around(placeholder_at).is_some()
                         || sql[..placeholder_at].trim_end().ends_with("||")
                         || sql[i..].trim_start().starts_with("||"))
                 {
@@ -543,7 +550,7 @@ fn inline_params_where(
                 } else if select_items_only {
                     out.truncate(value_at);
                     out.push_str(&sql[placeholder_at..i]);
-                } else if type_select_items && !cast_follows {
+                } else if type_select_items && !cast_follows && !constant {
                     // An operand (a call's argument, a `CASE` branch, a value
                     // of a `VALUES` row, a side of `+`) keeps its type too:
                     // the expression's type, and what `+` or `->` means, is
@@ -1570,28 +1577,174 @@ fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-/// Whether what follows `before` is an argument of a function call: the
-/// innermost parenthesis still open comes right after a name that is no
-/// keyword taking a list.
-fn is_a_call_argument(before: &str) -> bool {
-    let bytes = before.as_bytes();
-    let mut open: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
-            i = end.max(i + 1);
-            continue;
-        }
-        match bytes[i] {
-            b'(' => open.push(i),
-            b')' => {
-                open.pop();
-            }
-            _ => {}
-        }
-        i += 1;
+/// What is open around each placeholder of a statement. The text before one is read
+/// on from the placeholder before it: read from the start for each, a long
+/// `INSERT` took time by the square of its rows.
+struct Surroundings<'a> {
+    sql: &'a str,
+    /// Up to where the text is read.
+    read: usize,
+    /// The `(` and `[` open there.
+    open: Vec<usize>,
+    /// Whether the text has a `/` outside its quotes and comments, once asked.
+    division: Option<bool>,
+}
+
+impl<'a> Surroundings<'a> {
+    fn of(sql: &'a str) -> Self {
+        Surroundings { sql, read: 0, open: Vec::new(), division: None }
     }
-    open.last().is_some_and(|at| called_at(before, *at).is_some())
+
+    /// Index just past the quoted text or the comment starting at `i`.
+    fn past_unread(bytes: &[u8], i: usize) -> Option<usize> {
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                Some(crate::core::sql_scan::line_comment_end(bytes, i))
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => Some(block_comment_end(bytes, i)),
+            _ => crate::core::sql_scan::skip_quoted(bytes, i),
+        }
+    }
+
+    /// The brackets open at `at`, which is not before any asked of earlier.
+    fn open_at(&mut self, at: usize) -> &[usize] {
+        let bytes = self.sql.as_bytes();
+        while self.read < at {
+            if let Some(end) = Self::past_unread(bytes, self.read) {
+                self.read = end.max(self.read + 1);
+                continue;
+            }
+            match bytes[self.read] {
+                b'(' | b'[' => self.open.push(self.read),
+                b')' | b']' => {
+                    self.open.pop();
+                }
+                _ => {}
+            }
+            self.read += 1;
+        }
+        &self.open
+    }
+
+    /// The word right before the bracket at `open`.
+    fn word_before(sql: &str, open: usize) -> &str {
+        let start = sql.as_bytes()[..open].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
+        &sql[start..open]
+    }
+
+    /// Whether the `[` at `open` is a subscript's: it comes after a value, not
+    /// after `ARRAY` or in the list of another constructor.
+    fn subscripts(sql: &str, open: usize) -> bool {
+        let before = sql[..open].trim_end();
+        let value = before.bytes().next_back().is_some_and(|b| is_identifier_byte(b) || matches!(b, b'"' | b')' | b']'));
+        value && !Self::word_before(sql, before.len()).eq_ignore_ascii_case("ARRAY")
+    }
+
+    /// The function `at` is an argument of: the innermost parenthesis open
+    /// comes right after a name that is no keyword taking a list.
+    fn call_around(&mut self, at: usize) -> Option<&'a str> {
+        let sql = self.sql;
+        let open = self.open_at(at).iter().rev().copied().find(|&p| sql.as_bytes()[p] == b'(')?;
+        let name = Self::word_before(sql, open);
+        (!name.is_empty()
+            && !["VALUES", "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "WHERE", "AS", "SELECT", "WHEN", "THEN", "ELSE", "ROW", "CAST"]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k)))
+        .then_some(name)
+    }
+
+    fn has_a_division(&mut self) -> bool {
+        if let Some(known) = self.division {
+            return known;
+        }
+        let bytes = self.sql.as_bytes();
+        let mut i = 0usize;
+        let mut found = false;
+        // Nothing to pass over in a text with no `/` at all.
+        while !found && i < bytes.len() && (i > 0 || memchr::memchr(b'/', bytes).is_some()) {
+            match Self::past_unread(bytes, i) {
+                Some(end) => i = end.max(i + 1),
+                None => {
+                    found = bytes[i] == b'/';
+                    i += 1;
+                }
+            }
+        }
+        self.division = Some(found);
+        found
+    }
+
+    /// Whether the value at `at..end` is part of a larger expression: next to
+    /// an arithmetic operator (parentheses aside), a call's argument, or a
+    /// `CASE` branch.
+    fn feeds_an_expression(&mut self, at: usize, end: usize) -> bool {
+        let open = |c: char| c.is_whitespace() || c == '(';
+        let close = |c: char| c.is_whitespace() || c == ')';
+        let left = self.sql[..at].trim_end_matches(open);
+        left.ends_with(['+', '-', '*', '/', '%', '^'])
+            || self.sql[end..].trim_start_matches(close).starts_with(['+', '-', '*', '/', '%', '^'])
+            || ends_with_word(left.as_bytes(), "THEN")
+            || ends_with_word(left.as_bytes(), "ELSE")
+            || self.call_around(at).is_some()
+    }
+
+    /// Whether the value at `at..end` is one the engine reads as a constant
+    /// written in the statement: a `LIMIT` or an `OFFSET`, a frame's bound, a
+    /// subscript, a percentile's fraction, or an argument of `lag` and the
+    /// like.
+    fn takes_a_constant(&mut self, at: usize, end: usize) -> bool {
+        let sql = self.sql;
+        let before = sql[..at].trim_end();
+        let after = sql[end..].trim_start();
+        let next = |w: &str| {
+            let a = after.as_bytes();
+            a.len() >= w.len() && a[..w.len()].eq_ignore_ascii_case(w.as_bytes()) && a.get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+        };
+        let last = |w: &str| ends_with_word(before.as_bytes(), w);
+        if last("LIMIT")
+            || last("OFFSET")
+            || next("PRECEDING")
+            || next("FOLLOWING")
+            || (last("FIRST") || last("NEXT")) && (next("ROW") || next("ROWS"))
+        {
+            return true;
+        }
+        // The whole of an argument, an element or a bound.
+        let bound = |t: &str| t.starts_with(':') && !t.starts_with("::");
+        if !(before.ends_with(['(', '[', ',']) || before.ends_with(':') && !before.ends_with("::"))
+            || !(after.starts_with([')', ']', ',']) || bound(after))
+        {
+            return false;
+        }
+        let Some(&inner) = self.open_at(at).last() else { return false };
+        let of = |name: Option<&str>, names: &[&str]| name.is_some_and(|n| names.iter().any(|f| n.eq_ignore_ascii_case(f)));
+        const PERCENTILES: &[&str] = &["percentile_cont", "percentile_disc"];
+        if sql.as_bytes()[inner] == b'[' {
+            if Self::subscripts(sql, inner) {
+                return true;
+            }
+            return of(self.call_around(at), PERCENTILES);
+        }
+        let call = self.call_around(at);
+        of(call, PERCENTILES) || of(call, &["lag", "lead", "nth_value", "ntile"])
+    }
+}
+
+/// Whether `literal` is a float, by its own type or by `cast`.
+fn is_float_literal(literal: &str, cast: Option<&str>) -> bool {
+    literal.ends_with("::float8") || literal.ends_with("::real") || cast.and_then(float_type).is_some()
+}
+
+/// A float's literal as the bare number a constant is read from, whole when
+/// it is. `None` for a NULL, and for a value that has no digits.
+fn float_constant(literal: &str) -> Option<String> {
+    let bare = literal.strip_suffix("::float8").or_else(|| literal.strip_suffix("::real")).unwrap_or(literal);
+    let text = crate::core::value_codec::unquote_sql(bare).trim().to_string();
+    let v = crate::core::value_codec::parse_float8(&text).filter(|v| v.is_finite())?;
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return Some((v as i64).to_string());
+    }
+    is_numeric_literal(&text).then_some(text)
 }
 
 /// The function whose argument follows `before`, read back from its end: a
@@ -1639,20 +1792,6 @@ fn float_type(cast: &str) -> Option<&'static str> {
 fn is_whole_number(text: &str) -> bool {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Whether a value between `before` and `after` is part of a larger
-/// expression: next to an arithmetic operator (parentheses aside), a call's
-/// argument, or a `CASE` branch.
-fn feeds_an_expression(before: &str, after: &str) -> bool {
-    let open = |c: char| c.is_whitespace() || c == '(';
-    let close = |c: char| c.is_whitespace() || c == ')';
-    let left = before.trim_end_matches(open);
-    left.ends_with(['+', '-', '*', '/', '%', '^'])
-        || after.trim_start_matches(close).starts_with(['+', '-', '*', '/', '%', '^'])
-        || ends_with_word(left.as_bytes(), "THEN")
-        || ends_with_word(left.as_bytes(), "ELSE")
-        || is_a_call_argument(before)
 }
 
 /// Renders one bound parameter as a SQL literal.
@@ -2794,6 +2933,75 @@ mod tests {
         assert_eq!(one("SELECT $1::int/2", text(0, "7")), "SELECT 7/2");
         assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5::numeric/2");
         assert_eq!(one("INSERT INTO t VALUES ($1::float8)", null(0)), "INSERT INTO t VALUES (NULL)");
+        // A `/` in a string or a comment divides nothing.
+        assert_eq!(one("SELECT a FROM t WHERE n = f($1, 'a/b') /* a/b */", text(OID_NUMERIC, "7")), "SELECT a FROM t WHERE n = f(7, 'a/b') /* a/b */");
+        assert_eq!(one("SELECT f(ARRAY[$1])/2", text(OID_NUMERIC, "7")), "SELECT f(ARRAY[7::numeric])/2");
+    }
+
+    /// Where the engine reads a constant written in the statement, a float is
+    /// its bare number, by its cast or by its declared type.
+    #[test]
+    fn a_float_is_a_bare_number_where_a_constant_is_read() {
+        let one = |sql: &str, p: BoundParam| inline_params(sql, &[p]).unwrap();
+        for (sql, value, expected) in [
+            ("SELECT percentile_cont(@) WITHIN GROUP (ORDER BY n) FROM d", "0.5", "0.5"),
+            ("SELECT percentile_cont(ARRAY[0.1, @]) WITHIN GROUP (ORDER BY n) FROM d", "0.5", "0.5"),
+            ("SELECT percentile_disc( @ ) WITHIN GROUP (ORDER BY n) FROM d", "1.0", "1"),
+            ("SELECT id FROM d ORDER BY id LIMIT @", "2", "2"),
+            ("SELECT id FROM d ORDER BY id LIMIT 1 OFFSET @", "2.0", "2"),
+            ("SELECT id FROM d ORDER BY id FETCH FIRST @ ROWS ONLY", "2", "2"),
+            ("SELECT lag(n, 1, @) OVER (ORDER BY id) FROM d", "-1.5", "-1.5"),
+            ("SELECT sum(n) OVER (ORDER BY id ROWS @ PRECEDING) FROM d", "2", "2"),
+            ("SELECT a[@] FROM d", "2", "2"),
+            ("SELECT a [@] FROM d", "2", "2"),
+            ("SELECT a[1][@] FROM d", "2", "2"),
+            ("SELECT \"A\"[1:@] FROM d", "2", "2"),
+            ("SELECT (ARRAY[4, 5])[@]", "2", "2"),
+            ("SELECT percentile_cont(ARRAY [@]) WITHIN GROUP (ORDER BY n) FROM d", "0.5", "0.5"),
+        ] {
+            let expected = sql.replace('@', expected);
+            assert_eq!(one(&sql.replace('@', "$1::float8"), text(0, value)), expected);
+            assert_eq!(one(&sql.replace('@', "$1"), text(OID_FLOAT8, value)), expected);
+        }
+        let typed = "'2'::float8";
+        for sql in [
+            "SELECT id FROM d WHERE f = @ LIMIT 1",
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n * @) FROM d",
+            "SELECT id FROM d WHERE f = ANY(ARRAY[1, @])",
+            "SELECT ARRAY[@, 1]",
+            "SELECT ARRAY [@, 1]",
+            "SELECT ARRAY[[@, 1], [ @, 1]]",
+            "SELECT ARRAY[[1, 2], [@, @]]",
+            "SELECT round(@) FROM d",
+            "INSERT INTO d VALUES (1, @)",
+        ] {
+            assert_eq!(one(&sql.replace('@', "$1::float8"), text(0, "2")), sql.replace('@', typed));
+        }
+        assert_eq!(one("SELECT percentile_cont($1) WITHIN GROUP (ORDER BY n / 2) FROM d", text(OID_NUMERIC, "1")), "SELECT percentile_cont(1) WITHIN GROUP (ORDER BY n / 2) FROM d");
+    }
+
+    /// Mutation: the text read from its start for each placeholder, which
+    /// takes this many minutes.
+    #[test]
+    fn many_numerics_are_inlined_in_one_reading_of_the_text() {
+        let rows = 60_000usize;
+        // The rows of a query's `VALUES` keep their type, those written to
+        // the table's columns do not.
+        for (head, cast) in [
+            ("/* a/b */ INSERT INTO t VALUES ", ""),
+            ("INSERT INTO t SELECT 4 / 2, 1 UNION ALL VALUES ", "::numeric"),
+        ] {
+            let mut sql = String::from(head);
+            for n in 1..=rows {
+                sql.push_str(&format!("{}(${n}, 'http://x/y')", if n > 1 { ", " } else { "" }));
+            }
+            let params: Vec<BoundParam> = (0..rows).map(|n| text(OID_NUMERIC, &n.to_string())).collect();
+            let began = std::time::Instant::now();
+            let out = inline_params(&sql, &params).unwrap();
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
+            assert!(out.ends_with(&format!("({}{cast}, 'http://x/y')", rows - 1)));
+            assert_eq!(out.matches("::numeric").count(), if cast.is_empty() { 0 } else { rows });
+        }
     }
 
     /// `b = $1 * 100000` over a bigint 5000000 was "integer out of range".

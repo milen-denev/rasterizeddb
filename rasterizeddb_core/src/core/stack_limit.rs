@@ -64,7 +64,9 @@ fn measure(at: usize) -> usize {
     };
     FLOOR.with(|f| f.set(floor));
     // The larger of what one statement may take and half of what is kept.
-    let a_statement = (size / 8).min(MOST_A_STATEMENT).max((size / 8).min(MOST_KEPT) / 2);
+    // (Frames are some ten times as large in a build without optimization.)
+    let kept = (size / 8).min(MOST_KEPT);
+    let a_statement = if cfg!(debug_assertions) { kept } else { (size / 8).min(MOST_A_STATEMENT).max(kept / 2) };
     FLOOR_OF_STATEMENTS.with(|f| f.set(floor + a_statement));
     floor
 }
@@ -93,8 +95,32 @@ fn bounds() -> Option<(usize, usize)> {
         let mut size: libc::size_t = 0;
         let got = libc::pthread_attr_getstack(&attr, &mut lowest, &mut size);
         libc::pthread_attr_destroy(&mut attr);
-        (got == 0).then_some((lowest as usize, size))
+        if got != 0 {
+            return None;
+        }
+        let (lowest, size) = (lowest as usize, size);
+        // The first thread's stack grows as it is used, and musl says how far
+        // it has grown. How far it may is the process's limit, as glibc says.
+        if cfg!(target_env = "musl") && libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) != 0 {
+                return None;
+            }
+            return Some(grown_to(lowest, size, limit.rlim_cur as u64));
+        }
+        Some((lowest, size))
     }
+}
+
+/// The bounds of a stack that takes up `size` bytes from `lowest` and may
+/// grow downwards to `limit` bytes; without a limit, to the usual 8 MB.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn grown_to(lowest: usize, size: usize, limit: u64) -> (usize, usize) {
+    const USUAL: usize = 8 << 20;
+    let limit = usize::try_from(limit).ok().filter(|l| *l <= 1 << 30).unwrap_or(USUAL).max(size);
+    let highest = lowest + size;
+    let lowest = highest.saturating_sub(limit);
+    (lowest, highest - lowest)
 }
 
 #[cfg(target_os = "macos")]
@@ -549,6 +575,18 @@ mod tests {
             Err(_) => Ok(level),
             other => other,
         }
+    }
+
+    /// The first thread's stack under musl: what is in use says where it
+    /// ends above, the process's limit where it may end below.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_stack_that_grows_is_measured_by_its_limit() {
+        const MB: usize = 1 << 20;
+        let (lowest, size) = (100 * MB, MB / 8);
+        assert_eq!(grown_to(lowest, size, 32 << 20), (lowest + size - 32 * MB, 32 * MB));
+        assert_eq!(grown_to(lowest, size, u64::MAX), (lowest + size - 8 * MB, 8 * MB), "no limit");
+        assert_eq!(grown_to(lowest, size, 4096), (lowest, size), "never less than is in use");
     }
 
     /// A recursion without an end stops on its own on a small stack and on

@@ -458,6 +458,11 @@ async fn add(
     // Only once it is this statement's: where another session made one of the
     // name just before, the counter in memory is that one's.
     made.push(name.clone());
+    // It is a new one: what was granted on an earlier one of the name is not
+    // granted on it.
+    if let Err(e) = Box::pin(crate::core::rql::privileges::forget_relation(database, &name, tx)).await {
+        return Ok(Err(refuse(sqlstate_for(&e), e)));
+    }
     if let Err(e) = run_internal_ddl(database, state, &add_filled).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }

@@ -1230,6 +1230,27 @@ fn target_columns(
         .collect()
 }
 
+/// The refusal of a COPY into `table` by the rights of the session's role: it
+/// needs INSERT on the table, or on each column `named`, on every column when
+/// none is. One the role has no right to is refused whether it is there or
+/// not.
+async fn insert_refusal(database: &Arc<Database>, state: &SessionState, table: &str, named: &[String]) -> Option<Refusal> {
+    use crate::core::rql::views::quote_ident;
+    if state.principal.may_administer() {
+        return None;
+    }
+    // By the names they are kept by, where they are there.
+    let table = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    let kept: Vec<String> = target_columns(database, &table, &[]).unwrap_or_default().into_iter().map(|(name, _)| name).collect();
+    let columns: Vec<String> = match named {
+        [] => kept.iter().map(|c| quote_ident(c)).collect(),
+        named => named.iter().map(|n| quote_ident(kept.iter().find(|c| c.eq_ignore_ascii_case(n)).unwrap_or(n))).collect(),
+    };
+    let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
+    let insert = format!("INSERT INTO {}{list} VALUES (NULL)", quote_ident(&table));
+    Box::pin(super::privilege_statements::check(database, state, &insert)).await
+}
+
 /// Rows written per INSERT.
 const BATCH: usize = 500;
 /// Rows read out of the data at once.
@@ -1378,6 +1399,11 @@ where
         return crdb_from(database, state, stream, copy).await;
     }
     let real = table.clone();
+    // INSERT is asked for before anything is told of the table: the rows'
+    // own statements ask again, and there may be none.
+    if let Some(refusal) = insert_refusal(database, state, &real, &copy.columns).await {
+        return Ok(Err(refusal));
+    }
     // A view's, which its triggers take.
     let of_view = if database.has_table(&real) {
         None
@@ -1744,7 +1770,12 @@ async fn select_into(
 ) -> io::Result<Result<u64, Refusal>> {
     // The rows as the wire has them, every value as text. All are read before
     // the first is written: the query may read this table.
-    let mut wire = match super::held_wire::HeldWire::of_query(database, state, query, true).await? {
+    // (Asked for with the statement it is of, when that was asked ahead.)
+    let client_text = state.role_rights();
+    state.asked_rights = state.rights.as_ref().filter(|rights| client_text && rights.is_asked()).map(|rights| rights.asked());
+    let read = super::held_wire::HeldWire::of_query(database, state, query, true).await;
+    state.asked_rights = None;
+    let mut wire = match read? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };

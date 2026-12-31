@@ -492,6 +492,18 @@ pub fn is_catalog_view(name: &str) -> bool {
     all_views().any(|v| v.eq_ignore_ascii_case(bare) && (qualified || !needs_qualifier(v)))
 }
 
+/// Whether a relation written so in a statement is the catalogue's, whatever
+/// view or sequence a database keeps by its last name: `pg_tables`,
+/// `information_schema.tables`. PostgreSQL finds `pg_catalog` first; the one
+/// in `public` is `public.pg_tables`.
+pub(crate) fn is_the_catalogues(written: &str) -> bool {
+    let plain: String = written.chars().filter(|c| *c != '"' && !c.is_whitespace()).collect();
+    match plain.rsplit_once('.') {
+        Some((schema, _)) if !["information_schema", "pg_catalog"].iter().any(|s| s.eq_ignore_ascii_case(schema)) => false,
+        _ => is_catalog_view(&plain),
+    }
+}
+
 /// Builds every catalogue relation the statement names and points it at them.
 ///
 /// Returns `None` when the statement names none, which is the ordinary case and
@@ -2332,7 +2344,8 @@ async fn build(
                     ));
                 }
             }
-            // A view's columns and their types, as its query describes them.
+            // A view's columns and their types, as its query describes them,
+            // with none of its subqueries run: a type is no answer about rows.
             let writable = Box::pin(Writable::load(database, &view_defs, view_tx)).await?;
             for (view, columns) in crate::core::rql::catalog_model::view_columns(database, &view_defs, &types).await {
                 for (position, column) in columns.iter().enumerate() {
@@ -2365,12 +2378,13 @@ async fn build(
             listed(rows)
         }
         "sequences" | "pg_sequences" => {
-            use crate::core::rql::sequence_catalog;
-            // Its value is for whoever may read it, as in PostgreSQL.
-            let reader = crate::core::cancel::viewer().filter(|v| view == "pg_sequences" && !v.superuser).map(|v| v.user);
+            use crate::core::rql::{sequence_catalog, sequence_rights};
+            // The value a sequence is at is NULL to who may not read it, as in
+            // PostgreSQL.
+            let reader = crate::core::cancel::reader().filter(|v| view == "pg_sequences" && !v.superuser).map(|v| v.user);
             let implicit = if reader.is_some() { sequence_catalog::implicit_sequences(database) } else { Vec::new() };
             let readable = |name: &str| {
-                reader.as_deref().is_none_or(|role| sequence_catalog::allowed(database, &acl, role, "currval", name, &implicit))
+                reader.as_deref().is_none_or(|role| sequence_rights::told(&acl, role, name, &implicit))
             };
             // An identity column's is a part of the column in the standard.
             let identities: Vec<String> = match view {
@@ -2823,14 +2837,16 @@ async fn build(
 /// reporting itself empty.
 /// Measures the databases `pg_database_size` may be asked about: every one
 /// the catalogue holds for a superuser, the current one for anyone else
-/// (`catalog_model::database_bytes` refuses the others to them). A
+/// (`catalog_model::database_bytes` refuses the others to them), nor to a
+/// superuser a tenancy policy holds to its own. A
 /// database's size is every file of every relation it has, its internal
 /// catalogue tables too: what it holds on disk.
 async fn measure_databases(
     database: &Arc<Database>,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<(), String> {
-    let everyone = crate::core::cancel::reader().is_some_and(|v| v.superuser);
+    let everyone = crate::core::cancel::reader().is_some_and(|v| v.superuser)
+        && crate::core::policy_hooks::session_is_process_admin(&database.name);
     let mut databases = vec![database.clone()];
     if everyone && let Some(catalog) = catalog {
         for name in catalog.names() {

@@ -15,9 +15,31 @@
 //!   [`leader_wait`]; one that was sent is never sent again.
 //! - **Own passed entries waiting to commit** ([`pending_own`]): the apply
 //!   holds back the next foreign entry until they are visible here.
-//! - **Doomed transactions** ([`doom`]): a local transaction that holds keys
-//!   a certified foreign entry wrote can never commit; the apply aborts it to
-//!   free its rows, and its commit fails with `40001`.
+//! - **Doomed transactions** ([`doom_conflicting`]): a local transaction that
+//!   holds keys a certified foreign entry wrote can never commit; the apply
+//!   aborts it to free its rows, and its commit fails with `40001`.
+//!
+//! What a foreign entry F may do to a local transaction L, one entry after
+//! the other as the apply takes them:
+//!
+//! 1. F is applied before L is proposed, and their keys conflict, in either
+//!    direction: L is doomed, and its COMMIT proposes nothing.
+//! 2. L is proposed and F is before it in the log, their keys conflict: L's
+//!    entry will fail on every member. L is doomed, so that F can be written.
+//! 3. As 2, and their keys do not conflict: L's entry will pass on every
+//!    member, so L is left alone. This is a schema change after a row write,
+//!    too: doomed for that, its entry passed on every other member, and this
+//!    one had aborted it.
+//! 4. As 3, and F needs a row L locked and did not write (`FOR UPDATE`, a
+//!    parent's key), which no key says. F is first in the log, so L is aborted
+//!    all the same ([`doom_transaction`]), and L's entry passes: the apply
+//!    writes it here as any member's ([`claim`]), and the COMMIT waits for
+//!    that ([`Passed::Written`]). A block's schema change it cannot write
+//!    beside the block that still has it: that COMMIT does not wait, and says
+//!    that the outcome is not known (`08007`), so that the block is undone
+//!    before the entry comes round.
+//! 5. L's entry is before F in the log: F waits for L's commit
+//!    ([`pending_own`]).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,10 +74,16 @@ struct Origin {
     decided: Option<(u64, Verdict)>,
     /// It was doomed as it waited: whether its entry is certain to fail.
     doomed: Option<bool>,
-    /// Wakes its session then: what the session holds is let go of now, not
-    /// when its entry comes round, which may be behind the one that waits
-    /// for it.
+    /// Wakes its session when that need not wait for the verdict, or may not:
+    /// what the session holds is let go of now, not when its entry comes
+    /// round, which may be behind the one that waits for it.
     wake: std::sync::Arc<tokio::sync::Notify>,
+    /// It passed though a foreign write had ended the transaction: the apply
+    /// writes its images here.
+    written: bool,
+    /// Tells the commit path of the decision: it may be waiting for the
+    /// answer to a later proposal of the same transaction.
+    told: Option<tokio::sync::oneshot::Sender<u64>>,
 }
 /// Indexes of this node's passed entries whose transactions have not
 /// committed yet.
@@ -207,10 +235,10 @@ pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
 }
 
-/// Dooms block `root` of `db` in a group with one leader, which `proposed`
-/// says has no entry on its way: whether it was. The mark first, as the
-/// commit looks for it once its entry is registered
-/// (`raft_apply::propose_commit`): one of the two sees the other.
+/// Dooms block `root` of `db`, unless `proposed` says that it has an entry on
+/// its way: whether it was. The mark first, as the commit looks for it once
+/// its entry is registered (`raft_apply::propose_commit`, [`propose_commit`]):
+/// one of the two sees the other.
 pub fn doom_block(db: &Database, root: TxId, proposed: impl FnOnce() -> bool) -> bool {
     if !DOOMED.insert((db.id, root)) {
         return false;
@@ -219,7 +247,7 @@ pub fn doom_block(db: &Database, root: TxId, proposed: impl FnOnce() -> bool) ->
         DOOMED.remove(&(db.id, root));
         return false;
     }
-    db.abort_transaction(root);
+    end_doomed(db, root);
     // As in [`doom_conflicting`]: its COMMIT reaches the doom check.
     db.transactions.mark_wrote(root);
     true
@@ -266,17 +294,30 @@ pub fn doom_error() -> std::io::Error {
 /// The apply's claim on entry `index`, from this node: `true` when its
 /// transaction is still registered here (its commit path is waiting), and
 /// the verdict is left for it; `false` when nobody waits (a restart, or the
-/// commit path gave up), or when it was doomed and passes all the same: what
-/// it wrote here is gone, and every other node has it. The apply then treats
-/// the entry as foreign.
+/// commit path gave up), and the apply treats it as foreign. So it does with
+/// one that passed and whose transaction it had to abort before: what that
+/// wrote here is gone, and every other node has it. Its commit path is not
+/// told, and waits until the entry is applied. (Aborted by this very task, an
+/// entry or more ago.)
 pub fn claim(database: &str, origin_tx: u64, index: u64, verdict: &Verdict) -> bool {
     match ORIGINS.get_mut(&(database.to_string(), origin_tx)) {
-        Some(slot) if slot.doomed.is_some() && *verdict == Verdict::Pass => false,
         Some(mut slot) if slot.decided.is_none() => {
+            let schema_change = slot.keys.iter().any(|k| k.kind == certify::Kind::Ddl);
+            if *verdict == Verdict::Pass && (slot.doomed.is_some() || is_doomed(slot.db, origin_tx)) {
+                // (With a schema change its session does not wait: [`wake`].)
+                if !schema_change {
+                    slot.decided = Some((index, verdict.clone()));
+                    slot.written = true;
+                }
+                return false;
+            }
             if *verdict == Verdict::Pass {
                 PENDING.lock().insert(index);
             }
             slot.decided = Some((index, verdict.clone()));
+            if let Some(told) = slot.told.take() {
+                let _ = told.send(index);
+            }
             true
         }
         _ => false,
@@ -303,15 +344,25 @@ pub fn table_keys(db: &Database, table: &str) -> Result<TableKeys, String> {
 /// Aborts every open local transaction of `db` whose captured writes
 /// conflict with the certified foreign entry's `keys`: it can never commit
 /// (its snapshot precedes the entry), and its rows would block the apply.
+/// Of those on their way to a verdict only what certification will fail: what
+/// passes there is written by every other member. An open one with a schema
+/// change ends for any row of its tables all the same, and proposes nothing.
 ///
-/// `tables`: the tables the entry writes; `None` for a schema change, which
-/// dooms every open writer of the database (each would fail certification
-/// against it, and its table locks would hold the change up).
-pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
+/// `tables`: the tables the entry, `index`, writes; `None` for a schema change,
+/// which dooms every open writer of the database (each would fail certification
+/// against it, and its table locks would hold the change up). One that waits for
+/// its verdict is told that one now: it comes after `index`, and keeps the
+/// table locks the change needs until it knows.
+pub fn doom_conflicting(db: &Database, index: u64, keys: &[Key], tables: Option<&[&str]>) {
     // One way only: a schema change that waits does not fail for rows of
     // other tables written before it. Given up for them, it was missing here
     // alone.
     let clashes = |theirs: &[Key]| certify::fails_after(theirs, keys);
+    // A schema change after a row write, which certification lets pass.
+    let outrun = |theirs: &[Key]| {
+        theirs.iter().any(|k| keys.iter().any(|f| f.hash == k.hash && certify::conflicts_with(f.kind).contains(&k.kind)))
+    };
+    let mut open_outrun: Vec<TxId> = Vec::new();
     // Proposed and waiting for a verdict: later in the log than the entry
     // being applied, so an overlap means it fails.
     let waiting: Vec<TxId> = ORIGINS
@@ -327,7 +378,13 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
                 return Some(tx);
             }
             let theirs = keys_of(db, tx, &ops).ok()?;
-            clashes(&theirs).then_some(tx)
+            if clashes(&theirs) {
+                return Some(tx);
+            }
+            if outrun(&theirs) {
+                open_outrun.push(tx);
+            }
+            None
         })
         .collect();
     victims.extend(waiting);
@@ -346,12 +403,28 @@ pub fn doom_conflicting(db: &Database, keys: &[Key], tables: Option<&[&str]>) {
         // transaction's "wrote" mark, and reported success).
         DOOMED.insert((db.id, root));
         wake(db, root, true);
-        db.abort_transaction(root);
+        end_doomed(db, root);
         // The abort cleared its "wrote" mark, and a COMMIT of a transaction
         // that wrote nothing takes the read-only path, which certifies
         // nothing: the client was told its discarded writes committed.
         // Marked again, its COMMIT reaches the doom check and fails.
         db.transactions.mark_wrote(root);
+    }
+    // Not one that has been proposed since it was looked at.
+    for tx in open_outrun {
+        let root = db.transactions.top_level(tx);
+        if doom_block(db, root, || ORIGINS.contains_key(&(db.name.clone(), root))) {
+            DOOMS.fetch_add(1, Ordering::Relaxed);
+            log::info!("certified replication: transaction {root} of {} changes the schema under a committed foreign write; aborted", db.name);
+        }
+    }
+    if tables.is_none() {
+        for mut origin in ORIGINS.iter_mut().filter(|o| o.db == db.id && o.decided.is_none()) {
+            origin.decided = Some((index, Verdict::Fail { with: index }));
+            if let Some(told) = origin.told.take() {
+                let _ = told.send(index);
+            }
+        }
     }
 }
 
@@ -367,16 +440,36 @@ pub fn doom_transaction(db: &Database, tx: TxId) {
     log::info!("certified replication: transaction {root} of {} holds a row a committed foreign write needs; aborted", db.name);
     DOOMED.insert((db.id, root));
     wake(db, root, false);
-    db.abort_transaction(root);
+    end_doomed(db, root);
     db.transactions.mark_wrote(root);
 }
 
-/// Has the session of `root`, if it waits for its verdict, stop waiting.
-/// `certain`: its entry will fail.
+/// Rolls the doomed `root` back. One prepared in two phases has no session that
+/// lets go of its table locks: they go with it.
+fn end_doomed(db: &Database, root: TxId) {
+    #[cfg(feature = "sharding_2pc")]
+    if db.prepared_is_doomed(root) {
+        return;
+    }
+    db.abort_transaction(root);
+}
+
+/// Has `root`, if its session waits for its verdict, out of the apply's way.
+/// `certain`: its entry will fail, and the session stops waiting. So it does
+/// with a schema change, which only the session undoes. Any other is written by
+/// the apply if it passes ([`claim`]): its session waits for that, and the
+/// table locks of its block go now, as the entry that needs them may come
+/// first.
 fn wake(db: &Database, root: TxId, certain: bool) {
-    if let Some(mut slot) = ORIGINS.get_mut(&(db.name.clone(), root)) {
-        slot.doomed = Some(certain || slot.doomed == Some(true));
+    let Some(mut slot) = ORIGINS.get_mut(&(db.name.clone(), root)) else { return };
+    slot.doomed = Some(certain || slot.doomed == Some(true));
+    if certain || slot.keys.iter().any(|k| k.kind == certify::Kind::Ddl) {
         slot.wake.notify_one();
+        return;
+    }
+    drop(slot);
+    if let Some(block) = crate::core::mvcc::owner::LockOwner::block(root) {
+        db.release_owner(block);
     }
 }
 
@@ -462,7 +555,9 @@ pub(super) fn as_every_member_applies(database: &Database, ops: Vec<super::captu
         return (ops, false);
     }
     let derived = |row: &AclRow| {
-        let of_a_statement = ["@function:", "@procedure:", "@type:", "@domain:"].iter().any(|kind| row.relation.starts_with(kind));
+        let of_a_statement = ["@function:", "@procedure:", "@function/", "@procedure/", "@routine:", "@type:", "@domain:"]
+            .iter()
+            .any(|kind| row.relation.starts_with(kind));
         !of_a_statement && (matches!(row.privilege.as_str(), "OWNER" | "UPGRADED") || row.grantee == "public")
     };
     // (PUBLIC's marks are no member's own to derive.)
@@ -526,16 +621,67 @@ pub(super) fn as_every_member_applies(database: &Database, ops: Vec<super::captu
     (sent, !stated.is_empty())
 }
 
-/// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
-/// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
-/// family wrote nothing to replicate.
+/// How long a decided commit still waits for the answer to its proposal,
+/// which follows the decision at once when both are of one entry.
+const ANSWER: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Proposes `command` ([`propose_when_led`]) and waits for the answer, until
+/// `wake` ends the wait, or until entry `told` has decided the transaction.
+/// That one may be of an attempt before this one (a repeated COMMIT PREPARED),
+/// and this one's come after another member's entry, which is not applied here
+/// before the transaction has committed: waited for, the two waited for each
+/// other.
+async fn proposed(
+    group: &super::raft_group::Group,
+    command: &super::capture::Command,
+    db: u64,
+    root: TxId,
+    wake: &tokio::sync::Notify,
+    told: tokio::sync::oneshot::Receiver<u64>,
+) -> Result<u64, super::raft_group::GroupError> {
+    // Whether the group may have the entry: not while there is no leader to
+    // give it to.
+    let sent = std::cell::Cell::new(false);
+    let mut answer = std::pin::pin!(propose_when_led(group, command, db, root, &sent));
+    let decided = async {
+        match told.await {
+            Ok(index) => index,
+            // (Not dropped while the commit path waits.)
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = answer.as_mut() => answer,
+        _ = wake.notified() => Err(match sent.get() {
+            true => super::raft_group::GroupError::Other("given up here".to_string()),
+            false => super::raft_group::GroupError::NotLeader { leader: None },
+        }),
+        index = decided => tokio::time::timeout(ANSWER, answer).await.unwrap_or(Ok(index)),
+    }
+}
+
+/// What became of a commit that was not refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passed {
+    /// It wrote nothing to replicate: the caller commits.
+    Nothing,
+    /// Its entry passed: the caller commits, through `raft_apply::OwnCommit`.
+    Here(u64),
+    /// Its entry passed and the apply has written it here, under a
+    /// transaction of its own: the caller's is aborted, and has nothing left
+    /// to commit.
+    Written(u64),
+}
+
+/// The origin's commit (module docs).
 pub fn propose_commit(
     database: &Database,
     group: &super::raft_group::Group,
     node: u64,
     members: &[(TxId, bool)],
     tx: TxId,
-) -> std::io::Result<Option<u64>> {
+) -> std::io::Result<Passed> {
     let root = database.transactions.top_level(tx);
     if take_doom(database.id, root) {
         return Err(doom_error());
@@ -543,9 +689,21 @@ pub fn propose_commit(
     let ops = super::capture::take_family(database.id, members);
     let snapshot = snapshot_of(database, members);
     if ops.is_empty() {
-        return Ok(None);
+        // Its abort since the check above may have taken them. (The mark
+        // comes before the abort.)
+        if take_doom(database.id, root) {
+            return Err(doom_error());
+        }
+        return Ok(Passed::Nothing);
+    }
+    if super::raft_apply::is_member_only(database.id) {
+        return Err(std::io::Error::other(format!(
+            "0A000: \"{}\" is this member's alone, and a write to it cannot be in the Raft group's log",
+            database.name
+        )));
     }
     let mut keys = keys_of(database, tx, &ops).map_err(std::io::Error::other)?;
+    let ops = super::capture::without_dropped_rows(ops);
     let (ops, stated) = as_every_member_applies(database, ops);
     if stated {
         // Every member takes an entry with a statement for a schema change,
@@ -561,6 +719,7 @@ pub fn propose_commit(
     let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert), clock: 0 };
     let key = (database.name.clone(), tx);
     let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (tell, told) = tokio::sync::oneshot::channel();
     ORIGINS.insert(
         key.clone(),
         Origin {
@@ -569,8 +728,16 @@ pub fn propose_commit(
             decided: None,
             doomed: None,
             wake: wake.clone(),
+            written: false,
+            told: Some(tell),
         },
     );
+    // Doomed since the check above, some of its ops may be gone. Nothing of it
+    // has been proposed ([`doom_block`]).
+    if take_doom(database.id, root) {
+        ORIGINS.remove(&key);
+        return Err(doom_error());
+    }
     log::debug!(
         "certified: tx {tx} of {} proposes {:?}, {} key(s), snapshot {}",
         database.name,
@@ -588,35 +755,35 @@ pub fn propose_commit(
         command.cert.as_ref().map_or(0, |c| c.keys.len()),
         command.cert.as_ref().map_or(0, |c| c.snapshot)
     );
-    // Whether the group may have the entry: not while there is no leader to
-    // give it to.
-    let sent = std::cell::Cell::new(false);
-    let proposal = propose_when_led(group, &command, database.id, root, &sent);
-    let proposed = run_block(async {
-        tokio::select! {
-            biased;
-            done = proposal => done,
-            _ = wake.notified() => Err(match sent.get() {
-                true => super::raft_group::GroupError::Other("given up here".to_string()),
-                false => super::raft_group::GroupError::NotLeader { leader: None },
-            }),
-        }
-    });
+    let proposed = run_block(proposed(group, &command, database.id, root, &wake, told));
     // Removed whatever happened: decided, the decision is ours to honour;
     // undecided, the apply will find nobody and write the images itself.
-    let (verdict, doomed) = ORIGINS.remove(&key).map_or((None, None), |(_, o)| (o.decided, o.doomed));
+    let (verdict, doomed, written) =
+        ORIGINS.remove(&key).map_or((None, None, false), |(_, o)| (o.decided, o.doomed, o.written));
+    // (Whatever the answer is, the mark has done its work.)
+    let marked = take_doom(database.id, root);
     log::debug!("certified: tx {tx} of {}: proposal {proposed:?}, verdict {verdict:?}", database.name);
     match (proposed, verdict) {
+        // Answered once the entry is applied: its images are here.
+        (Ok(_), Some((index, Verdict::Pass))) if written => {
+            PASSED.fetch_add(1, Ordering::Relaxed);
+            Ok(Passed::Written(index))
+        }
+        (Err(e), Some((index, Verdict::Pass))) if written => Err(std::io::Error::other(format!(
+            "08007: transaction resolution unknown: the replication group has accepted this write (entry {index}), and this node may \
+             not have applied it yet ({e:?}); do not run it again"
+        ))),
+        // Aborted here, and the entry's schema changes are the block's yet.
+        (_, Some((index, Verdict::Pass))) if marked || doomed.is_some() => Err(super::raft_apply::OwnCommit::of(index)
+            .failed(std::io::Error::other("an earlier write of another node needed a row it had locked"))),
         // Passed: whatever the group said, every node applies it, so this
         // one commits it too.
         (_, Some((index, Verdict::Pass))) => {
             PASSED.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(index))
+            Ok(Passed::Here(index))
         }
         (_, Some((_, Verdict::Fail { with }))) => {
             FAILED.fetch_add(1, Ordering::Relaxed);
-            // (It may have been doomed too.)
-            take_doom(database.id, database.transactions.top_level(tx));
             Err(std::io::Error::other(format!(
                 "40001: could not serialize access: a concurrent transaction committed on another node \
                  {REFUSED_BY} {with}) wrote the same rows; retry"
@@ -625,22 +792,17 @@ pub fn propose_commit(
         // Doomed with no leader to propose it to: it is nowhere.
         (Err(super::raft_group::GroupError::NotLeader { .. }), None) if doomed.is_some() => {
             FAILED.fetch_add(1, Ordering::Relaxed);
-            take_doom(database.id, database.transactions.top_level(tx));
             Err(doom_error())
         }
         // Doomed as it waited: its writes here are gone already.
         (_, None) if doomed == Some(true) => {
             FAILED.fetch_add(1, Ordering::Relaxed);
-            take_doom(database.id, database.transactions.top_level(tx));
             Err(doom_error())
         }
-        (_, None) if doomed == Some(false) => {
-            take_doom(database.id, database.transactions.top_level(tx));
-            Err(std::io::Error::other(
-                "08007: transaction resolution unknown: this transaction held what a write committed on another node needed; \
-                 it was rolled back here and may still apply on every node",
-            ))
-        }
+        (_, None) if doomed == Some(false) => Err(std::io::Error::other(
+            "08007: transaction resolution unknown: this transaction held what a write committed on another node needed; \
+             it was rolled back here and may still apply on every node",
+        )),
         (Ok(index), None) => {
             // Applied here without a verdict for us: the apply took it for a
             // foreign entry (it cannot have, while registered). Not
@@ -650,7 +812,7 @@ pub fn propose_commit(
             )))
         }
         (Err(super::raft_group::GroupError::NotLeader { leader }), None) => {
-            if take_doom(database.id, root) {
+            if marked {
                 return Err(doom_error());
             }
             Err(std::io::Error::other(format!(

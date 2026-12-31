@@ -590,6 +590,16 @@ fn with_blanks(expr: &Expr) -> Expr {
             whens: whens.iter().map(|(when, then)| (when.clone(), with_blanks(then))).collect(),
             otherwise: otherwise.as_deref().map(|e| Box::new(with_blanks(e))),
         },
+        // Compared without them.
+        (Some(0), Expr::NullIf(value, _)) => {
+            let gone = Cond::Cmp(Condition {
+                left: Box::new(expr.clone()),
+                cmp: Cmp::IsNull,
+                right: None,
+                wide: Default::default(),
+            });
+            Expr::Case { whens: vec![(gone, Expr::Null)], otherwise: Some(Box::new(with_blanks(value))) }
+        }
         // `x::bpchar`: `x` as it is, its own blanks kept.
         (Some(0), Expr::TypmodCast { value, typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) }) => match value.as_ref() {
             Expr::Cast(inner, DbType::STRING) if static_type(inner) == DbType::STRING => with_blanks(inner),
@@ -597,6 +607,23 @@ fn with_blanks(expr: &Expr) -> Expr {
         },
         _ => expr.clone(),
     }
+}
+
+/// The arguments of `func` that PostgreSQL takes as the type they are, not as
+/// text, each `character` with no length of its own [`with_blanks`]: a cast to
+/// `bpchar` with none, which a trigger's `NEW.k` and a `MERGE`'s columns are
+/// written with, is the text it was given. (One with a length is filled where
+/// the function is evaluated.)
+fn with_blanks_kept(func: crate::core::rql::pg_functions::PgFunc, args: Vec<Expr>) -> Vec<Expr> {
+    use crate::core::rql::pg_functions::PgFunc::*;
+    // How many arguments are text before the first of them.
+    let text = match func {
+        Concat | JsonBuildObject | JsonBuildObjectText | JsonBuildArray | JsonBuildArrayText | ToJson | ToJsonText => 0,
+        ConcatWs | Format => 1,
+        _ => return args,
+    };
+    let kept = |(n, arg): (usize, Expr)| if n >= text && bpchar_width(&arg) == Some(0) { with_blanks(&arg) } else { arg };
+    args.into_iter().enumerate().map(kept).collect()
 }
 
 /// A function taking arguments, as opposed to the nullary [`ScalarFunc`].
@@ -2125,6 +2152,34 @@ fn array_constructor(mut args: Vec<Expr>) -> Expr {
     Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), vec![plain(args), tag])
 }
 
+/// The element type an array expression is written with where its value
+/// carries none, a NULL or an empty array: [`typed_array_element`]'s, or that
+/// of an argument of a `COALESCE` (what an `ARRAY(SELECT …)` is read as).
+pub(crate) fn told_array_element(expr: &Expr) -> Option<DbType> {
+    match expr {
+        Expr::Coalesce(args) => args.iter().find_map(told_array_element),
+        other => typed_array_element(other).map(DbType::from_byte),
+    }
+}
+
+/// What a NULL constant in the place of an expression is described as. A
+/// statement that runs marks its cells NULL by the type; one described with
+/// its subqueries unread (`rights::left_unread`) sends none, and is told the
+/// type the expression has.
+pub(crate) fn null_constant_type(expr: &Expr) -> DbType {
+    if !crate::core::rights::left_unread() || matches!(expr, Expr::Null) {
+        DbType::NULL
+    } else if yields_timestamp(expr) {
+        DbType::TIMESTAMP
+    } else if yields_json_text(expr) {
+        DbType::JSONTEXT
+    } else if let Some(element) = typed_array_element(expr) {
+        DbType::ARRAYOF(element)
+    } else {
+        static_type(expr)
+    }
+}
+
 /// The inside of `ARRAY[…]` when `text` is exactly one, else `None`.
 pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
     let t = text.trim();
@@ -2268,6 +2323,7 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     crate::core::stack_limit::check()?;
+    let _reading = crate::core::cancel::expression_read(text.len())?;
     crate::core::cancel::part_read(text.len());
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
@@ -3387,7 +3443,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     // An untyped string constant is a numeric one, as
                     // PostgreSQL resolves `round('1.25', 1)`.
-                    if matches!(&args[0], Expr::Literal { db_type: DbType::STRING, .. }) {
+                    // An untyped NULL too, which a value written into a
+                    // statement is.
+                    if matches!(&args[0], Expr::Literal { db_type: DbType::STRING, .. } | Expr::Null) {
                         let literal = args.remove(0);
                         args.insert(0, Expr::Cast(Box::new(literal), DbType::DECIMAL));
                     }
@@ -3465,7 +3523,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     let operator = upper_name == "__RDB_REGEXP";
                     let mut args = crate::core::rql::collated::searched(if operator { "REGEXP_LIKE" } else { &upper_name }, args, schema)?;
-                    if operator && bpchar_width(&args[0]).is_some() && !crate::core::statement_clock::front_end() {
+                    // (`NEW.k ~ 'x'`, in a CHECK too, reads the blanks of its
+                    // left side.)
+                    let shown = match bpchar_width(&args[0]) {
+                        Some(0) if upper_name != "REGEXP_LIKE" => true,
+                        width => operator && width.is_some() && !crate::core::statement_clock::front_end(),
+                    };
+                    if shown {
                         args[0] = with_blanks(&args[0]);
                     }
                     let func = match upper_name.as_str() {
@@ -3548,7 +3612,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
                         let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
-                        return Ok(Expr::Call(TextFunc::Pg(found?), args));
+                        let func = found?;
+                        return Ok(Expr::Call(TextFunc::Pg(func), with_blanks_kept(func, args)));
                     }
                     if let Some((func, _)) = crate::core::rql::aggregate::ScalarFunc::parse(name) {
                         if !args_text.trim().is_empty() {
@@ -3708,6 +3773,13 @@ fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     parse(text, schema)
 }
 
+/// Whether `negated` is `NOT (cond)`, letter for letter.
+fn is_negation_of(negated: &str, cond: &str) -> bool {
+    negated.len() > 3
+        && negated.as_bytes()[..3].eq_ignore_ascii_case(b"NOT")
+        && negated[3..].trim_start().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')).is_some_and(|inner| inner.trim() == cond)
+}
+
 fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     crate::core::stack_limit::check()?;
     let end = case_block_end(text).ok_or_else(|| "CASE has no END".to_string())?;
@@ -3741,6 +3813,21 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     // (`compared_once`, below).
     let subject = text[4..first_when].trim();
     let subject = (!subject.is_empty()).then_some(subject);
+
+    // `CASE WHEN c THEN TRUE WHEN NOT (c) THEN FALSE END`, which a predicate
+    // in parentheses is read as: `c` is read once. Read for each arm, one in
+    // another took twice the work at every level.
+    if subject.is_none()
+        && let [(_, c_at, _), (c_end, t_at, then), (t_end, n_at, when), (n_end, f_at, then_too)] = keywords.as_slice()
+        && then.eq_ignore_ascii_case("THEN")
+        && when.eq_ignore_ascii_case("WHEN")
+        && then_too.eq_ignore_ascii_case("THEN")
+        && text[*t_at..*t_end].trim().eq_ignore_ascii_case("TRUE")
+        && text[*f_at..end_at].trim().eq_ignore_ascii_case("FALSE")
+        && is_negation_of(text[*n_at..*n_end].trim(), text[*c_at..*c_end].trim())
+    {
+        return Ok(Expr::Truth(Box::new(parse_cond(&text[*c_at..*c_end], schema)?)));
+    }
 
     let mut whens: Vec<(Cond, Expr)> = Vec::new();
     let mut otherwise: Option<Box<Expr>> = None;
@@ -3813,6 +3900,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 /// parentheses for grouping. `OR` binds loosest, so it is split first.
 pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     crate::core::stack_limit::check()?;
+    let _reading = crate::core::cancel::expression_read(text.len())?;
     crate::core::cancel::part_read(text.len());
     let text = text.trim();
     // `s ~ 'x'`, `!~`, `~*`, `!~*`: the `regexp_like` calls they mean, as a
@@ -3891,9 +3979,12 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     if let Some(cond) = in_or_between(text, schema)? {
         return Ok(cond);
     }
-    match parse_condition(text, schema) {
+    // What it read `text` as when it is no comparison is not read again: a
+    // condition in a condition took twice the work at every level.
+    let mut whole = None;
+    match read_condition(text, schema, &mut whole) {
         Ok(condition) => Ok(Cond::Cmp(condition)),
-        Err(e) => bare_boolean(text, schema).map(Cond::Cmp).ok_or(e),
+        Err(e) => whole.unwrap_or_else(|| parse(text, schema)).ok().and_then(bare_boolean).map(Cond::Cmp).ok_or(e),
     }
 }
 
@@ -4302,7 +4393,7 @@ fn jsonb_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, S
     // An array's containment (`ia @> ARRAY[3]`), likewise the select list's
     // expression: read as documents, the elements were no JSON.
     if len == 2 && (static_type(&left) == DbType::ARRAY || static_type(&right) == DbType::ARRAY) {
-        return Ok(bare_boolean(text, schema).map(Cond::Cmp));
+        return Ok(parse(text, schema).ok().and_then(bare_boolean).map(Cond::Cmp));
     }
     let call = if len == 1 {
         Expr::Call(TextFunc::JsonbHasKey, vec![left, right])
@@ -4560,17 +4651,22 @@ fn distinct_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>
     let null = |side: &str| parse_condition(&format!("({side}) IS NULL"), schema).map(Cond::Cmp);
     let (left_null, right_null) = (null(left)?, null(right)?);
     let unequal = Cond::Cmp(parse_condition(&format!("({left}) <> ({right})"), schema)?);
-    let not = |c: &Cond| Cond::Not(Box::new(c.clone()));
+    // Each side stands here four times. A copy of a side that holds another
+    // of these is read again instead: copied, one in another took four times
+    // the memory at every level, and nothing counted it
+    // (`cancel::expression_read`).
+    let nested = [left, right].iter().any(|side| crate::core::sql_scan::contains_ignore_ascii_case(side, b"DISTINCT"));
+    let again = |side: &str, read: &Cond| if nested { null(side) } else { Ok(read.clone()) };
+    let not = |c: Cond| Cond::Not(Box::new(c));
     let distinct = Cond::Or(vec![
-        Cond::And(vec![left_null.clone(), not(&right_null)]),
-        Cond::And(vec![not(&left_null), right_null.clone()]),
-        Cond::And(vec![not(&left_null), not(&right_null), unequal]),
+        Cond::And(vec![again(left, &left_null)?, not(again(right, &right_null)?)]),
+        Cond::And(vec![not(again(left, &left_null)?), again(right, &right_null)?]),
+        Cond::And(vec![not(left_null), not(right_null), unequal]),
     ]);
     Ok(Some(if negated { Cond::Not(Box::new(distinct)) } else { distinct }))
 }
 
-fn bare_boolean(text: &str, schema: &[SchemaField]) -> Option<Condition> {
-    let expr = parse(text, schema).ok()?;
+fn bare_boolean(expr: Expr) -> Option<Condition> {
     // An untyped NULL is an unknown boolean where a condition stands: `NOT
     // NULL` is NULL, where it was "column \"NOT NULL\" does not exist".
     (static_type(&expr) == DbType::BOOL || matches!(expr, Expr::Null)).then(|| Condition {
@@ -4691,6 +4787,12 @@ pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<O
 }
 
 pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, String> {
+    read_condition(text, schema, &mut None)
+}
+
+/// [`parse_condition`]; `whole` is what all of `text` was read as, when it
+/// was read as one expression and is no condition by itself.
+fn read_condition(text: &str, schema: &[SchemaField], whole: &mut Option<Result<Expr, String>>) -> Result<Condition, String> {
     crate::core::stack_limit::check()?;
     use crate::core::rql::join::find_keyword;
 
@@ -4797,8 +4899,8 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
     // column read as `flag = TRUE` became a computed select item wherever a
     // comparison is taken for a value (`join::comparison_value`), and
     // `SELECT id, is_active FROM t` lost the column from its rows.
-    if let Ok(expr @ Expr::Call(..)) = parse(text, schema) {
-        if static_type(&expr) == DbType::BOOL {
+    match parse(text, schema) {
+        Ok(expr) if matches!(expr, Expr::Call(..)) && static_type(&expr) == DbType::BOOL => {
             return Ok(Condition {
                 left: Box::new(expr),
                 cmp: Cmp::Eq,
@@ -4806,6 +4908,7 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
                 wide: Default::default(),
             });
         }
+        read => *whole = Some(read),
     }
     Err(format!("condition '{}' is not a comparison", text))
 }
@@ -6664,8 +6767,8 @@ pub(crate) fn as_text(value: &Value) -> String {
                 .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string()),
             // A number with a fraction has no integer reading, and its raw
             // bytes are not text: `'r' || 1.5` concatenated the float's eight
-            // bytes.
-            // So with every type kept in a layout of its own.
+            // bytes. So with every type kept in a layout of its own:
+            // `concat(ip)` was the address's bytes.
             DbType::DECIMAL
             | DbType::F32
             | DbType::F64
@@ -14820,5 +14923,137 @@ mod case_nesting_tests {
             parse("B'1010'", &[]),
             Ok(Expr::Literal { db_type: DbType::BIT, .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod nested_reading_tests {
+    use super::*;
+    use crate::core::cancel::{self, STATEMENT_CANCEL, StatementCancel};
+    use std::sync::Arc;
+
+    fn nested(core: &str, before: &str, after: &str, levels: usize) -> String {
+        format!("{}{core}{}", before.repeat(levels), after.repeat(levels))
+    }
+
+    /// `test` on a stack of a worker's size: frames are larger in a build
+    /// without optimization.
+    fn on_a_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(256 << 20).spawn(test).unwrap().join().unwrap();
+    }
+
+    /// What `text` is read as by a statement whose time is over, which is
+    /// asked only once it has read more than any written statement has; and
+    /// the error it keeps.
+    fn read_late(text: &str) -> (Result<Expr, String>, Option<&'static str>) {
+        let signal = Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+        STATEMENT_CANCEL.sync_scope(signal, || (parse(text, &[]), cancel::out_of_memory()))
+    }
+
+    /// A condition in a condition is read once at every level: read twice,
+    /// forty levels had no end.
+    #[test]
+    fn a_nested_condition_is_read_once() {
+        on_a_stack(|| {
+            for (core, before, after) in [
+                ("true", "(", " IS TRUE)"),
+                ("true", "(", " = true)"),
+                ("true", "(true = ", ")"),
+                ("true", "CASE WHEN ", " THEN true ELSE false END"),
+                ("true", "(1 BETWEEN 0 AND ", "::int)"),
+                ("1", "(", " IS NULL)"),
+                ("true", "(", "::text LIKE 't%')"),
+            ] {
+                let text = nested(core, before, after, 40);
+                let (read, ended) = read_late(&text);
+                assert!(read.is_ok(), "{before}: {read:?}");
+                assert_eq!(ended, None, "{before}");
+            }
+        });
+    }
+
+    /// One written out for each value it is compared with doubles at every
+    /// level, and ends with its statement, whatever its readers make of the
+    /// error; the next statement on the thread is read.
+    #[test]
+    fn a_reading_without_an_end_ends_with_its_statement() {
+        on_a_stack(|| {
+            for (before, after) in [
+                ("(", "::int BETWEEN 0 AND 1)"),
+                ("(", " IS DISTINCT FROM true)"),
+                ("(", " IN (true, false))"),
+            ] {
+                let (read, ended) = read_late(&nested("true", before, after, 40));
+                assert!(read.is_err(), "{after}");
+                assert_eq!(ended, Some("canceling statement due to statement timeout"), "{after}");
+                assert!(read_late("1 + 1").0.is_ok(), "{after}");
+            }
+        });
+    }
+
+    /// Nobody asks a statement without a time limit to stop: what is read
+    /// over and over for its length alone is refused, before it fills the
+    /// memory, and a long expression that is read once is not.
+    #[test]
+    fn a_reading_out_of_proportion_is_refused() {
+        on_a_stack(|| {
+            let signal = Arc::new(StatementCancel::new(None));
+            STATEMENT_CANCEL.sync_scope(signal, || {
+                assert!(parse(&vec!["1"; 20_000].join(" + "), &[]).is_ok());
+                assert_eq!(cancel::out_of_memory(), None);
+                assert!(parse(&nested("true", "(", " IN (true, false))", 40), &[]).is_err());
+                let ended = cancel::out_of_memory().expect("not refused");
+                assert!(ended.starts_with(crate::core::stack_limit::MESSAGE), "{ended}");
+                assert!(parse("1 + 1", &[]).is_err());
+            });
+            assert!(parse("1 + 1", &[]).is_ok());
+        });
+    }
+
+    /// A stored expression read for a write is read whole, also by a
+    /// statement whose reading has ended; and an ordinary amount of reading
+    /// is not counted as memory.
+    #[test]
+    fn a_step_that_may_not_end_reads_whole() {
+        on_a_stack(|| {
+            let signal = Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+            STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+                for _ in 0..2_000 {
+                    assert!(parse("1 + 1", &[]).is_ok());
+                }
+                assert_eq!(signal.holding(), 0);
+                assert!(parse(&nested("true", "(", " IN (true, false))", 40), &[]).is_err());
+                assert!(cancel::out_of_memory().is_some());
+                {
+                    let _whole = cancel::unbroken();
+                    assert_eq!(cancel::out_of_memory(), None);
+                    assert!(parse("1 + 1", &[]).is_ok());
+                }
+                assert!(cancel::out_of_memory().is_some());
+            });
+        });
+    }
+
+    /// One side of an IS DISTINCT that holds another is the same condition
+    /// read again as copied.
+    #[test]
+    fn a_nested_is_distinct_keeps_its_answer() {
+        let holds = |text: &str| eval_cond(&parse_cond(text, &[]).unwrap(), &Row::default(), &[]).unwrap();
+        assert!(holds("(1 IS DISTINCT FROM 2) IS DISTINCT FROM false"));
+        assert!(!holds("(1 IS DISTINCT FROM 2) IS DISTINCT FROM true"));
+        assert!(holds("NULL IS DISTINCT FROM (1 IS DISTINCT FROM 1)"));
+        assert!(holds("(NULL IS DISTINCT FROM 1) IS NOT DISTINCT FROM (1 IS DISTINCT FROM NULL)"));
+    }
+
+    /// The boolean a condition in parentheses is keeps its three values, and
+    /// what only looks like it is a CASE of its own.
+    #[test]
+    fn a_condition_as_a_value_keeps_its_three_values() {
+        let truth = |text: &str| matches!(parse(text, &[]).unwrap(), Expr::Truth(_));
+        assert!(truth("(1 = 2)"));
+        assert!(truth("CASE WHEN 1 = 2 THEN TRUE WHEN NOT (1 = 2) THEN FALSE END"));
+        assert!(!truth("CASE WHEN 1 = 2 THEN TRUE WHEN NOT (1 = 3) THEN FALSE END"));
+        assert!(!truth("CASE WHEN 1 = 2 THEN FALSE WHEN NOT (1 = 2) THEN TRUE END"));
+        assert!(!truth("CASE WHEN 1 = 2 THEN TRUE WHEN NOT (1 = 2) THEN FALSE ELSE FALSE END"));
     }
 }

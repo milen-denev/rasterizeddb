@@ -33,8 +33,33 @@ mod objects;
 mod relations;
 
 pub(crate) use built_in::{Needed, OID_BESIDE, function_named, function_oid_of, needed, operator_name, operator_oid, takes_an_oid, with_oids};
-pub(crate) use objects::{Described, ProcRow, UserTypes, mode_word, trigger_definition, typed_columns, view_columns, view_columns_in};
+pub(crate) use objects::{Described, ProcRow, UserTypes, mode_word, trigger_definition, typed_columns, view_columns_in};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
+
+/// [`objects::view_columns`] by each view's text alone: no subquery of one is
+/// run, so the answer is the same whatever the rows and whoever asks. A second
+/// time with constants of their types in the subqueries' places, for a view
+/// that NULLs there left without columns (as `pgwire::describe_by_text`).
+pub(crate) async fn view_columns(
+    database: &Arc<Database>,
+    views: &[crate::core::rql::views::ViewDef],
+    types: &UserTypes,
+) -> Vec<(String, Vec<Column>)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let left = StdArc::new(AtomicBool::new(false));
+    let by_text = |constants: bool| {
+        crate::core::rights::by_text(constants, left.clone(), Box::pin(objects::view_columns(database, views, types)))
+    };
+    let mut columns = by_text(false).await;
+    if left.load(Ordering::Relaxed) && columns.iter().any(|(_, c)| c.is_empty()) {
+        for (view, again) in by_text(true).await {
+            if let Some((_, c)) = columns.iter_mut().find(|(name, c)| *name == view && c.is_empty()) {
+                *c = again;
+            }
+        }
+    }
+    columns
+}
 
 /// `pg_catalog`'s oid.
 pub const NS_CATALOG: i64 = 11;
@@ -856,6 +881,7 @@ pub(crate) struct GrantRow {
 /// owner's are).
 fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<GrantRow> {
     use crate::core::rql::privileges::{self, ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
+    let acl = &*crate::core::rql::routine_rights::by_name(acl);
     let kind_of = |object: &str| -> Option<(&'static str, &'static [&'static str], String)> {
         if object.starts_with("@function:") {
             return crate::core::rql::routine_rights::listed(acl, object).map(|name| ("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
@@ -3019,12 +3045,8 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
             crate::auth::ROLE_TABLE
         );
         if let Some(purpose) = recognize_query_purpose(&sql) {
-            let response = executor::execute_as(
-                crate::core::mvcc::owner::OwnerKind::Auth,
-                purpose,
-                database.clone(),
-            )
-            .await;
+            let read = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone());
+            let response = crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, read).await;
             if response.first() == Some(&2)
                 && let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..])
             {
@@ -3225,7 +3247,11 @@ pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64
     // Another database: a superuser's to measure, as PostgreSQL's needs
     // CONNECT on it; on a server of tenants anyone else would learn of
     // theirs.
-    if !current && !crate::core::cancel::reader().is_some_and(|v| v.superuser) {
+    let administers = || {
+        crate::core::cancel::reader().is_some_and(|v| v.superuser)
+            && crate::core::policy_hooks::session_is_process_admin(&model.database)
+    };
+    if !current && !administers() {
         return Err(match name {
             Some(n) => format!("permission denied for database {n}"),
             None => "permission denied for that database".to_string(),

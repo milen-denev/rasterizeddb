@@ -700,6 +700,7 @@ fn evaluate_in(
     if let Some(name) = crate::core::rql::sequence::parse_nextval(text) {
         return Ok(match database {
             Some(database) => {
+                crate::core::rql::sequence_rights::ask_default(text, &name, database)?;
                 let next = crate::core::rql::sequence::next_checked(database, &name)?;
                 // An explicit sequence's values are its own; an implicit
                 // counter's take the shard id on a shard (B1a.9).
@@ -865,7 +866,9 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     // A `NUMERIC` with the places PostgreSQL gives it: `abs(20.0)` is 20.0.
     if matches!(db_type, DbType::DECIMAL | DbType::STRING | DbType::CHAR)
         && crate::core::rql::expr::static_type(&expr) == DbType::DECIMAL
-        && let Some(number) = crate::core::rql::expr::pg_numeric(&expr, &crate::core::row::row::Row::default(), &[])?
+        && let Some(number) = crate::core::rql::sequence_rights::stored(text, || {
+            crate::core::rql::expr::pg_numeric(&expr, &crate::core::row::row::Row::default(), &[])
+        })?
     {
         return Ok(match number.map(|number| number.to_text()) {
             None => "NULL".to_string(),
@@ -873,7 +876,9 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
             Some(number) => format!("'{number}'"),
         });
     }
-    let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
+    let value = crate::core::rql::sequence_rights::stored(text, || {
+        crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])
+    })?;
     let crate::core::rql::expr::Value::Data { bytes, db_type: made } = &value else {
         return Ok("NULL".to_string());
     };
@@ -928,6 +933,20 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         text
     } else {
         format!("'{}'", text.replace('\'', "''"))
+    })
+}
+
+/// The text of `expression` when it reads no row, `None` for its NULL; an
+/// error when it is no such constant.
+pub(crate) fn constant_text(expression: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::expr::{Value, coerce_to_public, eval, parse};
+    let value = eval(&parse(&cstring_free(expression), &[])?, &crate::core::row::row::Row::default(), &[])?;
+    Ok(match value {
+        Value::Data { .. } => match coerce_to_public(value, &DbType::STRING) {
+            Value::Data { bytes, .. } => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::Null => None,
+        },
+        Value::Null => None,
     })
 }
 

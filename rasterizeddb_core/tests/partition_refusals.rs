@@ -102,6 +102,12 @@ async fn partitioning_syntax_is_refused_and_writes_no_catalogue_row_body() {
             "CREATE TABLE pt_dollar (k INT NOT NULL, s TEXT NOT NULL, CHECK (s <> $$($$)) \
              PARTITION BY HASH (k)",
         ),
+        // Block comments nest, so the `(` is comment and the trailer is not.
+        (
+            "pt_nested_comment",
+            "CREATE TABLE pt_nested_comment (k INT NOT NULL) /* x /* y */ ( */ \
+             PARTITION BY HASH (k)",
+        ),
     ] {
         run(&db, sql)
             .await
@@ -149,12 +155,6 @@ async fn partitioning_syntax_is_refused_and_writes_no_catalogue_row_body() {
             "CREATE TABLE pt_child_cols PARTITION OF pt_parent (id NOT NULL) \
              FOR VALUES WITH (MODULUS 4, REMAINDER 1)",
         ),
-        // Block comments nest, so the `(` is comment and the trailer is not.
-        (
-            "pt_nested_comment",
-            "CREATE TABLE pt_nested_comment (k INT NOT NULL) /* x /* y */ ( */ \
-             PARTITION BY HASH (k)",
-        ),
         // A name no shape-match would recognise.
         (
             "pt-dash",
@@ -186,7 +186,6 @@ async fn partitioning_syntax_is_refused_and_writes_no_catalogue_row_body() {
             && (lower.contains("partition") || lower.contains("table inheritance"));
         let expected = match table {
             "pt_unclosed" => syntax,
-            "pt_nested_comment" => syntax || unsupported,
             _ => unsupported,
         };
         assert!(

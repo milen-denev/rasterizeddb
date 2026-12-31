@@ -74,6 +74,61 @@ async fn a_refused_login_does_not_say_what_is_missing() {
     assert_eq!(no_role, wrong.map(|e| e.replace("root", "ana")));
 }
 
+/// Sends `password` as `user` where the password itself or its md5 is asked
+/// for: the refusal, or `None` when let in.
+async fn send_password(catalog: &Arc<DatabaseCatalog>, method: AuthMethod, quiet: bool, user: &str, password: &str) -> Option<String> {
+    let config = AuthConfig { method, ..AuthConfig::default() };
+    let parameters = HashMap::from([("user".to_string(), user.to_string())]);
+    let database = catalog.get("postgres");
+    let (mut server, mut client) = tokio::io::duplex(1 << 16);
+    let serve = authenticate(catalog, "postgres", database.as_ref(), &mut server, &parameters, &config, None, quiet);
+    let ask = async {
+        let asked = body(&mut client).await;
+        let mut sent = match method {
+            AuthMethod::Md5 => {
+                use md5::{Digest, Md5};
+                // md5(md5(password || user) || salt), the salt after the code.
+                let inner = crate::auth::md5_verifier(user, password).to_stored();
+                let mut outer = Md5::new();
+                outer.update(&inner.as_bytes()[3..]);
+                outer.update(&asked[4..]);
+                let digest: String = outer.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                format!("md5{digest}").into_bytes()
+            }
+            _ => password.as_bytes().to_vec(),
+        };
+        sent.push(0);
+        answer(&mut client, &sent).await;
+    };
+    let (served, ()) = tokio::join!(serve, ask);
+    served.err().map(|e| format!("{:?}: {e}", e.kind()))
+}
+
+/// A role with no password has none, not an empty one: it is refused as a
+/// role that is not there and as a wrong password are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_without_a_password_does_not_log_in_with_an_empty_one() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(10_000);
+    for method in [AuthMethod::Password, AuthMethod::Md5] {
+        let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
+        let default = catalog.get("postgres").expect("the default database");
+        crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), method).await.expect("roles");
+        for sql in ["CREATE ROLE bare LOGIN", "CREATE ROLE cleared LOGIN PASSWORD 'x'", "ALTER ROLE cleared PASSWORD NULL"] {
+            let statement = crate::auth::parse_role_statement(sql).expect("a role statement").expect("parsed");
+            crate::auth::execute_role_statement(&default, statement, method).await.expect(sql);
+        }
+        for quiet in [false, true] {
+            assert_eq!(send_password(&catalog, method, quiet, "root", "rootpw").await, None, "{method:?}");
+            for user in ["root", "bare", "cleared", "nobody"] {
+                let refused = send_password(&catalog, method, quiet, user, "").await;
+                let expected = format!("PermissionDenied: password authentication failed for user \"{user}\"");
+                assert_eq!(refused, Some(expected), "{method:?}, quiet {quiet}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_session_cannot_ask_for_more_time_than_its_tenant_has() {
     assert_eq!(bounded_timeout(Some(500), Some(1000)), Some(500));

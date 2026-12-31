@@ -821,6 +821,22 @@ pub async fn ensure_role_catalogue(
     bootstrap_password: Option<&str>,
     method: AuthMethod,
 ) -> Result<(), String> {
+    let work = Box::pin(make_role_catalogue(database, bootstrap_user, bootstrap_password, method));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// The longest a write of a database's start waits for a lock. It runs before
+/// a client can connect, and what holds the lock may be a prepared
+/// transaction, which only a client ends.
+const START_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`ensure_role_catalogue`], whatever its waits.
+async fn make_role_catalogue(
+    database: &rclite::Arc<crate::core::database::Database>,
+    bootstrap_user: &str,
+    bootstrap_password: Option<&str>,
+    method: AuthMethod,
+) -> Result<(), String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
 
     async fn run(
@@ -1147,6 +1163,12 @@ pub async fn prepare_owners(database: &rclite::Arc<crate::core::database::Databa
         }))
         .await;
     }
+    let work = Box::pin(give_owners(database, bootstrap_user));
+    crate::core::cancel::locks_at_most(START_LOCK_WAIT, work).await
+}
+
+/// [`prepare_owners`], whatever its waits.
+async fn give_owners(database: &rclite::Arc<crate::core::database::Database>, bootstrap_user: &str) {
     let owner = database_owner(database, bootstrap_user).await;
     if let Err(e) = crate::core::rql::privileges::assign_owners(database, &owner).await {
         log::warn!(
@@ -2002,21 +2024,32 @@ impl Drop for RoleSlot {
     }
 }
 
+/// Whether `role`, which authenticated, may open a session in `database`:
+/// refused without CONNECT on it (42501), and past its `VALID UNTIL` when a
+/// password was proven (28P01, as PostgreSQL's). A superuser is held to
+/// neither, as in PostgreSQL. Returned is its `CONNECTION LIMIT`.
+pub async fn role_may_connect(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    superuser: bool,
+    by_password: bool,
+) -> Result<Option<u64>, (&'static str, String)> {
+    match superuser {
+        true => Ok(None),
+        false => Ok(may_open(database, role, by_password).await?.conn_limit),
+    }
+}
+
 /// Admits a session that authenticated as `role` (roles plan R2): refused
-/// past its `VALID UNTIL` when a password was proven (28P01, as
-/// PostgreSQL's), or beyond its `CONNECTION LIMIT` (53300). A superuser is
-/// held to neither limit, as in PostgreSQL. A role with no limit counts
-/// nothing, so the common case takes no lock.
+/// as [`role_may_connect`] says, or beyond its `CONNECTION LIMIT` (53300). A
+/// role with no limit counts nothing, so the common case takes no lock.
 pub async fn admit_role_login(
     database: &rclite::Arc<crate::core::database::Database>,
     role: &str,
     superuser: bool,
     by_password: bool,
 ) -> Result<RoleSlot, (&'static str, String)> {
-    if superuser {
-        return Ok(RoleSlot(None));
-    }
-    let Some(limit) = may_open(database, role, by_password).await?.conn_limit else {
+    let Some(limit) = role_may_connect(database, role, superuser, by_password).await? else {
         return Ok(RoleSlot(None));
     };
     let key = (database.name.clone(), role.to_string());
@@ -2141,6 +2174,10 @@ pub async fn role_settings(database: &rclite::Arc<crate::core::database::Databas
             .collect()
     };
     let mut settings = kept(role);
+    // What a tenant sets for its database is not the operator's sessions'.
+    if crate::core::policy_hooks::tenancy().is_operator_role(role) {
+        return settings;
+    }
     for (param, value) in kept(DATABASE_SETTINGS) {
         if !settings.iter().any(|(p, _)| *p == param) {
             settings.push((param, value));
@@ -2176,7 +2213,9 @@ async fn drop_role_privileges(
         names.push(folded);
     }
     let rows = privileges::load(database, tx).await?;
-    let owned: Vec<&str> = rows
+    // (Of a function's overloads, each that has an owner of its own.)
+    let named = crate::core::rql::routine_rights::by_name(&rows);
+    let owned: Vec<&str> = named
         .iter()
         // Every object's OWNER row: a function's, a type's or a domain's
         // (`@kind:name`) too. Skipped, a role owning only a function was

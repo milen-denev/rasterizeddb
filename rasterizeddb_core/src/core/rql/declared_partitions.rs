@@ -58,7 +58,7 @@ use crate::core::rql::nullable;
 /// The per-database system table of parents and partitions.
 pub const PART_TABLE: &str = "__rdb_partitions";
 
-pub(crate) const PART_TABLE_DDL: &str = "CREATE TABLE __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
+pub(crate) const PART_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_partitions (name TEXT PRIMARY KEY, parent TEXT NOT NULL, \
      strategy TEXT NOT NULL, key_column TEXT NOT NULL, bound TEXT NOT NULL, recipe TEXT NOT NULL)";
 
 /// How long the names read from the catalogue table are trusted; as
@@ -1818,7 +1818,7 @@ pub(crate) fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => {
                 let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
                 tokio::spawn(crate::core::statement_clock::as_the_session(work))

@@ -125,7 +125,10 @@ async fn a_table_left_unopened_at_start_holds_forgetting_back() {
 }
 
 /// The same for a table on a storage location that is missing for a while.
-#[cfg(feature = "storage_pools")]
+///
+/// Unix only: Windows does not rename a directory while a file in it is open,
+/// and this process keeps handles of the files it has read.
+#[cfg(all(unix, feature = "storage_pools"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_table_on_a_missing_location_holds_forgetting_back() {
     let base = tempfile::tempdir().unwrap();

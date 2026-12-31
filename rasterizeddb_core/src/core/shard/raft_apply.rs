@@ -52,6 +52,11 @@ static RAFT: std::sync::OnceLock<(super::raft_group::Group, u64, Arc<DatabaseCat
 
 /// Installs the running group; once, at start.
 pub fn install(group: super::raft_group::Group, node: u64, catalog: Arc<DatabaseCatalog>) {
+    for db in catalog.all() {
+        if db.location.as_deref().is_some_and(|dir| std::path::Path::new(dir).join(MEMBER_ONLY_FILE).exists()) {
+            MEMBER_ONLY.insert(db.id);
+        }
+    }
     let _ = RAFT.set((group, node, catalog));
     capture::activate();
     crate::core::rql::sequence::others_count();
@@ -523,8 +528,9 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     confirm_read(group).await
 }
 
-/// How long [`just_elected`] waits for an apply that does not move. What it
-/// is at may wait for a lock of the very transaction that waits here.
+/// How long [`just_elected`] and `log_settled` wait for an apply that does
+/// not move. What it is at may wait for a lock of the very transaction that
+/// waits here.
 #[cfg(not(test))]
 const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(test)]
@@ -577,9 +583,8 @@ pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
     run_block(just_elected(group)).map_err(std::io::Error::other)
 }
 
-/// Whether another member of this replica's group keeps the data: a witness
-/// keeps the log alone.
-#[cfg(feature = "sharding_2pc")]
+/// Whether another member of the group holds data: a voter that is no witness,
+/// or a learner. As of the last turn of the group's loop.
 pub fn others_hold_data() -> bool {
     RAFT.get().is_some_and(|(group, _, _)| group.status().others_hold_data)
 }
@@ -589,6 +594,188 @@ pub fn others_hold_data() -> bool {
 /// gone, and it would read without them.
 pub fn block_ended(db: &Database, tx: TxId) -> Option<String> {
     super::certified::is_doomed(db.id, db.transactions.top_level(tx)).then(|| super::certified::doom_error().to_string())
+}
+
+/// Before `what` gives this member a database the others have not, or puts
+/// another one in the place of one they have. The log carries the changes of
+/// databases, not which there are: the first entry of one it has not halts a
+/// member, and again after each restart.
+pub fn admits_database_change(what: &str) -> Result<(), String> {
+    if !others_hold_data() {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} is not supported in a Raft group with other data members: the group does not replicate which databases there are, \
+         and a member halts at a change of one it has not"
+    ))
+}
+
+/// The newest entry of each database this member has met since it started:
+/// the log it has is read again at a start.
+static NEWEST: std::sync::LazyLock<dashmap::DashMap<String, Index>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn note_entry(database: &str, index: Index) {
+    if let Some(mut newest) = NEWEST.get_mut(database) {
+        *newest = index;
+        return;
+    }
+    NEWEST.insert(database.to_string(), index);
+}
+
+/// Which entries of the log are of databases that this member dropped, or made
+/// again since: beside the log, a line each, `<earlier> <dropped> <name>`
+/// ([`Earlier`]).
+const EARLIER_FILE: &str = "earlier_databases";
+
+/// What this member knows of the databases of one name that it had before.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Earlier {
+    /// Entries through this one are of a database before the one made last.
+    earlier: Index,
+    /// The last entry when that one was dropped, 0 while it was not.
+    dropped: Index,
+}
+
+/// Held over a change of [`EARLIER_FILE`], and how many changes there were: a
+/// machine reads it again after one.
+static EARLIER_CHANGES: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn load_earlier(root: &std::path::Path) -> Result<HashMap<String, Earlier>, String> {
+    let path = super::raft_snapshot::raft_dir(root).join(EARLIER_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut known = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let mut number = || parts.next().and_then(|p| p.parse::<Index>().ok());
+        let (Some(earlier), Some(dropped)) = (number(), number()) else {
+            return Err(format!("{}: \"{line}\" is no line of it", path.display()));
+        };
+        let Some(name) = parts.next() else {
+            return Err(format!("{}: \"{line}\" names no database", path.display()));
+        };
+        known.insert(name.to_string(), Earlier { earlier, dropped });
+    }
+    Ok(known)
+}
+
+/// Before the only member with data drops its database `name`, whose files go
+/// next: the log keeps the entries of it, and each restart reads them again.
+/// (One of several is refused such a drop, [`admits_drop`].)
+pub(crate) fn note_dropped(root: &std::path::Path, name: &str) -> Result<(), String> {
+    note_earlier(root, name, |known, last| known.dropped = known.dropped.max(last))
+}
+
+/// Before the only member with data makes a database `name`: the entries so far
+/// are not of it, but of one of the name before it.
+pub(crate) fn note_made(root: &std::path::Path, name: &str) -> Result<(), String> {
+    note_earlier(root, name, |known, last| *known = Earlier { earlier: known.earlier.max(last), dropped: 0 })
+}
+
+fn note_earlier(root: &std::path::Path, name: &str, change: impl FnOnce(&mut Earlier, Index)) -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    let s = group.status();
+    if s.others_hold_data {
+        return Ok(());
+    }
+    let last = s.last_index.max(NEWEST.get(name).map_or(0, |newest| *newest));
+    let mut changes = EARLIER_CHANGES.lock().unwrap();
+    let mut known = load_earlier(root)?;
+    change(known.entry(name.to_string()).or_default(), last);
+    // The log has none of the entries before its beginning.
+    known.retain(|of, k| of == name || k.earlier.max(k.dropped) > s.snapshot_index);
+    let mut lines: Vec<String> = known.iter().map(|(of, k)| format!("{} {} {of}\n", k.earlier, k.dropped)).collect();
+    lines.sort();
+    super::raft_snapshot::write_durably(&super::raft_snapshot::raft_dir(root), EARLIER_FILE, lines.concat().as_bytes())?;
+    *changes += 1;
+    Ok(())
+}
+
+/// Before `database` is dropped here. While the log has entries of it, this
+/// member would halt at them when it starts again.
+pub fn admits_drop(database: &str) -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    let s = group.status();
+    if !s.others_hold_data || NEWEST.get(database).is_none_or(|newest| *newest <= s.snapshot_index) {
+        return Ok(());
+    }
+    Err(format!(
+        "database \"{database}\" cannot be dropped in a Raft group with other data members while the group's log has changes of it: \
+         this member would halt at them when it is started again"
+    ))
+}
+
+/// Beside a database made in a certified group as this member's alone, a
+/// branch: it is read here, and not written.
+const MEMBER_ONLY_FILE: &str = "rdb_member_only";
+static MEMBER_ONLY: std::sync::LazyLock<DashSet<u64>> = std::sync::LazyLock::new(DashSet::new);
+
+/// `db`, just made here, is of this member alone while others hold data.
+pub fn keep_to_member(db: &Database) {
+    MEMBER_ONLY.insert(db.id);
+    if let Some(location) = db.location.as_deref()
+        && let Err(e) = std::fs::File::create(std::path::Path::new(location).join(MEMBER_ONLY_FILE)).and_then(|file| file.sync_all())
+    {
+        log::warn!("\"{}\" is this member's alone, which could not be written beside it: after a restart it takes writes ({e})", db.name);
+    }
+}
+
+/// Whether [`keep_to_member`] was called for database `db`.
+pub fn is_member_only(db: u64) -> bool {
+    !MEMBER_ONLY.is_empty() && MEMBER_ONLY.contains(&db)
+}
+
+/// `Ok` once an entry proposed now is applied here (certified mode, from any
+/// member): what this node proposed before, with no answer or before a
+/// restart, is applied by then, or never will be. A read point does not say
+/// that: the leader may have an entry it has not committed yet.
+///
+/// The entry is one no member does anything for, those of releases before
+/// 1.2.10 included: no index reaches its snapshot, so its certification fails
+/// everywhere.
+#[cfg(feature = "sharding_2pc")]
+pub fn log_settled() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    not_halted(group)?;
+    let nothing = Command {
+        origin_node: 0,
+        origin_tx: 0,
+        database: String::new(),
+        ops: Vec::new(),
+        cert: Some(super::certify::Cert { snapshot: u64::MAX, keys: Vec::new() }),
+        clock: 0,
+    };
+    run_block(applied_here(group, capture::encode(&nothing)))
+}
+
+/// Proposes `command` and waits until it is applied here, for as long as the
+/// apply moves.
+#[cfg(feature = "sharding_2pc")]
+async fn applied_here(group: &super::raft_group::Group, command: Vec<u8>) -> Result<(), String> {
+    const TURN: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut answer = std::pin::pin!(group.propose_any(command));
+    let mut applied = group.status().applied;
+    let mut moved = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(TURN, answer.as_mut()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => return Err(format!("57P03: the replication group did not order an entry of this node ({e:?}); retry")),
+            Err(_) => {}
+        }
+        let now = group.status().applied;
+        if now != applied {
+            applied = now;
+            moved = tokio::time::Instant::now();
+        } else if moved.elapsed() >= APPLY_STALL {
+            return Err(format!(
+                "57P03: this replica still applies its log, which has stood at entry {applied} for {} s; retry",
+                APPLY_STALL.as_secs()
+            ));
+        }
+    }
 }
 
 /// An entry the group has committed met `blocker`, a transaction of a
@@ -661,6 +848,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     if repeats {
         return Err(std::io::Error::other(crate::core::rql::sequence_catalog::IDS_REPEAT));
     }
+    let ops = capture::without_dropped_rows(ops);
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
@@ -990,6 +1178,8 @@ pub struct ShardMachine {
     /// The last snapshot installed here, if any: whose copy the data is,
     /// and below which transaction ids its outcomes are that copy's.
     installed: Option<super::raft_snapshot::Installed>,
+    /// What [`EARLIER_FILE`] has, as of so many changes of it.
+    earlier: Option<(u64, HashMap<String, Earlier>)>,
 }
 
 impl ShardMachine {
@@ -1011,6 +1201,7 @@ impl ShardMachine {
             checkpoints: std::collections::VecDeque::new(),
             checkpoint_every: (log_keep / 4).max(1),
             installed,
+            earlier: None,
         })
     }
 
@@ -1234,8 +1425,11 @@ async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
     // there before `has_table` says so, and a plain CREATE halted the
     // replica on "Table already exists" (`leader-failover`), while taking
     // "made it" for "nothing applied" would apply every entry again.
+    // This replica's own, so not sent to its replication peers: under strict
+    // replication the statement waited for one, and failed with no answer.
     if !db.has_table(APPLIED_TABLE) {
-        exec(db, &format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
+        let made = format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)");
+        crate::replication::Replication::local_only(exec(db, &made, None)).await?;
     }
     // Counted here, the indexes of a log that is gone would pass over the
     // new group's first entries.
@@ -1551,10 +1745,39 @@ impl ShardMachine {
         super::raft_snapshot::restart()
     }
 
+    /// Whether entry `index` is of a database that this member itself dropped:
+    /// a restart meets it again. One that is not here for another reason has
+    /// lost rows.
+    fn is_of_a_dropped_database(&mut self, index: Index, c: &Command) -> Result<bool, String> {
+        let changes = *EARLIER_CHANGES.lock().unwrap();
+        if self.earlier.as_ref().is_none_or(|(as_of, _)| *as_of != changes) {
+            self.earlier = Some((changes, load_earlier(&self.root)?));
+        }
+        let known = self.earlier.as_ref().and_then(|(_, known)| known.get(&c.database)).copied();
+        // (Here with its drop noted: a crash came between the two.)
+        if self.catalog.get(&c.database).is_some() {
+            return Ok(known.is_some_and(|k| index <= k.earlier));
+        }
+        // So it may be with one that is not open, whose files are here: it was
+        // not dropped.
+        if known.is_none_or(|k| index > k.earlier) && crate::core::database::catalog::has_files(&self.root, &c.database) {
+            return Ok(false);
+        }
+        Ok(match known {
+            Some(k) if index <= k.earlier.max(k.dropped) => true,
+            // Made since, and not dropped again.
+            Some(k) if k.dropped == 0 => false,
+            // Dropped by a release before 1.2.10, which noted nothing here, or
+            // this entry came while it was dropped.
+            _ => c.origin_node == self.node && crate::core::database::catalog::was_dropped(&self.root, &c.database),
+        })
+    }
+
     async fn apply_command(&mut self, index: Index, c: Command) -> Result<(), String> {
         if c.clock != 0 {
             super::clock::observe(c.clock);
         }
+        note_entry(&c.database, index);
         // Certified: the verdict first, on every node, for every entry
         // (replayed ones too, so the window is the one every node holds).
         let mut foreign_keys: Option<Vec<super::certify::Key>> = None;
@@ -1586,6 +1809,10 @@ impl ShardMachine {
         }
         // The leader's own, still waiting: its transaction commits the rows.
         if c.origin_node == self.node && claimed_by_its_session(index, &c) {
+            return Ok(());
+        }
+        if self.is_of_a_dropped_database(index, &c)? {
+            log::debug!("raft apply: entry {index} is of a database {} dropped here", c.database);
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -1692,7 +1919,7 @@ impl ShardMachine {
                 .collect();
             log::debug!("certified: entry {index} applies here after {waited} ms of waiting for own commits");
             let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
-            super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
+            super::certified::doom_conflicting(&db, index, keys, if schema_change { None } else { Some(&tables) });
         }
         // A certified entry passed on every node, so it must apply: a write
         // conflict with a local transaction (one dooming did not find, or
@@ -1715,6 +1942,17 @@ impl ShardMachine {
         {
             log::warn!("the partitions of {} could not be read: {e}", c.database);
         }
+        // The tables the entry drops, and where: a drop is not undone when the
+        // rest of the entry fails.
+        let dropped: Vec<(usize, String)> = c
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op {
+                Op::Ddl { sql } => super::entry_text::dropped_table(sql).map(|table| (at, table)),
+                _ => None,
+            })
+            .collect();
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let again = !self.past_first.contains(&c.database);
         let mut attempt = 0;
@@ -1729,12 +1967,16 @@ impl ShardMachine {
             APPLYING.insert((db.id, tx));
             // With whom its writes conflicted: not every message names it (a
             // key being written, a row locked only).
-            let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(past_prepared(&db, tx, async {
+            let mut writes = std::pin::pin!(crate::core::rql::conflict_wait::capture(super::ownership::as_replica(past_prepared(&db, tx, async {
                 let mut by_value = super::column_rows::Rows::new(&db, tx);
                 let mut nameless = Nameless::default();
                 super::column_rows::past_layouts(&db, &c.ops, tx).await;
                 for (at, op) in c.ops.iter().enumerate() {
                     match op {
+                        // Tried again after its drop, or handed out again
+                        // after a crash there: the table is gone already.
+                        Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } | Op::DeleteRows { table, .. }
+                            if dropped.iter().any(|(drop, name)| at < *drop && name == table) && db.relation(table).is_none() => {}
                         Op::Insert { table, row } => {
                             by_value.hold(table).await?;
                             if !by_value.keep(table, row) {
@@ -1809,8 +2051,23 @@ impl ShardMachine {
                 }
                 by_value.committed().await;
                 Ok::<(), String>(())
-            })))
-            .await;
+            }))));
+            // A schema change waits for its table's lock. A transaction that
+            // took it since the look above, and is proposed, waits for this
+            // entry in turn: looked for again.
+            const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+            let waits_for = foreign_keys.as_ref().filter(|_| c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })));
+            let (result, met) = loop {
+                tokio::select! {
+                    biased;
+                    done = writes.as_mut() => break done,
+                    _ = tokio::time::sleep(LOOK_AGAIN), if waits_for.is_some() => {
+                        if let Some(keys) = waits_for {
+                            super::certified::doom_conflicting(&db, index, keys, None);
+                        }
+                    }
+                }
+            };
             let Err(e) = result else {
                 APPLYING.remove(&(db.id, tx));
                 break (tx, owner);
@@ -1877,7 +2134,7 @@ impl ShardMachine {
                     })
                     .collect();
                 let schema_change = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
-                super::certified::doom_conflicting(&db, keys, if schema_change { None } else { Some(&tables) });
+                super::certified::doom_conflicting(&db, index, keys, if schema_change { None } else { Some(&tables) });
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };

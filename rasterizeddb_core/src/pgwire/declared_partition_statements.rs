@@ -393,12 +393,35 @@ fn column_only_refusal(options: &crate::core::rql::analytics::Options, schema: &
 
 /// Runs `sql` as this session's own, with the parent rewrites off: a
 /// statement this module wrote for a table by its own name.
-
 async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
     let was = std::mem::replace(&mut state.partition_internal, true);
     let ran = if ddl { run_internal_ddl(database, state, sql).await } else { run_internal(database, state, sql).await };
     state.partition_internal = was;
     Ok(ran?.map_err(engine))
+}
+
+/// Runs `sql`, a part of the parent's own DDL, for a new partition: a
+/// client's text, also where the analytics job makes the partition. What its
+/// expressions read, and the functions they call, is asked of the table's
+/// owner then: a function may have been replaced since the parent was made.
+/// For a superuser's table, of the owners of the functions.
+async fn run_recipe(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<(), Failure>> {
+    if state.engines_job {
+        let refusal = match state.principal.may_administer() {
+            true => Box::pin(privilege_statements::bodies_of_owners_refusal(database, state.current_tx(), sql)).await,
+            false => Box::pin(privilege_statements::ddl_reads_refusal(database, state, true, sql)).await,
+        };
+        if let Some((code, message)) = refusal {
+            return Ok(Err(refuse(code, message)));
+        }
+    }
+    let was = std::mem::replace(&mut state.system_catalog, false);
+    // (The job's still: a function it runs, runs as its owner.)
+    let filled = std::mem::replace(&mut state.fills, state.engines_job.then(String::new));
+    let ran = run_plain(database, state, sql, true).await;
+    state.fills = filled;
+    state.system_catalog = was;
+    Ok(ran?.map(|_| ()))
 }
 
 // ---------------------------------------------------------------------------
@@ -478,8 +501,11 @@ async fn evaluate(
     for chunk in expressions.chunks(VALUES_PER_QUERY) {
         let items: Vec<String> = chunk.iter().map(|(e, cast)| format!("CAST(({e}) AS {cast})")).collect();
         let sql = format!("SELECT {}", items.join(", "));
-        let ran = if client { query_as_caller(database, state, &sql, &[]).await? } else { query(database, state, &sql).await? };
-        match ran {
+        // (Its calls were read with the statement it is of.)
+        let around = state.body_writers.replace(Vec::new());
+        let ran = if client { query_as_caller(database, state, &sql, &[]).await } else { query(database, state, &sql).await };
+        state.body_writers = around;
+        match ran? {
             Ok(rows) => {
                 let mut row = rows.rows.into_iter().next().unwrap_or_default();
                 row.resize(chunk.len(), None);
@@ -796,6 +822,21 @@ where
         crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
         return send_command_complete(stream, tag).await;
     }
+    // Its table is made by a step of its own, past the guards that keep a
+    // table from a view's or a sequence's name (`catalog_guards`).
+    if let Statement::CreateParent { name, if_not_exists, .. } | Statement::CreatePartition { name, if_not_exists, .. } = &statement
+        && state.role_rights()
+    {
+        match Box::pin(sequence_statements::taken_for_a_table(database, state, name)).await {
+            Ok(false) => {}
+            Ok(true) if *if_not_exists => {
+                crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+                return send_command_complete(stream, tag).await;
+            }
+            Ok(true) => return fail_statement(state, stream, "42P07", &format!("relation \"{name}\" already exists")).await,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        }
+    }
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
@@ -955,7 +996,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 let own = dp::retarget(&dp::without_identity_options(statement), &loaded.parent.name, &name);
                 // A JSON column is kept as the parent keeps it.
                 let whole = !loaded.schema.json_columns.iter().any(|c| !c.is_deleted);
-                let made = by_the_server(run_plain(database, state, &own, true));
+                let made = by_the_server(run_recipe(database, state, &own));
                 step!(crate::core::rql::json_map::storing_whole(whole, made).await?);
             }
             // The parent's sequences number every partition's rows: a
@@ -1502,7 +1543,10 @@ where
         // Before the catalogue guards, which hold the owner's check.
         None if state.role_rights() => {
             let refusal = match privilege_statements::check(database, state, stmt).await {
-                None => Box::pin(super::policy_paths::called_refusal(database, state, stmt)).await,
+                None => match Box::pin(super::policy_paths::called_refusal(database, state, stmt)).await {
+                    None => Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await,
+                    refusal => refusal,
+                },
                 refusal => refusal,
             };
             refusal.map(|(code, message)| (code.to_string(), message))
@@ -3091,6 +3135,10 @@ fn plan_into(
     parents: &[Loaded],
     uses: &mut Vec<(String, TableMode)>,
 ) -> Result<Option<Rewrite>, Failure> {
+    // A partition written below that is refused is told of by these names.
+    if let Some(rights) = &state.rights {
+        parents.iter().for_each(|l| rights.note_written_out(&l.parent.name));
+    }
     // Planned here every time: never from a parse learned for the parent.
     crate::core::rql::prepared::note_rewritten();
     let of = |name: &str| parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(name));

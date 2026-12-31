@@ -430,7 +430,7 @@ async fn an_answer_nobody_reads_is_held_until_its_connection_is_closed() {
         let (running, count) = (server.clone(), held.clone());
         let task = tokio::spawn(async move {
             running
-                .run_with_closable_session(
+                .run_with_answers(
                     count,
                     |_: &Arc<AtomicU64>, _: &Arc<Principal>, _: &rastcp::server::ConnectionInfo, _: rastcp::server::ConnectionCloser| (),
                     |count: Arc<AtomicU64>, _: Arc<Principal>, _: Arc<()>, _: Vec<u8>| async move {

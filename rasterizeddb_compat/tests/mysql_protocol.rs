@@ -371,9 +371,11 @@ async fn mysql_driver_end_to_end() {
     assert_eq!(n, 1);
 
     // Databases: CREATE DATABASE, then a connection to it, then USE.
+    // A database is made from the default one (1142 in another).
     c.execute("CREATE DATABASE IF NOT EXISTS shop")
         .await
         .unwrap();
+    c.execute("CREATE DATABASE other").await.unwrap();
     let mut c3 = sqlx::MySqlConnection::connect(&mysql_url(&s, "shop", "required"))
         .await
         .unwrap();
@@ -384,6 +386,17 @@ async fn mysql_driver_end_to_end() {
         .await
         .unwrap();
     assert_eq!(db, "shop");
+    // A write that names a table of another database is refused: it wrote
+    // this one's table of that name. So is a name that is no database's.
+    c.execute("INSERT INTO shop.t VALUES (1)").await.unwrap();
+    assert!(c.execute("UPDATE nosuch.t SET a = 2").await.is_err());
+    assert_eq!(code(&c.execute("CREATE DATABASE third").await.unwrap_err()).0, Some(1142));
+    for sql in ["UPDATE other.t SET a = 3", "DELETE FROM other.t", "INSERT INTO other.t VALUES (4)", "DROP TABLE other.t"] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    let kept: Vec<i32> = sqlx::query_scalar("SELECT a FROM t").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [1]);
 
     c.close().await.unwrap();
     c2.close().await.unwrap();
@@ -2399,6 +2412,24 @@ async fn mysql_point_reads_take_the_express_lane() {
     }
 }
 
+/// Breaks when a call at the head of an item of an `INSERT … SELECT` without
+/// a FROM is stored for the whole item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_insert_select_without_from_stores_whole_items() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE due (id INT PRIMARY KEY, at DATETIME, t VARCHAR(80))").await.unwrap();
+    for sql in [
+        "INSERT INTO due (id, at) SELECT 1, NOW() + INTERVAL 1 DAY",
+        "INSERT INTO due (id, at) SELECT 2, NOW() + INTERVAL 1 DAY FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM due WHERE id = 2)",
+        "INSERT INTO due (id, t) SELECT 3, CONCAT(UUID(), 'abc')",
+    ] {
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let row = c.fetch_one("SELECT SUM(at > NOW() + INTERVAL 23 HOUR), MAX(CHAR_LENGTH(t)) FROM due").await.unwrap();
+    assert_eq!([cell(&row, 0), cell(&row, 1)], ["2", "39"]);
+}
+
 /// `IFNULL(d, '')` over a date is no refusal here, though the PostgreSQL
 /// protocol refuses `coalesce(d, '')`, and `'today'` is no date: MySQL has
 /// no such word.
@@ -3346,6 +3377,23 @@ async fn mysql_a_write_takes_the_rows_mysql_takes() {
     assert_eq!(done.rows_affected(), 1);
     let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
     assert_eq!(v, 41);
+    // A boolean column is one where a condition reads it, whatever it was given.
+    c.execute("CREATE TABLE lwb (id INT PRIMARY KEY, a BOOLEAN, b BOOLEAN, n INT, label VARCHAR(9))").await.unwrap();
+    c.execute("INSERT INTO lwb VALUES (1, 0, 0, 3, '')").await.unwrap();
+    for (list, on) in [
+        ("a = 1, label = IF(a, 'on', 'off')", true),
+        ("a = NOT (n > 5), label = IF(a, 'on', 'off')", true),
+        ("a = !(n < 5), label = IF(a, 'on', 'off')", false),
+        ("a = (n > 1) AND (n < 3), label = IF(a, 'on', 'off')", false),
+        ("a = 0, b = NOT a, label = IF(b, 'on', 'off')", true),
+        ("a = 1, label = IF(a AND n BETWEEN 1 AND 5, 'on', 'off')", true),
+        ("a = 1, label = IF(n BETWEEN 4 AND 5 AND a, 'on', 'off')", false),
+        ("a = 1, b = a AND n BETWEEN 1 AND 5, label = IF(b, 'on', 'off')", true),
+    ] {
+        c.execute(sqlx::AssertSqlSafe(format!("UPDATE lwb SET {list} WHERE id = 1"))).await.unwrap();
+        let label: String = sqlx::query_scalar("SELECT label FROM lwb WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(label, if on { "on" } else { "off" }, "{list}");
+    }
     // The row a key met is assigned so too.
     for (list, row) in [
         ("a = a + 1, v = a", (41, 41)),
@@ -3399,4 +3447,49 @@ async fn mysql_a_write_takes_the_rows_mysql_takes() {
     sqlx::query("UPDATE lj_a SET x = x + ?").bind(1).execute(&mut c).await.unwrap();
     let x: Vec<i32> = sqlx::query_scalar("SELECT x FROM lj_a ORDER BY id").fetch_all(&mut c).await.unwrap();
     assert_eq!(x, [6, 7, 4]);
+}
+
+/// A procedure is its maker's to drop: another login's DROP and CREATE put a
+/// body of its own under the name, which ran with the rights of who called it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_procedures_have_an_owner() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    for user in ["maker", "other"] {
+        root.execute(sqlx::AssertSqlSafe(format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'pw1234'"))).await.unwrap();
+    }
+    let login = |user: &str| format!("mysql://{user}:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut maker = sqlx::MySqlConnection::connect(&login("maker")).await.unwrap();
+    let mut other = sqlx::MySqlConnection::connect(&login("other")).await.unwrap();
+    postgres(&s).await.batch_execute("GRANT CREATE ON SCHEMA public TO maker, other").await.unwrap();
+    root.execute("CREATE PROCEDURE monthly() SELECT 1 AS n").await.unwrap();
+    maker.execute("CREATE PROCEDURE mine() SELECT 2 AS n").await.unwrap();
+    for sql in ["DROP PROCEDURE monthly", "DROP PROCEDURE IF EXISTS monthly", "DROP PROCEDURE mine"] {
+        let e = other.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1142), "{sql}: {e}");
+    }
+    assert!(maker.execute("DROP PROCEDURE monthly").await.is_err());
+    other.execute("CALL mine()").await.unwrap();
+    // Its own, and again under the name.
+    maker.execute("DROP PROCEDURE mine").await.unwrap();
+    other.execute("CREATE PROCEDURE mine() SELECT 3 AS n").await.unwrap();
+    assert!(maker.execute("DROP PROCEDURE mine").await.is_err());
+    other.execute("DROP PROCEDURE IF EXISTS nothere").await.unwrap();
+    root.execute("DROP PROCEDURE mine").await.unwrap();
+    // So are the names and the ON UPDATE columns of a table, whoever's table
+    // was the first to have some.
+    root.execute("CREATE TABLE Kept (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("CREATE TABLE Own2 (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("RENAME TABLE Own2 TO Own3").await.unwrap();
+    maker.execute("DROP TABLE Own3").await.unwrap();
+    // Another's IF NOT EXISTS makes nothing and records nothing: its column
+    // would be written by every UPDATE of the owner's.
+    maker.execute("CREATE TABLE `own 4` (id INT, v INT)").await.unwrap();
+    maker.execute("INSERT INTO `own 4` VALUES (1, 1)").await.unwrap();
+    other.execute("CREATE TABLE IF NOT EXISTS `own 4` (id INT, up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("UPDATE `own 4` SET v = 2").await.unwrap();
+    // CREATE on the schema is asked for, as of a function.
+    postgres(&s).await.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC, other").await.unwrap();
+    assert!(other.execute("CREATE PROCEDURE late() SELECT 4 AS n").await.is_err());
 }

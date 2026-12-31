@@ -1700,7 +1700,12 @@ async fn merge_with(
         parent.run(SNAPSHOT_BLOCK).await.map_err(internal)?;
         if apply_ddl {
             for stmt in ddl {
-                if let Err(e) = parent.run(stmt).await {
+                // As the merger's own statement: what it calls on the parent
+                // may be another function by now, and reaches no catalogue.
+                parent.state.system_catalog = false;
+                let ran = parent.run(stmt).await;
+                parent.state.system_catalog = true;
+                if let Err(e) = ran {
                     parent.rollback().await;
                     return Err((
                         "55000",

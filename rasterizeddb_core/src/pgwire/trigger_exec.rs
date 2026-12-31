@@ -1538,6 +1538,25 @@ pub(super) async fn value_of(
     })
 }
 
+/// Whether a failure in a body takes back what the body wrote: in a
+/// transaction block, and in a trigger, whose writes are its statement's. A
+/// function or a `DO` block outside one has committed its writes, and is not
+/// asked for its time between its statements, or its caller is told of a
+/// failure and writes again.
+fn is_undone(state: &SessionState, ctx: &Context<'_>) -> bool {
+    !ctx.trigger.table.is_empty() || state.transaction.is_some()
+}
+
+/// Before a turn of a loop, and the body of a function: one that is not
+/// undone ([`is_undone`]) is asked for its time here and nowhere else
+/// (`cancel::body_turn`). Any other is asked by [`run_statements`].
+async fn may_turn(undone: bool) -> Result<(), Failure> {
+    if undone {
+        return Ok(());
+    }
+    crate::core::cancel::body_turn().await.map_err(stopped)
+}
+
 /// Runs `stmts`, the body of the trigger function or one of its branches.
 #[allow(clippy::too_many_arguments)]
 async fn run_statements(
@@ -1577,8 +1596,11 @@ async fn run_each(
     if crate::core::stack_limit::low_for_a_statement() {
         return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
     }
+    let undone = is_undone(state, ctx);
     // Every turn of a loop runs its body here, an empty one too.
-    if let Err(e) = crate::core::cancel::step().await {
+    if !undone {
+        crate::core::cancel::give_turn().await;
+    } else if let Err(e) = crate::core::cancel::step().await {
         return Ok(Err(stopped(e)));
     }
     // Each of its statements reads a replication slot for itself.
@@ -1594,6 +1616,7 @@ async fn run_each(
         // (Of an error that was taken by what asked for it.)
         state.raised_in.clear();
         if n > 1
+            && undone
             && let Err(e) = crate::core::cancel::step().await
         {
             return Ok(Err(stopped(e)));
@@ -1922,6 +1945,9 @@ async fn run_each(
                     if let Err(e) = Box::pin(placed).await? {
                         return Ok(Err(e));
                     }
+                    if let Err(e) = may_turn(undone).await {
+                        return Ok(Err(e));
+                    }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false, label: None })) => {}
                         Ok(Some(Returned::Leave { exit: true, label: None })) => break,
@@ -1982,6 +2008,10 @@ async fn run_each(
                     if let Some(at) = own(vars) {
                         vars[at].2 = Some(i.to_string());
                     }
+                    if let Err(e) = may_turn(undone).await {
+                        outcome = Some(Err(e));
+                        break;
+                    }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false, label: None })) => {}
                         Ok(Some(Returned::Leave { exit: true, label: None })) => break,
@@ -2025,6 +2055,9 @@ async fn run_each(
                     if !holds {
                         break;
                     }
+                }
+                if let Err(e) = may_turn(undone).await {
+                    return Ok(Err(e));
                 }
                 match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                     Ok(None) | Ok(Some(Returned::Leave { exit: false, label: None })) => {}
@@ -2071,6 +2104,9 @@ async fn run_each(
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure_of(state, e, utility))),
                 };
+                if !undone {
+                    crate::core::cancel::has_written(&text);
+                }
                 let first = match trigger_records::one_row(found.rows, &text, *strict) {
                     Ok(first) => first,
                     Err(e) => return Ok(Err(e)),
@@ -2116,6 +2152,9 @@ async fn run_each(
                             return Ok(Err(failure));
                         }
                     };
+                    if !undone {
+                        crate::core::cancel::has_written(text);
+                    }
                 }
                 let last = run.texts.last().map(String::as_str).unwrap_or_default();
                 let rows = found.rows.len();
@@ -2174,6 +2213,9 @@ async fn run_each(
                 match Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
                     Ok(tag) => plpgsql_statements::completed(vars, &text, &tag, dynamic),
                     Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&text))))),
+                }
+                if !undone {
+                    crate::core::cancel::has_written(&text);
                 }
                 // A `DO` block's schema changes, for a branch's DDL log
                 // (`branch_ddl`); a trigger's are its statement's business.
@@ -2479,7 +2521,7 @@ async fn body_refusal(
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_statement(&session, text) {
+        if let Err(e) = crate::core::policy_hooks::check_statement(&session, text, state.standing()) {
             let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
             return Some((code.to_string(), message.to_string()));
         }
@@ -2689,8 +2731,12 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
     if let Some(t) = state.transaction.as_mut() {
         t.queried = true;
     }
-    let around = policy_paths::enter_body(state);
-    let ran = plpgsql_statements::keeping(OWNS_BLOCK.scope(own_block, Box::pin(run_do_body(database, state, &block)))).await;
+    let writers = state.body_writers.clone();
+    let around = policy_paths::enter_body(state, writers);
+    state.stored_text = around.stored_text;
+    let scope = super::sequence_statements::body_scope(database, state);
+    let run = OWNS_BLOCK.scope(own_block, Box::pin(run_do_body(database, state, &block)));
+    let ran = plpgsql_statements::keeping(crate::core::rql::sequence::session::scoped(scope, run)).await;
     policy_paths::leave_body(state, around);
     if own_block {
         let done = matches!(ran, Ok(Ok(())));
@@ -2846,7 +2892,8 @@ pub(super) async fn run_function(
     vars.push((plpgsql_statements::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
     // The body from here on, its arguments the caller's: with the caller's
     // rights and policies, or a SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &crate::core::rql::routine_rights::key(routine)).await {
+    let key = crate::core::rql::routine_rights::key(routine);
+    let before = match policy_paths::enter_definer(database, state, &key).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -2861,12 +2908,21 @@ pub(super) async fn run_function(
     if routine.declared.is_empty() {
         vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     }
-    let around = policy_paths::enter_body(state);
+    let writers = match Box::pin(policy_paths::body_writers(database, state, &policy_paths::BodyOf::Routine(&key), before.is_none())).await {
+        Ok(writers) => writers,
+        Err((code, message)) => {
+            super::function_settings::leave(state, settings);
+            policy_paths::leave_definer(state, before);
+            return Ok(Err((code.to_string(), message)));
+        }
+    };
+    let around = policy_paths::enter_body(state, Some(writers));
+    let scope = super::sequence_statements::body_scope(database, state);
     // (The rows a trigger's body names are not this one's to read.)
     let named = transition_tables::Naming::of(state, Vec::new());
     let run = trigger_whole::apart(run_function_body(database, &mut *named.state, routine, &ctx, &block, vars, depth));
     let run = Box::pin(crate::core::rql::statement_snapshot::outside(ctx.volatile, run));
-    let ran = plpgsql_statements::keeping(run).await;
+    let ran = plpgsql_statements::keeping(crate::core::rql::sequence::session::scoped(scope, run)).await;
     if let Ok(Err(_)) = &ran {
         plpgsql_context::of_body(named.state, &ctx, "");
     }
@@ -2921,6 +2977,9 @@ async fn run_function_body(
         plpgsql_context::of_body(state, ctx, plpgsql_context::DECLARING);
         return Ok(Err(e));
     }
+    if let Err(e) = may_turn(is_undone(state, ctx)).await {
+        return Ok(Err(e));
+    }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
         .scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(false, Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars))))
@@ -2955,12 +3014,23 @@ async fn run_function_body(
 /// that fails leaves nothing it wrote. When they wrote, the statement around
 /// them belongs to it too: [`RanCalls::Wrote`], the transaction open and the
 /// values kept in `state.plpgsql_values` for [`rest_in_own_block`].
+///
+/// With `resolved` the names of `stmt` are the tables' own; `versions` is what
+/// `rql::row_version` added to it.
 pub(super) async fn run_plpgsql_calls(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
+    resolved: bool,
+    versions: &[String],
 ) -> io::Result<Result<RanCalls, Failure>> {
     use crate::core::rql::functions;
+    // Its writer's own functions of the engine's names (`functions::marked_for`).
+    let marked = match Box::pin(functions::marked_for(database, stmt, &state.writers(), state.current_tx())).await {
+        Ok(marked) => marked,
+        Err(e) => return Ok(Err(("XX000".into(), e))),
+    };
+    let stmt = marked.as_deref().unwrap_or(stmt);
     let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
     let calls = match functions::plpgsql_calls_to_run(database, stmt, state.current_tx(), role.as_deref()).await {
         Ok(calls) if calls.is_empty() => return Ok(Ok(RanCalls::None)),
@@ -2969,6 +3039,34 @@ pub(super) async fn run_plpgsql_calls(
     };
     // What one of them raises is not lost with the next (`notice::hold`).
     let _notices = crate::core::notice::hold();
+    // The statement is asked for before they run, with NULLs for what they
+    // return: what one writes stayed when the statement was refused.
+    if state.plpgsql_values.is_none()
+        && role.is_some()
+        && !state.partition_internal
+        && !state.rights.as_ref().is_some_and(|rights| rights.is_asked())
+        && crate::core::rql::views::table_ddl(stmt).is_none()
+    {
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::with_capacity(calls.len());
+        for call in &calls {
+            let none = match &call.rows {
+                Some(rows) => {
+                    edits.extend(call.list.clone().map(|list| (list, String::new())));
+                    call.relation(rows, None)
+                }
+                None => standing_for(call, &None),
+            };
+            match none {
+                Ok(none) => edits.push((call.span.clone(), none)),
+                Err((code, message)) => return Ok(Err((code.to_string(), message))),
+            }
+        }
+        let text = crate::core::sql_scan::put_in(stmt, edits);
+        let text = crate::core::rql::row_version::without_added(&text, versions);
+        if let Some((code, message)) = Box::pin(refusal_before_calls(database, state, &text, resolved)).await {
+            return Ok(Err((code.to_string(), message)));
+        }
+    }
     // Run in the order they are written, as PostgreSQL evaluates a select
     // list left to right; replaced from the last, so the earlier spans stay
     // where they are.
@@ -3221,6 +3319,29 @@ where
     stream.write_all(sink.get_ref()).await
 }
 
+/// The refusal the statement path will give `text` once the bodies of the
+/// functions it calls are put in it, as that path puts them
+/// (`privilege_statements::check`). What cannot be read here is left to it.
+async fn refusal_before_calls(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: &str,
+    resolved: bool,
+) -> Option<(&'static str, String)> {
+    use super::privilege_statements::check;
+    let role = Some(state.principal.name.as_str());
+    match crate::core::rql::functions::inline_calls(database, text, state.current_tx(), role, true, &[]).await {
+        Ok(None) => check(database, state, text).await,
+        Ok(Some(inlined)) => {
+            let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &inlined) };
+            let inlined = super::rewrite_statement_text(database, named.as_deref().unwrap_or(&inlined)).ok()?;
+            check(database, state, &inlined).await
+        }
+        Err(refusal) if refusal.0 == "42501" => Some(refusal),
+        Err(_) => None,
+    }
+}
+
 /// Runs `trigger`'s function over a row: the `NEW` it returns (`None` to
 /// skip the row), or for an `AFTER` or statement trigger nothing that
 /// matters. Its body reads `tables` by their names, the rows its `REFERENCING`
@@ -3248,7 +3369,8 @@ async fn fire_one(
     // The body is a client's text, also when the write that fired it is the
     // engine's: with the rights and policies of who wrote the row, or a
     // SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}()", trigger.function)).await {
+    let key = format!("@function:{}()", trigger.function);
+    let before = match policy_paths::enter_definer(database, state, &key).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -3259,10 +3381,21 @@ async fn fire_one(
             return refused.map(|refused| refused.map(|_| None));
         }
     };
-    let around = policy_paths::enter_body(state);
+    // (Never text of who wrote the row: it is held to what the trigger does.)
+    let writers = match Box::pin(policy_paths::body_writers(database, state, &policy_paths::BodyOf::Routine(&key), false)).await {
+        Ok(writers) => writers,
+        Err((code, message)) => {
+            super::function_settings::leave(state, settings);
+            policy_paths::leave_definer(state, before);
+            return Ok(Err((code.to_string(), message)));
+        }
+    };
+    let around = policy_paths::enter_body(state, Some(writers));
+    let scope = super::sequence_statements::body_scope(database, state);
     let named = transition_tables::Naming::of(state, tables);
     let fired = trigger_whole::apart(fire_body(database, &mut *named.state, trigger, block, event, fields, new, old));
-    let ran = plpgsql_statements::keeping(FUNCTION_DEPTH.scope((depth.0, depth.1 + 1), Box::pin(fired))).await;
+    let ran = FUNCTION_DEPTH.scope((depth.0, depth.1 + 1), crate::core::rql::sequence::session::scoped(scope, Box::pin(fired)));
+    let ran = plpgsql_statements::keeping(ran).await;
     drop(named);
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
@@ -3508,10 +3641,15 @@ async fn applies(
         Err(e) => return Ok(Err(e)),
     };
     // Its author's text, as the body is, whatever wrote the row.
-    let around = policy_paths::enter_body(state);
-    // What a function it calls writes is a statement of its own.
+    let writers = match Box::pin(policy_paths::body_writers(database, state, &policy_paths::BodyOf::Table(&trigger.table), false)).await {
+        Ok(writers) => writers,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let around = policy_paths::enter_body(state, Some(writers));
+    // What a function it calls writes is a statement of its own. (In
+    // parentheses: a condition alone, whatever was kept of one.)
     let asked =
-        Box::pin(trigger_whole::apart(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END")))).await;
+        Box::pin(trigger_whole::apart(value_of(database, state, &format!("CASE WHEN ({text}) THEN TRUE ELSE FALSE END")))).await;
     policy_paths::leave_body(state, around);
     Ok(match asked? {
         Ok(v) => Ok(v.as_deref() == Some("t")),
@@ -4166,7 +4304,11 @@ async fn set_defaults(
             Ok(default) => default,
             Err(e) => return Ok(Err(failure(e))),
         };
-        let value = match Box::pin(value_of(database, state, &default)).await? {
+        // (The table's text: no function of the role's own is meant in it.)
+        let around = state.body_writers.replace(Vec::new());
+        let value = Box::pin(value_of(database, state, &default)).await;
+        state.body_writers = around;
+        let value = match value? {
             Ok(value) => value,
             Err(e) => return Ok(Err(e)),
         };
@@ -5600,7 +5742,11 @@ async fn fill_defaults(
             (Some(number), _) => Some(number.to_string()),
             (None, Some(value)) => value.clone(),
             (None, None) => {
-                let value = match Box::pin(value_of(database, state, &text)).await? {
+                // (The table's text: no function of the role's own is meant in it.)
+                let around = state.body_writers.replace(Vec::new());
+                let value = Box::pin(value_of(database, state, &text)).await;
+                state.body_writers = around;
+                let value = match value? {
                     Ok(value) => value,
                     Err(e) => return Ok(Err(e)),
                 };

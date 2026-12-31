@@ -97,12 +97,29 @@ async fn a_name_in_a_query_of_returning_is_the_querys_first() {
 }
 
 /// A cascade that does end runs to its end, the rows of every level kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_long_cascade_runs_to_its_end() {
+///
+/// On a stack of its own size: a level takes some 70 KB as released, where
+/// the 32 MB are a worker's, and some 880 KB in a build without optimization.
+#[test]
+fn a_long_cascade_runs_to_its_end() {
+    let stack = if cfg!(debug_assertions) { 256 << 20 } else { 32 << 20 };
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(stack)
+            .enable_all()
+            .build()
+            .unwrap();
+        // (Polled on this thread, whose stack it is.)
+        runtime.block_on(a_long_cascade());
+    };
+    std::thread::Builder::new().stack_size(stack).spawn(run).unwrap().join().unwrap();
+}
+
+async fn a_long_cascade() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    // A level takes several times the stack in a build without optimization.
-    let levels = if cfg!(debug_assertions) { 30 } else { 200 };
+    let levels = 200;
     for (table, timing) in [("down_b", "BEFORE"), ("down_a", "AFTER")] {
         ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
         ok(&db, &mut s, &format!("CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO {table} VALUES (NEW.id + 1, NEW.n - 1); END IF; RETURN NEW; END $$")).await;
@@ -186,6 +203,159 @@ async fn a_loop_without_an_end_stops_at_the_timeout() {
         assert!(began.elapsed() < std::time::Duration::from_secs(20), "{body}");
     }
     assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
+}
+
+/// A function that wrote and returned answers with what it returned, though
+/// its write took longer than the statement had: a failure told of a write
+/// that stayed, and the client wrote again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_has_written_is_not_failed_for_its_time() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE acc (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO acc SELECT g, 0 FROM generate_series(1, 3000) g").await;
+    ok(&db, &mut s, "CREATE FUNCTION pay() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN UPDATE acc SET n = n + 1; x := 1; IF x = 1 THEN RETURN x; END IF; RETURN 2; END $$").await;
+    // After a loop of many turns as well: what follows its write is no turn.
+    ok(&db, &mut s, "CREATE FUNCTION pay_after() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN FOR i IN 1..120 LOOP NULL; END LOOP; UPDATE acc SET n = n + 1; x := 1; IF x = 1 THEN RETURN x; END IF; RETURN 2; END $$").await;
+    for call in ["SELECT pay()", "SELECT pay_after()"] {
+        let before: i32 = one(&db, &mut s, "SELECT max(n) FROM acc").await.parse().unwrap();
+        let mut kept = before;
+        for ms in [1, 5, 10, 20, 40, 80, 160, 0] {
+            ok(&db, &mut s, &format!("SET statement_timeout = {ms}")).await;
+            let answer = send(&db, &mut s, call).await;
+            ok(&db, &mut s, "SET statement_timeout = 0").await;
+            let now: i32 = one(&db, &mut s, "SELECT max(n) FROM acc").await.parse().unwrap();
+            assert_eq!(answer.is_ok(), now > kept, "{call}, {ms} ms: {answer:?}");
+            kept = now;
+        }
+        assert!(kept > before, "{call}");
+    }
+}
+
+/// The bodies and the turns of loops a statement runs are asked once there
+/// are many of them.
+#[tokio::test]
+async fn a_body_that_runs_on_is_asked() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, body_turn};
+    let late = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+    let turns = STATEMENT_CANCEL
+        .scope(late, async {
+            let mut turns = 0;
+            while turns < 1000 && body_turn().await.is_ok() {
+                turns += 1;
+            }
+            turns
+        })
+        .await;
+    assert_eq!(turns, 100);
+}
+
+/// A loop that writes outside a transaction block runs to its end when its
+/// time is up: half of what it writes stayed, and written again it was there
+/// twice. Inside one it is stopped, and nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_that_has_written_is_not_ended_by_its_time() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE w (k int, v int)").await;
+    ok(&db, &mut s, "CREATE FUNCTION fill(b int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE i int := 0; BEGIN WHILE i < 300 LOOP i := i + 1; INSERT INTO w VALUES (b, i); END LOOP; RETURN i; END $$").await;
+    for (k, sql) in [
+        "DO $$ BEGIN FOR i IN 1..300 LOOP INSERT INTO w VALUES (0, i); END LOOP; END $$",
+        "SELECT fill(1)",
+        "DO $$ BEGIN FOR i IN 1..300 LOOP EXECUTE 'INSERT INTO w VALUES (2, 1)'; END LOOP; END $$",
+        "DO $$ BEGIN FOR i IN 1..299 LOOP INSERT INTO w VALUES (3, i); END LOOP; FOR i IN 1..300 LOOP NULL; END LOOP; INSERT INTO w VALUES (3, 0); END $$",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, "SET statement_timeout = 5").await;
+        let ran = send(&db, &mut s, sql).await;
+        ok(&db, &mut s, "SET statement_timeout = 0").await;
+        assert!(ran.is_ok(), "{sql}: {ran:?}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM w WHERE k = {k}")).await, "300", "{sql}");
+    }
+}
+
+/// What ends the turns of a body that has written: who asks for it, and
+/// where customers share the server also that it writes no more.
+#[tokio::test]
+async fn a_body_that_has_written_is_asked_for_less() {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, has_written, turn_where};
+    let turns = |shared: bool, writes_until: u64, told_at: Option<u64>| {
+        let late = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+        STATEMENT_CANCEL.scope(late.clone(), async move {
+            let mut turns = 0;
+            while turns < 1000 {
+                if told_at == Some(turns) {
+                    late.flag(CancelReason::UserRequest);
+                }
+                if turn_where(shared).await.is_err() {
+                    break;
+                }
+                turns += 1;
+                if turns <= writes_until {
+                    has_written("INSERT INTO w VALUES (1)");
+                } else {
+                    has_written("SELECT 1");
+                }
+            }
+            turns
+        })
+    };
+    assert_eq!(turns(false, 0, None).await, 100);
+    assert_eq!(turns(false, 1, None).await, 1000);
+    assert_eq!(turns(false, 1, Some(400)).await, 400);
+    assert_eq!(turns(true, 1000, None).await, 1000);
+    assert_eq!(turns(true, 300, None).await, 400);
+}
+
+/// An expression whose reading doubles at every level ends with its
+/// statement as an ordinary error, and writes nothing.
+#[test]
+fn an_expression_without_an_end_ends_with_its_statement() {
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(256 << 20).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = crate::replication::test_support::in_memory_database().await;
+            let mut s = session(&db);
+            ok(&db, &mut s, "CREATE TABLE deep (id int PRIMARY KEY, b boolean)").await;
+            ok(&db, &mut s, "SET statement_timeout = 300").await;
+            let e = format!("{}true{}", "(".repeat(40), "::int BETWEEN 0 AND 1)".repeat(40));
+            for sql in [
+                format!("SELECT {e}"),
+                format!("SELECT id FROM deep WHERE {e}"),
+                format!("INSERT INTO deep VALUES (1, {e})"),
+                format!("DELETE FROM deep WHERE {e}"),
+                format!("CREATE TABLE deeper (id int, CHECK ({e}))"),
+            ] {
+                let began = std::time::Instant::now();
+                let said = send(&db, &mut s, &sql).await.unwrap_err();
+                assert!(said.contains("57014") && said.contains("statement timeout"), "{}: {said}", &sql[..30]);
+                assert!(began.elapsed() < std::time::Duration::from_secs(20), "{}", &sql[..30]);
+            }
+            assert_eq!(one(&db, &mut s, "SELECT count(*) FROM deep").await, "0");
+        });
+    };
+    // (Polled on this thread, whose stack it is.)
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// A cancel that a lookup of the engine's met is reported as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_without_a_code_is_57014() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    for (given, message, code) in [
+        ("XX000", "canceling statement due to user request", "C57014"),
+        ("XX000", "canceling statement due to lock timeout", "C55P03"),
+        ("XX000", "something else", "CXX000"),
+        ("42601", "canceling statement due to user request", "C42601"),
+    ] {
+        let mut s = session(&db);
+        let mut sent = std::io::Cursor::new(Vec::<u8>::new());
+        super::fail_statement(&mut s.state, &mut sent, given, message).await.unwrap();
+        let sent = String::from_utf8_lossy(sent.get_ref()).into_owned();
+        assert!(sent.contains(code), "{given} {message}: {sent}");
+    }
 }
 
 /// What a client nests past any written statement is one error: of its text,

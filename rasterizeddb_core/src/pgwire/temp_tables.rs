@@ -901,7 +901,7 @@ pub(super) async fn with_bodies_over(database: &Arc<Database>, state: &SessionSt
     let query = crate::core::rql::ctas::parse(sql)?.query;
     let at = sql.rfind(&query)?;
     let role = Some(state.principal.name.as_str());
-    let inlined = Box::pin(functions::inline_calls(database, &query, state.current_tx(), role, true)).await.ok()??;
+    let inlined = Box::pin(functions::inline_calls(database, &query, state.current_tx(), role, true, &state.writers())).await.ok()??;
     let text = rewrite(&state.temp_tables, &inlined)?;
     // The bodies are in the text by now: no later step reads their `current_user`.
     let text = Box::pin(super::with_values_of_bodies(database, state, text)).await.ok()?;

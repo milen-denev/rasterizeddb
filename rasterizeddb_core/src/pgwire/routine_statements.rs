@@ -4,6 +4,105 @@
 use super::*;
 use crate::core::rql::functions::{self, RoutineKind, RoutineStatement};
 
+/// What a front end asks of a procedure of its own (`routine_rights::
+/// front_end`), answered as the statement it is sent as.
+pub(super) async fn answer_front_end<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    asked: crate::core::rql::routine_rights::FrontEnd,
+    key: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match front_end_answer(database, state, asked, key).await {
+        Ok(tag) => send_command_complete(stream, tag).await?,
+        Err((code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
+            state.error_in_batch = false;
+        }
+    }
+    let status = state.ready_status();
+    send_ready_for_query(stream, status).await
+}
+
+async fn front_end_answer(
+    database: &Arc<Database>,
+    state: &SessionState,
+    asked: crate::core::rql::routine_rights::FrontEnd,
+    key: &str,
+) -> Result<&'static str, (&'static str, String)> {
+    use crate::core::rql::privileges::{self, AclRow};
+    use crate::core::rql::routine_rights::{ANSWERED, FrontEnd, NO_TABLE, may_change_front_ends};
+    let tx = state.current_tx();
+    let me = state.principal.name.as_str();
+    let rows_of_it = format!("relation = {}", crate::auth::quote(key));
+    match asked {
+        FrontEnd::Make | FrontEnd::Change | FrontEnd::Table => {
+            if state.principal.may_administer() {
+                return Ok(ANSWERED);
+            }
+            let rows = privileges::load_shared(database, tx)
+                .await
+                .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+            if asked == FrontEnd::Table {
+                // (By the name it is kept by.)
+                let table = database.resolve_key(key).unwrap_or_else(|| key.to_string());
+                return match privilege_statements::relation_exists(database, &table, tx).await {
+                    false => Ok(NO_TABLE),
+                    true if privileges::owns(&rows, me, &table) => Ok(ANSWERED),
+                    true => Err(("42501", format!("must be owner of table {table}"))),
+                };
+            }
+            if asked == FrontEnd::Make {
+                return match privileges::may_create(&rows, me) {
+                    true => Ok(ANSWERED),
+                    false => Err(("42501", "permission denied for schema public".to_string())),
+                };
+            }
+            match may_change_front_ends(&rows, me, key) {
+                true => Ok(ANSWERED),
+                false => Err(("42501", format!("must be owner of procedure {}", key.splitn(3, ':').last().unwrap_or(key)))),
+            }
+        }
+        FrontEnd::Own => {
+            // (An earlier release drops one and leaves its owner.)
+            privileges::delete_where(database, &rows_of_it, tx).await.map_err(|e| ("XX000", e))?;
+            let owner = AclRow {
+                relation: key.to_string(),
+                grantee: me.to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: me.to_string(),
+                grantable: false,
+            };
+            privileges::put(database, &owner, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e))
+        }
+        // Its statements run one by one as the session, not as its owner: a
+        // superuser held to a customer's database runs a superuser's alone.
+        FrontEnd::Run => {
+            if !policy_paths::held_login(state, database) {
+                return Ok(ANSWERED);
+            }
+            let rows = privileges::load_settled(database, tx)
+                .await
+                .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+            let name = key.splitn(3, ':').last().unwrap_or(key);
+            let Some(owner) = privileges::owner_of(&rows, key) else {
+                return Err(("42501", format!("permission denied for procedure {name}: it has no recorded owner; drop it and create it again")));
+            };
+            match crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
+                true => Ok(ANSWERED),
+                false => Err((
+                    "42501",
+                    format!("permission denied for procedure {name}: it would run with a superuser's rights; log in as its owner to call it"),
+                )),
+            }
+        }
+        FrontEnd::Forget => privileges::delete_where(database, &rows_of_it, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e)),
+    }
+}
+
 /// Runs a routine statement. A `CREATE` and a `DROP` write several rows (the
 /// function, its marker, its grants), each of which committed on its own:
 /// between the old function's row and the new one's, another session's call
@@ -26,7 +125,19 @@ where
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let own_block = state.transaction.is_none() && !matches!(statement, RoutineStatement::Call { .. });
+    let is_js = matches!(&statement, RoutineStatement::Create { routine, .. } if routine.language == crate::core::js::LANGUAGE);
+    let mut naming = Vec::new();
     if own_block {
+        // Changes to the rights of a name's functions take turns
+        // (`routine_rights`). Taken before the block begins, which then sees
+        // what the last holder wrote.
+        use crate::core::rql::routine_rights::name_key;
+        let keys: Vec<String> = match &statement {
+            RoutineStatement::Create { routine, .. } => vec![name_key(routine.kind.noun(), &routine.name)],
+            RoutineStatement::Drop { kind, targets, .. } => targets.iter().map(|(name, _)| name_key(kind.noun(), name)).collect(),
+            RoutineStatement::Call { .. } => Vec::new(),
+        };
+        naming = crate::core::rql::privileges::naming_all(database, &keys).await;
         // The catalogue's own table is no part of the statement.
         if matches!(statement, RoutineStatement::Create { .. })
             && let Err(e) = functions::ensure_catalogue(database).await
@@ -47,8 +158,16 @@ where
             }
         }
     }
+    drop(naming);
     match ran? {
-        Some(verb) => send_command_complete(stream, verb).await,
+        Some(verb) => {
+            // Said after the write: the end of a transaction of its own takes
+            // what was said before it.
+            if is_js {
+                crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
+            }
+            send_command_complete(stream, verb).await
+        }
         None => Ok(()),
     }
 }
@@ -78,8 +197,6 @@ where
                 Ok(named) => named,
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await.map(|()| None),
             };
-            // The owner and the grants are those of the name.
-            let is_new = !named.iter().any(|r| r.kind == routine.kind);
             let existing = named.iter().find(|r| r.same_types(&routine)).cloned();
             match &existing {
                 Some(existing) => routine.row = existing.row.clone(),
@@ -197,7 +314,7 @@ where
                 }
             }
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
-            // is its creator's, and the client is told what it is using.
+            // is its creator's.
             if routine.language == crate::core::js::LANGUAGE {
                 if let Some((code, message)) = crate::core::js::refusal() {
                     return fail_statement(state, stream, code, &message).await.map(|()| None);
@@ -212,7 +329,6 @@ where
                     let code = if e.contains(": SyntaxError") { "42601" } else { sqlstate_for(&e) };
                     return fail_statement(state, stream, code, &e).await.map(|()| None);
                 }
-                crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
             }
             if existing.is_some()
                 && routine.kind == RoutineKind::Function
@@ -228,9 +344,7 @@ where
             }
             // Asked when it was read, too (`privilege_statements::check`): it
             // may have been committed by another session since.
-            if let Some(existing) = &existing
-                && let Some((code, message)) = Box::pin(replaced_refusal(database, state, existing)).await
-            {
+            if let Some((code, message)) = Box::pin(anothers_refusal(database, state, &routine, existing.as_ref(), &named)).await {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
             let stored = match functions::store(database, &routine, existing.is_some(), tx).await {
@@ -240,32 +354,16 @@ where
             if let Err(e) = stored {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
-            // SECURITY DEFINER as a marker beside its owner; a replacement
-            // without it runs as its callers again.
-            let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-            // (Another session may have made one of the name meanwhile.)
-            let is_new = match is_new {
-                false => false,
-                true => match functions::load(database, Some(&routine.name), tx).await {
-                    Ok(now) => !now.iter().any(|r| r.kind == routine.kind && !r.same_types(&routine)),
-                    Err(e) => return fail_statement(state, stream, "XX000", &e).await.map(|()| None),
-                },
-            };
-            // A second one of the name has rights of its own.
-            let beside = existing.is_none() && !is_new;
-            let rights = async {
-                if beside {
-                    crate::core::rql::routine_rights::apart(database, kind, &routine.name, Some(&routine), tx).await?;
-                }
-                let key = crate::core::rql::routine_rights::standing(database, &routine, tx).await?;
-                if is_new || beside {
-                    let name = key.split_once(':').map_or(routine.name.as_str(), |(_, name)| name);
-                    super::privilege_statements::own_new(database, state, kind, name).await?;
-                }
-                mark_definer(database, state, &key, security_definer, tx).await?;
-                crate::core::rql::routine_rights::settle(database, kind, &routine.name, tx).await
-            };
-            if let Err(e) = rights.await {
+            // Its owner, and SECURITY DEFINER as a marker beside it; a
+            // replacement without it runs as its callers again. In the
+            // transaction that writes it: with no owner on record yet, one with
+            // a name of the engine's was taken for one of an earlier release,
+            // which every role calls (`functions::is_everyones`).
+            let me = state.principal.name.clone();
+            let maker = state.role_rights().then_some(me.as_str());
+            let definer = security_definer.then_some(me.as_str());
+            let rights = crate::core::rql::routine_rights::stored(database, &routine, existing.is_some(), maker, definer, tx);
+            if let Err(e) = Box::pin(rights).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
             Ok(Some(verb))
@@ -357,8 +455,16 @@ where
     }
 }
 
-/// The refusal of a `CREATE OR REPLACE` of `existing`, which is another role's.
-async fn replaced_refusal(database: &Arc<Database>, state: &SessionState, existing: &functions::Routine) -> Option<(&'static str, String)> {
+/// The refusal of a `CREATE` of `routine` over `existing`, which is another
+/// role's, or beside those of the name (`named`; a function and a procedure of
+/// one name have an owner each) when the role owns none of them.
+async fn anothers_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    routine: &functions::Routine,
+    existing: Option<&functions::Routine>,
+    named: &[functions::Routine],
+) -> Option<(&'static str, String)> {
     use crate::core::rql::{privileges, routine_rights};
     if !state.role_rights() || state.principal.may_administer() {
         return None;
@@ -367,8 +473,13 @@ async fn replaced_refusal(database: &Arc<Database>, state: &SessionState, existi
         Ok(rows) => rows,
         Err(e) => return Some(privileges::unreadable("privilege", &e)),
     };
-    let owned = privileges::owns(&rows, &state.principal.name, &routine_rights::key(existing));
-    (!owned).then(|| ("42501", format!("must be owner of {} {}", existing.kind.noun(), existing.name)))
+    let owned = |r: &functions::Routine| privileges::owns(&rows, &state.principal.name, &routine_rights::key(r));
+    let mut there = named.iter().filter(|r| r.kind == routine.kind).peekable();
+    let may = match existing {
+        Some(existing) => owned(existing),
+        None => there.peek().is_none() || there.any(owned),
+    };
+    (!may).then(|| ("42501", format!("must be owner of {} {}", routine.kind.noun(), routine.name)))
 }
 
 /// What PostgreSQL finds in the parameters of `routine` by its types: a
@@ -475,7 +586,8 @@ async fn run_sql_procedure(
     // would read with the owner's rights.
     let key = crate::core::rql::routine_rights::key(routine);
     let definer = match crate::core::rql::privileges::load_settled(database, state.current_tx()).await {
-        Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
+        // (Or one that runs as its owner all the same, `enter_definer`.)
+        Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key) || policy_paths::runs_as_owner(state, database),
         Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
     };
     // So is any procedure's argument that holds a query: put in the body, it
@@ -535,8 +647,20 @@ async fn run_sql_procedure(
             return refused.map(|refused| refused.map(|_| Vec::new()));
         }
     };
+    let of = policy_paths::BodyOf::Routine(&key);
+    let writers = match Box::pin(policy_paths::body_writers(database, state, &of, before.is_none())).await {
+        Ok(writers) => writers,
+        Err(e) => {
+            super::function_settings::leave(state, settings);
+            policy_paths::leave_definer(state, before);
+            if own_block {
+                let _ = Box::pin(end_own_block(database, state, false)).await;
+            }
+            return Ok(Err(owned(e)));
+        }
+    };
     // The body is a client's text.
-    let around = policy_paths::enter_body(state);
+    let around = policy_paths::enter_body(state, Some(writers));
     let outputs = routine.outputs().len();
     let last = statements.len();
     let mut ran = Ok(Ok(Vec::new()));
@@ -554,12 +678,15 @@ async fn run_sql_procedure(
             ran = Ok(Err(String::new()));
             break;
         }
+        let scope = super::sequence_statements::body_scope(database, state);
         ran = if outputs > 0 && n + 1 == last {
-            Box::pin(super::trigger_exec::query_as_caller(database, state, sql, &[]))
+            let run = Box::pin(super::trigger_exec::query_as_caller(database, state, sql, &[]));
+            crate::core::rql::sequence::session::scoped(scope, run)
                 .await
                 .map(|ran| ran.map(|found| found.rows.into_iter().next().unwrap_or_else(|| vec![None; outputs])))
         } else {
-            Box::pin(policy_paths::run_client_statement(database, state, sql)).await.map(|ran| ran.map(|_| Vec::new()))
+            let run = Box::pin(policy_paths::run_client_statement(database, state, sql));
+            crate::core::rql::sequence::session::scoped(scope, run).await.map(|ran| ran.map(|_| Vec::new()))
         };
         if !matches!(ran, Ok(Ok(_))) {
             failed = n + 1;

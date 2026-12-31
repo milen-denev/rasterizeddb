@@ -984,7 +984,8 @@ impl Lane {
                 let Ok(block) = block else { return rest(out, at) };
                 let ended = block.ended;
                 let count = block.count;
-                match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
+                let write = crate::core::rights::held(state.opens(database, "COPY FROM"), self.write(database, block, tx));
+                match owner::under(&database.transactions, tx, OwnerKind::Block, write).await {
                     Ok(true) => {}
                     Ok(false) => return rest(out, at),
                     Err(e) => {
@@ -1009,6 +1010,12 @@ impl Lane {
         for (name, rows) in block.rows {
             let found = Box::pin(database.relation_for(&name, owner::current(), TableMode::RowExclusive)).await;
             let Ok(Some(Relation::Plain(table))) = found else { return Ok(false) };
+            // (What is not allowed here the statements report.)
+            if let Some(asking) = crate::core::rights::writes(database, &name, crate::core::rights::INSERT)
+                && asking.await.is_err()
+            {
+                return Ok(false);
+            }
             // (A partition partitioned itself holds no rows of its own.)
             let parted = self.routes.is_some() && database.declared_partitions.contains(&name);
             if parted || !table.takes_batches() || !same_shape(&table.schema, &self.shape.schema) {

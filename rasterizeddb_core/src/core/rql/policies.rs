@@ -34,7 +34,7 @@ use rclite::Arc;
 
 pub const POLICY_TABLE: &str = "__rdb_policy";
 
-const POLICY_TABLE_DDL: &str = "CREATE TABLE __rdb_policy (\
+const POLICY_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_policy (\
      id TEXT NOT NULL, \
      tbl TEXT NOT NULL, \
      name TEXT NOT NULL, \
@@ -297,8 +297,8 @@ async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Ve
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let response = match tx {
-        Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
-        None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+        Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
+        None => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone())).await,
     };
     if response.first() == Some(&3) {
         return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -951,6 +951,9 @@ pub struct Applied {
     /// A table a view reads stands in the text by itself again: what the
     /// rewrites of a statement's text do for a table they have still to do.
     pub bare: bool,
+    /// The relations the text, or the check, now holds to the policies on
+    /// them, those a policy reads among them.
+    pub held: std::collections::HashSet<String>,
     /// What [`row_condition`] is made of.
     pub steps: Vec<Step>,
 }
@@ -1173,11 +1176,17 @@ impl Context {
         crate::core::rql::read_as::Reader { who: user.unwrap_or(&self.seats[0].who).clone(), apart: user.is_some() }
     }
 
-    /// Adds to `tables` those whose policies hold what `text` reads, each
-    /// with the seat of who reads it; one a view reads is its owner's.
-    fn note_reads(&mut self, seat: usize, text: &str, policies: &[Policy], tables: &mut Vec<(usize, String)>) {
-        let references = crate::core::rql::lock_set::relation_references(text);
-        let marks = marks_in(&self.database, &self.parents, text, &references);
+    /// The seats of who reads or writes each of `references`, which stand in
+    /// `text`, a statement of `seat`'s; what a view reads is its owner's.
+    fn readers(
+        &mut self,
+        seat: usize,
+        text: &str,
+        references: &[crate::core::rql::lock_set::RelationRef],
+        policies: &[Policy],
+    ) -> Vec<Vec<usize>> {
+        let marks = marks_in(&self.database, &self.parents, text, references);
+        let mut out = Vec::with_capacity(references.len());
         for (n, r) in references.iter().enumerate() {
             let mut seats = vec![match marks.get(n).and_then(Option::as_ref) {
                 Some(marked) => self.seat_of(&marked.read.owner, marked.read.user.as_ref(), policies),
@@ -1187,6 +1196,26 @@ impl Context {
             if r.is_written() {
                 seats.extend(self.writes_as.iter().map(|(_, seat, _)| *seat));
             }
+            out.push(seats);
+        }
+        out
+    }
+
+    /// Whether no policy holds `seat` on `table`, by any name it may be kept
+    /// under.
+    fn is_free(&self, seat: usize, table: &str) -> bool {
+        let who = &self.seats[seat].who;
+        let kept = self.database.resolve_key(table);
+        let names = [Some(table.to_string()), Some(table.to_ascii_lowercase()), kept];
+        who.superuser || !names.iter().flatten().any(|name| holds(&self.rows, &self.parents, &who.role, name))
+    }
+
+    /// Adds to `tables` those whose policies hold what `text` reads, each
+    /// with the seat of who reads it; one a view reads is its owner's.
+    fn note_reads(&mut self, seat: usize, text: &str, policies: &[Policy], tables: &mut Vec<(usize, String)>) {
+        let references = crate::core::rql::lock_set::relation_references(text);
+        let readers = self.readers(seat, text, &references, policies);
+        for (seats, r) in readers.iter().zip(&references) {
             // Some callers ask before the statement's names are folded.
             for (seat, name) in seats.iter().flat_map(|seat| [(*seat, r.name.clone()), (*seat, r.name.to_ascii_lowercase())]) {
                 for g in self.holding(&self.actor(seat), &name) {
@@ -1215,6 +1244,10 @@ impl Context {
 
     /// The tables whose policies hold `actor` on `table`.
     fn holding(&self, actor: &Actor<'_>, table: &str) -> Vec<String> {
+        #[cfg(any(test, feature = "test_tokens"))]
+        if crate::core::rights::test_hooks::passed_over(table) {
+            return Vec::new();
+        }
         let mut out = governing(&self.rows, &self.parents, &privileges::held_name(&self.rows, table));
         out.retain(|g| held(&self.rows, actor, g));
         out
@@ -1263,6 +1296,31 @@ pub(crate) async fn held_among(
         readers.iter().any(|who| governing.iter().any(|g| held(rows, &Actor { role: &who.role, superuser: who.superuser }, g)))
     };
     Ok(names.into_iter().filter(|name| is_held(name)).collect())
+}
+
+/// Whether some table's policies may hold `role`: any has row-level security
+/// on, and the role is not exempt from all of it.
+pub(crate) fn may_hold(rows: &[AclRow], role: &str) -> bool {
+    rows.iter().any(|r| r.privilege == RLS) && !bypasses(rows, role)
+}
+
+/// Whether policies hold `role` on `table`, its own or those of a parent
+/// above it in `parents` ([`all_parents`]).
+pub(crate) fn holds(rows: &[AclRow], parents: &std::collections::HashMap<String, String>, role: &str, table: &str) -> bool {
+    let actor = Actor { role, superuser: false };
+    governing(rows, parents, &privileges::held_name(rows, table)).iter().any(|g| held(rows, &actor, g))
+}
+
+/// Every partition's parent, by the partition's lowercase name, as `tx`
+/// reads them and as committed ([`parents_of`]).
+pub(crate) async fn all_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut parents = partition_parents(database, tx).await?;
+    if tx.is_some() {
+        for (name, parent) in partition_parents(database, None).await? {
+            parents.entry(name).or_insert(parent);
+        }
+    }
+    Ok(parents)
 }
 
 /// What an `UPDATE` or a `DELETE` (without its `RETURNING`) writes: the
@@ -1394,7 +1452,19 @@ async fn parents_of<'a>(
 /// view reads, where the views were written out with marks (`view_marks`), is
 /// said of its owner.
 pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx: Option<TxId>) -> Result<Option<Context>, Refusal> {
-    Ok(marked_context(database, stmt, actor, tx).await?.filter(|ctx| ctx.holds))
+    context_noted(database, stmt, actor, tx, None).await
+}
+
+/// [`context`], with each table `stmt` names whose policies do not hold who
+/// reads it noted in `rights`.
+pub(crate) async fn context_noted(
+    database: &Arc<Database>,
+    stmt: &str,
+    actor: &Actor<'_>,
+    tx: Option<TxId>,
+    rights: Option<&crate::core::rights::Rights>,
+) -> Result<Option<Context>, Refusal> {
+    Ok(written_context(database, stmt, actor, &[], tx, rights).await?.filter(|ctx| ctx.holds))
 }
 
 /// [`context`], and also when nobody is held but `stmt` has marks, which
@@ -1405,23 +1475,31 @@ pub(crate) async fn marked_context(
     actor: &Actor<'_>,
     tx: Option<TxId>,
 ) -> Result<Option<Context>, Refusal> {
-    written_context(database, stmt, actor, &[], tx).await
+    written_context(database, stmt, actor, &[], tx, None).await
 }
 
-/// [`marked_context`] of a statement whose writes are done as `writers`.
+/// [`marked_context`] of a statement whose writes are done as `writers`, with
+/// what [`context_noted`] notes in `rights`.
 pub(crate) async fn written_context(
     database: &Arc<Database>,
     stmt: &str,
     actor: &Actor<'_>,
     writers: &[Writer],
     tx: Option<TxId>,
+    rights: Option<&crate::core::rights::Rights>,
 ) -> Result<Option<Context>, Refusal> {
     let marked = crate::core::rql::view_marks::may_be_in(stmt);
     if actor.superuser && !marked && writers.is_empty() {
         return Ok(None);
     }
     let rows = privileges::load_shared(database, tx).await.map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
-    if !marked && (!rows.iter().any(|r| r.privilege == RLS) || writers.is_empty() && bypasses(&rows, actor.role)) {
+    let any = rows.iter().any(|r| r.privilege == RLS);
+    // (A view's owner may be held where the statement's role is not.)
+    let nobody = !any || !marked && writers.is_empty() && bypasses(&rows, actor.role);
+    if nobody && let Some(rights) = rights {
+        rights.note_no_policy();
+    }
+    if nobody && !marked {
         return Ok(None);
     }
     let references = crate::core::rql::lock_set::relation_references(stmt);
@@ -1448,6 +1526,19 @@ pub(crate) async fn written_context(
         ctx.writes_as.push((writer.part, seat, writer.reads));
     }
     ctx.note_reads(0, stmt, &[], &mut tables);
+    if let Some(rights) = rights {
+        // Free only where none of those who read it is held.
+        let readers = ctx.readers(0, stmt, &references, &[]);
+        let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (seats, r) in readers.iter().zip(&references) {
+            if !seats.iter().all(|seat| ctx.is_free(*seat, &r.name)) {
+                asked.insert(r.name.to_ascii_lowercase());
+            }
+        }
+        for r in references.iter().filter(|r| !asked.contains(&r.name.to_ascii_lowercase())) {
+            rights.note_free(&r.name);
+        }
+    }
     if tables.is_empty() {
         return Ok(marked.then_some(ctx));
     }
@@ -1532,18 +1623,32 @@ async fn resolved(
     let mut changed = false;
     let same = reader.who == *who;
     let read = std::sync::atomic::AtomicUsize::new(0);
-    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
+    let bodies = read_as::Bodies { marks, reader, callers: !same, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read, writers: &[], asked: None };
     let caller = (!reader.who.superuser).then_some(reader.who.role.as_str());
-    if same && let Some(inlined) = functions::inline_calls(database, &text, tx, caller, true).await? {
+    // The table's owner wrote it (`functions::marked_for`).
+    text = functions::marked_for_relation(database, text, table, tx).await.map_err(|e| ("XX000", e))?;
+    if same
+        && let Some(role) = caller
+        && let Some(inlined) = functions::inline_apart(database, &text, tx, role).await?
+    {
         text = inlined;
         changed = true;
     }
-    // Asked with the views still named, and the functions of another role.
+    // Asked with the views still named, and the functions of another role; and
+    // with the tables named as they are once the text of the functions is
+    // rewritten, as it is below.
     let names = format!("SELECT 1 WHERE {}", condition(&text)?);
-    if !crate::core::rql::lock_set::relation_references(&names).is_empty()
-        && let Some(refusal) = privilege_statements::check_role_read_by(database, &who.role, caller, tx, &names).await
-    {
-        return Err(refusal);
+    let rewritten = match crate::pgwire::rewrite_statement_text(database, &names) {
+        Ok(rewritten) => Some(rewritten.into_owned()).filter(|rewritten| *rewritten != names),
+        Err(refusal) if changed => return Err(refusal),
+        Err(_) => None,
+    };
+    for names in std::iter::once(&names).chain(&rewritten) {
+        if !crate::core::rql::lock_set::relation_references(names).is_empty()
+            && let Some(refusal) = privilege_statements::check_role_read_by(database, &who.role, caller, tx, names).await
+        {
+            return Err(refusal);
+        }
     }
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, caller, tx, &text, read_as::Temporaries::Unseen).await {
         return Err(refusal);
@@ -1566,6 +1671,10 @@ async fn resolved(
     if changed {
         // New text: the rewrites every statement's text gets.
         text = crate::pgwire::rewrite_statement_text(database, &text)?.into_owned();
+    }
+    // With every body in it, a SECURITY DEFINER function's too.
+    if let Some(refusal) = privilege_statements::policy_calls_refusal(database, tx, &text).await {
+        return Err(refusal);
     }
     let out = condition(&text)?;
     whole(&out)?;
@@ -1607,13 +1716,15 @@ pub fn row_condition(
         return Ok(None);
     }
     let seat = ctx.own_seat(actor)?;
-    let mut policy =
-        |command: &str, check: bool, only: Only<'_>| policies_on(ctx, seat, substitute, &mut Vec::new(), &governed, table, command, check, only);
+    let held_now = std::cell::RefCell::new(std::collections::HashSet::from([table.to_string()]));
+    let mut policy = |command: &str, check: bool, only: Only<'_>| {
+        policies_on(ctx, seat, substitute, &mut Vec::new(), &governed, table, command, check, only, &held_now)
+    };
     let text = policy(command, false, Only::All)?;
     let steps = steps_of(ctx, seat, &governed, &[(command, false)], &mut policy)?;
     let names = names_written(std::iter::once(text.as_str()));
     let reads = relations_read(std::iter::once(text.as_str()));
-    Ok(Some(Applied { text: Some(text), names, reads, steps, ..Applied::default() }))
+    Ok(Some(Applied { text: Some(text), names, reads, steps, held: held_now.into_inner(), ..Applied::default() }))
 }
 
 /// Every name `texts` write, lowercased.
@@ -1683,7 +1794,8 @@ fn steps_of(
 }
 
 /// The policies of `command` on the tables `governed`, `relation` being the
-/// one they hold, with the session's values in them and their own reads held.
+/// one they hold, with the session's values in them and their own reads held
+/// (added to `held_now`).
 #[allow(clippy::too_many_arguments)]
 fn policies_on(
     ctx: &Context,
@@ -1695,6 +1807,7 @@ fn policies_on(
     command: &str,
     check: bool,
     only: Only<'_>,
+    held_now: &std::cell::RefCell<std::collections::HashSet<String>>,
 ) -> Result<String, Refusal> {
     let mut all = Vec::with_capacity(governed.len());
     for table in governed {
@@ -1731,7 +1844,9 @@ fn policies_on(
         let probe = format!("SELECT 1 WHERE {pred}");
         let inner = rewrite_within(ctx, &probe, seat, substitute, &[], within);
         within.pop();
-        all.push(match inner?.text {
+        let inner = inner?;
+        held_now.borrow_mut().extend(inner.held);
+        all.push(match inner.text {
             Some(text) => text
                 .strip_prefix("SELECT 1 WHERE ")
                 .map(str::to_string)
@@ -1869,10 +1984,12 @@ fn rewrite_within(
         // Its items may be read as such later on, and stand in for a table.
         return Err(("42601", "syntax error in the WITH clause".to_string()));
     }
+    // The relations the text now holds to their policies, for `Applied`.
+    let held_now = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
     // What a policy reads is read as its own seat.
     let writers: &[(Option<usize>, usize, bool)] = if within.is_empty() { &ctx.writes_as } else { &[] };
     let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool, only: Only<'_>| -> Result<String, Refusal> {
-        policies_on(ctx, seat, substitute, within, governed, relation, command, check, only)
+        policies_on(ctx, seat, substitute, within, governed, relation, command, check, only, &held_now)
     };
     let marks = marks_in(&ctx.database, &ctx.parents, stmt, &references);
     // Where the views' tables stand: no `WITH` item of the reader's is read
@@ -1900,6 +2017,12 @@ fn rewrite_within(
             let read = &marked.read;
             let owner = Actor { role: &read.owner.role, superuser: read.owner.superuser };
             let governed = ctx.holding(&owner, &r.name);
+            let seat = ctx.seat(&read.owner, read.user.as_ref());
+            // Every way on from here puts the predicates in, or refuses; and
+            // where no policy holds its owner, there is none to put in.
+            if !governed.is_empty() || seat.is_some_and(|seat| ctx.is_free(seat, &r.name)) {
+                held_now.borrow_mut().insert(r.name.clone());
+            }
             searches_held |= searches && !governed.is_empty() && searchable(&r.name);
             let quoted = quote_ident(&r.name);
             let whole = if marked.own { whole_read(&toks, marked.label) } else { None };
@@ -1918,7 +2041,6 @@ fn rewrite_within(
                 bare = true;
                 continue;
             }
-            let seat = ctx.seat(&read.owner, read.user.as_ref());
             let mut held = |command: &str| -> Result<String, Refusal> {
                 let seat = seat.ok_or_else(|| {
                     ("0A000", format!("the row-level security policies of table \"{}\" were not read for role \"{}\"", r.name, read.owner.role))
@@ -1995,6 +2117,11 @@ fn rewrite_within(
         let seat = writes_as.map_or(seat, |(seat, _)| seat);
         let governed = ctx.holding(&ctx.actor(seat), &r.name);
         if governed.is_empty() {
+            // (Not the statement's role, which the seat of the first is, but
+            // an owner whom no policy holds.)
+            if seat != 0 && ctx.is_free(seat, &r.name) {
+                held_now.borrow_mut().insert(r.name.clone());
+            }
             continue;
         }
         searches_held |= searches && searchable(&r.name);
@@ -2009,6 +2136,8 @@ fn rewrite_within(
             shadowing.push(item);
             continue;
         }
+        // Every way on from here puts the predicates in, or refuses.
+        held_now.borrow_mut().insert(r.name.clone());
         let next = spans.partition_point(|s| s.start < r.span.end);
         let label = label_of(&toks, next, &r.name);
         // A query's locking clause (`FOR UPDATE`, `FOR SHARE`) takes a row
@@ -2205,7 +2334,7 @@ fn rewrite_within(
         }
     }
     if replaced.is_empty() && checks.is_empty() && shadowing.is_empty() {
-        return Ok(Applied::default());
+        return Ok(Applied { held: held_now.into_inner(), ..Applied::default() });
     }
     let added = || replaced.iter().map(|(_, text)| text.as_str()).chain(checks.iter().flat_map(RowChecks::texts));
     let mut names = names_written(added());
@@ -2225,7 +2354,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare, steps: Vec::new() })
+    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare, steps: Vec::new(), held: held_now.into_inner() })
 }
 
 /// All of a `(SELECT * FROM t AS mark)`.
@@ -2373,6 +2502,51 @@ fn grouped_whole(
     (!more.is_empty()).then(|| (past..past, more.concat()))
 }
 
+/// `stmt` with another name for each of its `WITH` items, at any depth, that
+/// is called as one of `names` (lowercased), the relations that a text about
+/// to be put into it reads: a view's query or a `SECURITY DEFINER` function's
+/// body, which reads the catalogue's and never the statement's items. An item
+/// is put in by name over the whole text, and one called as a table that text
+/// reads was read there in its place. `None` when none is.
+pub(crate) fn with_items_renamed(stmt: &str, names: &std::collections::HashSet<String>) -> Result<Option<String>, Refusal> {
+    if names.is_empty() || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"WITH") {
+        return Ok(None);
+    }
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(stmt);
+    let items = crate::core::rql::lock_set::cte_items(&toks);
+    // One that is read as an item later on and is none here. (A view's query
+    // may be as it was written.)
+    let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
+    let mut plain = std::borrow::Cow::Borrowed(stmt);
+    if has(b"--") || has(b"/*") {
+        plain = crate::core::rql::lexer_s1::strip_sql_comments(&plain).into();
+    }
+    if has(b"materialized") {
+        plain = crate::core::sql_scan::statement_shorthands(&plain).into_owned().into();
+    }
+    match crate::core::rql::cte::split_with(&plain) {
+        // A name that is none (`WITH pg_catalog.t AS …`) may be made one.
+        Err(problem) => return Err((if problem.contains("not supported") { "0A000" } else { "42601" }, problem)),
+        Ok(Some((defs, _)))
+            if defs.iter().any(|d| names.contains(&d.name.to_lowercase()) && !items.iter().any(|i| i.name.eq_ignore_ascii_case(&d.name))) =>
+        {
+            return Err(("42601", "syntax error in the WITH clause".to_string()));
+        }
+        _ => {}
+    }
+    if !items.iter().any(|item| names.contains(&item.name.to_ascii_lowercase()) || names.contains(&item.name.to_lowercase())) {
+        return Ok(None);
+    }
+    let references = crate::core::rql::lock_set::relation_references(stmt);
+    let mut edits = renamed_items(stmt, &toks, &spans, &references, &items, names, &[], &[]);
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut text = stmt.to_string();
+    for (span, value) in edits {
+        text.replace_range(span, &value);
+    }
+    Ok(Some(text))
+}
+
 /// The edits that give another name to each `WITH` item of `stmt` named
 /// like something the policies' text writes (`names`), and to those in
 /// `shadowing`. A `WITH` item is put in by name, over the whole text, so one
@@ -2398,7 +2572,7 @@ fn renamed_items(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            if !shadowing.contains(&i) && !names.contains(&item.name.to_ascii_lowercase()) {
+            if !shadowing.contains(&i) && !names.contains(&item.name.to_ascii_lowercase()) && !names.contains(&item.name.to_lowercase()) {
                 return None;
             }
             loop {
@@ -2419,7 +2593,9 @@ fn renamed_items(
         let Some(at) = token_at(spans, r.span.start).filter(|&at| spans[at] == r.span && !r.is_written() && !viewed.contains(&at)) else { continue };
         let Tok::Word { text, quoted } = &toks[at] else { continue };
         if let Some(name) = cte_at(items, &column_key(text, *quoted), at).and_then(|i| renamed[i].as_ref()) {
-            let alias = if r.aliased { String::new() } else { format!(" AS {}", &stmt[r.span.clone()]) };
+            // (`TABLE t` takes no alias.)
+            let bare = r.aliased || at > 0 && crate::core::rql::lock_set::is_kw(&toks[at - 1], "TABLE");
+            let alias = if bare { String::new() } else { format!(" AS {}", &stmt[r.span.clone()]) };
             out.push((r.span.clone(), format!("{name}{alias}")));
         }
     }

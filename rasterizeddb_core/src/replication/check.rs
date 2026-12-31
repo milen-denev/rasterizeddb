@@ -41,6 +41,8 @@ const PAUSE: Duration = Duration::from_millis(250);
 fn comparable(name: &str) -> bool {
     !(name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
         || crate::core::rql::json_map::is_shadow_table(name)
+        // How far a member of a Raft group has applied its log.
+        || name == "__rdb_shard_applied"
         // Each node's own: its first role is made at its first start.
         || name == crate::auth::ROLE_TABLE)
 }

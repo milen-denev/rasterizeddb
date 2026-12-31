@@ -670,9 +670,10 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "ARRAY_CAT" => (ArrayCat, &[2]),
         "JSONB_SET" => (JsonbSet, &[3, 4]),
         "JSONB_STRIP_NULLS" => (JsonbStripNulls, &[1]),
-        "NEXTVAL" => (NextVal, &[1]),
-        "CURRVAL" => (CurrVal, &[1]),
-        "SETVAL" => (SetVal, &[2, 3]),
+        // (One argument more is a mark: `sequence_rights::LENT`.)
+        "NEXTVAL" => (NextVal, &[1, 2]),
+        "CURRVAL" => (CurrVal, &[1, 2]),
+        "SETVAL" => (SetVal, &[2, 3, 4]),
         "LASTVAL" => (LastVal, &[0]),
         "PG_GET_USERBYID" => (PgGetUserById, &[1]),
         "ACLDEFAULT" => (AclDefault, &[2]),
@@ -3647,11 +3648,23 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let database = sequence::session::database()
                 .ok_or_else(|| "sequence functions are not available in this context".to_string())?;
             let name = if func == LastVal { String::new() } else { sequence::sequence_name_of(&s(0)) };
-            match func {
-                NextVal => sequence::session::may_call("nextval", &name)?,
-                CurrVal => sequence::session::may_call("currval", &name)?,
-                SetVal => sequence::session::may_call("setval", &name)?,
-                _ => {}
+            let (called, marked_at) = match func {
+                NextVal => ("nextval", 1),
+                CurrVal => ("currval", 1),
+                _ => ("setval", 3),
+            };
+            if func != LastVal {
+                use crate::core::rql::sequence_rights::{LENT, ask};
+                let written = args.get(marked_at).map(text_of);
+                let mark = match &written {
+                    None => None,
+                    Some(text) => Some(
+                        text.strip_prefix(LENT)
+                            .ok_or_else(|| format!("function {called} with {} arguments does not exist", args.len()))?,
+                    ),
+                };
+                sequence::session::may_call(called, &name, mark)?;
+                ask(called, &name, mark)?;
             }
             let value = match func {
                 NextVal => sequence::next_called(database, &name)?,

@@ -1241,14 +1241,17 @@ async fn database_quota(database: &Arc<Database>) -> Vec<Row> {
     }
     let refused = tenant_quota::usage_of(&database.name).map_or(0, |u| u.refusals);
     let mut out = vec![line(&database.name, used, limit, refused)];
-    let admin = crate::core::cancel::viewer().is_some_and(|v| {
+    // Both who logged in and who the statement runs as: neither a SET ROLE nor
+    // a function's owner shows a session more than its own database.
+    let is_admin = |v: crate::core::cancel::Viewer| {
         policy.is_process_admin(&crate::core::policy_hooks::SessionContext {
             role: &v.user,
             database: &database.name,
             protocol: "",
             superuser: v.superuser,
         })
-    });
+    };
+    let admin = crate::core::cancel::viewer().is_some_and(is_admin) && crate::core::cancel::reader().is_some_and(is_admin);
     if admin {
         for u in tenant_quota::usage().iter().filter(|u| u.database != database.name) {
             out.push(line(&u.database, u.used, Some(u.limit), u.refusals));
@@ -5378,17 +5381,29 @@ fn reset_query_stats() -> Result<String, String> {
 }
 
 /// Whether the running session may see a statement `username` ran in
-/// `in_database`, asked from `database`: a superuser sees every one; any
-/// other role its own, in its own database, as `pg_stat_activity` and
+/// `in_database`, asked from `database`: a superuser sees every one (where a
+/// tenancy policy holds it to its database, every role's there); any other
+/// role its own, in its own database, as `pg_stat_activity` and
 /// `pg_stat_statements` show another role's work to it as nothing. Outside
 /// a session (an internal statement), the database's own alone.
 #[cfg(feature = "query_stats")]
 fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
     match crate::core::cancel::reader() {
-        Some(v) if v.superuser => true,
-        Some(v) => in_database == database && username.is_none_or(|u| u == v.user),
+        Some(v) => {
+            sees(crate::core::policy_hooks::session_is_process_admin(database), &v, database, in_database, username)
+        }
         None => in_database == database,
     }
+}
+
+/// [`may_see`] for `viewer`; `everywhere`: nothing holds a superuser to its
+/// own database.
+#[cfg(feature = "query_stats")]
+fn sees(everywhere: bool, viewer: &crate::core::cancel::Viewer, database: &str, in_database: &str, username: Option<&str>) -> bool {
+    if viewer.superuser {
+        return everywhere || in_database == database;
+    }
+    in_database == database && username.is_none_or(|u| u == viewer.user)
 }
 
 /// The last statements this server answered, newest first: those the
@@ -5594,6 +5609,12 @@ mod tests {
         VIEWER
             .scope(root, async {
                 assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
+                // Held to its database by a tenancy policy: every role's there.
+                let root = Viewer { user: "root".into(), superuser: true };
+                assert!(sees(false, &root, "shop", "shop", Some("bob")));
+                assert!(!sees(false, &root, "shop", "other", Some("bob")));
+                assert!(!sees(false, &root, "shop", "other", Some("root")), "its own name elsewhere is another's role");
+                assert!(!sees(false, &root, "shop", "other", None));
                 assert_eq!(error_shown("no".into(), "bob"), "no");
             })
             .await;

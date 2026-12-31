@@ -559,7 +559,7 @@ fn undecided(found: &[Routine], candidates: &[Candidate]) -> bool {
 
 /// Whether the calls of the functions `found`, of one name, are read for the
 /// types they give.
-pub(super) fn told_by_type(found: &[Routine]) -> bool {
+pub(crate) fn told_by_type(found: &[Routine]) -> bool {
     let functions = || found.iter().filter(|r| r.kind == RoutineKind::Function);
     functions().any(takes_any_type) || functions().count() > 1
 }
@@ -609,7 +609,7 @@ pub(super) async fn resolved(
     }
     let given = argument_types(database, text, call, tx).await;
     let Some(routine) = meant(RoutineKind::Function, &call.name, found, &names, &|| given.clone(), call.variadic)? else { return Ok(None) };
-    let (routine, args) = functions::called_function(&call.name, &routine, &call.args, call.variadic)?;
+    let (routine, args) = functions::called_one_function(&call.name, &routine, &call.args, call.variadic)?;
     if !routine.called.is_empty() {
         database.functions.also_called(&routine);
     } else if args == call.args && routine.variadic == call.variadic {

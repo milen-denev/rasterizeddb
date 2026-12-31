@@ -175,6 +175,19 @@ pub fn sequence_name(table: &str, column: &str) -> String {
 /// The sequence a `nextval('…')` expression names, or `None` when the
 /// expression is not one.
 pub fn parse_nextval(expression: &str) -> Option<String> {
+    nextval_name(expression).map(|(name, _)| name)
+}
+
+/// The sequence a column's default reads ([`parse_nextval`]), by the name it
+/// has: in small letters, but as written in double quotes
+/// (`nextval('"T_ID_SEQ"')`), which is another sequence.
+pub fn read_by_default(expression: &str) -> Option<String> {
+    let (name, quoted) = nextval_name(expression)?;
+    Some(if quoted { name } else { name.to_ascii_lowercase() })
+}
+
+/// The name [`parse_nextval`] finds, and whether it is in double quotes.
+fn nextval_name(expression: &str) -> Option<(String, bool)> {
     let trimmed = expression.trim();
     let open = trimmed.find('(')?;
     if !trimmed[..open].trim().eq_ignore_ascii_case("nextval") {
@@ -195,8 +208,9 @@ pub fn parse_nextval(expression: &str) -> Option<String> {
     // counted on a second, empty sequence named `public.t_c_seq`, and the
     // first insert after a restore collided with a restored row.
     let inner = crate::core::sql_scan::last_name_segment(&inner);
+    let quoted = inner.starts_with('"');
     let name = inner.trim_matches('"').replace("\"\"", "\"");
-    Some(crate::core::sql_scan::stored_identifier(&name).into_owned())
+    Some((crate::core::sql_scan::stored_identifier(&name).into_owned(), quoted))
 }
 
 /// `argument` without the cast that follows it (`'s'::regclass`): cut at
@@ -1030,7 +1044,7 @@ pub fn owned_by(
 ///
 /// The column part is whatever the column was called when the `SERIAL` was
 /// declared, which a later `RENAME COLUMN` does not change.
-fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
+pub(crate) fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
     let table = table.to_ascii_lowercase();
     let rest = name.strip_prefix(&*crate::core::sql_scan::stored_identifier(&table))?;
     let column = rest.strip_prefix('_')?.strip_suffix("_seq")?;
@@ -1931,6 +1945,9 @@ pub mod session {
         /// Whose statement it is (`mvcc::owner`), on a task that has no
         /// owner scope: set by [`inherit`].
         pub asker: Option<u64>,
+        /// Whose rights the calls are held to; `None` for a superuser and
+        /// for the engine's own text.
+        pub asked: Option<Arc<crate::core::rql::sequence_rights::Asked>>,
     }
 
     tokio::task_local! {
@@ -1974,6 +1991,27 @@ pub mod session {
         SCOPE.try_with(|s| s.read_only).unwrap_or(false)
     }
 
+    tokio::task_local! {
+        static MAKER: Option<String>;
+    }
+
+    /// Runs `fut`, a statement of `role`'s and the engine's own steps for it;
+    /// `None` for a superuser's and for the engine's jobs.
+    pub(crate) async fn made_by<F: std::future::Future>(role: Option<String>, fut: F) -> F::Output {
+        MAKER.scope(role, fut).await
+    }
+
+    /// Whose tables the statement running makes: [`made_by`]'s, or who its
+    /// calls are asked of where no session runs it (the native autocommit path).
+    pub(crate) fn maker() -> Option<String> {
+        MAKER.try_with(Clone::clone).unwrap_or_else(|_| asked().map(|asked| asked.role().to_string()))
+    }
+
+    /// Whose rights the statement's calls are held to, if anyone's.
+    pub(crate) fn asked() -> Option<Arc<crate::core::rql::sequence_rights::Asked>> {
+        SCOPE.try_with(|s| s.asked.clone()).ok().flatten()
+    }
+
     /// Notes what the statement about to run may not call by a computed name
     /// ([`Computed`]); `None` when it computes none.
     pub fn note_computed(denied: Option<std::collections::HashSet<(&'static str, String)>>) {
@@ -1985,15 +2023,18 @@ pub mod session {
     }
 
     /// Whether the statement may call `function` (`nextval`, `currval`,
-    /// `setval`) of the sequence `name`.
-    pub fn may_call(function: &'static str, name: &str) -> Result<(), String> {
+    /// `setval`) of the sequence `name`. One with a mark this statement made
+    /// (`mark`) is another role's call, which `sequence_rights::ask` alone
+    /// allows or refuses: what is noted here is of the statement's own role.
+    pub fn may_call(function: &'static str, name: &str, mark: Option<&str>) -> Result<(), String> {
+        let lent = mark.is_some_and(|mark| asked().is_some_and(|asked| asked.lent(mark)));
         SCOPE
             .try_with(|s| {
                 if let Some(denied) = s.computed.get() {
                     if super::explicit(s.database, name).is_none() && super::current(s.database, name).is_none() {
                         return Err(format!("relation \"{name}\" does not exist"));
                     }
-                    if denied.contains(&(function, name.to_string())) {
+                    if !lent && denied.contains(&(function, name.to_string())) {
                         return Err(format!("permission denied for sequence {name}"));
                     }
                 }
@@ -2345,6 +2386,9 @@ mod tests {
             parse_nextval("nextval('public.\"T id\"'::regclass)").as_deref(),
             Some("T_0x20_id")
         );
+        assert_eq!(read_by_default("nextval('T_id_seq'::regclass)").as_deref(), Some("t_id_seq"));
+        assert_eq!(read_by_default("nextval('public.\"T_id_seq\"'::regclass)").as_deref(), Some("T_id_seq"));
+        assert_eq!(read_by_default("nextval('\"T id\"')").as_deref(), Some("T_0x20_id"));
         assert!(parse_nextval("CURRENT_TIMESTAMP").is_none());
         assert!(parse_nextval("gen_random_uuid()").is_none());
     }
@@ -2809,6 +2853,7 @@ mod tests {
                 read_only: false,
                 computed: Default::default(),
                 asker: Some(61),
+                asked: None,
             };
             futures::executor::block_on(session::scoped(scope, async { next_checked(DB, name).unwrap() }));
             assert_eq!((of(61).len(), of(62).len()), (1, 0));
@@ -2917,6 +2962,7 @@ mod tests {
                 read_only: false,
                 computed: Default::default(),
                 asker: Some(asker),
+                asked: None,
             };
             let worker = session::scoped(scope, async {
                 tokio::spawn(session::inherit(async move { next_called(DB, name) })).await.unwrap()

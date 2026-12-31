@@ -1533,7 +1533,7 @@ async fn keep_aside(database: &Arc<Database>, tx: crate::core::mvcc::TxId, sql: 
                 if drops.iter().all(|(table, _)| own(table)) {
                     return Ok(Kept::Aside);
                 }
-                Box::pin(database.block_drop_defer(tx, drops)).await?;
+                Box::pin(database.block_drop_defer(tx, tx, drops)).await?;
                 return Ok(Kept::Later);
             }
             None => {}

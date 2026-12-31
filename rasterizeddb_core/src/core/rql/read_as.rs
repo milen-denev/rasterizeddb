@@ -9,12 +9,14 @@
 //!
 //! So a body is made ready before it is put in: the calls and the views in it
 //! are written out for the role it runs as, and each table with row-level
-//! security that it reads is given a mark (`rql::view_marks`).
+//! security that it reads is given a mark (`rql::view_marks`). So is each
+//! sequence that an owner's body takes values from (`rql::sequence_rights`).
 
 use crate::core::database::Database;
 use crate::core::mvcc::transaction::TxId;
 use crate::core::rql::functions::{self, Routine};
 use crate::core::rql::privileges::{self, AclRow};
+use crate::core::rql::sequence_rights;
 use crate::core::rql::view_marks::{Marks, Who};
 use crate::core::rql::views;
 use rclite::Arc;
@@ -75,6 +77,7 @@ pub(crate) enum Temporaries {
 }
 
 /// How the bodies of the functions a text calls are put into it.
+#[derive(Clone, Copy)]
 pub(crate) struct Bodies<'a> {
     pub marks: &'a Marks,
     pub reader: &'a Reader,
@@ -87,6 +90,13 @@ pub(crate) struct Bodies<'a> {
     pub within: &'a [String],
     /// How many bodies were read.
     pub read: &'a AtomicUsize,
+    /// The roles whose text it is, by whom a name that the engine answers may
+    /// be meant for a routine of theirs (`functions::marked_for`): none for one
+    /// that has its marks, or that is not one role's.
+    pub writers: &'a [String],
+    /// Marks the sequence calls in the body of a `SECURITY DEFINER` function
+    /// as its owner's to be allowed. `None` where the text is not run.
+    pub asked: Option<&'a sequence_rights::Asked>,
 }
 
 /// `routine` with a body that reads as it has to wherever it is put; `None`
@@ -169,10 +179,17 @@ pub(crate) fn body<'a>(
         // What it calls and the views it reads look where it does.
         let permanent_first = routine.temporaries_last();
         let temporaries = if permanent_first { Temporaries::Unseen } else { temporaries };
-        let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, temporaries, within: &within, read: bodies.read };
+        // What it calls is its owner's to mean, and who called it has no say.
+        let writers: &[String] = if definer { &[] } else { bodies.writers };
+        let inside = Bodies { marks: bodies.marks, reader: &owner, callers: true, ask, temporaries, within: &within, read: bodies.read, writers, asked: bodies.asked };
         let mut written = written_out(database, &text, tx, &inside).await?;
         if permanent_first {
             written = crate::pgwire::permanent_first(database, &written).unwrap_or(written);
+        }
+        // Those of a function it calls that is another owner's have a mark.
+        if definer && let Some(asked) = bodies.asked {
+            let mark = asked.lend((!owner.who.superuser).then_some(owner.who.role.as_str()));
+            written = functions::lent_calls(&written, &mark, &|_: &str| false, true);
         }
         let user = if definer { crate::pgwire::with_user(&written, &owner.who.role) } else { None };
         // With the calls in it put in as this role's: left in the body, they
@@ -196,7 +213,9 @@ async fn written_out(database: &Arc<Database>, text: &str, tx: Option<TxId>, bod
     let asked = (bodies.ask != Ask::Nobody && !who.superuser).then_some(who.role.as_str());
     let mut text = text.to_string();
     let mut done = false;
-    for _ in 0..PASSES {
+    for pass in 0..PASSES {
+        // (After the first, what calls are left are those of the views.)
+        let bodies = &Bodies { writers: if pass == 0 { bodies.writers } else { &[] }, ..*bodies };
         if let Some(inlined) = functions::inline_calls_as(database, &text, tx, asked, bodies).await? {
             text = inlined;
         }

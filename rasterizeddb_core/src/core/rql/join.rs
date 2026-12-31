@@ -8632,7 +8632,7 @@ fn build_aggregate_stage(
                 if let Ok(value) = value {
                     let (bytes, db_type) = match crate::core::rql::zoned::kept(value, &parsed) {
                         crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
-                        crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
+                        crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::rql::expr::null_constant_type(&parsed)),
                     };
                     let label = alias.clone().unwrap_or_else(|| pg_column_name(expr));
                     fold_items.push(SelectItem::Literal { bytes, db_type, label });

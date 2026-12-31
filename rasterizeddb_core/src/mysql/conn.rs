@@ -2137,6 +2137,19 @@ impl Session {
             }
         }
 
+        // `IF NOT EXISTS` over a relation that is there, maybe another login's,
+        // makes nothing, so nothing is recorded of it. Asked by the name it is
+        // kept by, which the translation does not know, and of a view too.
+        let mut records = !forward.system.is_empty();
+        if records && let Some(sql) = forward.statements.first() {
+            use crate::core::rql::views::{self, TableDdl};
+            let kept = crate::core::sql_scan::spaced_identifiers(sql);
+            if let Some(TableDdl::Create { name, if_not_exists: true }) = views::table_ddl(kept.as_deref().unwrap_or(sql)) {
+                let database = self.bridge().database.clone();
+                records = !database.has_table(&name) && matches!(Box::pin(views::lookup(&database, &name, None)).await, Ok(None));
+            }
+        }
+
         let capture = matches!(forward.kind, Kind::Insert { auto: Some(_), .. });
         let mut last: Option<Outcome> = None;
         let mut affected_total = 0u64;
@@ -2173,7 +2186,7 @@ impl Session {
         }
         // The DDL's record in this front end's catalogue, once the DDL has
         // run: the front end's own statements, past the session's guard.
-        if !forward.system.is_empty() && !matches!(last, Some(Outcome::Failed(_))) {
+        if records && !matches!(last, Some(Outcome::Failed(_))) {
             for sql in &forward.system {
                 if let Some((table, next)) = super::declared::counter_of(sql) {
                     if let Err(notice) = self.set_auto_increment(table, next).await {
@@ -5531,6 +5544,36 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the session about a procedure of this front end's, or tells it
+    /// (`routine_rights::front_end`).
+    async fn procedure_rights(&mut self, asked: crate::core::rql::routine_rights::FrontEnd, name: &str) -> Result<(), MyError> {
+        self.silent_system(&crate::core::rql::routine_rights::front_end(asked, "mysql", name))
+            .await
+            .map(|_| ())
+            .map_err(|e| results::error_from_engine(&e))
+    }
+
+    /// Whether the session may run the body of procedure `name`, with its own
+    /// rights: asked only where a tenancy policy is installed. A refusal
+    /// leaves the client's transaction open, as an error does in MySQL.
+    async fn may_run_procedure(&mut self, name: &str) -> Result<(), MyError> {
+        if !crate::core::policy_hooks::installed() {
+            return Ok(());
+        }
+        let guard = self.bridge().in_block();
+        if guard {
+            self.silent("SAVEPOINT rdb_mysql_call").await.map_err(|e| results::error_from_engine(&e))?;
+        }
+        let may = self.procedure_rights(crate::core::rql::routine_rights::FrontEnd::Run, name).await;
+        if guard {
+            if may.is_err() {
+                let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_call").await;
+            }
+            let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_call").await;
+        }
+        may
+    }
+
     async fn define_procedure(
         &mut self,
         sql: &[u8],
@@ -5538,6 +5581,7 @@ impl Session {
         def: super::routine::ProcDef,
         more: bool,
     ) -> io::Result<bool> {
+        use crate::core::rql::routine_rights::FrontEnd;
         let r: Result<(), MyError> = async {
             self.implicit_commit().await?;
             let start = tokens.first().map(|t| t.span.0).unwrap_or(0);
@@ -5547,6 +5591,7 @@ impl Session {
                 .unwrap_or(sql.len())
                 .min(sql.len());
             let definition = String::from_utf8_lossy(&sql[start..end]).into_owned();
+            self.procedure_rights(FrontEnd::Make, &def.name).await?;
             if !self.has_routines() {
                 self.silent_system(super::routine::CREATE_ROUTINE_TABLE)
                     .await
@@ -5584,7 +5629,7 @@ impl Session {
             ))
             .await
             .map_err(|e| results::error_from_engine(&e))?;
-            Ok(())
+            self.procedure_rights(FrontEnd::Own, &def.name).await
         }
         .await;
         match r {
@@ -5600,6 +5645,7 @@ impl Session {
     }
 
     async fn drop_procedure(&mut self, tokens: &[Token], more: bool) -> io::Result<bool> {
+        use crate::core::rql::routine_rights::FrontEnd;
         use crate::sqlcompat::kw;
         let kind = if kw(tokens, 1, "FUNCTION") {
             "FUNCTION"
@@ -5618,9 +5664,10 @@ impl Session {
             .to_lowercase();
         let r: Result<u64, MyError> = async {
             self.implicit_commit().await?;
-            if kind == "FUNCTION" || !self.has_routines() {
+            if kind == "FUNCTION" || self.procedure_definition(&name).await?.is_none() {
                 return Ok(0);
             }
+            self.procedure_rights(FrontEnd::Change, &name).await?;
             let tag = self
                 .silent_system(&format!(
                     "DELETE FROM {} WHERE name = {} AND dialect = 'mysql'",
@@ -5629,6 +5676,7 @@ impl Session {
                 ))
                 .await
                 .map_err(|e| results::error_from_engine(&e))?;
+            self.procedure_rights(FrontEnd::Forget, &name).await?;
             Ok(tag_count(&tag).unwrap_or(0))
         }
         .await;
@@ -5848,6 +5896,7 @@ impl Session {
                         format!("PROCEDURE {db}.{name} does not exist"),
                     )
                 })?;
+                self.may_run_procedure(&name).await?;
                 let mode = self.mode();
                 let (def, body) = self.reading(text.len(), || {
                     let toks = lex::lex(text.as_bytes(), mode).map_err(|e| MyError::syntax(e.0))?;
@@ -6519,6 +6568,78 @@ struct TempBound {
     noop: bool,
 }
 
+/// Each of `held`'s names, where a table's name stands in the statement, as
+/// the table it is held in. `database.name` is the same table, as in MySQL:
+/// left as it was, a write went to the stored table of that name.
+fn rename_held(tokens: Vec<Token>, held: &HashMap<String, String>, database: &str) -> Vec<Token> {
+    use crate::sqlcompat::kw;
+    // Their target stands without a word before it: `INSERT t`, `REPLACE t`,
+    // `TRUNCATE t`, `DELETE t FROM t JOIN u`. As the first word alone:
+    // `REPLACE(a, b, c)` and `INSERT(…)` are functions too.
+    let mut in_tables = ["INSERT", "REPLACE", "TRUNCATE", "DELETE"].iter().any(|w| kw(&tokens, 0, w));
+    let mut out = Vec::with_capacity(tokens.len());
+    for k in 0..tokens.len() {
+        let t = &tokens[k];
+        let word = match &t.tok {
+            Tok::Word(w) => Some(w.to_ascii_uppercase()),
+            _ => None,
+        };
+        let table = t.ident().and_then(|n| held.get(&n.to_lowercase()));
+        let prev_dot = k > 0 && tokens[k - 1].is_op(".");
+        let next_dot = tokens.get(k + 1).is_some_and(|n| n.is_op("."));
+        let next_call = tokens.get(k + 1).is_some_and(|n| n.is_op("("));
+        // Named by this database: `db.t`, not the `t` of `x.db.t`.
+        let qualified = prev_dot
+            && k >= 2
+            && tokens[k - 2].ident().is_some_and(|d| d.eq_ignore_ascii_case(database))
+            && !(k >= 3 && tokens[k - 3].is_op("."));
+        let start = if qualified { k - 2 } else { k };
+        let before = |words: &[&str]| start > 0 && words.iter().any(|w| kw(&tokens, start - 1, w));
+        // `INSERT INTO t (a, b)`: the parenthesis opens the columns, and is
+        // no call's.
+        let columns = next_call
+            && before(&["INTO", "INSERT", "REPLACE", "IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY"]);
+        // `CREATE TABLE t LIKE u`: a stored table, made beside the temporary
+        // one.
+        let made = kw(&tokens, 0, "CREATE") && before(&["TABLE", "EXISTS"]);
+        match (table, word.as_deref()) {
+            (Some(table), _)
+                if (!prev_dot || qualified) && (!next_call || columns) && !made && (in_tables || next_dot) =>
+            {
+                out.push(Token {
+                    tok: Tok::Quoted(table.clone()),
+                    space: t.space,
+                    span: t.span,
+                    national: false,
+                });
+                continue;
+            }
+            // `ON DUPLICATE KEY UPDATE v = 1`: columns follow, not a table.
+            (_, Some("UPDATE")) if k > 0 && kw(&tokens, k - 1, "KEY") => in_tables = false,
+            (
+                _,
+                Some(
+                    "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TABLES" | "DESCRIBE"
+                    | "DESC" | "EXPLAIN",
+                ),
+            ) => in_tables = true,
+            (
+                _,
+                Some(
+                    "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "LIMIT" | "USING" | "VALUES"
+                    | "VALUE" | "SELECT" | "HAVING" | "UNION" | "LIKE" | "WITH",
+                ),
+            ) => in_tables = false,
+            _ => {}
+        }
+        if t.is_op("(") {
+            in_tables = false;
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
 /// TEMPORARY tables, which the engine does not have: a table per
 /// connection, under a name of its own, dropped when the connection ends
 /// or is reset. A temporary table hides a table of its name, as in MySQL.
@@ -6642,52 +6763,7 @@ impl Session {
         if self.temp_tables.is_empty() {
             return tokens;
         }
-        let mut in_tables = false;
-        let mut out = Vec::with_capacity(tokens.len());
-        for k in 0..tokens.len() {
-            let t = &tokens[k];
-            let word = match &t.tok {
-                Tok::Word(w) => Some(w.to_ascii_uppercase()),
-                _ => None,
-            };
-            let table = t
-                .ident()
-                .and_then(|n| self.temp_tables.get(&n.to_lowercase()));
-            let prev_dot = k > 0 && tokens[k - 1].is_op(".");
-            let next_dot = tokens.get(k + 1).is_some_and(|n| n.is_op("."));
-            let next_call = tokens.get(k + 1).is_some_and(|n| n.is_op("("));
-            match (table, word.as_deref()) {
-                (Some(table), _) if !prev_dot && !next_call && (in_tables || next_dot) => {
-                    out.push(Token {
-                        tok: Tok::Quoted(table.clone()),
-                        space: t.space,
-                        span: t.span,
-                        national: false,
-                    });
-                    continue;
-                }
-                (
-                    _,
-                    Some(
-                        "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TABLES" | "DESCRIBE"
-                        | "DESC" | "EXPLAIN",
-                    ),
-                ) => in_tables = true,
-                (
-                    _,
-                    Some(
-                        "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "LIMIT" | "USING" | "VALUES"
-                        | "VALUE" | "SELECT" | "HAVING" | "UNION" | "LIKE" | "WITH",
-                    ),
-                ) => in_tables = false,
-                _ => {}
-            }
-            if t.is_op("(") {
-                in_tables = false;
-            }
-            out.push(t.clone());
-        }
-        out
+        rename_held(tokens, &self.temp_tables, self.database_name())
     }
 
     /// Drops the connection's temporary tables. One that another session holds
@@ -7196,5 +7272,63 @@ mod columns_scope_tests {
             scope("SELECT column_name FROM information_schema.columns WHERE table_name = 'a' UNION SELECT column_name FROM information_schema.columns"),
             all
         );
+    }
+}
+
+#[cfg(test)]
+mod temporary_name_tests {
+    use super::*;
+
+    fn toks(tokens: Vec<Token>) -> Vec<Tok> {
+        tokens.into_iter().map(|t| t.tok).collect()
+    }
+
+    /// `sql` is read as `expected`, where `acct` is held as `tmp_acct`.
+    fn reads(sql: &str, expected: &str) {
+        let held = HashMap::from([("acct".to_string(), "tmp_acct".to_string())]);
+        let lexed = |sql: &str| lex::lex(sql.as_bytes(), Mode::default()).unwrap();
+        assert_eq!(toks(rename_held(lexed(sql), &held, "shop")), toks(lexed(expected)), "{sql}");
+    }
+
+    #[test]
+    fn a_write_names_the_temporary_table() {
+        for (sql, expected) in [
+            ("INSERT INTO acct (id, v) VALUES (1, 'a')", "INSERT INTO `tmp_acct` (id, v) VALUES (1, 'a')"),
+            ("INSERT INTO `acct`(`v`) SELECT v FROM o", "INSERT INTO `tmp_acct`(`v`) SELECT v FROM o"),
+            ("INSERT acct (v) VALUES (1)", "INSERT `tmp_acct` (v) VALUES (1)"),
+            ("INSERT IGNORE Acct VALUES (1)", "INSERT IGNORE `tmp_acct` VALUES (1)"),
+            ("INSERT INTO acct SET v = 1", "INSERT INTO `tmp_acct` SET v = 1"),
+            ("REPLACE INTO acct (id) VALUES (1)", "REPLACE INTO `tmp_acct` (id) VALUES (1)"),
+            ("REPLACE LOW_PRIORITY acct(id) VALUES (1)", "REPLACE LOW_PRIORITY `tmp_acct`(id) VALUES (1)"),
+            (
+                "INSERT INTO acct (id) VALUES (1) ON DUPLICATE KEY UPDATE v = acct.v + 1",
+                "INSERT INTO `tmp_acct` (id) VALUES (1) ON DUPLICATE KEY UPDATE v = `tmp_acct`.v + 1",
+            ),
+            ("INSERT INTO shop.acct (id) VALUES (1)", "INSERT INTO shop.`tmp_acct` (id) VALUES (1)"),
+            ("UPDATE `shop`.`acct` SET v = 1", "UPDATE `shop`.`tmp_acct` SET v = 1"),
+            ("DELETE FROM shop.acct", "DELETE FROM shop.`tmp_acct`"),
+            ("DELETE acct FROM acct JOIN o ON o.id = acct.id", "DELETE `tmp_acct` FROM `tmp_acct` JOIN o ON o.id = `tmp_acct`.id"),
+            ("TRUNCATE acct", "TRUNCATE `tmp_acct`"),
+            ("DROP TABLE shop.acct", "DROP TABLE shop.`tmp_acct`"),
+        ] {
+            reads(sql, expected);
+        }
+    }
+
+    #[test]
+    fn what_is_no_temporary_table_keeps_its_name() {
+        for sql in [
+            "INSERT INTO o (acct) VALUES (1)",
+            "INSERT INTO o SET acct = 1",
+            "INSERT INTO o (acct) VALUES (1) ON DUPLICATE KEY UPDATE acct = 2",
+            "INSERT INTO other.acct (id) VALUES (1)",
+            "SELECT acct(1), REPLACE(acct, 'a', 'b') FROM o WHERE acct = 1",
+            "SELECT o.acct FROM o",
+            "DELETE FROM o WHERE acct = 1",
+            "CREATE TABLE acct (id INT)",
+            "CREATE TABLE IF NOT EXISTS shop.acct LIKE o",
+        ] {
+            reads(sql, sql);
+        }
     }
 }

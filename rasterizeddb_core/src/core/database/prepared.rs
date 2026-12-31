@@ -25,6 +25,9 @@
 //! A role renamed or dropped on this server is there too
 //! ([`Database::prepared_role_changed`]).
 //!
+//! **What it adds to the ledger chain** is kept with its locks too, and chained
+//! by its `COMMIT PREPARED` ([`Database::ledger_ready`]).
+//!
 //! What 1.2.10 kept in files of its own is brought over as the database
 //! opens (`prepared_older`).
 //!
@@ -147,7 +150,8 @@ static COMMITTED: Ids = std::sync::Mutex::new(None);
 /// Those proposed to the Raft group with no answer that says whether it has
 /// them. Until that is known ([`raft_settled`]) such a one is neither
 /// proposed again, which could make its changes twice, nor rolled back,
-/// which the group could still contradict.
+/// which the group could still contradict. (Certified replication finds out
+/// with an entry of its own, [`Wait::Entry`].)
 #[cfg(feature = "sharding_raft")]
 static UNKNOWN: Ids = std::sync::Mutex::new(None);
 
@@ -173,6 +177,10 @@ enum Wait {
     Lost,
     /// The log of the group is not applied here yet.
     Log,
+    /// An entry of it, proposed by an attempt before this one or before the
+    /// restart, may be on its way: one proposed now comes after it
+    /// (`raft_apply::log_settled`).
+    Entry,
 }
 
 /// `commit`: the outcome asked for; `lost`: the transaction is in
@@ -180,11 +188,12 @@ enum Wait {
 #[cfg(feature = "sharding_raft")]
 fn what_to_wait_for(certified: bool, settled: bool, commit: bool, lost: bool, earlier_run: bool) -> Wait {
     match (certified, settled) {
-        // The group refuses a second entry of the same writes, which overlaps
-        // the first and has seen no more than it: a second COMMIT PREPARED
-        // is what tells how the first one ended.
-        (true, _) if lost && !commit => Wait::Lost,
-        (true, _) | (false, true) => Wait::Nothing,
+        // Prepared in this run and never proposed: no entry of it can be.
+        (true, _) if !lost && !earlier_run => Wait::Nothing,
+        // Answered at once, a ROLLBACK PREPARED said that it was undone, and
+        // the group then committed it.
+        (true, _) => Wait::Entry,
+        (false, true) => Wait::Nothing,
         (false, false) if lost => Wait::Lost,
         // A commit waits for the log in any case: an entry still to be
         // applied may write the same rows, and the transaction then gives
@@ -454,16 +463,13 @@ impl Database {
         if crate::core::shard::capture::active() {
             crate::core::shard::capture::fits(self.id, &self.members_of(tx))?;
         }
+        // What it adds to the ledger chain is in memory alone. Chained now, the
+        // entry stayed for good, that of a transaction rolled back too.
+        let ledger = crate::core::ledger_hooks::copy_pending(&self.ledger_store(), &self.members_of(tx))?;
         // The rows first, on every location, then the outcome.
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
-        // Its ledger rows are chained now, not at the COMMIT PREPARED: what
-        // to chain is in memory alone, and a restart in between committed
-        // the rows with no entry, which VERIFY LEDGER called written past the
-        // guard. Until the commit, or after a rollback, the entry counts for
-        // nothing, as any whose transaction did not commit.
-        self.ledger_prepare(tx).map_err(|e| e.to_string())?;
         // What only memory holds of it, before the line that will say it is
         // there. All its statements have ended: it takes no more locks.
         let dir = self.prepared_dir()?;
@@ -478,6 +484,7 @@ impl Database {
             wrote: self.transactions.wrote_family(tx),
             touched: self.transactions.ssi.touched(tx),
             by: by.map(str::to_string),
+            ledger,
         };
         let named = held::write(&dir, tx, &kept)
             .map_err(|e| format!("58030: the transaction's locks could not be kept for its outcome: {e}"))
@@ -631,6 +638,9 @@ impl Database {
             Wait::Log => {
                 Err("57P03: this shard replica does not lead its Raft group, or still applies its log; retry".to_string())
             }
+            Wait::Entry => {
+                crate::core::shard::raft_apply::log_settled().map_err(|e| if lost { unknown(gid, &e) } else { e })
+            }
         }
     }
 
@@ -675,10 +685,16 @@ impl Database {
             return;
         }
         // Rolled back here before its entry came (it gave way to another, or
-        // a start found that it had not kept all its rows): the group has it
-        // all the same.
-        let given_up = || self.prepared_dir().is_ok_and(|dir| held::ended(&dir, tx) == Some(false));
-        if self.transactions.outcome(tx) != TxOutcome::InProgress && !given_up() {
+        // a start found that it had not kept all its rows, or it was doomed as
+        // its COMMIT PREPARED waited): the group has it all the same.
+        let outcome = self.transactions.outcome(tx);
+        let given_up = || {
+            self.prepared_dir().is_ok_and(|dir| match held::ended(&dir, tx) {
+                Some(committed) => !committed,
+                None => outcome == TxOutcome::Aborted,
+            })
+        };
+        if outcome != TxOutcome::InProgress && !given_up() {
             return;
         }
         in_set(&COMMITTED, |c| c.insert((self.id, tx)));
@@ -690,10 +706,15 @@ impl Database {
     /// changes are written from there.
     #[cfg(feature = "sharding_raft")]
     fn ended_by_the_group(&self, tx: TxId, committed: bool) {
+        // Before its file says how it ended instead.
+        let for_peers = committed.then(|| self.statements_kept(tx));
         // First: after a crash in between, the next start rolls it back.
         let noted = self.prepared_dir().and_then(|dir| held::note_ended(&dir, tx, committed).map_err(|e| e.to_string()));
         if let Err(e) = noted {
             log::error!("prepared transaction {tx} of {}: how its Raft group ended it could not be kept over a restart: {e}", self.name);
+        }
+        if let Some(statements) = for_peers {
+            self.send_for_entry(tx, statements);
         }
         if self.transactions.outcome(tx) == TxOutcome::InProgress {
             self.abort_transaction(tx);
@@ -704,6 +725,43 @@ impl Database {
         // Its entry brings the slots what it changed.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::forget_prepared(self.id, tx);
+    }
+
+    /// The statements of the prepared `tx` for the replication peers, where
+    /// they were gathered, or from what is kept over a restart.
+    #[cfg(feature = "sharding_raft")]
+    fn statements_kept(&self, tx: TxId) -> Option<(Vec<String>, Vec<String>)> {
+        let some = |kept: &(Vec<String>, Vec<String>)| !kept.0.is_empty();
+        let kept = || held::read(&self.prepared_dir().ok()?, tx).ok()??.statements;
+        self.replication.copy_capture(&self.members_of(tx)).filter(some).or_else(kept).filter(some)
+    }
+
+    /// Sends the replication peers `statements`, those of the prepared `tx`,
+    /// which the group's entry of it commits here: the entry's own transaction
+    /// has none for them. In a record of its own, that nobody waits for. Where
+    /// that cannot be, it is said that the peers will not receive it.
+    #[cfg(feature = "sharding_raft")]
+    fn send_for_entry(&self, tx: TxId, statements: Option<(Vec<String>, Vec<String>)>) {
+        let active = self.replication.is_active();
+        let why = match statements {
+            Some(statements) if active => {
+                let carrier = self.transactions.begin();
+                self.replication.put_capture_back(carrier, &[(carrier, true)], statements);
+                drop(self.commit_transaction(carrier));
+                return;
+            }
+            // An entry may come before this start has replication running.
+            Some(_) => "replication was not running then",
+            // (Rolled back before, nothing says what it wrote.)
+            None if active && (self.transactions.wrote_family(tx) || self.transactions.outcome(tx) != TxOutcome::InProgress) => {
+                "its statements are not kept (it was rolled back here before, or was prepared by a server older than 1.2.10 or \
+                 while replication was off)"
+            }
+            None => return,
+        };
+        self.replication.note_capture_failure(format!(
+            "Prepared transaction {tx} was committed as the group's log has it, and {why}; the peers will not receive it"
+        ));
     }
 
     /// An entry the Raft group has committed met `blocker`, a transaction of
@@ -735,6 +793,24 @@ impl Database {
              locked, under another leader; ROLLBACK PREPARED ends it"
         );
         self.ended_by_the_group(tx, false);
+        true
+    }
+
+    /// A certified entry dooms `root` (`shard::certified`). If that is
+    /// prepared here, it is rolled back as in [`Self::prepared_gives_way`],
+    /// also while a session ends it, and its table locks go at once: no
+    /// session is at work in it that would let them go, and one that asks how
+    /// it ends may wait for the very entry that needs them.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn prepared_is_doomed(&self, root: TxId) -> bool {
+        if !self.prepared().is_ok_and(|all| all.values().any(|t| *t == root)) {
+            return false;
+        }
+        self.prepared_gives_way(root);
+        if self.transactions.outcome(root) == TxOutcome::InProgress {
+            self.abort_transaction(root);
+        }
+        self.release_prepared(root);
         true
     }
 
@@ -866,18 +942,22 @@ impl Database {
             // all: refused here, it stays prepared.
             self.replicated_writes_taken(tx)?;
             let met = self.statements_ready(gid, tx)?;
+            self.ledger_ready(gid, tx)?;
             crate::core::shard::clock::note_decided(self.id, tx, at);
             match self.commit_written_transaction(tx) {
                 Ok(mut own) => {
-                    // One aborted since the check above stays aborted.
-                    if self.transactions.outcome(tx) != TxOutcome::Committed {
+                    if self.transactions.outcome(tx) == TxOutcome::Committed {
+                        in_set(&COMMITTED, |c| c.insert((self.id, tx)));
+                        logged = own.logged;
+                        #[cfg(feature = "logical_replication")]
+                        self.tell_slots(&mut own, logged);
+                        family = Some(own);
+                    } else if !committed() {
+                        // One aborted since the check above stays aborted,
+                        // unless its entry was written in its place
+                        // (`certified::Passed::Written`).
                         return Err(gone());
                     }
-                    in_set(&COMMITTED, |c| c.insert((self.id, tx)));
-                    logged = own.logged;
-                    #[cfg(feature = "logical_replication")]
-                    self.tell_slots(&mut own, logged);
-                    family = Some(own);
                 }
                 Err(e) => {
                     let said = self.not_committed(gid, tx, e);
@@ -996,6 +1076,22 @@ impl Database {
             "55000: prepared transaction \"{gid}\" cannot be committed while this server replicates: its statements for the \
              peers {why}. After REPLICATION DISABLE it can be, on this server alone; ROLLBACK PREPARED undoes it"
         ))
+    }
+
+    /// Before a COMMIT PREPARED: what `tx` adds to the ledger chain where the
+    /// commit takes it from, which a restart emptied. Committed without it,
+    /// VERIFY LEDGER would call its rows written past the guard.
+    fn ledger_ready(&self, gid: &str, tx: TxId) -> Result<(), String> {
+        if !crate::core::ledger_hooks::installed() {
+            return Ok(());
+        }
+        let kept = held::read(&self.prepared_dir()?, tx).map_err(|e| {
+            format!("58030: prepared transaction \"{gid}\" cannot be committed: what was kept for its commit could not be read: {e}")
+        })?;
+        match kept.and_then(|kept| kept.ledger) {
+            Some(rows) => crate::core::ledger_hooks::put_pending_back(&self.ledger_store(), &self.members_of(tx), &rows),
+            None => Ok(()),
+        }
     }
 
     /// The tables a prepared transaction wrote that others have written since

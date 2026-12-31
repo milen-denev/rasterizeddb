@@ -5,6 +5,7 @@
 use super::analytics::{Own, making, note};
 use super::*;
 use crate::core::rql::analytics as settings;
+use crate::core::rql::privileges;
 use crate::core::rql::rollups::{self, Rollup, Stored};
 use crate::core::rql::views::{self, ViewDef};
 use std::collections::HashMap;
@@ -81,6 +82,12 @@ pub(in crate::pgwire) async fn create(
             Err((code, message)) => return Ok(Err(refuse(code, message))),
         }
     }
+    // As each refresh will ask it (`ask`): refused before anything is made.
+    if state.principal.may_administer()
+        && let Some((code, message)) = Box::pin(privilege_statements::bodies_of_owners_refusal(database, state.current_tx(), query)).await
+    {
+        return Ok(Err(refuse(code, message)));
+    }
     let types = match &draft.asks() {
         Some(ask) => match types_of(database, ask).await? {
             Ok(types) => types,
@@ -125,10 +132,25 @@ pub(in crate::pgwire) async fn create(
     if let Err(e) = rollups::fence(database, &rollup) {
         return Ok(Err(engine(e)));
     }
+    // Its owner is on record before the job takes a turn at it, which reads
+    // with that role's rights.
+    let turn = making(database.id, &rollup.store).lock_owned().await;
     view.rollup = Some(Box::new(rollup));
     if let Err(e) = views::store(database, &view, false, state.current_tx()).await {
         return Ok(Err(engine(e)));
     }
+    let me = &state.principal.name;
+    let owner = privileges::AclRow {
+        relation: view.name.clone(),
+        grantee: me.clone(),
+        privilege: "OWNER".into(),
+        grantor: me.clone(),
+        grantable: false,
+    };
+    if let Err(e) = privileges::put(database, &owner, state.current_tx()).await {
+        return Ok(Err(engine(e)));
+    }
+    drop(turn);
     if with_data && state.transaction.is_none() {
         return Ok(refresh(database, &view, true).await.map(|_| ()));
     }
@@ -155,14 +177,14 @@ fn asked_of(rollup: &Rollup) -> String {
     rollup.partial(&rollup.source, (None, None))
 }
 
-/// The rollups over `table`, and whether row-level security holds the view's
-/// owner on what each reads.
-pub(super) async fn of(database: &Arc<Database>, table: &str) -> Result<Vec<(Rollup, bool)>, Failure> {
+/// The rollups over `table`, each with its view's name before it and, after,
+/// whether row-level security holds the view's owner on what it reads.
+pub(super) async fn of(database: &Arc<Database>, table: &str) -> Result<Vec<(String, Rollup, bool)>, Failure> {
     let mut found = Vec::new();
     for view in views::load(database, None, None).await.map_err(engine)? {
         let Some(rollup) = view.rollup.filter(|r| r.source.eq_ignore_ascii_case(table)) else { continue };
         let held = Box::pin(policy_paths::owner_is_held(database, &view.name, &asked_of(&rollup))).await.unwrap_or(true);
-        found.push((*rollup, held));
+        found.push((view.name, *rollup, held));
     }
     Ok(found)
 }
@@ -178,6 +200,52 @@ fn insert(rollup: &Rollup, name: &str, from: i64, kept: bool) -> String {
         read.join(", "),
         rollup.partial(name, (None, None))
     )
+}
+
+/// Asks what the query of `rollup` reads of who the session is now, the
+/// view's owner ([`policy_paths::enter_view_owner`]): of the query, and of the
+/// functions it calls as they are now. What that allowed, for the statement
+/// that writes the rows; none for a superuser.
+async fn ask(database: &Arc<Database>, state: &mut SessionState, rollup: &Rollup) -> Result<Option<StdArc<crate::core::rights::Rights>>, Failure> {
+    let query = asked_of(rollup);
+    let around = state.begin_rights();
+    let refusal = if state.principal.may_administer() {
+        Box::pin(privilege_statements::bodies_of_owners_refusal(database, state.current_tx(), &query)).await
+    } else {
+        match Box::pin(privilege_statements::check(database, state, &query)).await {
+            None => Box::pin(privilege_statements::called_reads_refusal(database, state, &query)).await,
+            refusal => refusal,
+        }
+    };
+    let asked = state.rights.as_ref().map(|rights| {
+        rights.note(&rollup.store, crate::core::rights::INSERT);
+        rights.asked()
+    });
+    state.rights = around;
+    match refusal {
+        Some(e) => Err(refused(e)),
+        None => Ok(asked),
+    }
+}
+
+/// Aggregates partition `name` into the store of `view` ([`insert`]): read
+/// with the rights of the view's owner, asked now, and written as the
+/// engine's, on this node ([`run_here`]).
+async fn fill(database: &Arc<Database>, own: &mut Own, view: &str, rollup: &Rollup, name: &str, from: i64, kept: bool) -> Result<(), Failure> {
+    let was = policy_paths::enter_view_owner(database, &mut own.state, view).await.map_err(refused)?;
+    let ran = match ask(database, &mut own.state, rollup).await {
+        Ok(asked) => {
+            own.state.fills = Some(rollup.store.clone());
+            own.state.asked_rights = asked;
+            let ran = run_here(database, own, &insert(rollup, name, from, kept)).await;
+            own.state.asked_rights = None;
+            own.state.fills = None;
+            ran
+        }
+        Err(e) => Err(e),
+    };
+    policy_paths::leave_owner(&mut own.state, was);
+    ran
 }
 
 fn forget(rollup: &Rollup, from: i64) -> String {
@@ -207,16 +275,16 @@ async fn run_here(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<
 /// the others: all that is kept of its time is written anew, after the `DROP`,
 /// whose row in the partition catalogue the second node waits for. Whoever is
 /// last, the rows are there once.
-async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[&Rollup], name: &str, from: i64) -> Result<(), Failure> {
+async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[(&str, &Rollup)], name: &str, from: i64) -> Result<(), Failure> {
     let stage = |at: usize| format!("rdb_kept_{at}");
-    for (at, r) in rollups.iter().enumerate() {
+    for (at, (view, r)) in rollups.iter().enumerate() {
         let before = format!("CREATE TEMP TABLE {} AS SELECT * FROM {} WHERE part = {from} AND kept", stage(at), quote_ident(&r.store));
         run_here(database, own, &before).await?;
         let staged = Rollup { store: stage(at), ..(*r).clone() };
-        run_here(database, own, &insert(&staged, name, from, true)).await?;
+        fill(database, own, view, &staged, name, from, true).await?;
     }
     own.run(&format!("DROP TABLE {}", quote_ident(name))).await?;
-    for (at, r) in rollups.iter().enumerate() {
+    for (at, (_, r)) in rollups.iter().enumerate() {
         let (store, columns) = (quote_ident(&r.store), r.kept_columns().join(", "));
         own.run(&format!("DELETE FROM {store} WHERE part = {from}")).await?;
         own.run(&format!("INSERT INTO {store} (part, kept, {columns}) SELECT part, kept, {columns} FROM {}", stage(at))).await?;
@@ -230,7 +298,7 @@ async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[&Rollu
 pub(super) async fn keep(
     database: &Arc<Database>,
     own: &mut Own,
-    rollups: &[(Rollup, bool)],
+    rollups: &[(String, Rollup, bool)],
     table: &str,
     name: &str,
 ) -> Result<(), Failure> {
@@ -241,26 +309,28 @@ pub(super) async fn keep(
     let partitions = parent.as_ref().and_then(rollups::partitions_of).unwrap_or_default();
     let Some((_, from, _)) = partitions.into_iter().find(|p| p.0 == name) else { return Ok(()) };
     let mut turns = Vec::new();
-    for (r, _) in rollups {
+    for (_, r, _) in rollups {
         turns.push(making(database.id, &r.store).lock_owned().await);
     }
     own.run("BEGIN").await?;
     own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
     let mut anew = Vec::new();
-    for (r, held) in rollups {
+    for (view, r, held) in rollups {
         // Not read again for an owner its policies hold (`refresh`): what
         // the store has of it stays as it is.
         if *held {
-            log::warn!("analytics: a view of {name} was not brought up to date before its retention: row-level security holds its owner");
+            log::warn!("analytics: \"{view}\" was not brought up to date with {name} before its retention: row-level security holds its owner");
             own.run(&format!("UPDATE {} SET kept = true WHERE part = {from} AND NOT kept", quote_ident(&r.store))).await?;
             continue;
         }
+        // (An owner who may no longer read it ends this: the partition is
+        // not dropped with rows the view has not taken.)
         if each_for_itself(database) {
-            anew.push(r);
+            anew.push((view.as_str(), r));
             continue;
         }
         own.run(&forget(r, from)).await?;
-        own.run(&insert(r, name, from, true)).await?;
+        fill(database, own, view, r, name, from, true).await?;
     }
     match anew.is_empty() {
         true => own.run(&format!("DROP TABLE {}", quote_ident(name))).await?,
@@ -269,7 +339,7 @@ pub(super) async fn keep(
     // The store has no rows any more of the other partitions of its stretch
     // (`partition_by` buckets), unless all were kept as they are. Before the
     // COMMIT: until a look aggregates them they are read as they are.
-    for (r, held) in rollups {
+    for (_, r, held) in rollups {
         if let Some(mut known) = database.views.rollups.get_mut(&r.store) {
             known.retain(|other, s| if *held { other != name } else { s.from != from });
         }
@@ -388,7 +458,7 @@ async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Loo
             looked.left += missing as usize;
             continue;
         }
-        match aggregate(database, &mut own, rollup, &names, from).await {
+        match aggregate(database, &mut own, &view.name, rollup, &names, from).await {
             Ok(Some(marks)) => {
                 for (name, mark) in names.into_iter().zip(marks) {
                     SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone(), name.clone()), mark);
@@ -421,7 +491,14 @@ async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Loo
 /// Writes the groups of partitions `names`, one stretch of time, in place of
 /// those the store has of it, and tells the marks they go with; `None` when
 /// their writers were in the way.
-async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, names: &[String], from: i64) -> Result<Option<Vec<u64>>, Failure> {
+async fn aggregate(
+    database: &Arc<Database>,
+    own: &mut Own,
+    view: &str,
+    rollup: &Rollup,
+    names: &[String],
+    from: i64,
+) -> Result<Option<Vec<u64>>, Failure> {
     // What the block this runs in wrote is not seen by a transaction of its
     // own, and does not hold its lock off either: both lock as one owner. The
     // rows without it were kept as the partition's, for good. Left without
@@ -453,7 +530,7 @@ async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, nam
     }
     run_here(database, own, &forget(rollup, from)).await?;
     for name in names {
-        run_here(database, own, &insert(rollup, name, from, false)).await?;
+        fill(database, own, view, rollup, name, from, false).await?;
     }
     own.run("COMMIT").await?;
     Ok(Some(marks))

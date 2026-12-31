@@ -37,15 +37,19 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
             continue;
         }
         let mut text = read.clone();
+        let mut grown = false;
         // A body that cannot be put in is run instead, and held as it runs.
         // What a `SECURITY DEFINER` one reads is its owner's to read, and that
         // role's policies hold it, also where none holds the session's.
         if let Ok(Some(inlined)) = super::inline_as_owners(database, state, &text, &marks).await {
             text = inlined;
+            grown = true;
         }
+        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         match views::expand(database, &text, tx, views::ExpandOptions { marks: Some(&marks), ..Default::default() }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
+                grown = true;
                 text = match super::inline_as_owners(database, state, &expanded, &marks).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
@@ -53,8 +57,17 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
             }
             Err(refusal) => return Some(refusal),
         }
-        // A body's `TABLE t` as the SELECT it is.
-        text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
+        // A body names its tables as it is run: after the rewrites every
+        // statement's text gets.
+        let rewritten = rewrite_statement_text(database, &text).map(std::borrow::Cow::into_owned);
+        text = match rewritten {
+            Ok(rewritten) => rewritten,
+            Err(refusal) if grown => return Some(refusal),
+            Err(_) => {
+                let kept = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+                crate::core::sql_scan::statement_shorthands(&kept).into_owned()
+            }
+        };
         match policies::context(database, &text, &actor, tx).await {
             Ok(None) => {}
             Ok(Some(_)) => return Some(("0A000", message.to_string())),
@@ -166,7 +179,18 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     let read = std::sync::atomic::AtomicUsize::new(0);
     // A view its function reads is held to its own owner's policies, for a
     // superuser too: marked for every reader.
-    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: true, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
+    let writers = state.writers();
+    let bodies = read_as::Bodies {
+        marks: &marks,
+        reader: &reader,
+        callers: true,
+        ask: read_as::Ask::Each,
+        temporaries: read_as::Temporaries::Unseen,
+        within: &[],
+        read: &read,
+        writers: &writers,
+        asked: None,
+    };
     let asked = held_role(state).then_some(role.as_str());
     match functions::inline_calls_as(database, stmt, tx, asked, &bodies).await {
         Ok(_) => {}
@@ -369,7 +393,7 @@ pub(super) async fn called_refusal(database: &Arc<Database>, state: &SessionStat
         return None;
     }
     let role = state.principal.name.as_str();
-    match functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await {
+    match functions::inline_calls(database, stmt, state.current_tx(), Some(role), true, &state.writers()).await {
         Err(("42501", message)) => return Some(("42501", message)),
         Ok(_) | Err(_) => {}
     }
@@ -409,8 +433,13 @@ fn of_own_temporaries(state: &SessionState, sql: &str) -> bool {
 /// body, `CALL`, `EXPLAIN ANALYZE`) when it is DDL the role may not run: the
 /// statement path asks this of a client's own statement only.
 pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Option<Refusal> {
-    let sql = crate::core::sql_scan::after_leading_comments(sql);
-    if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
+    if !held_role(state) {
+        return None;
+    }
+    // (`SELECT … INTO t` is the `CREATE TABLE t AS` it is run as.)
+    let into = crate::core::sql_scan::select_into(sql);
+    let sql = crate::core::sql_scan::after_leading_comments(into.as_deref().unwrap_or(sql));
+    if !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
         return None;
     }
     let plain = crate::core::sql_scan::plain_schema_change(sql);
@@ -427,7 +456,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if refusal.is_none()
         && (views::table_ddl(sql).is_some() || crate::core::rql::declared_partitions::parse_statement(sql).is_some())
     {
-        refusal = privilege_statements::check(database, state, sql).await;
+        let written = session_values::relations_written_out(sql);
+        refusal = privilege_statements::check(database, state, written.as_deref().unwrap_or(sql)).await;
     }
     state.view_internal = was_internal;
     refusal
@@ -479,6 +509,13 @@ pub(super) async fn run_client_statement(
         && let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await
     {
         return Ok(Err(message));
+    }
+    // The guards ask no `CREATE TABLE` of a body (`body_table_ddl`): one under
+    // a view's or a sequence's name was made, with that one's owner and grants.
+    if held_role(state)
+        && let Some(answer) = Box::pin(privilege_statements::made_over(database, state, sql)).await
+    {
+        return Ok(answer.map(|()| "CREATE TABLE".to_string()).map_err(|(_, message)| message));
     }
     // (A superuser's too: a table without an owner is closed to every role it
     // is granted to, or open to all, by its name.)
@@ -606,6 +643,7 @@ pub(super) struct BeforeDefiner {
     principal: Principal,
     session_user: Option<Principal>,
     caller: Option<(Principal, Option<Principal>)>,
+    body_writers: Option<Vec<String>>,
 }
 
 /// Marks the session as in a body run as its owner
@@ -616,13 +654,23 @@ fn begin_definer(state: &mut SessionState) -> BeforeDefiner {
     if caller.is_none() {
         state.definer_caller = Some((principal.clone(), session_user.clone()));
     }
-    BeforeDefiner { principal, session_user, caller }
+    BeforeDefiner { principal, session_user, caller, body_writers: state.body_writers.take() }
 }
 
-/// Makes the session the owner of the routine `key` (`@function:f`,
-/// `@procedure:p`) when it is `SECURITY DEFINER`, for as long as its body
-/// runs: `None` when it is not, and the body runs as its caller. The caller
-/// of this gives the answer back to [`leave_definer`], however the body ends.
+/// The kind and the name of the routine whose key
+/// (`routine_rights::key`) is `key`: for a message.
+fn named_by(key: &str) -> (&str, &str) {
+    let (kind, name) = key.trim_start_matches('@').split_once(':').unwrap_or(("function", key));
+    (kind, name.split('(').next().unwrap_or(name))
+}
+
+/// Makes the session the owner of the routine `key` (`routine_rights::key`)
+/// when it is `SECURITY DEFINER`, for as long as its body runs: `None` when it
+/// is not, and the body runs as its caller. A superuser a tenancy policy holds to its database (the
+/// operator, at work in a customer's) runs any routine as its owner, who is
+/// the customer: never with the operator's rights. So does a background job
+/// of the engine's, on any server. The caller of this gives the answer back
+/// to [`leave_definer`], however the body ends.
 pub(super) async fn enter_definer(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -632,18 +680,66 @@ pub(super) async fn enter_definer(
     let rows = privileges::load_settled(database, tx)
         .await
         .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
-    if !privileges::is_definer(&rows, key) {
-        return Ok(None);
+    let (kind, name) = named_by(key);
+    let key = crate::core::rql::routine_rights::kept_under(&rows, key);
+    if !privileges::is_definer(&rows, &key) {
+        if !runs_as_owner(state, database) {
+            return Ok(None);
+        }
+        let held = held_superuser(state, database);
+        let Some(owner) = privileges::owner_of(&rows, &key) else {
+            // (Of a job's on a server of one owner: made before owners were
+            // recorded.)
+            if !held {
+                return Ok(None);
+            }
+            return Err(("42501", format!("permission denied for {kind} {name}: it has no recorded owner to run as")));
+        };
+        // (One of a superuser's is the operator's own; so is one of a name
+        // that is no role's, where every login is a superuser until the
+        // first role is made.)
+        if crate::auth::lookup_role_in(database, owner, tx).await.map_or(!held, |r| r.is_superuser) {
+            return Ok(None);
+        }
+        return Ok(Some(become_role(database, state, owner).await));
     }
-    let Some(owner) = privileges::owner_of(&rows, key) else {
+    let Some(owner) = privileges::owner_of(&rows, &key) else {
         if state.principal.may_administer() {
             return Ok(Some(begin_definer(state)));
         }
-        let name = key.rsplit(':').next().unwrap_or(key);
-        let name = name.split('(').next().unwrap_or(name);
-        return Err(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
+        return Err(("42501", format!("permission denied for {kind} {name}: a SECURITY DEFINER function with no owner")));
     };
     Ok(Some(become_role(database, state, owner).await))
+}
+
+/// Whether the session runs a routine that is not `SECURITY DEFINER` as its
+/// owner all the same (see [`enter_definer`]).
+pub(super) fn runs_as_owner(state: &SessionState, database: &Database) -> bool {
+    held_superuser(state, database) || (state.engines_job && engines_own(state))
+}
+
+/// Whether the session is the engine's own superuser, in no routine's body: a
+/// background job's too while it reads for a view it keeps, declares a
+/// partition or settles rows.
+fn engines_own(state: &SessionState) -> bool {
+    state.principal.superuser && (state.system_catalog || state.fills.is_some())
+}
+
+/// Whether the session is a superuser's that a tenancy policy holds to its
+/// database.
+fn held_superuser(state: &SessionState, database: &Database) -> bool {
+    state.principal.superuser && crate::core::policy_hooks::held_to_its_database(&state.policy_context(&database.name))
+}
+
+/// [`held_superuser`], of who logged in too: a text that runs as the session
+/// may end its `SET ROLE`.
+pub(super) fn held_login(state: &SessionState, database: &Database) -> bool {
+    use crate::core::policy_hooks::{SessionContext, held_to_its_database};
+    held_superuser(state, database)
+        || state.session_user.as_ref().is_some_and(|login| {
+            let ctx = SessionContext { role: &login.name, database: &database.name, protocol: "pgwire", superuser: login.superuser };
+            login.superuser && held_to_its_database(&ctx)
+        })
 }
 
 /// Makes the session the owner of `relation` (a materialized view being
@@ -664,11 +760,22 @@ pub(super) async fn enter_owner(
 }
 
 async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: &str) -> BeforeDefiner {
-    if owner == state.principal.name {
+    // A session of the engine's own is a superuser under whatever name it
+    // bears (`analytics::Own`): that role is asked about all the same.
+    let same = owner == state.principal.name;
+    if same && !engines_own(state) {
         return begin_definer(state);
     }
     let tx = state.current_tx();
-    let superuser = crate::auth::is_superuser(database, owner, tx).await;
+    let superuser = match crate::auth::lookup_role_in(database, owner, tx).await {
+        Some(role) => role.is_superuser,
+        // (No role is made yet, where every login is a superuser.)
+        None if held_superuser(state, database) => false,
+        None => same || crate::auth::is_superuser(database, owner, tx).await,
+    };
+    if same && superuser {
+        return begin_definer(state);
+    }
     let as_owner = Principal { name: owner.to_string(), superuser, authenticated: state.principal.authenticated };
     let before = begin_definer(state);
     state.principal = as_owner;
@@ -684,36 +791,117 @@ pub(super) fn leave_definer(state: &mut SessionState, before: Option<BeforeDefin
         state.principal = before.principal;
         state.session_user = before.session_user;
         state.definer_caller = before.caller;
+        state.body_writers = before.body_writers;
     }
+}
+
+/// The roles whose text the body about to run is (`SessionState::writers`):
+/// the owner of the routine or the table `key` names, and who calls a routine
+/// that runs as its caller (`called`), whose arguments are in it.
+pub(super) async fn body_writers(database: &Arc<Database>, state: &SessionState, key: &BodyOf<'_>, called: bool) -> Result<Vec<String>, Refusal> {
+    let rows = privileges::load_settled(database, state.current_tx())
+        .await
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
+    let owner = match *key {
+        BodyOf::Routine(key) => privileges::owner_of(&rows, &crate::core::rql::routine_rights::kept_under(&rows, key)),
+        BodyOf::Table(name) => privileges::owner_of(&rows, name),
+    };
+    let mut writers: Vec<String> = owner.map(str::to_string).into_iter().collect();
+    if called {
+        writers.extend(state.body_writers.clone().unwrap_or_else(|| vec![state.principal.name.clone()]));
+    }
+    Ok(writers)
+}
+
+/// What a body is of ([`body_writers`]): a routine (its key,
+/// `routine_rights::key`), or a table (a trigger's `WHEN`).
+pub(super) enum BodyOf<'a> {
+    Routine(&'a str),
+    Table(&'a str),
+}
+
+/// Who and what a background job's session was before it read for a view.
+pub(super) struct BeforeOwner {
+    before: BeforeDefiner,
+    around: AroundBody,
+}
+
+/// Makes a background job's session the owner of `view`, whose query it reads
+/// next, with nothing of the engine's own session: the text, and what the
+/// functions it calls read, are a client's. A view with no owner on record, or
+/// one of a name that is no role's (every login is a superuser until the
+/// first role is made), is read as a superuser still. For [`leave_owner`] to
+/// end.
+pub(super) async fn enter_view_owner(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    view: &str,
+) -> Result<BeforeOwner, Refusal> {
+    let tx = state.current_tx();
+    let rows = privileges::load_settled(database, tx)
+        .await
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
+    let owner = privileges::owner_of(&rows, view);
+    // Whose text the query is ([`body_writers`]).
+    let writers = Some(owner.map(str::to_string).into_iter().collect());
+    let before = match owner {
+        Some(owner) if crate::auth::lookup_role_in(database, owner, tx).await.is_some() => become_role(database, state, owner).await,
+        _ => begin_definer(state),
+    };
+    Ok(BeforeOwner { before, around: enter_body(state, writers) })
+}
+
+/// Gives the job its session back.
+pub(super) fn leave_owner(state: &mut SessionState, was: BeforeOwner) {
+    leave_body(state, was.around);
+    leave_definer(state, Some(was.before));
 }
 
 /// What the statement around a routine's body had set, kept while it runs.
 pub(super) struct AroundBody {
     client_text: bool,
+    /// (`run_do` puts it back at once: its body is the client's own.)
+    pub(super) stored_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
     merge_target: Option<String>,
     locks_read: bool,
+    body_writers: Option<Vec<String>>,
+    system_catalog: bool,
+    system_statement: bool,
+    fills: Option<String>,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
 /// One fired by a write the engine carried to a partition is no part of that
 /// write, whose privileges were asked of the parent: its own are asked. Nor
-/// does it read with the leave the write's policies had.
-pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
+/// does it read with the leave the write's policies had, nor reach what the
+/// engine's own session, or a front end's own statement, may. `writers` are
+/// the roles whose text it is ([`body_writers`]).
+pub(super) fn enter_body(state: &mut SessionState, writers: Option<Vec<String>>) -> AroundBody {
     AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
+        stored_text: std::mem::replace(&mut state.stored_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
         merge_target: state.merge_target.take(),
         locks_read: std::mem::replace(&mut state.locks_read, false),
+        body_writers: std::mem::replace(&mut state.body_writers, writers),
+        system_catalog: std::mem::replace(&mut state.system_catalog, false),
+        system_statement: std::mem::replace(&mut state.system_statement, false),
+        fills: state.fills.take(),
     }
 }
 
 pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
+    state.stored_text = around.stored_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
     state.merge_target = around.merge_target;
     state.locks_read = around.locks_read;
+    state.body_writers = around.body_writers;
+    state.system_catalog = around.system_catalog;
+    state.system_statement = around.system_statement;
+    state.fills = around.fills;
 }

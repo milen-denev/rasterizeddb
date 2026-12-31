@@ -32,7 +32,7 @@ use crate::core::rql::sequence::{self, ExplicitSequence};
 /// The system table sequences are kept in.
 pub const SEQUENCE_TABLE: &str = "__rdb_sequences";
 
-const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
+const SEQUENCE_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_sequences (name TEXT PRIMARY KEY, data_type TEXT NOT NULL, \
      increment BIGINT NOT NULL, minvalue BIGINT NOT NULL, maxvalue BIGINT NOT NULL, start_value BIGINT NOT NULL, \
      cache_size BIGINT NOT NULL, cycle BOOLEAN NOT NULL, last_value BIGINT NOT NULL, is_called BOOLEAN NOT NULL, \
      owned_by TEXT NOT NULL)";
@@ -204,7 +204,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return None;
         }
         let if_not_exists = w.eat_all(&["IF", "NOT", "EXISTS"]);
-        let Some(name) = w.name() else {
+        let Some(name) = w.name().filter(|n| !n.is_empty()) else {
             return Some(Err(("42601", "syntax error in CREATE SEQUENCE: expected a name".to_string())));
         };
         // (Its session has written it by its real name: `pgwire::temp_sequences`.)
@@ -222,7 +222,7 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
             return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected a name".to_string())));
         };
         if w.eat_all(&["RENAME", "TO"]) {
-            let Some(to) = w.name() else {
+            let Some(to) = w.name().filter(|n| !n.is_empty()) else {
                 return Some(Err(("42601", "syntax error in ALTER SEQUENCE: expected the new name".to_string())));
             };
             return Some(Ok(SequenceStatement::Alter { name, if_exists, options: SequenceOptions::default(), rename_to: Some(to) }));
@@ -449,7 +449,7 @@ tokio::task_local! {
 
 /// Runs `sql` in `tx`, or on a task of its own as a statement of its own;
 /// boxed, as `views::run` is and for its reason.
-pub(super) fn run(
+pub(crate) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -458,12 +458,29 @@ pub(super) fn run(
     let database = database.clone();
     let sql = sql.to_string();
     Box::pin(async move {
+        // Not inherited by the task spawned below, and taken along
+        // ([`write_value`]). Asked in here: the scope is around this future,
+        // and not around the call that made it.
+        #[cfg(feature = "sharding_raft")]
+        let uncaptured = crate::core::shard::certified::is_uncaptured();
+        let most = crate::core::cancel::locks_most();
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => {
                 let work = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database));
-                tokio::spawn(crate::core::statement_clock::as_the_session(FOR_ANOTHER.scope((), work)))
+                let work = FOR_ANOTHER.scope((), work);
+                #[cfg(feature = "sharding_raft")]
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
+                    Box::pin(crate::core::shard::certified::uncaptured(work))
+                } else {
+                    Box::pin(work)
+                };
+                let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = match most {
+                    Some(most) => Box::pin(crate::core::cancel::locks_at_most(most, work)),
+                    None => Box::pin(work),
+                };
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
                     .await
                     .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?
             }
@@ -1485,6 +1502,8 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
     // rows are unread: a sequence without its counter would begin again at 1,
     // and hand out what is in rows already.
     let mut tries = 0u32;
+    #[cfg(feature = "sharding_2pc")]
+    let mut prepared: Option<Vec<ChangedByPrepared>> = None;
     loop {
         if tries >= 3 {
             given_up(None, tokio::time::Instant::now())?;
@@ -1511,7 +1530,25 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
                 (name, s, reserved, by.is_some())
             })
             .collect();
+        // Listed before the committed rows are read: one that ends meanwhile is
+        // found among them, or here.
+        #[cfg(feature = "sharding_2pc")]
+        let listed = match prepared.is_none() && !LOADED.contains_key(&database.id) {
+            // (A database in memory has none.)
+            true => database.prepared().unwrap_or_default().into_values().collect(),
+            false => Vec::new(),
+        };
         let rows = load(database, None, None).await?;
+        // Read before a counter is there: from then on the end of any statement
+        // may write a row ahead, which would look like a change of theirs.
+        #[cfg(feature = "sharding_2pc")]
+        if prepared.is_none() {
+            let mut changed = Vec::new();
+            for tx in listed {
+                changed.extend(changed_by(&rows, seen_by_prepared(database, tx).await?, tx));
+            }
+            prepared = Some(changed);
+        }
         let mut whole = true;
         for (name, s, reserved, _) in kept.iter().filter(|(name, _, _, open)| at != 0 && !open && !is_temporary(database.id, name)) {
             whole &= match rows.iter().find(|row| row.name == *name) {
@@ -1544,7 +1581,11 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
         let done = whole && (at == 0 || open.is_empty());
         #[cfg(feature = "sharding_2pc")]
         if (done || whole) && !LOADED.contains_key(&database.id) {
-            changed_by_prepared(database).await?;
+            for (tx, name, def) in prepared.take().unwrap_or_default() {
+                if sequence::changed_by(database.id, &name) != Some(tx) {
+                    sequence::change_explicit(database.id, &name, tx, tx, def.as_ref().map(counter_of));
+                }
+            }
         }
         if done {
             {
@@ -1564,24 +1605,31 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
     }
 }
 
-/// Finds again, after a restart of the server, what transactions still
-/// prepared have changed: their rows are theirs until the outcome comes, and
-/// a session that wrote one ahead waited for that with every statement.
+/// What a transaction still prepared has changed, found again after a restart
+/// of the server: the transaction, the sequence, and what it is to it, `None`
+/// for one it dropped. Their rows are theirs until the outcome comes, and a
+/// session that wrote one ahead waited for that with every statement.
 #[cfg(feature = "sharding_2pc")]
-async fn changed_by_prepared(database: &Arc<Database>) -> Result<(), String> {
-    // (A database in memory has none.)
-    for tx in database.prepared().unwrap_or_default().into_values() {
-        let known = |name: &str| sequence::changed_by(database.id, name) == Some(tx);
-        let committed = load(database, None, None).await?;
-        let theirs = load(database, None, Some(tx)).await?;
-        for def in committed.iter().filter(|def| !theirs.iter().any(|t| t.name == def.name) && !known(&def.name)) {
-            sequence::change_explicit(database.id, &def.name, tx, tx, None);
-        }
-        for def in theirs.iter().filter(|def| !committed.contains(def) && !known(&def.name)) {
-            sequence::change_explicit(database.id, &def.name, tx, tx, Some(counter_of(def)));
-        }
-    }
-    Ok(())
+type ChangedByPrepared = (TxId, String, Option<SequenceDef>);
+
+#[cfg(feature = "sharding_2pc")]
+fn changed_by(committed: &[SequenceDef], theirs: Vec<SequenceDef>, tx: TxId) -> Vec<ChangedByPrepared> {
+    let gone = committed.iter().filter(|def| !theirs.iter().any(|t| t.name == def.name));
+    let mut out: Vec<ChangedByPrepared> = gone.map(|def| (tx, def.name.clone(), None)).collect();
+    out.extend(theirs.into_iter().filter(|def| !committed.contains(def)).map(|def| (tx, def.name.clone(), Some(def))));
+    out
+}
+
+/// The sequences as the prepared `tx` sees them.
+#[cfg(feature = "sharding_2pc")]
+async fn seen_by_prepared(database: &Arc<Database>, tx: TxId) -> Result<Vec<SequenceDef>, String> {
+    use crate::core::mvcc::owner::{OwnerKind, statement};
+    // An owner of this read alone: it would leave the transaction with a
+    // table lock more, kept to its end. And snapshots of its own: this runs
+    // inside the first statement that names a sequence, whose reads, and those
+    // of the next prepared transaction, would share the one taken here.
+    let read = statement(&database.transactions, &database.row_locks, OwnerKind::Statement, load(database, None, Some(tx)));
+    crate::core::rql::statement_snapshot::apart(read).await
 }
 
 /// How many steps behind a row that another node wrote ahead this node goes
@@ -2195,6 +2243,16 @@ async fn write_value(database: &Arc<Database>, name: &str, last_value: i64, is_c
     // nothing to write if the row is far enough by then ([`only_ahead`]).
     #[cfg(feature = "sharding_raft")]
     let written = crate::core::shard::certified::until_it_holds(|| run(database, &sql, None)).await;
+    // Where it did not go through all the same, this member's own row takes it:
+    // a restart would hand its values out again.
+    #[cfg(feature = "sharding_raft")]
+    let written = match written {
+        Err(e) if crate::core::shard::certified::enabled() => {
+            log::debug!("sequence \"{name}\": its reservation is written here alone: {e}");
+            crate::core::shard::certified::uncaptured(run(database, &sql, None)).await
+        }
+        written => written,
+    };
     #[cfg(not(feature = "sharding_raft"))]
     let written = run(database, &sql, None).await;
     written.map(|_| ())
@@ -2353,8 +2411,8 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
             continue;
         };
         for d in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
-            if let Some(name) = sequence::parse_nextval(&d.expression) {
-                out.push((name.to_ascii_lowercase(), table.clone(), d.column.clone()));
+            if let Some(name) = sequence::read_by_default(&d.expression) {
+                out.push((name, table.clone(), d.column.clone()));
             }
         }
     }
@@ -2427,10 +2485,10 @@ pub fn of_table(database: &Database, table: &str) -> Vec<String> {
 /// it as a relation (`select`) SELECT, and `setval` UPDATE.
 ///
 /// An implicit one (of `all`, [`implicit_sequences`]) has no owner of its own
-/// here: it is its table's owner's, whoever a write to the table lets advance
-/// it and a read lets read it may do so, and so may who was granted it. One
-/// `ADD COLUMN … SERIAL` made has a row, and through 1.2.9 no owner: it is
-/// its table's too, until it is given one (`privileges::assign_owners`).
+/// here: it is its table's, or that of all the tables that count by it
+/// (`sequence_rights::allowed`). One `ADD COLUMN … SERIAL` made has a row, and
+/// through 1.2.9 no owner: it is its table's too, until it is given one
+/// (`privileges::assign_owners`).
 pub fn allowed(
     database: &Database,
     rows: &[crate::core::rql::privileges::AclRow],
@@ -2439,28 +2497,30 @@ pub fn allowed(
     name: &str,
     all: &[(String, String, String)],
 ) -> bool {
-    use crate::core::rql::privileges;
+    use crate::core::rql::{privileges, sequence_rights};
     // Its session's own, which no other has a name for.
     if is_temporary(database.id, name) || of_a_temporary(database, name).is_some() {
         return true;
     }
-    let (needs, of_table): (&[&str], &[&str]) = match what {
-        "nextval" => (&["USAGE", "UPDATE"], &["INSERT", "UPDATE"]),
-        "currval" => (&["USAGE", "SELECT"], &["SELECT"]),
-        "select" => (&["SELECT"], &["SELECT"]),
-        _ => (&["UPDATE"], &["INSERT", "UPDATE"]),
+    let rows = &*sequence_rights::rows_of(database, rows, name);
+    let explicit = sequence::explicit(database.id, name).is_some();
+    let tables = || {
+        let mut tables = sequence_rights::tables_of(all, name);
+        // (One that a default merely reads is not its table's.)
+        tables.retain(|table| !explicit || sequence::serial_column_of(table, name).is_some());
+        tables
     };
-    let of = match sequence::explicit(database.id, name) {
-        None => table_of(all, name),
-        Some(_) if privileges::owner_of(rows, name).is_none() => named_for(all, name),
-        Some(_) => None,
-    };
-    if let Some(table) = of {
-        return of_table.iter().any(|p| privileges::allows(rows, role, table, p))
-            || needs.iter().any(|p| privileges::granted(rows, role, name, p));
+    if what == "select" {
+        return match privileges::owner_of(rows, name) {
+            Some(_) => privileges::allows(rows, role, name, "SELECT"),
+            None => {
+                let tables = tables();
+                privileges::granted(rows, role, name, "SELECT")
+                    || !tables.is_empty() && tables.iter().all(|table| privileges::allows(rows, role, table, "SELECT"))
+            }
+        };
     }
-    // Neither owned nor a column's: a superuser's alone.
-    needs.iter().any(|p| privileges::allows(rows, role, name, p))
+    sequence_rights::allowed(rows, role, what, name, tables)
 }
 
 /// How far plain table `table` recorded its implicit sequence `name` to have
@@ -2470,6 +2530,55 @@ pub fn implicit_floor(database: &Database, table: &str, name: &str) -> Option<i6
         crate::core::database::Relation::Plain(table) => table.serial_floor(name).filter(|floor| *floor > 0),
         crate::core::database::Relation::Partitioned(_) => None,
     }
+}
+
+/// The refusal when a column of `table` that `defaults` are for would take its
+/// numbers from the sequence of a column of another role's table: `fj.k_no`
+/// and `fj_k.no` both have `fj_k_no_seq`. The two tables count together, so a
+/// high number in the one left the other none. Asked of the role making the
+/// table or the column ([`sequence::session::maker`]), a superuser may; the
+/// names there are already stay. PostgreSQL gives the second sequence a name
+/// of its own.
+///
+/// Read from the defaults as the engine keeps them, whatever the statement
+/// that declares them looked like and whichever way it came.
+pub(crate) async fn numbers_of_another<'a>(
+    database: &Arc<Database>,
+    table: &str,
+    defaults: impl Iterator<Item = (&'a str, &'a str)>,
+    tx: Option<TxId>,
+) -> Option<String> {
+    use crate::core::rql::privileges;
+    #[cfg(test)]
+    if database.legacy_shared_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let made: Vec<String> = defaults
+        .filter_map(|(column, expression)| {
+            sequence::read_by_default(expression).filter(|name| *name == sequence::sequence_name(table, column))
+        })
+        .collect();
+    if made.is_empty() {
+        return None;
+    }
+    let role = sequence::session::maker()?;
+    let gone = tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default();
+    let mut read = implicit_sequences(database);
+    read.retain(|(s, t, _)| {
+        t != table
+            && made.contains(s)
+            && sequence::serial_column_of(t, s).is_some()
+            && !gone.iter().any(|g| g.eq_ignore_ascii_case(t))
+    });
+    if read.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(e),
+    };
+    let (name, _, _) = read.iter().find(|(_, t, _)| privileges::owner_of(&rows, t) != Some(role.as_str()))?;
+    Some(format!("relation \"{name}\" already exists"))
 }
 
 /// Whether `name` is a sequence `tx` can see: an explicit one, or one a
@@ -2517,6 +2626,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
         if database.has_table(&r.name)
             || database.views.contains(&r.name)
             || crate::core::rql::views::cte_names(sql).contains(&r.name.to_ascii_lowercase())
+            || crate::core::rql::catalog_views::is_the_catalogues(&sql[r.span.clone()])
         {
             continue;
         }
@@ -2617,28 +2727,30 @@ pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-/// The sequence an argument that is one literal (`'s'`, `'s'::regclass`)
-/// names; `None` for one that is computed (a column, `'a' || 'b'`).
-fn literal_name(argument: &str) -> Option<String> {
-    if !argument.starts_with('\'') {
+/// The sequence an argument names as a plain literal (`'s'`,
+/// `'public.s'::regclass`); `None` for one that is computed (`'s' || '1'`).
+pub(crate) fn literal_name(arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if !arg.starts_with('\'') {
         return None;
     }
-    let end = crate::core::sql_scan::quoted_end(argument.as_bytes(), 0, b'\'');
-    if end < 2 || !argument[..end].ends_with('\'') {
-        return None;
-    }
-    let cast = argument[end..].trim();
-    let plain = cast.is_empty()
-        || cast
-            .strip_prefix("::")
-            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b' ')));
-    plain.then(|| sequence::sequence_name_of(&argument[1..end - 1].replace("''", "'")))
+    let end = crate::core::sql_scan::string_literal_end(arg.as_bytes(), 0, false);
+    let cast = arg[end..].trim();
+    // (To a type that keeps the whole text.)
+    let keeps = |ty: &str| {
+        let ty = ty.trim().to_ascii_lowercase();
+        matches!(ty.strip_prefix("pg_catalog.").unwrap_or(&ty), "regclass" | "text" | "varchar" | "character varying")
+    };
+    let plain = cast.is_empty() || cast.starts_with("::") && cast.split("::").skip(1).all(keeps);
+    (plain && end >= 2 && arg.as_bytes()[end - 1] == b'\'')
+        .then(|| sequence::sequence_name_of(&arg[1..end - 1].replace("''", "'")))
 }
 
-/// Whether a call names its sequence by an expression, which only running
-/// the statement tells.
+/// Whether `sql` may call one of them on a sequence it does not name as a
+/// plain literal, which only running the statement tells.
 pub fn computes_a_name(sql: &str) -> bool {
-    call_arguments(sql).into_iter().any(|(_, argument)| literal_name(&sql[argument]).is_none())
+    let (calls, others) = calls_and_mentions(sql);
+    others || calls.into_iter().any(|(_, argument)| literal_name(&sql[argument]).is_none())
 }
 
 /// What the session writes for `real`, the sequence of a column of one of
@@ -2683,6 +2795,12 @@ pub(crate) fn as_catalogued(default: &str) -> String {
 /// Each `nextval`/`currval`/`setval` call a statement makes: the function,
 /// and where its first argument stands.
 pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> {
+    calls_and_mentions(sql).0
+}
+
+/// [`call_arguments`], and whether one of the functions is named in another
+/// way than those calls do (a quoted name is one, too).
+fn calls_and_mentions(sql: &str) -> (Vec<(&'static str, std::ops::Range<usize>)>, bool) {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     let lower = sql.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -2702,6 +2820,7 @@ pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> 
         }
     }
     let mut out = Vec::new();
+    let mut others = false;
     for func in ["nextval", "currval", "setval"] {
         let mut from = 0;
         while let Some(at) = lower[from..].find(func).map(|a| a + from) {
@@ -2709,6 +2828,7 @@ pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> 
             let before_ok = at == 0 || !(lower.as_bytes()[at - 1].is_ascii_alphanumeric() || lower.as_bytes()[at - 1] == b'_');
             let rest = lower[from..].trim_start();
             if !before_ok || !code[at] || !rest.starts_with('(') {
+                others |= before_ok && (code[at] || at > 0 && bytes[at - 1] == b'"');
                 continue;
             }
             let open = sql.len() - rest.len();
@@ -2719,7 +2839,64 @@ pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> 
             }
         }
     }
-    out
+    (out, others)
+}
+
+/// The default `expression` with the calls that name the sequence `from`
+/// naming `to`, as a rename of the sequence changes it in PostgreSQL, which
+/// keeps the sequence and not its name. `None` when it does not read `from`,
+/// `Some(None)` when it does in a way that is not rewritten here.
+pub(crate) fn default_renamed(expression: &str, from: &str, to: &str) -> Option<Option<String>> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, skip_comment, skip_quoted};
+    let reads = |text: &str, name: &str| {
+        calls_in(text).iter().any(|(_, n)| n == name) || sequence::read_by_default(text).as_deref() == Some(name)
+    };
+    if !reads(expression, from) {
+        // (A name that is computed may be this one.)
+        let may = computes_a_name(expression) && contains_ignore_ascii_case(expression, from.as_bytes());
+        return may.then_some(None);
+    }
+    let plain = to.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !to.starts_with(|c: char| c.is_ascii_digit());
+    let written = crate::auth::quote(&if plain { to.to_string() } else { crate::core::rql::views::quote_ident(to) });
+    let called = |before: &str| {
+        let Some(before) = before.trim_end().strip_suffix('(').map(|b| b.trim_end().as_bytes()) else {
+            return false;
+        };
+        ["nextval", "currval", "setval"].iter().any(|func| {
+            before.len().checked_sub(func.len()).is_some_and(|at| {
+                before[at..].eq_ignore_ascii_case(func.as_bytes())
+                    && !before[..at].last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+        })
+    };
+    let bytes = expression.as_bytes();
+    let mut out = String::with_capacity(expression.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) else {
+            i += 1;
+            continue;
+        };
+        let end = end.clamp(i + 1, bytes.len());
+        if bytes[i] == b'\''
+            && end >= i + 2
+            && bytes[end - 1] == b'\''
+            && called(&expression[..i])
+            && sequence::sequence_name_of(&expression[i + 1..end - 1].replace("''", "'")) == from
+        {
+            out.push_str(&expression[copied..i]);
+            out.push_str(&written);
+            copied = end;
+        }
+        i = end;
+    }
+    out.push_str(&expression[copied..]);
+    // Read back: a spelling this does not know is refused, not left behind.
+    let follows = !reads(&out, from)
+        && calls_in(&out).iter().any(|(_, n)| n == to)
+        && sequence::read_by_default(&out).is_none_or(|n| n == to);
+    Some(follows.then_some(out))
 }
 
 #[cfg(test)]
@@ -2788,6 +2965,24 @@ mod tests {
     }
 
     #[test]
+    fn a_default_follows_its_sequences_new_name() {
+        let to = |expression: &str, name: &str| default_renamed(expression, "q", name);
+        let is = |text: &str| Some(Some(text.to_string()));
+        assert_eq!(to("nextval('q')", "r"), is("nextval('r')"));
+        assert_eq!(to("nextval('public.q'::regclass)", "r"), is("nextval('r'::regclass)"));
+        assert_eq!(to("NEXTVAL ( 'Q' ) + 10", "r"), is("NEXTVAL ( 'r' ) + 10"));
+        assert_eq!(to("'q' || nextval('q')::text", "r"), is("'q' || nextval('r')::text"));
+        assert_eq!(to("nextval('q')", "Mixed"), is("nextval('\"Mixed\"')"));
+        assert_eq!(default_renamed("nextval('\"Mixed\"')", "Mixed", "q"), is("nextval('q')"));
+        // Another's, and a name in a text alone.
+        for other in ["nextval('q2')", "nextval('\"Q\"')", "'nextval(''q'')'", "'q'", "xnextval('q')"] {
+            assert_eq!(to(other, "r"), None, "{other}");
+        }
+        // It may read `q`, and how is not known: refused.
+        assert_eq!(to("nextval('q' || '')", "r"), Some(None));
+    }
+
+    #[test]
     fn calls_name_their_sequences() {
         assert_eq!(
             named_in("SELECT nextval('public.s'::regclass), currval('\"S\"'), setval('t_id_seq', 5), xnextval('q')"),
@@ -2810,6 +3005,12 @@ mod tests {
         }
         assert!(computes_a_name("SELECT nextval('c'||'s')") && computes_a_name("SELECT nextval((SELECT n FROM t))"));
         assert!(!computes_a_name("SELECT nextval('s'::regclass), setval('t', 5, false), 'nextval(n)'"));
+        for plain in ["nextval('s')", "nextval  ( 'public.s'::pg_catalog.regclass )", "setval('a,b)', 1)"] {
+            assert!(!computes_a_name(plain) && !calls_in(plain).is_empty(), "{plain}");
+        }
+        for computed in ["nextval(('s'))", "nextval('s' || '1')", "nextval('s'::text || '1')", "nextval('st'::char)", "nextval(\"s\")"] {
+            assert!(computes_a_name(computed) && calls_in(computed).is_empty(), "{computed}");
+        }
     }
 
     fn counter(increment: i64, last: i64, called: bool, reserved: i64) -> ExplicitSequence {

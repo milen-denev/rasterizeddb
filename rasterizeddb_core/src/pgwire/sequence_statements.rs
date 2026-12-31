@@ -5,6 +5,7 @@
 use super::*;
 use crate::core::rql::sequence;
 use crate::core::rql::sequence_catalog::{self, SequenceDef, SequenceStatement};
+use crate::core::rql::sequence_rights::{self, Asked};
 
 fn read_only(state: &SessionState) -> bool {
     state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
@@ -20,6 +21,84 @@ pub(super) async fn relation_taken(database: &Arc<Database>, name: &str, tx: Opt
 /// The tables the block of `tx` has dropped, which are there until its COMMIT.
 pub(super) fn dropped_in_block(database: &Database, tx: Option<TxId>) -> Vec<String> {
     tx.map(|tx| database.block_drops_pending(database.transactions.top_level(tx))).unwrap_or_default()
+}
+
+/// Whether `name` is a sequence's: one of the catalogue, or a column's of a
+/// table this block has not dropped.
+pub(super) async fn is_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    if !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty() {
+        return Ok(true);
+    }
+    let gone = dropped_in_block(database, tx);
+    Ok(sequence_catalog::implicit_sequences(database)
+        .iter()
+        .any(|(s, table, _)| s == name && !gone.iter().any(|g| g.eq_ignore_ascii_case(table))))
+}
+
+/// Whether `name`, which a table is to be renamed to, is a view's or a
+/// sequence's.
+pub(super) async fn view_or_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some() || is_sequence(database, name, tx).await?)
+}
+
+/// Whether `name`, which a table is to be made under, is a view's or a
+/// sequence's. A column's sequence takes the name from a role alone: a table
+/// made there had no owner, and was a superuser's to use only.
+pub(super) async fn taken_for_a_table(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<bool, String> {
+    let tx = state.current_tx();
+    if !state.principal.may_administer() {
+        return view_or_sequence(database, name, tx).await;
+    }
+    Ok(crate::core::rql::views::lookup(database, name, tx).await?.is_some()
+        || !sequence_catalog::load(database, Some(&[name.to_string()]), tx).await?.is_empty())
+}
+
+/// What `sequence_catalog::numbers_of_another` refuses of a table made or a
+/// column added, for an `ALTER TABLE` before it runs: a rename, by which a
+/// column's sequence would take the name of one that a column of another
+/// role's table has, and `ADD COLUMN … SERIAL`, whose sequence is a step
+/// before the column's.
+pub(super) async fn numbers_of_another(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::privileges;
+    let crate::core::rql::views::TableDdl::Alter { name: table, rename_to } = ddl else {
+        return None;
+    };
+    #[cfg(test)]
+    if database.legacy_shared_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if state.principal.may_administer() {
+        return None;
+    }
+    let tx = state.current_tx();
+    let gone = dropped_in_block(database, tx);
+    let mut read = sequence_catalog::implicit_sequences(database);
+    read.retain(|(s, t, _)| sequence::serial_column_of(t, s).is_some() && !gone.iter().any(|g| g.eq_ignore_ascii_case(t)));
+    let made: Vec<String> = match rename_to {
+        Some(to) => read
+            .iter()
+            .filter(|(_, t, _)| t == table)
+            .filter_map(|(s, _, _)| Some(sequence::sequence_name(to, sequence::serial_column_of(table, s)?)))
+            .collect(),
+        // (An added column's takes a name no other has: `serial_columns`.)
+        None => return None,
+    };
+    read.retain(|(s, t, _)| t != table && made.contains(s));
+    if read.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("XX000", e)),
+    };
+    let role = state.principal.name.as_str();
+    let (name, _, _) = read.iter().find(|(_, t, _)| privileges::owner_of(&rows, t) != Some(role))?;
+    Some(("42P07", format!("relation \"{name}\" already exists")))
 }
 
 /// The refusal of an `ALTER` or a `DROP` of the sequences `names` by a role
@@ -334,6 +413,10 @@ async fn change(
             if let Err(e) = sequence_catalog::replace(database, None, &def, false, tx).await {
                 return failed(e);
             }
+            // With its row: one there without an owner is no role's to use.
+            if state.role_rights() && !temporary {
+                Box::pin(super::privilege_statements::record_owner(database, state, &name)).await;
+            }
             Ok(Ok(()))
         }
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
@@ -390,7 +473,12 @@ async fn change(
                 def.is_called = live.called.load(std::sync::atomic::Ordering::SeqCst);
             }
             if let Some(to) = &rename_to {
-                if relation_taken(database, to, Some(tx)).await {
+                // (A column's own counter has its name, too, with no row.)
+                let gone = dropped_in_block(database, Some(tx));
+                let is_a_columns = sequence_catalog::implicit_sequences(database).iter().any(|(s, table, _)| {
+                    s == to && sequence::serial_column_of(table, s).is_some() && !gone.iter().any(|g| g.eq_ignore_ascii_case(table))
+                });
+                if is_a_columns || relation_taken(database, to, Some(tx)).await {
                     return Ok(Err(("42P07", format!("relation \"{to}\" already exists"))));
                 }
                 if temporary {
@@ -401,14 +489,14 @@ async fn change(
             if let Err(refusal) = sequence_catalog::apply(&mut def, &options, false) {
                 return Ok(Err(refusal));
             }
-            if let Err(e) = sequence_catalog::replace(database, Some(&name), &def, options.restart.is_some(), tx).await {
-                return failed(e);
+            if rename_to.as_ref().is_some_and(|to| *to != name) {
+                let defaults = match Box::pin(defaults_reading(database, state, &name, &def.name)).await {
+                    Ok(defaults) => defaults,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                return Box::pin(rename_with_defaults(database, state, &name, &def, &defaults, tx)).await;
             }
-            // Its owner and grants go with its name: left behind, it was
-            // nobody's.
-            if let Some(to) = &rename_to
-                && let Err(e) = Box::pin(crate::core::rql::privileges::rename(database, &name, to, Some(tx))).await
-            {
+            if let Err(e) = sequence_catalog::replace(database, Some(&name), &def, options.restart.is_some(), tx).await {
                 return failed(e);
             }
             Ok(Ok(()))
@@ -616,6 +704,185 @@ async fn follow(
     drop_with_grants(database, &def.name, tx).await
 }
 
+/// A column's default that reads a sequence to be renamed.
+struct DefaultReading {
+    table: String,
+    column: String,
+    /// It with the new name; `None` for one that is not rewritten
+    /// (`sequence_catalog::default_renamed`).
+    renamed: Option<String>,
+    /// A ledger table's or a vault's.
+    special: bool,
+}
+
+/// The defaults that read the sequence `from`, for its rename to `to`. They
+/// keep its name as text, and one left with the old name counted from 1 again
+/// on a sequence of its own. A default that this statement cannot change
+/// refuses the rename (2BP01).
+async fn defaults_reading(
+    database: &Arc<Database>,
+    state: &SessionState,
+    from: &str,
+    to: &str,
+) -> Result<Vec<DefaultReading>, (&'static str, String)> {
+    use crate::core::rql::{cte, declared_partitions, privileges};
+    let tx = state.current_tx();
+    let defaults = defaults_now(database, from, to, &dropped_in_block(database, tx));
+    if defaults.is_empty() {
+        return Ok(defaults);
+    }
+    let failed = |e: String| (sqlstate_for(&e), e);
+    let own = |table: &str| state.own_tables.iter().any(|t| t == table) || state.temp_tables.iter().any(|t| t.real == table);
+    let asked = state.role_rights() && !state.principal.may_administer();
+    let rows = if asked { Some(privileges::load_shared(database, tx).await.map_err(failed)?) } else { None };
+    let parents = if database.has_table(declared_partitions::PART_TABLE) {
+        declared_partitions::parent_names(database, tx).await.map_err(failed)?
+    } else {
+        Vec::new()
+    };
+    for d in &defaults {
+        let table = d.table.as_str();
+        let why = if d.renamed.is_none() {
+            "is not written as nextval('<sequence>')"
+        } else if d.special {
+            "is a ledger table's"
+        } else if database.is_partitioned(table)
+            || parents.iter().any(|p| p.eq_ignore_ascii_case(table))
+            || declared_partitions::parent_of(database, table, tx).await.map_err(failed)?.is_some()
+        {
+            "is a partitioned table's"
+        } else if cte::temporary_session(table).is_some() && !own(table) {
+            "is another session's temporary table's"
+        } else if rows.as_ref().is_some_and(|rows| !own(table) && !privileges::owns(rows, &state.principal.name, table)) {
+            "is another role's table's"
+        } else {
+            continue;
+        };
+        return Err((
+            "2BP01",
+            format!(
+                "cannot rename sequence {from} because other objects depend on it: default value for column {} of table \
+                 {table} depends on sequence {from} and {why}; drop that default first, and set it again after the rename",
+                d.column
+            ),
+        ));
+    }
+    Ok(defaults)
+}
+
+/// [`defaults_reading`] off the tables as they are, but for those `gone`.
+fn defaults_now(database: &Database, from: &str, to: &str, gone: &[String]) -> Vec<DefaultReading> {
+    let mut out = Vec::new();
+    for table in database.relation_names() {
+        if table.starts_with("__rdb_") || gone.iter().any(|g| g.eq_ignore_ascii_case(&table)) {
+            continue;
+        }
+        let Some(view) = database.schema_view(&table) else {
+            continue;
+        };
+        let schema = view.schema();
+        for d in schema.defaults.iter().filter(|d| !d.is_deleted) {
+            if !schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&d.column)) {
+                continue;
+            }
+            if let Some(renamed) = sequence_catalog::default_renamed(&d.expression, from, to) {
+                out.push(DefaultReading {
+                    table: table.clone(),
+                    column: d.column.clone(),
+                    renamed,
+                    special: schema.special.is_special(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Renames the sequence `name`, which `defaults` read, to what `def` calls
+/// it: all of it or none, in `tx`.
+async fn rename_with_defaults(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    def: &SequenceDef,
+    defaults: &[DefaultReading],
+    tx: TxId,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    if let Err(e) = rename_row(database, name, def, tx).await {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
+    // The defaults last: by then the new name is a sequence, and with the
+    // rights the old one had.
+    for d in defaults {
+        let sql = format!(
+            "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
+            crate::core::rql::views::quote_ident(&d.table),
+            crate::core::rql::views::quote_ident(&d.column),
+            d.renamed.as_deref().unwrap_or_default()
+        );
+        if let Err(e) = super::view_statements::run_resolved_ddl(database, state, &sql).await? {
+            // (A wait that ended, or a conflict, is itself: a client retries.)
+            let code = sqlstate_for(&e);
+            if matches!(code, "40001" | "40P01" | "55P03") || code.starts_with("57") {
+                return Ok(Err((code, e)));
+            }
+            return Ok(Err((
+                "2BP01",
+                format!(
+                    "cannot rename sequence {name} because other objects depend on it: default value for column {} of \
+                     table {} depends on sequence {name} and could not be changed: {e}",
+                    d.column, d.table
+                ),
+            )));
+        }
+    }
+    if !defaults.is_empty() {
+        database.block_moved_default(database.transactions.top_level(tx));
+    }
+    // One made meanwhile, or not changed after all.
+    if let Some(d) = defaults_now(database, name, &def.name, &dropped_in_block(database, Some(tx))).first() {
+        return Ok(Err((
+            "2BP01",
+            format!(
+                "cannot rename sequence {name} because other objects depend on it: default value for column {} of table \
+                 {} depends on sequence {name}",
+                d.column, d.table
+            ),
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// The row, the counter and the rights of the sequence `name` under the name
+/// `def` has, in `tx`.
+async fn rename_row(database: &Arc<Database>, name: &str, def: &SequenceDef, tx: TxId) -> Result<(), String> {
+    use crate::core::rql::privileges::{self, AclRow};
+    // One that `ADD COLUMN ... SERIAL` made is its table's owner's by its name
+    // ([`table_of_serial`]), which it loses here.
+    let rows = privileges::load_shared(database, Some(tx)).await?;
+    let owner = match table_of_serial(database, &rows, name, Some(tx)).await {
+        Some(table) => privileges::owner_of(&rows, &table).map(str::to_string),
+        None => None,
+    };
+    sequence_catalog::replace(database, Some(name), def, false, tx).await?;
+    // Its owner and grants go with its name: left behind, it was nobody's.
+    Box::pin(privileges::rename(database, name, &def.name, Some(tx))).await?;
+    if let Some(owner) = owner
+        && privileges::owner_of(&rows, name) != Some(owner.as_str())
+    {
+        privileges::forget_owner(database, &def.name, Some(tx)).await?;
+        let row = AclRow {
+            relation: def.name.clone(),
+            grantee: owner.clone(),
+            privilege: "OWNER".to_string(),
+            grantor: owner,
+            grantable: false,
+        };
+        privileges::put(database, &row, Some(tx)).await?;
+    }
+    Ok(())
+}
+
 /// Before a statement runs: sequences read into memory, every sequence its
 /// calls name checked to exist (42P01, as PostgreSQL's `regclass` input
 /// refuses one), and `pg_get_serial_sequence(…)` answered. `Ok(None)` when
@@ -649,6 +916,212 @@ pub(super) async fn prepare_statement(
         }
         None => prepare_calls(database, tx, stmt, role).await,
     }
+}
+
+/// Whose rights the sequence calls of a statement of this session are held to
+/// where they run (`sequence_rights`): the role's, as `prepare_calls` asks
+/// about those the statement names, and for a step of another statement who
+/// that one's are. A statement of a body is none of the one around it
+/// ([`body_scope`]).
+pub(super) fn asked_of(database: &Arc<Database>, state: &SessionState) -> Option<std::sync::Arc<Asked>> {
+    if state.principal.may_administer() {
+        return None;
+    }
+    let role = state.principal.name.as_str();
+    match sequence::session::asked().filter(|around| around.role() == role) {
+        Some(around) if !around.is_around_a_body() => Some(around),
+        around if around.is_some() || state.role_rights() => {
+            let own = state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone()));
+            Some(Asked::of(database, role, own.collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The scope a body's statements run in, once the session is who the body
+/// runs as: each is asked about by itself (`Asked::around_a_body`).
+pub(super) fn body_scope(database: &Arc<Database>, state: &SessionState) -> sequence::session::Scope {
+    sequence::session::Scope {
+        database: database.id,
+        values: state.sequence_values.clone(),
+        read_only: read_only(state),
+        computed: Default::default(),
+        asker: None,
+        asked: asked_of(database, state).map(|asked| asked.around_a_body()),
+    }
+}
+
+/// Before `stmt` runs: the privileges the sequence functions in it are judged
+/// by ([`asked_of`]). One it has no word of is not called.
+pub(super) async fn read_rights(database: &Arc<Database>, tx: Option<TxId>, asked: Option<&Asked>, stmt: &str) {
+    use crate::core::rql::privileges;
+    let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
+    let Some(asked) = asked else {
+        return;
+    };
+    if !(has(b"nextval") || has(b"currval") || has(b"setval")) {
+        // A column's default may call one all the same. It is judged by the
+        // cached rows (`Asked::may`): read here while there are none, as
+        // after a GRANT of this block.
+        if privileges::cached(database).is_none()
+            && (has(b"INSERT") || has(b"COPY") || has(b"UPDATE") || has(b"MERGE"))
+            && let Ok(rows) = privileges::load_shared(database, tx).await
+        {
+            asked.read(rows, Vec::new());
+        }
+        return;
+    }
+    // (None read is every call refused.)
+    let Ok(rows) = privileges::load_shared(database, tx).await else {
+        return;
+    };
+    // The sequences that have an owner and are a column's of a table all the
+    // same: those of any name when a call computes its.
+    let mut serials = Vec::new();
+    let named = sequence_catalog::calls_in(stmt);
+    let any = sequence_catalog::computes_a_name(stmt);
+    if any || named.iter().any(|(func, name)| !sequence_rights::allowed(&rows, asked.role(), func, name, Vec::new)) {
+        for (name, table, column) in sequence_catalog::implicit_sequences(database) {
+            if (any || named.iter().any(|(_, n)| *n == name))
+                && privileges::owner_of(&rows, &name).is_some()
+                && sequence::sequence_name(&table, &column) == name
+                && made_with(database, &rows, &name, &table, tx).await
+            {
+                serials.push((name, table));
+            }
+        }
+    }
+    asked.read(rows, serials);
+}
+
+/// The refusal when who makes the declaration `stmt` has no right to a
+/// sequence that a default or another expression it keeps takes values from
+/// (`sequence_rights::Asked::declared`), in the body of a function it calls
+/// too; `None` for any other statement.
+pub(super) async fn declared_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::{functions, lock_set};
+    let asked = sequence::session::asked()?;
+    // (A `CREATE TABLE … AS` runs its query, and keeps none.)
+    if !lock_set::is_declaration(stmt) || lock_set::declared_queries(stmt).1 {
+        return None;
+    }
+    // (An error of the functions' is the statement's when it writes them out.)
+    let inlined = functions::inline_as_owners(database, stmt, tx, Some(asked.role()), Some(&asked), &[asked.role().to_string()]).await.ok().flatten();
+    let text = inlined.as_deref().unwrap_or(stmt);
+    read_rights(database, tx, Some(&asked), text).await;
+    asked.declared(text).err().map(|e| ("42501", e))
+}
+
+/// The table whose column `ADD COLUMN … SERIAL` made sequence `name` for:
+/// the column reads it, and it has the name such a one is given. It is a
+/// sequence of its own in the catalogue, with no owner, and at the next start
+/// the database's owner is given it as any relation without one
+/// (`privileges::assign_owners`). `None` for one that is another role's
+/// (`privileges::APART`), or that the tables of two roles have the name of.
+pub(super) async fn table_of_serial(
+    database: &Arc<Database>,
+    rows: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    tx: Option<TxId>,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for (sequence, table, column) in sequence_catalog::implicit_sequences(database) {
+        if sequence != name || sequence::sequence_name(&table, &column) != name || !made_with(database, rows, name, &table, tx).await {
+            continue;
+        }
+        let owner = |table: &str| crate::core::rql::privileges::owner_of(rows, table);
+        if found.as_ref().is_some_and(|other| owner(other) != owner(&table)) {
+            return None;
+        }
+        found.get_or_insert(table);
+    }
+    found
+}
+
+/// [`table_of_serial`] for a sequence that has the name of one of a column of
+/// `table`, which reads it.
+async fn made_with(
+    database: &Arc<Database>,
+    rows: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    table: &str,
+    tx: Option<TxId>,
+) -> bool {
+    use crate::core::rql::privileges::{is_apart, owner_of};
+    match owner_of(rows, name) {
+        None => true,
+        Some(owner) if owner_of(rows, table) == Some(owner) => true,
+        Some(_) if is_apart(rows, name) => false,
+        Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
+    }
+}
+
+/// Before a table's `DROP`, or an `ALTER` that renames it or drops or renames
+/// columns of it, or changes their defaults, runs: the sequences `ADD COLUMN …
+/// SERIAL` made for them stay behind (a renamed table's default reads one of
+/// its new name), and stay the table's owner's to alter and drop
+/// (`privileges::LEFT`).
+pub(super) async fn leave_sequences(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Result<(), String> {
+    use crate::core::rql::privileges::{self, AclRow, LEFT};
+    use crate::core::rql::views::TableDdl;
+    if !database.has_table(sequence_catalog::SEQUENCE_TABLE) || !database.has_table(privileges::ACL_TABLE) {
+        return Ok(());
+    }
+    // Every column of these tables, or the one table's columns named.
+    let (tables, columns): (&[String], Option<Vec<String>>) = match ddl {
+        TableDdl::Drop { names, .. } => (names.as_slice(), None),
+        TableDdl::Alter { name, rename_to: Some(_) } => (std::slice::from_ref(name), None),
+        TableDdl::Alter { name, .. } => {
+            let columns = privilege_statements::columns_letting_go(stmt);
+            if columns.is_empty() {
+                return Ok(());
+            }
+            (std::slice::from_ref(name), Some(columns))
+        }
+        TableDdl::Create { .. } => return Ok(()),
+    };
+    let mut sequences: Vec<String> = sequence_catalog::implicit_sequences(database)
+        .into_iter()
+        .filter(|(_, t, c)| {
+            tables.iter().any(|n| n.eq_ignore_ascii_case(t))
+                && columns.as_ref().is_none_or(|named| named.iter().any(|d| d.eq_ignore_ascii_case(c)))
+        })
+        .map(|(s, _, _)| s)
+        .collect();
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    sequences.sort();
+    sequences.dedup();
+    let rows = privileges::load_shared(database, tx).await?;
+    for def in sequence_catalog::load(database, Some(&sequences), tx).await? {
+        let Some(table) = table_of_serial(database, &rows, &def.name, tx).await else {
+            continue;
+        };
+        let Some(owner) = privileges::owner_of(&rows, &table) else {
+            continue;
+        };
+        if !tables.iter().any(|n| n.eq_ignore_ascii_case(&table)) || privileges::owner_of(&rows, &def.name) == Some(owner) {
+            continue;
+        }
+        // (Not an earlier owner's of the table any more.)
+        let earlier = privileges::left_rows(&rows, owner, |r| r.relation == def.name);
+        privileges::hand_over_left(database, earlier, owner, tx).await?;
+        let left = AclRow {
+            relation: def.name,
+            grantee: owner.to_string(),
+            privilege: LEFT.to_string(),
+            grantor: privileges::left_by(&table),
+            grantable: false,
+        };
+        privileges::put(database, &left, tx).await?;
+    }
+    Ok(())
 }
 
 /// The refusal when `role` may not make the sequence calls `stmt` makes
@@ -686,7 +1159,10 @@ async fn denied_calls(
         if let Some((table, column)) = sequence_catalog::temporary_counter(database, &name) {
             implicit.push((name.clone(), table, column));
         }
-        if !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
+        // (One `ADD COLUMN … SERIAL` made is a column's too, and read with it.)
+        let read_with_its_table = func == "select"
+            && table_of_serial(database, &rows, &name, tx).await.is_some_and(|table| privileges::allows(&rows, role, &table, "SELECT"));
+        if !read_with_its_table && !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
             denied.insert((func, name));
         }
     }
@@ -701,7 +1177,9 @@ async fn prepare_calls(
     role: Option<&str>,
 ) -> Result<Option<String>, (&'static str, String)> {
     let lower_has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
-    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence")) {
+    // (`nextval  ('s')`, with more between the two, is a call as well.)
+    let calls = || (lower_has(b"tval") || lower_has(b"currval")) && !sequence_catalog::call_arguments(stmt).is_empty();
+    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence") || calls()) {
         return Ok(None);
     }
     // Answered first: `setval(pg_get_serial_sequence('t', 'id'), …)` names
@@ -768,7 +1246,11 @@ async fn prepare_calls(
         for name in &names[owned..] {
             crate::core::rql::executor::ready_sequence(database, name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
-        if let Some(role) = role {
+        // (Where the call itself asks, it knows whose it is: one in a function
+        // that runs as its owner is not this role's.)
+        if let Some(role) = role
+            && sequence::session::asked().is_none()
+        {
             let calls = names
                 .into_iter()
                 .flat_map(|name| ["nextval", "currval", "setval"].map(|func| (func, name.clone())))

@@ -41,13 +41,66 @@ async fn replace_constraint(
         let ran = if ddl {
             view_statements::run_resolved_ddl(database, state, &sql).await?
         } else {
-            view_statements::run_resolved(database, state, &sql).await?
+            // The type's owner's to change, in whoever's table.
+            run_step_on(database, state, table, crate::core::rights::READ | crate::core::rights::UPDATE, &sql).await?
         };
         if let Err(e) = ran {
             return Ok(Err(e));
         }
     }
     Ok(Ok(()))
+}
+
+/// Runs `sql`, the engine's own `SELECT` or `UPDATE` of `table`, for the owner
+/// of a type or domain its rows have, whoever's the table is. What a client's
+/// expression in it reads besides is asked for as ever: whether a row fails
+/// would tell of it.
+async fn run_step_on(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    bits: u8,
+    sql: &str,
+) -> io::Result<Result<String, String>> {
+    let rights = state.rights.clone();
+    if let Some(rights) = &rights {
+        rights.note_step_on(Some(table), bits);
+    }
+    let ran = view_statements::run_resolved(database, state, sql).await;
+    if let Some(rights) = &rights {
+        rights.note_step_on(None, 0);
+    }
+    ran
+}
+
+/// Keeps a type or a domain by `store` and makes the session's role its owner
+/// (`kind`, `name`), both or neither: outside a block, in one of its own.
+async fn store_owned<F>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    kind: &str,
+    name: &str,
+    store: impl FnOnce(Option<crate::core::mvcc::TxId>) -> F,
+) -> io::Result<Result<(), (&'static str, String)>>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let own_block = state.transaction.is_none() && state.role_rights();
+    if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
+    let mut done = store(state.current_tx()).await;
+    if done.is_ok() {
+        done = super::privilege_statements::own_new(database, state, kind, name).await;
+    }
+    let mut ended = Ok(());
+    if own_block {
+        ended = Box::pin(end_own_block(database, state, done.is_ok())).await;
+    }
+    Ok(match done {
+        Ok(()) => ended,
+        Err(e) => Err((sqlstate_for(&e), e)),
+    })
 }
 
 /// The enum columns, without those of a table this block drops at its end
@@ -131,13 +184,10 @@ where
                 return fail_statement(state, stream, "42710", &format!("type \"{name}\" already exists")).await;
             }
             let made = EnumType { name, labels };
-            if let Err(e) = user_types::store(database, &made, None, tx).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            match store_owned(database, state, "type", &made.name, |tx| user_types::store(database, &made, None, tx)).await? {
+                Ok(()) => send_command_complete(stream, verb).await,
+                Err((code, message)) => fail_statement(state, stream, code, &message).await,
             }
-            if let Err(e) = super::privilege_statements::own_new(database, state, "type", &made.name).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-            }
-            send_command_complete(stream, verb).await
         }
         TypeStatement::Drop { names, if_exists, cascade } => {
             drop_types(database, state, stream, verb, &names, if_exists, cascade).await
@@ -563,10 +613,28 @@ async fn apply_change(
         .filter(|(_, _, t)| t == old_name)
         .map(|(table, column, _)| (table, column))
         .collect();
-    let columns = match without_partitions(database, state, &columns).await {
-        Ok(columns) => columns,
-        Err(e) => return Ok(Err(e)),
+    // To PostgreSQL a label's new name changes no row: no trigger of the
+    // tables fires, in whose body the type's owner would run another's text.
+    // (Nor one of a partition's, whose parent's rows are changed.)
+    let held_off = state.triggers_suppressed.len();
+    state.triggers_suppressed.extend(columns.iter().map(|(table, _)| table.clone()));
+    let changed = match without_partitions(database, state, &columns).await {
+        Ok(columns) => change_columns(database, state, old_name, new, rename, columns).await,
+        Err(e) => Ok(Err(e)),
     };
+    state.triggers_suppressed.truncate(held_off);
+    changed
+}
+
+/// The part of [`apply_change`] that is each column's.
+async fn change_columns(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    old_name: &str,
+    new: &EnumType,
+    rename: Option<(String, String)>,
+    columns: Vec<(String, String)>,
+) -> io::Result<Result<(), String>> {
     for (table, column) in columns {
         let update = rename.as_ref().map(|(from, to)| {
             use crate::auth::quote;
@@ -668,13 +736,10 @@ where
                     return fail_statement(state, stream, "42704", &message).await;
                 }
             }
-            if let Err(e) = domains::store(database, &domain, tx).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            match store_owned(database, state, "domain", &domain.name, |tx| domains::store(database, &domain, tx)).await? {
+                Ok(()) => send_command_complete(stream, verb).await,
+                Err((code, message)) => fail_statement(state, stream, code, &message).await,
             }
-            if let Err(e) = super::privilege_statements::own_new(database, state, "domain", &domain.name).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-            }
-            send_command_complete(stream, verb).await
         }
         DomainStatement::Drop { names, if_exists, cascade } => {
             drop_types(database, state, stream, verb, &names, if_exists, cascade).await
@@ -721,7 +786,7 @@ async fn rows_hold(
     for (table, column) in held {
         let test = crate::core::rql::domains::value_as(expr, &quote_ident(column));
         let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
-        match view_statements::run_resolved(database, state, &probe).await? {
+        match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
             Ok(tag) if tag != "SELECT 0" => {
                 return Ok(Err((
                     "23514",
@@ -931,7 +996,7 @@ async fn alter_domain(
             }
             for (table, column) in &held {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
-                match view_statements::run_resolved(database, state, &probe).await? {
+                match run_step_on(database, state, table, crate::core::rights::READ, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err(("23502", format!("column \"{column}\" of table \"{table}\" contains null values"))));
                     }
@@ -1093,13 +1158,18 @@ where
                 return super::privilege_statements::handle_privilege_statement(database, state, stream, Ok(give)).await;
             }
         },
-        // Several rows, and the columns a CASCADE takes: all of it or none.
-        Ok(statement @ (CollationStatement::Alter { .. } | CollationStatement::Drop { .. })) => {
+        // Several rows (its owner's is one), and the columns a CASCADE takes:
+        // all of it or none.
+        Ok(statement) => {
             let notices = crate::core::notice::hold();
             let own_block = state.transaction.is_none();
-            if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
-                drop(notices);
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            if own_block {
+                // The catalogue's own table is no part of the statement.
+                crate::core::rql::collations::ensure_loaded(database).await;
+                if let Err(e) = view_statements::open_own_block(database, state).await? {
+                    drop(notices);
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
             }
             let mut done = match statement {
                 CollationStatement::Drop { names, if_exists, cascade } => {
@@ -1117,7 +1187,6 @@ where
             drop(notices);
             done
         }
-        Ok(statement) => run_collation_statement(database, state, statement).await.map_err(coded),
         Err(refusal) => Err(coded(refusal)),
     };
     match done {

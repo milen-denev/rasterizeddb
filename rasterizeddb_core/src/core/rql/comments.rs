@@ -25,7 +25,7 @@ use crate::core::mvcc::transaction::TxId;
 
 pub const COMMENT_TABLE: &str = "__rdb_comment";
 
-const COMMENT_TABLE_DDL: &str = "CREATE TABLE __rdb_comment (\
+const COMMENT_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __rdb_comment (\
      id TEXT NOT NULL, \
      tbl TEXT NOT NULL, \
      col TEXT, \
@@ -443,10 +443,14 @@ type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send
 fn run<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<Vec<u8>, String>> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     Box::pin(async move {
+        use crate::core::rights::{Step, engine_step};
         let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
-            None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+            Some(tx) => engine_step(Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone());
+                engine_step(Step::Catalogue, work).await
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());

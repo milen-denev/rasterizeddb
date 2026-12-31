@@ -58,3 +58,24 @@ async fn a_grouped_join_computes_over_its_keys() {
         "{err:?}"
     );
 }
+
+/// Two items PostgreSQL gives one name (`lower`): a position is the item at
+/// that place, not the first item of its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_is_its_own_item_where_two_share_a_name() {
+    let server = TestServer::start().await.expect("server");
+    let (c, conn) = tokio_postgres::connect(&server.url(), tokio_postgres::NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    c.batch_execute(
+        "CREATE TABLE gp (id int, s text, t text); CREATE TABLE gh (pid int);
+         INSERT INTO gp VALUES (1, 'A', 'Z'), (2, 'B', 'Y'), (3, 'C', 'X');
+         INSERT INTO gh VALUES (1), (2), (2), (3)",
+    )
+    .await
+    .expect("setup");
+    let sql = "SELECT lower(p.s), lower(p.t), count(*) FROM gp p JOIN gh h ON p.id = h.pid GROUP BY lower(p.s), lower(p.t) ORDER BY";
+    assert_eq!(rows(&c, &format!("{sql} 1")).await, ["a|z|1", "b|y|2", "c|x|1"]);
+    assert_eq!(rows(&c, &format!("{sql} 2")).await, ["c|x|1", "b|y|2", "a|z|1"]);
+    assert_eq!(rows(&c, &format!("{sql} 2 DESC")).await, ["a|z|1", "b|y|2", "c|x|1"]);
+    assert_eq!(rows(&c, &format!("{sql} 3 DESC, 2 LIMIT 2")).await, ["b|y|2", "c|x|1"]);
+}

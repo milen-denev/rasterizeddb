@@ -1862,7 +1862,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
         }
     };
     let handler = |_: (), _principal: Arc<Principal>, conn: Arc<NativeConn>, req: Vec<u8>| async move { conn.0.request(req).await };
-    if let Err(e) = server.run_with_closable_session((), open, handler).await {
+    if let Err(e) = server.run_with_answers((), open, handler).await {
         log::error!("native front end {addr}: {e}");
     }
 }
