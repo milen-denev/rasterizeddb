@@ -466,7 +466,7 @@ CREATE MATERIALIZED VIEW events_hourly WITH (refresh = 'continuous', refresh_eve
   - So a read is never stale.
 - **Refresh:** a background job refreshes changed partitions every `refresh_every`, or at every run of the job if it is not given. The job runs every `analytics.job_secs`, 60 seconds by default. `REFRESH MATERIALIZED VIEW events_hourly` refreshes them at once.
 - **Retention:** when `retention` drops a partition, the view keeps its partials, so the view still covers it. `ALTER TABLE … DROP PARTITIONS OLDER THAN` is different: it takes the partition's rows out of the view as well.
-- **Beside replication peers:** each node aggregates the partitions it has for itself, and what a view keeps of a dropped partition is sent to the peers. Bring every node to 1.2.10, because a 1.2.9 node sends its aggregates too.
+- **Beside replication peers:** each node aggregates the partitions it has for itself, and what a view keeps of a dropped partition is sent to the peers. Bring every node to 1.3.0, because an older node sends its aggregates too.
 - **Sources:** works on analytics tables partitioned by time alone, and on those that also set `partition_by`. The source cannot be dropped while the view exists. `RENAME COLUMN` on the source rewrites the view, which keeps its own column names. It is refused (`0A000`) when the view already groups by an alias with the new name. `DROP COLUMN` of a column the view reads is refused (`2BP01`); with `CASCADE` the view goes too.
 - **With `partition_by`, under row-level security:** where policies hold the view's owner,
   `retention` drops all parts of one stretch of time together, so a reader of one part delays

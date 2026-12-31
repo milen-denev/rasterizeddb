@@ -1282,7 +1282,7 @@ where
     let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
-        // One made before 1.2.10 may.
+        // One made before 1.3.0 may.
         if crate::core::rql::cte::writes_in_a_with(&view.definition) {
             return fail_statement(state, stream, "0A000", "materialized views must not use data-modifying statements in WITH").await;
         }

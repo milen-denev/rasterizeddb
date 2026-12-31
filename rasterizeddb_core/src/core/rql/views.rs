@@ -2057,7 +2057,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    // One made before 1.2.10 may: read, it changed them.
+                    // One made before 1.3.0 may: read, it changed them.
                     if crate::core::rql::cte::writes_in_a_with(query) {
                         return Err(refusal("0A000", crate::core::rql::cte::WITH_BELOW_THE_TOP));
                     }

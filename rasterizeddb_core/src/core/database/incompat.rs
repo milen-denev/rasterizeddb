@@ -131,7 +131,7 @@ pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
 
 /// A view, a policy or a declaration of a table in the directory calls one
 /// function of several of its name, or a polymorphic one, under the name that
-/// means it alone (`rql::overloads::pinned`). A build before 1.2.10 finds no
+/// means it alone (`rql::overloads::pinned`). A build before 1.3.0 finds no
 /// function of that name.
 pub const NAMED_CALLS_V1: &str = "calls_by_signature_v1";
 

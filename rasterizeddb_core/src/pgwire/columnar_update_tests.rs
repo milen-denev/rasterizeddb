@@ -1109,14 +1109,13 @@ async fn an_update_dropped_where_it_waits_changes_all_or_nothing() {
     grouped(&db, &mut s, "du", 400).await;
     ok(&db, &mut s, "INSERT INTO du SELECT i, i FROM generate_series(401, 420) i").await;
     let sums = "SELECT count(*), count(DISTINCT id), sum(v) FROM du";
-    let (mut sum, mut done, mut dropped) = (88_410i64, false, 0);
-    for times in 0..2000 {
+    let (mut sum, mut done, mut times) = (88_410i64, false, 0);
+    for _ in 0..2000 {
         let mut other = session(&db);
         let run = Box::pin(execute_recorded(&db, &mut other.state, &mut other.server, "UPDATE du SET v = v + 1", &[], false, None));
         let ran = tokio::time::timeout(Duration::from_secs(60), dropped_after(run, times)).await;
         let ran = ran.unwrap_or_else(|_| panic!("dropped after {times} waits, it waits for one dropped before"));
         done = ran.is_some();
-        dropped += usize::from(!done);
         drop(other);
         let got = line(&db, &mut s, sums).await;
         let after = sum + 420;
@@ -1124,12 +1123,14 @@ async fn an_update_dropped_where_it_waits_changes_all_or_nothing() {
         if got.ends_with(&format!("|{after}")) {
             sum = after;
         }
-        if done {
+        // (One that found all it needs at once has not waited: the next may.)
+        if done && times > 0 {
             break;
         }
+        times += usize::from(!done);
     }
+    assert!(times > 0, "it never waited");
     assert!(done, "it never ended");
-    assert!(dropped > 0, "it never waited");
     assert_eq!(tag(&db, &mut s, "DELETE FROM du").await.unwrap(), "DELETE 420");
 }
 

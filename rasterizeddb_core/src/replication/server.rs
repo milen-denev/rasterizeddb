@@ -497,7 +497,7 @@ fn handle_hello(replication: &StdArc<Replication>, payload: &[u8]) -> Vec<u8> {
         codec,
         clock: replication.clock().now(),
         applied: replication.applied().vector(),
-        knows: protocol::KNOWS_1_2_10,
+        knows: protocol::KNOWS_1_3_0,
     };
     let mut out = Vec::new();
     ack.encode(&mut out);
