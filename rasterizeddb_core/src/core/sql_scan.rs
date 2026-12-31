@@ -8160,6 +8160,35 @@ fn casts_after(bytes: &[u8], at: usize) -> usize {
     end
 }
 
+/// Whether `word` stands in `sql` as a whole name, outside strings and
+/// comments, qualified or not.
+fn names_word(sql: &str, word: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        if bytes[start..i].eq_ignore_ascii_case(word.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `pg_index.indkey` and the other vectors selected as they are, printed as
 /// PostgreSQL prints an `int2vector`: the numbers separated by spaces
 /// (`3 12`), not an array (`{3,12}`). Doctrine splits the text on spaces to
@@ -8172,9 +8201,10 @@ pub(crate) fn vector_outputs(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"pg_index") {
         return None;
     }
-    // `pg_index` itself, as a word: the engine's own reruns read its copy,
+    // `pg_index` itself, as a word, with its schema or without (SQLAlchemy
+    // writes `pg_catalog.pg_index`): the engine's own reruns read its copy,
     // `__cat_pg_index_…`, and must see the array.
-    if crate::core::rql::join::find_keyword(sql, "PG_INDEX", 0).is_none_or(|at| at > 0 && is_identifier_byte(sql.as_bytes()[at - 1])) {
+    if !names_word(sql, "pg_index") {
         return None;
     }
     const VECTORS: [&str; 4] = ["indkey", "indclass", "indoption", "indcollation"];
@@ -12805,5 +12835,19 @@ mod tool_spelling_tests {
         let two = read("SELECT unnest(a) AS x FROM t UNION ALL SELECT unnest(b) AS x FROM u");
         assert_eq!(two.matches("CROSS JOIN LATERAL").count(), 2);
         assert_eq!(expand_array_calls("SELECT * FROM unnest(ARRAY[1]) u"), None);
+    }
+
+    /// A vector column prints as one where `pg_index` is written with its
+    /// schema, as SQLAlchemy writes it, and stays an array in the engine's
+    /// own copy.
+    #[test]
+    fn vector_columns_of_a_qualified_catalogue_are_spaced() {
+        assert_eq!(
+            vector_outputs("SELECT pg_catalog.pg_index.indoption FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON true").as_deref(),
+            Some("SELECT array_to_string(pg_catalog.pg_index.indoption, ' ') AS indoption FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON true")
+        );
+        assert!(vector_outputs("SELECT i.indkey FROM \"pg_catalog\".\"pg_index\" i").is_some());
+        assert_eq!(vector_outputs("SELECT i.indkey FROM __cat_pg_index_1 i"), None);
+        assert_eq!(vector_outputs("SELECT i.indkey, 'pg_index' FROM t i"), None);
     }
 }

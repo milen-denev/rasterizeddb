@@ -223,6 +223,16 @@ pub(crate) struct Prepared {
     pub savepoints: Vec<TxId>,
 }
 
+/// A row of `pg_prepared_xacts`; what is not known of it is `None`.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedListed {
+    pub gid: String,
+    pub tx: TxId,
+    pub at: Option<std::time::SystemTime>,
+    /// The role that prepared it.
+    pub by: Option<String>,
+}
+
 /// The line of `gid`'s transaction, its newline included.
 pub(crate) fn prepared_line(gid: &str, tx: TxId, savepoints: &[TxId]) -> String {
     let mut line = format!("{gid} {tx}");
@@ -344,6 +354,24 @@ impl Database {
     /// The prepared transactions by global id, each as its first id.
     pub fn prepared(&self) -> Result<BTreeMap<String, TxId>, String> {
         Ok(self.prepared_whole()?.into_iter().map(|(gid, t)| (gid, t.tx)).collect())
+    }
+
+    /// The prepared transactions that wait for their end, as
+    /// `pg_prepared_xacts` lists them.
+    pub(crate) fn prepared_listed(&self) -> Result<Vec<PreparedListed>, String> {
+        if self.location.is_none() {
+            return Ok(Vec::new());
+        }
+        let dir = self.prepared_dir()?;
+        let waiting = self.prepared_whole()?.into_iter().filter(|(_, t)| held::ended(&dir, t.tx).is_none());
+        Ok(waiting
+            .map(|(gid, t)| PreparedListed {
+                gid,
+                tx: t.tx,
+                at: std::fs::metadata(held::path(&dir, t.tx)).and_then(|m| m.modified()).ok(),
+                by: held::prepared_by(&dir, t.tx).ok().flatten(),
+            })
+            .collect())
     }
 
     fn prepared_whole(&self) -> Result<BTreeMap<String, Prepared>, String> {

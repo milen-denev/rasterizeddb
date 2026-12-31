@@ -25599,6 +25599,30 @@ fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core:
 /// `text`, a statement the bodies of functions were put into, with the
 /// values of the session they read: those of whoever calls them. (One that
 /// runs as its owner has that role in it by now, `rql::read_as`.)
+/// What `sql`, where it names `pg_prepared_xacts`, reads of it. An error
+/// rather than no rows where the list cannot be read: an empty one says that
+/// nothing is prepared.
+#[cfg(feature = "sharding_2pc")]
+fn prepared_xacts(
+    database: &Database,
+    sql: &str,
+) -> Result<Vec<(u64, String, Option<std::time::SystemTime>, Option<String>)>, (&'static str, String)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_prepared_xacts") {
+        return Ok(Vec::new());
+    }
+    crate::core::rql::prepared::note_rewritten();
+    let listed = database.prepared_listed().map_err(|e| ("58030", format!("the prepared transactions could not be read: {e}")))?;
+    Ok(listed.into_iter().map(|t| (t.tx, t.gid, t.at, t.by)).collect())
+}
+
+#[cfg(not(feature = "sharding_2pc"))]
+fn prepared_xacts(
+    _: &Database,
+    _: &str,
+) -> Result<Vec<(u64, String, Option<std::time::SystemTime>, Option<String>)>, (&'static str, String)> {
+    Ok(Vec::new())
+}
+
 async fn with_values_of_bodies(
     database: &Arc<Database>,
     state: &SessionState,
@@ -25618,6 +25642,7 @@ fn session_rewrite(
     let setting = |key: &str| show_parameter(state, key);
     let cursors = || {
         // They are put in as they are now: no parse of the text is kept.
+    let prepared_xacts = prepared_xacts(database, sql)?;
         crate::core::rql::prepared::note_rewritten();
         let mut all = state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
         all.extend(cursors::portals_listed(state));
@@ -25636,6 +25661,7 @@ fn session_rewrite(
             acl: rights.map(|rights| rights.acl.as_slice()),
             roles: rights.and_then(|rights| rights.roles.as_deref()),
             relation: &|name| match rights {
+            prepared_xacts: &prepared_xacts,
                 Some(rights) => relation_named(database, state, &rights.acl, name),
                 None => session_values::Named::Other,
             },

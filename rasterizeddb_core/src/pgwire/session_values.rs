@@ -49,6 +49,9 @@ pub(crate) struct Session<'a> {
     pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
     /// Its prepared statements, by one on `pg_prepared_statements`.
     pub prepared: &'a dyn Fn() -> Vec<super::sql_prepare::Listed>,
+    /// The database's prepared transactions, for a statement on
+    /// `pg_prepared_xacts`: transaction, global id, when, and by which role.
+    pub prepared_xacts: &'a [(u64, String, Option<std::time::SystemTime>, Option<String>)],
     /// Whether the session's running statement is rewritten: only then may it
     /// be let read what its role may ([`slot_calls`]).
     #[cfg_attr(not(feature = "logical_replication"), allow(dead_code))]
@@ -123,6 +126,7 @@ pub(crate) fn names_any(sql: &str) -> bool {
         setting: &nothing,
         cursors: &no_cursors,
         prepared: &|| Vec::new(),
+        prepared_xacts: &[],
         runs: false,
     };
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
@@ -158,6 +162,7 @@ fn with_stand_ins(read: impl FnOnce(&Session) -> Option<String>) -> Option<Strin
         setting: &empty,
         cursors: &no_cursors,
         prepared: &|| Vec::new(),
+        prepared_xacts: &[],
         runs: false,
     };
     read(&session)
@@ -839,6 +844,7 @@ pub(crate) fn put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static st
         setting: &setting,
         cursors: &no_cursors,
         prepared: &|| Vec::new(),
+        prepared_xacts: &[],
         runs: false,
     };
     Some(rewrite(sql, &session).map(|text| text.unwrap_or_else(|| sql.to_string())))
@@ -1036,6 +1042,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_locks",
             "pg_cursors",
             "pg_prepared_statements",
+            "pg_prepared_xacts",
             "pg_control_system",
             "rdb_sessions",
             "sessions",
@@ -1151,6 +1158,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         || contains_ignore_ascii_case(sql, b"pg_locks")
         || contains_ignore_ascii_case(sql, b"pg_cursors")
         || contains_ignore_ascii_case(sql, b"pg_prepared_statements")
+        || contains_ignore_ascii_case(sql, b"pg_prepared_xacts")
         || contains_ignore_ascii_case(sql, b"pg_control_system")
         || contains_ignore_ascii_case(sql, b"rdb_sessions")
         || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
@@ -1455,6 +1463,8 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_prepared_statements`: its prepared statements. The types are texts,
 ///   an array of `regtype` being none a relation has here; the protocol's
 ///   runs are not counted.
+/// - `pg_prepared_xacts`: this database's prepared transactions that wait for
+///   their end. PostgreSQL's lists those of every database.
 /// - `pg_locks`: the locks held and waited for, with PostgreSQL's columns.
 ///   Advisory ones (`advisory::listed`): `classid` and `objid` are the key's
 ///   high and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair.
@@ -1492,6 +1502,26 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                         p.from_sql.to_string(),
                         p.plans.0.to_string(),
                         p.plans.1.to_string(),
+                    ]
+                })
+                .collect();
+            typed_relation(&columns, rows)
+        }
+        "pg_prepared_xacts" => {
+            let columns = [
+                ("transaction", "bigint"), ("gid", "text"), ("prepared", "timestamptz"), ("owner", "text"), ("database", "text"),
+            ];
+            let null = || "NULL".to_string();
+            let rows = session
+                .prepared_xacts
+                .iter()
+                .map(|(tx, gid, at, by)| {
+                    vec![
+                        tx.to_string(),
+                        literal(gid),
+                        at.map_or_else(null, timestamp_sql),
+                        by.as_deref().map_or_else(null, literal),
+                        literal(session.database),
                     ]
                 })
                 .collect();
@@ -2220,6 +2250,7 @@ mod tests {
                 setting: &|_| None,
                 cursors: &|| Vec::new(),
                 prepared: &|| Vec::new(),
+                prepared_xacts: &[],
                 runs: false,
             };
             session.sees()(of)
@@ -2256,6 +2287,7 @@ mod tests {
             setting: &|_| None,
             cursors: &|| Vec::new(),
                 prepared: &|| Vec::new(),
+                prepared_xacts: &[],
             runs: false,
         };
         let asked = |args: &str| privilege_answer("has_table_privilege", args, &session);
@@ -2294,6 +2326,7 @@ mod tests {
                 setting: &setting,
                 cursors: &|| Vec::new(),
                 prepared: &|| Vec::new(),
+                prepared_xacts: &[],
                 runs: false,
             },
         )

@@ -506,3 +506,28 @@ async fn deferred_keys_are_checked_at_prepare() {
     drop(s);
     close(db, &dir);
 }
+
+/// `pg_prepared_xacts` lists what waits for its end, after a crash too: an
+/// empty list says that an update may go ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prepared_transactions_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path()).await;
+    let mut s = session(&db);
+    all(&db, &mut s, &["CREATE TABLE pl (id INT PRIMARY KEY)"]).await;
+    const LISTED: &str = "SELECT gid, owner IS NOT NULL, prepared <= now(), transaction > 0, database = current_database() \
+                          FROM pg_prepared_xacts ORDER BY gid";
+    assert_eq!(text(&db, LISTED).await, "");
+    all(&db, &mut s, &["BEGIN", "INSERT INTO pl VALUES (1)", "PREPARE TRANSACTION 'b''s'"]).await;
+    all(&db, &mut s, &["BEGIN", "INSERT INTO pl VALUES (2)", "PREPARE TRANSACTION 'a'"]).await;
+    let both = "a|t|t|t|t;b's|t|t|t|t";
+    assert_eq!(text(&db, LISTED).await, both);
+    assert_eq!(text(&db, "SELECT count(*) FROM pg_catalog.pg_prepared_xacts x WHERE x.gid = 'a'").await, "1");
+    drop(s);
+    let (db, _dir) = next_start(db, dir, true).await;
+    assert_eq!(text(&db, LISTED).await, both);
+    let mut s = session(&db);
+    all(&db, &mut s, &["COMMIT PREPARED 'a'", "ROLLBACK PREPARED 'b''s'"]).await;
+    assert_eq!(text(&db, LISTED).await, "");
+    assert_eq!(text(&db, "SELECT id FROM pl").await, "2");
+}
