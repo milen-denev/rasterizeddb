@@ -5090,7 +5090,7 @@ async fn inline_calls_of(
     // which are at hand where it is kept (`stored_calls::declared`).
     let declares = super::stored_calls::is_declaration(sql);
     // (Boxed: few statements have one, and all would carry its state.)
-    let named = if may_complete_calls(database, told) { Box::pin(full_calls(database, told, tx, !declares, true)).await? } else { None };
+    let named = if may_complete_calls(database, told) { Box::pin(full_calls(database, told, tx, true, true, !declares)).await? } else { None };
     let mut changed = marked.is_some() || named.is_some();
     let mut text = named.or(marked).unwrap_or_else(|| sql.to_string());
     // Two calls in a body of a function whose body has two calls …: a short
@@ -5401,7 +5401,7 @@ async fn inline_calls_of(
         changed = true;
         // The calls in the bodies put in.
         if may_complete_calls(database, &text)
-            && let Some(full) = Box::pin(full_calls(database, &text, tx, !declares, true)).await?
+            && let Some(full) = Box::pin(full_calls(database, &text, tx, true, true, !declares)).await?
         {
             text = full;
         }
@@ -5530,24 +5530,26 @@ fn is_a_relation(sql: &str, call: &Call) -> bool {
 /// What a table keeps has its arguments in order alone: its defaults are put
 /// in where it is evaluated (`stored_calls`), as they are then.
 pub async fn named_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql), true).await
+    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql), true, true).await
 }
 
 /// `sql`, a query that is kept, with the calls that the types they are given
 /// tell apart as those of the functions they mean now (`overloads`), and the
 /// others as they are written. `None` when it has none.
 pub(crate) async fn told_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    full_calls(database, sql, tx, true, false).await
+    full_calls(database, sql, tx, true, false, true).await
 }
 
 /// [`named_calls`]; of the calls that name an argument alone, but for `every`,
-/// and of those told by types alone, but for `complete`.
+/// of those told by types alone, but for `complete`, and of none that are, but
+/// for `by_types`.
 async fn full_calls(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
     every: bool,
     complete: bool,
+    by_types: bool,
 ) -> Result<Option<String>, Refusal> {
     let alters_a_table = || {
         let mut words = crate::core::sql_scan::after_leading_comments(sql).split_whitespace();
@@ -5579,6 +5581,9 @@ async fn full_calls(
                 let mut routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
                 routines.iter_mut().for_each(|routine| with_spelled_defaults(database, routine));
                 found.insert(call.name.clone(), routines);
+            }
+            if !by_types && super::overloads::told_by_type(&found[&call.name]) {
+                continue;
             }
             // (Boxed: few calls are told by the types they give.)
             let meant = match every && super::overloads::told_by_type(&found[&call.name]) {
