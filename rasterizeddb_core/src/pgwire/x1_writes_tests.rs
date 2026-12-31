@@ -376,6 +376,24 @@ async fn a_merge_finds_rows_by_a_character_key_of_two_columns() {
     .await;
 }
 
+/// A column that two of the joined tables have is refused by its name alone,
+/// beside a function too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_of_two_tables_beside_a_function() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create table s (id int primary key, c int)", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from t; return x; end $$", &[]),
+        ("insert into t values (1, 1), (2, 1)", &[]),
+        ("insert into s values (1, 1), (2, 1)", &[]),
+        ("update t set n = g() + id from s where s.id = t.id", &["!42702"]),
+        ("update t set n = 0 from s where s.id = t.id and g() > id", &["!42702"]),
+        ("update t set n = g() + c + n from s where s.id = t.id returning t.id, n id, c", &["1,4,1", "2,7,1"]),
+        ("select id, n from t order by id", &["1,4", "2,7"]),
+    ])
+    .await;
+}
+
 /// An `ON CONFLICT` behind arms that read nothing is the statement's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conflict_behind_union_all_arms() {

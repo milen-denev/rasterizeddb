@@ -208,6 +208,37 @@ fn names_of(text: &str, labels: &[String]) -> (Vec<bool>, bool) {
     (named, whole)
 }
 
+/// The columns among `fields` that `texts` name with no relation before them,
+/// as they are written in a query.
+pub(super) fn named_bare<'t>(texts: impl Iterator<Item = &'t String>, fields: &[SchemaField]) -> Vec<String> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let mut found: Vec<String> = Vec::new();
+    for text in texts {
+        let toks = tokens_spanned(text).0;
+        for (i, tok) in toks.iter().enumerate() {
+            let Tok::Word { text, quoted } = tok else { continue };
+            // (Nor a call, a constant's or a cast's type, or a label, which
+            // follows a value.)
+            let before = i.checked_sub(1).map(|at| &toks[at]);
+            let qualified = i > 2 && toks[i - 2] == Tok::Punct('.');
+            if before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':' | ')' | ']') | Tok::Other | Tok::Word { quoted: true, .. }) || is_kw(t, "AS"))
+                || (qualified && matches!(before, Some(Tok::Word { .. })))
+                || matches!(toks.get(i + 1), Some(Tok::Punct('.' | '(') | Tok::Other))
+            {
+                continue;
+            }
+            let name = column_key(text, *quoted);
+            if let Some(f) = fields.iter().find(|f| !f.is_deleted && f.name == name) {
+                let name = quote_ident(&f.name);
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Whether it shows how often `routine` is run: it writes, tells the client
 /// something, or gives another answer each time.
 async fn shows_how_often(database: &Arc<Database>, routine: &Routine, state: &SessionState) -> bool {

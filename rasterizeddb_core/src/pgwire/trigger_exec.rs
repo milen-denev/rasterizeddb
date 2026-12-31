@@ -4384,6 +4384,18 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 }
             }
+            // A column by its name alone may be another relation's as well,
+            // which is not seen in what is asked of one row.
+            if let (Some(later), Some(joined)) = (fired.later(), target.joined) {
+                let texts = later.set.iter().map(|(_, value)| value).chain(&later.condition).chain(&later.returning);
+                let bare = later_calls::named_bare(texts, fields);
+                if !bare.is_empty() {
+                    let text = format!("{with}SELECT {} FROM {}, {joined} WHERE FALSE", bare.join(", "), target.text);
+                    if let Err(e) = Box::pin(query_resolved(database, state, &text)).await? {
+                        return Ok(Err(failure(e)));
+                    }
+                }
+            }
             let set = &list.set;
             by_word = list.by_word.clone();
             let where_clause = crate::core::rql::join::find_keyword(head, "WHERE", 0).map(|at| head[at..].to_string()).unwrap_or_default();
