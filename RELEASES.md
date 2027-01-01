@@ -1,6 +1,6 @@
 # Releases
 
-## 1.3.0 (not released)
+## 1.3.0 (2027-01-01)
 
 This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier, read the notes of [1.2.10](#1210-2026-12-26) as well** and do its steps before and after the update: they are not repeated here.
 
