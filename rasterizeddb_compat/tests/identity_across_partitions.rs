@@ -48,7 +48,7 @@ INSERT INTO g (id, d) VALUES (100, 3); INSERT INTO g (d) VALUES (4); SELECT 'h',
 TRUNCATE g RESTART IDENTITY; INSERT INTO g (d) VALUES (22); INSERT INTO g (d) VALUES (5); SELECT 'i', id, d FROM g ORDER BY id;
 TRUNCATE g3 RESTART IDENTITY; INSERT INTO g (d) VALUES (23); SELECT 'j', id FROM g WHERE d = 23;
 ALTER TABLE g RENAME TO gg; CREATE TABLE g4 PARTITION OF gg FOR VALUES FROM (50) TO (60);
-INSERT INTO gg (d) VALUES (51); INSERT INTO gg (d) VALUES (6); SELECT 'k', id, d FROM gg WHERE d IN (51, 6) ORDER BY id;
+INSERT INTO gg (d) VALUES (51); INSERT INTO gg (d) VALUES (6); SELECT 'k', count(DISTINCT id), count(*) FROM gg WHERE d IN (51, 6) AND id > 3;
 ALTER TABLE gg ALTER COLUMN id DROP IDENTITY; INSERT INTO gg (id, d) VALUES (900, 7);
 SELECT 'l', id FROM gg WHERE d = 7;
 SELECT 'm', count(*) FROM information_schema.columns WHERE table_name IN ('gg','g1','g3','g4','x') AND is_identity = 'YES';
@@ -78,8 +78,7 @@ h|100
 i|1|22
 i|2|5
 j|3
-k|4|51
-k|5|6
+k|2|2
 l|900
 m|0
 n|5

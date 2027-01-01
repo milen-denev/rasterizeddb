@@ -6046,6 +6046,8 @@ mod tests {
         };
         let data = t.data().unwrap();
         let (length, reused) = (data.io_rows.get_len().await, data.free_space.reused_rows());
+        // (Another test's `checkpoint_all` would take this log too.)
+        let held = wal.hold_checkpoints();
         let durable = wal.durable.load(Ordering::Acquire);
         for i in 1000..1050 {
             t.insert_row(row(i)).await.unwrap();
@@ -6055,6 +6057,7 @@ mod tests {
         let written = t.append_packed(&batch, crate::core::mvcc::transaction::FROZEN_TX).await.unwrap();
         assert!(matches!(written, crate::core::row::table::load::Appended::Written));
         assert_eq!(wal.durable.load(Ordering::Acquire), durable, "a row in reclaimed room took a sync of its own");
+        drop(held);
         assert_eq!(wal.pending_transactions(), 0);
         assert!(data.free_space.reused_rows() >= reused + 150, "{} rows went into the room", data.free_space.reused_rows() - reused);
         assert!(data.io_rows.get_len().await > length, "the rows past the room are appended");

@@ -2232,7 +2232,17 @@ impl Session {
                             .await;
                     }
                 }
-                self.err(&results::error_from_engine(&notice));
+                let mut error = results::error_from_engine(&notice);
+                // ER_BAD_TABLE_ERROR: what a DROP names is unknown, not missing.
+                let drops = |s: &String| {
+                    let mut words = s.split_ascii_whitespace();
+                    words.next().is_some_and(|w| w.eq_ignore_ascii_case("DROP"))
+                        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TABLE") || w.eq_ignore_ascii_case("VIEW"))
+                };
+                if ddl && notice.code == "42P01" && forward.statements.iter().any(drops) {
+                    error.code = 1051;
+                }
+                self.err(&error);
                 Ok(false)
             }
             Outcome::Rows { count } => {

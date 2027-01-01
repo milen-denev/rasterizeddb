@@ -24134,12 +24134,22 @@ fn insert_together<'a>(
                     }
                 }
                 Relation::Partitioned(pt) => {
+                    // After one that refuses, none: its rows are written one
+                    // by one, and wait there for whoever has their keys. Who
+                    // wrote those of the next partitions first had what the
+                    // other waited for (40P01), of one statement run twice.
+                    let mut refused = false;
                     for (point, places, rows) in rows_by_partition(pt, rows, from) {
                         // A partition is opened, or made, when its rows are due.
-                        let stored = match pt.partition_for_point(point).await {
-                            Ok(table) => insert_lane::append_routed(&table, rows, tx).await,
-                            Err(_) => Err(rows),
+                        let stored = if refused {
+                            Err(rows)
+                        } else {
+                            match pt.partition_for_point(point).await {
+                                Ok(table) => insert_lane::append_routed(&table, rows, tx).await,
+                                Err(_) => Err(rows),
+                            }
                         };
+                        refused |= stored.is_err();
                         match stored {
                             Ok(()) => {
                                 written += places.len();

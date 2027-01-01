@@ -33,8 +33,13 @@ fn draw_at(studio: &Studio, name: &str, size: (f32, f32)) {
     draw_element(studio.view(), name, size);
 }
 
+/// Held while a page is drawn: the system's Vulkan library ends the process
+/// when one thread loads it as another unloads it.
+static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One page without the window around it, which needs a connection.
 fn draw_element(page: iced::Element<'_, Message>, name: &str, size: (f32, f32)) {
+    let _alone = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
     let settings = Settings { default_font: iced::Font::DEFAULT, ..Settings::default() };
     let mut page: Simulator<'_, Message> = Simulator::with_size(settings, size, page);
     let Some(directory) = std::env::var_os("RDB_STUDIO_SCREENS").map(PathBuf::from) else { return };

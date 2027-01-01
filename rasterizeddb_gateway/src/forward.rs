@@ -752,7 +752,8 @@ mod tests {
                 });
             }
         });
-        let port = 30_000 + (std::process::id() % 9_000) as u16;
+        // (One nobody has now: by the process's id, it was another's once.)
+        let port = tokio::net::TcpListener::bind("[::]:0").await.unwrap().local_addr().unwrap().port();
         let shared = std::sync::Arc::new(crate::probe_shared(crate::config::Config::default()));
         super::start(&shared, port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
         // Over the dual-stack listener a 127.0.0.1 client is ::ffff:127.0.0.1,
