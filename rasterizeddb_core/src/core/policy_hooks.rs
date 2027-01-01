@@ -158,6 +158,13 @@ pub trait TenancyPolicy: Send + Sync + 'static {
         self.check_statement(ctx, stmt)
     }
 
+    /// Whether `database` has `feature`, one of those that the finished
+    /// definition of a table or a routine tells and a statement's words do
+    /// not (`core::feature_gate`). `Err` carries `SQLSTATE: message`.
+    fn may_use_feature(&self, _database: &str, _feature: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Whether this policy refuses any statement at all: `false` keeps
     /// [`TenancyPolicy::check_statement`] off the statement path.
     fn checks_statements(&self) -> bool {
@@ -235,6 +242,12 @@ pub fn check_statement(ctx: &SessionContext<'_>, stmt: &str, standing: Standing)
         Some(p) if p.checks_statements() => p.check_statement_from(ctx, stmt, standing),
         _ => Ok(()),
     }
+}
+
+/// [`TenancyPolicy::may_use_feature`]; free when no policy is installed.
+#[inline]
+pub fn may_use_feature(database: &str, feature: &str) -> Result<(), String> {
+    TENANCY.get().map_or(Ok(()), |p| p.may_use_feature(database, feature))
 }
 
 /// Splits a policy refusal `"SQLSTATE: message"` into its code and message

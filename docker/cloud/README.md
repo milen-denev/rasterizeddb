@@ -106,6 +106,25 @@ secrets, so the next `up` makes a new cluster.
 | `roles` | `CREATE/ALTER/DROP ROLE` or `USER` inside the tenant's database |
 | `branching` | `… BRANCH`, `SHOW BRANCH(ES)` — strict tenant mode refuses these to tenants anyway today (a branch is a database) |
 | `import` | `IMPORT …` — likewise refused by strict tenant mode today |
+| `search` | `search_text` columns |
+| `semantic_search` | `search_text` columns declared semantic |
+| `vector` | `vector`, `halfvec` and `sparsevec` columns |
+| `columnar` (preview) | columnar, column-only, analytics and settling tables, `.crdb` files |
+| `javascript` (preview) | functions, procedures and triggers in JavaScript; off unless switched on. The server has to allow it too (`SET CONFIG js.enabled = on`): the API does that when it switches the feature on |
+| `backup` | no statement: the shard's backups take the database in |
+| `ha` | no statement: the database's log is archived for a standby to follow |
+
+Switching off `search`, `semantic_search`, `vector` or `columnar` stops new
+tables and columns of that kind. Those a tenant already has can still be read
+and written. Switching off `javascript` also stops the functions, procedures
+and triggers the tenant already has; they are kept, and run again once it is
+on. `SHOW FEATURES` lists every feature the shard knows, and
+`GET /v1/shards/{id}/features` gives the same list.
+
+A server from before these switches (1.3.0 and older) ignores them: after going
+back to one, every tenant has `search`, `semantic_search`, `vector` and
+`columnar`, and JavaScript too if `js.enabled` is on. They apply again once the
+newer server is back.
 
 ## Operating it
 
@@ -121,6 +140,7 @@ Everything but the port forwards is under `/v1/shards`:
 | `POST /v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet (start it with the map text the call returns) |
 | `PATCH /v1/shards/{id}` | `{"address"?, "standbys"?}` |
 | `DELETE /v1/shards/{id}` | only once it owns no range and no route points at it |
+| `GET /v1/shards/{id}/features` | the features this shard knows |
 | `GET /v1/shards/{id}/tenants[/{name}]` | a shard's tenants: owner, limits, features in force |
 | `POST /v1/shards/{id}/tenants` | `{"name", "owner", "password", "limits"?, "features"?}`: `CREATE TENANT` |
 | `PATCH /v1/shards/{id}/tenants/{name}` | `{"features": {"kv": false, "roles": null}}` (`null` is the shard's default), `{"limits": {…}}` (replaces them all); live at the tenant's next statement |

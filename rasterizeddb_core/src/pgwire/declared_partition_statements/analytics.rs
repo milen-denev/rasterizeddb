@@ -280,7 +280,7 @@ pub(super) fn make_missing<'a>(
     loaded: &'a mut Loaded,
     keys: &'a [Vec<Option<Scalar>>],
 ) -> Boxed<'a, io::Result<Result<(), Failure>>> {
-    Box::pin(make_them(database, state, loaded, keys))
+    Box::pin(crate::core::feature_gate::growing(make_them(database, state, loaded, keys)))
 }
 
 async fn make_them(

@@ -18,6 +18,9 @@ pub mod shard_hooks;
 /// The GPL hook traits licensed tenancy and placement plug into; their
 /// defaults are today's behaviour (sharding-plan.md §10).
 pub mod policy_hooks;
+/// The features a hosted service switches per database, where a table or a
+/// routine that uses one is made.
+pub mod feature_gate;
 pub mod ledger_hooks;
 pub mod column_crypto;
 pub mod fips;

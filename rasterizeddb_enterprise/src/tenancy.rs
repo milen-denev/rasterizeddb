@@ -209,7 +209,7 @@ impl TenancyPolicy for StrictTenancy {
 
     fn checks_statements(&self) -> bool {
         crate::admission::current().locked
-            || !self.deny.is_empty() || self.features != crate::gate::ALL || self.directory.has_feature_overrides()
+            || !self.deny.is_empty() || !self.features & crate::gate::IN_TENANTS_FILE != 0 || self.directory.has_feature_overrides()
     }
 
     /// The deny-list, then the features this database has (its tenant's
@@ -226,6 +226,15 @@ impl TenancyPolicy for StrictTenancy {
 
     fn check_statement(&self, ctx: &SessionContext<'_>, stmt: &str) -> Result<(), String> {
         self.check_statement_from(ctx, stmt, Standing::Acting)
+    }
+
+    fn may_use_feature(&self, database: &str, feature: &str) -> Result<(), String> {
+        match crate::gate::feature(feature) {
+            Some(f) if self.features_of(database) & f.bit == 0 => {
+                Err(format!("0A000: the {} feature is not enabled for this database", f.name))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn check_statement_from(&self, ctx: &SessionContext<'_>, stmt: &str, standing: Standing) -> Result<(), String> {

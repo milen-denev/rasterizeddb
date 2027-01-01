@@ -856,6 +856,13 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
     }
     match statement {
         Statement::CreateParent { name, strategy, keys, table_sql, analytics, .. } => {
+            // Asked here: its rows' partitions are made without asking.
+            if analytics.is_some()
+                && let Err(e) = crate::core::policy_hooks::may_use_feature(&database.name, crate::core::feature_gate::COLUMNAR)
+            {
+                let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
+                return Ok(Err(refuse(code, message)));
+            }
             // (The rows of an analytics table go into row groups.)
             let made = run_plain(database, state, &table_sql, true);
             step!(crate::core::rql::json_map::storing_whole(analytics.is_some(), made).await?);

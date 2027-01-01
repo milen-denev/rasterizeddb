@@ -24762,6 +24762,14 @@ fn drop_left_behind<'a>(
     })
 }
 
+/// Whether the database has the features that a finished definition uses.
+/// A call, so its locals stay out of `execute_with_context`'s frame.
+#[inline(never)]
+fn features_of_create(database: &Database, create_table: &crate::core::rql::lexer_ct::CreateTable) -> Result<(), String> {
+    let columns = create_table.columns.iter().map(|c| (c.name.as_str(), &c.data_type));
+    crate::core::feature_gate::may_make_table(&database.name, columns, create_table.special)
+}
+
 /// `CREATE TABLE … AS` (`rql::ctas`). The name is checked first, as
 /// PostgreSQL does: an existing one is refused, or with `IF NOT EXISTS` is
 /// success with nothing run. Then `cte::create_table_as` runs the query and
@@ -31466,6 +31474,9 @@ async fn set_access_method(
     if schema.special == kind {
         return ddl_ok(0);
     }
+    if let Err(e) = crate::core::feature_gate::may_become(&database.name, kind) {
+        return ddl_error(&e);
+    }
     if schema.special.is_special() || schema.is_immutable {
         return ddl_error(&format!("0A000: the access method of \"{table_name}\" cannot be changed"));
     }
@@ -32224,6 +32235,9 @@ async fn alter_table_action(
             compression,
             text_typmod,
         } => {
+            if let Err(e) = crate::core::feature_gate::may_make_column(&database.name, &name, &db_type) {
+                return ddl_error(&e);
+            }
             // `'today'` first: a function's body keeps its own, read at each
             // call. (A companion column is found by its expression as written.)
             let default = default.map(|e| {
@@ -33834,6 +33848,12 @@ async fn alter_table_action(
             // is usually the one the column already has — a statement that asks
             // for no change, and used to be refused as unsupported.
             if first == "TYPE" {
+                if let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words[1..])
+                    && to != field.db_type
+                    && let Err(e) = crate::core::feature_gate::may_make_column(&database.name, &name, &to)
+                {
+                    return ddl_error(&e);
+                }
                 let of_identity = crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_some();
                 if of_identity
                     && let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words[1..])
@@ -39841,6 +39861,9 @@ async fn execute_with_need_inner(
                     Ok(decls) => crate::core::search::sql::index_statements(&create_table.table_name, &decls),
                     Err(e) => return ddl_error(&e),
                 };
+                if let Err(e) = features_of_create(&database, &create_table) {
+                    return ddl_error(&e);
+                }
                 if let Some(clause) = partition {
                     let created = Box::pin(execute_create_partitioned(
                         &database,

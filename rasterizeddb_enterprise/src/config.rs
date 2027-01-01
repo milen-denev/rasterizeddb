@@ -95,7 +95,7 @@ impl EnterpriseConfig {
         let mut c = EnterpriseConfig {
             operator_database: "rasterizeddb".to_string(),
             operator_role: "rasterized".to_string(),
-            features: crate::gate::ALL,
+            features: crate::gate::DEFAULT,
             ..Default::default()
         };
         for (n, raw) in text.lines().enumerate() {
@@ -163,7 +163,7 @@ impl EnterpriseConfig {
                 _ => return Err(bad("unknown setting")),
             }
         }
-        if !c.tenant_mode_strict && (!c.deny_statements.is_empty() || c.features != crate::gate::ALL) {
+        if !c.tenant_mode_strict && (!c.deny_statements.is_empty() || c.features != crate::gate::DEFAULT) {
             return Err("deny_statement and feature hold tenants' sessions: they need `tenant_mode strict`".to_string());
         }
         Ok(c)
@@ -182,7 +182,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.deny_statements.len(), 2);
         assert_eq!(c.deny_statements[1].text(), "COPY * PROGRAM");
-        assert_eq!(c.features, crate::gate::ALL & !crate::gate::KV);
+        assert_eq!(c.features, crate::gate::DEFAULT & !crate::gate::KV);
         assert!(EnterpriseConfig::parse("tenant_mode strict\nfeature warp on").is_err());
         assert!(EnterpriseConfig::parse("tenant_mode strict\nfeature kv maybe").is_err());
         assert!(EnterpriseConfig::parse("deny_statement BACKUP").is_err(), "the gate needs strict tenant mode");

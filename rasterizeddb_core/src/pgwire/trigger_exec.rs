@@ -3360,6 +3360,9 @@ async fn fire_one(
     tables: Vec<super::temp_tables::TempTable>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
     if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
+        if let Err(e) = crate::core::feature_gate::may_run_javascript(&database.name) {
+            return Ok(Err((e.0.to_string(), e.1)));
+        }
         return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
     }
     // A trigger whose body writes the table it is on fires itself.

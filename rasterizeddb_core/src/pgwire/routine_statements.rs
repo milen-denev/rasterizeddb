@@ -316,7 +316,9 @@ where
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
             // is its creator's.
             if routine.language == crate::core::js::LANGUAGE {
-                if let Some((code, message)) = crate::core::js::refusal() {
+                if let Some((code, message)) =
+                    crate::core::js::refusal().or_else(|| crate::core::feature_gate::may_run_javascript(&database.name).err())
+                {
                     return fail_statement(state, stream, code, &message).await.map(|()| None);
                 }
                 let checked = if routine.return_type == "trigger" {
@@ -611,6 +613,11 @@ async fn run_sql_procedure(
             Ok(value) => *arg = super::trigger_exec::literal(&value, None),
             Err(e) => return Ok(Err(e)),
         }
+    }
+    if routine.language == crate::core::js::LANGUAGE
+        && let Err(e) = crate::core::feature_gate::may_run_javascript(&database.name)
+    {
+        return Ok(Err(owned(e)));
     }
     let statements = match functions::procedure_statements(routine, args) {
         Ok(statements) => statements,

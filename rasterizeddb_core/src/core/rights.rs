@@ -536,6 +536,12 @@ pub(crate) fn role() -> Option<String> {
     OPENS.try_with(|opens| opens.as_ref().map(|opens| opens.rights.role.clone())).ok().flatten()
 }
 
+/// Whether a client's statement, or a step of one, runs here, and not work
+/// of the engine's own ([`OPENS`]).
+pub(crate) fn in_a_statement() -> bool {
+    OPENS.try_with(|_| ()).is_ok()
+}
+
 /// Runs `fut` as `runs` says. Not an `async fn`, so `fut` is stored once
 /// (`owner::statement`); decided when called, which is where it is awaited.
 pub(crate) fn held<F: Future>(runs: Runs, fut: F) -> impl Future<Output = F::Output> {

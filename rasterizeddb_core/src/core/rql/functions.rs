@@ -5260,6 +5260,9 @@ async fn inline_calls_of(
                     read_view_columns(database, call_scope::Text::new(&body).relations(), tx, &mut views).await;
                 }
             }
+            if routine.language == crate::core::js::LANGUAGE && !only_read {
+                crate::core::feature_gate::may_run_javascript(&database.name)?;
+            }
             let bound = match as_another {
                 true => Box::pin(bound_arguments(database, &text, &mut scope, &mut queries, call, routine, writers, tx)).await?,
                 false => None,

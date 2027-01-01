@@ -415,6 +415,24 @@ fn now_secs() -> i64 {
 /// each, so the new shard's defaults change none of them.
 const FEATURE_NAMES: &[&str] = &["branching", "kv", "ledger", "vault", "broker", "import", "listen_notify", "roles", "backup", "ha"];
 
+/// The features in force for a tenant's `record`, every one its shard knows
+/// pinned, so another shard's defaults change none of them. A shard from
+/// before `features_off` names only what is on, of [`FEATURE_NAMES`]: the
+/// features it does not know are left to the new shard.
+fn pinned_features(record: &Value) -> serde_json::Map<String, Value> {
+    let names = |key: &str| -> Option<Vec<&str>> { Some(record.get(key)?.as_array()?.iter().filter_map(Value::as_str).collect()) };
+    let on = names("features").unwrap_or_default();
+    let off = names("features_off").unwrap_or_else(|| FEATURE_NAMES.iter().copied().filter(|f| !on.contains(f)).collect());
+    on.iter().map(|f| (f.to_string(), Value::Bool(true))).chain(off.iter().map(|f| (f.to_string(), Value::Bool(false)))).collect()
+}
+
+/// What a shard runs once `features` are set there: JavaScript switched on for
+/// a database needs the server's own switch too. After them and never before:
+/// a shard that refuses the feature would run it for every database.
+fn after_features(features: Option<&Value>) -> Option<String> {
+    (features?.get("javascript") == Some(&Value::Bool(true))).then(|| "SET CONFIG js.enabled = on".to_string())
+}
+
 /// `{"kv": false, "branching": true, "roles": null}` as `(kv = off, …)`.
 fn features_clause(v: &Value) -> Result<String, String> {
     let Value::Object(m) = v else { return Err("features is an object".to_string()) };
@@ -471,7 +489,7 @@ fn tenants_json(shard: u32, rows: &rasterizeddb_gateway::api::Rows) -> Vec<Value
                 let v = match (name.as_str(), cell) {
                     (_, None) => Value::Null,
                     ("connections" | "max_bytes" | "statement_timeout_ms", Some(c)) => c.parse::<u64>().map(Value::from).unwrap_or(Value::Null),
-                    ("features", Some(c)) => Value::from(c.split(',').filter(|f| !f.is_empty()).collect::<Vec<_>>()),
+                    ("features" | "features_off", Some(c)) => Value::from(c.split(',').filter(|f| !f.is_empty()).collect::<Vec<_>>()),
                     (_, Some(c)) => Value::from(c.as_str()),
                 };
                 o.insert(if name == "tenant" { "database".to_string() } else { name.clone() }, v);
@@ -480,6 +498,15 @@ fn tenants_json(shard: u32, rows: &rasterizeddb_gateway::api::Rows) -> Vec<Value
             Value::Object(o)
         })
         .collect()
+}
+
+/// `SHOW FEATURES` rows as objects.
+fn features_json(rows: &rasterizeddb_gateway::api::Rows) -> Vec<Value> {
+    let value = |name: &str, cell: &Option<String>| match (name, cell.as_deref()) {
+        ("preview" | "on_by_default", Some(c)) => Value::Bool(matches!(c, "t" | "true")),
+        (_, c) => c.map_or(Value::Null, Value::from),
+    };
+    rows.1.iter().map(|r| Value::Object(rows.0.iter().zip(r).map(|(name, cell)| (name.clone(), value(name, cell))).collect())).collect()
 }
 
 impl EnterpriseApi {
@@ -529,7 +556,7 @@ impl EnterpriseApi {
             Ok(None) => {}
             Err(e) => return (400, json!({ "error": e })),
         }
-        if let Err(e) = self.tenant_statements(ctx, shard, &[create]).await {
+        if let Err(e) = self.tenant_statements(ctx, shard, &std::iter::once(create).chain(after_features(body.get("features"))).collect::<Vec<_>>()).await {
             return (409, json!({ "error": e }));
         }
         // Keys kept for an earlier database of the name are not this one's.
@@ -618,8 +645,7 @@ impl EnterpriseApi {
                         }
                         // The features in force there, every one pinned, so
                         // this shard's defaults change nothing of them.
-                        let on: Vec<String> = t.get("features").and_then(Value::as_array).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                        let f: serde_json::Map<String, Value> = FEATURE_NAMES.iter().map(|x| (x.to_string(), Value::Bool(on.iter().any(|o| o == x)))).collect();
+                        let f = pinned_features(&t);
                         (owner, Value::Object(l), Value::Object(f))
                     }
                     Ok(None) => return (404, json!({ "error": format!("shard {from} has no tenant {name} to copy the record from") })),
@@ -648,7 +674,7 @@ impl EnterpriseApi {
                 }
             }
         }
-        if let Err(e) = self.tenant_statements(ctx, shard, &[adopt]).await {
+        if let Err(e) = self.tenant_statements(ctx, shard, &std::iter::once(adopt).chain(after_features(Some(&features))).collect::<Vec<_>>()).await {
             return (409, json!({ "error": e }));
         }
         ctx.shared.auth.forget_database(name);
@@ -840,8 +866,7 @@ impl EnterpriseApi {
         if let Some(ms) = n("statement_timeout_ms") {
             limits.insert("statement_timeout".into(), format!("{ms}ms").into());
         }
-        let on: Vec<String> = record.get("features").and_then(Value::as_array).map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        let features: serde_json::Map<String, Value> = FEATURE_NAMES.iter().map(|x| (x.to_string(), Value::Bool(on.iter().any(|o| o == x)))).collect();
+        let features = pinned_features(&record);
         let r = self.adopt_tenant(ctx, to, name, &json!({ "owner": owner, "limits": limits, "features": features })).await;
         if r.0 >= 300 && !r.1.to_string().contains("already exists") {
             step(&mut steps, "adopt the record", false, r.1.to_string());
@@ -1259,6 +1284,21 @@ impl ApiExtension for EnterpriseApi {
         let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
         let seg: Vec<&str> = segs.iter().map(String::as_str).collect();
         let fut: BoxFuture<'a, Reply> = match (method, seg.as_slice()) {
+            // What the shard's server can switch. One from before `SHOW
+            // FEATURES` has the ten this API has always known.
+            ("GET", ["v1", "shards", id, "features"]) => {
+                let id = id.to_string();
+                Box::pin(async move {
+                    let shard = match Self::shard_of(ctx, &id) {
+                        Ok(s) => s,
+                        Err(r) => return r,
+                    };
+                    match self.tenant_statements(ctx, shard, &["SHOW FEATURES".to_string()]).await {
+                        Ok(rows) => (200, json!({ "shard": shard, "features": features_json(&rows) })),
+                        Err(_) => (200, json!({ "shard": shard, "features": FEATURE_NAMES.iter().map(|f| json!({ "feature": f })).collect::<Vec<_>>() })),
+                    }
+                })
+            }
             ("GET", ["v1", "shards", id, "tenants"]) => {
                 let id = id.to_string();
                 Box::pin(async move {
@@ -1450,6 +1490,7 @@ impl ApiExtension for EnterpriseApi {
                             Ok(c) => statements.push(format!("ALTER TENANT {name} SET FEATURES {c}")),
                             Err(e) => return (400, json!({ "error": e })),
                         }
+                        statements.extend(after_features(Some(f)));
                     }
                     if let Some(l) = body.get("limits") {
                         match limits_change(l) {
@@ -1700,6 +1741,18 @@ impl ApiExtension for EnterpriseApi {
 mod tests {
     use super::*;
     use rasterizeddb_gateway::state::LinkCompression;
+
+    #[test]
+    fn a_moved_tenant_keeps_its_features_and_an_old_shard_says_nothing_of_newer_ones() {
+        assert_eq!(after_features(Some(&json!({ "javascript": true }))).as_deref(), Some("SET CONFIG js.enabled = on"));
+        for f in [json!({ "javascript": false }), json!({ "javascript": null }), json!({ "kv": true })] {
+            assert_eq!(after_features(Some(&f)), None, "{f}");
+        }
+        let old = pinned_features(&json!({ "features": ["kv", "roles"] }));
+        assert_eq!((old["kv"].clone(), old["vault"].clone(), old.get("columnar")), (json!(true), json!(false), None));
+        let new = pinned_features(&json!({ "features": ["kv", "vector"], "features_off": ["columnar"] }));
+        assert_eq!((new["vector"].clone(), new["columnar"].clone(), new.len()), (json!(true), json!(false), 3));
+    }
 
     #[test]
     fn a_change_of_limits_says_which_go() {

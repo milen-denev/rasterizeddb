@@ -159,6 +159,36 @@ fn parse_opt(s: &str) -> Result<Option<u64>, String> {
     if s == "-" { Ok(None) } else { s.parse().map(Some).map_err(|_| format!("{s:?} is not a number")) }
 }
 
+/// Where the features stand that a server from before them does not know
+/// (`gate::IN_TENANTS_FILE`): in the tenants file they would keep it from
+/// starting.
+fn newer_features_file(tenants: &std::path::Path) -> PathBuf {
+    tenants.with_extension("features")
+}
+
+/// Reads `name feature=on,…` lines into `tenants`. A name this server does
+/// not know is a newer one's: left out, and said.
+fn read_newer_features(path: &std::path::Path, tenants: &mut BTreeMap<String, Tenant>) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let malformed = || format!("{}: a malformed line {line:?}", path.display());
+        let (name, list) = line.trim().split_once(' ').ok_or_else(malformed)?;
+        let Some(tenant) = tenants.get_mut(name) else { continue };
+        for part in list.split(',') {
+            let (feature, value) = part.split_once('=').ok_or_else(malformed)?;
+            match crate::gate::feature(feature) {
+                Some(f) => tenant.features.set(f.bit, Some(crate::gate::on_off(value).map_err(|_| malformed())?)),
+                None => log::warn!("{}: feature {feature:?} of {name} is not known to this server", path.display()),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Directory {
     pub fn open(path: Option<PathBuf>) -> Result<Directory, String> {
         let mut tenants = BTreeMap::new();
@@ -193,6 +223,9 @@ impl Directory {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("{}: {e}", p.display())),
             }
+        }
+        if let Some(p) = &path {
+            read_newer_features(&newer_features_file(p), &mut tenants)?;
         }
         let overrides = AtomicBool::new(tenants.values().any(|t| !t.features.is_empty()));
         let created = Created::open(path.as_ref().map(|p| p.with_extension("created")), &tenants)?;
@@ -280,7 +313,7 @@ impl Directory {
                 opt(t.limits.max_connections.map(u64::from)),
                 opt(t.limits.max_bytes),
                 opt(t.limits.statement_timeout_ms),
-                t.features.to_text()
+                t.features.only(crate::gate::IN_TENANTS_FILE).to_text()
             ));
             // The mode column only when it is not the default, so a file of
             // managed tenants stays readable by a build before modes.
@@ -289,6 +322,18 @@ impl Directory {
                 text.push_str(&t.privacy.to_text());
             }
             text.push('\n');
+        }
+        // The features an older server does not know go first: a crash
+        // between the two leaves a switch without its tenant, not lost.
+        let newer: String = tenants
+            .iter()
+            .map(|(name, t)| (name, t.features.only(!crate::gate::IN_TENANTS_FILE)))
+            .filter(|(_, f)| !f.is_empty())
+            .map(|(name, f)| format!("{name} {}\n", f.to_text()))
+            .collect();
+        let beside = newer_features_file(path);
+        if !newer.is_empty() || beside.exists() {
+            crate::replace_file(&beside, newer.as_bytes())?;
         }
         crate::replace_file(path, text.as_bytes())
     }
@@ -299,7 +344,7 @@ impl Directory {
     pub fn is_tenant_statement(sql: &str) -> bool {
         let up = sql.trim_start().to_ascii_uppercase();
         let w: Vec<&str> = up.split_whitespace().take(2).collect();
-        if matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE" | "ADOPT", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;"]) {
+        if matches!(w.as_slice(), ["CREATE" | "ALTER" | "DROP" | "MOVE" | "RESTORE" | "ADOPT", "TENANT"] | ["SHOW", "TENANTS" | "TENANTS;" | "FEATURES" | "FEATURES;"]) {
             return true;
         }
         // The shard's admission: whole words, as `SHOW SHARD LOAD` and the
@@ -349,6 +394,7 @@ impl Directory {
             ["ALTER", "SHARD", "SET", "ADMISSION", ..] => Some(set_admission(t).map(|()| vec![self.show_admission()])),
             ["SHOW", "SHARD", "ADMISSION"] => Some(Ok(vec![self.show_admission()])),
             ["SHOW", "TENANTS"] => Some(Ok(vec![self.show()])),
+            ["SHOW", "FEATURES"] => Some(Ok(vec![self.show_features()])),
             ["MOVE", "TENANT", ..] => Some(Err(
                 "MOVE TENANT needs a whole database's copy between shards, which is not built yet".to_string(),
             )),
@@ -793,12 +839,32 @@ impl Directory {
         )
     }
 
+    /// `SHOW FEATURES`: every feature this server can switch, what it
+    /// covers, whether it is a preview and on by default. What a console
+    /// draws its list from, so it offers what the server knows.
+    fn show_features(&self) -> String {
+        let defaults = self.defaults.load(Ordering::Relaxed);
+        crate::gate::FEATURES
+            .iter()
+            .map(|f| {
+                format!(
+                    "SELECT '{}' AS feature, '{}' AS covers, {} AS preview, {} AS on_by_default",
+                    f.name,
+                    f.covers.replace('\'', "''"),
+                    f.bit & crate::gate::PREVIEW != 0,
+                    f.bit & defaults != 0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ")
+    }
+
     fn show(&self) -> String {
         let tenants = self.tenants.read().unwrap();
         if tenants.is_empty() {
             return "SELECT CAST(NULL AS TEXT) AS tenant, CAST(NULL AS TEXT) AS owner, CAST(NULL AS BIGINT) AS connections, \
                     CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms, \
-                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider, \
+                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS features_off, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider, \
                     CAST(NULL AS BIGINT) AS used_bytes, CAST(NULL AS BOOLEAN) AS over_quota, CAST(NULL AS TEXT) AS created_at WHERE 1 = 0"
                 .to_string();
         }
@@ -815,13 +881,15 @@ impl Directory {
                 let usage = rasterizeddb_core::core::tenant_quota::usage_of(name);
                 format!(
                     "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features, \
-                     '{}' AS mode, '{}' AS key_provider, {} AS used_bytes, {} AS over_quota, {} AS created_at",
+                     '{}' AS features_off, '{}' AS mode, '{}' AS key_provider, {} AS used_bytes, {} AS over_quota, {} AS created_at",
                     name.replace('\'', "''"),
                     t.owner.replace('\'', "''"),
                     n(t.limits.max_connections.map(u64::from)),
                     n(t.limits.max_bytes),
                     n(t.limits.statement_timeout_ms),
                     crate::gate::names(t.features.apply(defaults)),
+                    // Told apart from a feature this server does not know.
+                    crate::gate::names(crate::gate::ALL & !t.features.apply(defaults)),
                     t.privacy.name(),
                     t.privacy.shown_provider().replace('\'', "''"),
                     // As the server last measured it; NULL without a limit.
@@ -1367,6 +1435,26 @@ mod tests {
     }
 
     /// Catches a change of one limit that takes the others away.
+    /// A server from before the newer switches does not start with a name it
+    /// does not know in its tenants file: those stand beside it.
+    #[test]
+    fn newer_features_are_kept_out_of_the_tenants_file() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("tenants");
+        let line = "acme acme_admin - - - kv=off\n";
+        std::fs::write(&path, line).unwrap();
+        let d = Directory::open(Some(path.clone())).unwrap();
+        d.alter_features("ALTER TENANT acme SET FEATURES (columnar = off, javascript = on)", &["ALTER", "TENANT", "acme", "SET", "FEATURES"]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line, "as an older server wrote it");
+        let want = crate::gate::DEFAULT & !KV & !crate::gate::COLUMNAR | crate::gate::JAVASCRIPT;
+        let again = Directory::open(Some(path.clone())).unwrap();
+        assert_eq!(again.features("acme").apply(crate::gate::DEFAULT), want);
+        // One from a server newer than this is left out, and it starts.
+        std::fs::write(newer_features_file(&path), "acme warp=on,columnar=off\ngone vector=off\n").unwrap();
+        let newer = Directory::open(Some(path)).unwrap();
+        assert_eq!(newer.features("acme").apply(ALL), ALL & !KV & !crate::gate::COLUMNAR);
+    }
+
     #[test]
     fn alter_tenant_limits_merges_and_survives_a_reopen() {
         let (t, d) = dir();

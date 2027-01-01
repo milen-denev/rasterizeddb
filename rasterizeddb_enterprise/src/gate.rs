@@ -55,6 +55,15 @@ pub const BACKUP: u32 = 1 << 8;
 /// database, like it).
 pub const HA: u32 = 1 << 9;
 
+/// No statement gates from here on: a column's type, a table's kind and a
+/// routine's language are asked for where the definition is finished
+/// (the core's `feature_gate`), since a statement's words do not tell them.
+pub const SEARCH: u32 = 1 << 10;
+pub const SEMANTIC_SEARCH: u32 = 1 << 11;
+pub const VECTOR: u32 = 1 << 12;
+pub const COLUMNAR: u32 = 1 << 13;
+pub const JAVASCRIPT: u32 = 1 << 14;
+
 /// Every feature a plan can switch.
 pub const FEATURES: &[Feature] = &[
     Feature { name: "branching", bit: BRANCHING, covers: "CREATE/DROP/RESET/PROMOTE/MERGE BRANCH, SHOW BRANCH(ES)" },
@@ -67,9 +76,26 @@ pub const FEATURES: &[Feature] = &[
     Feature { name: "roles", bit: ROLES, covers: "CREATE/ALTER/DROP ROLE or USER inside the tenant's database" },
     Feature { name: "backup", bit: BACKUP, covers: "no statement: the shard's snapshots and archived log take this database in, so it can be restored to a point in time" },
     Feature { name: "ha", bit: HA, covers: "no statement: the database's log is archived for a standby on another shard to follow, so it can fail over there" },
+    Feature { name: "search", bit: SEARCH, covers: "search_text columns: ranked search that forgives typos" },
+    Feature { name: "semantic_search", bit: SEMANTIC_SEARCH, covers: "search_text columns declared semantic: search by meaning" },
+    Feature { name: "vector", bit: VECTOR, covers: "vector, halfvec and sparsevec columns" },
+    Feature { name: "columnar", bit: COLUMNAR, covers: "columnar, column-only, analytics and settling tables, .crdb files" },
+    Feature { name: "javascript", bit: JAVASCRIPT, covers: "functions, procedures and triggers in JavaScript" },
 ];
 
-pub const ALL: u32 = (1 << 10) - 1;
+pub const ALL: u32 = (1 << 15) - 1;
+
+/// What is on where nothing says otherwise: all but JavaScript, which runs a
+/// customer's own programs and is a preview.
+pub const DEFAULT: u32 = ALL & !JAVASCRIPT;
+
+/// Features that are a preview.
+pub const PREVIEW: u32 = COLUMNAR | JAVASCRIPT;
+
+/// The features a server before the switches above knows. It does not start
+/// with another name in its tenants file, so the rest are kept beside it
+/// (`tenants.rs`). Also those a statement's words are checked for.
+pub const IN_TENANTS_FILE: u32 = (1 << 10) - 1;
 
 /// The feature named `name`.
 pub fn feature(name: &str) -> Option<&'static Feature> {
@@ -91,6 +117,11 @@ impl Overrides {
 
     pub fn apply(&self, defaults: u32) -> u32 {
         (defaults | self.on) & !self.off
+    }
+
+    /// Those of `mask` only.
+    pub fn only(&self, mask: u32) -> Overrides {
+        Overrides { on: self.on & mask, off: self.off & mask }
     }
 
     /// Sets one feature on (`Some(true)`), off (`Some(false)`), or back to
