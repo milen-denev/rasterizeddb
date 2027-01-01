@@ -543,7 +543,16 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 && database.schema_view(&name).is_some_and(|v| v.schema().special.is_column_only())
                 && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
                     .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));
-            let set = match (leaves, defaults_only) {
+            // An owner is kept among the privileges, as rows of the block: no
+            // file of the table changes. With its rows, every `ALTER TABLE …
+            // OWNER TO` of a `DO` block, and of a partitioned table, which is
+            // a block of its own, wrote the whole table again.
+            let owner_only = {
+                let mut rest = up.trim_end().trim_end_matches(';').split_whitespace().skip(i + 1);
+                let words = (rest.next(), rest.next(), rest.next(), rest.next());
+                matches!(words, (Some("OWNER"), Some("TO"), Some(owner), None) if !owner.contains(','))
+            };
+            let set = match (leaves, defaults_only || owner_only) {
                 (true, _) => FileSet::All,
                 (_, true) => FileSet::Schema,
                 _ => FileSet::Whole,

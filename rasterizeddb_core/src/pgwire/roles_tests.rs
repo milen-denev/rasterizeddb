@@ -6203,6 +6203,54 @@ async fn the_sequence_of_an_added_serial_column_is_its_tables() {
     }
 }
 
+/// A table given to another role is not written again: in a block (a `DO`'s
+/// and a partitioned table's own among them) all its rows were copied, 6 GB
+/// for one statement. The block still takes the change back, and what else it
+/// did to the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_owner_copies_no_rows() {
+    use crate::core::database::block_ddl::targets;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 1)").await;
+    ok(&db, &mut s, "CREATE TABLE p (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100)").await;
+    ok(&db, &mut s, "INSERT INTO p VALUES (1, 1), (2, 2)").await;
+    for (sql, held) in [
+        ("ALTER TABLE t OWNER TO alice", "[(\"t\", Schema)]"),
+        ("ALTER TABLE IF EXISTS ONLY t OWNER TO \"A b\";", "[(\"t\", Schema)]"),
+        ("ALTER TABLE t OWNER TO CURRENT_USER ;", "[(\"t\", Schema)]"),
+        ("ALTER TABLE t OWNER TO alice, ADD COLUMN w INT DEFAULT 1", "[(\"t\", Whole)]"),
+        ("ALTER TABLE t OWNER TO alice , ADD COLUMN w INT DEFAULT 1", "[(\"t\", Whole)]"),
+        ("ALTER TABLE t ADD COLUMN owner INT DEFAULT 1", "[(\"t\", Whole)]"),
+        ("ALTER TABLE t ADD COLUMN w TEXT DEFAULT ' OWNER TO x'", "[(\"t\", Whole)]"),
+    ] {
+        assert_eq!(format!("{:?}", targets(&db, sql).unwrap().0), held, "{sql}");
+    }
+
+    let owner = "SELECT string_agg(tablename || ':' || tableowner, ' ' ORDER BY tablename) FROM pg_tables WHERE tablename IN ('t', 'p')";
+    ok(&db, &mut s, "ALTER TABLE p OWNER TO alice").await;
+    ok(&db, &mut s, "DO $$ BEGIN EXECUTE 'ALTER TABLE t OWNER TO alice'; END $$").await;
+    assert_eq!(first_cell(&db, &mut s, owner).await.as_deref(), Some("p:alice t:alice"));
+    for end in ["ROLLBACK", "COMMIT"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "INSERT INTO t VALUES (2, 2)").await;
+        ok(&db, &mut s, "ALTER TABLE t OWNER TO bob").await;
+        ok(&db, &mut s, "ALTER TABLE p OWNER TO bob").await;
+        ok(&db, &mut s, "INSERT INTO t VALUES (3, 3)").await;
+        ok(&db, &mut s, "INSERT INTO p VALUES (3, 3)").await;
+        ok(&db, &mut s, "ALTER TABLE t ADD COLUMN w INT DEFAULT 7").await;
+        ok(&db, &mut s, end).await;
+        let (owned, rows, last) = if end == "COMMIT" { ("p:bob t:bob", "3", "3") } else { ("p:alice t:alice", "1", "2") };
+        assert_eq!(first_cell(&db, &mut s, owner).await.as_deref(), Some(owned), "{end}");
+        assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM t").await.as_deref(), Some(rows), "{end}");
+        assert_eq!(first_cell(&db, &mut s, "SELECT max(v) FROM p").await.as_deref(), Some(last), "{end}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT sum(w) FROM t").await.as_deref(), Some("21"));
+}
+
 /// A default follows its sequence's new name, and the sequence its table's
 /// owner: a column went on reading the old name, which counted from 1 again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
