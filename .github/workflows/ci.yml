@@ -69,9 +69,15 @@ jobs:
           swap-gb: "12"
 
       - name: Build the server
-        run: cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_core --bin rasterizeddb_core
+        id: server
+        # With two-phase commit: the gateway's schema change test writes to a
+        # reference table through this server.
+        run: cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_core --bin rasterizeddb_core --features sharding_2pc
 
+      # Each step from here runs though an earlier one failed, so that one run
+      # tells every fault there is.
       - name: Every target compiles (tests, examples, benches)
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         run: cargo check --locked --target ${{ matrix.target }} --workspace --all-targets
 
       # The workspace check above unifies features: another member asks for
@@ -81,7 +87,7 @@ jobs:
       # fails CI instead of the next crate that turns the defaults off (it
       # went unseen from 2026-11-09 to 2026-11-21).
       - name: The engine builds without its optional features, and with each alone
-        if: matrix.name == 'linux-x86_64'
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && matrix.name == 'linux-x86_64' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -94,6 +100,7 @@ jobs:
           done
 
       - name: Test rastcp, the client and the embedded SDK
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         run: >
           cargo test --locked --target ${{ matrix.target }}
           -p rastcp -p rasterizeddb_client -p rasterizeddb_client_derive -p rasterizeddb_embedded
@@ -103,7 +110,7 @@ jobs:
       # token directory, so no root and no softhsm group are needed. The
       # variables reach every later step of this job.
       - name: SoftHSM token for the PKCS#11 tests (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && runner.os == 'Linux' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -129,6 +136,7 @@ jobs:
       # Studio. Their defaults; tests that need an outside service (an
       # HSM, a TPM, a live server) skip without their variable.
       - name: Test the router, broker, raft, gateways, enterprise crates and Studio
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         run: >
           cargo test --locked --target ${{ matrix.target }} --no-fail-fast
           -p rasterizeddb_asm -p rasterizeddb_router -p rasterizeddb_mq -p rasterizeddb_raft
@@ -139,7 +147,7 @@ jobs:
       # The key service is Unix-only. Its end-to-end tests drive the real
       # enterprise server as its store, one at a time.
       - name: Test the key service against the enterprise server (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && runner.os == 'Linux' }}
         shell: bash
         run: |
           cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_server --bin rasterizeddb_core_enterprise
@@ -147,13 +155,14 @@ jobs:
             cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_kms -- --test-threads=1
 
       - name: Client live tests against this build's server (unix only)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && runner.os == 'Linux' }}
         shell: bash
         run: |
           export RDB_SERVER_BIN="$PWD/target/${{ matrix.target }}/debug/rasterizeddb_core"
           cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_client --all-features
 
       - name: Server smoke test (start, write, kill -9, restart, read)
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         shell: bash
         run: |
           cargo build --locked --target ${{ matrix.target }} -p rasterizeddb_client --example quickstart
@@ -168,6 +177,7 @@ jobs:
       # A fifth of the release size: a debug server on ARM64 runs scalar code
       # and its correlated subquery outlasted the 30 s request timeout.
       - name: Workload over both protocols, then a graceful stop
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         shell: bash
         timeout-minutes: 30
         run: |
@@ -179,6 +189,7 @@ jobs:
       # in front of the debug server started as a one-shard cluster, then
       # both stopped gracefully.
       - name: Workload through the gateway, then a graceful stop
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         shell: bash
         timeout-minutes: 30
         run: |
@@ -244,6 +255,7 @@ jobs:
       # `--test '*'`, not `--tests`: `--tests` also reruns the library's own
       # unit tests, which the step above already ran (85 minutes on Windows).
       - name: Core integration tests
+        if: ${{ !cancelled() }}
         run: cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_core --test '*' --no-fail-fast
 
       # The core suites' test executables are done with; compat links its own
@@ -278,6 +290,7 @@ jobs:
       # test executable for a moment after it exits (run 48716000400, "Device
       # or resource busy" with every test green).
       - name: Compatibility suite (PostgreSQL / MySQL / SQL Server drivers)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           target=${{ matrix.target }}
