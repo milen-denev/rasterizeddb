@@ -293,3 +293,25 @@ async fn a_recursion_is_bounded() {
     ])
     .await;
 }
+
+/// Breaks when a return type is compared as it was spelled: what the
+/// catalogue shows of a function could not replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_replaced_by_one_whose_return_type_is_spelled_otherwise() {
+    agree(&[
+        ("create function w1(a int) returns int language sql as 'select a'", &[]),
+        ("create or replace function w1(a integer) returns integer language sql as 'select a + 1'", &[]),
+        ("select w1(1)", &["2"]),
+        ("create or replace function w1(a int) returns bigint language sql as 'select 1::bigint'", &["!42P13"]),
+        ("create function w2() returns setof varchar language sql as $$ select 'a'::varchar $$", &[]),
+        ("create or replace function w2() returns setof character varying language sql as $$ select 'b'::varchar $$", &[]),
+        ("select w2()", &["b"]),
+        ("create function w3() returns table(x int, y bool) language sql as 'select 1, true'", &[]),
+        ("create or replace function w3() returns table(x integer, y boolean) language sql as 'select 2, true'", &[]),
+        ("select x from w3()", &["2"]),
+        ("create or replace function w3() returns table(x integer, z boolean) language sql as 'select 3, true'", &["!42P13"]),
+        ("create or replace function w3() returns table(x integer, y text) language sql as $$ select 3, 'a' $$", &["!42P13"]),
+        ("create or replace function w3() returns table(x integer) language sql as 'select 3'", &["!42P13"]),
+    ])
+    .await;
+}

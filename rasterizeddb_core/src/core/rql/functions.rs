@@ -1113,12 +1113,32 @@ impl Parameters {
     }
 }
 
+/// Whether `old` and `new` return one type, each spelled as it was written:
+/// `int` is `integer`, which is how the catalogues show it.
+fn gives_the_same(old: &Routine, new: &Routine) -> bool {
+    // Without the case: 1.2.9 kept a quoted name in lowercase.
+    if old.return_type.eq_ignore_ascii_case(&new.return_type) {
+        return true;
+    }
+    let printed = super::routine_names::printed_types;
+    match (old.table_columns(), new.table_columns()) {
+        (Ok(None), Ok(None)) => printed(std::slice::from_ref(&old.return_type)) == printed(std::slice::from_ref(&new.return_type)),
+        (Ok(Some(old)), Ok(Some(new))) => {
+            let (old_names, old_types): (Vec<String>, Vec<String>) = old.into_iter().unzip();
+            let (new_names, new_types): (Vec<String>, Vec<String>) = new.into_iter().unzip();
+            old_names.len() == new_names.len()
+                && old_names.iter().zip(&new_names).all(|(old, new)| old.eq_ignore_ascii_case(new))
+                && printed(&old_types) == printed(&new_types)
+        }
+        _ => false,
+    }
+}
+
 /// Why `new` cannot take the place of `old`, a routine of its name and number
 /// of arguments, as PostgreSQL has it: who calls it by name, or leaves
 /// arguments out, would find another.
 pub(crate) fn not_a_replacement(old: &Routine, new: &Routine) -> Option<Refusal> {
-    // Without the case: 1.2.9 kept a quoted name in lowercase.
-    if !old.return_type.eq_ignore_ascii_case(&new.return_type) {
+    if !gives_the_same(old, new) {
         return Some(("42P13", "cannot change return type of existing function".to_string()));
     }
     let renamed = old.arg_names.iter().zip(&new.arg_names).find(|(was, is)| !was.is_empty() && !was.eq_ignore_ascii_case(is));
