@@ -528,7 +528,11 @@ export class Client implements Executor {
       if (!build) {
         const known = this.described.get(statement.sql);
         if (known) build = known.build;
-        else if (known === undefined) describe = this.describe(conn, statement.sql); // sent beside the statement
+        else if (known === undefined) {
+          describe = this.describe(conn, statement.sql); // sent beside the statement
+          // A statement without rows never waits for it, and the connection may close before its answer.
+          describe.catch(() => {});
+        }
       }
       asked = true;
       const { answer, stopped } = await this.send(
@@ -594,8 +598,6 @@ export class Client implements Executor {
     } catch (thrown) {
       // What failed before the statement's turn was a question of the client's own.
       const e = !asked && thrown instanceof RasterizedDbError && thrown.kind === 'transport' && !thrown.safeToRetry ? unsentError(thrown) : thrown;
-      // A DESCRIBE sent beside a statement that failed is still read, so its answer is not left unclaimed.
-      describe?.catch(() => {});
       this.config.log?.({ sql: statement.sql, params, durationMs: performance.now() - started, error: e as Error });
       throw e;
     }

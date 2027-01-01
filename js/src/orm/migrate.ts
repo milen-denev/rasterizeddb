@@ -187,13 +187,16 @@ function widens(f: FieldInfo, live: LiveColumn): boolean {
   return false;
 }
 
+/** A cast at the end of a default: `::text`, `::numeric(10,2)`, `::"Role"`, `::app.role2[]`. */
+const TRAILING_CAST = /::(?:(?:"(?:[^"]|"")+"|[a-z_][\w$]*)\.)?(?:"(?:[^"]|"")+"|[a-z_][\w$ ]*)(?:\[\])*(?:\(\d+(?:,\s*\d+)?\))?(?:\[\])*$/i;
+
 /** A default as text that two spellings of it share. */
-function normalDefault(d: string | null | undefined): string | null {
+export function normalDefault(d: string | null | undefined): string | null {
   if (d === null || d === undefined) return null;
   let t = d.trim();
   for (;;) {
     const before = t;
-    t = t.replace(/::[a-z_ ]+(\[\])?(\(\d+(,\s*\d+)?\))?$/i, '').trim();
+    t = t.replace(TRAILING_CAST, '').trim();
     if (/^\(.*\)$/.test(t) && balanced(t.slice(1, -1))) t = t.slice(1, -1).trim();
     if (t === before) break;
   }

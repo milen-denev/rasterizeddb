@@ -9,6 +9,7 @@ import { cidrText, parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../d
 import { parseUrl, resolveConfig } from '../dist/core/config.js';
 import { Writer } from '../dist/core/bytes.js';
 import { leavesSessionState } from '../dist/core/client.js';
+import { normalDefault } from '../dist/orm/migrate.js';
 import { nodeTransport } from '../dist/index.js';
 
 test('placeholders are found outside strings, identifiers, comments and dollar quotes', () => {
@@ -334,4 +335,15 @@ test('server errors keep their SQLSTATE; integrity errors without one are known 
 
 test('unix socket URLs with credentials', () => {
   assert.deepEqual(parseUrl('rasterizeddb+unix://u:p%40w@/tmp/x/s.sock?database=d'), { socket: '/tmp/x/s.sock', database: 'd', user: 'u', password: 'p@w' });
+});
+
+test('a default is the same with and without the cast the server prints after it', () => {
+  for (const shown of [`'USER'::o2_role`, `'USER'::"Role"`, `'USER'::app.role`, `'USER'::"My app"."Ro""le"`, `'USER'::character varying`, `'USER'::character varying(20)`, `('USER'::o2_role)`]) {
+    assert.equal(normalDefault(shown), `'USER'`, shown);
+  }
+  assert.equal(normalDefault(`'{}'::o2_role[]`), `'{}'`);
+  assert.equal(normalDefault(`'{}'::int4[]`), `'{}'`);
+  assert.equal(normalDefault('1.50::numeric(10, 2)'), '1.50');
+  assert.equal(normalDefault(`'a::b2'`), `'a::b2'`);
+  assert.equal(normalDefault(`nextval('s'::regclass)`), `nextval('s'::regclass)`);
 });

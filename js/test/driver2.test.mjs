@@ -264,3 +264,25 @@ test("Kysely's migrator takes its lock and runs each migration once", { skip }, 
     await k.destroy();
   }
 });
+
+test('a connection that closes before the column names came leaves no rejection behind', { skip }, async () => {
+  const unhandled = [];
+  const note = (e) => unhandled.push(e);
+  const describe = Client.prototype.describe;
+  const db = connect({ socket: (await trustServer()).socket });
+  process.on('unhandledRejection', note);
+  try {
+    await db.query(sql`CREATE TABLE late_names (n TEXT)`);
+    // The names are asked for beside the statement; here that answer fails after the statement's own came.
+    Client.prototype.describe = function (...a) {
+      return describe.apply(this, a).then(() => new Promise((_, no) => setTimeout(() => no(new Error('connection closed')), 20)));
+    };
+    assert.equal((await db.query(sql`INSERT INTO late_names VALUES (${'x'})`)).affected, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    Client.prototype.describe = describe;
+    process.off('unhandledRejection', note);
+    await db.close();
+  }
+});
