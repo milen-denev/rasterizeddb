@@ -199,7 +199,69 @@ fn settle_down() -> i32 {
 
 #[cfg(not(unix))]
 fn settle_down() -> i32 {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    utc::keep();
     0
+}
+
+/// QuickJS asks Windows for the machine's time zone, which no environment
+/// variable changes for one process. The worker's own import of that function
+/// is pointed at one that answers UTC.
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod utc {
+    use std::ffi::{CStr, c_void};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut u8;
+        fn VirtualProtect(at: *mut c_void, len: usize, new: u32, old: *mut u32) -> i32;
+    }
+
+    /// A `TIME_ZONE_INFORMATION` of no bias, and `TIME_ZONE_ID_UNKNOWN`: a
+    /// zone without summer time.
+    unsafe extern "system" fn zone(out: *mut [u32; 43]) -> u32 {
+        // SAFETY: the caller's structure, of 172 bytes.
+        unsafe { out.write([0; 43]) };
+        0
+    }
+
+    pub(super) fn keep() {
+        // SAFETY: reads this executable's own headers, as the loader has
+        // mapped them, and writes one pointer of its import table, before
+        // anything of this process has asked for the time zone.
+        unsafe {
+            let base = GetModuleHandleW(std::ptr::null());
+            let word = |at: usize| base.add(at).cast::<u32>().read_unaligned() as usize;
+            let optional = word(0x3c) + 24;
+            // The second data directory: the imports, 20 bytes for each DLL,
+            // ended by one of zeros.
+            let mut dll = word(optional + 112 + 8);
+            while dll != 0 && word(dll + 12) != 0 {
+                let (names, pointers) = (word(dll), word(dll + 16));
+                let mut i = 0;
+                while names != 0 {
+                    let name = base.add(names + i * 8).cast::<u64>().read_unaligned();
+                    if name == 0 {
+                        break;
+                    }
+                    // Not one imported by number; its name is after a hint.
+                    if name >> 63 == 0
+                        && CStr::from_ptr(base.add(name as usize + 2).cast()) == c"GetTimeZoneInformation"
+                    {
+                        let slot = base.add(pointers + i * 8).cast::<usize>();
+                        let mut old = 0;
+                        // PAGE_READWRITE
+                        if VirtualProtect(slot.cast(), 8, 4, &mut old) != 0 {
+                            slot.write(zone as *const () as usize);
+                            VirtualProtect(slot.cast(), 8, old, &mut old);
+                        }
+                    }
+                    i += 1;
+                }
+                dll += 20;
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

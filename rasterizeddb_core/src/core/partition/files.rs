@@ -292,9 +292,11 @@ pub(crate) fn require_existing(dir: &Path, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Too many open files in this process, and in the system.
-pub(crate) const EMFILE: i32 = 24;
-pub(crate) const ENFILE: i32 = 23;
+/// Too many open files in this process, and in the system. Windows counts
+/// its errors otherwise, where 23 and 24 are a bad sector and a bad length:
+/// ERROR_TOO_MANY_OPEN_FILES and ERROR_NO_SYSTEM_RESOURCES.
+pub(crate) const EMFILE: i32 = if cfg!(windows) { 4 } else { 24 };
+pub(crate) const ENFILE: i32 = if cfg!(windows) { 1450 } else { 23 };
 
 /// Test-only: makes [`require_existing`] fail with EMFILE under a directory.
 #[cfg(test)]

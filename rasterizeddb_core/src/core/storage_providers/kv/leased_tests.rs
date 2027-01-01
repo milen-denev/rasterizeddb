@@ -364,10 +364,14 @@ async fn a_lease_let_go_or_left_by_this_process_is_taken_at_once() {
     let wire = Wire::new(&shared);
     drop(second);
     let third = tokio::time::timeout(Duration::from_secs(5), take(&wire, LONG)).await.unwrap();
-    wire.set(Fault::Down);
-    drop(third);
-    let fourth = tokio::time::timeout(Duration::from_secs(5), take(&Wire::new(&shared), LONG)).await.unwrap();
-    assert_eq!(text(&fourth, "r/t/a").await.unwrap(), "x");
+    assert_eq!(text(&third, "r/t/a").await.unwrap(), "x");
+    // Only Linux tells one process from another (`Process::here`).
+    if cfg!(target_os = "linux") {
+        wire.set(Fault::Down);
+        drop(third);
+        let fourth = tokio::time::timeout(Duration::from_secs(5), take(&Wire::new(&shared), LONG)).await.unwrap();
+        assert_eq!(text(&fourth, "r/t/a").await.unwrap(), "x");
+    }
 }
 
 #[tokio::test]

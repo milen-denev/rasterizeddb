@@ -781,11 +781,13 @@ async fn a_locations_path_is_read_as_it_is_written() {
     let base = disks.path().to_string_lossy().into_owned();
     let db = open(root.path()).await;
 
+    // Windows has no `*` in a name.
+    let stars = if cfg!(windows) { "stars" } else { "stars*" };
     for (written, dir) in [
         (format!("'{base}/it''s here'"), "it's here"),
         // As a statement's double-quoted text arrives.
         (format!("\"{base}/sp_0x20_ace\""), "sp ace"),
-        (format!("'{base}/stars*/'"), "stars*"),
+        (format!("'{base}/{stars}/'"), stars),
         (format!("'{base}/in\u{a0}side'"), "in\u{a0}side"),
         (format!("'{base}/x for database y'"), "x for database y"),
     ] {
@@ -799,8 +801,8 @@ async fn a_locations_path_is_read_as_it_is_written() {
     let made = std::fs::read_dir(disks.path()).unwrap().count();
     assert_eq!(made, 5);
     // Its options are read wherever they stand: it became one for tables.
-    exec(&db, &format!("STORAGE ADD LOCATION '{base}/stars*'\nWITH(ROLE = 'backup', WEIGHT = 2)")).await.unwrap();
-    assert_eq!(db.storage.role_of(&format!("{base}/stars*")), Some(LocationRole::Backup));
+    exec(&db, &format!("STORAGE ADD LOCATION '{base}/{stars}'\nWITH(ROLE = 'backup', WEIGHT = 2)")).await.unwrap();
+    assert_eq!(db.storage.role_of(&format!("{base}/{stars}")), Some(LocationRole::Backup));
     for (written, why) in [
         (format!("'{base}/end\u{a0}'"), "cannot begin or end"),
         (format!("'{base}/end '"), "cannot begin or end"),

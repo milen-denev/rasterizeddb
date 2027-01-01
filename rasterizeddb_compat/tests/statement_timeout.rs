@@ -144,12 +144,15 @@ async fn a_startup_parameter_sets_the_timeout() {
         .await
         .expect("should connect with a startup options parameter");
 
-    let shown: String = sqlx::query(AssertSqlSafe("SHOW statement_timeout"))
-        .fetch_one(&mut conn)
-        .await
-        .expect("show")
-        .try_get(0)
-        .expect("value");
+    // On a busy machine this takes more than its millisecond too.
+    let mut asked = 0;
+    let shown: String = loop {
+        match sqlx::query(AssertSqlSafe("SHOW statement_timeout")).fetch_one(&mut conn).await {
+            Ok(row) => break row.try_get(0).expect("value"),
+            Err(e) => assert!(e.as_database_error().and_then(|d| d.code()).as_deref() == Some("57014") && asked < 200, "show: {e}"),
+        }
+        asked += 1;
+    };
     assert_eq!(shown, "1ms", "the startup parameter must reach the session");
 
     let outcome = sqlx::query(AssertSqlSafe(

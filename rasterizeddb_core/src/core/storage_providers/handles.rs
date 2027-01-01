@@ -110,20 +110,15 @@ fn open_as(path: &str, mode: Mode) -> io::Result<File> {
 /// Whether an open failed for want of handles: this process's limit or the
 /// machine's.
 pub fn out_of_handles(e: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = e;
-        false
-    }
+    use crate::core::partition::files::{EMFILE, ENFILE};
+    matches!(e.raw_os_error(), Some(EMFILE | ENFILE))
 }
 
 /// Whether the text of an error says what [`out_of_handles`] asks of it.
 pub(crate) fn says_none_left(text: &str) -> bool {
-    text.contains("insufficient resources: ") || cfg!(unix) && (text.contains("(os error 24)") || text.contains("(os error 23)"))
+    use crate::core::partition::files::{EMFILE, ENFILE};
+    text.contains("insufficient resources: ")
+        || [EMFILE, ENFILE].iter().any(|code| text.contains(&format!("(os error {code})")))
 }
 
 /// Runs `open`, and once more after closing idle files if it found no handle

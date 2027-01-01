@@ -710,7 +710,12 @@ pub(crate) async fn serve_connection(
         }
     };
     #[cfg(not(unix))]
-    let watch = None;
+    let watch = {
+        use std::os::windows::io::AsSocket;
+        match &base {
+            tds::Base::Tcp(s) => crate::pgwire::proxied::peer_watch_of(s.as_socket()),
+        }
+    };
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
     let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
     let login = crate::core::arrivals::FROM

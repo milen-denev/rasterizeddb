@@ -21980,7 +21980,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // last for a file that could not be opened where no error could be
     // returned.
     if has("(os error ") {
-        if cfg!(unix) && (has("(os error 24)") || has("(os error 23)")) {
+        if crate::core::storage_providers::handles::says_none_left(m) {
             return "53000";
         }
         if cfg!(unix) && (has("(os error 5)") || has("(os error 30)")) {

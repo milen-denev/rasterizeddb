@@ -3562,7 +3562,7 @@ impl StorageIO for LocalStorageProvider {
     async fn try_create_new_at(&self, location: &str, name: String) -> io::Result<Self> {
         #[cfg(test)]
         if open_test_hooks::fails(location) {
-            return Err(io::Error::from_raw_os_error(24));
+            return Err(io::Error::from_raw_os_error(crate::core::partition::files::EMFILE));
         }
         let delimiter = if cfg!(unix) {
             "/"

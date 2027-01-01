@@ -1496,7 +1496,7 @@ async fn a_schema_whose_side_file_cannot_be_opened_is_an_error() {
         let loaded = TableSchema::load(io.clone()).await;
         open_test_hooks::clear(&at);
         let e = loaded.err().unwrap_or_else(|| panic!("the schema loaded after {opened} files"));
-        assert!(e.to_string().contains("(os error 24)"), "{e}");
+        assert!(crate::core::storage_providers::handles::says_none_left(&e.to_string()), "{e}");
         assert!(!super::says_no_schema(&e), "{e} reads as a table that has no schema, to be written over");
     }
     assert_eq!(TableSchema::load(io.clone()).await.unwrap().fields.len(), 1);

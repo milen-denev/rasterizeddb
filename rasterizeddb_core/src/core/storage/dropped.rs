@@ -566,6 +566,16 @@ mod tests {
         drop(two);
     }
 
+    /// Windows renames nothing that is open, and what a dropped database had
+    /// open closes a moment after it.
+    async fn renamed(from: &Path, to: &Path) {
+        let since = std::time::Instant::now();
+        while let Err(e) = std::fs::rename(from, to) {
+            assert!(cfg!(windows) && since.elapsed().as_secs() < 20, "{}: {e}", from.display());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// The server stops after the list is written: before the directory of
     /// the database went, and after.
     #[tokio::test(flavor = "multi_thread")]
@@ -586,14 +596,14 @@ mod tests {
         leaving.note(data).unwrap().expect("there are files");
         assert_eq!(pending(data, &disk).as_deref(), Some("shop"));
         assert_eq!(pending(data, &server.disk("e")), None);
-        drop(shop);
+        drop((shop, catalog));
         let gone = data.join("shop");
         let _ = wal::remove_for(&gone.to_string_lossy());
-        std::fs::rename(&gone, data.join(".dropped-shop-1")).unwrap();
+        renamed(&gone, &data.join(".dropped-shop-1")).await;
         // Another file of one of the names, since.
         let new = Path::new(&disk).join("new");
         std::fs::write(&new, b"another's").unwrap();
-        std::fs::rename(&new, Path::new(&disk).join("orders.db")).unwrap();
+        renamed(&new, &Path::new(&disk).join("orders.db")).await;
         finish_all(data);
         assert_eq!(left(&disk), ["orders.db".to_string(), wal::DEFAULT_WAL_NAME.to_string()]);
         assert_eq!(std::fs::read(Path::new(&disk).join("orders.db")).unwrap(), b"another's");

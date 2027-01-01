@@ -318,9 +318,9 @@ async fn no_handle_left_is_an_error_of_what_opens_a_table() {
     let (shell, table) = db.reopen_partitioned("acct", &old).await;
     open_test_hooks::clear(&path_str(root));
     let e = catalogue_schema.err().expect("the catalogue's schema was read without its files").to_string();
-    assert!(e.contains("(os error 24)"), "{e}");
+    assert!(crate::core::storage_providers::handles::says_none_left(&e), "{e}");
     let why = table.check().err().expect("the table opened without its files").to_string();
-    assert!(shell.is_none() && why.contains("(os error 24)"), "{why}");
+    assert!(shell.is_none() && crate::core::storage_providers::handles::says_none_left(&why), "{why}");
     drop((shell, table));
 
     assert_eq!(catalogue(&db).await.len(), 1);

@@ -336,7 +336,10 @@ pub(crate) async fn serve_connection(
         crate::pgwire::proxied::peer_watch_of(stream.as_fd())
     };
     #[cfg(not(unix))]
-    let watch = None;
+    let watch = {
+        use std::os::windows::io::AsSocket;
+        crate::pgwire::proxied::peer_watch_of(stream.as_socket())
+    };
     let mut io = Packets::new(stream);
     // Held for the life of the connection, which has it alone.
     let number = crate::core::cancel::ConnectionNumber::new();

@@ -337,6 +337,14 @@ pub(crate) fn peer_watch_of(fd: std::os::fd::BorrowedFd<'_>) -> Option<StdArc<Pe
         .map(|copy| StdArc::new(PeerWatch::new(copy)))
 }
 
+/// The same on Windows, where a socket is no file descriptor.
+#[cfg(not(unix))]
+pub(crate) fn peer_watch_of(socket: std::os::windows::io::BorrowedSocket<'_>) -> Option<StdArc<PeerWatch>> {
+    let copy = std::net::TcpStream::from(socket.try_clone_to_owned().ok()?);
+    copy.set_nonblocking(true).ok()?;
+    Some(StdArc::new(PeerWatch::new(copy)))
+}
+
 /// `cte::RECURSION_PARAMETER` of the sessions of a front end's `port`, until
 /// one asks for another: SQL Server's `MAXRECURSION` of 100, which counts
 /// from 0, and MySQL's `cte_max_recursion_depth` of 1000, which counts from

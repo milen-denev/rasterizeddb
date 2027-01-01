@@ -74,6 +74,17 @@ impl std::os::fd::AsFd for MyStream {
     }
 }
 
+#[cfg(not(unix))]
+impl std::os::windows::io::AsSocket for MyStream {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        match self {
+            MyStream::Tcp(s) => s.as_socket(),
+            MyStream::Tls(s) => s.get_ref().0.as_socket(),
+            MyStream::Upgrading => unreachable!("a stream is never watched mid-upgrade"),
+        }
+    }
+}
+
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
         match $self.get_mut() {
