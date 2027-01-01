@@ -1066,8 +1066,7 @@ Table names made of `crdb_stage_`, an optional `p_` and 16 lower-case
 hexadecimal digits are reserved for the server (42939).
 
 `pg_dump` carries tables, views, sequences, functions, procedures, triggers,
-enum types, domains, row-level security and comments. It does not carry the
-`GRANT`s, and says so in a notice.
+enum types, domains, row-level security, comments and the `GRANT`s on them.
 
 **`UNIQUE` and `PRIMARY KEY` are enforced, including composite keys.** Declared
 inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;

@@ -664,3 +664,42 @@ async fn a_view_names_the_columns_of_a_query_that_repeats_them() {
     )
     .await;
 }
+
+/// A view written with `*` keeps its columns' enum types, as one that names
+/// them does: it sorted them by their labels' spelling.
+#[tokio::test]
+async fn a_view_of_a_star_sorts_an_enum_by_its_order() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE tm (id INT PRIMARY KEY, m mood, n INT)",
+        "INSERT INTO tm VALUES (1, 'happy', 1), (2, 'sad', 2), (3, 'ok', 3)",
+        "CREATE VIEW m1 AS SELECT * FROM tm",
+        "CREATE VIEW m2 AS SELECT tm.* FROM tm WHERE id > 0",
+        "CREATE MATERIALIZED VIEW m3 AS SELECT * FROM tm",
+        "CREATE VIEW m4 AS SELECT * FROM m1",
+        "CREATE VIEW m5 (a, b, c) AS SELECT * FROM tm",
+        "CREATE VIEW m6 AS SELECT la.v, tm.* FROM la JOIN tm ON tm.id = la.id",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for view in ["m1", "m2", "m3", "m4"] {
+        let sorted = format!("SELECT m FROM {view} ORDER BY m");
+        let ends = format!("SELECT min(m), max(m) FROM {view}");
+        let above = format!("SELECT m FROM {view} WHERE m > 'ok'");
+        all_answer(&db, &mut s, &[(&sorted, &["sad", "ok", "happy"]), (&ends, &["sad,happy"]), (&above, &["happy"])]).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT b FROM m5 ORDER BY b DESC", &["happy", "ok", "sad"]),
+            ("SELECT m, v FROM m6 ORDER BY m", &["sad,20", "happy,10"]),
+            ("SELECT DISTINCT m FROM m1 ORDER BY m", &["sad", "ok", "happy"]),
+        ],
+    )
+    .await;
+    // A column the table is given later is not the view's.
+    ok(&db, &mut s, "ALTER TABLE tm ADD COLUMN later INT").await;
+    all_answer(&db, &mut s, &[("SELECT m FROM m1 ORDER BY m", &["sad", "ok", "happy"])]).await;
+}

@@ -1042,7 +1042,12 @@ impl Relations {
             }
             for view in ready {
                 // Its names are the database's, not the session's.
-                let read = enum_order::columns_of(&view.definition, defs, &|name| if name.starts_with('\0') { None } else { out.get(name).cloned() });
+                let mut read = enum_order::columns_of(&view.definition, defs, &|name| if name.starts_with('\0') { None } else { out.get(name).cloned() });
+                // A `*` over a table lists the engine's own columns as well
+                // (a nullable column's flag), which the view does not have.
+                if let Some(read) = &mut read {
+                    read.retain(|(name, _)| !crate::core::rql::nullable::is_hidden(name));
+                }
                 let columns = match read {
                     Some(read) if read.len() == view.columns.len() => view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect(),
                     _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),

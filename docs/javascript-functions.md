@@ -174,8 +174,7 @@ the letter (`"OrderId"` reads `OrderId`). An element that is not an object is
 an error there. `RETURNS SETOF <type>` reads each element as the
 type, in a column named as the alias (or the function). Each value is read as
 the table above says, `NaN`, large integers and BigInts included. A function that returns one value can be called in a `FROM`
-list too, as one row. A set-returning function is called in a `FROM` list
-only.
+list too, as one row.
 
 ## Procedures
 
@@ -259,5 +258,3 @@ A call stopped with its statement fails as the statement does, with its code:
 
 - A function cannot run SQL.
 - `Date` objects for date and timestamp arguments (they arrive as strings).
-- A set-returning function called outside a `FROM` list.
-- `STRICT` on a function written in SQL is still not acted on.
