@@ -867,6 +867,12 @@ impl Database {
         // its dropped constraints dropped (Keycloak, #67).
         let folded = crate::core::sql_scan::fold_core_statement(sql);
         let sql = folded.as_ref();
+        // Aborted by another, as it runs or later (a certified entry that
+        // needs its rows), the block keeps its tables until its changes are
+        // undone ([`KeptLocks`]). An aborted owner's locks are otherwise
+        // anyone's to release, and a write let in before the undo was in
+        // files about to be replaced. Before the first lock.
+        self.transactions.owner_outlives(root);
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
         }
@@ -1133,11 +1139,6 @@ impl Database {
             relaid: None,
             loses: false,
         });
-        // Aborted by another (a certified entry that needs its rows, a
-        // deadlock), the block keeps its tables until the steps are undone.
-        // An aborted owner's locks are otherwise anyone's to release, and a
-        // write let in before the undo was in files about to be replaced.
-        self.transactions.owner_outlives(root);
         Ok(seq)
     }
 
@@ -1917,7 +1918,7 @@ impl Database {
 }
 
 /// Block `root` has no schema change left to undo once this is dropped: its
-/// table locks are an ordinary transaction's again (`register_holding`).
+/// table locks are an ordinary transaction's again (`Database::ddl_prepare`).
 struct KeptLocks<'a>(&'a Database, TxId);
 
 impl Drop for KeptLocks<'_> {

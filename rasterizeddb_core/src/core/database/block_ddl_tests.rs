@@ -129,30 +129,41 @@ async fn a_block_another_aborted_keeps_its_tables_until_its_ddl_is_undone() {
     let db = Arc::new(open(dir.path()).await);
     exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").await.expect("create");
     exec(&db, "INSERT INTO t (id, name) VALUES (1, 'a')").await.expect("insert");
-    let root = db.transactions.begin();
-    block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
-    db.abort_transaction(root);
+    // Given up as its statement runs, or after it.
+    for early in [true, false] {
+        let root = db.transactions.begin();
+        if early {
+            let db2 = db.clone();
+            owner::under(&db.transactions, root, owner::OwnerKind::Block, async move {
+                assert!(db2.block_ddl_prepare(root, "ALTER TABLE t ADD COLUMN extra INT").await.expect("prepare"));
+            })
+            .await;
+        } else {
+            block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
+        }
+        db.abort_transaction(root);
 
-    let (db2, writer) = (db.clone(), db.transactions.begin());
-    let let_in = tokio::spawn(async move {
-        owner::under(&db2.transactions, writer, owner::OwnerKind::Block, async {
-            Box::pin(db2.table_for("t", owner::current(), TableMode::RowExclusive)).await.map(|t| t.is_some())
-        })
-        .await
-        .expect("lock");
-        columns(&db2, "t")
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!let_in.is_finished(), "let in before the schema change was undone");
+        let (db2, writer) = (db.clone(), db.transactions.begin());
+        let let_in = tokio::spawn(async move {
+            owner::under(&db2.transactions, writer, owner::OwnerKind::Block, async {
+                Box::pin(db2.table_for("t", owner::current(), TableMode::RowExclusive)).await.map(|t| t.is_some())
+            })
+            .await
+            .expect("lock");
+            columns(&db2, "t")
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!let_in.is_finished(), "let in before the schema change was undone");
 
-    db.block_ddl_abort(root).await;
-    assert!(!db.transactions.outlives(root), "an ordinary aborted transaction again");
-    db.release_owner(LockOwner::block(root).expect("owner"));
-    let seen = tokio::time::timeout(std::time::Duration::from_secs(20), let_in).await.expect("let in").expect("task");
-    assert_eq!(seen, vec!["id".to_string(), "name".to_string()]);
-    db.abort_transaction(writer);
-    db.release_owner(LockOwner::block(writer).expect("owner"));
-    assert_eq!(ids(&db, "t").await, 1);
+        db.block_ddl_abort(root).await;
+        assert!(!db.transactions.outlives(root), "an ordinary aborted transaction again");
+        db.release_owner(LockOwner::block(root).expect("owner"));
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(20), let_in).await.expect("let in").expect("task");
+        assert_eq!(seen, vec!["id".to_string(), "name".to_string()]);
+        db.abort_transaction(writer);
+        db.release_owner(LockOwner::block(writer).expect("owner"));
+        assert_eq!(ids(&db, "t").await, 1);
+    }
     shut(db, dir.path());
 }
 
