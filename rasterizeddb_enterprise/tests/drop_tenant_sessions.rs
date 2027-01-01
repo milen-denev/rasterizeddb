@@ -69,7 +69,10 @@ async fn a_dropped_customers_sessions_end_first() {
     next.execute("CREATE TABLE theirs (id INT PRIMARY KEY)", &[]).await.unwrap();
     for old in [&unused, &idle] {
         let e = old.query("SELECT id FROM theirs", &[]).await.map(|_| ()).expect_err("a login to the database that was dropped").to_string();
-        assert!(e.contains("57P01") || e.contains("authentication failed for user"), "{e}");
+        // Or its server has closed the connection, which the client first
+        // learns by writing to it.
+        let ended = ["57P01", "authentication failed for user", "transport: IO error"];
+        assert!(ended.iter().any(|how| e.contains(how)), "{e}");
     }
 
     // Another customer, and the operator, go on.
