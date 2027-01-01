@@ -1133,6 +1133,11 @@ impl Database {
             relaid: None,
             loses: false,
         });
+        // Aborted by another (a certified entry that needs its rows, a
+        // deadlock), the block keeps its tables until the steps are undone.
+        // An aborted owner's locks are otherwise anyone's to release, and a
+        // write let in before the undo was in files about to be replaced.
+        self.transactions.owner_outlives(root);
         Ok(seq)
     }
 
@@ -1515,6 +1520,7 @@ impl Database {
         if let Some(dir) = &self.location {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), true);
         }
+        let _kept = KeptLocks(self, root);
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
         // The intents first, each directory synced once after all of them:
         // a migration's few hundred statements synced it a few hundred
@@ -1587,6 +1593,7 @@ impl Database {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), false);
         }
         let _undoing = self.undoing(root, 0);
+        let _kept = KeptLocks(self, root);
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
         // Boxed, here and in `block_ddl_rollback_to`: undoing a step reopens
         // tables, and that future (12 KB) held inline was part of every
@@ -1905,6 +1912,18 @@ impl Database {
                 .await
             }
             FileSet::Whole | FileSet::All => restore.await,
+        }
+    }
+}
+
+/// Block `root` has no schema change left to undo once this is dropped: its
+/// table locks are an ordinary transaction's again (`register_holding`).
+struct KeptLocks<'a>(&'a Database, TxId);
+
+impl Drop for KeptLocks<'_> {
+    fn drop(&mut self) {
+        if self.0.transactions.outlives(self.1) {
+            self.0.transactions.owner_released(self.1);
         }
     }
 }

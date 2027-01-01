@@ -118,6 +118,44 @@ async fn a_crash_undoes_an_entrys_only_change() {
     }
 }
 
+/// A block that another ends (a certified entry that needs its rows) has its
+/// schema change undone only later, by its session: nobody is let to the table
+/// before that, whose files the undo replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_another_aborted_keeps_its_tables_until_its_ddl_is_undone() {
+    use crate::core::mvcc::owner::{self, LockOwner};
+    use crate::core::mvcc::table_locks::TableMode;
+    let dir = tempfile::tempdir().expect("dir");
+    let db = Arc::new(open(dir.path()).await);
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").await.expect("create");
+    exec(&db, "INSERT INTO t (id, name) VALUES (1, 'a')").await.expect("insert");
+    let root = db.transactions.begin();
+    block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
+    db.abort_transaction(root);
+
+    let (db2, writer) = (db.clone(), db.transactions.begin());
+    let let_in = tokio::spawn(async move {
+        owner::under(&db2.transactions, writer, owner::OwnerKind::Block, async {
+            Box::pin(db2.table_for("t", owner::current(), TableMode::RowExclusive)).await.map(|t| t.is_some())
+        })
+        .await
+        .expect("lock");
+        columns(&db2, "t")
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!let_in.is_finished(), "let in before the schema change was undone");
+
+    db.block_ddl_abort(root).await;
+    assert!(!db.transactions.outlives(root), "an ordinary aborted transaction again");
+    db.release_owner(LockOwner::block(root).expect("owner"));
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(20), let_in).await.expect("let in").expect("task");
+    assert_eq!(seen, vec!["id".to_string(), "name".to_string()]);
+    db.abort_transaction(writer);
+    db.release_owner(LockOwner::block(writer).expect("owner"));
+    assert_eq!(ids(&db, "t").await, 1);
+    shut(db, dir.path());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_after_a_recorded_commit_keeps_the_blocks_ddl() {
     let dir = tempfile::tempdir().expect("dir");
