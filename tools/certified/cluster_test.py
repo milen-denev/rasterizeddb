@@ -108,10 +108,23 @@ import time
 USER = "rasterized"
 
 
+GIVEN = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port below the range the system gives to outgoing connections (32768 and up on Linux): a node that is
+    stopped and started again must find its ports free, and a connection made meanwhile could have taken one."""
+    for _ in range(1000):
+        port = random.randrange(20000, 32000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            if port not in GIVEN:
+                GIVEN.add(port)
+                return port
+    raise RuntimeError("no free port between 20000 and 32000")
 
 
 def certificates(d):
