@@ -175,6 +175,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
 - **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.3.0.
 - **An `ALTER TABLE` that gives way to another member's write keeps its table until it is undone** (certified groups). That member could stop with "this shard replica halted", or miss the row the other member had written.
+- **An `ALTER TABLE` of a column-only table no longer stops the server** when the table's row files are compacted in the background at that moment (SIGBUS, rare).
 
 ### Backups and updates
 

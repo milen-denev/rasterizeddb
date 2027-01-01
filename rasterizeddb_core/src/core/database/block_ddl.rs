@@ -1264,6 +1264,16 @@ impl Database {
             (FileSet::All, Some(super::relation::Relation::Plain(t))) => Some(crate::core::columnar::store::leave::still(&*t).await),
             _ => None,
         };
+        // So are a column-only table's row files compacted, after a move of
+        // their rows: a file cut while it is copied here ends the process (a
+        // page past the cut is a SIGBUS). `still` holds the same gate.
+        #[cfg(feature = "columnar")]
+        let _uncut = match (set, self.relation(table)) {
+            (FileSet::Whole, Some(super::relation::Relation::Plain(t))) if t.schema.special.is_column_only() => {
+                Some(t.compaction_gate.clone().write_owned().await)
+            }
+            _ => None,
+        };
         // Before the first byte is copied (see [`Step`]'s `_pause`).
         let pause = (set != FileSet::Schema).then(|| self.transactions.forget_pause());
         let seq = self.next_seq(root);

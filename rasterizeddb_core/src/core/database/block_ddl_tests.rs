@@ -961,6 +961,44 @@ async fn an_undone_add_column_gives_a_column_only_tables_rows_back() {
     }
 }
 
+/// A column-only table's row files are compacted by whoever moved its rows,
+/// under no lock on the table: a schema change copies them aside only once
+/// that is over. A file cut while it was copied ended the process.
+///
+/// Mutation: a `hold_aside` that takes `compaction_gate` for no
+/// `FileSet::Whole` copies the files under the compaction.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_copies_no_row_file_under_a_compaction() {
+    use crate::core::database::relation::Relation;
+    let dir = tempfile::tempdir().expect("dir");
+    let db = Arc::new(open(dir.path()).await);
+    exec(&db, "CREATE TABLE cold (id INT, v INT) USING column_only").await.expect("create");
+    exec(&db, "INSERT INTO cold (id, v) VALUES (1, 10), (2, 20)").await.expect("insert");
+    let Some(Relation::Plain(table)) = db.relation("cold") else { panic!("no table") };
+    let compaction = table.compaction_gate.clone().write_owned().await;
+
+    let root = db.transactions.begin();
+    let db2 = db.clone();
+    let prepared = tokio::spawn(async move {
+        let db3 = db2.clone();
+        crate::core::mvcc::owner::under(&db2.transactions, root, crate::core::mvcc::owner::OwnerKind::Block, async move {
+            db3.block_ddl_prepare(root, "ALTER TABLE cold ADD COLUMN u BIGINT").await
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!prepared.is_finished(), "the row files were copied under a compaction");
+    drop(compaction);
+    let done = tokio::time::timeout(std::time::Duration::from_secs(20), prepared).await.expect("copied after it");
+    assert!(done.expect("task").expect("prepare"));
+    db.abort_transaction(root);
+    db.block_ddl_abort(root).await;
+    assert_eq!(ids(&db, "cold").await, 2);
+    drop(table);
+    shut(db, dir.path());
+}
+
 /// An `ALTER` no block holds the table for, as a replication peer applies
 /// one: the rows are moved in a transaction of their own first, so its
 /// failure has none to give back in the old layout.
