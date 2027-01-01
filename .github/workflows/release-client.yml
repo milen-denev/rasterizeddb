@@ -34,6 +34,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: "33554432"
+  # Line tables only: with full debug info the engine's library passes the 4 GB
+  # MSVC's linker reads ("LNK4003: invalid library format; library ignored",
+  # then unresolved symbols, run 53107033180). Backtraces keep file and line.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   test:

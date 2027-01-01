@@ -99,6 +99,13 @@ Memory the engine frees goes back to the operating system once it has been idle 
 | Linux, other unix | a unix socket in a fresh `0700` directory (socket `0600`) | none needed: only your OS user can open it |
 | Windows | TLS on `127.0.0.1:<port>` | `Builder::password(user, password)` (required), or `allow_unauthenticated_loopback(true)` |
 
+On Windows, a debug build needs less debug information for the engine: with all of it the library passes the 4 GB that MSVC's linker reads, and the link ends with `LNK4003` and unresolved symbols. In your `Cargo.toml`:
+
+```toml
+[profile.dev.package.rasterizeddb_core]
+debug = "line-tables-only"
+```
+
 On x86-64 the engine needs an AVX2 CPU (x86-64-v3). `start` refuses on older CPUs rather than crash. For full speed, build with `RUSTFLAGS="-C target-cpu=x86-64-v3"`. ARM64 (aarch64) needs nothing extra.
 
 A database directory written by the `rasterizeddb` server binary opens here, and the reverse. Only one engine may have a directory open at a time: it holds an operating-system lock on `rasterizeddb.lock` there, so a second process, the server binary, or another engine in this process is refused with "already open" instead of corrupting the directory. The lock ends with its holder, even a killed one.
