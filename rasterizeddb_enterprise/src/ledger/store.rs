@@ -275,6 +275,17 @@ pub struct Chain {
     untrimmed: bool,
 }
 
+/// Cuts the chain's file back to `at`. Windows grants a handle opened to
+/// append no right to shorten its file, so the cut has a handle of its own
+/// there: without it, the next entry after a torn one was refused, and every
+/// one after it.
+fn cut(append: &File, path: Option<&std::path::Path>, at: u64) -> std::io::Result<()> {
+    match path {
+        Some(path) if cfg!(windows) => OpenOptions::new().write(true).open(path)?.set_len(at),
+        _ => append.set_len(at),
+    }
+}
+
 impl Chain {
     /// Opens (creating) the chain for `store`.
     fn open(store: &str) -> Result<Chain, String> {
@@ -365,13 +376,13 @@ impl Chain {
             Some(file) => {
                 if self.untrimmed {
                     // Written behind them, this entry would read as broken.
-                    file.set_len(self.len).map_err(|e| format!("the ledger chain has the rest of a failed write at its end: {e}"))?;
+                    cut(file, self.path.as_deref(), self.len).map_err(|e| format!("the ledger chain has the rest of a failed write at its end: {e}"))?;
                     self.untrimmed = false;
                 }
                 let written = file.write_all(&frame).and_then(|()| file.sync_data());
                 if let Err(e) = written {
                     // Taken back: the commit it was for will not happen.
-                    self.untrimmed = file.set_len(self.len).is_err();
+                    self.untrimmed = cut(file, self.path.as_deref(), self.len).is_err();
                     return Err(format!("the ledger chain could not be written: {e}"));
                 }
             }

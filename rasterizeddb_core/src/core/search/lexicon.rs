@@ -571,9 +571,11 @@ impl Lexicon {
             // The first append of this run: the file is opened, with its
             // header when it is new or was another index's.
             let fresh = !self.restored || !path.exists();
-            let opened = std::fs::OpenOptions::new().create(true).append(true).truncate(false).open(path).and_then(|mut file| {
+            // Emptied by a handle of its own: one opened to append may not
+            // shorten its file on Windows, where no lexicon was kept.
+            let emptied = if fresh { std::fs::File::create(path).map(drop) } else { Ok(()) };
+            let opened = emptied.and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(path)).and_then(|mut file| {
                 if fresh {
-                    file.set_len(0)?;
                     file.write_all(format!("{}\n", self.header).as_bytes())?;
                 }
                 Ok(file)
