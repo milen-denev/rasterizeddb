@@ -88,6 +88,7 @@ Leader mode (a shard's Raft group, only the leader serving):
                  of different rows pass, of the same row one fails with
                  40001, and so does an ALTER beside another node's rows;
                  a node is killed in between; every node agrees.
+  certified-altered  the same with an ordinary table.
 
 Needs psql, pg_isready and openssl.
 """
@@ -1147,7 +1148,13 @@ def leader_columnar_crash(c, rounds=8):
     c.same("SELECT k, v, count(*) FROM cc GROUP BY k, v ORDER BY k, v;", timeout=60)
 
 
-def certified_columnar(c):
+def certified_altered(c):
+    """[`certified_columnar`] with an ordinary table: a member whose ALTER gives
+    way to another member's row writes that row to the table as it was before."""
+    certified_columnar(c, "CREATE TABLE cv (id INT PRIMARY KEY, v INT);")
+
+
+def certified_columnar(c, table="CREATE TABLE cv (id INT, v INT) USING column_only;"):
     """A column-only table under certified replication, written on every node:
     changes of different rows on two nodes pass, of the same row one of the
     two fails with 40001; an ALTER beside another node's rows fails or the
@@ -1156,7 +1163,7 @@ def certified_columnar(c):
     a, b, x = c.nodes
     for n in c.nodes:
         changes_columnar(n)
-    a.sql("CREATE TABLE cv (id INT, v INT) USING column_only;")
+    a.sql(table)
     assert wait_for(lambda: all(not n.sql("SELECT 1 FROM cv;", check=False).startswith("ERROR") for n in c.nodes), 30), "cv is not everywhere"
     for i, n in enumerate(c.nodes):
         n.sql(f"INSERT INTO cv SELECT g, 0 FROM generate_series({i * 5000 + 1}, {i * 5000 + 5000}) g;")
@@ -1506,7 +1513,8 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up),
-             ("certified-columnar", certified_columnar)]
+             ("certified-columnar", certified_columnar),
+             ("certified-altered", certified_altered)]
 
 
 def main():
