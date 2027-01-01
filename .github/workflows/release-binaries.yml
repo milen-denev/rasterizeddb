@@ -100,7 +100,9 @@ jobs:
 
       # The server's last link holds the whole program. A runner that runs out
       # of memory in it is shut down (exit code 143) or goes silent, with no
-      # error from the compiler: all four linux-arm64 builds of 1.2.9 did.
+      # error from the compiler: all four linux-arm64 builds of 1.2.9 did. On
+      # ARM the instrumented server's link took 23 GB for 1.2.10 and more than
+      # 30 GB, all there was, for 1.3.0.
       # Never so large that the build is left without disk.
       - name: Swap space
         if: runner.os == 'Linux'
@@ -108,7 +110,7 @@ jobs:
         run: |
           free -m; df -h /
           free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          size=$((free_gb - 30)); [ "$size" -gt 12 ] && size=12
+          size=$((free_gb - 30)); [ "$size" -gt 40 ] && size=40
           if [ "$size" -ge 4 ]; then
             sudo fallocate -l "${size}G" /release-build.swap
             sudo chmod 600 /release-build.swap
