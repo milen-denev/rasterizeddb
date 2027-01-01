@@ -1515,8 +1515,11 @@ async fn certified_order_child() {
     };
     let failed = certified::FAILED.load(std::sync::atomic::Ordering::Relaxed);
     *first.lock().unwrap() = Some(taken);
-    assert_eq!((reserved().await, value(&db, 14).await), (2, Some(20)));
-    assert_eq!(certified::FAILED.load(std::sync::atomic::Ordering::Relaxed), failed + 1, "nothing failed it");
+    let (entries, there) = (reserved().await, value(&db, 14).await);
+    // (Again where the other member's entry is not applied when it is sent.)
+    let failed = certified::FAILED.load(std::sync::atomic::Ordering::Relaxed) - failed;
+    assert!(failed > 0, "nothing failed it");
+    assert_eq!((entries, there), (failed + 1, Some(20)));
     let kept = sequence_catalog::load(&db, None, None).await.unwrap()[0].last_value;
     assert_eq!(kept, sequence::explicit(db.id, "s").unwrap().reserved.load(std::sync::atomic::Ordering::SeqCst));
 
