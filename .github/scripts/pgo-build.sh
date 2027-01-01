@@ -86,10 +86,19 @@ if [ ! -f "$PROFDATA" ]; then
   exit 1
 fi
 
+# A call on ARM64 reaches 128 MB. The instrumented server has more code than
+# that since 1.3.0, and GNU ld, which puts its bridges after every 127 MB by
+# itself, then misses by a little ("relocation truncated to fit:
+# R_AARCH64_CALL26"). Closer ones; a smaller program gets none either way.
+BRIDGES=""
+case "$TARGET" in
+  aarch64-*linux*) BRIDGES=',"-Clink-arg=-Wl,--stub-group-size=50000000"' ;;
+esac
+
 build_bin() {
   cargo build --locked --release --target "$TARGET" -p "$PGO_PACKAGE" --bin "$PGO_BIN" \
     ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
-    --config "target.$TARGET.rustflags=[$1]"
+    --config "target.$TARGET.rustflags=[$1$BRIDGES]"
 }
 
 # One training run against the binary $1 (instrumented one way or another).
