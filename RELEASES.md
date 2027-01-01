@@ -180,6 +180,8 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **`pg_get_serial_sequence` inside a quoted text stays as written.** It was replaced there, and another session's statement with it could make `pg_stat_activity` unreadable from another database (`42P01`).
 - **`psql` 16 and 17 show foreign keys** in `\d`.
 - **On Windows, a ledger whose last entry was cut off by a crash opens and takes new entries.**
+- **On Windows, a statement over MySQL or SQL Server's protocol ends when its client goes away**, as it does elsewhere. It ran on until it was finished.
+- **On Windows, a JavaScript function's local time is UTC**, as it is elsewhere. It was the machine's own.
 
 ### Backups and updates
 
