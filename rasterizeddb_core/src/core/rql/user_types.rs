@@ -1050,7 +1050,15 @@ impl Relations {
                 }
                 let columns = match read {
                     Some(read) if read.len() == view.columns.len() => view.columns.iter().cloned().zip(read.into_iter().map(|(_, ty)| ty)).collect(),
-                    _ => view.columns.iter().map(|c| (c.clone(), None)).collect(),
+                    // The `*` gives a column the table got after the view was made.
+                    Some(read) => {
+                        let of = |column: &String| {
+                            let mut named = read.iter().filter(|(name, _)| name == column);
+                            named.next().filter(|_| named.next().is_none()).and_then(|(_, ty)| *ty)
+                        };
+                        view.columns.iter().map(|c| (c.clone(), of(c))).collect()
+                    }
+                    None => view.columns.iter().map(|c| (c.clone(), None)).collect(),
                 };
                 out.insert(view.name.clone(), columns);
             }
