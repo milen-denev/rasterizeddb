@@ -485,6 +485,19 @@ async fn a_statement_is_for_its_kind_of_relation() {
     .await;
 }
 
+/// Both tables of a foreign key have triggers: `psql` 16 and 17 show no key of
+/// a table without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tables_of_a_foreign_key_have_triggers() {
+    in_order(&[""], &[
+        ("A create table hp (a int primary key)", ""),
+        ("A create table hc (a int references hp (a))", ""),
+        ("A create table hn (a int primary key)", ""),
+        ("A select relname from pg_class where relname in ('hp', 'hc', 'hn') and relhastriggers order by 1", "hc / hp"),
+    ])
+    .await;
+}
+
 /// The counter of a serial column is a sequence by name, a temporary table's
 /// too, which hides a permanent one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -509,6 +522,8 @@ async fn a_columns_counter_is_a_sequence() {
         ("A select last_value from tz_id_seq", "11"),
         ("A select pg_get_serial_sequence('tz', 'id')", "pg_temp.tz_id_seq"),
         ("A select nextval(pg_get_serial_sequence('tz', 'id'))", "12"),
+        ("A select 'pg_get_serial_sequence(''tz'', ''id'')'", "pg_get_serial_sequence('tz', 'id')"),
+        ("A select 'pg_get_serial_sequence(''nosuch'', ''id'')' as a, pg_get_serial_sequence('tz', 'id')", "pg_get_serial_sequence('nosuch', 'id')|pg_temp.tz_id_seq"),
         ("A alter sequence tz_id_seq restart", ""),
         ("A insert into tz (b) values (1) returning id", "1"),
         ("B select nextval('tz_id_seq')", "5"),

@@ -4915,6 +4915,10 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .collect(),
         "pg_class" => {
             let mut rows = Vec::new();
+            // A foreign key's triggers sit on both its tables: `psql` before
+            // 18 shows a table's keys only where it has triggers.
+            let keys = || model.listed().flat_map(|r| r.constraints.iter().filter(|c| c.contype == "f").map(move |c| (r.oid, c.foreign_table)));
+            let keyed: ahash::HashSet<i64> = keys().flat_map(|(of, to)| [of, to]).collect();
             for rel in model.listed() {
                 let (schema, persistence) = model.schema_of(rel);
                 rows.push(vec![
@@ -4939,7 +4943,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(rel.columns.len() as i64),
                     V::I(rel.constraints.iter().filter(|c| c.contype == "c").count() as i64),
                     V::B(false),
-                    V::B(model.triggers.iter().any(|t| t.table == model.name_kept(rel))),
+                    V::B(keyed.contains(&rel.oid) || model.triggers.iter().any(|t| t.table == model.name_kept(rel))),
                     V::B(false),
                     V::B(rel.rls.0),
                     V::B(rel.rls.1),

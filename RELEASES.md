@@ -176,6 +176,10 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.3.0.
 - **An `ALTER TABLE` that gives way to another member's write keeps its table until it is undone** (certified groups). That member could stop with "this shard replica halted", or miss the row the other member had written.
 - **An `ALTER TABLE` of a column-only table no longer stops the server** when the table's row files are compacted in the background at that moment (SIGBUS, rare).
+- **`ALTER TABLE … OWNER TO` no longer copies the rows** of a partitioned table, or of any table in a transaction.
+- **`pg_get_serial_sequence` inside a quoted text stays as written.** It was replaced there, and another session's statement with it could make `pg_stat_activity` unreadable from another database (`42P01`).
+- **`psql` 16 and 17 show foreign keys** in `\d`.
+- **On Windows, a ledger whose last entry was cut off by a crash opens and takes new entries.**
 
 ### Backups and updates
 

@@ -1328,13 +1328,17 @@ fn strip_computed_regclass(stmt: &str) -> Option<String> {
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:
 /// the sequence the column's default reads (`'public.t_id_seq'`), or one
 /// `OWNED BY` it, or NULL. A table or a column that is not there is refused.
+/// Not in a text, which may be another session's statement: the rows of
+/// `pg_stat_activity` are written into the query that reads them, and one that
+/// named a table of another database refused it.
 fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &str) -> Result<String, (&'static str, String)> {
     let lower = stmt.to_ascii_lowercase();
     let mut out = String::with_capacity(stmt.len());
     let mut cursor = 0;
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("pg_get_serial_sequence").map(|a| a + from) {
-        from = at + "pg_get_serial_sequence".len();
+    for (at, from) in crate::core::rql::row_version::word_spans(stmt, "pg_get_serial_sequence") {
+        if at < cursor {
+            continue;
+        }
         let Some(open) = lower[from..].find('(').map(|o| o + from) else {
             break;
         };
@@ -1380,7 +1384,6 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             out.push_str(&stmt[cursor..at]);
             out.push_str(&case);
             cursor = close + 1;
-            from = cursor;
             continue;
         }
         let args: Vec<String> = raw
@@ -1442,7 +1445,6 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             out.push_str(" AS pg_get_serial_sequence");
         }
         cursor = close + 1;
-        from = cursor;
     }
     out.push_str(&stmt[cursor..]);
     Ok(out)

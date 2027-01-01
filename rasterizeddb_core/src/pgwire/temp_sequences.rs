@@ -200,8 +200,7 @@ fn serial_sequences(temps: &[TempTable], own: &[Own], sql: &str) -> Option<Strin
     }
     let lower = sql.to_ascii_lowercase();
     let mut edits = Vec::new();
-    for (at, _) in lower.match_indices(CALL) {
-        let after = at + CALL.len();
+    for (at, after) in crate::core::rql::row_version::word_spans(sql, CALL) {
         let Some(open) = lower[after..].find('(').map(|open| open + after).filter(|open| lower[after..*open].trim().is_empty()) else {
             continue;
         };

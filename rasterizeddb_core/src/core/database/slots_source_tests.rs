@@ -973,6 +973,8 @@ fn every_way_past_the_rights_of_an_open_is_listed() {
             executes.push((rel, n));
         }
     }
+    // (A directory lists its files in any order.)
+    executes.sort();
     // An autocommit statement of the text path, held; and the engine's own DROP
     // of a table it made for a front end's session that is gone.
     assert_eq!(executes, [("pgwire.rs".to_string(), 1), ("pgwire/left_tables.rs".to_string(), 1)], "executor::execute: hand it over inside `rights::held`");
