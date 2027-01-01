@@ -529,7 +529,7 @@ impl Recorder {
         let mut files = BTreeMap::new();
         for rel in walk(&dir) {
             let path = dir.join(&rel);
-            if let (Some(ino), Ok(bytes)) = (ino_of(&path), std::fs::read(&path)) {
+            if let (Some(ino), Ok(bytes)) = (ino_of(&path), read_at_one_instant(&path)) {
                 files.insert(rel, (ino, bytes));
             }
         }
@@ -672,6 +672,24 @@ pub fn mix_pages(base: &[u8], current: &[u8], p: f64, at_base_len: bool, rng: &m
         at = end;
     }
     out
+}
+
+/// The file's bytes as one instant had them, where it is a log. Another
+/// thread may append to it while it is read, and a read that was ahead of the
+/// write and is then passed by it holds the end of a record without its start:
+/// a log that is only ever appended to never was like that.
+fn read_at_one_instant(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut read = std::fs::read(path)?;
+    if is_log(path) {
+        for _ in 0..50 {
+            let again = std::fs::read(path)?;
+            if again == read {
+                break;
+            }
+            read = again;
+        }
+    }
+    Ok(read)
 }
 
 fn is_log(rel: &Path) -> bool {
