@@ -65,13 +65,16 @@ impl<'a> Rows<'a> {
     }
 
     /// Before a row is written to `table`: a column-only one is held from
-    /// here to the transaction's end.
+    /// here to the transaction's end, and under certified replication any. A
+    /// schema change of this member otherwise began between the look at who
+    /// holds it ([`past_layouts`]) and the write, and when it gave way its
+    /// undo put back the table without the entry's row.
     pub(super) async fn hold(&mut self, table: &str) -> Result<(), String> {
         if self.held.contains_key(table) {
             return Ok(());
         }
         let only = self.db.schema_view(table).is_some_and(|v| v.schema().special.is_column_only());
-        if only {
+        if only || (certified::enabled() && !table.starts_with("__rdb_")) {
             let (db, tx) = (self.db, self.tx);
             let asked = owner::under(&db.transactions, tx, OwnerKind::Block, async {
                 Box::pin(db.table_for(table, owner::current(), TableMode::RowExclusive)).await.map(drop)

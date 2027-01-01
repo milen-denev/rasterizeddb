@@ -1985,11 +1985,13 @@ impl ShardMachine {
                         }
                         Op::DeleteRows { table, rows, bounds } => by_value.delete(table, rows, bounds),
                         Op::Delete { table, old } => {
+                            by_value.hold(table).await?;
                             if !nameless.keep(&db, table, old) {
                                 delete(&db, table, old, tx).await?;
                             }
                         }
                         Op::Update { table, old, new } => {
+                            by_value.hold(table).await?;
                             if !nameless.keep(&db, table, old) {
                                 delete(&db, table, old, tx).await?;
                             }
@@ -2091,6 +2093,7 @@ impl ShardMachine {
                 || e.contains("could not serialize")
                 || e.contains("40001")
                 || e.contains("40P01")
+                || e.contains("deadlock detected while waiting for")
                 || e.contains("duplicate key")
                 || e.contains("being written by another transaction");
             let blocker = blocking_transaction(&e).or(met.blocker);

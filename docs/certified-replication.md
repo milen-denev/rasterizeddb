@@ -134,9 +134,10 @@ held something else the entry needed (a row it had locked) may still pass: its
 session reports `08007`, and its entry is then applied here as on any node.
 
 An entry that writes a table whose schema an open transaction of this node has
-changed waits until that transaction is undone. A client that leaves such a
-block open holds up replication on its node: set
-`idle_in_transaction_session_timeout`.
+changed waits until that transaction is undone. An entry holds the tables it
+writes as a statement does, so an open transaction that has locked one of them
+(`LOCK TABLE`) makes it wait too. A client that leaves such a block open holds
+up replication on its node: set `idle_in_transaction_session_timeout`.
 
 The transaction manager refuses to commit a transaction that has already
 aborted. A commit recorded over an abort brought its given-up row versions
