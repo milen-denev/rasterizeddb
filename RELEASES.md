@@ -102,6 +102,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, the options of an identity column (`INCREMENT`, `START`, `CYCLE` and the rest), `REPLICA IDENTITY` in all its forms, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
 - **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from an earlier version that calls a `LANGUAGE sql` function again, so that it follows the function.
 - **`pg_prepared_xacts` lists the prepared transactions** of the database it is read in.
+- **`pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`** end another session's statement or the session ([docs/postgres-compatibility.md](docs/postgres-compatibility.md)).
 - **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
 - **`pg_dump` keeps more**: privileges, also those of columns and the default ones, `INCLUDE` columns, `COLLATE "C"`, and `COST`, `ROWS` and `PARALLEL` of functions. Defaults are shown with their type, as PostgreSQL prints them.
 
@@ -134,6 +135,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **Correlated subqueries that look rows up by a key ask for many at once**, also by text and by keys of several columns.
 - **`k = ANY (ARRAY[5, 7])` and `k <> ALL (ARRAY[5, 7])`** over a whole-number or text column are read as `k IN (5, 7)` and `NOT IN`, by the key or an index, also in an `EXECUTE` with an array parameter.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
+- **`CREATE TABLE … AS` and `CREATE MATERIALIZED VIEW` over a partitioned table read only the partitions and rows they ask for.** They read the whole table into memory before, which could end a server on a large one.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
 
