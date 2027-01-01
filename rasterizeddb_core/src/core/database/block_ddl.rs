@@ -1956,6 +1956,8 @@ fn carry_counters(database: u64, sequences: &[String], from: &str, to: &str) {
 /// back and puts those files back ([`Database::rename_back`]).
 pub(crate) async fn set_aside(database: &rclite::Arc<Database>, root: TxId, name: &str) -> Result<(), String> {
     use crate::core::mvcc::table_locks::TableMode;
+    // (As in `Database::ddl_prepare`.)
+    database.transactions.owner_outlives(root);
     let Some(table) = database
         .block_drops_pending(root)
         .into_iter()
