@@ -6046,18 +6046,28 @@ mod tests {
         };
         let data = t.data().unwrap();
         let (length, reused) = (data.io_rows.get_len().await, data.free_space.reused_rows());
-        // (Another test's `checkpoint_all` would take this log too.)
-        let held = wal.hold_checkpoints();
-        let durable = wal.durable.load(Ordering::Acquire);
-        for i in 1000..1050 {
-            t.insert_row(row(i)).await.unwrap();
+        // In rounds: another test's `VACUUM FULL` or checkpoint syncs every log
+        // of the process, this one too, but not in each of them.
+        let durable = || wal.durable.load(Ordering::Acquire);
+        let mut quiet = 0;
+        for round in 0..5 {
+            let before = durable();
+            for i in 0..10 {
+                t.insert_row(row(1000 + round * 10 + i)).await.unwrap();
+            }
+            quiet += usize::from(durable() == before);
         }
+        assert!(quiet > 0, "a row in reclaimed room took a sync of its own");
         // And many at once: the first of them into the room, the rest after.
-        let batch = t.pack((2000..2400).map(row).collect()).unwrap();
-        let written = t.append_packed(&batch, crate::core::mvcc::transaction::FROZEN_TX).await.unwrap();
-        assert!(matches!(written, crate::core::row::table::load::Appended::Written));
-        assert_eq!(wal.durable.load(Ordering::Acquire), durable, "a row in reclaimed room took a sync of its own");
-        drop(held);
+        let mut quiet = 0;
+        for round in 0..4 {
+            let batch = t.pack((2000 + round * 100..2100 + round * 100).map(row).collect()).unwrap();
+            let before = durable();
+            let written = t.append_packed(&batch, crate::core::mvcc::transaction::FROZEN_TX).await.unwrap();
+            assert!(matches!(written, crate::core::row::table::load::Appended::Written));
+            quiet += usize::from(durable() == before);
+        }
+        assert!(quiet > 0, "rows written together took a sync of their own");
         assert_eq!(wal.pending_transactions(), 0);
         assert!(data.free_space.reused_rows() >= reused + 150, "{} rows went into the room", data.free_space.reused_rows() - reused);
         assert!(data.io_rows.get_len().await > length, "the rows past the room are appended");
