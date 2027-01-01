@@ -1780,7 +1780,7 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
     };
     // Read by its bytes (whatever it looks for is ASCII): as characters a
     // large array took four times its size beside it.
-    let bytes = text.trim().as_bytes();
+    let bytes = trim_array_space(text).as_bytes();
     let mut at = 0usize;
     let level = parse_level(bytes, &mut at)?;
     if bytes[at..].iter().any(|b| !array_space(*b)) {
@@ -1825,6 +1825,13 @@ fn array_bounds(text: &str) -> Option<(Vec<(i32, usize)>, &str)> {
 /// The blanks PostgreSQL's array input skips (`array_isspace`).
 fn array_space(b: u8) -> bool {
     b.is_ascii_whitespace() || b == 0x0b
+}
+
+/// `text` without the blanks around an unquoted element: PostgreSQL's alone.
+/// A no-break space or a line separator is the value's own, and is written
+/// without quotes, by `array_out` as by drivers.
+pub(crate) fn trim_array_space(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii() && array_space(c as u8))
 }
 
 fn parse_level(chars: &[u8], at: &mut usize) -> Option<Level> {
@@ -1908,7 +1915,7 @@ fn parse_scalar(chars: &[u8], at: &mut usize) -> Option<Option<String>> {
         *at += 1;
     }
     let out = String::from_utf8(out).ok()?;
-    let trimmed = out.trim();
+    let trimmed = trim_array_space(&out);
     if trimmed.is_empty() {
         return None;
     }
@@ -6162,6 +6169,21 @@ mod byteain_tests {
         assert_eq!(byteain(&format_bytea(&all)).unwrap(), all);
         let escaped: String = all.iter().map(|b| format!("\\{:03o}", b)).collect();
         assert_eq!(byteain(&escaped).unwrap(), all);
+    }
+
+    /// What is a blank to Unicode and none to PostgreSQL's array input is the
+    /// element's own: `unnest($1::text[])` lost it at either end of a value.
+    #[test]
+    fn an_array_element_keeps_a_blank_that_is_not_ascii() {
+        for blank in ['\u{85}', '\u{a0}', '\u{1680}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\t', '\x0b', ' '] {
+            for value in [format!("{blank}x"), format!("x{blank}"), blank.to_string()] {
+                let raw = build_array_dims(OID_TEXT, &[1], [Some(value.as_bytes())].into_iter());
+                let text = format_array(&raw).unwrap();
+                assert_eq!(parse_nested_array(&text).unwrap().elements, [Some(value)], "{text:?}");
+            }
+        }
+        let elements = |text: &str| parse_nested_array(text).unwrap().elements;
+        assert_eq!(elements("{ a\t,\x0b b , NULL }"), [Some("a".to_string()), Some("b".to_string()), None]);
     }
 
     #[test]

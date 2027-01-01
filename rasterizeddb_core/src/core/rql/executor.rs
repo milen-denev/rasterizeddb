@@ -26525,13 +26525,13 @@ fn split_array_elements(inner: &str) -> Vec<Option<String>> {
 }
 
 fn finish_element(raw: &str, was_quoted: bool) -> Option<String> {
-    if !was_quoted && raw.trim().eq_ignore_ascii_case("NULL") {
+    if !was_quoted && crate::core::value_codec::trim_array_space(raw).eq_ignore_ascii_case("NULL") {
         return None;
     }
     Some(if was_quoted {
         raw.to_string()
     } else {
-        raw.trim().to_string()
+        crate::core::value_codec::trim_array_space(raw).to_string()
     })
 }
 

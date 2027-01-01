@@ -6636,12 +6636,12 @@ pub(crate) fn quantified_patterns(arg: &str) -> Option<Option<Vec<Option<String>
 fn array_literal_elements(literal: &str) -> Option<Vec<Option<String>>> {
     let inner = literal.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut out = Vec::new();
-    if inner.trim().is_empty() {
+    if crate::core::value_codec::trim_array_space(inner).is_empty() {
         return Some(out);
     }
     let mut chars = inner.chars().peekable();
     loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace() || *c == '\x0b') {
             chars.next();
         }
         if chars.peek() == Some(&'"') {
@@ -6655,7 +6655,7 @@ fn array_literal_elements(literal: &str) -> Option<Vec<Option<String>>> {
                 }
             }
             out.push(Some(value));
-            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            while chars.peek().is_some_and(|c| c.is_ascii_whitespace() || *c == '\x0b') {
                 chars.next();
             }
         } else {
@@ -6670,7 +6670,7 @@ fn array_literal_elements(literal: &str) -> Option<Vec<Option<String>>> {
                 value.push(c);
                 chars.next();
             }
-            let value = value.trim().to_string();
+            let value = crate::core::value_codec::trim_array_space(&value).to_string();
             out.push(if value.eq_ignore_ascii_case("NULL") { None } else { Some(value) });
         }
         match chars.next() {
