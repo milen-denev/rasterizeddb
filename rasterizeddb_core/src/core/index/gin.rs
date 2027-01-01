@@ -663,6 +663,15 @@ impl GinIndex {
         self.set_present(slot, true);
     }
 
+    /// Takes `slots`, about to be forgotten, off the unkeyed list in one pass.
+    pub(super) fn forget_unkeyed(&self, slots: &[u64]) {
+        if self.unkeyed.read().is_empty() {
+            return;
+        }
+        let gone: std::collections::HashSet<u64> = slots.iter().copied().collect();
+        self.unkeyed.write().retain(|s| !gone.contains(s));
+    }
+
     /// Forgets a reclaimed slot. See the module notes on why the lists keep
     /// it until a compaction.
     pub fn forget(&self, proof: Proof<'_>, slot: u64) {
@@ -670,7 +679,9 @@ impl GinIndex {
         if !self.holds(slot) {
             return;
         }
-        self.unkeyed.write().retain(|s| *s != slot);
+        if !self.unkeyed.read().is_empty() {
+            self.unkeyed.write().retain(|s| *s != slot);
+        }
         self.set_present(slot, false);
         if let Some(graph) = &self.graph {
             graph.remove(slot);

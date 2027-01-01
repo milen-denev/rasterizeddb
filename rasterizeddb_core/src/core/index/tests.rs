@@ -1178,6 +1178,38 @@ fn churn(ix: &LiveIndex, rows: &[Vec<Vec<u8>>], r: &mut Rng, proof: Proof<'_>) -
     model
 }
 
+/// Slots forgotten together leave what the same slots forgotten one by one
+/// leave, with and without their keys, a whole key's list or part of it.
+#[test]
+fn slots_forgotten_together_are_forgotten_as_one_by_one() {
+    let ticket = test_mint();
+    let proof = Proof::from(&ticket);
+    let mut r = Rng(0x5eed_f0f0);
+    let rows = stream_rows(&mut r, 3000);
+    for (one, many) in stream_indexes().into_iter().zip(stream_indexes()) {
+        let few = r.0;
+        churn(&one, &rows, &mut Rng(few), proof);
+        churn(&many, &rows, &mut Rng(few), proof);
+        let mut gone = Vec::new();
+        for (slot, row) in rows.iter().enumerate() {
+            // The first half whole, of the rest every other one.
+            if slot >= rows.len() / 2 && slot % 2 == 0 {
+                continue;
+            }
+            let key = if r.below(10) == 0 { None } else { one.key_of(|wo| row.get(wo as usize).map(|v| v.as_slice())) };
+            one.forget(proof, slot as u64, key.as_deref());
+            gone.push((key, slot as u64));
+        }
+        gone.reverse();
+        many.forget_many(proof, gone);
+        assert_eq!(capture(&one), capture(&many), "{}", one.decl.name);
+        for (slot, row) in rows.iter().enumerate() {
+            let Some(key) = one.key_of(|wo| row.get(wo as usize).map(|v| v.as_slice())) else { continue };
+            assert_eq!(one.slots_for_key(&key), many.slots_for_key(&key), "{} slot {slot}", one.decl.name);
+        }
+    }
+}
+
 /// C3 emits every entry the index lists, in key order and slot order, then
 /// the unkeyed slots and the presence bits, over B-tree, hash, composite
 /// and path indexes, across many blocks; and filters nothing by presence.

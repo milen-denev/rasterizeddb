@@ -1894,19 +1894,26 @@ async fn forget_reclaimed<S: StorageIO>(
     io_rows: &S,
     dead: &[(u64, crate::core::row::row_pointer::RowPointer)],
 ) {
+    // As many at once as their keys may take a few MB each index.
+    const AT_ONCE: usize = 1 << 16;
     let mut row = crate::core::row::row::Row::default();
-    for (slot, pointer) in dead {
-        if pointer.fetch_row_reuse_async(io_rows, fetch, &mut row).await.is_ok() {
-            let get = |wo: u32| {
-                row.columns
-                    .iter()
-                    .find(|c| c.schema_id as u32 == wo)
-                    .map(|c| c.data.into_slice())
-            };
-            indexes.forget(Proof::from(ticket), *slot, Some(&get));
-        } else {
-            indexes.forget(Proof::from(ticket), *slot, None);
+    for dead in dead.chunks(AT_ONCE) {
+        let mut gone = Vec::new();
+        for (slot, pointer) in dead {
+            if pointer.fetch_row_reuse_async(io_rows, fetch, &mut row).await.is_ok() {
+                let get = |wo: u32| {
+                    row.columns
+                        .iter()
+                        .find(|c| c.schema_id as u32 == wo)
+                        .map(|c| c.data.into_slice())
+                };
+                indexes.note_gone(&mut gone, *slot, Some(&get));
+            } else {
+                indexes.note_gone(&mut gone, *slot, None);
+            }
         }
+        let slots: Vec<u64> = dead.iter().map(|(slot, _)| *slot).collect();
+        indexes.forget_many(Proof::from(ticket), &slots, gone);
     }
 }
 

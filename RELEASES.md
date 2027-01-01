@@ -139,6 +139,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **`CREATE TABLE … AS` and `CREATE MATERIALIZED VIEW` over a partitioned table read only the partitions and rows they ask for.** They read the whole table into memory before, which could end a server on a large one.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
+- **Clean-up after a large `DELETE` or `TRUNCATE` no longer holds up readers for minutes** where an index has many rows for each of its values: rows leave an index in batches, not one at a time.
 
 ### Columnar tables (preview)
 
@@ -173,6 +174,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **While a peer runs an older version, `UPDATE`, `INSERT … ON CONFLICT` and most forms of `ALTER TABLE` are refused for column-only tables**, and so are keys and `REPLICA IDENTITY` until every peer has said that it runs 1.3.0.
 - **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
 - **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.3.0.
+- **An `ALTER TABLE` that gives way to another member's write keeps its table until it is undone** (certified groups). That member could stop with "this shard replica halted", or miss the row the other member had written.
 
 ### Backups and updates
 
@@ -317,7 +319,6 @@ On a server with a tenancy policy:
 - **In a certified group a `COMMIT` with a schema change keeps its rows on its own member** while another member writes to other tables. Tables made with `PARTITION BY` could be left there without partitions.
 - **A certified member keeps its reservation of a sequence** when another member's write of the same sequence comes first. Values could repeat after a crash.
 - **`DROP TABLE` reaches every member of a group**, also in a certified group and inside `BEGIN … COMMIT`. The others kept the table, and a later `CREATE TABLE` of the same name halted them. In a block, `CREATE INDEX`, `TRUNCATE`, a foreign key or `LIKE` on a table that the block has dropped is refused there (42P01).
-- **An `ALTER TABLE` that gives way to another member's write keeps its table until it is undone** (certified groups). That member could stop with "this shard replica halted", or miss the row the other member had written.
 - **Two members of a certified group that change schemas at the same moment do not wait for each other for ever.** One of them can get 40001: run it again.
 - **With `--raft-mode leader`, a `CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX` or `DROP TABLE` that is cut short is taken back at the next start**, and made again from the group's log if the group had accepted it. A server killed inside one could halt at each start after it ("already exists"), or keep a table that the other members do not have. An `ALTER TABLE` run by itself now keeps a copy of the table until it has committed, as it did inside `BEGIN … COMMIT`: leave time and disk room for that with a large table. A few forms are not covered: see the known faults.
 - **Two members of a certified group can make the first view of a database at once**, or the first sequence, function, type, trigger or partitioned table: two objects of the same kind. One of the members halted, also under different names. One of the statements can get 40001: run it again. Two of different kinds can still halt a member: see the known faults.

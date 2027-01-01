@@ -625,6 +625,71 @@ impl LiveIndex {
         self.set_present(slot, false);
     }
 
+    /// [`Self::forget`] of many slots, in one pass over each key's list and
+    /// over the unkeyed one. Slot by slot, each moved the rest of its list
+    /// along: a partition of millions of rows under few keys was busy for
+    /// minutes after its rows were deleted, and its readers waited.
+    pub fn forget_many(&self, proof: Proof<'_>, mut gone: Vec<(Option<KeyBuf>, u64)>) {
+        crate::core::index_store::census::mutation(proof, self as *const Self as usize, "LiveIndex::forget_many");
+        /// Takes `gone`, ascending, out of `slots`; the ones that were there.
+        fn take(slots: &mut Slots, gone: &[(Option<KeyBuf>, u64)], mut taken: impl FnMut(u64)) {
+            let mut at = 0;
+            slots.retain(|slot| {
+                while gone.get(at).is_some_and(|(_, g)| *g < *slot) {
+                    at += 1;
+                }
+                let found = gone.get(at).is_some_and(|(_, g)| *g == *slot);
+                if found {
+                    taken(*slot);
+                }
+                !found
+            });
+        }
+        gone.sort_unstable();
+        for same in gone.chunk_by(|a, b| a.0 == b.0) {
+            let Some(key) = &same[0].0 else { continue };
+            if same.len() == 1 || self.is_paged() {
+                same.iter().for_each(|(_, slot)| self.remove(proof, *slot, key));
+                continue;
+            }
+            match &self.data {
+                Data::BTree(tree) => {
+                    let tag = tree.accel.tag(key);
+                    let mut map = tree.write();
+                    let empty = map.slots_mut(key).is_some_and(|slots| {
+                        take(slots, same, |slot| tree.accel.unlisted(tag, slot));
+                        slots.is_empty()
+                    });
+                    if empty {
+                        map.drop_key(key);
+                    }
+                    map.applied = true;
+                    drop(map);
+                    same.iter().for_each(|_| self.stats.removed());
+                }
+                Data::Hash(shards, _) => {
+                    let mut map = shards[self.shard(key)].write();
+                    let empty = map.slots_mut(key).is_some_and(|slots| {
+                        take(slots, same, |_| ());
+                        slots.is_empty()
+                    });
+                    if empty {
+                        map.drop_key(key);
+                    }
+                }
+                Data::Paged(_) => unreachable!("removed one by one above"),
+            }
+        }
+        let mut slots: Vec<u64> = gone.into_iter().map(|(_, slot)| slot).collect();
+        slots.sort_unstable();
+        if !self.unkeyed.is_empty() {
+            self.unkeyed.write().retain(|s| slots.binary_search(s).is_err());
+        }
+        for slot in slots {
+            self.set_present(slot, false);
+        }
+    }
+
     pub fn clear(&self, _proof: Proof<'_>) {
         crate::core::index_store::census::mutation(_proof, self as *const Self as usize, "LiveIndex::clear");
         match &self.data {
@@ -1957,6 +2022,33 @@ impl TableIndexes {
         }
         for g in &self.gin {
             g.forget(proof, slot);
+        }
+    }
+
+    /// The key `slot`'s row has in each index but the GIN ones, added to
+    /// `gone`, one list per index: for [`Self::forget_many`].
+    pub(crate) fn note_gone<'a>(
+        &self,
+        gone: &mut Vec<Vec<(Option<KeyBuf>, u64)>>,
+        slot: u64,
+        get: Option<&dyn Fn(u32) -> Option<&'a [u8]>>,
+    ) {
+        gone.resize_with(self.list.len(), Vec::new);
+        for (index, gone) in self.list.iter().zip(gone) {
+            gone.push((get.and_then(|g| index.key_of(g)), slot));
+        }
+    }
+
+    /// [`Self::forget`] of the reclaimed `slots`, whose keys were noted in
+    /// `gone` ([`Self::note_gone`]).
+    pub(crate) fn forget_many(&self, proof: Proof<'_>, slots: &[u64], gone: Vec<Vec<(Option<KeyBuf>, u64)>>) {
+        crate::core::index_store::census::mutation(proof, self as *const Self as usize, "TableIndexes::forget_many");
+        for (index, gone) in self.list.iter().zip(gone) {
+            index.forget_many(proof, gone);
+        }
+        for g in &self.gin {
+            g.forget_unkeyed(slots);
+            slots.iter().for_each(|slot| g.forget(proof, *slot));
         }
     }
 
