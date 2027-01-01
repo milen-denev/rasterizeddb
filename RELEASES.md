@@ -58,6 +58,7 @@ This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier,
 - **A table, view or function whose name holds a tab, a line break or a no-break space is refused** (`0A000`). Columns and aliases may have such names.
 - **A no-break space or another space outside ASCII between the words of a statement is a syntax error** (`42601`) for roles that are not superusers.
 - **Over the MySQL protocol, an account without `SELECT` on the `AUTO_INCREMENT` column gets no insert id from `ON DUPLICATE KEY UPDATE` or `REPLACE`.** Grant `SELECT` on that column where a program reads the id.
+- **An enum column sorts and compares by its declared order in joins, subqueries and views too**, where the spelling of its labels counted before. `ORDER BY`, `min`, `max` and `<` over such queries may answer otherwise.
 - **A view reads its tables under the row-level security policies of its owner**, as in PostgreSQL. Check views over such tables, and use `ALTER VIEW v SET (security_invoker = true)` where the reader's policies should hold.
 - **On a replicated shard, `08007` says that the outcome of a commit is not known.** A program that repeats a transaction on `40001` must look for its rows first when it gets `08007`.
 - **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.
