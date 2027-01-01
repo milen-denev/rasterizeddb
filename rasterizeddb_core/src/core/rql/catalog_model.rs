@@ -2696,7 +2696,9 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
-            replica: ("n", Vec::new(), String::new()),
+            // (A materialized view has the default: pg_dump writes a statement
+            // for any other, which no view takes.)
+            replica: (if view.rollup.is_some() { "d" } else { "n" }, Vec::new(), String::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,

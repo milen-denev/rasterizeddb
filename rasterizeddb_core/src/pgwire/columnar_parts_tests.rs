@@ -579,6 +579,8 @@ async fn a_continuous_view_has_the_bucket_that_outlives_the_other() {
     )
     .await;
     ok(&db, &mut s, "CREATE MATERIALIZED VIEW bv_k WITH (refresh = 'continuous') AS SELECT k, count(*) AS c, sum(v) AS total FROM bv GROUP BY k").await;
+    // pg_dump writes an ALTER of any other replica identity, which no view takes.
+    assert_eq!(pg_rows(&db, &mut s, "SELECT relkind, relreplident FROM pg_class WHERE relname = 'bv_k'").await, [[Some("m".to_string()), Some("d".to_string())]]);
     ok(&db, &mut s, "INSERT INTO bv SELECT TIMESTAMPTZ '2026-01-01 05:00+00', g, 1 FROM generate_series(1, 8) g").await;
     ok(&db, &mut s, "REFRESH MATERIALIZED VIEW bv_k").await;
     let buckets = "SELECT relname FROM pg_class WHERE relname LIKE 'bv_p%' ORDER BY 1";
