@@ -1305,6 +1305,13 @@ fn map_whole(file: &std::fs::File) -> io::Result<Arc<Mmap>> {
 fn no_map() -> Arc<Mmap> {
     static NONE: OnceLock<Arc<Mmap>> = OnceLock::new();
     NONE.get_or_init(|| {
+        // Windows refuses `VirtualProtect` over no bytes, which
+        // `make_read_only` asks for: no engine started there. A file mapping
+        // of no bytes maps nothing and never looks at the handle.
+        #[cfg(windows)]
+        // SAFETY: no byte is mapped, so there is none another could change.
+        let empty = unsafe { MmapOptions::new().len(0).map(std::ptr::null_mut::<std::ffi::c_void>()) };
+        #[cfg(not(windows))]
         let empty = MmapOptions::new().len(0).map_anon().and_then(|map| map.make_read_only());
         Arc::new(empty.expect("a mapping of no bytes"))
     })
