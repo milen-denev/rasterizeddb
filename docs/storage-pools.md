@@ -189,6 +189,8 @@ need (`incompat_features`). Indexes that are files are not copied, and are built
 again. Not in it, and so not in a database opened from it:
 
 - tables on a key/value store or in memory;
+- on an enterprise server, `rdb_ledger`, the ledger's directory with the keys of vaults
+  and encrypted columns. Copy it beside the mirror, or their values read as ciphertext;
 - `db_storage.cfg`: the settings of the original's locations. The copy starts with
   its own directory alone.
 
@@ -248,7 +250,7 @@ already open are mirrored from the next restart — their providers were built
 before the location existed and cannot be swapped underneath a live table. The
 `STORAGE ADD LOCATION` output says so.
 
-Partitioned tables are not mirrored, and a database with a mirror opens none. So
+Hash-partitioned tables are not mirrored, and a database with a mirror opens none. So
 a database that has one is refused a backup location, whether it is added, turned
 into one, enabled or confirmed. Before 1.3.0 it was accepted, and the tables did
 not open after the next restart until it was dropped.
