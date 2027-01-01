@@ -258,12 +258,8 @@ async fn a_client_names_its_application() {
     bounded(async {
         const NAME: &str = "SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()";
         let h = Harness::start().await;
-        let named = |name: &str| Options {
-            timeout: Some(Duration::from_secs(20)),
-            application_name: Some(name.to_string()),
-            ..Options::default()
-        };
-        let client = Client::connect(&h.socket, named("billing")).await.unwrap();
+        let options = || Options { timeout: Some(Duration::from_secs(20)), ..Options::default() };
+        let client = Client::connect_named(&h.socket, options(), "billing").await.unwrap();
         assert_eq!(client.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "billing");
         assert_eq!(client.fetch_scalar::<String>("SHOW application_name", &[]).await.unwrap(), "billing");
         let tx = client.begin().await.unwrap();
@@ -274,7 +270,7 @@ async fn a_client_names_its_application() {
         tx.rollback().await.unwrap();
 
         // PostgreSQL keeps 63 bytes of a name; a character is not cut.
-        let long = Client::connect(&h.socket, named(&format!("{}\u{e9}", "a".repeat(62)))).await.unwrap();
+        let long = Client::connect_named(&h.socket, options(), &format!("{}\u{e9}", "a".repeat(62))).await.unwrap();
         assert_eq!(long.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "a".repeat(62));
 
         let unnamed = h.client().await;

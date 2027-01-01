@@ -90,11 +90,6 @@ pub struct Options {
     /// the proof and can guess passwords against it offline, and reads
     /// every statement and row.
     pub trust: crate::Trust,
-    /// What the client calls itself: the `application_name` its connections
-    /// are listed under in `pg_stat_activity`. `None` (the default) is
-    /// `rastcp`. The server keeps the first 63 bytes. A server older than
-    /// 1.3.0 does not know the request and lists `rastcp` as before.
-    pub application_name: Option<String>,
 }
 
 impl Default for Options {
@@ -109,7 +104,6 @@ impl Default for Options {
             auto_migrate: crate::orm::AutoMigrate::Apply,
             idle_reconnect: Some(DEFAULT_IDLE_RECONNECT),
             trust: crate::Trust::AcceptAny,
-            application_name: None,
         }
     }
 }
@@ -262,6 +256,15 @@ impl Client {
         Self::open(addr, options, None).await
     }
 
+    /// [`Client::connect`], the client calling itself `application`: the
+    /// `application_name` its connections are listed under in
+    /// `pg_stat_activity`, `rastcp` otherwise. The server keeps the first 63
+    /// bytes. One older than 1.3.0 does not know the request and lists
+    /// `rastcp` as before.
+    pub async fn connect_named(addr: &str, options: Options, application: &str) -> Result<Self> {
+        Self::open_with(addr, options, None, None, Some(application)).await
+    }
+
     /// [`Client::connect`] to a server that asks for no login (a unix
     /// socket under `--rdb-socket-auth trust`), running as `role`: every
     /// connection the client opens names it first (with
@@ -308,11 +311,11 @@ impl Client {
         // The exchange is peer login's: the client names the user, and the
         // server decides from what it verified (the certificate).
         options.login = Login::PeerAs(user.to_string());
-        Self::open_with(addr, options, None, Some(std::sync::Arc::new(identity))).await
+        Self::open_with(addr, options, None, Some(std::sync::Arc::new(identity)), None).await
     }
 
     async fn open(addr: &str, options: Options, role: Option<&str>) -> Result<Self> {
-        Self::open_with(addr, options, role, None).await
+        Self::open_with(addr, options, role, None, None).await
     }
 
     async fn open_with(
@@ -320,6 +323,7 @@ impl Client {
         options: Options,
         role: Option<&str>,
         identity: Option<std::sync::Arc<rastcp::tls::ClientIdentity>>,
+        application: Option<&str>,
     ) -> Result<Self> {
         let database = options.database.as_deref();
         let authenticator = options.login.authenticator(database)?;
@@ -327,7 +331,7 @@ impl Client {
             Some(role) => Some(crate::login::role_setup(role, database)),
             None => options.login.database_setup(database),
         };
-        let application = options.application_name.as_deref().and_then(crate::login::application_setup);
+        let application = application.and_then(crate::login::application_setup);
         let mut connections = Vec::with_capacity(options.connections.max(1));
         for _ in 0..options.connections.max(1) {
             let mut builder =

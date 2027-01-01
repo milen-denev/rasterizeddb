@@ -126,7 +126,7 @@ pub(crate) struct Dial {
     /// The database selection of a login that runs no exchange
     /// ([`crate::Options::database`]).
     pub(crate) setup: Option<Arc<dyn rastcp::session::ConnectionSetup>>,
-    /// The client's name for itself ([`crate::Options::application_name`]).
+    /// The client's name for itself ([`crate::Client::connect_named`]).
     pub(crate) application: Option<Arc<dyn rastcp::session::ConnectionSetup>>,
     pub(crate) trust: crate::Trust,
     /// The client certificate of a certificate login

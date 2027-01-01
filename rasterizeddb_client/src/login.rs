@@ -195,7 +195,7 @@ impl ConnectionSetup for RoleSetup {
 }
 
 /// What names the client's application on a connection
-/// ([`crate::Options::application_name`]); none for an empty name.
+/// ([`crate::Client::connect_named`]); none for an empty name.
 pub(crate) fn application_setup(name: &str) -> Option<Arc<dyn ConnectionSetup>> {
     let name = name.trim();
     (!name.is_empty()).then(|| Arc::new(ApplicationSetup { name: name.to_string() }) as Arc<dyn ConnectionSetup>)
