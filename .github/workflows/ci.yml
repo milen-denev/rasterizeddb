@@ -249,6 +249,18 @@ jobs:
           target: ${{ matrix.target }}
           swap-gb: "12"
 
+      # A call on ARM64 reaches 128 MB. The library's unoptimized test program
+      # has more code than that, and GNU ld, which puts its bridges after
+      # every 127 MB by itself, then misses by a little ("relocation truncated
+      # to fit: R_AARCH64_CALL26", run 53144710671). Cargo joins these flags
+      # to those of .cargo/config.toml.
+      - name: Closer linker bridges (Linux ARM64)
+        if: matrix.name == 'linux-arm64'
+        shell: bash
+        run: |
+          printf '[target.aarch64-unknown-linux-gnu]\nrustflags = ["-C", "link-arg=-Wl,--stub-group-size=50000000"]\n' \
+            >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+
       - name: Core library tests
         run: cargo test --locked --target ${{ matrix.target }} -p rasterizeddb_core --lib --no-fail-fast
 

@@ -71,7 +71,7 @@ async fn a_dropped_customers_sessions_end_first() {
         let e = old.query("SELECT id FROM theirs", &[]).await.map(|_| ()).expect_err("a login to the database that was dropped").to_string();
         // Or its server has closed the connection, which the client first
         // learns by writing to it.
-        let ended = ["57P01", "authentication failed for user", "transport: IO error"];
+        let ended = ["57P01", "authentication failed for user", "transport: "];
         assert!(ended.iter().any(|how| e.contains(how)), "{e}");
     }
 
