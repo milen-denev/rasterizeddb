@@ -1183,8 +1183,10 @@ def certified_columnar(c):
         assert s.run("SELECT * FROM cv WHERE id = 400 FOR UPDATE")[1] is None
         b.sql("UPDATE cv SET v = 7 WHERE id = 400;")
         assert wait_for(lambda: a.sql("SELECT v FROM cv WHERE id = 400;").strip() == "7", 30), "a row lock holds the group up"
-        s.run("UPDATE cv SET v = 8 WHERE id = 401")
-        assert s.run("COMMIT")[1] is not None, "a transaction that lost its row committed"
+        # (Told at its next statement, which fails the block, or at COMMIT.)
+        errors = [s.run("UPDATE cv SET v = 8 WHERE id = 401")[1], s.run("COMMIT")[1]]
+        assert any(serialization_failure(e) for e in errors if e), errors
+        assert a.sql("SELECT v FROM cv WHERE id = 401;").strip() != "8", "a transaction that lost its row committed"
     finally:
         s.close()
         t.close()
@@ -1204,7 +1206,8 @@ def certified_columnar(c):
         added = 0
         for i in range(40):
             got = a.sql(f"ALTER TABLE cv ADD COLUMN c{i} INT;", check=False)
-            assert not got.startswith("ERROR") or serialization_failure(got), got
+            # (08007: the entry was lost with the leader of the moment.)
+            assert not got.startswith("ERROR") or serialization_failure(got) or "08007" in got, got
             added += not got.startswith("ERROR")
     finally:
         stop.set()
@@ -1216,8 +1219,12 @@ def certified_columnar(c):
     rows = "SELECT id, v, count(*) FROM cv GROUP BY id, v ORDER BY id, v;"
     c.same(rows, timeout=60)
     x.stop(signal.SIGKILL)
-    a.sql("UPDATE cv SET v = v + 1 WHERE id % 3 = 0;")
-    b.sql("DELETE FROM cv WHERE id % 5 = 0;")
+    # (The one killed may have ordered the commits, and the second meets rows
+    # of the first: both may be told to try again.)
+    for n, sql in ((a, "UPDATE cv SET v = v + 1 WHERE id % 3 = 0;"), (b, "DELETE FROM cv WHERE id % 5 = 0;")):
+        said = []
+        assert wait_for(lambda: said.append(n.sql(sql, check=False)) or not said[-1].startswith("ERROR"), 60), said[-1]
+        assert all(serialization_failure(one) or "08007" in one or "no leader" in one for one in said[:-1]), said
     x.start()
     c.same(rows, timeout=90)
 
@@ -1273,7 +1280,7 @@ def leader_names(c):
     lead.sql("INSERT INTO n0 VALUES ('2020-05-05', 1);")
     lead.sql("INSERT INTO g0 VALUES (1);")
     for n in others:
-        assert wait_for(lambda: n.sql("SELECT count(*) FROM v0, n0;", check=False) == "1", 30), f"node {n.nid} has not the first tables"
+        assert wait_for(lambda: n.sql("SELECT count(*) FROM v0, n0;", check=False).strip() == "1", 30), f"node {n.nid} has not the first tables"
     time.sleep(2.5)
     for sql in (
         "CREATE TABLE n1 (ts DATE NOT NULL, n INT) PARTITION BY RANGE (ts);",
@@ -1293,12 +1300,12 @@ def leader_names(c):
         time.sleep(0.02)
     assert new, "no new leader took a write after the leader was killed"
     new.sql("INSERT INTO g1 VALUES (1);")
-    assert new.sql("SELECT m FROM v1;") == "8", "the trigger did not fire on the new leader"
+    assert new.sql("SELECT m FROM v1;").strip() == "8", "the trigger did not fire on the new leader"
     time.sleep(2.5)
     lead.start()
     for n in c.nodes:
         for table in ("n1", "n1_1"):
-            assert wait_for(lambda: n.sql(f"SELECT count(*) FROM {table} WHERE n = 2;", check=False) == "1", 60), \
+            assert wait_for(lambda: n.sql(f"SELECT count(*) FROM {table} WHERE n = 2;", check=False).strip() == "1", 60), \
                 f"node {n.nid}: {table} has {n.sql(f'SELECT count(*) FROM {table};', check=False)!r}"
 
 
@@ -1403,7 +1410,11 @@ def snapshot_catch_up(c):
         writer = c.leader()
         assert writer, "no leader"
     else:
-        writer = c.nodes[0]
+        # Every member writes. The one that orders the commits stays: with it
+        # go the commits under way, and its log is the one the others are sent.
+        leads = lambda: next((n for n in c.nodes if n.metric("rdb_raft_leader") == 1), None)
+        assert wait_for(lambda: leads() is not None, 30), "no member orders the commits"
+        writer = leads()
     lagging = next(n for n in c.nodes if n is not writer)
     writer.sql("CREATE TABLE sc (id BIGINT PRIMARY KEY, n INT, pad TEXT);")
     writer.sql("INSERT INTO sc SELECT g, g, 'early' FROM generate_series(1, 100) g;")

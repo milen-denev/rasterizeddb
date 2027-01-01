@@ -16,7 +16,6 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rasterizeddb_raft::NodeId;
@@ -50,20 +49,28 @@ struct Known {
 }
 
 static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
-/// Whether every member that applies entries is known to read them.
-static ALL: AtomicBool = AtomicBool::new(false);
 
 fn known() -> std::sync::MutexGuard<'static, Option<Known>> {
     KNOWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The members of the group that are to say yes: all but this node and the
-/// witnesses.
+/// witnesses. `None`: this node is in no group, or does not know its members
+/// yet.
 fn asked() -> Option<Vec<NodeId>> {
     let (group, node) = super::raft_apply::group()?;
     let s = group.status();
-    let witnesses = group.witnesses();
-    Some(s.voters.into_iter().chain(s.learners).filter(|id| *id != node && !witnesses.contains(id)).collect())
+    others(&s.voters, &s.learners, node, group.witnesses())
+}
+
+/// [`asked`] of a group of `voters` and `learners`. A group has a voter: with
+/// none it has only just started and has not told its members, which is not
+/// the same as having nobody to ask.
+fn others(voters: &[NodeId], learners: &[NodeId], node: NodeId, witnesses: &[NodeId]) -> Option<Vec<NodeId>> {
+    if voters.is_empty() {
+        return None;
+    }
+    Some(voters.iter().chain(learners).copied().filter(|id| *id != node && !witnesses.contains(id)).collect())
 }
 
 /// The first of `asked` that is not among `known`.
@@ -71,27 +78,22 @@ fn missing(asked: &[NodeId], known: &BTreeSet<NodeId>) -> Option<NodeId> {
     asked.iter().copied().find(|id| !known.contains(id))
 }
 
-/// Looks again at whether all have said yes: after an answer, and after the
-/// members changed.
-pub fn settle() {
-    let all = match (asked(), known().as_ref()) {
-        (Some(asked), Some(known)) => missing(&asked, &known.members).is_none(),
-        _ => false,
-    };
-    ALL.store(all, Ordering::Release);
-}
-
 /// `Err`, with the reason, unless every member of this node's group reads
-/// entries that name the rows of column-only tables. Cheap when they do.
+/// entries that name the rows of column-only tables. Looked up each time: a
+/// member that has just joined counts at once.
 pub fn all_know() -> Result<(), String> {
     #[cfg(test)]
     if let Some((asked, said)) = tests::group() {
         return all_said(&asked, Some(&said));
     }
-    if ALL.load(Ordering::Acquire) {
+    if super::raft_apply::group().is_none() {
         return Ok(());
     }
-    let Some(asked) = asked() else { return Ok(()) };
+    let Some(asked) = asked() else {
+        return Err("every member of the Raft group must run 1.3.0 or later for it, and this one has just started and does not know \
+                    the others yet; retry"
+            .to_string());
+    };
     all_said(&asked, known().as_ref().map(|k| &k.members))
 }
 
@@ -99,7 +101,6 @@ pub fn all_know() -> Result<(), String> {
 /// what was kept is read.
 fn all_said(asked: &[NodeId], known: Option<&BTreeSet<NodeId>>) -> Result<(), String> {
     match known.map_or(asked.first().copied(), |known| missing(asked, known)) {
-        // (The next look makes it cheap.)
         None => Ok(()),
         Some(id) => Err(format!(
             "every member of the Raft group must run 1.3.0 or later for it, and member {id} has not said that it does"
@@ -248,7 +249,6 @@ pub fn forget(id: NodeId) {
     {
         log::warn!("raft: {}: {e}", k.file.display());
     }
-    settle();
 }
 
 /// Asks member `id`: whether it reads such entries, or `Err` when it could
@@ -270,8 +270,12 @@ pub async fn may_join(id: NodeId) -> Result<(), String> {
     }
 }
 
-/// How often members that have not said yes are asked.
-const EVERY: Duration = Duration::from_secs(5);
+/// How often members that have not said yes are asked: soon after the start
+/// and after the members changed, then twice as long each time.
+const SOONEST: Duration = Duration::from_millis(250);
+const LATEST: Duration = Duration::from_secs(5);
+/// How long one answer is awaited.
+const ANSWER: Duration = Duration::from_secs(3);
 
 /// Begins to ask the group's members; after `raft_apply::install`. `dir`: the
 /// group's own directory.
@@ -279,18 +283,29 @@ pub fn start(transport: std::sync::Arc<RastcpTransport>, dir: &std::path::Path) 
     let file = dir.join(FILE);
     let members = kept(&file);
     *known() = Some(Known { file, members });
-    settle();
     tokio::spawn(async move {
         let mut told = BTreeSet::new();
+        let mut before = Vec::new();
+        let mut wait = SOONEST;
         loop {
             let open: Vec<NodeId> = {
+                // (Not under `known`: it takes the group's lock.)
+                let asked = asked().unwrap_or_default();
                 let known = known();
                 let of = known.as_ref().map(|k| &k.members);
-                asked().unwrap_or_default().into_iter().filter(|id| of.is_none_or(|k| !k.contains(id))).collect()
+                asked.into_iter().filter(|id| of.is_none_or(|k| !k.contains(id))).collect()
             };
-            for id in open {
-                match ask(&transport, id).await {
-                    Ok(true) => {
+            // All at once, and each kept as it comes: one that is down must
+            // not keep what another said from being heard, which may itself
+            // be down a moment later.
+            let mut answers = tokio::task::JoinSet::new();
+            for &id in &open {
+                let transport = transport.clone();
+                answers.spawn(async move { (id, tokio::time::timeout(ANSWER, ask(&transport, id)).await) });
+            }
+            while let Some(answer) = answers.join_next().await {
+                match answer {
+                    Ok((id, Ok(Ok(true)))) => {
                         if let Some(k) = known().as_mut()
                             && k.members.insert(id)
                             && let Err(e) = keep(k)
@@ -298,15 +313,15 @@ pub fn start(transport: std::sync::Arc<RastcpTransport>, dir: &std::path::Path) 
                             log::warn!("raft: {}: {e}", k.file.display());
                         }
                     }
-                    Ok(false) if told.insert(id) => log::warn!(
+                    Ok((id, Ok(Ok(false)))) if told.insert(id) => log::warn!(
                         "raft: member {id} runs a release before 1.3.0: UPDATE and DELETE of column-only tables are refused until it is upgraded"
                     ),
                     _ => {}
                 }
             }
-            // (Also when nobody was asked: the members may have changed.)
-            settle();
-            tokio::time::sleep(EVERY).await;
+            wait = if open == before { (wait * 2).min(LATEST) } else { SOONEST };
+            before = open;
+            tokio::time::sleep(wait).await;
         }
     });
 }
@@ -394,6 +409,15 @@ pub(crate) mod tests {
         assert_eq!(kept(&file), [2, 11].into());
         std::fs::write(&file, "2\nx\n\n 5 \n").unwrap();
         assert_eq!(kept(&file), [2, 5].into());
+    }
+
+    /// Breaks when a node that has just started, and does not know its group's
+    /// members yet, takes that for a group in which nobody is to be asked.
+    #[test]
+    fn a_group_that_has_not_told_its_members_has_not_said_yes() {
+        assert_eq!(others(&[], &[], 1, &[]), None);
+        assert_eq!(others(&[1], &[], 1, &[]), Some(vec![]));
+        assert_eq!(others(&[1, 2, 3], &[4], 1, &[3]), Some(vec![2, 4]));
     }
 
     /// Breaks when one member that has not answered counts as having done so.
