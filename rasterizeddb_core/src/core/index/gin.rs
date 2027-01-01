@@ -664,7 +664,8 @@ impl GinIndex {
     }
 
     /// Takes `slots`, about to be forgotten, off the unkeyed list in one pass.
-    pub(super) fn forget_unkeyed(&self, slots: &[u64]) {
+    pub(super) fn forget_unkeyed(&self, proof: Proof<'_>, slots: &[u64]) {
+        crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::forget_unkeyed");
         if self.unkeyed.read().is_empty() {
             return;
         }

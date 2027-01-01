@@ -2047,7 +2047,7 @@ impl TableIndexes {
             index.forget_many(proof, gone);
         }
         for g in &self.gin {
-            g.forget_unkeyed(slots);
+            g.forget_unkeyed(proof, slots);
             slots.iter().for_each(|slot| g.forget(proof, *slot));
         }
     }
