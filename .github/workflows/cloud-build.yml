@@ -64,7 +64,7 @@ jobs:
   build:
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 360
     strategy:
       fail-fast: false  # each half records its own profile, even if the other fails
       matrix:
@@ -84,7 +84,12 @@ jobs:
       - name: Swap space
         run: |
           free -m; df -h / /mnt 2>/dev/null || true
-          sudo fallocate -l 12G /cloud-build.swap
+          # As release-binaries.yml: BOLT's pass over the instrumented server
+          # alone took all of 15 GB of memory and 15 GB of swap.
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+          size=$((free_gb - 30)); [ "$size" -gt 40 ] && size=40
+          [ "$size" -lt 12 ] && size=12
+          sudo fallocate -l "${size}G" /cloud-build.swap
           sudo chmod 600 /cloud-build.swap
           sudo mkswap /cloud-build.swap >/dev/null
           sudo swapon /cloud-build.swap
