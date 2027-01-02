@@ -67,8 +67,9 @@ jobs:
     runs-on: ${{ matrix.p.runner }}
     # Five release builds with fat LTO (the server and the gateway each
     # instrumented and optimised, plus the training driver) and four
-    # training runs.
-    timeout-minutes: 300
+    # training runs. The enterprise builds on Windows passed five hours with
+    # 1.3.0; six is the most a GitHub-hosted runner allows.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +240,14 @@ jobs:
       # (ledger, ledger_s3) are the features it needs.
       - name: Build rdb-ledger-verify (release profile)
         if: matrix.edition == 'enterprise'
-        run: cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_enterprise --bin rdb-ledger-verify
+        shell: bash
+        run: |
+          # On Windows, the slowest builds: without the link-time optimisation
+          # over the whole program, to stay well inside the job's time.
+          if [ "${{ runner.os }}" = Windows ]; then
+            export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_enterprise --bin rdb-ledger-verify
 
       # The key service (kms+https://), for the enterprise archive. Unix-only.
       - name: Build rasterizeddb_kms (release profile)
